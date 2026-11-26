@@ -1,0 +1,9 @@
+[project]
+name = "nqs-torch-references"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["block2>=0.5.3", "netket>=3.17", "pyscf>=2.15.1", "pytest>=8"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

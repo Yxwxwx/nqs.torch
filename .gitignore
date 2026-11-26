@@ -1,0 +1,14 @@
+.venv/
+.venv-bench/
+.venv-block2/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+logs/
+/runs/
+slurm-*.out
+plan/

@@ -1,0 +1,89 @@
+"""Device-resident restarted Hermitian block subspace iteration."""
+
+import torch
+
+
+def _cholesky_qr2(x, basis):
+    """Use small Cholesky factors when the normalized tall block has full numerical rank."""
+    eye = torch.eye(x.shape[1], device=x.device, dtype=x.dtype)
+    factor, info = torch.linalg.cholesky_ex(x.mH @ x)
+    if not bool((info == 0) & (factor.diagonal().abs().amin() >= 0.1)):
+        return None
+    x = x @ torch.linalg.solve_triangular(factor.mH, eye, upper=True)
+    if basis is not None:
+        x = x - basis @ (basis.mH @ x)
+    gram = x.mH @ x
+    if not bool((gram - eye).norm() <= 1e-7):
+        return None
+    factor = torch.linalg.cholesky(gram)
+    return x @ torch.linalg.solve_triangular(factor.mH, eye, upper=True)
+
+
+def _orthogonalize(x, basis=None, *, cholesky=False):
+    """Twice project off the existing basis, then remove dependent directions."""
+    if basis is not None:
+        for _ in range(2):
+            x = x - basis @ (basis.mH @ x)
+    norms = x.norm(dim=0)
+    x = x[:, norms > 1e-30]
+    if x.shape[1] == 0:
+        return x
+    x = x / x.norm(dim=0)
+    if cholesky:
+        q = _cholesky_qr2(x, basis)
+        if q is not None:
+            return q
+    q, r = torch.linalg.qr(x, mode="reduced")
+    # QR diagonals alone can miss dependent columns followed by independent ones.
+    u, s, _ = torch.linalg.svd(r, full_matrices=False)
+    q = q @ u[:, s > torch.finfo(s.dtype).eps * 32 * x.shape[1]]
+    if basis is not None and q.shape[1]:
+        q = q - basis @ (basis.mH @ q)
+        q = torch.linalg.qr(q, mode="reduced").Q
+    return q
+
+
+def _ritz_residual(basis, images, vectors, values):
+    """Form Ritz vectors and their residuals in the current Krylov basis."""
+    u = basis @ vectors
+    return u, images @ vectors - u * values
+
+
+def solve_block(apply, d, k, *, dtype, device, tol, maxiter, seed, subspace, cholesky=False):
+    """Return lowest Ritz pairs, using residual expansion and thick restarts."""
+    rng_device = device if device.type == "cuda" else torch.device("cpu")
+    rng = torch.Generator(device=rng_device).manual_seed(seed)
+    width = min(d, k + 2)
+
+    def random():
+        return torch.randn((d, width), generator=rng, dtype=dtype, device=rng_device).to(device)
+
+    basis = _orthogonalize(random(), cholesky=cholesky)
+    images = apply(basis)
+    products = basis.shape[1]
+    restarts = 0
+    for iteration in range(1, maxiter + 1):
+        projected = basis.mH @ images
+        e, v = torch.linalg.eigh((projected + projected.mH) * 0.5)
+        u, errors = _ritz_residual(basis, images, v[:, :k], e[:k])
+        scale = e[:k].abs().clamp_min(1)
+        if bool((errors.norm(dim=0) <= tol * scale).all()) or iteration == maxiter:
+            errors = apply(u) - u * e[:k]
+            products += k
+            if bool((errors.norm(dim=0) <= tol * scale).all()) or iteration == maxiter:
+                return e[:k], u, iteration, products, restarts
+        if basis.shape[1] + k > subspace:
+            restarts += 1
+            keep = min(k + 2, basis.shape[1], subspace - k)
+            ritz = v[:, :keep]
+            basis, images = basis @ ritz, images @ ritz
+        delta = _orthogonalize(errors, basis, cholesky=cholesky)
+        if not delta.shape[1]:
+            delta = _orthogonalize(random(), basis, cholesky=cholesky)
+        free = min(d, subspace) - basis.shape[1]
+        delta = delta[:, :free]
+        if not delta.shape[1]:
+            return e[:k], u, iteration, products, restarts
+        images = torch.cat((images, apply(delta)), dim=1)
+        products += delta.shape[1]
+        basis = torch.cat((basis, delta), dim=1)

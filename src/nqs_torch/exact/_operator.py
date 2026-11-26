@@ -1,0 +1,187 @@
+"""Bounded CSR assembly and matrix-free application on the same ordered sector."""
+
+from operator import index
+
+import numpy as np
+import torch
+from scipy.sparse import csr_matrix
+from scipy.sparse.linalg import LinearOperator
+
+from nqs_torch._backend import use_nvidia_triton
+
+from ._binary import lower_binary
+
+DEFAULT_BUDGET = 1 << 30
+
+
+def _numpy_dtype(h):
+    return np.dtype(np.complex128 if h.dtype == torch.complex128 else np.float64)
+
+
+def _upper_nnz(h):
+    d = h.index.dimension
+    return d * min(d, h._plan.row_capacity + 1)
+
+
+def _index_dtype(h):
+    return np.int32 if max(h.index.dimension, _upper_nnz(h)) <= np.iinfo(np.int32).max else np.int64
+
+
+def _csr_budget(h):
+    d = h.index.dimension
+    item = _numpy_dtype(h).itemsize
+    idx = np.dtype(_index_dtype(h)).itemsize
+    return _upper_nnz(h) * (item + idx) + (d + 1) * idx
+
+
+def _bytes_per_row(h, columns=1):
+    """Conservative tensor scratch bound for expansion, coalescing, and multiplication."""
+    sites = len(h.space.dims)
+    slots = h._plan.row_capacity + 1
+    return 192 * sites * slots + 128 * slots * max(1, columns) + 256
+
+
+def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
+    budget = index(budget)
+    chunk_size = index(chunk_size)
+    d = h.index.dimension
+    if chunk_size < 1 or budget < 1:
+        raise ValueError("memory budget and chunk size must be positive")
+    h.index.require_int64()
+    per_row = _bytes_per_row(h, columns)
+    if reserved > budget or (d and budget - reserved < per_row):
+        raise MemoryError(
+            f"sector D={d} requires approximately {reserved + (per_row if d else 0)} bytes "
+            f"for storage and a one-row workspace; budget is {budget} bytes"
+        )
+    return max(1, min(chunk_size, (budget - reserved) // per_row))
+
+
+def _general_blocks(h, chunk_size):
+    basis = h.index
+    for x in basis.iter_chunks(chunk_size):
+        diag, offsets, states, values = h._plan.rows(x)
+        yield diag.numpy(), offsets.numpy(), basis._rank(states).numpy(), values.numpy()
+
+
+def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
+    """Assemble sorted CSR on CPU, using a one-row upper bound and chunked fills."""
+    basis = h.index
+    d = basis.dimension
+    chunk_size = _budgeted_chunk(h, memory_budget_bytes, _csr_budget(h), chunk_size)
+    index_type = _index_dtype(h)
+    indptr = np.zeros(d + 1, dtype=index_type)
+    columns = np.empty(_upper_nnz(h), dtype=index_type)
+    data = np.empty(len(columns), dtype=_numpy_dtype(h))
+    start = 0
+    cursor = 0
+    available = memory_budget_bytes - _csr_budget(h) - chunk_size * _bytes_per_row(h)
+    binary = lower_binary(h, _numpy_dtype(h), available)
+    if binary:
+        blocks = binary.blocks(chunk_size)
+    elif 0 < d <= min(4096, chunk_size) and d * h._plan._total < 2**63:
+        blocks = (h._plan.packed_cpu_rows(basis._unrank_numpy()),)
+    else:
+        blocks = _general_blocks(h, chunk_size)
+    for diag, offsets, cols, values in blocks:
+        n = len(diag)
+        ends = offsets[1:]
+        counts = np.diff(offsets)
+        ids = np.arange(n)
+        has_diag = diag != 0
+        extra = np.cumsum(has_diag)
+        # Store the diagonal after its row's other entries; CSR sorts once at the end.
+        next_cursor = cursor + len(cols) + extra[-1]
+        placed = np.arange(len(cols)) + np.repeat(extra - has_diag, counts)
+        diag_pos = ends[has_diag] + extra[has_diag] - 1
+        columns[cursor + placed] = cols
+        data[cursor + placed] = values
+        columns[cursor + diag_pos] = start + ids[has_diag]
+        data[cursor + diag_pos] = diag[has_diag]
+        indptr[start + 1 : start + n + 1] = cursor + ends + extra
+        cursor = next_cursor
+        start += n
+    # Release over-allocation before handing out the arrays. NumPy owns both buffers.
+    columns.resize(cursor, refcheck=False)
+    data.resize(cursor, refcheck=False)
+    matrix = csr_matrix((data, columns, indptr), shape=(d, d), copy=False)
+    matrix.sort_indices()
+    return matrix
+
+
+def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto"):
+    basis = h.index
+    device = torch.device(device)
+    nvidia = use_nvidia_triton(device, execution)
+    optimized = (device.type == "cpu" and execution == "auto") or nvidia
+    binary = lower_binary(h, _numpy_dtype(h), index_budget) if optimized else None
+    if binary is not None:
+        if device.type == "cpu":
+            return lambda v: torch.from_numpy(binary.matmat(v.numpy(), chunk_size))
+
+        from ._binary_cuda import cuda_apply
+
+        return cuda_apply(binary, device)
+
+    def apply(v):
+        output = torch.empty_like(v, dtype=torch.promote_types(h.dtype, v.dtype))
+        offset = 0
+        for x in basis.iter_chunks(chunk_size, v.device):
+            diag, offsets, states, vals = h._plan.rows(x)
+            stop = offset + len(x)
+            target = basis._rank(states)
+            counts = offsets.diff()
+            rows = torch.repeat_interleave(
+                torch.arange(len(x), device=v.device), counts, output_size=len(vals)
+            )
+            block = diag[:, None] * v[offset:stop]
+            block.index_add_(0, rows, vals[:, None] * v[target])
+            output[offset:stop] = block
+            offset = stop
+        return output
+
+    return apply
+
+
+def _device_csr_mm(sparse, v, *, tune=False):
+    """Use vendor SpMV for skinny FP64 blocks on sufficiently large NVIDIA CSR."""
+    width = v.shape[1]
+    if tune and v.dtype == torch.float64 and sparse.shape[0] >= 65536 and 1 <= width <= 6:
+        if width == 1:
+            return torch.mv(sparse, v[:, 0].contiguous())[:, None]
+        return torch.stack([torch.mv(sparse, col.contiguous()) for col in v.unbind(1)], dim=1)
+    return torch.sparse.mm(sparse, v.contiguous())
+
+
+def as_linear_operator(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
+    """Return a CPU SciPy operator reusing each row block across all input columns."""
+    d = h.index.dimension
+    dtype = _numpy_dtype(h)
+    reserve = 2 * d * dtype.itemsize
+    _budgeted_chunk(h, memory_budget_bytes, reserve, chunk_size)
+    free = memory_budget_bytes - reserve - _bytes_per_row(h)
+    binary = lower_binary(h, dtype, free)
+    if binary is not None:
+        reserve = binary.codes.nbytes + binary.rank.nbytes
+    else:
+        reserve = 0
+
+    def matmat(v):
+        work_dtype = np.result_type(v.dtype, dtype)
+        valid_chunk = _budgeted_chunk(
+            h,
+            memory_budget_bytes,
+            reserve + 2 * v.size * work_dtype.itemsize,
+            chunk_size,
+            v.shape[1],
+        )
+        v = np.asarray(v, dtype=work_dtype, order="C")
+        if not v.flags.writeable:
+            v = v.copy()
+        if binary is not None:
+            return binary.matmat(v, valid_chunk)
+        return _matrix_free(h, valid_chunk)(torch.from_numpy(v)).numpy()
+
+    return LinearOperator(
+        (d, d), dtype=dtype, matvec=lambda v: matmat(v.reshape(-1, 1))[:, 0], matmat=matmat
+    )
