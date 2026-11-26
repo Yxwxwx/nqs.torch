@@ -9,12 +9,12 @@ Within the scientific contract, **measured performance is the highest priority**
 ## Documentation and internal records
 
 - Keep `README.md` to a project introduction, a summary of its capabilities, and links to public documentation.
-- Put public module articles, API details, workflow instructions, and examples for users in `docs/`.
+- Put public module articles, API details, and workflow instructions in `docs/`. Link to runnable demonstrations in `examples/`.
 - Treat `runs/` and `logs/` as local workspaces for the maintainer and agent. Keep run inputs in `runs/` and implementation notes, progress reports, validation reports, benchmark records, and other development documents in `logs/`. Keep both directories out of Git. Reusable benchmark fixtures may ship with the drivers in `tools/`.
 
 ## Environment and tooling
 
-- Repository `nqs.torch`, distribution `nqs-torch`, import `nqs_torch`. Keep production Python in `src/nqs_torch/`, executable pytest examples in `tests/`, development and benchmark drivers in `tools/`, and submission scripts in `slurm/`.
+- Repository `nqs.torch`, distribution `nqs-torch`, import `nqs_torch`. Keep production Python in `src/nqs_torch/`. Use `tools/` for development, benchmark, and Slurm scripts. Use the top-level `examples/` directory for complete feature demonstrations and `tests/` for automated module tests.
 - Use uv and the project-local `.venv`. The dependency record is `pyproject.toml`, `.python-version` and the generated `uv.lock`. PySCF is a **direct project dependency**. Keep it in this environment for chemistry workflows. Import it at the chemistry boundary so importing lattice, ED or VMC modules remains lightweight. Use separate locked environments for NetKet/JAX and block2 comparisons. Production code runs independently of these reference engines.
 - Prepare dependencies on shared storage using `uv sync --locked --group dev`. Update the manifest and lock together when dependencies change. Batch jobs use the prepared interpreter. Keep environment mutation out of concurrent jobs, and CUDA initialization and JIT compilation out of package import and test collection.
 - The single-GPU smoke test passed on gpu01 in Slurm job **283441** with Python 3.12.7, PyTorch 2.12.1+cu126, Triton 3.7.1, driver 560.35.03 and an RTX 4090 D (SM 8.9). Run logs describe the actual environment for subsequent measurements. `torch.version.cuda` reports the PyTorch build; record nvcc and host compiler versions separately for native builds. Dual-rank NCCL requires its own successful run.
@@ -28,12 +28,13 @@ Within the scientific contract, **measured performance is the highest priority**
 - Validate against FP64/complex128 references. For nonzero amplitudes, check `E_loc(x) = sum_y H[x,y] * psi(y) / psi(x)` with the diagonal and constant included once. For ED measure true residuals and orthogonality; compare degenerate subspaces with the appropriate basis convention. For VMC preserve complex conjugation, proposal ratios, and precision of accumulation. Assess sampling uncertainty with correlated samples and independent seeds where relevant. Reference energies stay outside training and stopping decisions.
 - In distributed work, specify global and per-rank batch or chain counts. Partition work once, use rank-specific RNG streams, reduce weighted sums and counts, and record slowest-rank time. Resumable runs need each rank's RNG/chain state and a complete checkpoint marker. Public tensor contracts remain independent of CUDA, SM 8.9 and future Ascend/MUSA representations.
 
-## pytest as executable examples
+## Examples and tests
 
-- **Add fewer than 10 pytest cases per new module or feature: at most 9, unless the user explicitly requests more.** Count newly introduced collected node IDs across relevant files, including cases expanded by parametrization or fixtures. Apply the cap to the whole feature across commits; deleting unrelated tests does not offset additions. Reuse an existing example when it already demonstrates the change. Inspect collection with `uv run --no-sync pytest --collect-only -q` and compare affected IDs with the pre-change collection when the count is unclear.
-- Make the primary example a short runnable test of the public API. Show the scientific input, the normal call and a meaningful assertion together. For a Hamiltonian, a small model definition followed by an energy or a matrix-row check teaches the intended use. Select remaining cases for independent oracles, numerical regressions and boundary conditions that could change the physics or memory safety.
-- Keep broad model grids, repeated timing trials and scaling sweeps in data-driven benchmark or validation drivers. Those drivers must report each case, fail visibly on numerical mismatches and preserve the detailed results. A pytest may demonstrate how to call a driver. A parameter sweep disguised as an opaque test defeats the example contract. Add a separate tutorial only when requested or when it teaches a distinct workflow.
-- Register GPU and distributed markers. Run numerical CPU tests in a CPU allocation and GPU/distributed tests in an appropriate GPU allocation. Use `uv run --no-sync pytest -q -m "not gpu and not distributed"` for the CPU suite. The example tests must be discoverable without initializing CUDA.
+- Each script in `examples/` is a complete, standalone demonstration of one feature through the public API. Include the model input, the calculation, and readable output in the same file. For example, a Hubbard ED script defines the lattice and Hamiltonian, solves for low-energy states, and prints the results.
+- Use `tests/` for focused module tests with meaningful assertions, independent numerical oracles, regression checks, and relevant boundary cases. Reuse an existing test when it covers the behavior.
+- **Add at most 9 pytest cases per new module or feature unless the user explicitly requests more.** Count newly collected node IDs, including parametrized cases. Apply the cap across commits. Deleting unrelated tests does not offset additions. Inspect collection with `uv run --no-sync pytest --collect-only -q` and compare affected IDs with the pre-change collection when the count is unclear.
+- Keep broad model grids, repeated timing trials, and scaling sweeps in data-driven benchmark or validation drivers under `tools/`. Report each case, fail visibly on numerical mismatches, and preserve detailed results.
+- Register GPU and distributed markers. Run numerical CPU tests in a CPU allocation and GPU/distributed tests in an appropriate GPU allocation. Use `uv run --no-sync pytest -q -m "not gpu and not distributed"` for the CPU suite. Tests must be discoverable without initializing CUDA.
 
 ## Optimized operators and native-code budget
 
@@ -67,7 +68,7 @@ case "${NQS_GPUS:-}" in
   1|2) sbatch --parsable --partition=gpu --nodelist=gpu01 --nodes=1 --ntasks=1 \
          --gres="gpu:${NQS_GPUS}" --cpus-per-task="$((4 * NQS_GPUS))" \
          --mem="$((8 * NQS_GPUS))G" --time=00:10:00 \
-         slurm/run.sbatch "$NQS_GPUS" tools/check_env.py ;;
+         tools/run.sbatch "$NQS_GPUS" tools/check_env.py ;;
   *)   echo "Set NQS_GPUS to the available count (1 or 2) after checking Slurm." >&2 ;;
 esac
 ```

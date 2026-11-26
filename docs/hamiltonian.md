@@ -8,7 +8,7 @@
 uv sync --locked --group dev
 mkdir -p logs
 sbatch --partition=cpu --cpus-per-task=2 --mem=4G --time=00:05:00 \
-  slurm/cpu.sbatch .venv/bin/python tools/examples/heisenberg.py
+  tools/cpu.sbatch .venv/bin/python examples/heisenberg.py
 ```
 
 ```python
@@ -36,10 +36,10 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 
 矩阵形状为 `(6, 6)`，基态能约为 −1.616025403784439。以下示例均可用上面的 Slurm 命令执行。自旋例子还验证同一个 H 对任意非零复波函数的局域能。
 
-- [四站点 Heisenberg 开链](../tools/examples/heisenberg.py)
-- [四站点 Hubbard 周期链](../tools/examples/hubbard.py)
-- [二维 2×3 Hubbard 周期格点与低能谱](../tools/examples/hubbard_2d.py)
-- [电子与截断声子耦合](../tools/examples/electron_boson.py)
+- [四站点 Heisenberg 开链](../examples/heisenberg.py)
+- [四站点 Hubbard 周期链](../examples/hubbard.py)
+- [二维 2×3 Hubbard 周期格点与低能谱](../examples/hubbard_2d.py)
+- [电子与截断声子耦合](../examples/electron_boson.py)
 
 ## 模型构造与矩阵行
 

@@ -1,4 +1,4 @@
-"""Public Hamiltonian examples and independent small-matrix oracles."""
+"""Test Hamiltonian matrix rows and conventions with independent small-matrix oracles."""
 
 from itertools import product
 

@@ -9,7 +9,7 @@ set -euo pipefail
 # Submit from the repository root. Pass GPU/CPU/memory/time requests to sbatch.
 # Example payloads: 1 tools/check_env.py | 2 tools/check_env.py | 1 -m pytest -q
 usage() {
-    echo "usage: sbatch [Slurm options] slurm/run.sbatch {1|2} {script.py|-m module} [args...]" >&2
+    echo "usage: sbatch [Slurm options] tools/run.sbatch {1|2} {script.py|-m module} [args...]" >&2
     exit 2
 }
 [[ $# -ge 2 ]] || usage
@@ -22,7 +22,7 @@ fi
 : "${SLURM_JOB_ID:?Submit this script with sbatch}"
 : "${SLURM_SUBMIT_DIR:?Missing Slurm submission directory}"
 cd -- "$SLURM_SUBMIT_DIR"
-source slurm/scratch.sh
+source tools/scratch.sh
 python="$PWD/.venv/bin/python"
 [[ -x $python ]] || { echo "Create the locked .venv in the repository first." >&2; exit 1; }
 if [[ ${SLURM_JOB_NUM_NODES:-1} != 1 || ${SLURM_NTASKS:-1} != 1 ]]; then

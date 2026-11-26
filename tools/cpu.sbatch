@@ -10,7 +10,7 @@ cd "${SLURM_SUBMIT_DIR:?}"
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-1}
 export OPENBLAS_NUM_THREADS=$OMP_NUM_THREADS MKL_NUM_THREADS=$OMP_NUM_THREADS
 export PYTHONUNBUFFERED=1
-source slurm/scratch.sh
+source tools/scratch.sh
 printf 'job=%s partition=%s node=%s threads=%s source=%s\n' "$SLURM_JOB_ID" \
     "$SLURM_JOB_PARTITION" "$SLURM_JOB_NODELIST" "$OMP_NUM_THREADS" \
     "$(git rev-parse --verify HEAD 2>/dev/null || echo unborn)"

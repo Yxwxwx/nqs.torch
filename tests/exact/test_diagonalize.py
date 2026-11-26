@@ -1,4 +1,4 @@
-"""Sparse ED examples with independent spectra, residuals, and subspace projectors."""
+"""Test sparse ED against independent spectra, residuals, and subspace projectors."""
 
 import numpy as np
 import pytest
