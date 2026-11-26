@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .hamiltonian import Hamiltonian, HamiltonianDriver, Q
+from .hamiltonian import Hamiltonian, HamiltonianDriver
 
 
 @dataclass(frozen=True)
@@ -34,8 +34,10 @@ def from_pyscf_rhf(mf):
     h1 = coeff.T @ mf.get_hcore() @ coeff
     eri = ao2mo.restore(1, ao2mo.kernel(mf.mol, coeff), n)
     d = HamiltonianDriver()
-    d.initialize_system(n, target=Q(mf.mol.nelectron, 0, 0))
-    basis = [(Q(0, 0, 0), 1), (Q(1, 1, 0), 1), (Q(1, -1, 0), 1), (Q(2, 0, 0), 1)]
+    d.set_symmetry_groups("U1Fermi", "U1")
+    Q = d.Q
+    d.initialize_system(n, target=Q(mf.mol.nelectron, 0))
+    basis = [(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]
     a = np.array([[0, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 1, 0]])
     b = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [0, -1, 0, 0]])
     d.ghamil = d.get_custom_hamiltonian(

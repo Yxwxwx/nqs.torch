@@ -3,12 +3,14 @@
 import numpy as np
 import torch
 
-from nqs_torch import HamiltonianDriver, Q, exact
+from nqs_torch import HamiltonianDriver, exact
 
 driver = HamiltonianDriver()
-driver.initialize_system(n_sites=4, target=Q(0, 0, 0))
+driver.set_symmetry_groups("U1")
+Q = driver.Q
+driver.initialize_system(n_sites=4, target=Q(0))
 plus = np.array([[0.0, 0.0], [1.0, 0.0]])
-basis = [[(Q(0, -1, 0), 1), (Q(0, 1, 0), 1)]] * 4
+basis = [[(Q(-1), 1), (Q(1), 1)]] * 4
 ops = [{"": np.eye(2), "Z": np.diag([-0.5, 0.5]), "P": plus, "M": plus.T}] * 4
 driver.ghamil = driver.get_custom_hamiltonian(basis, ops)
 b = driver.expr_builder()

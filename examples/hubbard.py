@@ -2,11 +2,13 @@
 
 import numpy as np
 
-from nqs_torch import HamiltonianDriver, Q
+from nqs_torch import HamiltonianDriver
 
 d = HamiltonianDriver()
-d.initialize_system(4, target=Q(4, 0, 0))
-basis = [(Q(0, 0, 0), 1), (Q(1, 1, 0), 1), (Q(1, -1, 0), 1), (Q(2, 0, 0), 1)]
+d.set_symmetry_groups("U1Fermi", "U1")
+Q = d.Q
+d.initialize_system(4, target=Q(4, 0))
+basis = [(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]
 a = np.array([[0, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 0], [0, 0, 1, 0]])
 b = np.array([[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [0, -1, 0, 0]])
 ops = {"": np.eye(4), "c": a, "d": a.T, "C": b, "D": b.T, "N": np.diag([0, 0, 0, 1])}

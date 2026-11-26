@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from nqs_torch import HamiltonianDriver, Q
+from nqs_torch import HamiltonianDriver
 
 lx, ly = 2, 3
 t, u = 1.0, 4.0
@@ -23,10 +23,12 @@ for x in range(lx):
                 bonds.add((min(i, j), max(i, j)))
 
 driver = HamiltonianDriver()
-driver.initialize_system(n_sites, target=Q(n_up + n_down, n_up - n_down, 0))
+driver.set_symmetry_groups("U1Fermi", "U1")
+Q = driver.Q
+driver.initialize_system(n_sites, target=Q(n_up + n_down, n_up - n_down))
 
 # Local order is vacuum, up, down, up-down. Down creation carries the onsite Fock sign.
-basis = [(Q(0, 0, 0), 1), (Q(1, 1, 0), 1), (Q(1, -1, 0), 1), (Q(2, 0, 0), 1)]
+basis = [(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]
 up = np.zeros((4, 4))
 down = np.zeros((4, 4))
 up[1, 0] = up[3, 2] = down[2, 0] = 1

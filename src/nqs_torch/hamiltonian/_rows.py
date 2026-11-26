@@ -105,7 +105,10 @@ class RowPlan:
             odd_here = expression.odd.intersection(ops)
             parity = explicit
             if parity is None:
-                parity = tuple(q.n % 2 if odd_here else 0 for q in charges)
+                if space.legacy_parity:
+                    parity = tuple(q.n % 2 if odd_here else 0 for q in charges)
+                else:
+                    parity = tuple(int(q.is_fermion) for q in charges)
             for name, matrix in ops.items():
                 odd = name in expression.odd
                 key = id(matrix), parity, odd

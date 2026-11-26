@@ -80,9 +80,9 @@ def lower_binary(h, dtype, remaining):
         return None
     zero, one = space.local[0]
     population = None
-    for j, axis in enumerate(space.axes):
+    for j, operation in enumerate(space.operations):
         difference = one[j] - zero[j]
-        if axis != 2 and difference:
+        if operation == 0 and difference:
             population, rest = divmod(space.target[j] - n * zero[j], difference)
             if rest or not 0 <= population <= n:
                 return None

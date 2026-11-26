@@ -14,12 +14,14 @@ sbatch --partition=cpu --cpus-per-task=2 --mem=4G --time=00:05:00 \
 ```python
 import numpy as np
 import torch
-from nqs_torch import HamiltonianDriver, Q, exact
+from nqs_torch import HamiltonianDriver, exact
 
 driver = HamiltonianDriver()
-driver.initialize_system(n_sites=4, target=Q(0, 0, 0))
+driver.set_symmetry_groups("U1")
+Q = driver.Q
+driver.initialize_system(n_sites=4, target=Q(0))
 plus = np.array([[0.0, 0.0], [1.0, 0.0]])
-basis = [[(Q(0, -1, 0), 1), (Q(0, 1, 0), 1)]] * 4
+basis = [[(Q(-1), 1), (Q(1), 1)]] * 4
 ops = [{"": np.eye(2), "Z": np.diag([-0.5, 0.5]), "P": plus, "M": plus.T}] * 4
 driver.ghamil = driver.get_custom_hamiltonian(basis, ops)
 bonds = [0, 1, 1, 2, 2, 3]
@@ -43,10 +45,12 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 
 ## 模型构造与矩阵行
 
-构造流程与 block2 的阿贝尔接口对应。通过 `initialize_system` 选空间，再定义 `site_basis`、`site_ops`，用 `expr_builder` 录入有序乘积，最后将 `finalize` 的结果编译成独立的 H。局域矩阵使用 `[bra, ket]` 和声明的基序。空名矩阵必须是单位矩阵。输入也接受 `(Q(delta_n, delta_two_sz, delta_pg), matrix)`，编译时核对非零块。
+通过 `initialize_system` 选空间，再定义 `site_basis`、`site_ops`，用 `expr_builder` 录入有序乘积，最后将 `finalize` 的结果编译成独立的 H。局域矩阵使用 `[bra, ket]` 和声明的基序。空名矩阵必须是单位矩阵。算符也可写成 `(Q(*delta), matrix)` 以核对每个非零矩阵元的荷转移。
 
-- `Q(n, two_sz, pg)` 的前两项相加，`pg` 使用 XOR。可用 `sector={"n": N}` 选总粒子数扇区，或用 `target=Q(...)` 同时指定三项。电子 SZ 用固定 `n`、`two_sz`，SGF 或含自旋翻转的模型可只固定 `n`。有限玻色局域空间可复用 `n` 表示守恒玻色数。
-- 电子局域基依次为真空、α、β、αβ。模式按站点升序交错，站点内 α 在 β 之前。显式 `fermionic_ops="cdCD"` 声明奇算符，模型可用 `site_parity` 指定各局域态的费米宇称。含奇算符的站点默认用电子数模 2，其他站点默认全偶。只有偶算符的电子旁观站点需显式给出宇称。
+- `driver.set_symmetry_groups(*groups)` 在初始化前按位置声明有序的阿贝尔直积，分量数没有固定上限，同一群可以出现多次。`U1`、`U1Fermi`、`LZ` 按整数加法组合，`Zk` 和 `ZkFermi` 按模 `k` 加法组合，`AbelianPG` 使用 XOR。[Block2 SAny 群定义](https://block2.readthedocs.io/en/latest/tutorial/custom-hamiltonians.html)
+- 用 `Q = driver.Q` 创建标签，按群顺序传入各分量。`Q()` 是单位元，`q.values[i]` 读取第 `i` 个分量。Hubbard 例子声明 `driver.set_symmetry_groups("U1Fermi", "U1")`，依次传入电子数和两倍自旋投影。
+- `target=Q(...)` 固定全部分量，`sector={0: N}` 仅固定第一个分量，省略两者取完整直积空间。沿用默认 driver 时，原有的 `Q(n, two_sz, pg)` 和 `sector={"n": N}` 仍可用。
+- 电子局域基依次为真空、α、β、αβ。模式按站点升序交错，站点内 α 在 β 之前。用 `fermionic_ops="cdCD"` 声明奇算符。显式声明群时，各站点的费米宇称由所有 `*Fermi` 分量的低位 XOR 得到，也适用于只有偶算符的电子旁观站点。可用 `site_parity` 覆盖每个局域态的宇称。沿用默认 driver 时，含奇算符的站点用 `n` 的低位，其他站点默认全偶。
 - `add_term` 支持广播及展平站点表，`add_terms` 支持系数向量和二维站点表，`add_sum_term` 支持系数张量、轴置换和筛选。筛选在乘 `factor` 之前。需要保留输入的全部有限系数时传 `cutoff=0`。带下标的名字在重排时需显式声明奇算符。常数偏移通过 `add_const` 进入对角。
 - 非阿贝尔耦合与 DRT 语法会报错。物理 SU(2) 对称模型可在显式磁量子数基中计算。不能静态证明守恒的小模型会逐行检查最终扇区，大模型需使用确定荷转移的分解。
 

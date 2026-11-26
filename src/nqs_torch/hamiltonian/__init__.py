@@ -10,7 +10,7 @@ from nqs_torch._backend import use_nvidia_triton
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
 from ._rows import Connections, LocalDefinition, RowPlan
-from ._space import Q, Space
+from ._space import _LEGACY_AXES, _LEGACY_CHARGES, Q, Space, _charge_axes
 
 __all__ = ["Q", "Connections", "Hamiltonian", "HamiltonianDriver"]
 
@@ -21,9 +21,20 @@ class HamiltonianDriver:
     def __init__(self):
         self.n_sites = None
         self.ghamil = None
+        self._charge_axes = _LEGACY_AXES
+
+    def set_symmetry_groups(self, *groups):
+        """Set the ordered Abelian groups using Block2's SAny group names."""
+        self._charge_axes = _charge_axes(groups)
+        self.n_sites = None
+        self.ghamil = None
+
+    def Q(self, *values):
+        """Build a charge label for this driver's groups, defaulting to their identity."""
+        return Q._from_axes(self._charge_axes, values)
 
     def initialize_system(self, n_sites, target=None, *, sector=None):
-        """Select a full Q target, a subset of charges, or the full product space."""
+        """Select a full Q target, a subset by zero-based position, or the full space."""
         if not isinstance(n_sites, Integral) or isinstance(n_sites, bool) or n_sites < 1:
             raise ValueError("n_sites must be a positive integer")
         if target is not None and sector is not None:
@@ -31,15 +42,30 @@ class HamiltonianDriver:
         if target is not None:
             if not isinstance(target, Q):
                 raise TypeError("target must be Q or None")
-            sector = dict(zip(("n", "two_sz", "pg"), target.as_tuple()))
-        sector = dict(sector) if sector is not None else {}
-        for name, v in sector.items():
-            if name not in ("n", "two_sz", "pg"):
-                raise ValueError(f"unknown conserved charge {name!r}")
-            if not isinstance(v, Integral) or isinstance(v, bool) or (name == "pg" and v < 0):
-                raise ValueError(f"invalid target {v!r} for {name}")
+            if target._axes != self._charge_axes:
+                raise ValueError("target must match the driver's symmetry groups")
+            selected = dict(enumerate(target.values))
+        else:
+            selected = {}
+            legacy = self._charge_axes is _LEGACY_AXES
+            for key, value in (dict(sector) if sector is not None else {}).items():
+                axis = key
+                if legacy and key in _LEGACY_CHARGES:
+                    axis = _LEGACY_CHARGES.index(key)
+                if (
+                    not isinstance(axis, Integral)
+                    or isinstance(axis, bool)
+                    or not 0 <= axis < len(self._charge_axes)
+                ):
+                    raise ValueError(f"unknown conserved charge position {key!r}")
+                if axis in selected:
+                    raise ValueError(f"duplicate conserved charge position {axis}")
+                try:
+                    selected[int(axis)] = self._charge_axes[axis].normalize(value)
+                except TypeError as error:
+                    raise ValueError(f"invalid target {value!r} for charge {key!r}") from error
         self.n_sites = int(n_sites)
-        self._sector = {name: int(v) for name, v in sector.items()}
+        self._sector = selected
         self.ghamil = None
 
     def _initialized(self):
@@ -49,9 +75,8 @@ class HamiltonianDriver:
     def get_custom_hamiltonian(self, site_basis, site_ops, *, site_parity=None):
         """Copy bra-ket matrices in declared order and validate optional Abelian delta labels.
 
-        For sites declaring odd operators, default parity is Q.n modulo 2.
-        Other sites default to even. Set parity explicitly for an electronic
-        spectator without named odd operators or for a fused local basis.
+        Explicit symmetry groups derive site parity from all Fermi-labelled
+        charges, including spectator sites. site_parity overrides the default.
         """
         self._initialized()
         if len(site_basis) != self.n_sites or len(site_ops) != self.n_sites:
@@ -72,6 +97,10 @@ class HamiltonianDriver:
                     or count < 1
                 ):
                     raise ValueError(f"site {site}: expected (Q, positive multiplicity) blocks")
+                if q._axes != self._charge_axes:
+                    raise ValueError(
+                        f"site {site}: local Q must match the driver's symmetry schema"
+                    )
                 local.extend([q] * count)
             d = len(local)
             if d == 0:
@@ -94,6 +123,10 @@ class HamiltonianDriver:
                         and isinstance(supplied[0], Q)
                     ):
                         delta, supplied = supplied
+                        if delta._axes != self._charge_axes:
+                            raise ValueError(
+                                f"site {site}, operator {name!r}: incompatible charge delta schema"
+                            )
                     matrix = numeric(supplied)
                     if matrix.shape != (d, d):
                         raise ValueError(f"site {site}, operator {name!r}: expected shape {(d, d)}")
@@ -134,7 +167,9 @@ class HamiltonianDriver:
             for site, name in term:
                 if site >= self.n_sites or name not in definition.operators[site]:
                     raise ValueError(f"unknown operator {name!r} at site {site}")
-        return Hamiltonian(definition, expression, Space(definition.charges, self._sector))
+        return Hamiltonian(
+            definition, expression, Space(definition.charges, self._sector, self._charge_axes)
+        )
 
 
 class Hamiltonian:

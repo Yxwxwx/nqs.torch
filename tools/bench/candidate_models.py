@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from nqs_torch import HamiltonianDriver, Q
+from nqs_torch import HamiltonianDriver
 
 
 def electronic_operators():
@@ -26,20 +26,25 @@ def make_model(case, *, sgf=False):
     model, sites, bonds = (case[key] for key in ("model", "sites", "bonds"))
     d = HamiltonianDriver()
     holstein = model == "holstein"
-    if model == "ising":
-        d.initialize_system(sites)
-    elif model == "heisenberg":
-        d.initialize_system(sites, target=Q(0, 0, 0))
-    elif sgf or model == "bose":
-        d.initialize_system(sites, sector={"n": case["particles"]})
+    if model in {"ising", "heisenberg"}:
+        d.set_symmetry_groups("U1")
+        sector = {} if model == "ising" else {0: 0}
+    elif model == "bose":
+        d.set_symmetry_groups("U1")
+        sector = {0: case["particles"]}
     else:
-        d.initialize_system(sites * (2 if holstein else 1), target=Q(case["particles"], 0, 0))
+        d.set_symmetry_groups("U1Fermi", "U1")
+        sector = {0: case["particles"]}
+        if not sgf:
+            sector[1] = 0
+    Q = d.Q
+    d.initialize_system(sites * (2 if holstein else 1), sector=sector)
     b = d.expr_builder()
     paired = [i for edge in bonds for i in edge]
     directed = [i for a, z in bonds for i in (a, z, z, a)]
     if model in {"ising", "heisenberg"}:
         raising = np.array([[0, 0], [1, 0]])
-        basis = [[(Q(0, -1, 0), 1), (Q(0, 1, 0), 1)]] * sites
+        basis = [[(Q(-1), 1), (Q(1), 1)]] * sites
         z = np.diag([-1.0, 1.0])
         ops = [{"": np.eye(2), "Z": z, "P": raising, "M": raising.T, "X": raising + raising.T}]
         ops *= sites
@@ -54,7 +59,7 @@ def make_model(case, *, sgf=False):
     elif model == "bose":
         number = np.arange(case["nmax"] + 1)
         raising = np.diag(np.sqrt(number[1:]), -1)
-        basis = [[(Q(int(i), 0, 0), 1) for i in number]] * sites
+        basis = [[(Q(i), 1) for i in number]] * sites
         onsite = 0.5 * case["U"] * number * (number - 1) - case["mu"] * number
         ops = [
             {"": np.eye(len(number)), "E": raising, "F": raising.T, "V": np.diag(onsite)}
@@ -62,7 +67,7 @@ def make_model(case, *, sgf=False):
         b.add_term("EF", directed, -case["t"]).add_term("V", range(sites), 1)
         odd = ""
     else:
-        basis = [[(Q(0, 0, 0), 1), (Q(1, 1, 0), 1), (Q(1, -1, 0), 1), (Q(2, 0, 0), 1)]] * sites
+        basis = [[(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]] * sites
         ops = [electronic_operators()] * sites
         b.add_term("cd", directed, -case["t"]).add_term("CD", directed, -case["t"])
         b.add_term("N", range(sites), case["U"])
@@ -70,7 +75,7 @@ def make_model(case, *, sgf=False):
         if holstein:
             nph = case["nph"]
             raising = np.diag(np.sqrt(np.arange(1, nph)), -1)
-            basis += [[(Q(0, 0, 0), nph)]] * sites
+            basis += [[(Q(), nph)]] * sites
             ops += [{"": np.eye(nph), "E": raising, "F": raising.T}] * sites
             b.add_term("EF", [j for i in range(sites, 2 * sites) for j in (i, i)], case["omega"])
             pairs = [j for i in range(sites) for j in (i, i + sites)]

@@ -1,56 +1,171 @@
 """Ordered product bases and lazy Abelian sector indexing."""
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from functools import cached_property
 from numbers import Integral
 
 import torch
 
+_XOR = -1
+_SUM = 0
+_GROUPS = {
+    "U1": (_SUM, False),
+    "U1Fermi": (_SUM, True),
+    "LZ": (_SUM, False),
+    "AbelianPG": (_XOR, False),
+}
 
-@dataclass(frozen=True)
-class Q:
-    """Particle number, twice the spin projection, and XOR irrep."""
 
-    n: int
-    two_sz: int
-    pg: int
+@dataclass(frozen=True, slots=True)
+class _Axis:
+    group: str
+    operation: int
+    fermionic: bool
 
-    def __post_init__(self):
-        if any(not isinstance(v, Integral) or isinstance(v, bool) for v in self.as_tuple()):
-            raise TypeError("Q numbers must be integers")
-        if self.pg < 0:
+    def normalize(self, value):
+        if not isinstance(value, Integral) or isinstance(value, bool):
+            raise TypeError(f"charge for {self.group} must be an integer")
+        value = int(value)
+        if self.operation == _XOR and value < 0:
             raise ValueError("the XOR irrep must be nonnegative")
+        return value % self.operation if self.operation > 0 else value
+
+
+def _charge_axes(groups):
+    axes = []
+    for group in groups:
+        if not isinstance(group, str):
+            raise TypeError("symmetry groups must be strings")
+        if group in _GROUPS:
+            operation, fermi = _GROUPS[group]
+        elif cyclic := re.fullmatch(r"Z([1-9][0-9]*)(Fermi)?", group):
+            operation, fermi = int(cyclic[1]), bool(cyclic[2])
+        else:
+            raise ValueError(f"unsupported Abelian symmetry group {group!r}")
+        axes.append(_Axis(group, operation, fermi))
+    return tuple(axes)
+
+
+_LEGACY_AXES = _charge_axes(("U1Fermi", "U1", "AbelianPG"))
+_LEGACY_CHARGES = ("n", "two_sz", "pg")
+
+
+def _combine(x, y, operations, sign):
+    return tuple(
+        a ^ b if op == _XOR else (a + sign * b) % op if op else a + sign * b
+        for a, b, op in zip(x, y, operations)
+    )
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class Q:
+    """Immutable labels for an ordered product of Abelian symmetry groups."""
+
+    _axes: tuple[_Axis, ...] = field(hash=False)
+    values: tuple[int, ...]
+
+    def __init__(self, *values, groups=None, **charges):
+        if charges:
+            remaining = _LEGACY_CHARGES[len(values) :]
+            if groups is not None or charges.keys() != set(remaining):
+                raise TypeError("specify custom charges in group order")
+            values += tuple(charges[name] for name in remaining)
+        self._init(_LEGACY_AXES if groups is None else _charge_axes(groups), values)
+
+    def _init(self, axes, values):
+        if not values:
+            values = (0,) * len(axes)
+        if len(values) != len(axes):
+            raise ValueError(f"expected {len(axes)} charges, got {len(values)}")
+        object.__setattr__(self, "_axes", axes)
+        object.__setattr__(
+            self, "values", tuple(axis.normalize(v) for axis, v in zip(axes, values))
+        )
+
+    @classmethod
+    def _from_axes(cls, axes, values):
+        q = object.__new__(cls)
+        q._init(axes, values)
+        return q
+
+    @property
+    def types(self):
+        return tuple(axis.group for axis in self._axes)
+
+    @property
+    def is_fermion(self):
+        """Fock parity is the XOR of the low bits of the Fermi-labelled charges."""
+        return bool(sum(v for axis, v in zip(self._axes, self.values) if axis.fermionic) & 1)
+
+    @property
+    def n(self):
+        return next(
+            (v for axis, v in zip(self._axes, self.values) if axis.group in ("U1Fermi", "U1")), 0
+        )
+
+    @property
+    def two_sz(self):
+        if self._axes != _LEGACY_AXES:
+            raise AttributeError("read custom charges by position")
+        return self.values[1]
+
+    @property
+    def pg(self):
+        return next((v for axis, v in zip(self._axes, self.values) if axis.operation == _XOR), 0)
 
     def as_tuple(self):
-        return int(self.n), int(self.two_sz), int(self.pg)
+        return self.values
+
+    def __repr__(self):
+        charges = ", ".join(f"{axis.group}={value}" for axis, value in zip(self._axes, self.values))
+        return f"Q({charges})"
+
+    def _apply(self, other, sign):
+        if not isinstance(other, Q):
+            return NotImplemented
+        if self._axes != other._axes:
+            raise ValueError("cannot combine charges with different symmetry groups")
+        values = _combine(self.values, other.values, (axis.operation for axis in self._axes), sign)
+        return Q._from_axes(self._axes, values)
+
+    def __add__(self, other):
+        return self._apply(other, 1)
 
     def __sub__(self, other):
-        return Q(self.n - other.n, self.two_sz - other.two_sz, self.pg ^ other.pg)
+        return self._apply(other, -1)
+
+    def __neg__(self):
+        return Q._from_axes(self._axes, ()) - self
 
 
 class Space:
     """Local charges in declared basis order and the selected global charges."""
 
-    def __init__(self, charges, sector):
+    def __init__(self, charges, sector, charge_axes):
         self.charges = charges
         self.dims = tuple(map(len, charges))
-        self.axes = tuple(i for i, name in enumerate(("n", "two_sz", "pg")) if name in sector)
-        self.target = tuple(sector[name] for name in ("n", "two_sz", "pg") if name in sector)
+        self.legacy_parity = charge_axes is _LEGACY_AXES
+        self.axes = tuple(sorted(sector))
+        self.operations = tuple(charge_axes[axis].operation for axis in self.axes)
+        self.target = tuple(sector[axis] for axis in self.axes)
+        if any(q._axes != charge_axes for site in charges for q in site):
+            raise ValueError("local basis charges must match the driver's symmetry groups")
         self.local = tuple(
-            tuple(tuple(q.as_tuple()[axis] for axis in self.axes) for q in site) for site in charges
+            tuple(tuple(q.values[axis] for axis in self.axes) for q in site) for site in charges
         )
         limit = torch.iinfo(torch.int64).max
-        for j, (axis, target) in enumerate(zip(self.axes, self.target)):
+        for j, (operation, target) in enumerate(zip(self.operations, self.target)):
             largest = [max(abs(q[j]) for q in site) for site in self.local]
-            state_bound = max(largest) if axis == 2 else sum(largest)
-            if max(abs(target), state_bound) > limit:
+            state_bound = max(largest) if operation == _XOR else sum(largest)
+            if max(abs(target), state_bound, operation) > limit:
                 raise ValueError(
                     "selected local/total charges exceed signed int64 tensor arithmetic"
                 )
         self._tables = {}
 
     def add(self, x, y, sign=1):
-        return tuple(a ^ b if axis == 2 else a + sign * b for a, b, axis in zip(x, y, self.axes))
+        return _combine(x, y, self.operations, sign)
 
     def check(self, x):
         """Validate local state IDs and conserved charges without building an index."""
@@ -90,8 +205,8 @@ class Space:
         if self.axes:
             q = table[sites, x]
             valid = torch.ones(len(x), dtype=torch.bool, device=x.device)
-            for j, (axis, target) in enumerate(zip(self.axes, self.target)):
-                if axis == 2:
+            for j, (operation, target) in enumerate(zip(self.operations, self.target)):
+                if operation == _XOR:
                     parity = q[:, :, j]
                     while parity.shape[1] > 1:
                         even = parity[:, ::2].clone()
@@ -101,6 +216,8 @@ class Space:
                     total = parity[:, 0]
                 else:
                     total = q[:, :, j].sum(dim=1)
+                    if operation:
+                        total = total.remainder(operation)
                 valid &= total == target
             if not bool(valid.all()):
                 raise ValueError("configuration is outside the selected charge sector")

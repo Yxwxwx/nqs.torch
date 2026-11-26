@@ -80,8 +80,9 @@ def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
     from nqs_torch.exact import _binary_cuda
 
     driver = HamiltonianDriver()
-    driver.initialize_system(4, sector={"n": 2})
-    basis = [(Q(0, 0, 0), 1), (Q(1, 0, 0), 1)]
+    driver.set_symmetry_groups("AbelianPG", "Z3", "U1")
+    driver.initialize_system(4, target=driver.Q(0, 1, 2))
+    basis = [(driver.Q(), 1), (driver.Q(1, 2, 1), 1)]
     plus = np.array([[0, 0], [1, 0]])
     driver.ghamil = driver.get_custom_hamiltonian(
         [basis] * 4, [{"": np.eye(2), "P": plus, "M": plus.T}] * 4
@@ -90,6 +91,10 @@ def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
     b.add_term("MP", [0, 1, 1, 2, 2, 3], 0.5)
     h = driver.get_hamiltonian(b.finalize(fermionic_ops=""))
     oracle = h.diagonalize(k=2, representation="dense").eigenvalues
+    states = h.index.unrank(torch.arange(6)).cuda()
+    torch.testing.assert_close(h.index.rank(states).cpu(), torch.arange(6))
+    optimized = h.diagonalize(k=2, representation="matrix_free", device="cuda")
+    torch.testing.assert_close(optimized.eigenvalues.cpu(), oracle, rtol=0, atol=1e-10)
 
     def forbidden(*args):
         pytest.fail("portable execution invoked a NVIDIA-specific kernel")
