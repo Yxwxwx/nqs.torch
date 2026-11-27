@@ -156,7 +156,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "pyscf", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "scipy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
@@ -164,6 +163,9 @@ dependencies = [
 [package.optional-dependencies]
 nvidia = [
     { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
+pyscf = [
+    { name = "pyscf", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 
 [package.dev-dependencies]
@@ -175,12 +177,12 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "numpy" },
-    { name = "pyscf", specifier = ">=2.15.1" },
+    { name = "pyscf", marker = "extra == 'pyscf'", specifier = ">=2.15.1" },
     { name = "scipy" },
     { name = "torch", specifier = ">=2.12,<3", index = "https://download.pytorch.org/whl/cu126" },
     { name = "triton", marker = "extra == 'nvidia'", specifier = "==3.7.1" },
 ]
-provides-extras = ["nvidia"]
+provides-extras = ["nvidia", "pyscf"]
 
 [package.metadata.requires-dev]
 dev = [

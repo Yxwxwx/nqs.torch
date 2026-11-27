@@ -1,10 +1,10 @@
 """Packed CPU execution for finite binary sectors with two-site exchange transitions."""
 
-from collections import defaultdict
-from itertools import product
 from math import comb
 
 import numpy as np
+
+from nqs_torch.hamiltonian._exchange import exchange_tables
 
 
 class BinaryExchange:
@@ -89,24 +89,7 @@ def lower_binary(h, dtype, remaining):
             break
     if population is None or h.index.dimension != comb(n, population):
         return None
-    diagonals = defaultdict(lambda: np.zeros(4, dtype=dtype))
-    exchanges = defaultdict(lambda: np.zeros(4, dtype=dtype))
-    for sites, states, weights, coeffs, parities in h._plan._groups:
-        if not 1 <= sites.shape[1] <= 2 or parities.shape[1]:
-            return None
-        for left, target, matrix, coeff in zip(sites, states, weights, coeffs):
-            shifts = tuple(n - 1 - int(pos) for pos in left)
-            positions = np.arange(len(left))
-            for bra in product((0, 1), repeat=len(left)):
-                amplitude = coeff * matrix[positions, bra].prod()
-                if amplitude == 0:
-                    continue
-                changed = tuple(target[positions, bra])
-                key = bra[0] if len(bra) == 1 else 2 * bra[0] + bra[1]
-                if bra == changed:
-                    diagonals[shifts][key] += amplitude
-                elif len(bra) == 2 and sum(bra) == 1 and changed == bra[::-1]:
-                    exchanges[shifts][key] += amplitude
-                else:
-                    return None
-    return BinaryExchange(n, population, dict(diagonals), dict(exchanges), h._plan.constant, dtype)
+    tables = exchange_tables(h, dtype, reverse=True)
+    if tables is None:
+        return None
+    return BinaryExchange(n, population, *tables, h._plan.constant, dtype)

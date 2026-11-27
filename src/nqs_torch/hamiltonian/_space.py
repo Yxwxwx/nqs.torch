@@ -7,6 +7,8 @@ from numbers import Integral
 
 import torch
 
+from nqs_torch._dispatch import use_triton_validation
+
 _XOR = -1
 _SUM = 0
 _GROUPS = {
@@ -167,7 +169,7 @@ class Space:
     def add(self, x, y, sign=1):
         return _combine(x, y, self.operations, sign)
 
-    def check(self, x):
+    def check(self, x, *, execution="torch"):
         """Validate local state IDs and conserved charges without building an index."""
         if (
             not isinstance(x, torch.Tensor)
@@ -199,6 +201,15 @@ class Space:
                 torch.arange(len(self.dims), device=x.device),
             )
         dims, table, sites = self._tables[x.device]
+        if use_triton_validation(x.device, execution, len(self.dims), len(self.axes)):
+            from .._kernels.triton.hamiltonian.packed import validate_space_cuda
+
+            invalid = validate_space_cuda(x, dims, table, self.operations, self.target)
+            if invalid == 2:
+                raise ValueError("configuration contains an out-of-range local state ID")
+            if invalid:
+                raise ValueError("configuration is outside the selected charge sector")
+            return x
         in_bounds = (x >= 0) & (x < dims)
         if not bool(in_bounds.all()):
             raise ValueError("configuration contains an out-of-range local state ID")

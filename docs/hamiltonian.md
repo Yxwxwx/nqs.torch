@@ -54,10 +54,10 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 - `add_term` 支持广播及展平站点表，`add_terms` 支持系数向量和二维站点表，`add_sum_term` 支持系数张量、轴置换和筛选。筛选在乘 `factor` 之前。需要保留输入的全部有限系数时传 `cutoff=0`。带下标的名字在重排时需显式声明奇算符。常数偏移通过 `add_const` 进入对角。
 - 非阿贝尔耦合与 DRT 语法会报错。物理 SU(2) 对称模型可在显式磁量子数基中计算。不能静态证明守恒的小模型会逐行检查最终扇区，大模型需使用确定荷转移的分解。
 
-`H.connections(x)` 接受形状 `[B,L]` 的整数张量，返回同设备的 `diagonal, row_offsets, states, values`，表示 `H[x,y] = ⟨x|H|y⟩`。非零非对角项对应 `[row_offsets[i], row_offsets[i+1])`。状态与偏移为 int64，数值为 FP64 或 complex128。非对角输出顺序随执行器而定，结果在下一次调用后依然有效。查询无需全局编号。独立的 CPU `H.reference_connections(x)` 按原算符顺序遍历，用于核对通用和优化路径。支持的实数 Hubbard 模型还有 `H.padded_fermion_connections`，以交错 uint8 占据读写固定容量行，默认检查输入。
+`H.connections(x)` 接受形状 `[B,L]` 的整数张量，返回同设备的 `diagonal, row_offsets, states, values`，表示 `H[x,y] = ⟨x|H|y⟩`。非零非对角项对应 `[row_offsets[i], row_offsets[i+1])`。状态与偏移为 int64，数值为 FP64 或 complex128。非对角输出顺序随执行器而定，结果在下一次调用后依然有效。查询无需全局编号。自定义 H 的 CPU `H.reference_connections(x)` 按原算符顺序遍历。实数 Hubbard 模型支持 `H.padded_fermion_connections`，以交错 uint8 占据读写固定容量行，默认检查输入。
 
-## PySCF 分子适配器
+## 分子 Hamiltonian
 
-分子示例使用 `nqs_torch.chemistry.from_pyscf_rhf(mf)` 返回电子 H、核排斥偏移和总 H。当前适配器使用收敛实 RHF 的全轨道及闭壳层空间，以 Hartree 为单位。
+`HamiltonianDriver.get_qc_hamiltonian` 从数值积分构造分子 H。可使用外部积分文件，或在可选环境中用 PySCF 提取冻结芯和活性空间数据。[分子 Hamiltonian 与局域能](molecular_local_energy.md)
 
 求低能谱和理解设备选择见[稀疏精确对角化](exact.md)。

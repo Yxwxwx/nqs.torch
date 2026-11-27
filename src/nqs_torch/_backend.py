@@ -1,4 +1,4 @@
-"""Device policy around PyTorch's dispatcher and optional NVIDIA kernels."""
+"""PyTorch device discovery and optional runtime capabilities."""
 
 from functools import cache
 from importlib.util import find_spec
@@ -7,19 +7,13 @@ import torch
 
 
 @cache
-def _has_triton():
+def has_triton():
     return find_spec("triton") is not None
 
 
 def is_nvidia(device):
     # PyTorch also uses the cuda device type for HIP/ROCm.
     return device.type == "cuda" and torch.version.cuda is not None and torch.version.hip is None
-
-
-def use_nvidia_triton(device, execution="auto"):
-    if execution not in ("auto", "torch"):
-        raise ValueError("execution must be 'auto' or 'torch'")
-    return execution == "auto" and is_nvidia(device) and _has_triton()
 
 
 def resolve_device(device, dtype):

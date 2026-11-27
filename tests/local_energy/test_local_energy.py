@@ -1,0 +1,248 @@
+"""Local-energy regression tests independent of molecular conventions."""
+
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from nqs_torch import HamiltonianDriver, local_energy
+
+
+def one_site(matrix):
+    # Repeated cyclic factors do not identify a spin, molecule, or electron number.
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("Z3", "Z3", "U1")
+    q = driver.Q(1, 2, 1)
+    driver.initialize_system(1, target=q)
+    driver.ghamil = driver.get_custom_hamiltonian(
+        [[(q, len(matrix))]], [{"": np.eye(len(matrix)), "A": matrix}]
+    )
+    return driver.get_hamiltonian(driver.expr_builder().add_term("A", [0], 1).finalize())
+
+
+def test_complex_rows_repeats_chunks_and_updated_model():
+    matrix = np.array([[1.7, 2j, 0.1], [-2j, 0, -0.2], [0.1, -0.2, 1.5]])
+    h = one_site(matrix)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("psi", torch.tensor([0.4j, -0.2 + 0.6j, 1 - 0.1j]))
+            self.register_buffer("output", torch.empty((2, 2), dtype=torch.complex128))
+
+        def forward(self, x):
+            assert x.shape[0] <= 2
+            logs = self.psi[x[:, 0]].log()
+            # Repeated forwards may overwrite the same view, as with CUDA graph replay.
+            view = self.output[: len(x), 1]
+            view.copy_(logs.conj())
+            return view.conj()
+
+    x = torch.tensor([[2], [0], [2], [1]])
+    model = Model()
+    for execution in ("torch", "auto"):
+        psi = model.psi.numpy().astype(np.complex128)
+        oracle = (matrix @ psi / psi)[x[:, 0]]
+        model.psi = model.psi.to(torch.complex128)
+        np.testing.assert_allclose(
+            local_energy(h, model, x, execution=execution, chunk_size=2), oracle, atol=1e-12
+        )
+        model.psi[1] = 0.75 - 0.19j
+    assert model.training
+    assert local_energy(h, model, x[:0]).shape == (0,)
+
+    mixed_psi = torch.tensor([1.0, 2.0, -1j], dtype=torch.complex128)
+
+    def mixed_model(states):
+        logs = mixed_psi[states[:, 0]].log()
+        return logs if logs.imag.any() else logs.real
+
+    expected = (matrix @ mixed_psi.numpy() / mixed_psi.numpy())[x[:, 0]]
+    np.testing.assert_allclose(local_energy(h, mixed_model, x, chunk_size=2), expected, atol=1e-12)
+
+
+def test_nodes_and_large_but_representable_weighted_ratio():
+    h = one_site(np.array([[0, 1e-100, 3], [1e-100, 0, 0], [3, 0, 0]]))
+    values = torch.tensor([-750.0, 0.0, -torch.inf], dtype=torch.float64)
+
+    def model(x):
+        return values[x[:, 0]]
+
+    expected = torch.tensor(750.0 + np.log(1e-100), dtype=torch.float64).exp()
+    torch.testing.assert_close(
+        local_energy(h, model, torch.tensor([[0]]))[0], expected, rtol=1e-13, atol=0
+    )
+    with pytest.raises(ValueError, match=r"rows \[1\]"):
+        local_energy(h, model, torch.tensor([[0], [2], [1]]))
+
+
+def test_pure_diagonal_with_complex_model():
+    h = one_site(np.diag([1.1, -0.2]))
+
+    def model(x):
+        return x[:, 0].to(torch.complex128) * 2j
+
+    torch.testing.assert_close(
+        local_energy(h, model, torch.tensor([[1], [0], [1]])),
+        torch.tensor([-0.2, 1.1, -0.2], dtype=torch.complex128),
+    )
+
+
+def test_user_nnbf_partial_cancellation_and_node():
+    import sys
+    from pathlib import Path
+
+    sys.path.append(str(Path(__file__).resolve().parents[2] / "examples"))
+    from molecular_local_energy import NeuralBackflow
+
+    base = np.array([[[1.0], [1.0]], [[-(1 - 1e-8)], [1.0]]])
+    model = NeuralBackflow(
+        {"M": base, "W1": np.zeros((2, 2)), "b1": np.zeros(2), "W2": np.zeros((4, 2))},
+        spin=True,
+    )
+    x = torch.eye(2, dtype=torch.int64)
+    with torch.no_grad():
+        psi = model(x).exp()
+    torch.testing.assert_close(
+        psi[0] / psi[1],
+        torch.tensor((1 + base[1, 0, 0]) / 2, dtype=psi.dtype),
+        rtol=1e-9,
+        atol=1e-15,
+    )
+    model.M[1, 0, 0] = -1
+    with torch.no_grad():
+        assert model(x)[0].real == -torch.inf
+
+
+@pytest.mark.gpu
+def test_padded_cuda_exchange_and_signed_model():
+    d = HamiltonianDriver()
+    d.set_symmetry_groups("U1")
+    d.initialize_system(12, target=d.Q(0))
+    plus = np.array([[0.0, 0.0], [1.0, 0.0]])
+    basis = [[(d.Q(-1), 1), (d.Q(1), 1)]] * 12
+    ops = {"": np.eye(2), "P": plus, "M": plus.T, "Z": np.diag([-1.0, 1.0])}
+    d.ghamil = d.get_custom_hamiltonian(basis, [ops] * 12)
+    edge = [k for i in range(11) for k in (i, i + 1)]
+    builder = d.expr_builder().add_const(0.123456789)
+    builder.add_term("PM", edge, 0.5).add_term("MP", edge, 0.5).add_term("ZZ", edge, 0.25)
+    h = d.get_hamiltonian(builder.finalize())
+    x = h.index.unrank(torch.tensor([0, 390, 459, 390, 650])).cuda()
+    chunk_size = 8
+    output = torch.empty((256, 2), dtype=torch.complex128, device=x.device)
+
+    def model(x):
+        total = (x * torch.arange(x.shape[1], device=x.device)).sum(1)
+        logs = torch.complex(
+            total.to(torch.float64) * 0.1, (total % 3 == 0).to(torch.float64) * torch.pi
+        )
+        view = output[: len(x), 1]
+        view.copy_(logs.conj())
+        return view.conj()
+
+    expected = local_energy(h, model, x, execution="torch", chunk_size=chunk_size)
+    torch.testing.assert_close(
+        local_energy(h, model, x, chunk_size=chunk_size),
+        expected,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    torch.testing.assert_close(
+        local_energy(h, model, x.repeat((27, 1)), chunk_size=256),
+        expected.repeat(27),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    def nodal_model(states):
+        logs = model(states)
+        match = (states == x[1]).all(dim=1)
+        return torch.complex(torch.where(match, -torch.inf, logs.real), logs.imag)
+
+    with pytest.raises(ValueError, match=r"rows \[1, 3\]"):
+        local_energy(h, nodal_model, x, chunk_size=chunk_size)
+
+
+@pytest.mark.gpu
+def test_cuda_packed_unique_on_current_stream():
+    from nqs_torch._kernels.native.cuda.local_energy.unique import try_unique_codes
+    from nqs_torch.hamiltonian._packed import unpack
+    from nqs_torch.local_energy._api import _distinct_packed_states
+
+    stream = torch.cuda.Stream()
+    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
+    if library:
+        torch.ops.load_library(library)
+    with torch.cuda.stream(stream):
+        for dtype in (torch.int32, torch.int64):
+            info = torch.iinfo(dtype)
+            boundary = torch.tensor([info.min, -1, 0, 1, info.max], device="cuda", dtype=dtype)
+            words = torch.cat(
+                (torch.arange(8193, device="cuda", dtype=dtype), boundary.repeat(1024))
+            )
+            words = words.repeat_interleave(2)[::2]
+            result = try_unique_codes(words)
+            if library:
+                assert result is not None
+            unique, inverse = torch.unique(words, return_inverse=True) if result is None else result
+            torch.testing.assert_close(unique[inverse], words, rtol=0, atol=0)
+            torch.testing.assert_close(unique.sort().values, torch.unique(words), rtol=0, atol=0)
+            for bits in (1, 2):
+                sites = info.bits // bits
+                states, inverse = _distinct_packed_states(
+                    words[:513], words[513:], sites, bits, True
+                )
+                torch.testing.assert_close(states[inverse], unpack(words, sites, bits))
+                assert len(states) == len(unique)
+    stream.synchronize()
+
+
+@pytest.mark.gpu
+def test_cuda_bounded_signed_ratio_and_scaled_fallback():
+    from cmath import exp
+    from math import log, pi
+
+    from nqs_torch._kernels.triton.local_energy.reduce import reduce_rows
+
+    diagonal = torch.tensor([2.0, -0.25, -0.125], device="cuda", dtype=torch.float64)
+    offsets = torch.tensor([0, 3, 5, 6], device="cuda")
+    values = diagonal.new_tensor([3.0, 1.0, 0.0, 0.3, -0.7, 1e-300])
+    phases = [0, 0, -750, 0.001 + pi * 1j, -float("inf"), 0.3j, 0.25j, 0.5j, 0]
+    logs = torch.tensor(phases, device="cuda", dtype=torch.complex128)
+    result, status = reduce_rows(diagonal, offsets, values, logs, None, 3)
+    expected = result.new_tensor(
+        [
+            2 - 3 * exp(0.001).real,
+            -0.25 + 0.3 * exp(0.25j) - 0.7 * exp(0.5j),
+            -0.125 + exp(750 + log(1e-300)).real,
+        ]
+    )
+    torch.testing.assert_close(result, expected, rtol=1e-12, atol=1e-12)
+    assert status.tolist() == [0, 0, 0]
+
+
+@pytest.mark.gpu
+def test_cuda_long_rows_with_empty_tiles_and_nodes():
+    from math import exp, log
+
+    from nqs_torch._kernels.triton.local_energy.reduce import reduce_rows
+
+    device = "cuda"
+    n = 4100
+    diagonal = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.25], device=device, dtype=torch.float64)
+    offsets = torch.tensor([0, n, n + 2, n + 3, n + 3, n + 3], device=device)
+    weights = torch.ones(n + 3, device=device, dtype=torch.float64)
+    logs = torch.zeros(5 + n + 3, device=device, dtype=torch.complex128)
+    logs[2:4] = -torch.inf
+    logs[5 : 5 + n] = -750
+    logs[-3] = 0.4 + 0.25j
+    logs[-2] = -torch.inf
+    logs[-1] = torch.inf
+
+    values, status = reduce_rows(diagonal, offsets, weights, logs, None, 9315)
+    assert status.tolist() == [0, 0, 2, 1, 0]
+    assert values[0].real.item() == exp(-750 + log(n)) > 0
+    assert values[0].imag.item() == 0
+    torch.testing.assert_close(values[1], 1 + logs[-3].exp(), atol=1e-13, rtol=1e-13)
+    assert values[4].item() == 0.25

@@ -1,0 +1,78 @@
+# 分子 Hamiltonian 与批量局域能
+
+## 安装与运行
+
+基础安装可读取任意来源的实数分子积分，并计算矩阵行、稀疏 ED 和局域能。
+
+```bash
+uv sync --locked --group dev
+mkdir -p logs
+sbatch --partition=cpu --cpus-per-task=4 --mem=8G --time=00:05:00 \
+  tools/cpu.sbatch .venv/bin/python examples/molecular_local_energy.py
+```
+
+从现有 PySCF RHF 对象提取积分时，运行 `uv sync --locked --extra pyscf`。通过 pip 安装时使用 `pip install 'nqs-torch[pyscf]'`。示例在文件中定义两行列式 NNBF、分子积分和检查代码。[单文件示范](../examples/molecular_local_energy.py)
+
+## 提取积分
+
+```python
+from nqs_torch._pyscf.ao2mo import integrals as itg
+
+ncas, n_elec, spin, ecore, h1e, g2e, orb_sym = itg.get_rhf_integrals(
+    mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=8
+)
+```
+
+`mf` 提供已收敛的共享实轨道。活性轨道按原 MO 顺序取 `[ncore:ncore+ncas]`。`ncas=None` 选取剩下的全部轨道。冻结轨道必须双占据。活性电子数是总电子数减去 `2*ncore`，`spin` 是 `Nα−Nβ`。以 Hartree 为单位，`h1e` 包含冻结芯势，`ecore` 包含核排斥和冻结芯常数。无冻结芯时 `ecore` 等于核排斥。关闭 `pg_symm` 或使用无对称性分子时，`orb_sym` 是全零列表。
+
+提取器提供 PySCF 的 `s1`、`s4` 和 `s8` 形状，对应 `g2e_symm=1/4/8`。默认是 `1`。大输入可用 `8` 保持紧凑。提取器支持 C1、Ci、Cs、C2、C2v、C2h、D2 和 D2h。使用线性群或其他群时，可在所选有限阿贝尔子群中重新标注 MO。
+
+## 用数组构造 H
+
+```python
+from nqs_torch import HamiltonianDriver, local_energy
+
+driver = HamiltonianDriver()
+driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
+Q = driver.Q
+driver.initialize_system(ncas, target=Q(n_elec, spin, 0), orb_sym=orb_sym)
+H = driver.get_qc_hamiltonian(h1e=h1e, g2e=g2e, ecore=ecore, iprint=1)
+
+rows = H.connections(x)
+solution = H.diagonalize(k=1, representation="csr")
+values = local_energy(H, model, x, chunk_size=4096)
+```
+
+三轴分别是活性电子数、两倍自旋投影与 XOR irrep。第三轴取 0 选全对称扇区。初始化时传 `sector={0: n_elec, 1: spin}` 会保留该粒子数和投影的所有 irrep。两轴模式使用 `set_symmetry_groups("U1Fermi", "U1")` 和 `target=Q(n_elec, spin)`。三轴构造需要每个轨道的归一化标签，C1 使用显式全零。标签为整数 0–7，物理含义取决于声明的群和编码。读取 FCIDUMP 等文件时，按文件的群和已知编码映射标签。基准中的 N₂ 文件使用 Molpro D2h 表，转换到 PySCF 的编号。
+
+每站点依次是 `0, α, β, αβ`，其 irrep 为 `0, γp, γp, 0`。Fock 基按站点升序、站点内 α 再 β。与自旋分块软件比较时，需要将 $(-1)^{\sum_{i<j}n_{i\beta}n_{j\alpha}}$ 同时应用于波函数和 H 的基序变换。
+
+`h1e` 是形状 `(n,n)` 的实对称数组。`g2e` 是 chemist $(pq|rs)$。一电子项为 $h_{pq}a^\dagger_{p\sigma}a_{q\sigma}$，二电子项为 $\tfrac12 (pq|rs)a^\dagger_{p\sigma}a^\dagger_{r\tau}a_{s\tau}a_{q\sigma}$，对全部指标求和。设 `p = n*(n+1)//2`，支持 `(n,n,n,n)`、`(p,p)` 或 `(p*(p+1)//2,)`。配对索引按较大轨道号对应的下三角行计算。对称性校验允许至多 `1e-12 Eh` 的舍入差；稍有差异的对称伙伴合并为其平均值，PG 禁阻元素归零，超阈值报错。`iprint=1` 显示禁阻元素统计与激发模板数。所有合法激发保留精确非零系数。给同一份积分传 `ecore=0` 可计算去常数的活性空间 H，原 H 的每个对角、谱根和局域能相差一次常数。
+
+## 用户波函数
+
+`x` 为 `[B,L]` 整数站点组态。函数在输入设备上把 int64 张量交给普通 `nn.Module` 或 callable。模型返回同设备的 `logψ[B]`，可以返回切片或共轭视图。实数输出表示正振幅的自然对数。带符号实振幅用相位 0 或 π 的复数输出，复波函数用任意有限相位，实部为 `log|ψ|`。
+
+估计器按 bra 行计算 $H_{xx}+\sum_{y\ne x}H_{xy}\exp(\log\psi(y)-\log\psi(x))$，保留重复组态、行序、设备及逐行虚部。邻居的 `log|ψ|=-inf` 贡献零，中心为零时抛出包含批次行号的 `ValueError`。累加使用 FP64 或 complex128，并按行缩放加权振幅比。空批次返回 H dtype 的空向量。
+
+估计器在无梯度模式运行，模型的训练或评估模式由调用者设置。模型对同一组态应给出确定的振幅，允许分块和去重。模型可在连续前向间复用输出缓冲，估计器会在分块之间保存其值。模型参数或缓冲可以在调用之间更新。振幅在一次调用结束时释放，H 持有只读系数与可重用的设备结构。始终按原始模型精度计算前向。较大网络可通过 `chunk_size` 限制前向组态数，行生成也分块处理。
+
+## 执行器
+
+分子构造器以紧凑空间配对布局读取 s4/s8，预编译单、双激发以及一电子和旁观电子贡献。固定电子数和自旋投影时，CPU 与 NVIDIA CUDA 对至多 16 个空间轨道使用 32 位占据字。NVIDIA CUDA 在 17 至 32 个空间轨道时使用 64 位占据字。两种字宽都按 α₀、β₀、α₁、β₁ 的顺序保存占据，并按该行的占据和空轨道选择激发。CPU 在计算非零积分和费米符号前筛除 XOR 禁阻激发。GPU 紧凑行输出会先找出有效槽，再写入组态和矩阵元。GPU 局域能可直接去重打包字，固定宽度行的零权重槽共用中心组态，随后按行归约。示例 NNBF 使用 FP64 矩阵乘法投影，再选择占据行并加基轨道，输出列主序小矩阵供 GPU 批量 LU 使用。Triton 合并枢轴符号、对角元对数和多行列式求和，保留相消与结点。
+
+适用的 GPU 格点局域能也在固定宽度行上运行。大批量先对有效目标和代表零权重槽的中心组态去重，再评价波函数并按原行归约。
+
+通用自定义 H 和其他分子扇区可使用 PyTorch 路径。更换 H 或模型沿用同一调用。使用 `H.connections(x, execution="torch")` 和 `local_energy(H, model, x, execution="torch")` 切换到可独立核对的张量执行。行查询和局域能按输入组态工作。稀疏与 matrix-free ED 另外建立全扇区编号。[稀疏 ED](exact.md)
+
+## 可选 CUDA 哈希加速
+
+生产 CUDA 哈希算子的头文件、绑定和内核都在 `csrc/cuda/local_energy/`，Python 适配器在 `src/nqs_torch/_kernels/native/cuda/local_energy/`。基础安装可直接使用 CPU，使用 `nqs-torch[nvidia]` 可准备 NVIDIA Triton 路径。普通导入无需 CUDA Toolkit。需要原生哈希加速时，在单卡 Slurm 分配中用安装该包的解释器构建，随后在自己的脚本中调用 `torch.ops.load_library(library_path)`。
+
+```bash
+MAX_JOBS=2 python -m nqs_torch._native.build /path/to/packed_unique.so
+```
+
+源码包和 wheel 都包含构建生产 CUDA 哈希算子所需的源码。构建需要 Ninja，以及与运行环境匹配的 PyTorch、CUDA Toolkit 和 C++ 编译器。构建命令可在任意工作目录运行。
+
+加载可选库后，适用大小的 CUDA 占据字批量使用精确哈希去重。算子在调用者的 CUDA 流上比较完整占据字。中心和邻居合计至多 65536 个字时，算子还可直接写出用户模型所需的组态。解码缓冲区按输入字数预留，实际只写出唯一组态。唯一组态的顺序由执行决定，局域能仍按原始样本顺序输出。哈希表和排名表合计最多 4 MiB。其它输入沿用排序去重。

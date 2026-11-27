@@ -15,5 +15,8 @@ printf 'job=%s partition=%s node=%s threads=%s source=%s\n' "$SLURM_JOB_ID" \
     "$SLURM_JOB_PARTITION" "$SLURM_JOB_NODELIST" "$OMP_NUM_THREADS" \
     "$(git rev-parse --verify HEAD 2>/dev/null || echo unborn)"
 git status --short
-sha256sum uv.lock tools/bench/uv.lock
+sha256sum uv.lock
+if [[ -f benchmarks/uv.lock ]]; then
+    sha256sum benchmarks/uv.lock
+fi
 exec srun "$@"

@@ -1,0 +1,249 @@
+"""Tests of the standalone molecular driver and independent operator-string oracle."""
+
+import numpy as np
+import pytest
+import torch
+
+from nqs_torch import HamiltonianDriver, local_energy
+
+
+def molecular_driver(n, irrep=None, *, labels=None):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
+    options = {"sector": {0: 2, 1: 0}} if irrep is None else {"target": driver.Q(2, 0, irrep)}
+    driver.initialize_system(n, orb_sym=labels, **options)
+    return driver
+
+
+def dsl_molecule(driver, h1, g2, ecore):
+    """Build the original second-quantized sum for an independent small-system oracle."""
+    up = np.zeros((4, 4))
+    up[1, 0] = up[3, 2] = 1
+    down = np.zeros((4, 4))
+    down[2, 0], down[3, 1] = 1, -1
+    q = driver.Q
+    basis = [
+        [(q(), 1), (q(1, 1, g), 1), (q(1, -1, g), 1), (q(2, 0, 0), 1)] for g in driver._orb_sym
+    ]
+    ops = {"": np.eye(4), "c": up, "d": up.T, "C": down, "D": down.T}
+    driver.ghamil = driver.get_custom_hamiltonian(basis, [ops] * driver.n_sites)
+    builder = driver.expr_builder().add_const(ecore)
+    for create, annihilate in ("cd", "CD"):
+        builder.add_sum_term(create + annihilate, h1, cutoff=0)
+        for other_c, other_a in ("cd", "CD"):
+            builder.add_sum_term(
+                create + other_c + other_a + annihilate,
+                g2,
+                cutoff=0,
+                perm=(0, 2, 3, 1),
+                factor=0.5,
+            )
+    return driver.get_hamiltonian(builder.finalize())
+
+
+def data():
+    rng = np.random.default_rng(381)
+    labels = np.array([0, 1, 1])
+    h = rng.normal(size=(3, 3))
+    h = (h + h.T) * (labels[:, None] == labels)
+    p, q = np.tril_indices(3)
+    gamma = labels[p] ^ labels[q]
+    g = rng.normal(size=(len(p), len(p)))
+    g = (g + g.T) * (gamma[:, None] == gamma)
+    pair = np.zeros((3, 3), dtype=int)
+    pair[p, q] = pair[q, p] = np.arange(len(p))
+    full = g[pair[:, :, None, None], pair[None, None, :, :]]
+    return labels, h, full, g, g[np.tril_indices(len(p))]
+
+
+def test_qc_packing_point_group_and_constant():
+    labels, h1, full, s4, s8 = data()
+    dimensions = []
+    for target in (None, 0, 1):
+        driver = molecular_driver(3, target, labels=labels)
+        reference = dsl_molecule(driver, h1, full, 0.25).to_scipy_csr().toarray()
+        h = driver.get_qc_hamiltonian(h1e=h1, g2e=s8, ecore=0.25)
+        dimensions.append(h.index.dimension)
+        np.testing.assert_allclose(h.to_scipy_csr().toarray(), reference, atol=1e-12, rtol=0)
+        for packed in (full, s4):
+            shifted = driver.get_qc_hamiltonian(h1e=h1, g2e=packed, ecore=0)
+            np.testing.assert_allclose(
+                shifted.to_scipy_csr().toarray() + 0.25 * np.eye(h.index.dimension),
+                reference,
+                atol=1e-12,
+                rtol=0,
+            )
+        v = np.arange(h.index.dimension) + 1j
+        np.testing.assert_allclose(h.as_linear_operator() @ v, reference @ v, atol=1e-12, rtol=0)
+        expected = np.linalg.eigvalsh(reference)[0]
+        ground = h.diagonalize(k=1, representation="csr")
+        assert ground.eigenvalues.item() == pytest.approx(expected)
+        assert h.diagonalize(k=1, representation="matrix_free").eigenvalues.item() == pytest.approx(
+            expected
+        )
+        x = h.index.unrank(torch.arange(h.index.dimension))
+
+        if target is not None:
+            amplitude = ground.eigenvectors[:, 0].to(torch.complex128)
+            assert amplitude.ne(0).all()
+
+            def eigenstate(s):
+                return amplitude[h.index.rank(s)].log()
+
+            for execution in ("torch", "auto"):
+                actual = local_energy(h, eigenstate, x, execution=execution, chunk_size=2)
+                torch.testing.assert_close(
+                    actual,
+                    ground.eigenvalues.to(actual.dtype).expand_as(actual),
+                    atol=1e-10,
+                    rtol=1e-9,
+                )
+
+        def model(s):
+            return s.to(torch.float64) @ s.new_tensor([0.1, -0.2, 0.3], dtype=torch.float64)
+
+        logpsi = model(x)
+        expected = (reference @ logpsi.exp().numpy()) / logpsi.exp().numpy()
+        np.testing.assert_allclose(local_energy(h, model, x), expected, atol=1e-12, rtol=0)
+
+        for angle in (torch.pi, 0.7):
+
+            def complex_model(s):
+                phase = ((s[:, 0] + s[:, 1]) % 2).to(torch.float64) * angle
+                return torch.complex(model(s), phase)
+
+            psi = complex_model(x).exp().numpy()
+            np.testing.assert_allclose(
+                local_energy(h, complex_model, x), (reference @ psi) / psi, atol=1e-12, rtol=0
+            )
+        torch.testing.assert_close(
+            local_energy(h, model, x) - local_energy(shifted, model, x),
+            torch.full_like(logpsi, 0.25),
+        )
+    assert dimensions == [9, 5, 4]
+
+
+def test_qc_reorders_orbitals_and_fermion_phase():
+    labels, h1, full, _, _ = data()
+    h = molecular_driver(3, labels=labels).get_qc_hamiltonian(h1e=h1, g2e=full)
+    perm = np.array([2, 0, 1])
+    reversed_h = molecular_driver(3, labels=labels[perm]).get_qc_hamiltonian(
+        h1e=h1[np.ix_(perm, perm)], g2e=full[np.ix_(perm, perm, perm, perm)]
+    )
+    x = h.index.unrank(torch.arange(h.index.dimension))
+    new_id = reversed_h.index.rank(x[:, perm]).numpy()
+    # One spatial swap moves both of its spin modes past the two modes of each prior orbital.
+    phase = (
+        1
+        - 2
+        * (x[:, 2] % 3 != 0).numpy()
+        * (((x[:, 0] % 3 != 0).long() + (x[:, 1] % 3 != 0).long()) % 2).numpy()
+    )
+    matrix = reversed_h.to_scipy_csr().toarray()[np.ix_(new_id, new_id)]
+    np.testing.assert_allclose(
+        phase[:, None] * matrix * phase, h.to_scipy_csr().toarray(), atol=1e-12
+    )
+
+
+def test_qc_integral_and_sector_validation():
+    labels, h1, _, s4, s8 = data()
+    with pytest.raises(ValueError, match="orb_sym"):
+        molecular_driver(3).get_qc_hamiltonian(h1e=h1, g2e=s8)
+    driver = molecular_driver(3, labels=labels)
+    with pytest.raises(ValueError, match="s1"):
+        driver.get_qc_hamiltonian(h1e=h1, g2e=np.zeros(6))
+    changed = h1.copy()
+    changed[0, 2] = changed[2, 0] = 0.01
+    with pytest.raises(ValueError, match="PG-forbidden"):
+        driver.get_qc_hamiltonian(h1e=changed, g2e=s8)
+    changed[0, 2], changed[2, 0] = 1.2e-12, 0.4e-12
+    with pytest.raises(ValueError, match="PG-forbidden"):
+        driver.get_qc_hamiltonian(h1e=changed, g2e=s8)
+    s4[0, 1] += 0.01
+    with pytest.raises(ValueError, match="permutation"):
+        driver.get_qc_hamiltonian(h1e=h1, g2e=s4)
+    for bad in ([0, 1], [0, 1, 8], [0, 1.0, 1]):
+        with pytest.raises(ValueError, match="orb_sym"):
+            molecular_driver(3, labels=bad)
+
+
+@pytest.mark.gpu
+def test_qc_cuda_rows_and_local_energy():
+    from nqs_torch.hamiltonian._packed import unpack
+
+    for dtype, sites in ((torch.int32, 16), (torch.int64, 32)):
+        words = torch.tensor([torch.iinfo(dtype).min, 0, -1, 0, 1, 0], dtype=dtype, device="cuda")
+        for sample in (words[::2], words[:0]):
+            torch.testing.assert_close(
+                unpack(sample, sites, 2).cpu(), unpack(sample.cpu(), sites, 2)
+            )
+
+    labels, h1, _, _, s8 = data()
+    h = molecular_driver(3, 1, labels=labels).get_qc_hamiltonian(
+        h1e=h1, g2e=s8, ecore=23.572439395527272
+    )
+    x = h.index.unrank(torch.tensor([0, 3, 0, 2]))
+
+    def model(states):
+        return (states * states.new_tensor([2, -3, 1])).sum(1).to(torch.float64) * (0.1 + 0.12j)
+
+    cpu = h.connections(x)
+    gpu = h.connections(x.cuda())
+    for expected, actual in zip(cpu, gpu):
+        torch.testing.assert_close(actual.cpu(), expected, atol=1e-12, rtol=0)
+    torch.testing.assert_close(local_energy(h, model, x.cuda()).cpu(), local_energy(h, model, x))
+    with pytest.raises(ValueError, match="out-of-range"):
+        h.connections(torch.tensor([[4, 0, 0]], device="cuda"))
+    with pytest.raises(ValueError, match="outside the selected"):
+        h.connections(torch.tensor([[3, 0, 0]], device="cuda"))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+@pytest.mark.parametrize("sites", [32, 33])
+def test_qc_wide_word(device, sites):
+    labels, h1, _, s4, _ = data()
+    active = np.array([0, 16, sites - 1])
+    pg = np.zeros(sites, dtype=int)
+    pg[active] = labels
+    h1e = np.zeros((sites, sites))
+    h1e[np.ix_(active, active)] = h1
+    p, q = np.tril_indices(3)
+    pair = active[p] * (active[p] + 1) // 2 + active[q]
+    pairs = sites * (sites + 1) // 2
+    g2e = np.zeros((pairs, pairs))
+    g2e[np.ix_(pair, pair)] = s4
+    h = molecular_driver(sites, 1, labels=pg).get_qc_hamiltonian(h1e=h1e, g2e=g2e, ecore=0.125)
+    x = torch.zeros((3, sites), device=device, dtype=torch.int64)
+    x[:, 0], x[:, -1], x[1, 16] = x.new_tensor([1, 2, 1]), x.new_tensor([2, 0, 2]), 1
+
+    packed = h._packed_rows(x, "auto")
+    if device == "cuda" and sites == 32:
+        codes, _, _ = packed
+        assert codes.dtype == torch.int64 and torch.equal(codes < 0, x[:, -1] == 2)
+    else:
+        assert packed is None
+    expected, actual = h.connections(x, execution="torch"), h.connections(x)
+    torch.testing.assert_close(actual.diagonal, expected.diagonal, atol=1e-12, rtol=0)
+    torch.testing.assert_close(actual.row_offsets, expected.row_offsets)
+    for row in range(len(x)):
+        sections = []
+        for rows in (expected, actual):
+            start, end = rows.row_offsets[row : row + 2].tolist()
+            order = torch.argsort(h.index.rank(rows.states[start:end]))
+            sections.append((rows.states[start:end][order], rows.values[start:end][order]))
+        torch.testing.assert_close(sections[0], sections[1], atol=1e-12, rtol=0)
+
+    def compact_model(states):
+        return (
+            states.to(torch.float64)
+            @ states.new_tensor([0.1, 0.25, -0.4], dtype=torch.float64)
+            * (1 + 0.3j)
+        )
+
+    small = molecular_driver(3, 1, labels=labels).get_qc_hamiltonian(h1e=h1, g2e=s4, ecore=0.125)
+    torch.testing.assert_close(
+        local_energy(h, lambda s: compact_model(s[:, active]), x, chunk_size=2),
+        local_energy(small, compact_model, x[:, active], chunk_size=2, execution="torch"),
+        atol=1e-12,
+        rtol=0,
+    )

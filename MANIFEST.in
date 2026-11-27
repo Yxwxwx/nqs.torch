@@ -1,0 +1,2 @@
+recursive-include csrc *.cpp *.cu *.h
+prune csrc/benchmarks

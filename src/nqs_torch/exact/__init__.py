@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
 
-from nqs_torch._backend import available_memory, is_nvidia, resolve_device, use_nvidia_triton
+from nqs_torch._backend import available_memory, resolve_device
+from nqs_torch._dispatch import use_nvidia_csr, validate_execution
 
 from ._block import solve_block
 from ._operator import (
@@ -206,8 +207,8 @@ def diagonalize(
         raise ValueError(f"k={k} must be in [1, D={d}]")
     dtype = h.dtype
     device = resolve_device(device, dtype)
-    use_nvidia_triton(device, execution)
-    nvidia_tuning = execution == "auto" and is_nvidia(device)
+    validate_execution(execution)
+    nvidia_tuning = use_nvidia_csr(device, execution)
     on_cpu = device.type == "cpu"
     budget = available_memory(device, budget)
     maxiter = index(maxiter) if maxiter is not None else (10 * d if on_cpu else 300)
@@ -311,7 +312,7 @@ def diagonalize(
                 h, chunk, device=device, index_budget=available, execution=execution
             )
 
-        if h._plan.row_capacity == 0 and representation != "dense":
+        if h._definition is not None and h._plan.row_capacity == 0 and representation != "dense":
             e = torch.full((k,), np.real(h._plan.constant), dtype=torch.float64, device=device)
             u = torch.zeros((d, k), dtype=dtype, device=device)
             u.diagonal().fill_(1)

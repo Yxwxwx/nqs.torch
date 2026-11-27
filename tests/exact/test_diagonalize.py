@@ -77,7 +77,7 @@ def test_cuda_sparse_hermitian(complex_case):
 
 @pytest.mark.gpu
 def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
-    from nqs_torch.exact import _binary_cuda
+    from nqs_torch._kernels.triton.exact import binary
 
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("AbelianPG", "Z3", "U1")
@@ -99,7 +99,7 @@ def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
     def forbidden(*args):
         pytest.fail("portable execution invoked a NVIDIA-specific kernel")
 
-    monkeypatch.setattr(_binary_cuda, "cuda_apply", forbidden)
+    monkeypatch.setattr(binary, "make_apply", forbidden)
     roots = h.diagonalize(k=2, representation="matrix_free", execution="torch", device="cuda")
     assert roots.eigenvectors.device.type == "cuda"
     torch.testing.assert_close(roots.eigenvalues.cpu(), oracle, rtol=0, atol=1e-10)
@@ -147,13 +147,24 @@ def test_boundaries_and_memory_budget():
         h.diagonalize(device="meta")
 
 
-def test_rocm_device_name_does_not_select_nvidia_kernels(monkeypatch):
-    from nqs_torch._backend import use_nvidia_triton
+def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
+    from nqs_torch import _dispatch
 
+    device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "12.6")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(_dispatch, "has_triton", lambda: False)
+    assert not _dispatch.use_nvidia_triton(device)
+    assert _dispatch.use_nvidia_csr(device, "auto")
+    monkeypatch.setattr(_dispatch, "has_triton", lambda: True)
+    assert _dispatch.use_nvidia_triton(device)
+    assert not _dispatch.use_nvidia_triton(device, "torch")
+    with pytest.raises(ValueError, match="execution"):
+        _dispatch.use_nvidia_triton(device, "cuda")
+
     monkeypatch.setattr(torch.version, "hip", "7.0")
-    assert not use_nvidia_triton(torch.device("cuda:0"))
-    assert not use_nvidia_triton(torch.device("xla:0"))
+    assert not _dispatch.use_nvidia_triton(device)
+    assert not _dispatch.use_nvidia_triton(torch.device("xla:0"))
 
 
 def test_cholesky_qr2_preserves_rank_deficient_complex_block():

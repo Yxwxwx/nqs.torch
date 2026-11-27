@@ -4,64 +4,8 @@ from collections import defaultdict
 
 import numpy as np
 import torch
-import triton
-import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
-from ._rows import Connections
-
-
-@triton.jit
-def _pack(x, codes, offsets, batch, sites: tl.constexpr, slots: tl.constexpr, local: tl.constexpr):
-    modes: tl.constexpr = sites if local else 2 * sites
-    rows = tl.program_id(0) * 32 + tl.arange(0, 32)
-    mode = tl.arange(0, triton.next_power_of_2(modes))
-    occ = tl.load(
-        x + rows[:, None] * modes + mode[None, :],
-        (rows[:, None] < batch) & (mode[None, :] < modes),
-        0,
-    ).to(tl.uint32)
-    code = tl.sum(occ << (mode[None, :] * (2 if local else 1)), 1)
-    tl.store(codes + rows, code, rows < batch)
-    tl.store(offsets + rows, rows.to(tl.int64) * slots, rows <= batch)
-
-
-@triton.jit
-def _rows(
-    codes,
-    flips,
-    interior,
-    hopping,
-    out,
-    values,
-    batch,
-    modes: tl.constexpr,
-    slots: tl.constexpr,
-    dense: tl.constexpr,
-    block: tl.constexpr,
-):
-    # Flat row-slot tiles avoid padding a 65-slot row to 128 slots.
-    idx = tl.program_id(0) * block + tl.arange(0, block)
-    active = idx < batch * slots
-    row, slot = idx // slots, idx % slots
-    code = tl.load(codes + row, active, 0).to(tl.uint32)
-    flip = tl.load(flips + slot).to(tl.uint32)
-    between = tl.load(interior + slot).to(tl.uint32)
-    hop = tl.load(hopping + slot)
-    legal = (libdevice.popc((code & flip).to(tl.int32)) == 1) & (hop != 0)
-    parity = libdevice.popc((code & between).to(tl.int32)) & 1
-    both = libdevice.popc((code & (code >> 1) & 0x55555555).to(tl.int32))
-    diagonal = both.to(tl.float64) * tl.load(hopping + slots) + tl.load(hopping + slots + 1)
-    v = tl.where(slot == 0, diagonal, tl.where(legal, tl.where(parity == 0, hop, -hop), 0.0))
-    ket = code ^ tl.where(legal, flip, 0)
-    tl.store(values + idx, v, active)
-    if dense:
-        bit = tl.arange(0, triton.next_power_of_2(modes))
-        out_ids = idx[:, None] * modes + bit[None, :]
-        occ = (ket[:, None] >> bit[None, :]) & 1
-        tl.store(out + out_ids, occ, active[:, None] & (bit[None, :] < modes))
-    else:
-        tl.store(out + idx, ket, active)
+from ._packed import PaddedConnections, compact_cpu, compact_torch, pack_cpu
 
 
 def lower_hubbard(h):
@@ -128,7 +72,7 @@ class HubbardRows:
         )
         self._device_tables = {}
 
-    def padded(self, x, *, dense):
+    def padded(self, x, *, dense, with_codes=False):
         """Use one diagonal slot and two spin slots per edge, padding with bra states/zero weights."""
         n, device = len(x), x.device
         slots, modes = self.slots, 2 * self.sites
@@ -141,39 +85,44 @@ class HubbardRows:
             device=device,
         )
         v = torch.empty(total, dtype=torch.float64, device=device)
-        if not n:
-            return y, v, torch.zeros(1, dtype=torch.int64, device=device)
-        offsets = torch.empty(n + 1, dtype=torch.int64, device=device)
+        offsets = torch.zeros(n + 1, dtype=torch.int64, device=device)
         code = torch.empty(n, dtype=torch.int32, device=device)
+        result = y, v, offsets
+        if with_codes:
+            result += (code,)
+        if not n:
+            return result
+        from .._kernels.triton.hamiltonian.hubbard import launch
+
         if device not in self._device_tables:
             self._device_tables[device] = tuple(
                 torch.as_tensor(t, device=device) for t in self._tables
             )
-        x = x.contiguous()
-        _pack[(triton.cdiv(n + 1, 32),)](x, code, offsets, n, self.sites, slots, not dense)
-        block = 128
-        _rows[(triton.cdiv(total, block),)](
-            code,
-            *self._device_tables[device],
-            y,
-            v,
-            n,
-            modes,
-            slots,
-            dense,
-            block,
+        launch(x, code, offsets, y, v, self._device_tables[device], n, self.sites, slots, dense)
+        return result
+
+    def packed(self, x, nvidia, *, padded=False):
+        if nvidia:
+            keys, v, _, codes = self.padded(x, dense=False, with_codes=True)
+            keys, v = keys.reshape(len(x), self.slots), v.reshape(len(x), self.slots)
+            if padded:
+                return codes, PaddedConnections(
+                    v[:, 0].contiguous(), keys[:, 1:].reshape(-1), v[:, 1:].contiguous()
+                )
+            return codes, compact_torch(v[:, 0].contiguous(), keys[:, 1:], v[:, 1:])
+        if x.device.type != "cpu" or not hasattr(np, "bitwise_count"):
+            return None
+        flip, interior, hopping = self._tables
+        flip, interior = flip[1:].view(np.uint32), interior[1:].view(np.uint32)
+        code = pack_cpu(x, 2)
+        word = code[:, None]
+        legal = np.bitwise_count(word & flip) == 1
+        odd = (np.bitwise_count(word & interior) & 1) != 0
+        w = np.where(legal, np.where(odd, -hopping[1 : self.slots], hopping[1 : self.slots]), 0)
+        both = np.bitwise_count(code & (code >> np.uint32(1)) & np.uint32(0x55555555))
+        return torch.from_numpy(code.view(np.int32)), compact_cpu(
+            both * self.interaction + self.constant, word ^ flip, w
         )
-        return y, v, offsets
 
     def compact(self, x):
-        codes, values, _ = self.padded(x, dense=False)
-        values = values.reshape(len(x), self.slots)
-        diagonal = values[:, 0].contiguous()
-        ids = torch.nonzero(values[:, 1:] != 0)
-        rows, hops = ids.unbind(1)
-        codes = codes[rows * self.slots + hops + 1]
-        shifts = 2 * torch.arange(self.sites, device=x.device)
-        states = (codes.to(torch.int64)[:, None] >> shifts) & 3
-        counts = x.new_zeros(len(x) + 1)
-        counts.index_add_(0, rows + 1, torch.ones_like(rows))
-        return Connections(diagonal, counts.cumsum(0), states, values[rows, hops + 1])
+        return self.packed(x, True)[1].unpack(self.sites, 2)

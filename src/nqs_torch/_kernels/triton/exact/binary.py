@@ -75,23 +75,23 @@ def _apply_exchange(
         tl.store(output + idx, out_r, valid)
 
 
-def cuda_apply(plan, device):
+def make_apply(codes, ranks, diagonal, exchange, constant, dtype, device):
     """Upload sector words, ranks and O(local terms) lookup tables once."""
-    codes = torch.as_tensor(plan.codes.astype(np.int32), device=device)
-    ranks = torch.as_tensor(plan.rank, device=device)
+    codes = torch.as_tensor(codes.astype(np.int32), device=device)
+    ranks = torch.as_tensor(ranks, device=device)
 
     def tables(entries):
         shifts = np.asarray(
             [key if len(key) == 2 else (key[0], -1) for key in entries], dtype=np.int32
         )
-        values = np.asarray(list(entries.values()), dtype=plan.dtype).view(np.float64)
+        values = np.asarray(list(entries.values()), dtype=dtype).view(np.float64)
         return torch.as_tensor(shifts, device=device), torch.as_tensor(values, device=device)
 
-    diagonal = tables(plan.diagonal)
-    exchange = tables(plan.exchanges)
-    c = complex(plan.constant)
+    diagonal = tables(diagonal)
+    exchange = tables(exchange)
+    c = complex(constant)
     constant = torch.tensor([c.real, c.imag], dtype=torch.float64, device=device)
-    nd, ne = len(plan.diagonal), len(plan.exchanges)
+    nd, ne = diagonal[0].shape[0], exchange[0].shape[0]
 
     def matmat(v):
         x = v.contiguous()

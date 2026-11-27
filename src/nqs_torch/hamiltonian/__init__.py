@@ -6,7 +6,7 @@ from numbers import Integral
 import numpy as np
 import torch
 
-from nqs_torch._backend import use_nvidia_triton
+from nqs_torch._dispatch import use_nvidia_triton
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
 from ._rows import Connections, LocalDefinition, RowPlan
@@ -22,18 +22,20 @@ class HamiltonianDriver:
         self.n_sites = None
         self.ghamil = None
         self._charge_axes = _LEGACY_AXES
+        self._orb_sym = None
 
     def set_symmetry_groups(self, *groups):
         """Set the ordered Abelian groups using Block2's SAny group names."""
         self._charge_axes = _charge_axes(groups)
         self.n_sites = None
         self.ghamil = None
+        self._orb_sym = None
 
     def Q(self, *values):
         """Build a charge label for this driver's groups, defaulting to their identity."""
         return Q._from_axes(self._charge_axes, values)
 
-    def initialize_system(self, n_sites, target=None, *, sector=None):
+    def initialize_system(self, n_sites, target=None, *, sector=None, orb_sym=None):
         """Select a full Q target, a subset by zero-based position, or the full space."""
         if not isinstance(n_sites, Integral) or isinstance(n_sites, bool) or n_sites < 1:
             raise ValueError("n_sites must be a positive integer")
@@ -64,9 +66,61 @@ class HamiltonianDriver:
                     selected[int(axis)] = self._charge_axes[axis].normalize(value)
                 except TypeError as error:
                     raise ValueError(f"invalid target {value!r} for charge {key!r}") from error
+        if orb_sym is not None:
+            orb_sym = tuple(orb_sym)
+            if len(orb_sym) != n_sites or any(
+                not isinstance(g, Integral) or isinstance(g, (bool, np.bool_)) or not 0 <= g <= 7
+                for g in orb_sym
+            ):
+                raise ValueError("orb_sym must contain one normalized XOR irrep (0..7) per orbital")
+            if not any(a.group == "AbelianPG" for a in self._charge_axes) and any(orb_sym):
+                raise ValueError("nonzero orbital irreps require an AbelianPG axis")
+            orb_sym = tuple(map(int, orb_sym))
         self.n_sites = int(n_sites)
         self._sector = selected
+        self._orb_sym = orb_sym
         self.ghamil = None
+
+    def get_qc_hamiltonian(self, *, h1e, g2e, ecore=0.0, iprint=0):
+        """Build a real molecular Hamiltonian from chemist s1, s4 or s8 ERIs."""
+        from ._qc import MolecularRows
+
+        self._initialized()
+        groups = tuple(a.group for a in self._charge_axes)
+        pg = groups == ("U1Fermi", "U1", "AbelianPG")
+        if not pg and groups != ("U1Fermi", "U1"):
+            raise ValueError("QC requires U1Fermi, U1, and optionally AbelianPG in this order")
+        if pg and self._orb_sym is None:
+            raise ValueError("QC with AbelianPG requires orb_sym, including explicit zeros for C1")
+        if pg and not 0 <= self._sector.get(2, 0) <= 7:
+            raise ValueError("the normalized target irrep must be in 0..7")
+        ne, ms2 = self._sector.get(0), self._sector.get(1)
+        if ne is not None and not 0 <= ne <= 2 * self.n_sites:
+            raise ValueError("electron number is outside the orbital space")
+        if ms2 is not None and (
+            abs(ms2) > self.n_sites
+            or (ne is not None and ((ne - ms2) % 2 or abs(ms2) > min(ne, 2 * self.n_sites - ne)))
+        ):
+            raise ValueError("spin projection is incompatible with the electron and orbital counts")
+        irreps = self._orb_sym if pg else (0,) * self.n_sites
+        charges = tuple(
+            tuple(
+                self.Q(n, s, *([g if n == 1 else 0] if pg else []))
+                for n, s in ((0, 0), (1, 1), (1, -1), (2, 0))
+            )
+            for g in irreps
+        )
+        space = Space(charges, self._sector, self._charge_axes)
+        plan = MolecularRows(h1e, g2e, ecore, irreps, ne, ms2)
+        if iprint:
+            print(
+                f"QC: {self.n_sites} orbitals, sector {self._sector}, "
+                f"{plan.n_singles} single and {plan.n_doubles} double templates, "
+                f"ecore={plan.constant:.16g} Eh, "
+                f"discarded {plan.forbidden_count} PG-forbidden integrals "
+                f"(max {plan.forbidden_max:.3g} Eh)"
+            )
+        return Hamiltonian(None, None, space, plan=plan)
 
     def _initialized(self):
         if self.n_sites is None:
@@ -175,11 +229,11 @@ class HamiltonianDriver:
 class Hamiltonian:
     """Compiled Abelian operator providing local queries and optional full-sector ED."""
 
-    def __init__(self, definition, expression, space):
+    def __init__(self, definition, expression, space, *, plan=None):
         self.space = space
         self._definition = definition
         self._expression = expression
-        self._plan = RowPlan(definition, expression, space)
+        self._plan = RowPlan(definition, expression, space) if plan is None else plan
         if self._plan.possible_leak is not None:
             dimension = self.index.dimension
             # shortcut: exact fallback is small-sector only; decompose larger models by charge delta.
@@ -216,16 +270,40 @@ class Hamiltonian:
         [B+1], states [M,L], and values [M]. No global indexing is used.
         Pass execution="torch" to use the generic tensor path on any device.
         """
-        x = self.space.check(x)
-        if use_nvidia_triton(x.device, execution) and self._hubbard is not None:
-            return self._hubbard.compact(x)
-        return self._plan.rows(x)
+        return self._rows_checked(self.space.check(x, execution=execution), execution)
+
+    def _rows_checked(self, x, execution="auto"):
+        packed = self._packed_rows(x, execution)
+        if packed is None:
+            return self._plan.rows(x)
+        _, rows, bits = packed
+        return rows.unpack(x.shape[1], bits)
+
+    def _packed_rows(self, x, execution, *, padded=False):
+        nvidia = use_nvidia_triton(x.device, execution)
+        if execution != "auto" or (not nvidia and x.device.type != "cpu"):
+            return None
+        if self._definition is None:
+            result, bits = self._plan.packed(x, nvidia, padded=padded), 2
+        elif self._hubbard is not None:
+            result, bits = self._hubbard.packed(x, nvidia, padded=padded), 2
+        elif self._exchange is not None:
+            result, bits = self._exchange.packed(x, nvidia, padded=padded), 1
+        else:
+            return None
+        return (*result, bits) if result is not None else None
 
     @cached_property
     def _hubbard(self):
         from ._hubbard import lower_hubbard
 
-        return lower_hubbard(self)
+        return lower_hubbard(self) if self._definition is not None else None
+
+    @cached_property
+    def _exchange(self):
+        from ._exchange import lower_exchange
+
+        return lower_exchange(self)
 
     def padded_fermion_connections(self, occupations, *, validate=True):
         """CUDA rows for supported Hubbard models, in the padded interleaved 0/1 uint8 format.
@@ -254,10 +332,12 @@ class Hamiltonian:
         return self._hubbard.padded(occupations, dense=True)
 
     def reference_connections(self, x):
-        """Slow independent CPU oracle evaluating the original product factor by factor."""
+        """Use the factor-by-factor CPU oracle for custom H, or portable tensor QC rows."""
         x = self.space.check(x)
         if x.device.type != "cpu":
             raise ValueError("reference_connections requires CPU input")
+        if self._definition is None:
+            return self._plan.rows(x)
         diagonal, offsets, states, values = [], [0], [], []
 
         def coefficient(value):

@@ -1,0 +1,84 @@
+"""One-word configuration rows, with the lowest bits assigned to the first site."""
+
+from typing import NamedTuple
+
+import numpy as np
+import torch
+
+from .._dispatch import use_nvidia_triton
+from ._rows import Connections
+
+
+class PackedConnections(NamedTuple):
+    diagonal: torch.Tensor
+    row_offsets: torch.Tensor
+    states: torch.Tensor
+    values: torch.Tensor
+
+    def unpack(self, sites, bits):
+        return Connections(
+            self.diagonal, self.row_offsets, unpack(self.states, sites, bits), self.values
+        )
+
+
+class PaddedConnections(NamedTuple):
+    """Fixed-width CUDA rows. Invalid lanes hold their bra code and weight zero."""
+
+    diagonal: torch.Tensor
+    states: torch.Tensor
+    values: torch.Tensor
+
+    @property
+    def row_offsets(self):
+        return None
+
+
+def pack_cpu(x, bits):
+    a = x.numpy().astype(np.uint32, copy=False)
+    shifts = bits * np.arange(a.shape[1], dtype=np.uint32)
+    return np.bitwise_or.reduce(a << shifts, axis=1)
+
+
+def unpack(codes, sites, bits):
+    width = (1 << bits) - 1
+    if codes.device.type == "cpu":
+        word = np.uint32 if codes.dtype == torch.int32 else np.uint64
+        values = codes.numpy().view(word)
+        shifts = bits * np.arange(sites, dtype=word)
+        return torch.from_numpy(((values[:, None] >> shifts) & width).astype(np.int64))
+    if (
+        codes.ndim == 1
+        and codes.dtype in (torch.int32, torch.int64)
+        and bits in (1, 2)
+        and 0 < bits * sites <= 8 * codes.element_size()
+        and use_nvidia_triton(codes.device)
+    ):
+        from .._kernels.triton.hamiltonian.packed import unpack_cuda
+
+        return unpack_cuda(codes, sites, bits)
+    shifts = bits * torch.arange(sites, device=codes.device, dtype=codes.dtype)
+    return ((codes[:, None] >> shifts) & width).to(torch.int64)
+
+
+def compact_cpu(diagonal, codes, values):
+    """Diagonals are separate, and each nonzero off-diagonal slot is already unique."""
+    active = values != 0
+    offsets = np.empty(len(values) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(active.sum(1), out=offsets[1:])
+    return PackedConnections(
+        torch.from_numpy(diagonal),
+        torch.from_numpy(offsets),
+        torch.from_numpy(codes[active].view(np.int32)),
+        torch.from_numpy(values[active]),
+    )
+
+
+def compact_torch(diagonal, codes, values):
+    """Compact the nonzero slots once, keeping the destination codes packed."""
+    batch, slots = values.shape
+    values = values.contiguous().view(-1)
+    index = values.nonzero().flatten()
+    borders = torch.arange(batch + 1, device=values.device, dtype=torch.int64) * slots
+    offsets = torch.searchsorted(index, borders)
+    return PackedConnections(diagonal, offsets, codes.reshape(-1)[index], values[index])

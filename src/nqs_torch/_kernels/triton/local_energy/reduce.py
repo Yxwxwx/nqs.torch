@@ -1,0 +1,200 @@
+"""Fused FP64 weighted log-ratio and segmented reduction for real Hamiltonian rows."""
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def _invalid(magnitude, phase):
+    return (
+        (magnitude != magnitude)
+        | (magnitude == float("inf"))
+        | ((magnitude != -float("inf")) & ((phase != phase) | (tl.abs(phase) == float("inf"))))
+    )
+
+
+@triton.jit
+def _local(
+    diag,
+    offsets,
+    val,
+    log,
+    inverse,
+    output,
+    status,
+    batch,
+    padded: tl.constexpr,
+    slots: tl.constexpr,
+    complex_log: tl.constexpr,
+    mapped: tl.constexpr,
+    R: tl.constexpr,
+    TILES: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if padded:
+        start = row * slots
+        end = start + slots
+    else:
+        start = tl.load(offsets + row)
+        end = tl.load(offsets + row + 1)
+    if TILES == 1:
+        slot = row
+    else:
+        tile = tl.program_id(1)
+        start += tile * R
+        slot = row * TILES + tile
+    i = start + tl.arange(0, R)
+    ref = tl.load(inverse + row) if mapped else row
+    j = tl.load(inverse + batch + i, i < end, 0) if mapped else batch + i
+    if complex_log:
+        x = tl.load(log + 2 * ref)
+        y = tl.load(log + 2 * j, i < end, -float("inf"))
+        center_phase = tl.load(log + 2 * ref + 1)
+        neighbor_phase = tl.load(log + 2 * j + 1, i < end, 0)
+        phase = tl.where(y == -float("inf"), 0.0, neighbor_phase - center_phase)
+    else:
+        x = tl.load(log + ref)
+        y = tl.load(log + j, i < end, -float("inf"))
+        center_phase = 0.0
+        neighbor_phase = 0.0
+    invalid = _invalid(x, center_phase) | (tl.sum(_invalid(y, neighbor_phase).to(tl.int32), 0) > 0)
+    tl.store(status + slot, tl.where(invalid, 2, tl.where(x == -float("inf"), 1, 0)))
+    # Diagnosed by the caller. Keep dummy rows finite until the error can be raised.
+    x = tl.where(x == -float("inf"), 0.0, x)
+    v = tl.load(val + i, i < end, 1.0)
+    direct = False
+    delta = y - x
+    active = (i < end) & (v != 0) & (y != -float("inf"))
+    if complex_log:
+        is_pi = tl.abs(phase) == tl.full((), 3.141592653589793, tl.float64)
+    if TILES == 1:
+        # The active terms and their full row sum stay inside FP64's exponent range.
+        bounded = (
+            (tl.abs(v) <= tl.full((), 2.0**256, tl.float64))
+            & (tl.abs(v) >= tl.full((), 2.0**-256, tl.float64))
+            & (tl.abs(delta) <= 256.0)
+        )
+        if complex_log:
+            bounded &= (phase == 0) | is_pi
+        direct = tl.sum((active & ~bounded).to(tl.int32), 0) == 0
+    if direct:
+        ratio = libdevice.exp(tl.where(active, delta, -float("inf")))
+        term = tl.where(active, v, 0.0) * ratio
+        if complex_log:
+            term = tl.where(is_pi, -term, term)
+        r = tl.sum(term, axis=0)
+        w = tl.full((), 0, tl.float64)
+        scale = tl.full((), 0, tl.float64)
+        maximum = scale
+    else:
+        magnitude = tl.where(v != 0, y - x + libdevice.log(tl.abs(v)), -float("inf"))
+        maximum = tl.max(magnitude, axis=0)
+        scale = tl.where(maximum == -float("inf"), 0.0, maximum)
+        z = libdevice.exp(magnitude - scale) * tl.where(v < 0, -1.0, 1.0)
+        w = tl.full((), 0, tl.float64)
+        if complex_log:
+            if tl.sum(((phase != 0) & ~is_pi).to(tl.int32), 0) != 0:
+                r = tl.sum(z * tl.where(is_pi, -1.0, libdevice.cos(phase)), axis=0)
+                w = tl.sum(z * tl.where(is_pi, 0.0, libdevice.sin(phase)), axis=0)
+            else:
+                r = tl.sum(tl.where(is_pi, -z, z), axis=0)
+        else:
+            r = tl.sum(z, axis=0)
+    if TILES > 1:
+        # An empty tile carries -inf so it cannot suppress subnormal row contributions.
+        tl.store(output + 3 * slot, maximum)
+        tl.store(output + 3 * slot + 1, r)
+        tl.store(output + 3 * slot + 2, w)
+    else:
+        if complex_log:
+            if direct:
+                imag = tl.full((), 0, tl.float64)
+            else:
+                imag = libdevice.copysign(libdevice.exp(scale + libdevice.log(tl.abs(w))), w)
+                imag = tl.where(w == 0, 0.0, imag)
+            tl.store(output + 2 * row + 1, imag)
+        if direct:
+            e = r
+        else:
+            e = libdevice.copysign(libdevice.exp(scale + libdevice.log(tl.abs(r))), r)
+        tl.store(output + row * (2 if complex_log else 1), tl.load(diag + row) + e)
+
+
+@triton.jit
+def _merge(
+    diag,
+    partial,
+    tile_status,
+    output,
+    status,
+    tiles: tl.constexpr,
+    complex_log: tl.constexpr,
+    R: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.arange(0, R)
+    slot = row * tiles + tile
+    maxima = tl.load(partial + 3 * slot, tile < tiles, -float("inf"))
+    scale = tl.max(maxima, axis=0)
+    scale = tl.where(scale == -float("inf"), 0.0, scale)
+    factors = libdevice.exp(maxima - scale)
+    r = tl.sum(factors * tl.load(partial + 3 * slot + 1, tile < tiles, 0), axis=0)
+    e = libdevice.copysign(libdevice.exp(scale + libdevice.log(tl.abs(r))), r)
+    tl.store(output + row * (2 if complex_log else 1), tl.load(diag + row) + e)
+    if complex_log:
+        w = tl.sum(factors * tl.load(partial + 3 * slot + 2, tile < tiles, 0), axis=0)
+        imag = libdevice.copysign(libdevice.exp(scale + libdevice.log(tl.abs(w))), w)
+        imag = tl.where(w == 0, 0.0, imag)
+        tl.store(output + 2 * row + 1, imag)
+    tl.store(status + row, tl.max(tl.load(tile_status + slot, tile < tiles, 0), axis=0))
+
+
+def reduce_rows(diagonal, offsets, values, logs, inverse, capacity):
+    """Reduce contiguous rows with one or more blocks per row and no atomic accumulation."""
+    b = len(diagonal)
+    output = torch.empty(b, dtype=logs.dtype, device=logs.device)
+    status = torch.empty(b, dtype=torch.uint8, device=logs.device)
+    complex_log = logs.is_complex()
+    flat = torch.view_as_real(logs) if complex_log else logs
+    destination = torch.view_as_real(output) if complex_log else output
+    slots = values.shape[1] if offsets is None else 0
+    block = triton.next_power_of_2(slots or capacity)
+    tiles = 1
+    partial, tile_status = destination, status
+    if block > 4096:
+        block = 512
+        tiles = triton.cdiv(slots or capacity, block)
+        partial = logs.real.new_empty((b, tiles, 3))
+        tile_status = status.new_empty((b, tiles))
+    _local[(b, tiles)](
+        diagonal,
+        offsets if offsets is not None else values,
+        values,
+        flat,
+        inverse if inverse is not None else values,
+        partial,
+        tile_status,
+        b,
+        offsets is None,
+        slots,
+        complex_log,
+        inverse is not None,
+        block,
+        tiles,
+        num_warps=4 if block <= 512 else 8,
+    )
+    if tiles > 1:
+        _merge[(b,)](
+            diagonal,
+            partial,
+            tile_status,
+            destination,
+            status,
+            tiles,
+            complex_log,
+            triton.next_power_of_2(tiles),
+            num_warps=1,
+        )
+    return output, status

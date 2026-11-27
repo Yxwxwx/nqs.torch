@@ -21,4 +21,6 @@ result = H.diagonalize(k=3, device=x.device, representation="matrix_free", execu
 
 `execution="auto"` 会为实测适用的 NVIDIA 模型和形状启用专用路径。`execution="torch"` 使用通用 PyTorch 张量路径和标准稀疏乘法，便于跨设备对拍。ED 保留 FP64/complex128 精度契约。其他设备需要由其 PyTorch 运行时提供相应精度、索引、归约和线性代数算子。
 
+算子派发策略由 `_dispatch.py` 管理，二态扇区的 Triton 矩阵应用实现在 `_kernels/triton/exact/`。
+
 仓库的 `uv.lock` 继续锁定集群的 CUDA 环境。发布 wheel 可安装到已有的兼容 PyTorch 环境，基础依赖不指定 CUDA build，Triton 随可选的 `nvidia` extra 提供。已验证纯 CPU wheel 环境与 4090 D；ROCm、TPU、昇腾和摩尔线程仍需在对应硬件上验收。ROCm 版 PyTorch 也使用 `cuda:0` 设备名，运行时用 HIP build 信息区分。 [PyTorch HIP 文档](https://docs.pytorch.org/docs/main/notes/hip.html)

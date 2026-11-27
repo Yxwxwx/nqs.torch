@@ -7,7 +7,7 @@ import torch
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import LinearOperator
 
-from nqs_torch._backend import use_nvidia_triton
+from nqs_torch._dispatch import use_column_spmv, use_nvidia_triton
 
 from ._binary import lower_binary
 
@@ -38,7 +38,8 @@ def _bytes_per_row(h, columns=1):
     """Conservative tensor scratch bound for expansion, coalescing, and multiplication."""
     sites = len(h.space.dims)
     slots = h._plan.row_capacity + 1
-    return 192 * sites * slots + 128 * slots * max(1, columns) + 256
+    extra_slots = getattr(h._plan, "slot_count", 0)
+    return 192 * sites * slots + 128 * slots * max(1, columns) + 96 * extra_slots + 256
 
 
 def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
@@ -60,7 +61,7 @@ def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
 def _general_blocks(h, chunk_size):
     basis = h.index
     for x in basis.iter_chunks(chunk_size):
-        diag, offsets, states, values = h._plan.rows(x)
+        diag, offsets, states, values = h._rows_checked(x)
         yield diag.numpy(), offsets.numpy(), basis._rank(states).numpy(), values.numpy()
 
 
@@ -79,7 +80,9 @@ def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
     binary = lower_binary(h, _numpy_dtype(h), available)
     if binary:
         blocks = binary.blocks(chunk_size)
-    elif 0 < d <= min(4096, chunk_size) and d * h._plan._total < 2**63:
+    elif (
+        h._definition is not None and 0 < d <= min(4096, chunk_size) and d * h._plan._total < 2**63
+    ):
         blocks = (h._plan.packed_cpu_rows(basis._unrank_numpy()),)
     else:
         blocks = _general_blocks(h, chunk_size)
@@ -119,15 +122,23 @@ def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto
         if device.type == "cpu":
             return lambda v: torch.from_numpy(binary.matmat(v.numpy(), chunk_size))
 
-        from ._binary_cuda import cuda_apply
+        from .._kernels.triton.exact.binary import make_apply
 
-        return cuda_apply(binary, device)
+        return make_apply(
+            binary.codes,
+            binary.rank,
+            binary.diagonal,
+            binary.exchanges,
+            binary.constant,
+            binary.dtype,
+            device,
+        )
 
     def apply(v):
         output = torch.empty_like(v, dtype=torch.promote_types(h.dtype, v.dtype))
         offset = 0
         for x in basis.iter_chunks(chunk_size, v.device):
-            diag, offsets, states, vals = h._plan.rows(x)
+            diag, offsets, states, vals = h._rows_checked(x, execution)
             stop = offset + len(x)
             target = basis._rank(states)
             counts = offsets.diff()
@@ -146,7 +157,7 @@ def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto
 def _device_csr_mm(sparse, v, *, tune=False):
     """Use vendor SpMV for skinny FP64 blocks on sufficiently large NVIDIA CSR."""
     width = v.shape[1]
-    if tune and v.dtype == torch.float64 and sparse.shape[0] >= 65536 and 1 <= width <= 6:
+    if use_column_spmv(tune, v.dtype, sparse.shape[0], width):
         if width == 1:
             return torch.mv(sparse, v[:, 0].contiguous())[:, None]
         return torch.stack([torch.mv(sparse, col.contiguous()) for col in v.unbind(1)], dim=1)
