@@ -1,0 +1,57 @@
+"""Event-based proposals for exact matrix rows and direct connection providers."""
+
+import torch
+
+from ..hamiltonian._proposal import (
+    RNG_STEPS,
+    ConnectionEvents,
+    categorical,
+    log_magnitude,
+    quantile_levels,
+)
+
+
+def row_events(connections, threshold, n_draws, generator):
+    """Sample only the weak elements of already coalesced bra rows."""
+    diagonal, offsets, states, values = connections
+    bra = torch.repeat_interleave(
+        torch.arange(len(diagonal), device=diagonal.device),
+        offsets.diff(),
+        output_size=len(values),
+    )
+    magnitude = log_magnitude(values)
+    strong = values.abs() >= threshold
+    weak = ~strong & (values != 0)
+    deterministic = ConnectionEvents(bra[strong], states[strong], values[strong])
+    weak_ids = weak.nonzero().flatten()
+    if not len(weak_ids):
+        return diagonal, deterministic, None
+    if not n_draws:
+        raise ValueError("n_draws must be positive when the proposal has a weak tail")
+    weak_rows = bra[weak_ids]
+    active, counts = torch.unique_consecutive(weak_rows, return_counts=True)
+    starts = counts.cumsum(0) - counts
+    out_rows, out_ids, log_probabilities = [], [], []
+    # Bucket by count so a single dense row cannot pad every other row to its length.
+    buckets = (counts.to(torch.float64).log2().floor().to(torch.int64)).tolist()
+    for bucket in sorted(set(buckets)):
+        group = [i for i, value in enumerate(buckets) if value == bucket]
+        group = counts.new_tensor(group)
+        length = counts[group]
+        width = min(2 ** (bucket + 1) - 1, len(weak_ids))
+        rank = torch.arange(width, device=bra.device)
+        valid = rank < length[:, None]
+        ids = (starts[group, None] + rank).clamp_max_(len(weak_ids) - 1)
+        logs = magnitude[weak_ids[ids]].masked_fill(~valid, -torch.inf)
+        mass = (logs - logs.amax(dim=1, keepdim=True)).exp()
+        cdf = quantile_levels(mass, valid)
+        u = torch.randint(RNG_STEPS, (len(group), n_draws), device=bra.device, generator=generator)
+        k, log_p = categorical(cdf, u)
+        out_rows.append(active[group, None].expand_as(k).flatten())
+        out_ids.append(weak_ids[ids.gather(1, k).flatten()])
+        log_probabilities.append(log_p.flatten())
+    selected = torch.cat(out_ids)
+    sampled = ConnectionEvents(
+        torch.cat(out_rows), states[selected], values[selected], torch.cat(log_probabilities)
+    )
+    return diagonal, deterministic, sampled

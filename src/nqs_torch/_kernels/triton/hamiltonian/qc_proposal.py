@@ -1,0 +1,348 @@
+"""Fixed-width state writes and ragged weak-target lookup for the RHF proposal."""
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+from .qc_occupations import _bit, _double_parity, _flip_mask, fill_singles, occupied_rows
+
+
+@triton.jit
+def _flip(
+    x,
+    row,
+    m0,
+    m1,
+    m2,
+    m3,
+    out,
+    events,
+    pitch: tl.constexpr,
+    stride: tl.constexpr,
+    sites: tl.constexpr,
+    doubles: tl.constexpr,
+    B: tl.constexpr,
+    S: tl.constexpr,
+):
+    event = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    site = tl.arange(0, S)
+    live = event < events
+    r = tl.load(row + event, live, 0)
+    m = tl.load(m0 + event, live, 0)
+    n = tl.load(m1 + event, live, 0)
+    flip = tl.where(site[None, :] == (m[:, None] >> 1), 1 << (m[:, None] & 1), 0)
+    flip ^= tl.where(site[None, :] == (n[:, None] >> 1), 1 << (n[:, None] & 1), 0)
+    if doubles:
+        a = tl.load(m2 + event, live, 0)
+        b = tl.load(m3 + event, live, 0)
+        flip ^= tl.where(site[None, :] == (a[:, None] >> 1), 1 << (a[:, None] & 1), 0)
+        flip ^= tl.where(site[None, :] == (b[:, None] >> 1), 1 << (b[:, None] & 1), 0)
+    valid = live[:, None] & (site[None, :] < sites)
+    values = tl.load(x + r[:, None] * pitch + site[None, :] * stride, valid, 0)
+    tl.store(out + event[:, None] * sites + site[None, :], values ^ flip, valid)
+
+
+def flip_states(x, rows, *modes):
+    """One write per site. Two flips on the same site compose by XOR."""
+    out = x.new_empty((len(rows), x.shape[1]))
+    if len(rows):
+        args = tuple(i.contiguous() for i in modes)
+        _flip[(triton.cdiv(len(rows), 8),)](
+            x,
+            rows.contiguous(),
+            *(args if len(args) == 4 else args * 2),
+            out,
+            len(rows),
+            *x.stride(),
+            x.shape[1],
+            len(modes) == 4,
+            8,
+            triton.next_power_of_2(x.shape[1]),
+        )
+    return out
+
+
+@triton.jit
+def _bucket(cdf, begin, end, level, live, steps: tl.constexpr):
+    lo, hi = begin, end - 1
+    for _ in range(steps):
+        mid = (lo + hi) // 2
+        below = tl.load(cdf + mid, live, 0) <= level
+        lo = tl.where(below, mid + 1, lo)
+        hi = tl.where(below, hi, mid)
+    previous = tl.load(cdf + lo - 1, live & (lo > begin), 0)
+    mass = tl.load(cdf + lo, live, 1) - previous
+    return begin + end - 1 - lo, mass
+
+
+@triton.jit
+def _lookup(
+    cdf,
+    start,
+    stop,
+    draw,
+    out,
+    log_p,
+    n,
+    steps: tl.constexpr,
+    log_levels: tl.constexpr,
+    B: tl.constexpr,
+):
+    index = tl.program_id(0) * B + tl.arange(0, B)
+    live = index < n
+    begin = tl.load(start + index, live, 0)
+    end = tl.load(stop + index, live, 1)
+    level = tl.load(draw + index, live, 0)
+    target, mass = _bucket(cdf, begin, end, level, live, steps)
+    tl.store(out + index, target, live)
+    tl.store(log_p + index, libdevice.log(mass.to(tl.float64)) - log_levels, live)
+
+
+def weak_targets(cdf, begin, end, levels, max_tail, rng_steps):
+    """Locate one quantized weak CDF bin per attempt and retain its unconditional mass."""
+    chosen = torch.empty_like(begin)
+    log_p = torch.empty_like(begin, dtype=torch.float64)
+    if len(begin):
+        _lookup[(triton.cdiv(len(begin), 128),)](
+            cdf,
+            begin,
+            end,
+            levels,
+            chosen,
+            log_p,
+            len(begin),
+            max_tail.bit_length(),
+            math.log(rng_steps),
+            128,
+        )
+    return chosen, log_p
+
+
+@triton.jit
+def _source(orb, pairs, row, source, valid, N: tl.constexpr, NA: tl.constexpr):
+    i = tl.load(pairs + 2 * source, valid, 0).to(tl.int32)
+    j = tl.load(pairs + 2 * source + 1, valid, 0).to(tl.int32)
+    data = orb + row * (2 * N)
+    i = tl.load(data + tl.where(i < NA, i, N + i - NA), valid, 0)
+    j = tl.load(data + tl.where(j < NA, j, N + j - NA), valid, 0)
+    lo, hi = tl.minimum(i, j), tl.maximum(i, j)
+    return lo, hi, hi * (hi - 1) // 2 + lo
+
+
+@triton.jit
+def _vacant(low, high, mode, WORD: tl.constexpr, WIDE: tl.constexpr):
+    if WIDE:
+        word = tl.where(mode < 64, low, high).to(WORD)
+        return (word & _bit(mode & 63, WORD)) == 0
+    return (low.to(WORD) & _bit(mode, WORD)) == 0
+
+
+@triton.jit
+def _layout(slot, HEAD: tl.constexpr, SCREEN: tl.constexpr, PAIRS: tl.constexpr):
+    head_end = HEAD * PAIRS
+    front_end = (HEAD + SCREEN) * PAIRS
+    front = slot >= head_end
+    bucket = slot >= front_end
+    k = tl.where(front, slot - head_end, slot)
+    pair = tl.where(front, k // max(SCREEN, 1), k // max(HEAD, 1))
+    source = tl.where(bucket, slot - front_end, pair)
+    rank = tl.where(front, k % max(SCREEN, 1), k % max(HEAD, 1))
+    return source, rank, front, bucket
+
+
+@triton.jit
+def _candidates(
+    codes,
+    orb,
+    pairs,
+    bounds,
+    masses,
+    targets,
+    integral,
+    values,
+    batch,
+    N: tl.constexpr,
+    NA: tl.constexpr,
+    SINGLE: tl.constexpr,
+    HEAD: tl.constexpr,
+    SCREEN: tl.constexpr,
+    PAIRS: tl.constexpr,
+    SLOTS: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0)
+    k = tl.program_id(1) * B + tl.arange(0, B)
+    valid = k < SLOTS - SINGLE
+    source, rank, front, bucket = _layout(k, HEAD, SCREEN, PAIRS)
+    _, _, key = _source(orb, pairs, row, source, valid, N, NA)
+    value = tl.load(masses + key, valid & bucket, 0)
+    if HEAD or SCREEN:
+        visit = valid & ~bucket
+        begin = tl.load(bounds + 3 * key, visit & ~front, 0).to(tl.int32)
+        cut = tl.load(bounds + 3 * key + 1, visit, 0).to(tl.int32)
+        stop = tl.load(bounds + 3 * key + 2, visit & front, 0).to(tl.int32)
+        index = tl.where(front, cut, begin) + rank
+        active = visit & (index < tl.where(front, stop, cut))
+        a = tl.load(targets + 2 * index, active, 0)
+        b = tl.load(targets + 2 * index + 1, active, 0)
+        low = tl.load(codes + row)
+        high = tl.load(codes + batch + row) if N > 32 else low
+        WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
+        legal = _vacant(low, high, a, WORD, N > 32) & _vacant(low, high, b, WORD, N > 32)
+        h = tl.load(integral + index, active & legal, 0)
+        value = tl.where(bucket, value, h)
+    tl.store(values + row * SLOTS + SINGLE + k, value, valid)
+
+
+@triton.jit
+def _packed_targets(
+    codes,
+    orb,
+    singles,
+    pairs,
+    bounds,
+    targets,
+    integral,
+    cdf,
+    positions,
+    levels,
+    values,
+    multiplier,
+    states,
+    batch,
+    count,
+    N: tl.constexpr,
+    NA: tl.constexpr,
+    SINGLE: tl.constexpr,
+    HEAD: tl.constexpr,
+    SCREEN: tl.constexpr,
+    PAIRS: tl.constexpr,
+    SLOTS: tl.constexpr,
+    STEPS: tl.constexpr,
+    LOG_GRID: tl.constexpr,
+    B: tl.constexpr,
+):
+    t = tl.program_id(0) * B + tl.arange(0, B)
+    idx = tl.load(positions + t, t < count, -1)
+    row = tl.where(idx >= 0, idx // SLOTS, -idx - 1)
+    slot = idx % SLOTS
+    active = (t < count) & (idx >= 0)
+    one = active & (slot < SINGLE)
+    two = active & (slot >= SINGLE)
+    source, rank, front, bucket = _layout(slot - SINGLE, HEAD, SCREEN, PAIRS)
+    weak = two & bucket
+    i, j, key = _source(orb, pairs, row, source, two, N, NA)
+    begin = tl.load(bounds + 3 * key, two & ~front, 0).to(tl.int32)
+    cut = tl.load(bounds + 3 * key + 1, two & front, 0).to(tl.int32)
+    stop = tl.load(bounds + 3 * key + 2, weak, 1).to(tl.int32)
+    u = tl.load(levels + t, weak, 0)
+    draw, mass = _bucket(cdf, cut + SCREEN, stop, u, weak, STEPS)
+    double_slot = tl.where(weak, draw, tl.where(front, cut, begin) + rank)
+    a = tl.load(targets + 2 * double_slot, two, 0)
+    b = tl.load(targets + 2 * double_slot + 1, two, 0)
+    low = tl.load(codes + row, t < count, 0)
+    high = tl.load(codes + batch + row, t < count, 0) if N > 32 else low
+    WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
+    legal = two & _vacant(low, high, a, WORD, N > 32) & _vacant(low, high, b, WORD, N > 32)
+    parity = _double_parity(low, high, i, j, a, b, WORD, N > 32)
+    h = tl.load(integral + double_slot, legal, 0)
+    tl.store(values + t, tl.where(parity != 0, -h, h), two)
+    prior = tl.load(multiplier + t, weak, 0)
+    tl.store(multiplier + t, prior + LOG_GRID - libdevice.log(mass.to(tl.float64)), weak & legal)
+    si = tl.load(singles + 2 * slot, one, 0)
+    sa = tl.load(singles + 2 * slot + 1, one, 0)
+    i = tl.where(one, tl.load(orb + row * (2 * N) + si, one, 0), i)
+    a = tl.where(one, tl.load(orb + row * (2 * N) + sa, one, 0), a)
+    for w in tl.static_range(2 if N > 32 else 1):
+        code = (high if w == 1 else low).to(WORD)
+        first = _flip_mask(i, w == 1, WORD, N > 32) ^ _flip_mask(a, w == 1, WORD, N > 32)
+        second = _flip_mask(j, w == 1, WORD, N > 32) ^ _flip_mask(b, w == 1, WORD, N > 32)
+        flips = tl.where(legal, first ^ second, tl.where(one, first, 0))
+        tl.store(states + w * count + t, code ^ flips, t < count)
+
+
+def direct_candidates(
+    codes, tables, pairs, bounds, masses, targets, weights, n, na, nb, head, screen
+):
+    singles, h, f, irrep, d, jk, ecore = tables
+    batch = codes.shape[-1]
+    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb)
+    columns = (head + screen + 1) * len(pairs)
+    values = weights.new_empty((batch, len(singles) + columns))
+    fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb)
+    _candidates[(batch, triton.cdiv(columns, 128))](
+        codes,
+        orb,
+        pairs,
+        bounds,
+        masses,
+        targets,
+        weights,
+        values,
+        batch,
+        n,
+        na,
+        len(singles),
+        head,
+        screen,
+        len(pairs),
+        values.shape[1],
+        128,
+    )
+    return diag, orb, values
+
+
+def direct_targets(
+    codes,
+    orb,
+    singles,
+    pairs,
+    bounds,
+    targets,
+    weights,
+    cdf,
+    selected,
+    values,
+    reweight,
+    generator,
+    rng_steps,
+    n,
+    na,
+    head,
+    screen,
+    tail,
+):
+    count = len(selected)
+    keys = codes.new_empty(codes.shape[:-1] + (count,))
+    levels = torch.randint(rng_steps, (count,), device=codes.device, generator=generator)
+    _packed_targets[(triton.cdiv(count, 128),)](
+        codes,
+        orb,
+        singles,
+        pairs,
+        bounds,
+        targets,
+        weights,
+        cdf,
+        selected,
+        levels,
+        values,
+        reweight,
+        keys,
+        codes.shape[-1],
+        count,
+        n,
+        na,
+        len(singles),
+        head,
+        screen,
+        len(pairs),
+        len(singles) + (head + screen + 1) * len(pairs),
+        (max(tail, 1) - 1).bit_length(),
+        math.log(rng_steps),
+        128,
+    )
+    return keys

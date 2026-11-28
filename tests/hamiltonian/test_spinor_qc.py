@@ -231,12 +231,15 @@ def test_unrestricted_and_spinor_rows_on_cuda():
         x = hamiltonian.index.unrank(torch.arange(hamiltonian.index.dimension))
         independent = hamiltonian.to_scipy_csr()
         psi = model(x).exp().numpy()
-        np.testing.assert_allclose(
-            local_energy(hamiltonian, model, x.cuda()).cpu(),
-            (independent @ psi) / psi,
-            atol=1e-11,
-            rtol=0,
-        )
+        for mode in ("exact", "semistochastic"):
+            np.testing.assert_allclose(
+                local_energy(
+                    hamiltonian, model, x.cuda(), method=mode, threshold=1e-13, n_draws=3
+                ).cpu(),
+                (independent @ psi) / psi,
+                atol=1e-11,
+                rtol=0,
+            )
         actual = hamiltonian.diagonalize(device="cuda", representation="matrix_free", k=2)
         np.testing.assert_allclose(
             actual.eigenvalues.cpu(),

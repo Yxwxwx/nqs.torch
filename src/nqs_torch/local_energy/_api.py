@@ -1,7 +1,8 @@
-"""Exact batched local energy from Hamiltonian rows and a user wavefunction."""
+"""Batched local energy from Hamiltonian rows and a user wavefunction."""
 
 from contextlib import nullcontext
-from math import prod
+from itertools import accumulate
+from math import isfinite, log, prod
 from operator import index
 
 import numpy as np
@@ -15,7 +16,10 @@ from .._dispatch import (
     use_triton_reduction,
     validate_execution,
 )
-from ..hamiltonian._packed import unpack
+from ..hamiltonian import Connections, Hamiltonian
+from ..hamiltonian._packed import pack_cpu, unpack
+from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
+from ._sampling import row_events
 
 
 def _evaluate(model, states, chunk_size):
@@ -71,19 +75,84 @@ def _unique_codes(codes):
     return torch.unique(codes, return_inverse=True)
 
 
+def _unique_state_rows(states, dims, execution):
+    if dims is None:
+        return torch.unique(states, dim=0, return_inverse=True)
+    bits = {2: 1, 4: 2}.get(dims[0]) if len(set(dims)) == 1 else None
+    if bits is None or not 64 <= bits * len(dims) <= 128:
+        return _unique_configurations(states, dims)
+    words = states.split(64 // bits, dim=1)
+    if execution == "auto" and states.device.type == "cpu":
+        keys = [pack_cpu(part, bits) for part in words]
+        order = np.lexsort(keys[::-1])
+        heads = np.ones(len(order), dtype=bool)
+        heads[1:] = np.logical_or.reduce([key[order[1:]] != key[order[:-1]] for key in keys])
+        inverse = np.empty(len(order), dtype=np.int64)
+        inverse[order] = heads.cumsum() - 1
+        return states[torch.from_numpy(order[heads])], torch.from_numpy(inverse)
+    if use_nvidia_triton(states.device, execution):
+        from .._kernels.triton.hamiltonian.packed import pack_cuda
+
+        keys = [pack_cuda(part, bits) for part in words]
+    else:
+        keys = [
+            (part << (bits * torch.arange(part.shape[1], device=states.device))).sum(1)
+            for part in words
+        ]
+    unique, inverse = _unique_word_indices(keys)
+    return states[unique], inverse
+
+
+def _unique_word_indices(keys):
+    order = keys[-1].argsort(stable=True)
+    if len(keys) == 2:
+        order = order[keys[0][order].argsort(stable=True)]
+    heads = torch.ones(len(order), dtype=torch.bool, device=order.device)
+    heads[1:] = keys[0][order[1:]] != keys[0][order[:-1]]
+    if len(keys) == 2:
+        heads[1:] |= keys[1][order[1:]] != keys[1][order[:-1]]
+    inverse = torch.empty_like(order)
+    inverse[order] = heads.cumsum(0) - 1
+    return order[heads], inverse
+
+
 def _distinct_packed_states(centers, neighbors, sites, bits, triton):
     if triton:
-        from .._kernels.native.cuda.local_energy.unique import try_unique_codes, try_unique_states
+        from .._kernels.native.cuda.local_energy.unique import try_unique_states
 
         result = try_unique_states(centers, neighbors, sites, bits)
         if result is not None:
             return result
-        codes = torch.cat((centers, neighbors))
-        packed = try_unique_codes(codes)
-        unique, inverse = _unique_codes(codes) if packed is None else packed
-    else:
-        unique, inverse = _unique_codes(torch.cat((centers, neighbors)))
+
+    unique, inverse = _distinct_packed_codes(centers, neighbors, triton)
     return unpack(unique, sites, bits), inverse
+
+
+def _distinct_packed_codes(centers, neighbors, triton):
+    codes = torch.cat((centers, neighbors), dim=-1)
+    if codes.ndim == 2:
+        unique, inverse = _unique_word_indices(codes.unbind(0))
+        return codes[:, unique], inverse
+    if triton:
+        from .._kernels.native.cuda.local_energy.unique import try_unique_codes
+
+        packed = try_unique_codes(codes)
+        if packed is not None:
+            return packed
+    return _unique_codes(codes)
+
+
+def _evaluate_packed(model, centers, keys, sites, bits, chunk_size):
+    from .._kernels.triton.hamiltonian.packed import unpack_cuda
+
+    codes, inverse = _distinct_packed_codes(centers, keys, True)
+
+    def decode_and_evaluate(batch):
+        return model(unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits))
+
+    return _evaluate(
+        decode_and_evaluate, codes.mT if codes.ndim == 2 else codes, chunk_size
+    ), inverse
 
 
 def _restore(scaled, scale):
@@ -92,17 +161,20 @@ def _restore(scaled, scale):
     return torch.sign(scaled) * torch.exp(scale + scaled.abs().log())
 
 
-def _reduce(rows, centers, neighbors):
+def _reduce(rows, centers, neighbors, *, bra=None, log_multiplier=None):
     diagonal, offsets, _, values = rows
     if not len(values):
         return diagonal.to(centers.dtype)
-    bra = torch.repeat_interleave(
-        torch.arange(len(centers), device=centers.device),
-        offsets.diff(),
-        output_size=len(values),
-    )
+    if bra is None:
+        bra = torch.repeat_interleave(
+            torch.arange(len(centers), device=centers.device),
+            offsets.diff(),
+            output_size=len(values),
+        )
     delta = neighbors - centers[bra]
     log_abs = delta.real + values.abs().log()
+    if log_multiplier is not None:
+        log_abs = delta.real + log_magnitude(values) + log_multiplier
     scale = torch.zeros_like(diagonal.real)
     scale.scatter_reduce_(0, bra, log_abs, reduce="amax", include_self=False)
     scale.masked_fill_(scale == -torch.inf, 0)
@@ -156,8 +228,199 @@ def _reduce_cpu(rows, centers, neighbors):
     return torch.from_numpy(data)
 
 
+def _torch_rows(rows, n, logs, inverse, dtype, reduce=_reduce, **kwargs):
+    bad = torch.isnan(logs.real) | (logs.real == torch.inf)
+    if logs.is_complex():
+        bad |= ~torch.isfinite(logs.imag) & (logs.real != -torch.inf)
+    centers = logs[:n] if inverse is None else logs[inverse[:n]]
+    neighbors = logs[n:] if inverse is None else logs[inverse[n:]]
+    zero = centers.real == -torch.inf
+    code = torch.where(bad.any(), 2, zero.to(torch.uint8))
+    centers = torch.where(zero, 0, centers)
+    if dtype == torch.complex128 and not logs.is_complex():
+        centers, neighbors = centers.to(dtype), neighbors.to(dtype)
+    return reduce(rows, centers, neighbors, **kwargs), code
+
+
+def _checked_results(energies, statuses):
+    codes = statuses[0] if len(statuses) == 1 else torch.cat(statuses)
+    status = int(codes.max().item())
+    if status == 2:
+        raise ValueError("model returned invalid logψ (NaN, +inf or nonfinite phase)")
+    if status == 1:
+        raise ValueError(
+            f"local energy is undefined at zero-amplitude rows "
+            f"{(codes == 1).nonzero().flatten().tolist()}"
+        )
+    return energies[0] if len(energies) == 1 else torch.cat(energies)
+
+
+def _join_sampled_rows(blocks):
+    if len(blocks) == 1:
+        return blocks[0]
+    centers, diagonal, offsets, keys, values, reweight, capacities = zip(*blocks)
+    shifts = accumulate(len(v) for v in values[:-1])
+    starts = [offsets[0]] + [o[1:] + base for o, base in zip(offsets[1:], shifts)]
+    return (
+        torch.cat(centers, dim=-1),
+        torch.cat(diagonal),
+        torch.cat(starts),
+        torch.cat(keys, dim=-1),
+        torch.cat(values),
+        torch.cat(reweight),
+        max(capacities),
+    )
+
+
+def _packed_stochastic(provider, model, x, chunk_size, threshold, n_draws, generator, *, direct):
+    from .._kernels.triton.local_energy.reduce import reduce_rows
+    from .._kernels.triton.local_energy.sample import sample_rows
+
+    energies, statuses = [], []
+    slots = provider.packed_slots if direct else provider.slots
+    source_count = len(provider.occupied_pairs) if direct else 0
+    row_chunk = min(chunk_size, max(1, (1 << 24) // max(slots, n_draws)))
+    record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
+    blocks, retained = [], 0
+    for start in range(0, len(x), row_chunk):
+        with record("local_energy.connections"):
+            batch = x[start : start + row_chunk]
+            centers, diagonal, orbital, dense_values = provider.sample_data(batch)
+            offsets, selected, values, reweight, capacity = sample_rows(
+                dense_values, threshold, n_draws, generator, RNG_STEPS, source_count=source_count
+            )
+            if direct:
+                keys = provider.sample_states(
+                    centers, orbital, selected, values, reweight, generator
+                )
+            else:
+                keys = provider.sample_states(centers, orbital, selected)
+            del dense_values, orbital, selected
+            blocks.append((centers, diagonal, offsets, keys, values, reweight, capacity))
+            retained += len(values)
+            if start + row_chunk < len(x) and retained < 1 << 18:
+                continue
+            centers, diagonal, offsets, keys, values, reweight, capacity = _join_sampled_rows(
+                blocks
+            )
+            blocks.clear()
+            retained = 0
+        with record("local_energy.wavefunction"):
+            logs, inverse = _evaluate_packed(model, centers, keys, x.shape[1], 2, chunk_size)
+        with record("local_energy.reduction"):
+            energy, code = reduce_rows(diagonal, offsets, values, logs, inverse, capacity, reweight)
+        energies.append(energy)
+        statuses.append(code)
+    return _checked_results(energies, statuses)
+
+
+def _tensor_estimate(H, model, x, chunk_size, execution, method, threshold, n_draws, generator):
+    builtin = isinstance(H, Hamiltonian)
+    if (
+        builtin
+        and method == "semistochastic"
+        and n_draws
+        and use_nvidia_triton(x.device, execution)
+    ):
+        logical = getattr(H._plan, "logical", None)
+        if logical is not None and logical.slots and H.dtype == torch.float64 and n_draws <= 4096:
+            return _packed_stochastic(
+                logical, model, x, chunk_size, threshold, n_draws, generator, direct=False
+            )
+    if builtin:
+        dims = H.space.dims
+        capacity = H._plan.row_capacity if method != "direct" else 0
+        connections = H._rows_checked
+    else:
+        dims, capacity, connections = None, 0, H.connections
+    plan = None
+    if method == "direct":
+        prepare = getattr(H, "prepare_connections", None)
+        if prepare is None:
+            raise ValueError(
+                "direct connections are unavailable for this Hamiltonian; "
+                "use method='semistochastic' for exact-row sampling"
+            )
+        options = {"execution": execution} if builtin else {}
+        plan = prepare(threshold=threshold, device=x.device, **options)
+        if builtin and n_draws and n_draws <= 4096 and getattr(plan, "packed_slots", 0):
+            return _packed_stochastic(
+                plan, model, x, chunk_size, threshold, n_draws, generator, direct=True
+            )
+    row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
+    if plan is not None:
+        row_chunk = min(row_chunk, getattr(plan, "row_chunk", 64))
+    else:
+        row_chunk = min(row_chunk, max(1, (1 << 20) // max(1, capacity)))
+    energies, statuses = [], []
+    record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
+    for batch in x.split(row_chunk):
+        with record("local_energy.connections"):
+            reduction = {}
+            if method == "exact":
+                rows = connections(batch, execution=execution)
+            else:
+                if plan is None:
+                    packed = H._packed_rows(batch, execution) if builtin else None
+                    if packed is not None:
+                        exact_rows = packed[1]
+                    elif builtin:
+                        exact_rows = H._plan.rows(batch)
+                    else:
+                        exact_rows = connections(batch, execution=execution)
+                    diagonal, strong, weak = row_events(exact_rows, threshold, n_draws, generator)
+                    if packed is not None:
+                        strong = strong._replace(
+                            states=unpack(strong.states, x.shape[1], packed[2])
+                        )
+                        if weak is not None:
+                            weak = weak._replace(states=unpack(weak.states, x.shape[1], packed[2]))
+                else:
+                    diagonal, strong = plan.deterministic(batch)
+                    weak = plan.draw(batch, n_draws=n_draws, generator=generator)
+                if weak is None or not len(weak.values):
+                    rows = Connections(diagonal, None, strong.states, strong.values)
+                    reduction["bra"] = strong.rows
+                else:
+                    multiplier = -weak.log_probability.to(torch.float64) - log(n_draws)
+                    if weak.count is not None:
+                        multiplier += weak.count.to(torch.float64).log()
+                    rows = Connections(
+                        diagonal,
+                        None,
+                        torch.cat((strong.states, weak.states)),
+                        torch.cat((strong.values, weak.values)),
+                    )
+                    reduction["bra"] = torch.cat((strong.rows, weak.rows))
+                    reduction["log_multiplier"] = torch.cat(
+                        (multiplier.new_zeros(len(strong.values)), multiplier)
+                    )
+        with record("local_energy.wavefunction"):
+            states = torch.cat((batch, rows.states)) if len(rows.values) else batch
+            inverse = None
+            if len(rows.values):
+                states, inverse = _unique_state_rows(states, dims, execution)
+            logs = _evaluate(model, states, chunk_size)
+        with record("local_energy.reduction"):
+            energy, codes = _torch_rows(rows, len(batch), logs, inverse, H.dtype, **reduction)
+        energies.append(energy)
+        statuses.append(codes)
+    return _checked_results(energies, statuses)
+
+
 @torch.no_grad()
-def local_energy(H, model, x, *, chunk_size=4096, execution="auto"):
+def local_energy(
+    H,
+    model,
+    x,
+    *,
+    chunk_size=4096,
+    execution="auto",
+    method="exact",
+    threshold=0.0,
+    n_draws=100,
+    generator=None,
+):
     """Evaluate per-sample Hψ/ψ from integer site IDs [B,L] and a logψ callable.
 
     The callable returns log|ψ| plus, for complex output, i times the phase.
@@ -165,29 +428,70 @@ def local_energy(H, model, x, *, chunk_size=4096, execution="auto"):
     neighbors at nodes contribute zero. The model must be deterministic per
     configuration. Amplitudes live only within this call, and train/eval mode
     remains under the caller's control. chunk_size bounds each model forward.
+    Exact is the default. Semistochastic draws from weak coalesced matrix elements;
+    direct draws from a provider's paths. Both keep the diagonal exact, and a zero
+    threshold selects exact evaluation without consuming the caller's generator.
     """
     chunk_size = index(chunk_size)
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     validate_execution(execution)
+    if method != "exact" or not isinstance(H, Hamiltonian):
+        if method not in ("exact", "semistochastic", "direct"):
+            raise ValueError("method must be 'exact', 'semistochastic' or 'direct'")
+        if method != "exact":
+            threshold = float(threshold)
+            n_draws = index(n_draws)
+            if not isfinite(threshold) or threshold < 0:
+                raise ValueError("threshold must be finite and nonnegative")
+            if n_draws < 0:
+                raise ValueError("n_draws must be nonnegative")
+            if threshold == 0:
+                method = "exact"
+        if isinstance(H, Hamiltonian):
+            if method == "exact":
+                return local_energy(H, model, x, chunk_size=chunk_size, execution=execution)
+            x = H.space.check(x, execution=execution)
+        else:
+            if (
+                not isinstance(x, torch.Tensor)
+                or x.ndim != 2
+                or x.is_floating_point()
+                or x.is_complex()
+                or x.dtype == torch.bool
+            ):
+                raise TypeError("configurations must be an integer torch tensor [B,L]")
+            x = x.to(torch.int64)
+        if method != "exact" and generator is not None:
+            if not isinstance(generator, torch.Generator) or generator.device != x.device:
+                raise ValueError("generator must be a torch.Generator on the input device")
+        if not len(x):
+            return x.new_empty(0, dtype=H.dtype)
+        return _tensor_estimate(
+            H, model, x, chunk_size, execution, method, threshold, n_draws, generator
+        )
     x = H.space.check(x, execution=execution)
     if not len(x):
         return x.new_empty(0, dtype=H.dtype)
 
     energies, statuses = [], []
     # Bound both the padded excitation workspace and each call to the model.
-    capacity = H._plan.row_capacity
-    slots = getattr(H._plan, "slot_count", capacity)
-    logical = getattr(H._plan, "logical", None)
     nvidia = use_nvidia_triton(x.device, execution)
-    packed_molecule = (
-        logical is not None and execution == "auto" and logical.supports(x.device, nvidia)
-    )
+    logical = None
+    if execution == "auto" and (nvidia or x.device.type == "cpu" and x.shape[1] <= 32):
+        logical = getattr(H._plan, "logical", None)
+    packed_molecule = logical is not None and logical.supports(x.device, nvidia)
     if packed_molecule:
-        slots = logical.slots
+        capacity = slots = logical.slots
+    else:
+        capacity = H._plan.row_capacity
+        slots = getattr(H._plan, "slot_count", capacity)
     row_chunk = min(chunk_size, max(1, (1 << 21) // max(1, slots)))
+    stream_packed = (
+        packed_molecule and nvidia and (x.shape[1] > 32 or slots > TRITON_COMPACT_MAX_SLOTS)
+    )
     use_fused = use_triton_reduction(nvidia, H.dtype, capacity, packed_molecule)
-    padded_molecule = packed_molecule and slots <= TRITON_COMPACT_MAX_SLOTS
+    padded_molecule = packed_molecule and not stream_packed
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
         with record("local_energy.connections"):
@@ -200,24 +504,30 @@ def local_energy(H, model, x, *, chunk_size=4096, execution="auto"):
 
         with record("local_energy.wavefunction"):
             inverse = None
-            if (
-                packed is not None
-                and padded_lattice
-                and len(batch) <= TRITON_DIRECT_LATTICE_MAX_BATCH
-                and rows.row_offsets is None
-                and rows.values.numel()
-            ):
-                states = torch.cat((batch, unpack(rows.states, x.shape[1], packed[2])))
-            elif packed is not None and rows.values.numel():
+            if stream_packed:
                 codes, _, bits = packed
-                states, inverse = _distinct_packed_states(
-                    codes, rows.states, x.shape[1], bits, nvidia
+                logs, inverse = _evaluate_packed(
+                    model, codes, rows.states, x.shape[1], bits, chunk_size
                 )
             else:
-                states = torch.cat((batch, rows.states)) if rows.values.numel() else batch
-                if execution == "auto" and len(rows.values):
-                    states, inverse = _unique_configurations(states, H.space.dims)
-            logs = _evaluate(model, states, chunk_size)
+                if (
+                    packed is not None
+                    and padded_lattice
+                    and len(batch) <= TRITON_DIRECT_LATTICE_MAX_BATCH
+                    and rows.row_offsets is None
+                    and rows.values.numel()
+                ):
+                    states = torch.cat((batch, unpack(rows.states, x.shape[1], packed[2])))
+                elif packed is not None and rows.values.numel():
+                    codes, _, bits = packed
+                    states, inverse = _distinct_packed_states(
+                        codes, rows.states, x.shape[1], bits, nvidia
+                    )
+                else:
+                    states = torch.cat((batch, rows.states)) if rows.values.numel() else batch
+                    if execution == "auto" and len(rows.values):
+                        states, inverse = _unique_state_rows(states, H.space.dims, execution)
+                logs = _evaluate(model, states, chunk_size)
         with record("local_energy.reduction"):
             if use_fused:
                 from .._kernels.triton.local_energy.reduce import reduce_rows
@@ -226,28 +536,9 @@ def local_energy(H, model, x, *, chunk_size=4096, execution="auto"):
                     rows.diagonal, rows.row_offsets, rows.values, logs, inverse, capacity
                 )
             else:
-                bad = torch.isnan(logs.real) | (logs.real == torch.inf)
-                if logs.is_complex():
-                    bad |= ~torch.isfinite(logs.imag) & (logs.real != -torch.inf)
-                centers = logs[: len(batch)] if inverse is None else logs[inverse[: len(batch)]]
-                neighbors = logs[len(batch) :] if inverse is None else logs[inverse[len(batch) :]]
-                zero = centers.real == -torch.inf
-                code = torch.where(bad.any(), 2, zero.to(torch.uint8))
-                centers = torch.where(zero, 0, centers)
-                if H.dtype == torch.complex128 and not logs.is_complex():
-                    centers, neighbors = centers.to(H.dtype), neighbors.to(H.dtype)
                 reduce = _reduce_cpu if packed is not None and x.device.type == "cpu" else _reduce
-                energy = reduce(rows, centers, neighbors)
+                energy, code = _torch_rows(rows, len(batch), logs, inverse, H.dtype, reduce)
             energies.append(energy)
             statuses.append(code)
 
-    codes = statuses[0] if len(statuses) == 1 else torch.cat(statuses)
-    status = int(codes.max().item())
-    if status == 2:
-        raise ValueError("model returned invalid logψ (NaN, +inf or nonfinite phase)")
-    if status == 1:
-        raise ValueError(
-            f"local energy is undefined at zero-amplitude rows "
-            f"{(codes == 1).nonzero().flatten().tolist()}"
-        )
-    return energies[0] if len(energies) == 1 else torch.cat(energies)
+    return _checked_results(energies, statuses)

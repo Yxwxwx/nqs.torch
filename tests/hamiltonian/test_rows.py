@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from nqs_torch import HamiltonianDriver, Q
+from nqs_torch import HamiltonianDriver, Q, local_energy
 
 
 def _spin_model(n, edges, target=None):
@@ -179,6 +179,17 @@ def test_sector_rank_and_leakage_with_cancellation():
     assert rows.states.shape == (0, 3)
     assert h.connections(states[:0]).row_offsets.tolist() == [0]
     torch.testing.assert_close(rows.diagonal, torch.tensor([0.2] * 3, dtype=torch.float64))
+
+    def constant(x):
+        assert (x.sum(dim=1) == 1).all()
+        return torch.zeros(len(x), dtype=torch.float64)
+
+    torch.testing.assert_close(
+        local_energy(h, constant, states, method="semistochastic", threshold=0.1, n_draws=0),
+        rows.diagonal,
+    )
+    with pytest.raises(ValueError, match="coalesce sector cancellations"):
+        local_energy(h, constant, states, method="direct", threshold=0.1)
 
 
 def test_sz_blocks_and_complex_spin_flip():

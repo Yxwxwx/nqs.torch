@@ -1,18 +1,20 @@
 """Block2-style custom Hamiltonians independent of eigensolvers and wavefunctions."""
 
 from functools import cached_property
+from math import isfinite
 from numbers import Integral
 
 import numpy as np
 import torch
 
-from nqs_torch._dispatch import use_nvidia_triton
+from nqs_torch._dispatch import use_nvidia_triton, validate_execution
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
+from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
 from ._space import _LEGACY_AXES, _LEGACY_CHARGES, Q, Space, _charge_axes
 
-__all__ = ["Q", "Connections", "Hamiltonian", "HamiltonianDriver"]
+__all__ = ["Q", "ConnectionEvents", "Connections", "Hamiltonian", "HamiltonianDriver"]
 
 
 class HamiltonianDriver:
@@ -300,6 +302,40 @@ class Hamiltonian:
             return self._plan.rows(x)
         _, rows, bits = packed
         return rows.unpack(x.shape[1], bits)
+
+    def prepare_connections(self, *, threshold, device, execution="auto"):
+        """Prepare a read-only direct proposal for validated states on the given device."""
+        threshold = float(threshold)
+        if not isfinite(threshold) or threshold < 0:
+            raise ValueError("threshold must be finite and nonnegative")
+        validate_execution(execution)
+        if isinstance(self._plan, RowPlan):
+            if self._plan.possible_leak is not None:
+                raise ValueError(
+                    "direct connections require individually sector-conserving paths; "
+                    "use method='semistochastic' to coalesce sector cancellations"
+                )
+            from ._row_proposal import RowProposal
+
+            build = RowProposal
+            specialized = ()
+        elif self._plan.direct_supported:
+            from ._qc_proposal import MolecularProposal
+
+            build = MolecularProposal
+            specialized = (use_nvidia_triton(torch.device(device), execution),)
+        else:
+            raise ValueError(
+                "molecular direct connections require real RHF integrals and fixed Nα,Nβ; "
+                "use method='semistochastic' for exact-row sampling"
+            )
+        key = (threshold, torch.device(device), *specialized)
+        cached = getattr(self, "_direct_proposal", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        proposal = build(self._plan, *key)
+        self._direct_proposal = key, proposal
+        return proposal
 
     def _packed_rows(self, x, execution, *, padded=False):
         nvidia = use_nvidia_triton(x.device, execution)

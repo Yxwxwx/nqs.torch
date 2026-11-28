@@ -217,9 +217,12 @@ def test_qc_wide_word(device, sites):
     x[:, 0], x[:, -1], x[1, 16] = x.new_tensor([1, 2, 1]), x.new_tensor([2, 0, 2]), 1
 
     packed = h._packed_rows(x, "auto")
-    if device == "cuda" and sites == 32:
+    if sites == 32 and (device == "cuda" or hasattr(np, "bitwise_count")):
         codes, _, _ = packed
         assert codes.dtype == torch.int64 and torch.equal(codes < 0, x[:, -1] == 2)
+    elif device == "cuda":
+        codes, _, _ = packed
+        torch.testing.assert_close(codes[1], x[:, -1])
     else:
         assert packed is None
     expected, actual = h.connections(x, execution="torch"), h.connections(x)
@@ -247,3 +250,25 @@ def test_qc_wide_word(device, sites):
         atol=1e-12,
         rtol=0,
     )
+
+    def model(s):
+        return compact_model(s[:, active])
+
+    for execution in ("torch", "auto"):
+        # Keep every nonzero edge to compare exact coefficients and both words.
+        for method, draws in (("direct", 0), ("direct", 3), ("semistochastic", 3)):
+            torch.testing.assert_close(
+                local_energy(
+                    h,
+                    model,
+                    x,
+                    execution=execution,
+                    method=method,
+                    threshold=1e-14,
+                    n_draws=draws,
+                    chunk_size=2,
+                ),
+                local_energy(h, model, x, execution=execution),
+                atol=1e-12,
+                rtol=0,
+            )

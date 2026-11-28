@@ -1,4 +1,4 @@
-"""One-word configuration rows, with the lowest bits assigned to the first site."""
+"""Packed configuration rows, with the lowest bits assigned to the first site."""
 
 from typing import NamedTuple
 
@@ -34,8 +34,9 @@ class PaddedConnections(NamedTuple):
 
 
 def pack_cpu(x, bits):
-    a = x.numpy().astype(np.uint32, copy=False)
-    shifts = bits * np.arange(a.shape[1], dtype=np.uint32)
+    word = np.uint32 if x.shape[1] * bits <= 32 else np.uint64
+    a = x.numpy().astype(word, copy=False)
+    shifts = bits * np.arange(a.shape[1], dtype=word)
     return np.bitwise_or.reduce(a << shifts, axis=1)
 
 
@@ -47,15 +48,15 @@ def unpack(codes, sites, bits):
         shifts = bits * np.arange(sites, dtype=word)
         return torch.from_numpy(((values[:, None] >> shifts) & width).astype(np.int64))
     if (
-        codes.ndim == 1
-        and codes.dtype in (torch.int32, torch.int64)
+        codes.dtype in (torch.int32, torch.int64)
         and bits in (1, 2)
-        and 0 < bits * sites <= 8 * codes.element_size()
         and use_nvidia_triton(codes.device)
     ):
         from .._kernels.triton.hamiltonian.packed import unpack_cuda
 
-        return unpack_cuda(codes, sites, bits)
+        words = 1 if codes.ndim == 1 else codes.shape[0]
+        if 0 < bits * sites <= words * 8 * codes.element_size():
+            return unpack_cuda(codes, sites, bits)
     shifts = bits * torch.arange(sites, device=codes.device, dtype=codes.dtype)
     return ((codes[:, None] >> shifts) & width).to(torch.int64)
 
@@ -69,7 +70,7 @@ def compact_cpu(diagonal, codes, values):
     return PackedConnections(
         torch.from_numpy(diagonal),
         torch.from_numpy(offsets),
-        torch.from_numpy(codes[active].view(np.int32)),
+        torch.from_numpy(codes[active].view(np.int32 if codes.itemsize == 4 else np.int64)),
         torch.from_numpy(values[active]),
     )
 

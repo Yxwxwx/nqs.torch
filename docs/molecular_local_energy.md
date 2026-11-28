@@ -11,7 +11,7 @@ sbatch --partition=cpu --cpus-per-task=4 --mem=8G --time=00:05:00 \
   tools/cpu.sbatch .venv/bin/python examples/molecular_local_energy.py
 ```
 
-从现有 PySCF RHF 对象提取积分时，运行 `uv sync --locked --extra pyscf`。通过 pip 安装时使用 `pip install 'nqs-torch[pyscf]'`。示例在文件中定义两行列式 NNBF、分子积分和检查代码。[单文件示范](../examples/molecular_local_energy.py)
+从现有 PySCF RHF 对象提取积分时，运行 `uv sync --locked --extra pyscf`。通过 pip 安装时使用 `pip install 'nqs-torch[pyscf]'`。单文件示例直接定义数值积分和两行列式 NNBF，然后计算指定组态的局域能。[单文件示范](../examples/molecular_local_energy.py)
 
 ## 提取积分
 
@@ -85,20 +85,24 @@ H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
 
 ## 执行器
 
-分子构造器以紧凑空间配对布局读取 s4/s8，预编译单、双激发以及一电子和旁观电子贡献。固定电子数和自旋投影时，CPU 与 NVIDIA CUDA 对至多 16 个空间轨道使用 32 位占据字。NVIDIA CUDA 在 17 至 32 个空间轨道时使用 64 位占据字。两种字宽都按 α₀、β₀、α₁、β₁ 的顺序保存占据，并按该行的占据和空轨道选择激发。CPU 在计算非零积分和费米符号前筛除 XOR 禁阻激发。GPU 紧凑行输出会先找出有效槽，再写入组态和矩阵元。GPU 局域能可直接去重打包字，固定宽度行的零权重槽共用中心组态，随后按行归约。示例 NNBF 使用 FP64 矩阵乘法投影，再选择占据行并加基轨道，输出列主序小矩阵供 GPU 批量 LU 使用。Triton 合并枢轴符号、对角元对数和多行列式求和，保留相消与结点。
+分子构造器以紧凑空间配对布局读取 s4/s8，预编译单、双激发以及一电子和旁观电子贡献。固定电子数和自旋投影时，CPU 与 NVIDIA CUDA 对至多 16 个空间轨道使用 32 位占据字。NVIDIA CUDA 对 17 至 32 个空间轨道使用一个 64 位字，对 33 至 64 个空间轨道使用两个 64 位字。按 α₀、β₀、α₁、β₁ 的顺序保存占据，并按该行的占据和空轨道选择激发。CPU 在计算非零积分和费米符号前筛除 XOR 禁阻激发。GPU 紧凑行输出会先找出有效槽，再写入组态和矩阵元。大分子 exact 在压缩字上去重，按模型分块解码，再做分段归约。
 
 适用的 GPU 格点局域能也在固定宽度行上运行。大批量先对有效目标和代表零权重槽的中心组态去重，再评价波函数并按原行归约。
 
 通用自定义 H 和其他分子扇区可使用 PyTorch 路径。更换 H 或模型沿用同一调用。使用 `H.connections(x, execution="torch")` 和 `local_energy(H, model, x, execution="torch")` 切换到可独立核对的张量执行。行查询和局域能按输入组态工作。稀疏与 matrix-free ED 另外建立全扇区编号。[稀疏 ED](exact.md)
 
-## 可选 CUDA 哈希加速
+## 可选 CUDA 加速
 
-生产 CUDA 哈希算子的头文件、绑定和内核都在 `csrc/cuda/local_energy/`，Python 适配器在 `src/nqs_torch/_kernels/native/cuda/local_energy/`。基础安装可直接使用 CPU，使用 `nqs-torch[nvidia]` 可准备 NVIDIA Triton 路径。普通导入无需 CUDA Toolkit。需要原生哈希加速时，在单卡 Slurm 分配中用安装该包的解释器构建，随后在自己的脚本中调用 `torch.ops.load_library(library_path)`。
+可选 CUDA 库提供压缩组态精确哈希和 FP64 批量 LU。对应头文件、绑定和内核分别在 `csrc/cuda/local_energy/` 和 `csrc/cuda/linalg/`。基础安装可直接使用 CPU，使用 `nqs-torch[nvidia]` 可准备 NVIDIA Triton 路径。普通导入无需 CUDA Toolkit。用运行环境的 Python 显式构建，再在构造模型前调用 `torch.ops.load_library(library_path)`。
 
 ```bash
-MAX_JOBS=2 python -m nqs_torch._native.build /path/to/packed_unique.so
+MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=7.0 python -m nqs_torch._native.build /path/to/nqs_cuda.so
 ```
 
-源码包和 wheel 都包含构建生产 CUDA 哈希算子所需的源码。构建需要 Ninja，以及与运行环境匹配的 PyTorch、CUDA Toolkit 和 C++ 编译器。构建命令可在任意工作目录运行。
+构建命令中的 `7.0` 对应 V100。源码包和 wheel 都包含构建所需的源码。构建需要 Ninja，以及与运行环境匹配的 PyTorch、CUDA Toolkit 和 C++ 编译器。构建命令可在任意工作目录运行。
 
 加载可选库后，适用大小的 CUDA 占据字批量使用精确哈希去重。算子在调用者的 CUDA 流上比较完整占据字。中心和邻居合计至多 65536 个字时，算子还可直接写出用户模型所需的组态。解码缓冲区按输入字数预留，实际只写出唯一组态。唯一组态的顺序由执行决定，局域能仍按原始样本顺序输出。哈希表和排名表合计最多 4 MiB。其它输入沿用排序去重。
+
+加载 CUDA 库后，用户模型可对 33 至 64 阶 FP64 推理矩阵调用 `torch.ops.nqs_torch_simt.warp_slogdet`，获得对数幅值和符号。V100 的基准前向从 128 个组态开始采用此路径。较小批次可以调用原位 cuBLAS `batched_lu_`，返回一基枢轴和状态。两个算子都接受列主序连续矩阵批次，并使用当前 CUDA 流。公开 NNBF 示例用 `torch.linalg.slogdet` 展示可移植的前向写法。
+
+实数 RHF 且固定 `Nα,Nβ` 时可启用[半随机直接生成](local_energy.md)。强单、双激发精确计算，弱项的热浴提案利用轨道占据筛选。

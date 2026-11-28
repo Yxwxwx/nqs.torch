@@ -31,11 +31,9 @@ def use_column_spmv(tuned, dtype, dimension, width):
 
 
 def use_triton_reduction(triton, dtype, capacity, packed_molecule):
-    """The multi-tile path admits longer rows for packed molecular workloads."""
+    """Use tiled reduction for bounded packed molecular rows."""
     return (
-        triton
-        and dtype == torch.float64
-        and (0 < capacity <= 4096 or packed_molecule and 0 < capacity <= 16384)
+        triton and dtype == torch.float64 and capacity > 0 and (packed_molecule or capacity <= 4096)
     )
 
 

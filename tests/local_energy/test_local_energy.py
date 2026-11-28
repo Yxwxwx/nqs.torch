@@ -90,11 +90,11 @@ def test_pure_diagonal_with_complex_model():
 
 
 def test_user_nnbf_partial_cancellation_and_node():
-    import sys
     from pathlib import Path
+    from runpy import run_path
 
-    sys.path.append(str(Path(__file__).resolve().parents[2] / "examples"))
-    from molecular_local_energy import NeuralBackflow
+    example = Path(__file__).resolve().parents[2] / "examples/molecular_local_energy.py"
+    NeuralBackflow = run_path(str(example))["NeuralBackflow"]
 
     base = np.array([[[1.0], [1.0]], [[-(1 - 1e-8)], [1.0]]])
     model = NeuralBackflow(
@@ -195,6 +195,55 @@ def test_cuda_packed_unique_on_current_stream():
                 )
                 torch.testing.assert_close(states[inverse], unpack(words, sites, bits))
                 assert len(states) == len(unique)
+    stream.synchronize()
+
+
+@pytest.mark.gpu
+def test_cuda_batched_lu_on_current_stream():
+    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
+    if not library:
+        pytest.skip("set NQS_TEST_CUDA_SIMT_LIBRARY to the explicitly built CUDA library")
+    torch.ops.load_library(library)
+    factor = torch.ops.nqs_torch_simt.batched_lu_
+    generator = torch.Generator().manual_seed(11)
+    a = torch.randn((4, 3, 48, 48), dtype=torch.float64, generator=generator)
+    a[0, 0, :, -1] = 0
+    expected_sign, expected_log = torch.linalg.slogdet(a)
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        matrix = a.mT.contiguous().cuda().mT
+        pivots, info = factor(matrix)
+        diagonal = matrix.diagonal(dim1=-2, dim2=-1)
+        swaps = (pivots != torch.arange(1, 49, device="cuda")).sum(-1)
+        sign = diagonal.sign().prod(-1) * (1 - 2 * (swaps & 1))
+        logabs = diagonal.abs().log().sum(-1)
+        torch.testing.assert_close(sign.cpu(), expected_sign, rtol=0, atol=0)
+        torch.testing.assert_close(logabs.cpu(), expected_log, rtol=1e-12, atol=1e-12)
+        assert info[0, 0].item() == 48 and torch.count_nonzero(info).item() == 1
+        with pytest.raises(RuntimeError, match="column-major"):
+            factor(matrix.contiguous())
+        empty_pivots, empty_info = factor(matrix[:0])
+        assert empty_pivots.shape == (0, 3, 48) and empty_info.shape == (0, 3)
+        slogdet = torch.ops.nqs_torch_simt.warp_slogdet
+        for n in (33, 48, 50, 64):
+            a = torch.randn((7, n, n), dtype=torch.float64, generator=generator)
+            a[1, :, -1] = 0
+            a[2] = torch.eye(n, dtype=a.dtype)
+            a[2, 0, 0], a[2, 1, 1] = -1e-310, 1e308
+            a[3, 0, 0] = float("nan")
+            matrices = a.mT.contiguous().cuda().mT
+            magnitude, sign = slogdet(matrices).unbind(-1)
+            good = [0, 1, 4, 5, 6]
+            expected_sign, expected_log = torch.linalg.slogdet(a[good])
+            torch.testing.assert_close(sign[good].cpu(), expected_sign, atol=0, rtol=0)
+            torch.testing.assert_close(magnitude[good].cpu(), expected_log, atol=1e-11, rtol=1e-11)
+            assert sign[2].item() == -1.0
+            assert magnitude[2].item() == pytest.approx(np.log(1e-310) + np.log(1e308), abs=1e-12)
+            assert magnitude[3].isnan().item()
+            torch.testing.assert_close(matrices.cpu(), a, equal_nan=True, atol=0, rtol=0)
+            assert slogdet(matrices[:0]).shape == (0, 2)
+            with pytest.raises(RuntimeError, match="requires matrix order"):
+                slogdet(matrices[:1, :1, :1])
     stream.synchronize()
 
 

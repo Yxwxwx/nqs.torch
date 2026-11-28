@@ -1,6 +1,7 @@
 """Slater–Condon rows for spatial and spin-orbital chemist integrals."""
 
 from collections import defaultdict
+from functools import cached_property
 from itertools import combinations, product
 from math import comb
 
@@ -169,8 +170,8 @@ def _prepare_integrals(h1e, g2e, irreps, restricted_spin):
     return h, direct, mode_pg, sum(count for count, _ in stats), maximum
 
 
-def _global_templates(h, spin, mode_pg, antisym, np_dtype):
-    """Compile spin- and PG-conserving candidates for a general SZ or SGF space."""
+def _single_templates(h, spin, mode_pg, antisym):
+    """Compile spin/PG-conserving singles and their spectator fields."""
     m = len(h)
     modes = np.arange(m)
     i, a = np.nonzero(
@@ -181,12 +182,14 @@ def _global_templates(h, spin, mode_pg, antisym, np_dtype):
     single = h[a, i].conj()
     use = (single != 0) | (f != 0).any(axis=1)
     i, a, f, single = i[use], a[use], f[use], single[use]
-    singles = np.stack((i, a), axis=1)
+    return np.stack((i, a), axis=1), f.T, single
 
+
+def _double_templates(spin, mode_pg, antisym):
+    """Yield one canonical bra source pair and its nonzero, disjoint ket pairs."""
     buckets = defaultdict(list)
-    for p, q in combinations(range(m), 2):
+    for p, q in combinations(range(len(spin)), 2):
         buckets[(spin[p] + spin[q], mode_pg[p] ^ mode_pg[q])].append((p, q))
-    doubles, weights = [], []
     for pairs in buckets.values():
         a, b = np.array(pairs, dtype=np.int64).T
         # Work one source pair at a time, with no dense spin-orbital ERI.
@@ -197,17 +200,23 @@ def _global_templates(h, spin, mode_pg, antisym, np_dtype):
             nonzero = value != 0
             keep_a, keep_b = target_a[nonzero], target_b[nonzero]
             if len(keep_a):
-                doubles.append(
-                    np.stack(
-                        (np.full_like(keep_a, i), np.full_like(keep_a, j), keep_a, keep_b),
-                        axis=1,
-                    )
-                )
-                weights.append(value[nonzero])
+                yield i, j, keep_a, keep_b, value[nonzero]
 
+
+def _global_doubles(spin, mode_pg, antisym, np_dtype):
+    doubles, weights = [], []
+    for i, j, a, b, value in _double_templates(spin, mode_pg, antisym):
+        doubles.append(np.stack((np.full_like(a, i), np.full_like(a, j), a, b), axis=1))
+        weights.append(value)
     double = np.concatenate(doubles) if doubles else np.empty((0, 4), dtype=np.int64)
     weight = np.concatenate(weights) if weights else np.empty(0, dtype=np_dtype)
-    return singles, f.T, single, double, weight
+    return double, weight
+
+
+def _double_sign(i, j, a, b, pi, pj, pa, pb):
+    # In an interleaved bra, annihilate i then j and create b then a.
+    after_removal = (i < a).to(i.dtype) + (i < b) + (j < a) + (j < b)
+    return 1 - 2 * ((pi + pj + pa + pb - 1 - after_removal) & 1)
 
 
 class MolecularRows:
@@ -219,7 +228,6 @@ class MolecularRows:
     def __init__(self, h1e, g2e, ecore, irreps, ne, ms2):
         self.bits = len(irreps)
         spin_resolved = self.bits == 2
-        n = len(irreps[0])
         off = _numeric_array(ecore, "ecore")
         if off.shape != ():
             raise ValueError("ecore must be scalar")
@@ -240,10 +248,15 @@ class MolecularRows:
         self.dtype = torch.complex128 if np_dtype.kind == "c" else torch.float64
 
         self.fixed_spinors = ne if not spin_resolved else None
+        self.fixed_sz = (
+            ((ne + ms2) // 2, (ne - ms2) // 2)
+            if (spin_resolved and ne is not None and ms2 is not None)
+            else None
+        )
+        self.direct_supported = self.fixed_sz is not None and np.ndim(h1e) == 2
+        self._integrals = h, direct, mode_pg, spin, antisym
         if self.fixed_spinors is None:
-            singles, f, single, double, weight = _global_templates(
-                h, spin, mode_pg, antisym, np_dtype
-            )
+            singles, f, single = _single_templates(h, spin, mode_pg, antisym)
         else:
             singles = np.array(list(product(range(ne), range(ne, m))), dtype=np.int64)
             singles = singles.reshape(-1, 2)
@@ -260,37 +273,57 @@ class MolecularRows:
             single = h.conj()
             hi, lo = np.tril_indices(m, k=-1)
             weight = antisym(lo[:, None], hi[:, None], lo, hi).conj()
-        self.n_singles, self.n_doubles = len(singles), len(double)
-        self.slot_count = self.n_singles + self.n_doubles
-        self.row_capacity = self.slot_count
-        if spin_resolved and ne is not None and ms2 is not None:
-            na, nb = (ne + ms2) // 2, (ne - ms2) // 2
-            va, vb = n - na, n - nb
-            max_singles = na * va + nb * vb
-            max_doubles = comb(na, 2) * comb(va, 2) + comb(nb, 2) * comb(vb, 2) + na * nb * va * vb
-            self.row_capacity = min(self.n_singles, max_singles) + min(self.n_doubles, max_doubles)
-        self._data = tuple(
-            torch.from_numpy(np.ascontiguousarray(a))
-            for a in (
-                diagonal.real,
-                interaction.real,
-                singles,
-                f.astype(np_dtype),
-                single.astype(np_dtype),
-                double,
-                weight.astype(np_dtype),
-            )
+            self._doubles = self._as_tensors(double, weight.astype(np_dtype))
+        self._singles = self._as_tensors(
+            diagonal.real, interaction.real, singles, f.astype(np_dtype), single.astype(np_dtype)
         )
-        self._devices = {torch.device("cpu"): self._data}
-        self.logical = None
-        # Keep the single-word fast path through 32 spatial orbitals.
-        if spin_resolved and m <= 64 and ne is not None and ms2 is not None:
-            from ._qc_occupations import OccupationTemplates
+        self._devices = {}
 
-            self.logical = OccupationTemplates(n, na, nb, h, direct, mode_pg, self.constant)
+    @staticmethod
+    def _as_tensors(*arrays):
+        return tuple(torch.from_numpy(np.ascontiguousarray(a)) for a in arrays)
+
+    @cached_property
+    def _doubles(self):
+        h, _, mode_pg, spin, antisym = self._integrals
+        return self._as_tensors(*_global_doubles(spin, mode_pg, antisym, h.dtype))
+
+    @property
+    def n_singles(self):
+        return len(self._singles[2])
+
+    @property
+    def n_doubles(self):
+        return len(self._doubles[0])
+
+    @property
+    def slot_count(self):
+        return self.n_singles + self.n_doubles
+
+    @cached_property
+    def row_capacity(self):
+        if self.fixed_sz is None:
+            return self.slot_count
+        na, nb = self.fixed_sz
+        n = len(self._singles[0]) // 2
+        va, vb = n - na, n - nb
+        max_singles = na * va + nb * vb
+        max_doubles = comb(na, 2) * comb(va, 2) + comb(nb, 2) * comb(vb, 2) + na * nb * va * vb
+        return min(self.n_singles, max_singles) + min(self.n_doubles, max_doubles)
+
+    @cached_property
+    def logical(self):
+        if self.fixed_sz is None or len(self._integrals[0]) > 128:
+            return None
+        from ._qc_occupations import OccupationTemplates
+
+        h, direct, mode_pg, _, _ = self._integrals
+        return OccupationTemplates(len(h) // 2, *self.fixed_sz, h, direct, mode_pg, self.constant)
 
     def packed(self, x, nvidia, *, padded=False):
-        """Dispatch fixed-spin sectors that fit in a single interleaved word."""
+        """Dispatch packed fixed-spin rows, with two-word support on NVIDIA."""
+        if not nvidia and x.shape[1] > 32:
+            return None
         if self.logical is None or not self.logical.supports(x.device, nvidia):
             return None
         return self.logical.rows(x, nvidia, padded=padded)
@@ -298,7 +331,9 @@ class MolecularRows:
     def rows(self, x):
         """Compact only legal nonzero connections and unpack just the emitted configurations."""
         if x.device not in self._devices:
-            self._devices[x.device] = tuple(a.to(x.device) for a in self._data)
+            self._devices[x.device] = tuple(
+                a.to(x.device) for a in (*self._singles, *self._doubles)
+            )
         h, j_k, single, f, single_h, double, double_v = self._devices[x.device]
 
         occupied = torch.stack((x & 1, x >> 1), dim=-1).flatten(1) if self.bits == 2 else x
@@ -327,12 +362,8 @@ class MolecularRows:
                 & (occupied[:, a] == 0)
                 & (occupied[:, b] == 0)
             )
-            # Annihilate i then j and create b then a. Prefixes are from the original bra.
-            after_removal = (i < a).to(x.dtype) + (i < b) + (j < a) + (j < b)
-            parity = (
-                prefix[:, i] + prefix[:, j] + prefix[:, a] + prefix[:, b] - 1 - after_removal
-            ) & 1
-            slots[:, self.n_singles :] = double_v * (1 - 2 * parity) * allowed
+            sign = _double_sign(i, j, a, b, prefix[:, i], prefix[:, j], prefix[:, a], prefix[:, b])
+            slots[:, self.n_singles :] = double_v * sign * allowed
 
         else:
             order = (torch.arange(x.shape[1], device=x.device) - occupied * x.shape[1]).argsort(1)
@@ -364,13 +395,5 @@ class MolecularRows:
         i, j, a, b = order[:, doubles].unbind(2)
         ket = b * (b - 1) // 2 + a
         bra = j * (j - 1) // 2 + i
-        after_removal = (i < a).to(i.dtype) + (i < b) + (j < a) + (j < b)
-        parity = (
-            prefix.gather(1, i)
-            + prefix.gather(1, j)
-            + prefix.gather(1, a)
-            + prefix.gather(1, b)
-            - 1
-            - after_removal
-        ) & 1
-        slots[:, self.n_singles :] = weight[ket, bra] * (1 - 2 * parity)
+        sign = _double_sign(i, j, a, b, *(prefix.gather(1, k) for k in (i, j, a, b)))
+        slots[:, self.n_singles :] = weight[ket, bra] * sign

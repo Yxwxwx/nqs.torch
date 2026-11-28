@@ -20,6 +20,7 @@ def _local(
     diag,
     offsets,
     val,
+    log_multiplier,
     log,
     inverse,
     output,
@@ -29,6 +30,7 @@ def _local(
     slots: tl.constexpr,
     complex_log: tl.constexpr,
     mapped: tl.constexpr,
+    weighted: tl.constexpr,
     R: tl.constexpr,
     TILES: tl.constexpr,
 ):
@@ -66,6 +68,8 @@ def _local(
     v = tl.load(val + i, i < end, 1.0)
     direct = False
     delta = y - x
+    if weighted:
+        delta += tl.load(log_multiplier + i, i < end, 0.0)
     active = (i < end) & (v != 0) & (y != -float("inf"))
     if complex_log:
         is_pi = tl.abs(phase) == tl.full((), 3.141592653589793, tl.float64)
@@ -89,7 +93,7 @@ def _local(
         scale = tl.full((), 0, tl.float64)
         maximum = scale
     else:
-        magnitude = tl.where(v != 0, y - x + libdevice.log(tl.abs(v)), -float("inf"))
+        magnitude = tl.where(v != 0, delta + libdevice.log(tl.abs(v)), -float("inf"))
         maximum = tl.max(magnitude, axis=0)
         scale = tl.where(maximum == -float("inf"), 0.0, maximum)
         z = libdevice.exp(magnitude - scale) * tl.where(v < 0, -1.0, 1.0)
@@ -151,7 +155,7 @@ def _merge(
     tl.store(status + row, tl.max(tl.load(tile_status + slot, tile < tiles, 0), axis=0))
 
 
-def reduce_rows(diagonal, offsets, values, logs, inverse, capacity):
+def reduce_rows(diagonal, offsets, values, logs, inverse, capacity, log_multiplier=None):
     """Reduce contiguous rows with one or more blocks per row and no atomic accumulation."""
     b = len(diagonal)
     output = torch.empty(b, dtype=logs.dtype, device=logs.device)
@@ -172,6 +176,7 @@ def reduce_rows(diagonal, offsets, values, logs, inverse, capacity):
         diagonal,
         offsets if offsets is not None else values,
         values,
+        log_multiplier if log_multiplier is not None else values,
         flat,
         inverse if inverse is not None else values,
         partial,
@@ -181,6 +186,7 @@ def reduce_rows(diagonal, offsets, values, logs, inverse, capacity):
         slots,
         complex_log,
         inverse is not None,
+        log_multiplier is not None,
         block,
         tiles,
         num_warps=4 if block <= 512 else 8,

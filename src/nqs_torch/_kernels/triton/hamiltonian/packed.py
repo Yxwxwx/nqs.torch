@@ -7,26 +7,37 @@ import triton.language as tl
 
 @triton.jit
 def _pack(
-    x, codes, n_rows, sites: tl.constexpr, bits: tl.constexpr, B: tl.constexpr, S: tl.constexpr
+    x,
+    codes,
+    n_rows,
+    sites: tl.constexpr,
+    bits: tl.constexpr,
+    stride_row: tl.constexpr,
+    stride_site: tl.constexpr,
+    B: tl.constexpr,
+    S: tl.constexpr,
 ):
-    rows = tl.program_id(0) * B + tl.arange(0, B)
+    rows = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    word = tl.program_id(1)
     site = tl.arange(0, S)
+    col = word * (64 // bits) + site
     x = tl.load(
-        x + rows[:, None] * sites + site[None, :],
-        (rows[:, None] < n_rows) & (site[None, :] < sites),
+        x + rows[:, None] * stride_row + col[None, :] * stride_site,
+        (rows[:, None] < n_rows) & (col[None, :] < sites),
         0,
     ).to(tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64)
     y = tl.sum(x << (bits * site[None, :]), 1)
-    tl.store(codes + rows, y, rows < n_rows)
+    tl.store(codes + word * n_rows + rows, y, rows < n_rows)
 
 
 def pack_cuda(x, bits):
     b, n = x.shape
     dtype = torch.int32 if n * bits <= 32 else torch.int64
-    codes = torch.empty(b, device=x.device, dtype=dtype)
+    words = triton.cdiv(n * bits, 64)
+    codes = torch.empty(b if words <= 1 else (words, b), device=x.device, dtype=dtype)
     if b:
-        _pack[(triton.cdiv(b, 32),)](
-            x.contiguous(), codes, b, n, bits, 32, triton.next_power_of_2(n)
+        _pack[(triton.cdiv(b, 32), max(1, words))](
+            x, codes, b, n, bits, *x.stride(), 32, triton.next_power_of_2(min(n, 64 // bits))
         )
     return codes
 
@@ -39,15 +50,21 @@ def _unpack(
     sites: tl.constexpr,
     bits: tl.constexpr,
     stride: tl.constexpr,
+    stride_word: tl.constexpr,
     B: tl.constexpr,
     S: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     site = tl.arange(0, S)
-    word = tl.load(words + row * stride, row < size, 0).to(
-        tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
-    )
-    values = (word[:, None] >> (bits * site[None, :])) & ((1 << bits) - 1)
+    if stride_word:
+        offset = row[:, None] * stride + (bits * site[None, :] // 64) * stride_word
+        word = tl.load(words + offset, (row[:, None] < size) & (site[None, :] < sites), 0)
+        values = (word.to(tl.uint64) >> ((bits * site[None, :]) & 63)) & ((1 << bits) - 1)
+    else:
+        word = tl.load(words + row * stride, row < size, 0).to(
+            tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
+        )
+        values = (word[:, None] >> (bits * site[None, :])) & ((1 << bits) - 1)
     tl.store(
         x + row[:, None] * sites + site[None, :],
         values.to(tl.int64),
@@ -56,22 +73,35 @@ def _unpack(
 
 
 def unpack_cuda(codes, sites, bits):
-    """Decode signed integer storage as an unsigned occupation word in one launch."""
-    size = codes.numel()
+    """Decode one or multiple unsigned occupation words held in signed storage."""
+    size = codes.shape[-1]
     result = torch.empty((size, sites), dtype=torch.int64, device=codes.device)
     if size:
         _unpack[(triton.cdiv(size, 32),)](
-            codes, result, size, sites, bits, codes.stride(0), 32, triton.next_power_of_2(sites)
+            codes,
+            result,
+            size,
+            sites,
+            bits,
+            codes.stride(-1),
+            codes.stride(0) if codes.ndim > 1 else 0,
+            32,
+            triton.next_power_of_2(sites),
         )
     return result
 
 
 @triton.jit
-def _diagonal(words, h, interaction, out, modes: tl.constexpr, K: tl.constexpr, ecore):
+def _diagonal(words, h, interaction, out, modes: tl.constexpr, K: tl.constexpr, ecore, batch=0):
     row = tl.program_id(0)
     word = tl.load(words + row).to(tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64)
     i = tl.arange(0, K)
-    occ = (word >> i) & 1
+    if modes > 64:
+        high = tl.load(words + batch + row).to(tl.uint64)
+        word = tl.where(i < 64, word, high)
+        occ = (word >> (i & 63)) & 1
+    else:
+        occ = (word >> i) & 1
     h1 = tl.load(h + i, i < modes, 0)
     two = tl.load(
         interaction + i[:, None] * modes + i[None, :],

@@ -41,7 +41,7 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 - [四站点 Heisenberg 开链](../examples/heisenberg.py)
 - [四站点 Hubbard 周期链](../examples/hubbard.py)
 - [二维 2×3 Hubbard 周期格点与低能谱](../examples/hubbard_2d.py)
-- [电子与截断声子耦合](../examples/electron_boson.py)
+- [四站点 Hubbard–Holstein 链与截断声子](../examples/electron_boson.py)
 
 ## 模型构造与矩阵行
 
@@ -61,3 +61,5 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 `HamiltonianDriver.get_qc_hamiltonian` 从数值积分构造分子 H。可使用外部积分文件，或在可选环境中用 PySCF 提取冻结芯和活性空间数据。[分子 Hamiltonian 与局域能](molecular_local_energy.md)
 
 求低能谱和理解设备选择见[稀疏精确对角化](exact.md)。
+
+构造的 H 可以交给同一个[精确或半随机局域能估计器](local_energy.md)。自定义算符串的 direct 模式直接抽取编译槽编号。

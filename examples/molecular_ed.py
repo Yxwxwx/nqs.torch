@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
 
+    # A. Run the requested mean-field calculation and extract active-space integrals.
     mol = gto.M(atom="N 0 0 0; N 0 0 1.1", basis="sto-3g", symmetry="D2h", verbose=0)
     method = {"rhf": scf.RHF, "uhf": scf.UHF, "ghf": scf.GHF, "dhf": scf.DHF}
     mf = method[args.scf](mol)
@@ -33,14 +34,19 @@ def main():
     n, electrons, spin, ecore, h1, g2, labels = extract(
         mf, ncore=args.ncore, ncas=args.ncas, pg_symm=point_group
     )
+    # B. Build the Hamiltonian in the selected particle-number sector.
     driver = HamiltonianDriver()
     spin_resolved = args.scf in ("rhf", "uhf")
     groups = ("U1Fermi", "U1") if spin_resolved else ("U1Fermi",)
     sector = {0: electrons, 1: spin} if spin_resolved else {0: electrons}
-    driver.set_symmetry_groups(*groups, *(("AbelianPG",) if point_group else ()))
-    driver.initialize_system(n, sector=sector, orb_sym=labels)
-    h = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore, iprint=1)
-    sol = h.diagonalize(
+    if point_group:
+        groups += ("AbelianPG",)
+    driver.set_symmetry_groups(*groups)
+    driver.initialize_system(n_sites=n, sector=sector, orb_sym=labels)
+    H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
+
+    # C. Solve for the ground state and print the residual in Hartree.
+    result = H.diagonalize(
         k=1,
         device=args.device,
         representation="csr",
@@ -48,9 +54,9 @@ def main():
         memory_budget_bytes=4 << 30,
     )
     print(f"{args.scf.upper()} reference {mf.e_tot:.15f} Eh")
-    print(f"ED dimension {h.index.dimension}, dtype {sol.dtype}")
-    print(f"Ground energy {sol.eigenvalues.item():.15f} Eh")
-    print(f"Absolute residual {sol.absolute_residuals.item():.3e} Eh")
+    print(f"ED dimension {H.index.dimension}, dtype {result.dtype}")
+    print(f"Ground energy {result.eigenvalues.item():.15f} Eh")
+    print(f"Absolute residual {result.absolute_residuals.item():.3e} Eh")
 
 
 if __name__ == "__main__":
