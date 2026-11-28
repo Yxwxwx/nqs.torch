@@ -12,7 +12,7 @@ from ._packed import PackedConnections, PaddedConnections, compact_cpu, compact_
 class OccupationTemplates:
     """Templates index each bra's occupied and virtual lists, sorted within each spin."""
 
-    def __init__(self, n, na, nb, h, eri, orbital_sym, ecore):
+    def __init__(self, n, na, nb, h, direct, mode_pg, ecore):
         self.n, self.na, self.nb = n, na, nb
         occupied = (range(na), range(n, n + nb))
         vacant = (range(na, n), range(n + nb, 2 * n))
@@ -27,14 +27,8 @@ class OccupationTemplates:
         singles = np.asarray(single, dtype=np.int32).reshape(-1, 2)
         doubles = np.asarray(double, dtype=np.int32).reshape(-1, 4)
         self.slots = len(singles) + len(doubles)
-        self.has_pg = len(set(orbital_sym)) > 1
+        self.has_pg = len(set(mode_pg)) > 1
         modes = np.arange(2 * n)
-        spin = modes & 1
-        spatial = modes // 2
-
-        def direct(p, q, r, s):
-            return eri(p, q, r, s) * ((p & 1) == (q & 1)) * ((r & 1) == (s & 1))
-
         # Spectator interaction F[a,i,k] for single excitations and diagonal J-K.
         a, i, k = modes[:, None, None], modes[None, :, None], modes[None, None, :]
         f = direct(a, i, k, k) - direct(a, k, k, i)
@@ -46,16 +40,15 @@ class OccupationTemplates:
         p, q = np.tril_indices(len(keys))
         a, b, i, j = lo[p], hi[p], lo[q], hi[q]
         v = direct(a, i, b, j) - direct(a, j, b, i)
-        h1 = h[spatial[:, None], spatial] * (spin[:, None] == spin)
-        d = h.diagonal()[spatial].copy()
+        d = h.diagonal().copy()
         jk = f[modes, modes, :].copy()
         self.host = (
             singles,
             doubles,
-            h1,
+            h,
             f,
             v,
-            np.asarray(orbital_sym)[spatial],
+            mode_pg,
             d,
             jk,
             np.asarray(ecore, dtype=np.float64),

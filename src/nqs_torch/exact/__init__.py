@@ -14,6 +14,7 @@ from nqs_torch._dispatch import use_nvidia_csr, validate_execution
 from ._block import solve_block
 from ._operator import (
     DEFAULT_BUDGET,
+    _assemble_csr,
     _budgeted_chunk,
     _bytes_per_row,
     _csr_budget,
@@ -42,6 +43,8 @@ class Eigenpairs:
     iterations: int | None
     matvecs: int
     restarts: int
+    basis_slice: slice | None = None
+    global_dimension: int | None = None
 
 
 class ConvergenceError(RuntimeError):
@@ -185,12 +188,14 @@ def diagonalize(
     dense_max_dimension=256,
     assume_hermitian=False,
     execution="auto",
+    process_group=None,
 ):
     """Return lowest eigenpairs with independently recomputed residuals and basis metadata.
 
     CPU sparse solves use ARPACK. Other PyTorch devices use device-resident
     block Rayleigh–Ritz. execution="torch" selects the portable tensor path
-    and disables NVIDIA-specific tuning.
+    and disables NVIDIA-specific tuning. Pass an initialized process group
+    on every participating rank for a single row-sharded sparse solve.
     """
     if which != "SA":
         raise ValueError("only lowest algebraic eigenvalues (which='SA') are supported")
@@ -209,8 +214,17 @@ def diagonalize(
     device = resolve_device(device, dtype)
     validate_execution(execution)
     nvidia_tuning = use_nvidia_csr(device, execution)
-    on_cpu = device.type == "cpu"
+    shard = None
+    if process_group is not None:
+        from ._distributed import SectorShard
+
+        if representation == "dense":
+            raise ValueError("distributed ED requires csr, matrix_free or auto")
+        shard = SectorShard(process_group, d)
+    on_cpu = device.type == "cpu" and shard is None
     budget = available_memory(device, budget)
+    if shard is not None:
+        budget = shard.minimum_budget(min(budget, 2**63 - 1), device)
     maxiter = index(maxiter) if maxiter is not None else (10 * d if on_cpu else 300)
     if maxiter < 1:
         raise ValueError("maxiter must be positive")
@@ -237,8 +251,11 @@ def diagonalize(
         if on_cpu:
             vector_bytes = item * (d * (ncv + 8 * k + 12) + 4 * ncv * ncv)
         else:
-            vector_bytes = item * (d * (6 * subspace + 8 * k + 12) + 4 * subspace**2)
-    csr_bytes = _csr_budget(h)
+            resident = d if shard is None else shard.padded_rows
+            vector_bytes = item * (resident * (6 * subspace + 8 * k + 12) + 4 * subspace**2)
+            if shard is not None:
+                vector_bytes += item * ((shard.world + 1) * resident * min(d, k + 2))
+    csr_bytes = _csr_budget(h, None if shard is None else shard.padded_rows)
     csr_copies = 1 if on_cpu else 2
     if not h._plan.hermitian and not assume_hermitian:
         csr_copies = max(csr_copies, 4)
@@ -270,6 +287,8 @@ def diagonalize(
             raise ValueError("D=1 Hamiltonian has a nonreal diagonal")
         e = diagonal.real
         u = torch.ones((1, 1), dtype=dtype, device=device)
+        if shard is not None:
+            u = u[shard.rows]
 
         def apply(v):
             return diagonal[:, None] * v
@@ -278,7 +297,16 @@ def diagonalize(
         representation, reason = "analytic", "one-dimensional sector"
     else:
         if has_csr:
-            matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian)
+            if shard is None:
+                matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian)
+            else:
+                hermiticity = _check_matrix_free(h, assume_hermitian)
+                available = (
+                    budget - vector_bytes - csr_copies * csr_bytes - chunk * _bytes_per_row(h)
+                )
+                matrix = _assemble_csr(
+                    h, chunk, shard.rows.start, shard.rows.stop, available, execution=execution
+                )
             if not on_cpu and representation != "dense":
                 sparse = torch.sparse_csr_tensor(
                     torch.from_numpy(matrix.indptr).to(device),
@@ -290,6 +318,10 @@ def diagonalize(
                 )
 
                 def apply(v):
+                    if shard is not None:
+                        v = shard.gather(v)
+                    if not sparse.shape[0]:
+                        return v[:0]
                     return _device_csr_mm(sparse, v, tune=nvidia_tuning)
 
             elif representation == "dense":
@@ -309,13 +341,21 @@ def diagonalize(
             chunk = _budgeted_chunk(h, budget, vector_bytes, chunk, min(d, k + 2))
             available = budget - vector_bytes - _bytes_per_row(h, min(d, k + 2))
             apply = _matrix_free(
-                h, chunk, device=device, index_budget=available, execution=execution
+                h,
+                chunk,
+                device=device,
+                index_budget=available,
+                execution=execution,
+                shard=shard,
             )
 
         if h._definition is not None and h._plan.row_capacity == 0 and representation != "dense":
             e = torch.full((k,), np.real(h._plan.constant), dtype=torch.float64, device=device)
-            u = torch.zeros((d, k), dtype=dtype, device=device)
-            u.diagonal().fill_(1)
+            start, stop = (0, d) if shard is None else (shard.rows.start, shard.rows.stop)
+            u = torch.zeros((stop - start, k), dtype=dtype, device=device)
+            if start < min(stop, k):
+                columns = torch.arange(start, min(stop, k), device=device)
+                u[columns - start, columns] = 1
             solver = "analytic scalar operator"
         elif representation == "dense":
             e, u = torch.linalg.eigh(dense)
@@ -331,7 +371,8 @@ def diagonalize(
                 maxiter=maxiter,
                 seed=seed,
                 subspace=subspace,
-                cholesky=nvidia_tuning and d >= 512,
+                cholesky=(nvidia_tuning or shard is not None) and d >= 512,
+                shard=shard,
             )
             solver = "PyTorch restarted block Rayleigh–Ritz"
         else:
@@ -355,9 +396,12 @@ def diagonalize(
         relative = torch.from_numpy(av / np.maximum(1, np.abs(energies)))
         orthogonality = float(np.linalg.norm(v.conj().T @ v - np.eye(len(e)), ord=2))
     elif len(e):
-        absolute = (apply(u) - u * e).norm(dim=0)
+        errors = apply(u) - u * e
+        absolute = errors.norm(dim=0) if shard is None else shard.norms(errors)
         relative = absolute / e.abs().clamp_min(1)
-        gram = u.mH @ u - torch.eye(len(e), dtype=dtype, device=device)
+        gram = (u.mH @ u if shard is None else shard.gram(u, u)) - torch.eye(
+            len(e), dtype=dtype, device=device
+        )
         orthogonality = float(torch.linalg.matrix_norm(gram, ord=2))
     else:
         relative, absolute = e.clone(), e.clone()
@@ -379,6 +423,8 @@ def diagonalize(
         iterations,
         matvecs,
         restarts,
+        None if shard is None else shard.rows,
+        None if shard is None else d,
     )
     if not converged:
         raise ConvergenceError(

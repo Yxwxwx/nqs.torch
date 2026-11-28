@@ -12,4 +12,5 @@ if [[ -z $scratch ]]; then
 fi
 df -h "$scratch"
 export TMPDIR=$scratch PYSCF_TMPDIR=$scratch TRITON_CACHE_DIR="$scratch/triton"
+export TORCHINDUCTOR_CACHE_DIR="$scratch/torchinductor"
 printf 'scratch=%s\n' "$scratch"

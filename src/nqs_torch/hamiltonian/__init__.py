@@ -68,48 +68,70 @@ class HamiltonianDriver:
                     raise ValueError(f"invalid target {value!r} for charge {key!r}") from error
         if orb_sym is not None:
             orb_sym = tuple(orb_sym)
-            if len(orb_sym) != n_sites or any(
-                not isinstance(g, Integral) or isinstance(g, (bool, np.bool_)) or not 0 <= g <= 7
-                for g in orb_sym
+            split = len(orb_sym) == 2 and all(
+                isinstance(g, (tuple, list, np.ndarray)) for g in orb_sym
+            )
+            labels = tuple(map(tuple, orb_sym)) if split else (orb_sym,)
+            if any(
+                len(row) != n_sites
+                or any(
+                    not isinstance(g, Integral)
+                    or isinstance(g, (bool, np.bool_))
+                    or not 0 <= g <= 7
+                    for g in row
+                )
+                for row in labels
             ):
                 raise ValueError("orb_sym must contain one normalized XOR irrep (0..7) per orbital")
-            if not any(a.group == "AbelianPG" for a in self._charge_axes) and any(orb_sym):
+            if not any(a.group == "AbelianPG" for a in self._charge_axes) and any(map(any, labels)):
                 raise ValueError("nonzero orbital irreps require an AbelianPG axis")
-            orb_sym = tuple(map(int, orb_sym))
+            labels = tuple(tuple(map(int, row)) for row in labels)
+            orb_sym = labels if split else labels[0]
         self.n_sites = int(n_sites)
         self._sector = selected
         self._orb_sym = orb_sym
         self.ghamil = None
 
     def get_qc_hamiltonian(self, *, h1e, g2e, ecore=0.0, iprint=0):
-        """Build a real molecular Hamiltonian from chemist s1, s4 or s8 ERIs."""
+        """Build SZ (RHF/UHF) or SGF (GHF/DHF) rows from numerical chemist integrals."""
         from ._qc import MolecularRows
 
         self._initialized()
         groups = tuple(a.group for a in self._charge_axes)
-        pg = groups == ("U1Fermi", "U1", "AbelianPG")
-        if not pg and groups != ("U1Fermi", "U1"):
-            raise ValueError("QC requires U1Fermi, U1, and optionally AbelianPG in this order")
-        if pg and self._orb_sym is None:
+        pg = groups[-1:] == ("AbelianPG",)
+        charges_only = groups[:-1] if pg else groups
+        if charges_only not in (("U1Fermi", "U1"), ("U1Fermi",)):
+            raise ValueError("QC requires U1Fermi, optional U1 for SZ, then optional AbelianPG")
+        if pg and self._orb_sym is None and self._charge_axes is not _LEGACY_AXES:
             raise ValueError("QC with AbelianPG requires orb_sym, including explicit zeros for C1")
-        if pg and not 0 <= self._sector.get(2, 0) <= 7:
+        if pg and not 0 <= self._sector.get(len(groups) - 1, 0) <= 7:
             raise ValueError("the normalized target irrep must be in 0..7")
-        ne, ms2 = self._sector.get(0), self._sector.get(1)
-        if ne is not None and not 0 <= ne <= 2 * self.n_sites:
+        sz = len(charges_only) == 2
+        ne, ms2 = self._sector.get(0), self._sector.get(1) if sz else None
+        if ne is not None and not 0 <= ne <= (1 + sz) * self.n_sites:
             raise ValueError("electron number is outside the orbital space")
         if ms2 is not None and (
             abs(ms2) > self.n_sites
             or (ne is not None and ((ne - ms2) % 2 or abs(ms2) > min(ne, 2 * self.n_sites - ne)))
         ):
             raise ValueError("spin projection is incompatible with the electron and orbital counts")
-        irreps = self._orb_sym if pg else (0,) * self.n_sites
-        charges = tuple(
-            tuple(
-                self.Q(n, s, *([g if n == 1 else 0] if pg else []))
-                for n, s in ((0, 0), (1, 1), (1, -1), (2, 0))
+        orbital_labels = self._orb_sym if self._orb_sym is not None else (0,) * self.n_sites
+        split = isinstance(orbital_labels[0], tuple)
+        if split and (not sz or np.ndim(h1e) != 3):
+            raise ValueError("separate alpha/beta irreps require unrestricted SZ integrals")
+
+        def q(*values, irrep=0):
+            return self.Q(*values, irrep) if pg else self.Q(*values)
+
+        if sz:
+            irreps = orbital_labels if split else (orbital_labels, orbital_labels)
+            charges = tuple(
+                (q(0, 0), q(1, 1, irrep=a), q(1, -1, irrep=b), q(2, 0, irrep=a ^ b))
+                for a, b in zip(*irreps, strict=True)
             )
-            for g in irreps
-        )
+        else:
+            irreps = (orbital_labels,)
+            charges = tuple((q(0), q(1, irrep=g)) for g in orbital_labels)
         space = Space(charges, self._sector, self._charge_axes)
         plan = MolecularRows(h1e, g2e, ecore, irreps, ne, ms2)
         if iprint:
@@ -284,7 +306,8 @@ class Hamiltonian:
         if execution != "auto" or (not nvidia and x.device.type != "cpu"):
             return None
         if self._definition is None:
-            result, bits = self._plan.packed(x, nvidia, padded=padded), 2
+            result = self._plan.packed(x, nvidia, padded=padded)
+            bits = self._plan.bits
         elif self._hubbard is not None:
             result, bits = self._hubbard.packed(x, nvidia, padded=padded), 2
         elif self._exchange is not None:

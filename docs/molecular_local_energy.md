@@ -47,7 +47,33 @@ values = local_energy(H, model, x, chunk_size=4096)
 
 每站点依次是 `0, α, β, αβ`，其 irrep 为 `0, γp, γp, 0`。Fock 基按站点升序、站点内 α 再 β。与自旋分块软件比较时，需要将 $(-1)^{\sum_{i<j}n_{i\beta}n_{j\alpha}}$ 同时应用于波函数和 H 的基序变换。
 
-`h1e` 是形状 `(n,n)` 的实对称数组。`g2e` 是 chemist $(pq|rs)$。一电子项为 $h_{pq}a^\dagger_{p\sigma}a_{q\sigma}$，二电子项为 $\tfrac12 (pq|rs)a^\dagger_{p\sigma}a^\dagger_{r\tau}a_{s\tau}a_{q\sigma}$，对全部指标求和。设 `p = n*(n+1)//2`，支持 `(n,n,n,n)`、`(p,p)` 或 `(p*(p+1)//2,)`。配对索引按较大轨道号对应的下三角行计算。对称性校验允许至多 `1e-12 Eh` 的舍入差；稍有差异的对称伙伴合并为其平均值，PG 禁阻元素归零，超阈值报错。`iprint=1` 显示禁阻元素统计与激发模板数。所有合法激发保留精确非零系数。给同一份积分传 `ecore=0` 可计算去常数的活性空间 H，原 H 的每个对角、谱根和局域能相差一次常数。
+`h1e` 在 RHF 路径是形状 `(n,n)` 的实对称数组。`g2e` 是 chemist $(pq|rs)$。一电子项为 $h_{pq}a^\dagger_{p\sigma}a_{q\sigma}$，二电子项为 $\tfrac12 (pq|rs)a^\dagger_{p\sigma}a^\dagger_{r\tau}a_{s\tau}a_{q\sigma}$，对全部指标求和。设 `p = n*(n+1)//2`，支持 `(n,n,n,n)`、`(p,p)` 或 `(p*(p+1)//2,)`。配对索引按较大轨道号对应的下三角行计算。对称性校验允许至多 `1e-12 Eh` 的舍入差。稍有差异的对称伙伴合并为其平均值，PG 禁阻元素归零，超阈值报错。`iprint=1` 显示禁阻元素统计与激发模板数。所有合法激发保留精确非零系数。给同一份积分传 `ecore=0` 可计算去常数的活性空间 H，原 H 的每个对角、谱根和局域能相差一次常数。
+
+## UHF、GHF 和 DHF
+
+四种提取器都返回 `(ncas, n_elec, spin, ecore, h1e, g2e, orb_sym)`，保留输入 MO 次序。`ncore` 代表冻结的已占据对。
+
+| SCF | 扇区和局域基 | 积分 |
+| --- | --- | --- |
+| RHF | SZ，空间轨道的四态基 | FP64，一组空间轨道积分 |
+| UHF | SZ，空间轨道的四态基 | FP64，`(hα, hβ)` 和 `(gαα, gαβ, gββ)` |
+| GHF | SGF，自旋轨道的 `0/1` 基 | FP64，自旋轨道 s1/s4/s8 |
+| DHF | SGF，无对近似下的旋量轨道 `0/1` 基 | Complex128，旋量轨道 s1 |
+
+`get_uhf_integrals(mf, ncore=..., g2e_symm=8)` 对同自旋积分返回 s8，对混合自旋 `gαβ` 返回 s4。混合积分的左轨道对是 α，右轨道对是 β，交换轨道对得到 `gβα`。`orb_sym` 可传一个共用标签向量，或传 `(labels_alpha, labels_beta)`。双占据站点的 irrep 为两标签 XOR。
+
+GHF 和 DHF 的输入 `ncas` 计轨道对，返回的第一项计展开后的单个自旋轨道数。传给 driver 的 `n_sites` 使用这个返回值。SGF 使用电子数轴及可选的阿贝尔点群轴，返回元组中的 `spin` 保留 PySCF 的名义自旋。DHF 在无对近似下取四分量参考的电子分支，并按 PySCF 的 Gaunt 或 Breit 设置变换两电子积分。DHF 使用 `pg_symm=False`。复数积分保留粒子交换和复共轭对称性，矩阵行按 `H[x,y]` 返回。
+
+```python
+mf = scf.DHF(mol).set(with_gaunt=True, with_breit=True).run(conv_tol=1e-12)
+n, electrons, _, ecore, h1, g2, labels = itg.get_dhf_integrals(mf, pg_symm=False)
+driver = HamiltonianDriver()
+driver.set_symmetry_groups("U1Fermi")
+driver.initialize_system(n, target=driver.Q(electrons), orb_sym=labels)
+H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
+```
+
+[N₂ 四种 SCF 的完整 ED 示例](../examples/molecular_ed.py) · [block2 积分接口](https://github.com/block-hczhai/block2-preview/blob/master/pyblock2/_pyscf/ao2mo/integrals.py)
 
 ## 用户波函数
 

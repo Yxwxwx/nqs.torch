@@ -14,11 +14,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-nvidia = ["triton==3.7.1"]
+nvidia = ["triton>=3.7.1"]
 pyscf = ["pyscf>=2.15.1"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.12"]
+native = ["ninja>=1.11"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

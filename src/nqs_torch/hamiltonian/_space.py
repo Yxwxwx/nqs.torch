@@ -343,11 +343,14 @@ class SectorIndex:
             node = next_ids[node, s]
         return np.stack(states, axis=1)
 
-    def iter_chunks(self, chunk_size=4096, device="cpu"):
+    def iter_chunks(self, chunk_size=4096, device="cpu", *, start=0, stop=None):
         """Yield contiguous chunks of the sector basis in ascending rank order."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be positive")
         self.require_int64()
-        for start in range(0, self.dimension, chunk_size):
-            ranks = torch.arange(start, min(self.dimension, start + chunk_size), device=device)
+        stop = self.dimension if stop is None else stop
+        if not 0 <= start <= stop <= self.dimension:
+            raise ValueError("row range is outside the sector")
+        for first in range(start, stop, chunk_size):
+            ranks = torch.arange(first, min(stop, first + chunk_size), device=device)
             yield self._unrank(ranks)

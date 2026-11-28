@@ -1,7 +1,7 @@
-"""Slater–Condon rows for real chemist integrals in the interleaved Fock basis."""
+"""Slater–Condon rows for spatial and spin-orbital chemist integrals."""
 
 from collections import defaultdict
-from itertools import combinations
+from itertools import combinations, product
 from math import comb
 
 import numpy as np
@@ -13,13 +13,16 @@ from ._rows import Connections
 _INTEGRAL_ATOL = 1e-12
 
 
-def _real_array(value, label):
+def _numeric_array(value, label, *, complex_ok=False):
     value = np.asarray(value)
-    if value.dtype.kind not in "iuf":
-        raise TypeError(f"{label} must be a real numeric array")
-    value = np.array(value, dtype=np.float64, order="C", copy=True)
+    if value.dtype.kind not in ("iufc" if complex_ok else "iuf"):
+        raise TypeError(
+            f"{label} must be a {'real or complex' if complex_ok else 'real'} numeric array"
+        )
+    dtype = np.complex128 if np.iscomplexobj(value) else np.float64
+    value = np.array(value, dtype=dtype, order="C", copy=True)
     if not np.isfinite(value).all():
-        raise ValueError(f"{label} must be finite in float64")
+        raise ValueError(f"{label} must be finite in {np.dtype(dtype).name}")
     return value
 
 
@@ -47,111 +50,220 @@ def _forbidden_stats(array, mask):
     return int(np.count_nonzero(bad)), float(abs(bad).max(initial=0))
 
 
-def _eri_pairs(g, n, p, q, orb):
+def _eri_pairs(g, n, p, q, orb, other=None):
     """Audit the supplied layout and canonicalize it to symmetric spatial pairs."""
     k = len(p)
     irrep = orb[p] ^ orb[q]
-    forbidden = irrep[:, None] != irrep
+    right = irrep if other is None else other[p] ^ other[q]
+    forbidden = irrep[:, None] != right
     if g.shape == (n,) * 4:
         full = orb[:, None] ^ orb
-        stats = _forbidden_stats(g, full[:, :, None, None] != full[None, None, :, :])
-        for other in (g.swapaxes(0, 1), g.swapaxes(2, 3), g.transpose(2, 3, 0, 1)):
-            _check_symmetry(g, other, "g2e")
+        full_right = full if other is None else other[:, None] ^ other
+        stats = _forbidden_stats(g, full[:, :, None, None] != full_right[None, None, :, :])
+        for partner in (g.swapaxes(0, 1), g.swapaxes(2, 3)):
+            _check_symmetry(g, partner, "g2e")
+        if other is None:
+            _check_symmetry(g, g.transpose(2, 3, 0, 1), "g2e")
+        for axis in (0, 2):
+            g = g + 0.5 * (g.swapaxes(axis, axis + 1) - g)
         g = g[p[:, None], q[:, None], p, q]
-    elif g.shape == (k * (k + 1) // 2,):
+    elif other is None and g.shape == (k * (k + 1) // 2,):
         stats = _forbidden_stats(g, forbidden[np.tril_indices(k)])
         pairs = np.arange(k)
         g = g[_pair(pairs[:, None], pairs)]
     elif g.shape == (k, k):
         stats = _forbidden_stats(g, forbidden)
     else:
-        raise ValueError(f"g2e must be s1 {(n,) * 4}, s4 {(k, k)} or s8 {(k * (k + 1) // 2,)}")
-    g = _symmetrize(g, "g2e")
+        layouts = f"s1 {(n,) * 4} or s4 {(k, k)}"
+        if other is None:
+            layouts += f" or s8 {(k * (k + 1) // 2,)}"
+        raise ValueError(f"g2e must be {layouts}")
+    if other is None:
+        g = _symmetrize(g, "g2e")
     g[forbidden] = 0
     return g, stats
+
+
+def _prepare_integrals(h1e, g2e, irreps, restricted_spin):
+    """Return the spin-mode one-body matrix, a Coulomb lookup, and PG statistics."""
+    n = len(irreps[0])
+    unrestricted = restricted_spin and np.ndim(h1e) == 3
+    h = _numeric_array(h1e, "h1e", complex_ok=not restricted_spin)
+    expected = (2, n, n) if unrestricted else (n, n)
+    if h.shape != expected:
+        raise ValueError(f"h1e must have shape {expected}")
+    mode_pg = np.stack(irreps, axis=1).flatten()
+    if unrestricted:
+        spin = np.arange(2 * n) & 1
+        site = np.arange(2 * n) >> 1
+        h = h[spin[:, None], site[:, None], site] * (spin[:, None] == spin)
+    elif restricted_spin:
+        h = np.kron(h, np.eye(2))
+
+    forbidden_h = mode_pg[:, None] != mode_pg
+    h_stats = _forbidden_stats(h, forbidden_h)
+    if np.iscomplexobj(h):
+        _check_symmetry(h, h.T.conj(), "h1e")
+        h = h + 0.5 * (h.T.conj() - h)
+    else:
+        h = _symmetrize(h, "h1e")
+    h[forbidden_h] = 0
+
+    p, q = np.tril_indices(n)
+    alpha = np.asarray(irreps[0])
+    if unrestricted:
+        beta = np.asarray(irreps[1])
+        if (
+            not isinstance(g2e, (tuple, list, np.ndarray))
+            or (isinstance(g2e, np.ndarray) and not g2e.ndim)
+            or len(g2e) != 3
+        ):
+            raise ValueError("unrestricted g2e must contain (aa, ab, bb)")
+        aa, ab, bb = (_numeric_array(x, "g2e") for x in g2e)
+        aa, sa = _eri_pairs(aa, n, p, q, alpha)
+        ab, sx = _eri_pairs(ab, n, p, q, alpha, other=beta)
+        bb, sb = _eri_pairs(bb, n, p, q, beta)
+        g_stats = (sa, sx, sb)
+        blocks = np.stack((np.stack((aa, ab)), np.stack((ab.T, bb))))
+
+        def coulomb(a, i, b, j):
+            return blocks[a & 1, b & 1, _pair(a >> 1, i >> 1), _pair(b >> 1, j >> 1)]
+
+    else:
+        g = _numeric_array(g2e, "g2e", complex_ok=not restricted_spin)
+        if np.iscomplexobj(g):
+            if g.shape != (n,) * 4:
+                raise ValueError("complex spin-orbital g2e must be a full s1 tensor")
+            swap = (2, 3, 0, 1)
+            adjoint = (1, 0, 3, 2)
+            _check_symmetry(g, g.transpose(swap), "g2e")
+            _check_symmetry(g, g.transpose(adjoint).conj(), "g2e")
+            g = g + 0.5 * (g.transpose(swap) - g)
+            g = g + 0.5 * (g.transpose(adjoint).conj() - g)
+            gamma = alpha[:, None] ^ alpha
+            forbidden = gamma[:, :, None, None] != gamma
+            g_stats = (_forbidden_stats(g, forbidden),)
+            g[forbidden] = 0
+
+            def coulomb(a, i, b, j):
+                return g[a, i, b, j]
+
+        else:
+            g, stats = _eri_pairs(g, n, p, q, alpha)
+            g_stats = (stats,)
+            shift = int(restricted_spin)
+
+            def coulomb(a, i, b, j):
+                return g[_pair(a >> shift, i >> shift), _pair(b >> shift, j >> shift)]
+
+    def direct(a, i, b, j):
+        value = coulomb(a, i, b, j)
+        if restricted_spin:
+            value = value * ((a & 1) == (i & 1)) * ((b & 1) == (j & 1))
+        return value
+
+    stats = (h_stats, *g_stats)
+    maximum = max(value for _, value in stats)
+    if maximum > _INTEGRAL_ATOL:
+        raise ValueError(f"PG-forbidden integral {maximum:.6g} Eh exceeds 1e-12 Eh")
+    return h, direct, mode_pg, sum(count for count, _ in stats), maximum
+
+
+def _global_templates(h, spin, mode_pg, antisym, np_dtype):
+    """Compile spin- and PG-conserving candidates for a general SZ or SGF space."""
+    m = len(h)
+    modes = np.arange(m)
+    i, a = np.nonzero(
+        (modes[:, None] != modes) & (spin[:, None] == spin) & (mode_pg[:, None] == mode_pg)
+    )
+    # Excitations are generated from an input bra. Conjugate the ket-bra integrals.
+    f = antisym(a[:, None], modes, i[:, None], modes).conj()
+    single = h[a, i].conj()
+    use = (single != 0) | (f != 0).any(axis=1)
+    i, a, f, single = i[use], a[use], f[use], single[use]
+    singles = np.stack((i, a), axis=1)
+
+    buckets = defaultdict(list)
+    for p, q in combinations(range(m), 2):
+        buckets[(spin[p] + spin[q], mode_pg[p] ^ mode_pg[q])].append((p, q))
+    doubles, weights = [], []
+    for pairs in buckets.values():
+        a, b = np.array(pairs, dtype=np.int64).T
+        # Work one source pair at a time, with no dense spin-orbital ERI.
+        for i, j in pairs:
+            valid = (a != i) & (a != j) & (b != i) & (b != j)
+            target_a, target_b = a[valid], b[valid]
+            value = antisym(target_a, target_b, i, j).conj()
+            nonzero = value != 0
+            keep_a, keep_b = target_a[nonzero], target_b[nonzero]
+            if len(keep_a):
+                doubles.append(
+                    np.stack(
+                        (np.full_like(keep_a, i), np.full_like(keep_a, j), keep_a, keep_b),
+                        axis=1,
+                    )
+                )
+                weights.append(value[nonzero])
+
+    double = np.concatenate(doubles) if doubles else np.empty((0, 4), dtype=np.int64)
+    weight = np.concatenate(weights) if weights else np.empty(0, dtype=np_dtype)
+    return singles, f.T, single, double, weight
 
 
 class MolecularRows:
     """Immutable excitation metadata with lazy per-device tensor tables."""
 
-    dtype = torch.float64
     hermitian = True
     possible_leak = None
 
     def __init__(self, h1e, g2e, ecore, irreps, ne, ms2):
-        n = len(irreps)
-        h = _real_array(h1e, "h1e")
-        g = _real_array(g2e, "g2e")
-        off = _real_array(ecore, "ecore")
-        if h.shape != (n, n) or off.shape != ():
-            raise ValueError(f"h1e must have shape {(n, n)} and ecore must be scalar")
+        self.bits = len(irreps)
+        spin_resolved = self.bits == 2
+        n = len(irreps[0])
+        off = _numeric_array(ecore, "ecore")
+        if off.shape != ():
+            raise ValueError("ecore must be scalar")
         self.constant = float(off)
-        p, q = np.tril_indices(n)
-        orb = np.asarray(irreps, dtype=np.int64)
-        forbidden_h = orb[:, None] != orb
-        n_h_bad, max_h_bad = _forbidden_stats(h, forbidden_h)
-        g, (n_g_bad, max_g_bad) = _eri_pairs(g, n, p, q, orb)
-        self.forbidden_count = n_h_bad + n_g_bad
-        self.forbidden_max = max(max_h_bad, max_g_bad)
-        if self.forbidden_max > _INTEGRAL_ATOL:
-            raise ValueError(f"PG-forbidden integral {self.forbidden_max:.6g} Eh exceeds 1e-12 Eh")
-        h = _symmetrize(h, "h1e")
-        h[forbidden_h] = 0
-
-        m = 2 * n
+        h, direct, mode_pg, self.forbidden_count, self.forbidden_max = _prepare_integrals(
+            h1e, g2e, irreps, spin_resolved
+        )
+        m = len(h)
         modes = np.arange(m)
-        mode_pg = orb[modes // 2]
-
-        def eri(a, i, b, j):
-            return g[_pair(a // 2, i // 2), _pair(b // 2, j // 2)]
+        spin = modes & 1 if spin_resolved else np.zeros(m, dtype=np.int64)
 
         def antisym(a, b, i, j):
-            return eri(a, i, b, j) * ((a % 2 == i % 2) & (b % 2 == j % 2)) - eri(a, j, b, i) * (
-                (a % 2 == j % 2) & (b % 2 == i % 2)
-            )
+            return direct(a, i, b, j) - direct(a, j, b, i)
 
-        diagonal = h.diagonal()[modes // 2]
+        diagonal = h.diagonal().real
         interaction = antisym(modes[:, None], modes, modes[:, None], modes)
+        np_dtype = np.result_type(h, interaction)
+        self.dtype = torch.complex128 if np_dtype.kind == "c" else torch.float64
 
-        i, a = np.nonzero(
-            (modes[:, None] != modes)
-            & (modes[:, None] % 2 == modes % 2)
-            & (mode_pg[:, None] == mode_pg)
-        )
-        f = antisym(a[:, None], modes, i[:, None], modes)
-        single = h[a // 2, i // 2]
-        use = (single != 0) | (f != 0).any(axis=1)
-        i, a, f, single = i[use], a[use], f[use], single[use]
-        singles = np.stack((i, a), axis=1)
-
-        buckets = defaultdict(list)
-        for p, q in combinations(range(m), 2):
-            buckets[((p & 1) + (q & 1), mode_pg[p] ^ mode_pg[q])].append((p, q))
-        doubles, weights = [], []
-        for pairs in buckets.values():
-            a, b = np.array(pairs, dtype=np.int64).T
-            # Work one source pair at a time, with no dense spin-orbital ERI.
-            for i, j in pairs:
-                valid = (a != i) & (a != j) & (b != i) & (b != j)
-                target_a, target_b = a[valid], b[valid]
-                value = antisym(target_a, target_b, i, j)
-                nonzero = value != 0
-                keep_a, keep_b = target_a[nonzero], target_b[nonzero]
-                if len(keep_a):
-                    doubles.append(
-                        np.stack(
-                            (np.full_like(keep_a, i), np.full_like(keep_a, j), keep_a, keep_b),
-                            axis=1,
-                        )
-                    )
-                    weights.append(value[nonzero])
-
-        double = np.concatenate(doubles) if doubles else np.empty((0, 4), dtype=np.int64)
-        weight = np.concatenate(weights) if weights else np.empty(0, dtype=np.float64)
+        self.fixed_spinors = ne if not spin_resolved else None
+        if self.fixed_spinors is None:
+            singles, f, single, double, weight = _global_templates(
+                h, spin, mode_pg, antisym, np_dtype
+            )
+        else:
+            singles = np.array(list(product(range(ne), range(ne, m))), dtype=np.int64)
+            singles = singles.reshape(-1, 2)
+            double = np.array(
+                [
+                    i + v
+                    for i, v in product(combinations(range(ne), 2), combinations(range(ne, m), 2))
+                ],
+                dtype=np.int64,
+            ).reshape(-1, 4)
+            # Dense integral lookups, but each row enumerates only occupied-to-vacant excitations.
+            a, i, k = modes[:, None, None], modes[None, :, None], modes[None, None, :]
+            f = antisym(a, k, i, k).conj()
+            single = h.conj()
+            hi, lo = np.tril_indices(m, k=-1)
+            weight = antisym(lo[:, None], hi[:, None], lo, hi).conj()
         self.n_singles, self.n_doubles = len(singles), len(double)
         self.slot_count = self.n_singles + self.n_doubles
         self.row_capacity = self.slot_count
-        if ne is not None and ms2 is not None:
+        if spin_resolved and ne is not None and ms2 is not None:
             na, nb = (ne + ms2) // 2, (ne - ms2) // 2
             va, vb = n - na, n - nb
             max_singles = na * va + nb * vb
@@ -159,15 +271,23 @@ class MolecularRows:
             self.row_capacity = min(self.n_singles, max_singles) + min(self.n_doubles, max_doubles)
         self._data = tuple(
             torch.from_numpy(np.ascontiguousarray(a))
-            for a in (diagonal, interaction, singles, f.T, single, double, weight)
+            for a in (
+                diagonal.real,
+                interaction.real,
+                singles,
+                f.astype(np_dtype),
+                single.astype(np_dtype),
+                double,
+                weight.astype(np_dtype),
+            )
         )
         self._devices = {torch.device("cpu"): self._data}
         self.logical = None
         # Keep the single-word fast path through 32 spatial orbitals.
-        if m <= 64 and ne is not None and ms2 is not None:
+        if spin_resolved and m <= 64 and ne is not None and ms2 is not None:
             from ._qc_occupations import OccupationTemplates
 
-            self.logical = OccupationTemplates(n, na, nb, h, eri, orb, self.constant)
+            self.logical = OccupationTemplates(n, na, nb, h, direct, mode_pg, self.constant)
 
     def packed(self, x, nvidia, *, padded=False):
         """Dispatch fixed-spin sectors that fit in a single interleaved word."""
@@ -181,40 +301,76 @@ class MolecularRows:
             self._devices[x.device] = tuple(a.to(x.device) for a in self._data)
         h, j_k, single, f, single_h, double, double_v = self._devices[x.device]
 
-        occupied = torch.stack((x & 1, x >> 1), dim=-1).flatten(1)
-        number = occupied.to(self.dtype)
-        diagonal = number @ h + 0.5 * ((number @ j_k) * number).sum(1) + self.constant
+        occupied = torch.stack((x & 1, x >> 1), dim=-1).flatten(1) if self.bits == 2 else x
+        number = occupied.to(torch.float64)
+        diagonal = (number @ h + 0.5 * ((number @ j_k) * number).sum(1) + self.constant).to(
+            self.dtype
+        )
         if not len(x) or not self.slot_count:
             return Connections(diagonal, x.new_zeros(len(x) + 1), x[:0], diagonal[:0])
         prefix = occupied.cumsum(1) - occupied
         slots = torch.empty((len(x), self.slot_count), device=x.device, dtype=self.dtype)
 
-        i, a = single.unbind(1)
-        allowed = (occupied[:, i] != 0) & (occupied[:, a] == 0)
-        parity = (prefix[:, i] + prefix[:, a] - (i < a).to(x.dtype)) & 1
-        slots[:, : self.n_singles] = (number @ f + single_h) * (1 - 2 * parity) * allowed
+        order = None
+        if self.fixed_spinors is None:
+            i, a = single.unbind(1)
+            allowed = (occupied[:, i] != 0) & (occupied[:, a] == 0)
+            parity = (prefix[:, i] + prefix[:, a] - (i < a).to(x.dtype)) & 1
+            slots[:, : self.n_singles] = (
+                (number.to(self.dtype) @ f + single_h) * (1 - 2 * parity) * allowed
+            )
 
-        i, j, a, b = double.unbind(1)
-        allowed = (
-            (occupied[:, i] != 0)
-            & (occupied[:, j] != 0)
-            & (occupied[:, a] == 0)
-            & (occupied[:, b] == 0)
-        )
-        # Annihilate i then j and create b then a. Prefixes are from the original bra.
-        after_removal = (i < a).to(x.dtype) + (i < b) + (j < a) + (j < b)
-        parity = (prefix[:, i] + prefix[:, j] + prefix[:, a] + prefix[:, b] - 1 - after_removal) & 1
-        slots[:, self.n_singles :] = double_v * (1 - 2 * parity) * allowed
+            i, j, a, b = double.unbind(1)
+            allowed = (
+                (occupied[:, i] != 0)
+                & (occupied[:, j] != 0)
+                & (occupied[:, a] == 0)
+                & (occupied[:, b] == 0)
+            )
+            # Annihilate i then j and create b then a. Prefixes are from the original bra.
+            after_removal = (i < a).to(x.dtype) + (i < b) + (j < a) + (j < b)
+            parity = (
+                prefix[:, i] + prefix[:, j] + prefix[:, a] + prefix[:, b] - 1 - after_removal
+            ) & 1
+            slots[:, self.n_singles :] = double_v * (1 - 2 * parity) * allowed
+
+        else:
+            order = (torch.arange(x.shape[1], device=x.device) - occupied * x.shape[1]).argsort(1)
+            self._fixed_spinor_values(slots, prefix, order, single, f, single_h, double, double_v)
 
         bra, slot = slots.nonzero(as_tuple=True)
         offsets = torch.cat((x.new_zeros(1), (slots != 0).sum(1).cumsum(0)))
         # Fold all excitation bit flips into the selected local site IDs.
         empty = single.new_zeros((len(single), 2))
         flips = torch.cat((torch.cat((single, empty), dim=1), double), dim=0)[slot]
+        if order is not None:
+            flips = order[bra[:, None], flips]
         states = x[bra]
         for k, mode in enumerate(flips.unbind(1)):
-            bit = 1 << (mode & 1)
+            bit = 1 << (mode % self.bits)
             if k >= 2:
                 bit *= slot >= self.n_singles
-            states[torch.arange(len(slot), device=x.device), mode >> 1] ^= bit
+            states[torch.arange(len(slot), device=x.device), mode // self.bits] ^= bit
         return Connections(diagonal, offsets, states, slots[bra, slot])
+
+    def _fixed_spinor_values(self, slots, prefix, order, singles, f, h, doubles, weight):
+        """Fill a fixed-N spinor row from ordered occupied and virtual orbitals."""
+        i, a = order[:, singles].unbind(2)
+        spectators = order[:, None, : self.fixed_spinors]
+        field = f[a[..., None], i[..., None], spectators].sum(dim=2)
+        parity = (prefix.gather(1, i) + prefix.gather(1, a) - (i < a).to(i.dtype)) & 1
+        slots[:, : self.n_singles] = (h[a, i] + field) * (1 - 2 * parity)
+
+        i, j, a, b = order[:, doubles].unbind(2)
+        ket = b * (b - 1) // 2 + a
+        bra = j * (j - 1) // 2 + i
+        after_removal = (i < a).to(i.dtype) + (i < b) + (j < a) + (j < b)
+        parity = (
+            prefix.gather(1, i)
+            + prefix.gather(1, j)
+            + prefix.gather(1, a)
+            + prefix.gather(1, b)
+            - 1
+            - after_removal
+        ) & 1
+        slots[:, self.n_singles :] = weight[ket, bra] * (1 - 2 * parity)

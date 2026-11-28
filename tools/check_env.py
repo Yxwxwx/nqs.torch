@@ -1,4 +1,4 @@
-"""Check the allocated GPU(s), compile a Triton kernel and verify NCCL on two ranks."""
+"""Check Slurm GPU visibility, Triton, NCCL and optionally shard the GPU tests."""
 
 import argparse
 import json
@@ -34,6 +34,9 @@ def check_visibility(expected: int) -> None:
     actual = torch.cuda.device_count()
     if actual != expected or not torch.cuda.is_available():
         raise RuntimeError(f"Expected {expected} visible CUDA GPUs, found {actual}.")
+    devices = [torch.cuda.get_device_properties(i) for i in range(actual)]
+    if len({str(device.uuid) for device in devices}) != expected:
+        raise RuntimeError("Expected a distinct GPU UUID for every worker.")
     print(
         json.dumps(
             {
@@ -42,15 +45,19 @@ def check_visibility(expected: int) -> None:
                 "python": platform.python_version(),
                 "torch": torch.__version__,
                 "cuda_build": torch.version.cuda,
+                "cuda_architectures": torch.cuda.get_arch_list(),
+                "nccl": torch.cuda.nccl.version(),
                 "triton": triton.__version__,
                 "CUDA_VISIBLE_DEVICES": visibility,
                 "devices": [
                     {
                         "local_ordinal": i,
-                        "name": torch.cuda.get_device_name(i),
-                        "capability": torch.cuda.get_device_capability(i),
+                        "name": device.name,
+                        "capability": (device.major, device.minor),
+                        "uuid": str(device.uuid),
+                        "memory_bytes": device.total_memory,
                     }
-                    for i in range(actual)
+                    for i, device in enumerate(devices)
                 ],
             }
         ),
@@ -58,11 +65,11 @@ def check_visibility(expected: int) -> None:
     )
 
 
-def exercise(expected: int) -> None:
+def exercise(expected: int, run_tests: bool) -> None:
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world = int(os.environ.get("WORLD_SIZE", "1"))
-    if world != expected or not 0 <= local_rank < expected:
+    if world != expected or local_rank != rank or not 0 <= local_rank < expected:
         raise RuntimeError(f"Unexpected launcher state: {world=}, {expected=}, {local_rank=}.")
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
@@ -78,28 +85,48 @@ def exercise(expected: int) -> None:
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(seconds=120))
         try:
-            value = torch.tensor([rank + 1.0], device=device)
-            dist.all_reduce(value)
-            torch.testing.assert_close(
-                value.cpu(), torch.tensor([world * (world + 1) / 2]), rtol=0, atol=0
-            )
+            for dtype in (torch.int64, torch.float64, torch.complex128):
+                unit = 1 + 2j if dtype == torch.complex128 else 1
+                value = torch.tensor(unit * (rank + 1), device=device, dtype=dtype)
+                dist.all_reduce(value)
+                assert value.item() == unit * (world * (world + 1) // 2)
         finally:
             dist.destroy_process_group()
     print(
         f"PASS rank={rank} device={device} triton=ok nccl={'ok' if world > 1 else 'unused'}",
         flush=True,
     )
+    if run_tests:
+        import pytest
+
+        class RankShard:
+            @pytest.hookimpl(wrapper=True)
+            def pytest_collection_modifyitems(self, config, items):
+                yield
+                selected = items[rank::world]
+                dropped = [item for i, item in enumerate(items) if i % world != rank]
+                config.hook.pytest_deselected(items=dropped)
+                items[:] = selected
+
+        raise SystemExit(
+            pytest.main(
+                ["-q", "-m", "gpu and not distributed", "-p", "no:cacheprovider"],
+                plugins=[RankShard()],
+            )
+        )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--visibility-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--visibility-only", action="store_true")
+    mode.add_argument("--pytest", action="store_true", help="run one shard of the GPU suite")
     args = parser.parse_args()
     expected = int(os.environ["NQS_EXPECTED_RANKS"])
     if args.visibility_only:
         check_visibility(expected)
     else:
-        exercise(expected)
+        exercise(expected, args.pytest)
 
 
 if __name__ == "__main__":

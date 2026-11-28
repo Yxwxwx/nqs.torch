@@ -38,8 +38,8 @@ The domain layer selects implementations and passes data explicitly. Kernels may
 
 - Repository `nqs.torch`, distribution `nqs-torch`, import `nqs_torch`. Keep development, tests, and profiling executable under the account's existing permissions. Root and sudo are never required.
 - Use uv and the project-local `.venv`. The dependency record is `pyproject.toml`, `.python-version` and the generated `uv.lock`. PySCF is an optional extra for extracting molecular integrals. Use `uv sync --locked --extra pyscf` for that workflow. Import PySCF only at the optional extraction boundary or in independent reference processes. Use separate locked environments for NetKet/JAX and block2 comparisons. The numerical core runs independently of these reference engines.
-- Prepare dependencies on shared storage using `uv sync --locked --group dev`. Update the manifest and lock together when dependencies change. Batch jobs use the prepared interpreter. Keep environment mutation out of concurrent jobs, and CUDA initialization and JIT compilation out of package import and test collection.
-- The single-GPU smoke test passed on gpu01 in Slurm job **283441** with Python 3.12.7, PyTorch 2.12.1+cu126, Triton 3.7.1, driver 560.35.03 and an RTX 4090 D (SM 8.9). Run logs describe the actual environment for subsequent measurements. `torch.version.cuda` reports the PyTorch build; record nvcc and host compiler versions separately for native builds. Dual-rank NCCL requires its own successful run.
+- Prepare local dependencies on shared storage using `uv sync --locked --group dev`. Add `--group native` when building the optional extension. Update the manifest and lock together when dependencies change. Batch jobs use the prepared interpreter. Keep environment mutation out of concurrent jobs, and CUDA initialization and JIT compilation out of package import and test collection.
+- Use Python 3.12.16 for the current development runs. The GPU lock targets Linux x86-64, PyTorch 2.14.1+cu126 and Triton 3.8.0. PyTorch 2.14 is the last release line with a prebuilt CUDA 12.6 wheel targeting Volta. Check SM70 on four real V100s before updating PyTorch, Triton, CUDA or NCCL. Keep the base wheel compatible with the project's declared Python range and with supported CPU builds of PyTorch. Record `torch.version.cuda`, the runtime driver and the native toolkit/compiler separately. [PyTorch Volta packaging](https://dev-discuss.pytorch.org/t/notice-cuda-12-6-wheels-will-no-longer-be-published-from-pytorch-2-15-drops-maxwell-pascal-volta/3432)
 - **Ruff is the sole project formatter and Python syntax/lint checker.** Use the checked-in Ruff configuration. The routine commands are `uv run --no-sync ruff format .`, `uv run --no-sync ruff format --check .` and `uv run --no-sync ruff check .`. pytest checks behavior, the native compiler builds extensions, and the profiling tools below measure execution. Do not introduce a second formatter, linter or mandatory static-check pipeline.
 
 ## Scientific interfaces and method development
@@ -56,7 +56,7 @@ The domain layer selects implementations and passes data explicitly. Kernels may
 - Use `tests/` for focused module tests with meaningful assertions, independent numerical oracles, regression checks, and relevant boundary cases. Reuse an existing test when it covers the behavior.
 - **Add at most 9 pytest cases per new module or feature unless the user explicitly requests more.** Count newly collected node IDs, including parametrized cases. Apply the cap across commits. Deleting unrelated tests does not offset additions. Inspect collection with `uv run --no-sync pytest --collect-only -q` and compare affected IDs with the pre-change collection when the count is unclear.
 - Keep broad model grids, repeated timing trials, and scaling sweeps in data-driven drivers under `benchmarks/`. Report each case, fail visibly on numerical mismatches, and preserve detailed results.
-- Register GPU and distributed markers. Run numerical CPU tests in a CPU allocation and GPU/distributed tests in an appropriate GPU allocation. Use `uv run --no-sync pytest -q -m "not gpu and not distributed"` for the CPU suite. Tests must be discoverable without initializing CUDA.
+- Register GPU and distributed markers. Run the CPU suite on the local Slurm cluster. Run GPU tests and distributed checks in the SAI four-V100 allocation. `tools/run.sbatch 4 tools/check_env.py --pytest` verifies GPU visibility, Triton and NCCL, then shards ordinary GPU tests across the four ranks. Launch tests that require communication on all four ranks as one distributed entry point. Tests must be discoverable without initializing CUDA.
 - Test the PyTorch reference and affected optimized paths against independent FP64 or complex128 results. Cover supported dtypes and devices, symmetry, edge and invalid inputs, dispatch, and optional dependency behavior. Check installed artifacts when changing the build or package layout.
 
 ## Dispatch and hardware portability
@@ -83,34 +83,64 @@ Choose implementations from real measurements of the enclosing workload. Keep th
 - Add a module docstring and targeted comments/docstrings for key numerical functions, kernels and bindings. Explain shape, dtype, axis/basis order, signs and normalization as applicable. At a hotspot, document the meaningful constraint, such as a stride assumption, tail mask, accumulator precision, stream dependency or reason for a tile/fusion choice. Compiler-visible code handles supported shapes, tails, aliasing and failures explicitly.
 - For irregular connections, make row offsets, valid counts, workspace capacity and overflow behavior explicit. Profile count/scan/fill, compact versus padded layouts and any host synchronization in the context of the next consumer. Keep reference and optimized paths numerically comparable, including complex gradients when part of the contract.
 
-## Slurm and GPU selection
+## Local CPU Slurm and SAI GPU development
 
-The submission host is `mu01`, partition `gpu`, compute node `gpu01`. The node has two 16-core Intel CPUs, nominal 512 GB RAM and two RTX 4090 D GPUs. Submit numerical jobs, GPU tests, CUDA builds, Triton runs, profiling and benchmarks through Slurm. Editing, environment preparation, Ruff and lightweight discovery can run on the submission host.
-
-**Before every GPU submission, check availability and use the maximum number of GPUs currently allocatable for useful work.** GPU power/utilization and the node's `MIXED` flag do not identify how many cards Slurm will grant. Obtain a fresh scheduler snapshot:
+Submit numerical CPU jobs from `mu01` to the local Slurm cluster. Check the available CPU partitions and choose one appropriate to the workload. From the repository root, create `logs/` and submit the prepared interpreter.
 
 ```bash
-sinfo -N -n gpu01 -o '%N %P %G %c %m %t'
-scontrol -d show node gpu01
+mkdir -p logs
+sbatch --parsable --partition="${CPU_PARTITION:?}" --cpus-per-task=4 --mem=8G \
+  --time=00:10:00 tools/cpu.sbatch .venv/bin/python -m pytest -q -m 'not gpu and not distributed'
 ```
 
-1. Inspect node state and configured versus allocated GPU TRES/GRES for the requested type. Subtract like-for-like counts; aggregate `gres/gpu` and typed entries can describe the same cards. Also respect reservations, account/QoS, node state, CPU and host-memory availability. A snapshot is an estimate; the eventual allocation controls execution.
-2. When two cards are available, use both for supported distributed work or split independent cases across two one-GPU jobs. When one is available, submit one-GPU work immediately. When none are currently available, continue available CPU work and recheck, or queue one correctly sized job for a workload that must wait. Fixed one-card latency/reference cases retain one GPU per measurement; use a second card for independent work only when it preserves timing isolation. A single-device operation with no other ready work requests one GPU.
-3. From the shared repo root, create `logs/` before invoking sbatch. Use `--partition=gpu --nodelist=gpu01 --nodes=1 --ntasks=1 --gres=gpu:N`, matching N to the decision above. The verified one-GPU smoke request uses 4 CPUs, 8G and 10 minutes. The two-worker smoke profile uses 8 CPUs, 16G and 10 minutes. Adjust memory and walltime for the actual experiment. The launcher's first positional argument is the worker count. For an actual distributed job use one torchrun parent, one worker per GPU and `LOCAL_RANK`; for independent serial cases use distinct work assignments.
-4. Keep Slurm's `CUDA_VISIBLE_DEVICES`. Within a one-GPU job the allocated card is normally `cuda:0` even if its physical index is 1. Share `SLURM_CPUS_PER_TASK` among workers, OpenMP/BLAS pools and loader subprocesses. Preserve the exit status from Python/srun. Inspect `squeue -j JOBID`, followed by `sacct -j JOBID --format=JobID,State,ExitCode,Elapsed,AllocCPUS,MaxRSS` and both output streams. Record job ID, node, device/rank mapping, source revision/dirty state and dependency versions.
+Run GPU development, tests, profiling and benchmarks on SAI via SSH. **Every GPU allocation requests exactly four V100 GPUs on one node.** Use `sai-mr-sai` for the established `mr-sai` connection. Before submitting, use `sai status --site mr-sai`, `sai account local`, `sai resources catalog --site mr-sai`, `sinfo` and `scontrol -d show node` to verify the account, budget, QoS, current price and four free V100s on the same usable node. Choose the cheapest eligible allocation. `16V100` was the lowest usable option in the validation. Use site template defaults for CPU and memory. If four cards are unavailable, continue local work or queue one bounded four-card job and monitor it.
 
-For the environment probe, set `NQS_GPUS` to the selected card count from the fresh snapshot. This launcher accepts both worker counts. Substitute a distributed-capable entry point for other two-worker jobs.
+Download Python, wheels, build tools and inputs on mu01. For Python, use the Linux x86-64 CPython 3.12.16 install-only archive from Astral's 20261026 release and verify its published SHA256 before staging it. Build the project wheel from a clean source snapshot, export the locked requirements with hashes, and copy the source snapshot, wheelhouse, manifest and needed inputs over SSH with `rsync`. Reuse verified wheel files across revisions. The existing SAI setup has uv at `~/nqs_in_sai/.tools/uv`. When setting up a new work directory, reuse that binary or stage uv from mu01. Keep downloaded files in `runs/`, and record the Git SHA and any patch or dirty-tree hash. Use the CPython 3.12 ABI and Linux x86-64 for wheel selection. [Portable CPython release](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026)
 
 ```bash
-mkdir -p runs logs
-case "${NQS_GPUS:-}" in
-  1|2) sbatch --parsable --partition=gpu --nodelist=gpu01 --nodes=1 --ntasks=1 \
-         --gres="gpu:${NQS_GPUS}" --cpus-per-task="$((4 * NQS_GPUS))" \
-         --mem="$((8 * NQS_GPUS))G" --time=00:10:00 \
-         tools/run.sbatch "$NQS_GPUS" tools/check_env.py ;;
-  *)   echo "Set NQS_GPUS to the available count (1 or 2) after checking Slurm." >&2 ;;
-esac
+# mu01, in a clean source snapshot. DOWNLOAD_PYTHON has pip.
+bundle=runs/sai-v100/bundle
+mkdir -p "$bundle/wheelhouse" "$bundle/runtime"
+uv export --locked --no-emit-project --all-extras --group dev --group native \
+  --output-file "$bundle/requirements.txt"
+"${DOWNLOAD_PYTHON:?}" -m pip download --only-binary=:all: --require-hashes \
+  --extra-index-url https://download.pytorch.org/whl/cu126 \
+  --dest "$bundle/wheelhouse" -r "$bundle/requirements.txt"
+uv build --wheel --out-dir "$bundle/wheelhouse"
+# Store the verified Python archive as runtime/python-3.12.16.tar.gz.
+(cd "$bundle" && sha256sum requirements.txt runtime/python-3.12.16.tar.gz wheelhouse/*.whl > SHA256SUMS)
+rsync -aP --exclude=/runtime/python/ "$bundle/" "sai-mr-sai:${SAI_WORKDIR:?}/$bundle/"
 ```
+
+```bash
+# SAI login node, from the synced source snapshot, with the staged uv on PATH.
+bundle=runs/sai-v100/bundle
+(cd "$bundle" && sha256sum -c SHA256SUMS)
+tar -xzf "$bundle/runtime/python-3.12.16.tar.gz" -C "$bundle/runtime"
+uv venv --python "$PWD/$bundle/runtime/python/bin/python3.12" .venv
+uv pip sync --offline --no-index --find-links "$bundle/wheelhouse" --require-hashes \
+  "$bundle/requirements.txt"
+uv pip install --offline --no-index --no-deps "$bundle"/wheelhouse/nqs_torch-*.whl
+uv pip check
+```
+
+Stage inputs and finish environment installation, import checks and test collection before requesting paid GPUs. When validating a native CUDA change, build the extension ahead of the GPU job with a matching CUDA 12.x toolkit and `TORCH_CUDA_ARCH_LIST=7.0`. The SAI `CPU-MISC` build route uses `gcc/12.4.0` and `cuda/12.6.3` modules. Check the current CPU partition price and QoS before using it for this build. Verify the SM70 cubin with `cuobjdump --list-elf` and pass the compiled library as `NQS_TEST_CUDA_SIMT_LIBRARY` for the GPU suite.
+
+```bash
+# SAI login node, from the synced source snapshot, after a fresh resource check.
+mkdir -p logs/sai-v100
+export NCCL_IB_DISABLE=1
+job=$(sbatch --parsable --account="${SAI_ACCOUNT:?}" --partition="${SAI_PARTITION:?}" \
+  --qos="${SAI_QOS:?}" --nodes=1 --ntasks=1 --gpus-per-node=4 --time=00:05:00 \
+  --job-name=nqs-v100 --output=logs/sai-v100/%x-%j.out --error=logs/sai-v100/%x-%j.err \
+  tools/run.sbatch 4 tools/check_env.py --pytest)
+squeue -j "$job"
+sacct -X -j "$job" --format=JobID,State,ExitCode,Elapsed,AllocTRES,NodeList
+```
+
+Use one torchrun parent, one worker per GPU and `LOCAL_RANK`. Preserve Slurm's `CUDA_VISIBLE_DEVICES` and divide allocated CPU threads among workers. The verified single-node route disables NCCL's InfiniBand transport after job 2931819 reported an IB retry error. Job 2931925 passed the same variable-split all-to-all with zero-length segments. Keep this setting local to these single-node jobs.
+
+On stack, kernel or communication changes, record four distinct GPU UUIDs, verify exact FP64/complex128 results and collectives, and compare a real sharded workload with the full-batch result. For parallel performance, use the same global workload and include communication, synchronize each rank, and report the slowest-rank time and scaling against a matched baseline. Measure single-device baselines within the four-card allocation. For independent multi-engine measurements on `16V100`, launch a step with `srun --ntasks=4 --cpus-per-task=8 --gpus-per-task=1 --cpu-bind=cores`. Verify one visible GPU per task and match threads and physical GPU across engines within each task. Use a short wall-time bound, batch independent checks into one allocation and stop failed or idle jobs promptly. Read back `squeue`, `sacct` and `sai jobs charges --site mr-sai --job-id "$job"`. Keep inputs under `runs/` and copy the job logs and result records back to mu01.
 
 ## Development inputs, outputs and node-local I/O
 

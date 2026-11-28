@@ -41,9 +41,9 @@ class BinaryExchange:
         cols = self.rank[words ^ flip]
         return cols, value
 
-    def blocks(self, chunk_size):
-        for start in range(0, len(self.codes), chunk_size):
-            words = self.codes[start : start + chunk_size]
+    def blocks(self, chunk_size, start, stop):
+        for first in range(start, stop, chunk_size):
+            words = self.codes[first : min(stop, first + chunk_size)]
             diagonal = self._diagonal(words)
             columns = np.empty((len(words), len(self.exchanges)), dtype=np.int32)
             values = np.empty(columns.shape, dtype=self.dtype)
@@ -72,7 +72,7 @@ def lower_binary(h, dtype, remaining):
     """Match homogeneous two-state charges fixing a population and exchange-only rows."""
     space = h.space
     n = len(space.dims)
-    if not 2 <= n <= 20 or space.dims != (2,) * n or not space.axes:
+    if h._definition is None or not 2 <= n <= 24 or space.dims != (2,) * n or not space.axes:
         return None
     if remaining < 12 * (1 << n) or any(site != space.local[0] for site in space.local[1:]):
         return None

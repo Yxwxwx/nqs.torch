@@ -1,1 +1,1 @@
-"""Active-space integral extraction from restricted molecular orbitals."""
+"""Active-space integral extraction from restricted, unrestricted, generalized and Dirac references."""

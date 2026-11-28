@@ -6,20 +6,20 @@
 #SBATCH --error=logs/%x-%j.err
 set -euo pipefail
 
-# Submit from the repository root. Pass GPU/CPU/memory/time requests to sbatch.
-# Example payloads: 1 tools/check_env.py | 2 tools/check_env.py | 1 -m pytest -q
+# Run from the repository root via sbatch or as the single task of an srun step.
+# Example payload: 4 tools/check_env.py --pytest
 usage() {
-    echo "usage: sbatch [Slurm options] tools/run.sbatch {1|2} {script.py|-m module} [args...]" >&2
+    echo "usage: bash tools/run.sbatch {1|2|4} {script.py|-m module} [args...] (inside Slurm)" >&2
     exit 2
 }
 [[ $# -ge 2 ]] || usage
 ranks=$1
 shift
-[[ $ranks == 1 || $ranks == 2 ]] || usage
+[[ $ranks == 1 || $ranks == 2 || $ranks == 4 ]] || usage
 if [[ $1 == -m ]]; then
     [[ $# -ge 2 && -n $2 ]] || usage
 fi
-: "${SLURM_JOB_ID:?Submit this script with sbatch}"
+: "${SLURM_JOB_ID:?Launch this script with Slurm}"
 : "${SLURM_SUBMIT_DIR:?Missing Slurm submission directory}"
 cd -- "$SLURM_SUBMIT_DIR"
 source tools/scratch.sh
@@ -29,9 +29,9 @@ if [[ ${SLURM_JOB_NUM_NODES:-1} != 1 || ${SLURM_NTASKS:-1} != 1 ]]; then
     echo "Request --nodes=1 --ntasks=1; torchrun starts the local GPU ranks." >&2
     exit 1
 fi
-cpus=${SLURM_CPUS_PER_TASK:-1}
+cpus=${SLURM_CPUS_PER_TASK:-${SLURM_CPUS_ON_NODE:-1}}
 if [[ ! $cpus =~ ^[1-9][0-9]*$ ]] || (( cpus < ranks )); then
-    echo "Request at least one CPU per GPU worker with --cpus-per-task." >&2
+    echo "The Slurm allocation must provide at least one CPU per GPU worker." >&2
     exit 1
 fi
 export OMP_NUM_THREADS=$(( cpus / ranks ))
@@ -49,8 +49,8 @@ if command -v git >/dev/null && git rev-parse --is-inside-work-tree >/dev/null 2
 fi
 
 command=("$python")
-if [[ $ranks == 2 ]]; then
-    command+=(-m torch.distributed.run --standalone --nnodes=1 --nproc-per-node=2)
+if (( ranks > 1 )); then
+    command+=(-m torch.distributed.run --standalone --nnodes=1 --nproc-per-node="$ranks")
     if [[ $1 == -m ]]; then
         shift
         command+=(--module)
@@ -68,8 +68,10 @@ printf 'launch:'
 printf ' %q' "${command[@]}"
 printf '\n'
 
-# Validate visibility in the same Slurm step and process environment as the payload.
-# Keep scheduler-local ordinals and GPU ownership intact.
-exec srun --nodes=1 --ntasks=1 --cpus-per-task="$cpus" \
-    bash -c 'set -eu; "$1" tools/check_env.py --visibility-only; shift; exec "$@"' \
+# sbatch starts in the batch step. A payload launched by srun is already in its step.
+step=()
+if [[ ${SLURM_STEP_ID:-batch} == batch ]]; then
+    step=(srun --nodes=1 --ntasks=1)
+fi
+exec "${step[@]}" bash -c 'set -eu; "$1" tools/check_env.py --visibility-only; shift; exec "$@"' \
     nqs-step "$python" "${command[@]}"

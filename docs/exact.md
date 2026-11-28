@@ -8,7 +8,7 @@
 
 - `representation` 接受 `csr`、`matrix_free`、`auto`、`dense`。`auto` 同时预算存储和 Krylov 工作区，结果附选择原因。小空间全谱须显式请求 `dense`，默认上限 `dense_max_dimension=256`。
 - `which="SA"` 求最低代数根。`k`、`tol`、`maxiter`、`seed`、`device` 和 `memory_budget_bytes` 可配置。返回真残差、正交误差、求解器及可用计数。未收敛抛出带 `result` 的 `ConvergenceError`。
-- CPU 稀疏求解用 SciPy ARPACK。加速卡上的 CSR 通过 PyTorch 稀疏乘法应用，matrix-free 直接应用算符，多根求解使用重启的 block Rayleigh–Ritz。稀疏路径的稠密分解限于投影空间。
+- 单进程 CPU 稀疏求解用 SciPy ARPACK。加速卡和分布式求解使用重启的 block Rayleigh–Ritz，CSR 通过稀疏矩阵乘法应用，matrix-free 直接应用算符。稀疏路径的稠密分解限于投影空间。
 
 ## 设备与后端
 
@@ -23,4 +23,35 @@ result = H.diagonalize(k=3, device=x.device, representation="matrix_free", execu
 
 算子派发策略由 `_dispatch.py` 管理，二态扇区的 Triton 矩阵应用实现在 `_kernels/triton/exact/`。
 
-仓库的 `uv.lock` 继续锁定集群的 CUDA 环境。发布 wheel 可安装到已有的兼容 PyTorch 环境，基础依赖不指定 CUDA build，Triton 随可选的 `nvidia` extra 提供。已验证纯 CPU wheel 环境与 4090 D；ROCm、TPU、昇腾和摩尔线程仍需在对应硬件上验收。ROCm 版 PyTorch 也使用 `cuda:0` 设备名，运行时用 HIP build 信息区分。 [PyTorch HIP 文档](https://docs.pytorch.org/docs/main/notes/hip.html)
+## 单个扇区的多卡 ED
+
+在每个 rank 上构造相同的 `H`，初始化 PyTorch process group，然后把组传给 `diagonalize`。各 rank 使用自己的设备，传入相同的求解参数，共同完成一次求解。
+
+```python
+import os
+
+import torch
+import torch.distributed as dist
+
+device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+torch.cuda.set_device(device)
+dist.init_process_group("nccl")
+try:
+    result = H.diagonalize(
+        k=4,
+        device=device,
+        representation="matrix_free",
+        process_group=dist.group.WORLD,
+        memory_budget_bytes=10 << 30,
+        tol=1e-9,
+    )
+    print(result.eigenvalues, result.basis_slice)
+finally:
+    dist.destroy_process_group()
+```
+
+多卡支持 `csr`、`matrix_free` 和 `auto`。各 rank 的本征值和全局残差相同。每个 rank 的 `eigenvectors` 只含 `basis_slice` 指定的字典序行，列对应同一组谱根。需要完整矢量时按 `basis_slice.start` 汇集和拼接，`global_dimension` 给出总行数。Krylov 基和矩阵行按 rank 分布，矩阵应用时汇集当前向量块。内积和残差用全局归约。预算按每卡计算，包含临时通信工作区。实际加速取决于扇区规模和 GPU 互连。
+
+使用 `torchrun --standalone --nproc-per-node=4 examples/distributed_ed.py --sites 24` 启动。在 SAI 使用站点分配的设备可见性和仓库的四卡 Slurm 启动器。CPU 可用 `--device cpu` 和 Gloo 校核。同一脚本直接用 Python 启动时走单设备求解。[完整示例](../examples/distributed_ed.py)
+
+仓库的 `uv.lock` 锁定开发用的 CUDA 12.6 环境，GPU 验收在 SAI 单节点四张 V100 上进行。发布 wheel 可安装到已有的兼容 PyTorch 环境，基础依赖允许 CPU build，Triton 随可选的 `nvidia` extra 提供。ROCm 版 PyTorch 也使用 `cuda:0` 设备名，运行时用 HIP build 信息区分。[PyTorch HIP 文档](https://docs.pytorch.org/docs/main/notes/hip.html)

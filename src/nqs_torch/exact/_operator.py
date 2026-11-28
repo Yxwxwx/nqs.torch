@@ -27,11 +27,13 @@ def _index_dtype(h):
     return np.int32 if max(h.index.dimension, _upper_nnz(h)) <= np.iinfo(np.int32).max else np.int64
 
 
-def _csr_budget(h):
-    d = h.index.dimension
+def _csr_budget(h, rows=None):
+    if rows is None:
+        rows = h.index.dimension
     item = _numpy_dtype(h).itemsize
     idx = np.dtype(_index_dtype(h)).itemsize
-    return _upper_nnz(h) * (item + idx) + (d + 1) * idx
+    nnz = rows * min(h.index.dimension, h._plan.row_capacity + 1)
+    return nnz * (item + idx) + (rows + 1) * idx
 
 
 def _bytes_per_row(h, columns=1):
@@ -58,34 +60,45 @@ def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
     return max(1, min(chunk_size, (budget - reserved) // per_row))
 
 
-def _general_blocks(h, chunk_size):
+def _general_blocks(h, chunk_size, start, stop, execution):
     basis = h.index
-    for x in basis.iter_chunks(chunk_size):
-        diag, offsets, states, values = h._rows_checked(x)
+    for x in basis.iter_chunks(chunk_size, start=start, stop=stop):
+        diag, offsets, states, values = h._rows_checked(x, execution)
         yield diag.numpy(), offsets.numpy(), basis._rank(states).numpy(), values.numpy()
 
 
 def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
     """Assemble sorted CSR on CPU, using a one-row upper bound and chunked fills."""
+    d = h.index.dimension
+    chunk_size = _budgeted_chunk(h, memory_budget_bytes, _csr_budget(h), chunk_size)
+    available = memory_budget_bytes - _csr_budget(h) - chunk_size * _bytes_per_row(h)
+    return _assemble_csr(h, chunk_size, 0, d, available)
+
+
+def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto"):
     basis = h.index
     d = basis.dimension
-    chunk_size = _budgeted_chunk(h, memory_budget_bytes, _csr_budget(h), chunk_size)
+    n_rows = stop - first
     index_type = _index_dtype(h)
-    indptr = np.zeros(d + 1, dtype=index_type)
-    columns = np.empty(_upper_nnz(h), dtype=index_type)
+    indptr = np.zeros(n_rows + 1, dtype=index_type)
+    columns = np.empty(n_rows * min(d, h._plan.row_capacity + 1), dtype=index_type)
     data = np.empty(len(columns), dtype=_numpy_dtype(h))
     start = 0
     cursor = 0
-    available = memory_budget_bytes - _csr_budget(h) - chunk_size * _bytes_per_row(h)
-    binary = lower_binary(h, _numpy_dtype(h), available)
+    binary = lower_binary(h, _numpy_dtype(h), index_budget) if execution == "auto" else None
     if binary:
-        blocks = binary.blocks(chunk_size)
+        blocks = binary.blocks(chunk_size, first, stop)
     elif (
-        h._definition is not None and 0 < d <= min(4096, chunk_size) and d * h._plan._total < 2**63
+        first == 0
+        and stop == d
+        and execution == "auto"
+        and h._definition is not None
+        and 0 < d <= min(4096, chunk_size)
+        and d * h._plan._total < 2**63
     ):
         blocks = (h._plan.packed_cpu_rows(basis._unrank_numpy()),)
     else:
-        blocks = _general_blocks(h, chunk_size)
+        blocks = _general_blocks(h, chunk_size, first, stop, execution)
     for diag, offsets, cols, values in blocks:
         n = len(diag)
         ends = offsets[1:]
@@ -99,7 +112,7 @@ def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
         diag_pos = ends[has_diag] + extra[has_diag] - 1
         columns[cursor + placed] = cols
         data[cursor + placed] = values
-        columns[cursor + diag_pos] = start + ids[has_diag]
+        columns[cursor + diag_pos] = first + start + ids[has_diag]
         data[cursor + diag_pos] = diag[has_diag]
         indptr[start + 1 : start + n + 1] = cursor + ends + extra
         cursor = next_cursor
@@ -107,16 +120,18 @@ def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
     # Release over-allocation before handing out the arrays. NumPy owns both buffers.
     columns.resize(cursor, refcheck=False)
     data.resize(cursor, refcheck=False)
-    matrix = csr_matrix((data, columns, indptr), shape=(d, d), copy=False)
+    matrix = csr_matrix((data, columns, indptr), shape=(n_rows, d), copy=False)
     matrix.sort_indices()
     return matrix
 
 
-def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto"):
+def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto", shard=None):
     basis = h.index
     device = torch.device(device)
     nvidia = use_nvidia_triton(device, execution)
-    optimized = (device.type == "cpu" and execution == "auto") or nvidia
+    optimized = (device.type == "cpu" and execution == "auto" and shard is None) or nvidia
+    rows = slice(0, basis.dimension) if shard is None else shard.rows
+    start, stop = rows.start, rows.stop
     binary = lower_binary(h, _numpy_dtype(h), index_budget) if optimized else None
     if binary is not None:
         if device.type == "cpu":
@@ -124,31 +139,39 @@ def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto
 
         from .._kernels.triton.exact.binary import make_apply
 
-        return make_apply(
-            binary.codes,
+        apply = make_apply(
+            binary.codes[rows],
             binary.rank,
             binary.diagonal,
             binary.exchanges,
             binary.constant,
             binary.dtype,
             device,
+            start=start,
         )
+        if shard is not None:
+            return lambda v: apply(shard.gather(v))
+        return apply
 
     def apply(v):
-        output = torch.empty_like(v, dtype=torch.promote_types(h.dtype, v.dtype))
-        offset = 0
-        for x in basis.iter_chunks(chunk_size, v.device):
+        if shard is not None:
+            v = shard.gather(v)
+        output = v.new_empty(
+            (stop - start, v.shape[1]), dtype=torch.promote_types(h.dtype, v.dtype)
+        )
+        offset = start
+        for x in basis.iter_chunks(chunk_size, v.device, start=start, stop=stop):
             diag, offsets, states, vals = h._rows_checked(x, execution)
-            stop = offset + len(x)
+            end = offset + len(x)
             target = basis._rank(states)
             counts = offsets.diff()
             rows = torch.repeat_interleave(
                 torch.arange(len(x), device=v.device), counts, output_size=len(vals)
             )
-            block = diag[:, None] * v[offset:stop]
+            block = diag[:, None] * v[offset:end]
             block.index_add_(0, rows, vals[:, None] * v[target])
-            output[offset:stop] = block
-            offset = stop
+            output[offset - start : end - start] = block
+            offset = end
         return output
 
     return apply
