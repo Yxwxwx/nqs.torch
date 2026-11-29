@@ -1,9 +1,16 @@
-"""Select strong and weak events directly from padded real matrix rows."""
+"""Select strong and weak events by magnitude from padded matrix rows."""
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+from .._complex import load_parts, store_parts
+
+
+@triton.jit
+def _abs(real, imag, COMPLEX: tl.constexpr):
+    return libdevice.hypot(real, imag) if COMPLEX else tl.abs(real)
 
 
 @triton.jit
@@ -30,11 +37,13 @@ def _scan(
     B: tl.constexpr,
     GRID: tl.constexpr,
     SOURCES: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     q = tl.arange(0, B)
     i = tile * B + q
-    v = tl.abs(tl.load(values + row * S + i, i < S, 0))
+    real, imag = load_parts(values, row * S + i, i < S, COMPLEX)
+    v = _abs(real, imag, COMPLEX)
     source = i >= S - SOURCES
     weak = (v > 0) & ((v < threshold) | source)
     weights = tl.where(weak, v, 0.0)
@@ -65,16 +74,17 @@ def _strong(
     B: tl.constexpr,
     M: tl.constexpr,
     SOURCES: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     i = tile * B + tl.arange(0, B)
     idx = row * S + i
-    v = tl.load(values + idx, i < S, 0)
-    use = (tl.abs(v) >= threshold) & (i < S - SOURCES)
+    real, imag = load_parts(values, idx, i < S, COMPLEX)
+    use = (_abs(real, imag, COMPLEX) >= threshold) & (i < S - SOURCES)
     start = tl.load(prefix + row * tl.num_programs(1) + tile) + row * M
     end = start + tl.cumsum(use.to(tl.int32)) - 1
     tl.store(selected + end, idx, use)
-    tl.store(out_v + end, v, use)
+    store_parts(out_v, end, real, imag, use, COMPLEX)
     tl.store(out_m + end, 0.0, use)
 
 
@@ -107,6 +117,7 @@ def _draw(
     M: tl.constexpr,
     D: tl.constexpr,
     GRID: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     row = tl.program_id(0)
     active = tl.load(tile_cdf + row * T + T - 1) != 0
@@ -137,44 +148,57 @@ def _draw(
     top = tl.load(cdf + idx, use, GRID)
     probability = (top - bottom).to(tl.float64) * (tile_end - tile_before).to(tl.float64)
     multiplier = -libdevice.log(probability * (M / (GRID * GRID)))
-    value = tl.load(values + idx, use, 0)
+    real, imag = load_parts(values, idx, use, COMPLEX)
     end = tl.load(prefix + (row + 1) * T) + row * M + d
     tl.store(selected + end, tl.where(active, idx, -row - 1), d < M)
-    tl.store(out_v + end, value, d < M)
+    store_parts(out_v, end, real, imag, d < M, COMPLEX)
     tl.store(out_m + end, tl.where(active, multiplier, 0.0), d < M)
 
 
 def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=0):
     """Return row offsets, selected slots, actual coefficients and log reweights."""
     batch, slots = values.shape
+    complex_values = values.is_complex()
+    flat = torch.view_as_real(values) if complex_values else values
     block = 1024
     tiles = triton.cdiv(slots, block)
     cdf = torch.empty_like(values, dtype=torch.int64)
-    mass = values.new_empty((batch, tiles))
+    mass = values.real.new_empty((batch, tiles))
     counts = values.new_zeros(batch * tiles + 1, dtype=torch.int32)
     _scan[(batch, tiles)](
-        values, cdf, mass, counts, threshold, slots, block, rng_steps, source_count
+        flat, cdf, mass, counts, threshold, slots, block, rng_steps, source_count, complex_values
     )
     prefix = counts.cumsum(0, dtype=torch.int32)
     offsets = prefix[::tiles] + torch.arange(batch + 1, device=values.device) * draws
     n, max_row = torch.stack((offsets[-1], offsets.diff().max())).tolist()
     selected = values.new_empty(n, dtype=torch.int32)
-    out_v, out_m = values.new_empty(n), values.new_empty(n)
+    out_v, out_m = values.new_empty(n), mass.new_empty(n)
+    flat_out = torch.view_as_real(out_v) if complex_values else out_v
     _strong[(batch, tiles)](
-        values, prefix, selected, out_v, out_m, threshold, slots, block, draws, source_count
+        flat,
+        prefix,
+        selected,
+        flat_out,
+        out_m,
+        threshold,
+        slots,
+        block,
+        draws,
+        source_count,
+        complex_values,
     )
     levels = torch.randint(rng_steps, (batch, 2, draws), device=values.device, generator=generator)
     tile_cdf = torch.empty_like(mass, dtype=torch.int64)
     _tile_cdf[(batch,)](mass, tile_cdf, tiles, triton.next_power_of_2(tiles), rng_steps)
     width = min(128, triton.next_power_of_2(draws))
     _draw[(batch, triton.cdiv(draws, width))](
-        values,
+        flat,
         cdf,
         tile_cdf,
         prefix,
         levels,
         selected,
-        out_v,
+        flat_out,
         out_m,
         slots,
         block,
@@ -182,5 +206,6 @@ def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=
         draws,
         width,
         rng_steps,
+        complex_values,
     )
     return offsets, selected, out_v, out_m, max_row

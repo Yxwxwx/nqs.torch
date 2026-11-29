@@ -247,37 +247,34 @@ class MolecularRows:
         np_dtype = np.result_type(h, interaction)
         self.dtype = torch.complex128 if np_dtype.kind == "c" else torch.float64
 
+        self.ne = ne
         self.fixed_spinors = ne if not spin_resolved else None
         self.fixed_sz = (
             ((ne + ms2) // 2, (ne - ms2) // 2)
             if (spin_resolved and ne is not None and ms2 is not None)
             else None
         )
-        self.direct_supported = self.fixed_sz is not None and np.ndim(h1e) == 2
         self._integrals = h, direct, mode_pg, spin, antisym
+        self._diagonal = self._as_tensors(diagonal.real, interaction.real)
+        self._devices = {}
+
+    @cached_property
+    def _singles(self):
+        h, _, mode_pg, spin, antisym = self._integrals
+        m = len(h)
         if self.fixed_spinors is None:
             singles, f, single = _single_templates(h, spin, mode_pg, antisym)
         else:
+            ne = self.fixed_spinors
             singles = np.array(list(product(range(ne), range(ne, m))), dtype=np.int64)
             singles = singles.reshape(-1, 2)
-            double = np.array(
-                [
-                    i + v
-                    for i, v in product(combinations(range(ne), 2), combinations(range(ne, m), 2))
-                ],
-                dtype=np.int64,
-            ).reshape(-1, 4)
             # Dense integral lookups, but each row enumerates only occupied-to-vacant excitations.
+            modes = np.arange(m)
             a, i, k = modes[:, None, None], modes[None, :, None], modes[None, None, :]
             f = antisym(a, k, i, k).conj()
             single = h.conj()
-            hi, lo = np.tril_indices(m, k=-1)
-            weight = antisym(lo[:, None], hi[:, None], lo, hi).conj()
-            self._doubles = self._as_tensors(double, weight.astype(np_dtype))
-        self._singles = self._as_tensors(
-            diagonal.real, interaction.real, singles, f.astype(np_dtype), single.astype(np_dtype)
-        )
-        self._devices = {}
+        dtype = np.complex128 if self.dtype == torch.complex128 else np.float64
+        return (*self._diagonal, *self._as_tensors(singles, f.astype(dtype), single.astype(dtype)))
 
     @staticmethod
     def _as_tensors(*arrays):
@@ -286,7 +283,17 @@ class MolecularRows:
     @cached_property
     def _doubles(self):
         h, _, mode_pg, spin, antisym = self._integrals
-        return self._as_tensors(*_global_doubles(spin, mode_pg, antisym, h.dtype))
+        dtype = np.complex128 if self.dtype == torch.complex128 else np.float64
+        if self.fixed_spinors is None:
+            return self._as_tensors(*_global_doubles(spin, mode_pg, antisym, dtype))
+        ne, m = self.fixed_spinors, len(h)
+        double = np.array(
+            [i + v for i, v in product(combinations(range(ne), 2), combinations(range(ne, m), 2))],
+            dtype=np.int64,
+        ).reshape(-1, 4)
+        hi, lo = np.tril_indices(m, k=-1)
+        weight = antisym(lo[:, None], hi[:, None], lo, hi).conj()
+        return self._as_tensors(double, weight.astype(dtype))
 
     @property
     def n_singles(self):
@@ -313,16 +320,19 @@ class MolecularRows:
 
     @cached_property
     def logical(self):
-        if self.fixed_sz is None or len(self._integrals[0]) > 128:
+        if (self.fixed_sz is None and self.fixed_spinors is None) or len(self._integrals[0]) > 128:
             return None
         from ._qc_occupations import OccupationTemplates
 
         h, direct, mode_pg, _, _ = self._integrals
-        return OccupationTemplates(len(h) // 2, *self.fixed_sz, h, direct, mode_pg, self.constant)
+        na, nb = self.fixed_sz if self.bits == 2 else (self.fixed_spinors, 0)
+        return OccupationTemplates(
+            len(h) // self.bits, na, nb, self.bits, h, direct, mode_pg, self.constant
+        )
 
     def packed(self, x, nvidia, *, padded=False):
-        """Dispatch packed fixed-spin rows, with two-word support on NVIDIA."""
-        if not nvidia and x.shape[1] > 32:
+        """Dispatch packed fixed-occupation rows, with two-word support on NVIDIA."""
+        if not nvidia and x.shape[1] * self.bits > 64:
             return None
         if self.logical is None or not self.logical.supports(x.device, nvidia):
             return None

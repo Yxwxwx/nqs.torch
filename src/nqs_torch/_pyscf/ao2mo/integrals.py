@@ -231,4 +231,12 @@ def get_dhf_integrals(mf, ncore=0, ncas=None, pg_symm=False):
         lssl = transform((large, small, small, large), prefix + "ssp1sps2_spinor", mixed=True)
         magnetic = lsls + lsls.transpose(1, 0, 3, 2).conj() + lssl + lssl.transpose(swap_particles)
         eri += magnetic if mf.with_breit else -magnetic
+    # Independent relativistic AO2MO contractions can differ at the 1e-12 Eh level.
+    # Restore the known identities at extraction, keeping the numeric driver strict.
+    for axes, conjugate in ((swap_particles, False), ((1, 0, 3, 2), True)):
+        partner = eri.transpose(axes)
+        difference = (partner.conj() if conjugate else partner) - eri
+        if np.max(np.abs(difference)) > 1e-11:
+            raise ValueError("DHF AO2MO integrals violate permutation symmetry (1e-11 Eh)")
+        eri += 0.5 * difference
     return n, ne, spin, ecore, h1e, eri, [0] * n

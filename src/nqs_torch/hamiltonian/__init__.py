@@ -301,7 +301,8 @@ class Hamiltonian:
         if packed is None:
             return self._plan.rows(x)
         _, rows, bits = packed
-        return rows.unpack(x.shape[1], bits)
+        unpacked = rows.unpack(x.shape[1], bits)
+        return unpacked._replace(diagonal=unpacked.diagonal.to(self.dtype))
 
     def prepare_connections(self, *, threshold, device, execution="auto"):
         """Prepare a read-only direct proposal for validated states on the given device."""
@@ -319,14 +320,14 @@ class Hamiltonian:
 
             build = RowProposal
             specialized = ()
-        elif self._plan.direct_supported:
+        elif self._plan.ne is not None:
             from ._qc_proposal import MolecularProposal
 
             build = MolecularProposal
             specialized = (use_nvidia_triton(torch.device(device), execution),)
         else:
             raise ValueError(
-                "molecular direct connections require real RHF integrals and fixed Nα,Nβ; "
+                "molecular direct connections require a fixed electron count; "
                 "use method='semistochastic' for exact-row sampling"
             )
         key = (threshold, torch.device(device), *specialized)

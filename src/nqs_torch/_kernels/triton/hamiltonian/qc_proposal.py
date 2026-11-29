@@ -1,4 +1,4 @@
-"""Fixed-width state writes and ragged weak-target lookup for the RHF proposal."""
+"""Packed molecular proposals and ragged weak-target lookup for SZ and SGF."""
 
 import math
 
@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .._complex import load_parts, store_parts
 from .qc_occupations import _bit, _double_parity, _flip_mask, fill_singles, occupied_rows
 
 
@@ -23,6 +24,7 @@ def _flip(
     pitch: tl.constexpr,
     stride: tl.constexpr,
     sites: tl.constexpr,
+    bits: tl.constexpr,
     doubles: tl.constexpr,
     B: tl.constexpr,
     S: tl.constexpr,
@@ -33,19 +35,19 @@ def _flip(
     r = tl.load(row + event, live, 0)
     m = tl.load(m0 + event, live, 0)
     n = tl.load(m1 + event, live, 0)
-    flip = tl.where(site[None, :] == (m[:, None] >> 1), 1 << (m[:, None] & 1), 0)
-    flip ^= tl.where(site[None, :] == (n[:, None] >> 1), 1 << (n[:, None] & 1), 0)
+    flip = tl.where(site[None, :] == m[:, None] // bits, 1 << (m[:, None] % bits), 0)
+    flip ^= tl.where(site[None, :] == n[:, None] // bits, 1 << (n[:, None] % bits), 0)
     if doubles:
         a = tl.load(m2 + event, live, 0)
         b = tl.load(m3 + event, live, 0)
-        flip ^= tl.where(site[None, :] == (a[:, None] >> 1), 1 << (a[:, None] & 1), 0)
-        flip ^= tl.where(site[None, :] == (b[:, None] >> 1), 1 << (b[:, None] & 1), 0)
+        flip ^= tl.where(site[None, :] == a[:, None] // bits, 1 << (a[:, None] % bits), 0)
+        flip ^= tl.where(site[None, :] == b[:, None] // bits, 1 << (b[:, None] % bits), 0)
     valid = live[:, None] & (site[None, :] < sites)
     values = tl.load(x + r[:, None] * pitch + site[None, :] * stride, valid, 0)
     tl.store(out + event[:, None] * sites + site[None, :], values ^ flip, valid)
 
 
-def flip_states(x, rows, *modes):
+def flip_states(x, rows, *modes, bits=2):
     """One write per site. Two flips on the same site compose by XOR."""
     out = x.new_empty((len(rows), x.shape[1]))
     if len(rows):
@@ -58,6 +60,7 @@ def flip_states(x, rows, *modes):
             len(rows),
             *x.stride(),
             x.shape[1],
+            bits,
             len(modes) == 4,
             8,
             triton.next_power_of_2(x.shape[1]),
@@ -122,12 +125,17 @@ def weak_targets(cdf, begin, end, levels, max_tail, rng_steps):
 
 
 @triton.jit
-def _source(orb, pairs, row, source, valid, N: tl.constexpr, NA: tl.constexpr):
+def _source(
+    orb, pairs, row, source, valid, MODES: tl.constexpr, NA: tl.constexpr, BITS: tl.constexpr
+):
     i = tl.load(pairs + 2 * source, valid, 0).to(tl.int32)
     j = tl.load(pairs + 2 * source + 1, valid, 0).to(tl.int32)
-    data = orb + row * (2 * N)
-    i = tl.load(data + tl.where(i < NA, i, N + i - NA), valid, 0)
-    j = tl.load(data + tl.where(j < NA, j, N + j - NA), valid, 0)
+    data = orb + row * MODES
+    if BITS == 2:
+        i = tl.where(i < NA, i, MODES // 2 + i - NA)
+        j = tl.where(j < NA, j, MODES // 2 + j - NA)
+    i = tl.load(data + i, valid, 0)
+    j = tl.load(data + j, valid, 0)
     lo, hi = tl.minimum(i, j), tl.maximum(i, j)
     return lo, hi, hi * (hi - 1) // 2 + lo
 
@@ -164,8 +172,10 @@ def _candidates(
     integral,
     values,
     batch,
-    N: tl.constexpr,
+    MODES: tl.constexpr,
     NA: tl.constexpr,
+    BITS: tl.constexpr,
+    COMPLEX: tl.constexpr,
     SINGLE: tl.constexpr,
     HEAD: tl.constexpr,
     SCREEN: tl.constexpr,
@@ -177,8 +187,9 @@ def _candidates(
     k = tl.program_id(1) * B + tl.arange(0, B)
     valid = k < SLOTS - SINGLE
     source, rank, front, bucket = _layout(k, HEAD, SCREEN, PAIRS)
-    _, _, key = _source(orb, pairs, row, source, valid, N, NA)
+    _, _, key = _source(orb, pairs, row, source, valid, MODES, NA, BITS)
     value = tl.load(masses + key, valid & bucket, 0)
+    imag = tl.full((), 0.0, tl.float64)
     if HEAD or SCREEN:
         visit = valid & ~bucket
         begin = tl.load(bounds + 3 * key, visit & ~front, 0).to(tl.int32)
@@ -189,12 +200,12 @@ def _candidates(
         a = tl.load(targets + 2 * index, active, 0)
         b = tl.load(targets + 2 * index + 1, active, 0)
         low = tl.load(codes + row)
-        high = tl.load(codes + batch + row) if N > 32 else low
+        high = tl.load(codes + batch + row) if MODES > 64 else low
         WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
-        legal = _vacant(low, high, a, WORD, N > 32) & _vacant(low, high, b, WORD, N > 32)
-        h = tl.load(integral + index, active & legal, 0)
+        legal = _vacant(low, high, a, WORD, MODES > 64) & _vacant(low, high, b, WORD, MODES > 64)
+        h, imag = load_parts(integral, index, active & legal, COMPLEX)
         value = tl.where(bucket, value, h)
-    tl.store(values + row * SLOTS + SINGLE + k, value, valid)
+    store_parts(values, row * SLOTS + SINGLE + k, value, imag, valid, COMPLEX)
 
 
 @triton.jit
@@ -214,8 +225,10 @@ def _packed_targets(
     states,
     batch,
     count,
-    N: tl.constexpr,
+    MODES: tl.constexpr,
     NA: tl.constexpr,
+    BITS: tl.constexpr,
+    COMPLEX: tl.constexpr,
     SINGLE: tl.constexpr,
     HEAD: tl.constexpr,
     SCREEN: tl.constexpr,
@@ -234,7 +247,7 @@ def _packed_targets(
     two = active & (slot >= SINGLE)
     source, rank, front, bucket = _layout(slot - SINGLE, HEAD, SCREEN, PAIRS)
     weak = two & bucket
-    i, j, key = _source(orb, pairs, row, source, two, N, NA)
+    i, j, key = _source(orb, pairs, row, source, two, MODES, NA, BITS)
     begin = tl.load(bounds + 3 * key, two & ~front, 0).to(tl.int32)
     cut = tl.load(bounds + 3 * key + 1, two & front, 0).to(tl.int32)
     stop = tl.load(bounds + 3 * key + 2, weak, 1).to(tl.int32)
@@ -244,54 +257,58 @@ def _packed_targets(
     a = tl.load(targets + 2 * double_slot, two, 0)
     b = tl.load(targets + 2 * double_slot + 1, two, 0)
     low = tl.load(codes + row, t < count, 0)
-    high = tl.load(codes + batch + row, t < count, 0) if N > 32 else low
+    wide: tl.constexpr = MODES > 64
+    high = tl.load(codes + batch + row, t < count, 0) if wide else low
     WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
-    legal = two & _vacant(low, high, a, WORD, N > 32) & _vacant(low, high, b, WORD, N > 32)
-    parity = _double_parity(low, high, i, j, a, b, WORD, N > 32)
-    h = tl.load(integral + double_slot, legal, 0)
-    tl.store(values + t, tl.where(parity != 0, -h, h), two)
+    legal = two & _vacant(low, high, a, WORD, wide) & _vacant(low, high, b, WORD, wide)
+    sign = 1 - 2 * _double_parity(low, high, i, j, a, b, WORD, wide)
+    real, imag = load_parts(integral, double_slot, legal, COMPLEX)
+    store_parts(values, t, real * sign, imag * sign, two, COMPLEX)
     prior = tl.load(multiplier + t, weak, 0)
     tl.store(multiplier + t, prior + LOG_GRID - libdevice.log(mass.to(tl.float64)), weak & legal)
     si = tl.load(singles + 2 * slot, one, 0)
     sa = tl.load(singles + 2 * slot + 1, one, 0)
-    i = tl.where(one, tl.load(orb + row * (2 * N) + si, one, 0), i)
-    a = tl.where(one, tl.load(orb + row * (2 * N) + sa, one, 0), a)
-    for w in tl.static_range(2 if N > 32 else 1):
+    i = tl.where(one, tl.load(orb + row * MODES + si, one, 0), i)
+    a = tl.where(one, tl.load(orb + row * MODES + sa, one, 0), a)
+    for w in tl.static_range(2 if wide else 1):
         code = (high if w == 1 else low).to(WORD)
-        first = _flip_mask(i, w == 1, WORD, N > 32) ^ _flip_mask(a, w == 1, WORD, N > 32)
-        second = _flip_mask(j, w == 1, WORD, N > 32) ^ _flip_mask(b, w == 1, WORD, N > 32)
+        first = _flip_mask(i, w == 1, WORD, wide) ^ _flip_mask(a, w == 1, WORD, wide)
+        second = _flip_mask(j, w == 1, WORD, wide) ^ _flip_mask(b, w == 1, WORD, wide)
         flips = tl.where(legal, first ^ second, tl.where(one, first, 0))
         tl.store(states + w * count + t, code ^ flips, t < count)
 
 
 def direct_candidates(
-    codes, tables, pairs, bounds, masses, targets, weights, n, na, nb, head, screen
+    codes, tables, pairs, bounds, masses, targets, weights, n, na, nb, bits, head, screen
 ):
     singles, h, f, irrep, d, jk, ecore = tables
     batch = codes.shape[-1]
-    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb)
+    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb, bits)
     columns = (head + screen + 1) * len(pairs)
     values = weights.new_empty((batch, len(singles) + columns))
-    fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb)
-    _candidates[(batch, triton.cdiv(columns, 128))](
-        codes,
-        orb,
-        pairs,
-        bounds,
-        masses,
-        targets,
-        weights,
-        values,
-        batch,
-        n,
-        na,
-        len(singles),
-        head,
-        screen,
-        len(pairs),
-        values.shape[1],
-        128,
-    )
+    fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, bits)
+    if columns:
+        _candidates[(batch, triton.cdiv(columns, 128))](
+            codes,
+            orb,
+            pairs,
+            bounds,
+            masses,
+            targets,
+            torch.view_as_real(weights) if weights.is_complex() else weights,
+            torch.view_as_real(values) if values.is_complex() else values,
+            batch,
+            n * bits,
+            na,
+            bits,
+            values.is_complex(),
+            len(singles),
+            head,
+            screen,
+            len(pairs),
+            values.shape[1],
+            128,
+        )
     return diag, orb, values
 
 
@@ -311,6 +328,7 @@ def direct_targets(
     rng_steps,
     n,
     na,
+    bits,
     head,
     screen,
     tail,
@@ -325,17 +343,19 @@ def direct_targets(
         pairs,
         bounds,
         targets,
-        weights,
+        torch.view_as_real(weights) if weights.is_complex() else weights,
         cdf,
         selected,
         levels,
-        values,
+        torch.view_as_real(values) if values.is_complex() else values,
         reweight,
         keys,
         codes.shape[-1],
         count,
-        n,
+        n * bits,
         na,
+        bits,
+        values.is_complex(),
         len(singles),
         head,
         screen,

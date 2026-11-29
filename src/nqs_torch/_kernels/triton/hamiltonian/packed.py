@@ -42,7 +42,7 @@ def pack_cuda(x, bits):
     return codes
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["stride_word"])
 def _unpack(
     words,
     x,
@@ -50,13 +50,15 @@ def _unpack(
     sites: tl.constexpr,
     bits: tl.constexpr,
     stride: tl.constexpr,
-    stride_word: tl.constexpr,
+    stride_word,
+    wide: tl.constexpr,
     B: tl.constexpr,
     S: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     site = tl.arange(0, S)
-    if stride_word:
+    # The pitch is the unique count for a two-word batch and varies with each draw.
+    if wide:
         offset = row[:, None] * stride + (bits * site[None, :] // 64) * stride_word
         word = tl.load(words + offset, (row[:, None] < size) & (site[None, :] < sites), 0)
         values = (word.to(tl.uint64) >> ((bits * site[None, :]) & 63)) & ((1 << bits) - 1)
@@ -85,6 +87,7 @@ def unpack_cuda(codes, sites, bits):
             bits,
             codes.stride(-1),
             codes.stride(0) if codes.ndim > 1 else 0,
+            codes.ndim > 1,
             32,
             triton.next_power_of_2(sites),
         )

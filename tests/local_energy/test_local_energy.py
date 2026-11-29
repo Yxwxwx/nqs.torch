@@ -199,7 +199,9 @@ def test_cuda_packed_unique_on_current_stream():
 
 
 @pytest.mark.gpu
-def test_cuda_batched_lu_on_current_stream():
+def test_cuda_batched_lu_on_current_stream(monkeypatch):
+    from nqs_torch.linalg import slogdet as auto_slogdet
+
     library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
     if not library:
         pytest.skip("set NQS_TEST_CUDA_SIMT_LIBRARY to the explicitly built CUDA library")
@@ -244,6 +246,42 @@ def test_cuda_batched_lu_on_current_stream():
             assert slogdet(matrices[:0]).shape == (0, 2)
             with pytest.raises(RuntimeError, match="requires matrix order"):
                 slogdet(matrices[:1, :1, :1])
+        for n in (1, 16, 32, 33, 48, 55, 64):
+            a = torch.randn((6, n, n), dtype=torch.complex128, generator=generator)
+            a[0, :, 0] = 0
+            a[1, 0, 0] = torch.nan
+            a[2] = torch.eye(n, dtype=a.dtype)
+            a[2, 0, 0] = complex(1e-312, -1e-311)
+            matrices = a.mT.contiguous().cuda().mT
+            magnitude, phase = slogdet(matrices).unbind(-1)
+            expected_phase, expected_log = torch.linalg.slogdet(a[3:])
+            torch.testing.assert_close(phase[3:].cpu(), expected_phase, rtol=1e-10, atol=1e-10)
+            torch.testing.assert_close(
+                magnitude[3:].real.cpu(), expected_log, rtol=1e-11, atol=1e-11
+            )
+            assert magnitude[0].real.item() == -np.inf and phase[0].item() == 0
+            assert magnitude[1].real.isnan().item()
+            assert magnitude[2].real.item() == pytest.approx(np.log(abs(a[2, 0, 0].item())))
+            phase_ref = np.exp(1j * np.angle(a[2, 0, 0].item()))
+            assert abs(phase[2].item() - phase_ref) < 1e-11
+            torch.testing.assert_close(matrices.cpu(), a, equal_nan=True, atol=0, rtol=0)
+            assert slogdet(matrices[:0]).shape == (0, 2)
+        if torch.cuda.get_device_capability() == (7, 0):
+            calls = []
+
+            def invoke(matrix):
+                calls.append(matrix.data_ptr())
+                return slogdet(matrix)
+
+            monkeypatch.setattr(torch.ops.nqs_torch_simt, "warp_slogdet", invoke)
+            a = torch.randn((256, 33, 33), dtype=torch.float64, generator=generator).cuda()
+            b = torch.randn((2049, 3, 3), dtype=torch.complex128, generator=generator).cuda()
+            for matrix in (a[:255], a, a.mT, a[:, 1:, 1:], b[:256], b, b[:256].conj()):
+                expected = torch.linalg.slogdet(matrix)
+                actual = auto_slogdet(matrix)
+                torch.testing.assert_close(actual.sign, expected.sign, rtol=0, atol=1e-10)
+                torch.testing.assert_close(actual.logabsdet, expected.logabsdet, atol=1e-10, rtol=0)
+            assert calls == [a.data_ptr(), a.data_ptr(), b.data_ptr()]
     stream.synchronize()
 
 

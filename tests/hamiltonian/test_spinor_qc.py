@@ -66,6 +66,70 @@ def test_complex_spinor_rows_and_local_energy():
         d.get_qc_hamiltonian(h1e=h1, g2e=asymmetric)
 
 
+@pytest.mark.parametrize("family", ["uhf", "ghf", "dhf"])
+def test_molecular_direct_preserves_bra_coefficients_and_phase(family, monkeypatch):
+    rng = np.random.default_rng(299)
+    n = 8
+    p = n * (n + 1) // 2
+    h = rng.normal(scale=0.08, size=(n, n))
+    g = rng.normal(scale=0.04, size=(p, p))
+    if family == "uhf":
+        driver = HamiltonianDriver()
+        driver.set_symmetry_groups("U1Fermi", "U1")
+        driver.initialize_system(n, target=driver.Q(3, 1))
+        h1e = (h + h.T, 1.3 * (h + h.T))
+        g2e = (g + g.T, g, 0.6 * (g + g.T))
+        x = torch.tensor([[1, 0, 2, 0, 1, 0, 0, 0]])
+    else:
+        driver = sgf_driver(n, 3)
+        x = torch.tensor([[1, 0, 1, 0, 1, 0, 0, 0]])
+        if family == "ghf":
+            h1e, g2e = h + h.T, g + g.T
+        else:
+            h = h + 1j * rng.normal(scale=0.08, size=(n, n))
+            g = rng.normal(scale=0.04, size=(n,) * 4) + 0.03j * rng.normal(size=(n,) * 4)
+            g = g + g.transpose(2, 3, 0, 1)
+            h1e, g2e = h + h.T.conj(), g + g.transpose(1, 0, 3, 2).conj()
+    hamiltonian = driver.get_qc_hamiltonian(h1e=h1e, g2e=g2e, ecore=0.41)
+    assert "_doubles" not in vars(hamiltonian._plan)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("direct enumerated full rows")
+
+    def model(states):
+        phase = states.double() @ torch.linspace(-0.4, 0.7, n, dtype=torch.float64)
+        return phase * (0.1 + 0.7j)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(hamiltonian._plan, "rows", forbidden)
+        proposal = hamiltonian.prepare_connections(threshold=0.075, device=x.device)
+        diagonal, strong = proposal.deterministic(x)
+        generator = torch.Generator().manual_seed(88)
+        weak = proposal.draw(x, n_draws=8192, generator=generator)
+        sampled = local_energy(
+            hamiltonian,
+            model,
+            x.repeat(512, 1),
+            method="direct",
+            threshold=0.075,
+            n_draws=24,
+            generator=generator,
+        )
+        assert "_doubles" not in vars(hamiltonian._plan)
+
+    exact = hamiltonian.connections(x, execution="torch")
+    torch.testing.assert_close(diagonal, exact.diagonal.real, atol=1e-12, rtol=0)
+    expected = dict(zip(map(tuple, exact.states.tolist()), exact.values.tolist(), strict=True))
+    assert len(strong.values) == sum(abs(value) >= 0.075 for value in expected.values())
+    assert len(weak.values) and (weak.log_probability < 0).all()
+    for event in (strong, weak):
+        reference = event.values.new_tensor([expected[tuple(y)] for y in event.states.tolist()])
+        torch.testing.assert_close(event.values, reference, atol=1e-12, rtol=0)
+    ref = local_energy(hamiltonian, model, x, execution="torch")[0]
+    for obs, mean in ((sampled.real, ref.real), (sampled.imag, ref.imag)):
+        assert (obs.mean() - mean).abs() < 6 * obs.std() / len(obs) ** 0.5
+
+
 def test_uhf_pyscf_frozen_core_and_independent_alpha_beta_labels():
     pyscf = pytest.importorskip("pyscf")
     from pyscf import fci, mcscf
@@ -221,22 +285,41 @@ def test_unrestricted_and_spinor_rows_on_cuda():
     g = g + g.transpose(2, 3, 0, 1)
     g = g + g.transpose(1, 0, 3, 2).conj()
     spinor = sgf_driver(n, 2).get_qc_hamiltonian(h1e=h + h.T.conj(), g2e=g)
+    p, q = np.tril_indices(n)
+    pgs = np.array([0, 1, 0, 0, 1, 0])
+    real_spinor = sgf_driver(n, 2, pgs).get_qc_hamiltonian(
+        h1e=(h + h.T).real * (pgs[:, None] == pgs),
+        g2e=two_body(pgs, pgs, True),
+    )
 
     def model(x):
         x = x.to(torch.float64)
         weights = torch.linspace(-0.2, 0.2, x.shape[1], device=x.device, dtype=x.dtype)
         return (x @ weights) * (0.5 - 0.7j)
 
-    for hamiltonian in (hf, spinor):
+    for hamiltonian in (hf, real_spinor, spinor):
         x = hamiltonian.index.unrank(torch.arange(hamiltonian.index.dimension))
         independent = hamiltonian.to_scipy_csr()
+        gpu = hamiltonian.connections(x.cuda())
+        rows = np.repeat(np.arange(len(x)), gpu.row_offsets.diff().cpu().numpy())
+        targets = hamiltonian.index.rank(gpu.states.cpu())
+        actual_rows = np.diag(gpu.diagonal.cpu().numpy())
+        actual_rows[rows, targets.numpy()] = gpu.values.cpu().numpy()
+        np.testing.assert_allclose(actual_rows, independent.toarray(), atol=1e-11, rtol=0)
         psi = model(x).exp().numpy()
-        for mode in ("exact", "semistochastic"):
+        for mode in ("exact", "semistochastic", "direct"):
             np.testing.assert_allclose(
                 local_energy(
                     hamiltonian, model, x.cuda(), method=mode, threshold=1e-13, n_draws=3
                 ).cpu(),
                 (independent @ psi) / psi,
+                atol=1e-11,
+                rtol=0,
+            )
+        if hamiltonian is spinor:
+            torch.testing.assert_close(
+                local_energy(hamiltonian, lambda x: model(x).real, x.cuda()).cpu(),
+                local_energy(hamiltonian, lambda x: model(x).real, x, execution="torch"),
                 atol=1e-11,
                 rtol=0,
             )
@@ -246,3 +329,26 @@ def test_unrestricted_and_spinor_rows_on_cuda():
             np.linalg.eigvalsh(independent.toarray())[:2],
             atol=1e-9,
         )
+
+
+@pytest.mark.gpu
+def test_packed_spinor_connections_across_word_boundary():
+    n = 66
+    driver = sgf_driver(n, 2)
+    h1 = np.zeros((n, n))
+    h1[63, 64] = h1[64, 63] = 0.3
+    h1[0, 65] = h1[65, 0] = -0.2
+    p = n * (n + 1) // 2
+    g = np.zeros(p * (p + 1) // 2)
+    hamiltonian = driver.get_qc_hamiltonian(h1e=h1, g2e=g, ecore=0.15)
+    x = torch.zeros((2, n), device="cuda", dtype=torch.int64)
+    x[0, [0, 63]] = 1
+    x[1, [64, 65]] = 1
+
+    def model(x):
+        return x[:, 64].double() * (0.3 + 0.2j)
+
+    for mode in ("exact", "semistochastic", "direct"):
+        got = local_energy(hamiltonian, model, x, method=mode, threshold=0.1, n_draws=12)
+        ref = local_energy(hamiltonian, model, x, execution="torch")
+        torch.testing.assert_close(got, ref, atol=1e-12, rtol=0)

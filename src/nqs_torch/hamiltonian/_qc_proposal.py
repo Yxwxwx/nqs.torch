@@ -1,4 +1,4 @@
-"""Fixed-SZ RHF direct bra rows with singles and a heat-bath doubles proposal."""
+"""Fixed-particle Slater–Condon singles and heat-bath doubles proposals."""
 
 from math import log
 
@@ -13,7 +13,7 @@ from ._proposal import (
     quantile_levels,
     static_cdf,
 )
-from ._qc import _double_sign, _double_templates
+from ._qc import _double_sign, _double_templates, _single_templates
 
 _WEAK_DOUBLE_SCREEN = 16
 
@@ -25,11 +25,15 @@ class MolecularProposal:
         self.constant = plan.constant
         self.triton = triton
         self.threshold = threshold
-        self.ne = sum(plan.fixed_sz)
-        self.diag, self.interaction, self.singles, self.field, self.h = (
-            t.to(device) for t in plan._singles
+        self.ne = plan.ne
+        self.bits = plan.bits
+        h1, direct, mode_pg, spin, antisym = plan._integrals
+        self.diag, self.interaction = (t.to(device) for t in plan._diagonal)
+        singles, field, h = _single_templates(h1, spin, mode_pg, antisym)
+        self.singles = torch.as_tensor(singles, device=device)
+        self.field, self.h = (
+            torch.as_tensor(a, device=device, dtype=plan.dtype) for a in (field, h)
         )
-        _, _, mode_pg, spin, antisym = plan._integrals
         n = len(spin)
         i, j = np.tril_indices(n, k=-1)
         bounds = np.zeros((len(i), 3), dtype=np.int64)
@@ -69,7 +73,7 @@ class MolecularProposal:
             np.concatenate(target) if target else np.empty((0, 2), np.int32), device=device
         )
         self.values = torch.as_tensor(
-            np.concatenate(value) if value else np.empty(0), device=device
+            np.concatenate(value) if value else np.empty(0), device=device, dtype=plan.dtype
         )
         self.cdf = torch.as_tensor(
             np.concatenate(cdf) if cdf else np.empty(0, np.int64), device=device
@@ -82,15 +86,17 @@ class MolecularProposal:
         self.max_head = int((bounds[:, 1] - bounds[:, 0]).max(initial=0))
         width = (self.max_head + self.screen + 1) * len(pairs)
         self.packed_slots = 0
-        if triton and n <= 128 and len(pairs) and width <= 1 << 16:
+        fixed = plan.fixed_sz if self.bits == 2 else (self.ne, 0)
+        if triton and fixed is not None and n <= 128 and width <= 1 << 16:
             from ._qc_occupations import single_tables
 
-            h1, direct, _, _, _ = plan._integrals
-            self.n = n // 2
-            self.na, self.nb = plan.fixed_sz
+            self.n = n // self.bits
+            self.na, self.nb = fixed
             self._packed_tables = tuple(
                 torch.from_numpy(np.ascontiguousarray(a)).to(device)
-                for a in single_tables(self.n, self.na, self.nb, h1, direct, mode_pg, self.constant)
+                for a in single_tables(
+                    self.n, self.na, self.nb, self.bits, h1, direct, mode_pg, self.constant
+                )
             )
             self.packed_slots = len(self._packed_tables[0]) + width
         # Upper bound on strong slots visited in one row, before rejecting occupied targets.
@@ -103,7 +109,7 @@ class MolecularProposal:
         from .._kernels.triton.hamiltonian.packed import pack_cuda
         from .._kernels.triton.hamiltonian.qc_proposal import direct_candidates
 
-        codes = pack_cuda(x, 2)
+        codes = pack_cuda(x, self.bits)
         diagonal, orb, values = direct_candidates(
             codes,
             self._packed_tables,
@@ -115,6 +121,7 @@ class MolecularProposal:
             self.n,
             self.na,
             self.nb,
+            self.bits,
             self.max_head,
             self.screen,
         )
@@ -139,14 +146,14 @@ class MolecularProposal:
             RNG_STEPS,
             self.n,
             self.na,
+            self.bits,
             self.max_head,
             self.screen,
             self.max_tail,
         )
 
-    @staticmethod
-    def _occupied(x):
-        return torch.stack((x & 1, x >> 1), dim=-1).flatten(1)
+    def _occupied(self, x):
+        return torch.stack((x & 1, x >> 1), dim=-1).flatten(1) if self.bits == 2 else x
 
     def _sources(self, occupied):
         modes = torch.arange(occupied.shape[1], device=occupied.device)
@@ -160,11 +167,11 @@ class MolecularProposal:
         if self.triton:
             from .._kernels.triton.hamiltonian.qc_proposal import flip_states
 
-            return flip_states(x, row, *modes)
+            return flip_states(x, row, *modes, bits=self.bits)
         states = x[row]
         event = torch.arange(len(row), device=x.device)
         for mode in modes:
-            states[event, mode // 2] ^= 1 << (mode & 1)
+            states[event, mode // self.bits] ^= 1 << (mode % self.bits)
         return states
 
     def _doubles(self, x, occupied, prefix, row, i, j, index, log_p=None):
@@ -180,7 +187,7 @@ class MolecularProposal:
     def _single_values(self, occupied, number):
         i, a = self.singles.unbind(1)
         legal = (occupied[:, i] != 0) & (occupied[:, a] == 0)
-        return (number @ self.field + self.h).masked_fill(~legal, 0)
+        return (number.to(self.field.dtype) @ self.field + self.h).masked_fill(~legal, 0)
 
     def _single_events(self, x, prefix, values, row, slot, log_p=None):
         i, a = self.singles[slot].unbind(1)
@@ -226,7 +233,7 @@ class MolecularProposal:
     def _screened_mass(self, occupied, cut, stop):
         """Resolve occupation conflicts on the dominant weak double coefficients."""
         if not self.screen:
-            return self.values.new_empty((len(occupied), 0)), cut.new_empty((len(occupied), 0))
+            return self.source_mass.new_empty((len(occupied), 0)), cut.new_empty((len(occupied), 0))
         slots = cut[..., None] + torch.arange(self.screen, device=cut.device)
         enabled = slots < stop[..., None]
         slots = slots.clamp_max(len(self.values) - 1).flatten(1)

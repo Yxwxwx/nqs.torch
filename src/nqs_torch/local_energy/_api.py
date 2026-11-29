@@ -146,12 +146,16 @@ def _evaluate_packed(model, centers, keys, sites, bits, chunk_size):
     from .._kernels.triton.hamiltonian.packed import unpack_cuda
 
     codes, inverse = _distinct_packed_codes(centers, keys, True)
+    # Amortize decoding launches across forwards without expanding every unique
+    # configuration at once. Keep the user's forward batch boundaries intact.
+    decode_chunk = max(1, (1 << 19) // (sites * chunk_size)) * chunk_size
 
     def decode_and_evaluate(batch):
-        return model(unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits))
+        states = unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits)
+        return _evaluate(model, states, chunk_size)
 
     return _evaluate(
-        decode_and_evaluate, codes.mT if codes.ndim == 2 else codes, chunk_size
+        decode_and_evaluate, codes.mT if codes.ndim == 2 else codes, decode_chunk
     ), inverse
 
 
@@ -172,9 +176,9 @@ def _reduce(rows, centers, neighbors, *, bra=None, log_multiplier=None):
             output_size=len(values),
         )
     delta = neighbors - centers[bra]
-    log_abs = delta.real + values.abs().log()
+    log_abs = delta.real + log_magnitude(values)
     if log_multiplier is not None:
-        log_abs = delta.real + log_magnitude(values) + log_multiplier
+        log_abs += log_multiplier
     scale = torch.zeros_like(diagonal.real)
     scale.scatter_reduce_(0, bra, log_abs, reduce="amax", include_self=False)
     scale.masked_fill_(scale == -torch.inf, 0)
@@ -204,11 +208,21 @@ def _reduce_cpu(rows, centers, neighbors):
     bra = np.repeat(np.arange(len(count)), count)
     delta = neighbors.numpy() - centers.numpy()[bra]
     with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
-        log_abs = delta.real + np.log(abs(weights))
+        complex_values = np.iscomplexobj(weights)
+        if complex_values:
+            largest = np.maximum(abs(weights.real), abs(weights.imag))
+            r, i = weights.real / largest, weights.imag / largest
+            norm = np.hypot(r, i)
+            direction = (r + 1j * i) / norm
+            log_weight = np.log(largest) + np.log(norm)
+        else:
+            direction = np.sign(weights)
+            log_weight = np.log(abs(weights))
+        log_abs = delta.real + log_weight
         scale = np.zeros(len(count))
         scale[active] = np.maximum.reduceat(log_abs, first)
         scale[scale == -np.inf] = 0
-        terms = np.copysign(np.exp(log_abs - scale[bra]), weights)
+        terms = direction * np.exp(log_abs - scale[bra])
 
         def reduce(factor):
             total = np.zeros(len(count))
@@ -220,7 +234,12 @@ def _reduce_cpu(rows, centers, neighbors):
         phase = np.where(neighbors.numpy().real == -np.inf, 0, delta.imag)
         negative = abs(phase) == np.pi
         data = diagonal.numpy().astype(np.complex128)
-        if np.all((phase == 0) | negative):
+        if complex_values:
+            real = np.where(negative, -1, np.cos(phase))
+            imag = np.where(negative, 0, np.sin(phase))
+            data.real += reduce(terms.real * real - terms.imag * imag)
+            data.imag += reduce(terms.imag * real + terms.real * imag)
+        elif np.all((phase == 0) | negative):
             data.real += reduce(np.where(negative, -terms, terms))
         else:
             data.real += reduce(terms * np.where(negative, -1, np.cos(phase)))
@@ -306,7 +325,9 @@ def _packed_stochastic(provider, model, x, chunk_size, threshold, n_draws, gener
             blocks.clear()
             retained = 0
         with record("local_energy.wavefunction"):
-            logs, inverse = _evaluate_packed(model, centers, keys, x.shape[1], 2, chunk_size)
+            logs, inverse = _evaluate_packed(
+                model, centers, keys, x.shape[1], provider.bits, chunk_size
+            )
         with record("local_energy.reduction"):
             energy, code = reduce_rows(diagonal, offsets, values, logs, inverse, capacity, reweight)
         energies.append(energy)
@@ -323,7 +344,7 @@ def _tensor_estimate(H, model, x, chunk_size, execution, method, threshold, n_dr
         and use_nvidia_triton(x.device, execution)
     ):
         logical = getattr(H._plan, "logical", None)
-        if logical is not None and logical.slots and H.dtype == torch.float64 and n_draws <= 4096:
+        if logical is not None and logical.slots and n_draws <= 4096:
             return _packed_stochastic(
                 logical, model, x, chunk_size, threshold, n_draws, generator, direct=False
             )
@@ -478,7 +499,8 @@ def local_energy(
     # Bound both the padded excitation workspace and each call to the model.
     nvidia = use_nvidia_triton(x.device, execution)
     logical = None
-    if execution == "auto" and (nvidia or x.device.type == "cpu" and x.shape[1] <= 32):
+    cpu_packed = x.device.type == "cpu" and x.shape[1] * getattr(H._plan, "bits", 2) <= 64
+    if execution == "auto" and (nvidia or cpu_packed):
         logical = getattr(H._plan, "logical", None)
     packed_molecule = logical is not None and logical.supports(x.device, nvidia)
     if packed_molecule:
@@ -488,7 +510,9 @@ def local_energy(
         slots = getattr(H._plan, "slot_count", capacity)
     row_chunk = min(chunk_size, max(1, (1 << 21) // max(1, slots)))
     stream_packed = (
-        packed_molecule and nvidia and (x.shape[1] > 32 or slots > TRITON_COMPACT_MAX_SLOTS)
+        packed_molecule
+        and nvidia
+        and (logical.bits * x.shape[1] > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
     )
     use_fused = use_triton_reduction(nvidia, H.dtype, capacity, packed_molecule)
     padded_molecule = packed_molecule and not stream_packed

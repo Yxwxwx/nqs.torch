@@ -2,7 +2,7 @@
 
 ## 安装与运行
 
-基础安装可读取任意来源的实数分子积分，并计算矩阵行、稀疏 ED 和局域能。
+基础安装可读取任意来源的实数或复数分子积分，并计算矩阵行、稀疏 ED 和局域能。
 
 ```bash
 uv sync --locked --group dev
@@ -62,7 +62,7 @@ values = local_energy(H, model, x, chunk_size=4096)
 
 `get_uhf_integrals(mf, ncore=..., g2e_symm=8)` 对同自旋积分返回 s8，对混合自旋 `gαβ` 返回 s4。混合积分的左轨道对是 α，右轨道对是 β，交换轨道对得到 `gβα`。`orb_sym` 可传一个共用标签向量，或传 `(labels_alpha, labels_beta)`。双占据站点的 irrep 为两标签 XOR。
 
-GHF 和 DHF 的输入 `ncas` 计轨道对，返回的第一项计展开后的单个自旋轨道数。传给 driver 的 `n_sites` 使用这个返回值。SGF 使用电子数轴及可选的阿贝尔点群轴，返回元组中的 `spin` 保留 PySCF 的名义自旋。DHF 在无对近似下取四分量参考的电子分支，并按 PySCF 的 Gaunt 或 Breit 设置变换两电子积分。DHF 使用 `pg_symm=False`。复数积分保留粒子交换和复共轭对称性，矩阵行按 `H[x,y]` 返回。
+GHF 和 DHF 的输入 `ncas` 计轨道对，返回的第一项计展开后的单个自旋轨道数。传给 driver 的 `n_sites` 使用这个返回值。SGF 使用电子数轴及可选的阿贝尔点群轴，返回元组中的 `spin` 保留 PySCF 的名义自旋。DHF 在无对近似下取四分量参考的电子分支，并按 PySCF 的 Gaunt 或 Breit 设置变换两电子积分。DHF 使用 `pg_symm=False`。提取器检查两电子积分的粒子交换和复共轭对称性，在不超过 `1e-11 Eh` 的差异内平均对称伙伴。矩阵行按 `H[x,y]` 返回。
 
 ```python
 mf = scf.DHF(mol).set(with_gaunt=True, with_breit=True).run(conv_tol=1e-12)
@@ -71,9 +71,11 @@ driver = HamiltonianDriver()
 driver.set_symmetry_groups("U1Fermi")
 driver.initialize_system(n, target=driver.Q(electrons), orb_sym=labels)
 H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
+exact = local_energy(H, model, x)
+sampled = local_energy(H, model, x, method="direct", threshold=1e-3, n_draws=1000)
 ```
 
-[N₂ 四种 SCF 的完整 ED 示例](../examples/molecular_ed.py) · [block2 积分接口](https://github.com/block-hczhai/block2-preview/blob/master/pyblock2/_pyscf/ao2mo/integrals.py)
+[N₂ 四种 SCF 的完整 ED 示例](../examples/molecular_ed.py) · [复数 DHF 局域能示例](../examples/relativistic_local_energy.py) · [block2 积分接口](https://github.com/block-hczhai/block2-preview/blob/master/pyblock2/_pyscf/ao2mo/integrals.py)
 
 ## 用户波函数
 
@@ -85,7 +87,7 @@ H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
 
 ## 执行器
 
-分子构造器以紧凑空间配对布局读取 s4/s8，预编译单、双激发以及一电子和旁观电子贡献。固定电子数和自旋投影时，CPU 与 NVIDIA CUDA 对至多 16 个空间轨道使用 32 位占据字。NVIDIA CUDA 对 17 至 32 个空间轨道使用一个 64 位字，对 33 至 64 个空间轨道使用两个 64 位字。按 α₀、β₀、α₁、β₁ 的顺序保存占据，并按该行的占据和空轨道选择激发。CPU 在计算非零积分和费米符号前筛除 XOR 禁阻激发。GPU 紧凑行输出会先找出有效槽，再写入组态和矩阵元。大分子 exact 在压缩字上去重，按模型分块解码，再做分段归约。
+分子构造器直接读取 s4/s8 的紧凑配对布局，预编译单、双激发及旁观电子贡献。固定电子数的 SGF 和固定 `Nα,Nβ` 的 SZ 用占据字按行选择激发。SZ 按 α₀、β₀、α₁、β₁ 排列，SGF 按输入旋量顺序排列。CPU 支持一个占据字，NVIDIA CUDA 支持最多两个，每个模式占一位。连接筛选应用声明的 XOR 轨道标签。GPU 可在压缩字上去重，再按模型分块解码和归约。DHF 的复数连接和局域能分别保留矩阵元与波函数的相位。
 
 适用的 GPU 格点局域能也在固定宽度行上运行。大批量先对有效目标和代表零权重槽的中心组态去重，再评价波函数并按原行归约。
 
@@ -93,7 +95,7 @@ H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
 
 ## 可选 CUDA 加速
 
-可选 CUDA 库提供压缩组态精确哈希和 FP64 批量 LU。对应头文件、绑定和内核分别在 `csrc/cuda/local_energy/` 和 `csrc/cuda/linalg/`。基础安装可直接使用 CPU，使用 `nqs-torch[nvidia]` 可准备 NVIDIA Triton 路径。普通导入无需 CUDA Toolkit。用运行环境的 Python 显式构建，再在构造模型前调用 `torch.ops.load_library(library_path)`。
+可选 CUDA 库提供压缩组态精确哈希，以及实数和复数的批量对数行列式。对应头文件、绑定和内核分别在 `csrc/cuda/local_energy/` 和 `csrc/cuda/linalg/`。基础安装可直接使用 CPU，使用 `nqs-torch[nvidia]` 可准备 NVIDIA Triton 路径。普通导入无需 CUDA Toolkit。用运行环境的 Python 显式构建，再在构造模型前调用 `torch.ops.load_library(library_path)`。
 
 ```bash
 MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=7.0 python -m nqs_torch._native.build /path/to/nqs_cuda.so
@@ -103,6 +105,8 @@ MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=7.0 python -m nqs_torch._native.build /path/to/n
 
 加载可选库后，适用大小的 CUDA 占据字批量使用精确哈希去重。算子在调用者的 CUDA 流上比较完整占据字。中心和邻居合计至多 65536 个字时，算子还可直接写出用户模型所需的组态。解码缓冲区按输入字数预留，实际只写出唯一组态。唯一组态的顺序由执行决定，局域能仍按原始样本顺序输出。哈希表和排名表合计最多 4 MiB。其它输入沿用排序去重。
 
-加载 CUDA 库后，用户模型可对 33 至 64 阶 FP64 推理矩阵调用 `torch.ops.nqs_torch_simt.warp_slogdet`，获得对数幅值和符号。V100 的基准前向从 128 个组态开始采用此路径。较小批次可以调用原位 cuBLAS `batched_lu_`，返回一基枢轴和状态。两个算子都接受列主序连续矩阵批次，并使用当前 CUDA 流。公开 NNBF 示例用 `torch.linalg.slogdet` 展示可移植的前向写法。
+用户模型可用 `from nqs_torch.linalg import slogdet` 和 `sign, logabsdet = slogdet(matrices)`。加载 CUDA 库后，V100 的 warp LU 对连续推理矩阵自动派发。FP64 适用范围是 33 至 64 阶、至少 256 个矩阵。complex128 适用范围是 1 至 64 阶、256 至 2048 个矩阵。行主序输入可用转置视图复用存储。用户模型自行调用此接口，`local_energy` 直接接受用户提供的 `logψ`。其他输入由 PyTorch 处理。
 
-实数 RHF 且固定 `Nα,Nβ` 时可启用[半随机直接生成](local_energy.md)。强单、双激发精确计算，弱项的热浴提案利用轨道占据筛选。
+原生 `torch.ops.nqs_torch_simt.warp_slogdet` 接受 33 至 64 阶 FP64 或 1 至 64 阶 complex128 的列主序连续推理批次，并使用当前 CUDA 流。原生返回的最后一轴依次为对数幅值和单位行列式相位。奇异矩阵的相位为 0 且对数幅值为负无穷。实数可调用原位 cuBLAS `batched_lu_`，返回一基枢轴和状态。
+
+固定电子数的分子可使用[半随机直接生成](local_energy.md)。强单、双激发精确计算，弱双激发通过按源轨道对预编译的热浴表抽取。落在已占据目标上的尝试贡献为零，其概率保留在归一化中。

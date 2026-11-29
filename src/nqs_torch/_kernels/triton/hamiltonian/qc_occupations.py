@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from .._complex import load_parts, store_parts
 from .packed import _diagonal
 
 
@@ -16,6 +17,7 @@ def _occupied(
     n: tl.constexpr,
     na: tl.constexpr,
     nb: tl.constexpr,
+    bits: tl.constexpr,
     B: tl.constexpr,
     N: tl.constexpr,
 ):
@@ -25,10 +27,10 @@ def _occupied(
         tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
     )
     valid = (row[:, None] < batch) & (col[None, :] < n)
-    for spin in tl.static_range(2):
+    for spin in tl.static_range(bits):
         k = na if spin == 0 else nb
-        mode = 2 * col + spin
-        if n > 32:
+        mode = bits * col + spin
+        if bits * n > 64:
             high = tl.load(words + batch + row, row < batch, 0).to(tl.uint64)
             source = tl.where(mode[None, :] < 64, w[:, None], high[:, None])
             active = ((source >> (mode[None, :] & 63)) & 1).to(tl.int32)
@@ -36,7 +38,7 @@ def _occupied(
             active = ((w[:, None] >> mode[None, :]) & 1).to(tl.int32)
         prefix = tl.cumsum(active, axis=1) - active
         destination = tl.where(active != 0, prefix, col[None, :] - prefix + k)
-        tl.store(orbital + row[:, None] * (2 * n) + spin * n + destination, mode[None, :], valid)
+        tl.store(orbital + row[:, None] * (bits * n) + spin * n + destination, mode[None, :], valid)
 
 
 @triton.jit
@@ -79,6 +81,7 @@ def _single(
     values,
     batch,
     n: tl.constexpr,
+    bits: tl.constexpr,
     n_occ: tl.constexpr,
     na: tl.constexpr,
     n_single: tl.constexpr,
@@ -86,36 +89,41 @@ def _single(
     B: tl.constexpr,
     N: tl.constexpr,
     WRITE_KEYS: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.program_id(1) * B + tl.arange(0, B)
     WORD: tl.constexpr = tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
     state = tl.load(words + row)
     onv = state.to(WORD)
-    data = orb + row * (2 * n)
+    modes: tl.constexpr = bits * n
+    wide: tl.constexpr = modes > 64
+    data = orb + row * modes
     i = tl.load(data + tl.load(templates + 2 * slot, slot < n_single, 0))
     a = tl.load(data + tl.load(templates + 2 * slot + 1, slot < n_single, 0))
     good = (tl.load(irrep + i) == tl.load(irrep + a)) & (slot < n_single)
-    offset = a * (2 * n) + i
-    h1 = tl.load(h + offset, good, 0)
+    offset = a * modes + i
+    hr, hi = load_parts(h, offset, good, COMPLEX)
     q = tl.arange(0, N)
     # The beta occupied list follows the entire alpha list.
     j = tl.load(data + tl.where(q < na, q, n + q - na), q < n_occ, 0)
-    fj = tl.load(
-        f + offset[:, None] * (2 * n) + j[None, :], good[:, None] & (q[None, :] < n_occ), 0
+    fr, fi = load_parts(
+        f, offset[:, None] * modes + j[None, :], good[:, None] & (q[None, :] < n_occ), COMPLEX
     )
-    value = h1 + tl.sum(fj, axis=1)
-    mi, hi = _below(i, WORD, n > 32)
-    ma, ha = _below(a, WORD, n > 32)
+    real = hr + tl.sum(fr, axis=1)
+    imag = hi + tl.sum(fi, axis=1) if COMPLEX else hi
+    mi, qi = _below(i, WORD, wide)
+    ma, qa = _below(a, WORD, wide)
     parity = libdevice.popc((onv & (mi ^ ma)).to(state.dtype)) + (i < a).to(tl.int32)
-    if n > 32:
+    if wide:
         high = tl.load(words + batch + row).to(WORD)
-        parity += libdevice.popc((high & (hi ^ ha)).to(state.dtype))
+        parity += libdevice.popc((high & (qi ^ qa)).to(state.dtype))
     idx = row * n_slots + slot
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(a, WORD)
-        tl.store(keys + idx, tl.where(value != 0, ket, onv), slot < n_single)
-    tl.store(values + idx, tl.where((parity & 1) != 0, -value, value), slot < n_single)
+        tl.store(keys + idx, tl.where((real != 0) | (imag != 0), ket, onv), slot < n_single)
+    sign = 1 - 2 * (parity & 1)
+    store_parts(values, idx, real * sign, imag * sign, slot < n_single, COMPLEX)
 
 
 @triton.jit
@@ -135,6 +143,7 @@ def _double(
     B: tl.constexpr,
     WRITE_KEYS: tl.constexpr,
     HAS_PG: tl.constexpr,
+    COMPLEX: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.program_id(1) * B + tl.arange(0, B)
@@ -154,7 +163,10 @@ def _double(
     hi, lo = tl.maximum(a, b), tl.minimum(a, b)
     ab = hi * (hi - 1) // 2 + lo
     hi, lo = tl.maximum(ij, ab), tl.minimum(ij, ab)
-    value = tl.load(v + hi * (hi + 1) // 2 + lo, ok, 0)
+    real, imag = load_parts(v, hi * (hi + 1) // 2 + lo, ok, COMPLEX)
+    if COMPLEX:
+        # The stored half always has the ket pair at the larger index.
+        imag = tl.where(ab >= ij, imag, -imag)
     high = state
     if modes > 64:
         high = tl.load(words + batch + row)
@@ -164,21 +176,33 @@ def _double(
     idx = row * n_slots + n_single + slot
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(j, WORD) ^ _bit(a, WORD) ^ _bit(b, WORD)
-        tl.store(keys + idx, tl.where(value != 0, ket, onv), slot < n_double)
-    tl.store(values + idx, tl.where((parity & 1) != 0, -value, value), slot < n_double)
+        tl.store(keys + idx, tl.where((real != 0) | (imag != 0), ket, onv), slot < n_double)
+    sign = 1 - 2 * (parity & 1)
+    store_parts(values, idx, real * sign, imag * sign, slot < n_double, COMPLEX)
 
 
-def logical_rows(codes, tables, n, na, nb, has_pg, *, values_only=False):
+def logical_rows(codes, tables, n, na, nb, bits, has_pg, *, values_only=False):
     doubles_n = len(tables[1])
     singles, doubles, h, f, v, irrep, d, jk, ecore = tables
     batch, k = codes.shape[-1], len(singles)
     slots = k + doubles_n
     packed = codes if values_only else codes.new_empty((batch, slots))
-    values = torch.empty((batch, slots), device=codes.device, dtype=torch.float64)
-    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb)
+    values = h.new_empty((batch, slots))
+    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb, bits)
     if batch:
         fill_singles(
-            codes, orb, irrep, singles, h, f, values, n, na, nb, None if values_only else packed
+            codes,
+            orb,
+            irrep,
+            singles,
+            h,
+            f,
+            values,
+            n,
+            na,
+            nb,
+            bits,
+            None if values_only else packed,
         )
         if doubles_n:
             block = 256 if values_only else 128
@@ -187,34 +211,36 @@ def logical_rows(codes, tables, n, na, nb, has_pg, *, values_only=False):
                 orb,
                 irrep,
                 doubles,
-                v,
+                torch.view_as_real(v) if v.is_complex() else v,
                 packed,
-                values,
+                torch.view_as_real(values) if values.is_complex() else values,
                 batch,
-                2 * n,
+                bits * n,
                 doubles_n,
                 k,
                 slots,
                 block,
                 not values_only,
                 has_pg,
+                values.is_complex(),
             )
     return diag, orb if values_only else packed, values
 
 
-def occupied_rows(codes, d, jk, ecore, n, na, nb):
+def occupied_rows(codes, d, jk, ecore, n, na, nb, bits):
     batch = codes.shape[-1]
     diag = codes.new_empty(batch, dtype=torch.float64)
-    orb = codes.new_empty((batch, 2 * n), dtype=torch.int32)
+    modes = bits * n
+    orb = codes.new_empty((batch, modes), dtype=torch.int32)
     if batch:
-        _diagonal[(batch,)](codes, d, jk, diag, 2 * n, triton.next_power_of_2(2 * n), ecore, batch)
+        _diagonal[(batch,)](codes, d, jk, diag, modes, triton.next_power_of_2(modes), ecore, batch)
         _occupied[(triton.cdiv(batch, 16),)](
-            codes, orb, batch, n, na, nb, 16, triton.next_power_of_2(n)
+            codes, orb, batch, n, na, nb, bits, 16, triton.next_power_of_2(n)
         )
     return diag, orb
 
 
-def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, keys=None):
+def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, bits, keys=None):
     if len(singles):
         batch, slots = values.shape
         _single[(batch, triton.cdiv(len(singles), 32))](
@@ -222,12 +248,13 @@ def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, keys=None)
             orb,
             irrep,
             singles,
-            h,
-            f,
+            torch.view_as_real(h) if h.is_complex() else h,
+            torch.view_as_real(f) if f.is_complex() else f,
             keys if keys is not None else codes,
-            values,
+            torch.view_as_real(values) if values.is_complex() else values,
             batch,
             n,
+            bits,
             na + nb,
             na,
             len(singles),
@@ -235,6 +262,7 @@ def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, keys=None)
             32,
             triton.next_power_of_2(na + nb),
             keys is not None,
+            values.is_complex(),
         )
 
 
@@ -312,24 +340,33 @@ def materialize(codes, orb, tables, positions, slots):
 
 
 @triton.jit
-def _count(values, counts, slots: tl.constexpr, S: tl.constexpr):
+def _count(values, counts, slots: tl.constexpr, S: tl.constexpr, COMPLEX: tl.constexpr):
     row = tl.program_id(0)
     i = tl.arange(0, S)
-    v = tl.load(values + row * slots + i, i < slots, 0)
-    tl.store(counts + row + 1, tl.sum((v != 0).to(tl.int32), 0))
+    real, imag = load_parts(values, row * slots + i, i < slots, COMPLEX)
+    tl.store(counts + row + 1, tl.sum(((real != 0) | (imag != 0)).to(tl.int32), 0))
 
 
 @triton.jit
-def _fill(keys, values, offsets, keys_out, values_out, slots: tl.constexpr, S: tl.constexpr):
+def _fill(
+    keys,
+    values,
+    offsets,
+    keys_out,
+    values_out,
+    slots: tl.constexpr,
+    S: tl.constexpr,
+    COMPLEX: tl.constexpr,
+):
     row = tl.program_id(0)
     i = tl.arange(0, S)
-    value = tl.load(values + row * slots + i, i < slots, 0)
-    active = value != 0
+    real, imag = load_parts(values, row * slots + i, i < slots, COMPLEX)
+    active = (real != 0) | (imag != 0)
     offset = tl.load(offsets + row)
     destination = offset + tl.cumsum(active.to(tl.int32)) - 1
     key = tl.load(keys + row * slots + i, active, 0)
     tl.store(keys_out + destination, key, active)
-    tl.store(values_out + destination, value, active)
+    store_parts(values_out, destination, real, imag, active, COMPLEX)
 
 
 def compact_logical(keys, values):
@@ -339,11 +376,14 @@ def compact_logical(keys, values):
         return keys.new_zeros(batch + 1, dtype=torch.int64), keys.flatten(), values.flatten()
     counts = torch.zeros(batch + 1, device=keys.device, dtype=torch.int64)
     tile = triton.next_power_of_2(slots)
-    _count[(batch,)](values, counts, slots, tile)
+    complex_values = values.is_complex()
+    flat = torch.view_as_real(values) if complex_values else values
+    _count[(batch,)](flat, counts, slots, tile, complex_values)
     offsets = counts.cumsum(0)
     # Read a single exact extent before allocating the compact public payload.
     edges = int(offsets[-1].item())
     out_k, out_v = keys.new_empty(edges), values.new_empty(edges)
     if edges:
-        _fill[(batch,)](keys, values, offsets, out_k, out_v, slots, tile)
+        flat_out = torch.view_as_real(out_v) if complex_values else out_v
+        _fill[(batch,)](keys, flat, offsets, out_k, flat_out, slots, tile, complex_values)
     return offsets, out_k, out_v

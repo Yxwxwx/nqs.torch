@@ -33,10 +33,39 @@ def use_column_spmv(tuned, dtype, dimension, width):
 def use_triton_reduction(triton, dtype, capacity, packed_molecule):
     """Use tiled reduction for bounded packed molecular rows."""
     return (
-        triton and dtype == torch.float64 and capacity > 0 and (packed_molecule or capacity <= 4096)
+        triton
+        and (dtype == torch.float64 or (packed_molecule and dtype == torch.complex128))
+        and capacity > 0
+        and (packed_molecule or capacity <= 4096)
     )
 
 
 def use_triton_validation(device, execution, sites, charges):
     """Dispatch the fused bounds and conserved-charge check for bounded metadata."""
     return sites <= 128 and charges <= 8 and use_nvidia_triton(device, execution)
+
+
+def use_warp_slogdet(matrix):
+    """Dispatch contiguous FP64 and complex128 inference batches on Volta."""
+    if (
+        matrix.dtype not in (torch.float64, torch.complex128)
+        or matrix.ndim < 2
+        or matrix.requires_grad
+        or matrix.is_neg()
+        or matrix.is_conj()
+        or not is_nvidia(matrix.device)
+    ):
+        return False
+    width = matrix.shape[-1]
+    if width == 0 or matrix.shape[-2] != width:
+        return False
+    count = matrix.numel() // (width * width)
+    if matrix.dtype == torch.complex128:
+        suitable = 1 <= width <= 64 and 256 <= count <= 2048
+    else:
+        suitable = 33 <= width <= 64 and count >= 256
+    return (
+        suitable
+        and (matrix.is_contiguous() or matrix.mT.is_contiguous())
+        and torch.cuda.get_device_capability(matrix.device) == (7, 0)
+    )

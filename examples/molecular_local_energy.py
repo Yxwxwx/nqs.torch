@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from nqs_torch import HamiltonianDriver, local_energy
+from nqs_torch.linalg import slogdet
 
 
 class NeuralBackflow(nn.Module):
@@ -30,7 +31,7 @@ class NeuralBackflow(nn.Module):
         occupied = torch.where(occupation != 0, self.orbitals, len(self.orbitals))
         occupied = occupied.topk(self.electrons, dim=1, largest=False).values
         index = occupied[:, None, :, None].expand(-1, self.M.shape[0], -1, self.electrons)
-        sign, logabs = torch.linalg.slogdet(matrices.gather(2, index))
+        sign, logabs = slogdet(matrices.gather(2, index))
 
         # Sum signed determinants before taking the log, keeping nodes at -inf.
         scale = logabs.amax(dim=1, keepdim=True)

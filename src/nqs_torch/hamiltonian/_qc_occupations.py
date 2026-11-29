@@ -1,4 +1,4 @@
-"""Occupied/virtual orbital templates for fixed-spin, packed molecular rows."""
+"""Occupied/virtual templates for packed SZ and SGF molecular rows."""
 
 from itertools import combinations, product
 
@@ -9,59 +9,64 @@ from .._dispatch import TRITON_COMPACT_MAX_SLOTS
 from ._packed import PackedConnections, PaddedConnections, compact_cpu, compact_torch, pack_cpu
 
 
-def single_tables(n, na, nb, h, direct, mode_pg, ecore):
+def _orbital_ranges(n, na, nb, bits):
     occupied = (range(na), range(n, n + nb))
     vacant = (range(na, n), range(n + nb, 2 * n))
-    single = [pair for p, q in zip(occupied, vacant) for pair in product(p, q)]
+    return occupied[:bits], vacant[:bits]
+
+
+def single_tables(n, na, nb, bits, h, direct, mode_pg, ecore):
+    occupied, vacant = _orbital_ranges(n, na, nb, bits)
+    single = [pair for p, q in zip(occupied, vacant, strict=True) for pair in product(p, q)]
     singles = np.asarray(single, dtype=np.int32).reshape(-1, 2)
-    modes = np.arange(2 * n)
+    modes = np.arange(bits * n)
     # Spectator field F[a,i,k] for singles and diagonal J-K.
     a, i, k = modes[:, None, None], modes[None, :, None], modes[None, None, :]
-    f = direct(a, i, k, k) - direct(a, k, k, i)
+    f = (direct(a, i, k, k) - direct(a, k, k, i)).conj()
+    dtype = np.result_type(h, f)
     return (
         singles,
-        h,
-        f,
+        h.conj().astype(dtype, copy=False),
+        f.astype(dtype, copy=False),
         mode_pg,
-        h.diagonal().copy(),
-        f[modes, modes, :].copy(),
+        h.diagonal().real.copy(),
+        f[modes, modes, :].real.copy(),
         np.asarray(ecore, dtype=np.float64),
     )
 
 
 class OccupationTemplates:
-    """Templates index each bra's occupied and virtual lists, sorted within each spin."""
+    """Templates index occupied and virtual lists, optionally partitioned by spin."""
 
-    def __init__(self, n, na, nb, h, direct, mode_pg, ecore):
-        self.n, self.na, self.nb = n, na, nb
-        occupied = (range(na), range(n, n + nb))
-        vacant = (range(na, n), range(n + nb, 2 * n))
+    def __init__(self, n, na, nb, bits, h, direct, mode_pg, ecore):
+        self.n, self.na, self.nb, self.bits = n, na, nb, bits
+        occupied, vacant = _orbital_ranges(n, na, nb, bits)
         double = [
             (*i, *a)
-            for p, q in zip(occupied, vacant)
+            for p, q in zip(occupied, vacant, strict=True)
             for i in combinations(p, 2)
             for a in combinations(q, 2)
         ]
-        double += [(i, j, a, b) for i, j in product(*occupied) for a, b in product(*vacant)]
+        if bits == 2:
+            double += [(i, j, a, b) for i, j in product(*occupied) for a, b in product(*vacant)]
         doubles = np.asarray(double, dtype=np.int32).reshape(-1, 4)
-        singles, h, f, mode_pg, d, jk, ecore = single_tables(n, na, nb, h, direct, mode_pg, ecore)
+        singles, h, f, mode_pg, d, jk, ecore = single_tables(
+            n, na, nb, bits, h, direct, mode_pg, ecore
+        )
         self.slots = len(singles) + len(doubles)
         self.has_pg = len(set(mode_pg)) > 1
         # s8 of oriented spin-orbital pairs. The kernel supplies the two pair signs.
-        lo, hi = np.triu_indices(2 * n, k=1)
-        keys = hi * (hi - 1) // 2 + lo
-        order = np.argsort(keys)
-        lo, hi = lo[order], hi[order]
+        hi, lo = np.tril_indices(bits * n, k=-1)
         pairs = len(lo)
-        v = np.empty(pairs * (pairs + 1) // 2, dtype=np.float64)
+        v = np.empty(pairs * (pairs + 1) // 2, dtype=h.dtype)
         for begin in range(0, pairs, 128):
             end = min(begin + 128, pairs)
             p, q = np.nonzero(np.arange(begin, end)[:, None] >= np.arange(end))
             p += begin
             a, b, i, j = lo[p], hi[p], lo[q], hi[q]
-            v[begin * (begin + 1) // 2 : end * (end + 1) // 2] = direct(a, i, b, j) - direct(
-                a, j, b, i
-            )
+            v[begin * (begin + 1) // 2 : end * (end + 1) // 2] = (
+                direct(a, i, b, j) - direct(a, j, b, i)
+            ).conj()
         self.host = (
             singles,
             doubles,
@@ -76,7 +81,9 @@ class OccupationTemplates:
         self.device_tables = {}
 
     def supports(self, device, nvidia):
-        return nvidia or (self.n <= 32 and device.type == "cpu" and hasattr(np, "bitwise_count"))
+        return nvidia or (
+            self.n * self.bits <= 64 and device.type == "cpu" and hasattr(np, "bitwise_count")
+        )
 
     def _cuda_rows(self, x, values_only=False):
         from .._kernels.triton.hamiltonian.packed import pack_cuda
@@ -86,13 +93,14 @@ class OccupationTemplates:
             self.device_tables[x.device] = tuple(
                 torch.from_numpy(np.ascontiguousarray(a)).to(x.device) for a in self.host
             )
-        codes = pack_cuda(x, 2)
+        codes = pack_cuda(x, self.bits)
         diag, data, values = logical_rows(
             codes,
             self.device_tables[x.device],
             self.n,
             self.na,
             self.nb,
+            self.bits,
             self.has_pg,
             values_only=values_only,
         )
@@ -110,7 +118,7 @@ class OccupationTemplates:
         if nvidia:
             from .._kernels.triton.hamiltonian.qc_occupations import compact_logical
 
-            if self.n > 32:
+            if self.n * self.bits > 64:
                 codes, diag, orbital, values = self.sample_data(x)
                 positions = values.flatten().nonzero().flatten()
                 borders = torch.arange(len(x) + 1, device=x.device) * self.slots
@@ -126,18 +134,22 @@ class OccupationTemplates:
             return codes, PackedConnections(diag, *compact_logical(keys, values))
         # Each group partitions one spin into occupied indices followed by virtual ones.
         onv = x.numpy()
-        alpha, beta = onv & 1, onv >> 1
-        n = self.n
+        n, bits = self.n, self.bits
         modes = np.arange(n, dtype=np.int32)
-        sort_a = np.argsort((1 - alpha) * n + modes, axis=1).astype(np.int32)
-        sort_b = np.argsort((1 - beta) * n + modes, axis=1).astype(np.int32)
-        logical = np.concatenate((2 * sort_a, 2 * sort_b + 1), axis=1)
+        occupation = [(onv >> s) & 1 for s in range(bits)]
+        logical = np.concatenate(
+            [
+                bits * np.argsort((1 - number) * n + modes, axis=1).astype(np.int32) + s
+                for s, number in enumerate(occupation)
+            ],
+            axis=1,
+        )
         singles, doubles, h1, f, v, orb, d, jk, ecore = self.host
-        code = pack_cpu(x, 2)
-        number = np.stack((alpha, beta), axis=2).reshape(-1, 2 * n).astype(np.float64)
+        code = pack_cpu(x, bits)
+        number = np.stack(occupation, axis=2).reshape(-1, bits * n).astype(np.float64)
         diag = number @ d + 0.5 * ((number @ jk) * number).sum(1) + ecore
         b = len(x)
-        values = (np.zeros if self.has_pg else np.empty)((b, self.slots), dtype=np.float64)
+        values = (np.zeros if self.has_pg else np.empty)((b, self.slots), dtype=h1.dtype)
         word_dtype = code.dtype
         keys = np.empty((b, self.slots), dtype=word_dtype)
 
@@ -181,6 +193,8 @@ class OccupationTemplates:
         p, q = pair(i, j), pair(a, b_)
         hi, lo = np.maximum(p, q), np.minimum(p, q)
         contribution = v[hi * (hi + 1) // 2 + lo]
+        if np.iscomplexobj(v):
+            contribution = np.where(q >= p, contribution, contribution.conj())
         changes = (i < j).astype(np.int8) + (i < a) + (i < b_) + (j < a) + (j < b_) + (b_ < a)
         phase = parity(word, i, j, a, b_) ^ (changes & 1) ^ (i > j) ^ (a > b_)
         values[:, k:][selection] = contribution * (1 - 2 * phase.astype(np.int8))
