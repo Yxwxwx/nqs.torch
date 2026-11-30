@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Neural quantum states for PyTorch devices."
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "h5py>=3.12",
     "numpy",
     "scipy",
     "torch>=2.12,<3",

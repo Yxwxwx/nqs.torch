@@ -6,6 +6,8 @@ nqs.torch is an independent Python/PyTorch package for neural quantum states, la
 
 Within the scientific contract, **measured performance is the highest priority**. Compare implementations at matched physics, precision, accuracy, hardware, and workload. Preserve public API, numerical behavior, and supported devices during refactors. Keep interfaces composable for method development. Prefer simple code and mature libraries. Avoid speculative backends, unnecessary dependencies, wrappers, and duplicated algorithms. Keep changes within scope and preserve unrelated work.
 
+**Keep methods and defaults general.** Do not tune an algorithm, initialization, proposal, default hyperparameter, or dispatch rule for a named system or acceptance fixture. Select implementations using reusable properties such as symmetries, sparsity, dtype, layout, shape, and hardware. Treat geometry, orbital data, and topology as explicit inputs. Freeze scientific and tuning policies before acceptance and verify improvements on independent systems or sizes.
+
 Python defines the physics, algorithms, workflows, and public API. PyTorch owns tensors, autograd, linear algebra, device management, and distributed execution. TorchInductor can compile and fuse PyTorch graphs. Use Triton for suitable custom GPU kernels, C++ for justified CPU hotspots, and CUDA C++ for specialized GPU hotspots.
 
 ## Repository architecture
@@ -15,6 +17,10 @@ Use domain-oriented Python, backend-oriented kernels, and standalone native sour
 | Location | Responsibility |
 |---|---|
 | `src/nqs_torch/{exact,hamiltonian,local_energy}/` | Public interfaces, physics, symmetry, validation, orchestration, and PyTorch reference paths. Keep backend-specific subdirectories out of domain modules. |
+| `src/nqs_torch/hilbert/` | Ordered local basis, Abelian charges, constraints, bounded sector indexing and configuration encoding. Hamiltonians and sampling rules consume this module. |
+| `src/nqs_torch/{models,sampler,estimator,vqs}/` | Wavefunctions, transitions and chains, independent observable estimators, and variational states. |
+| `src/nqs_torch/{gradient,optimizer,driver}/` | Automatic differentiation, natural-gradient directions, and workflow composition, respectively. Use ordinary PyTorch optimizers for parameter updates. |
+| `src/nqs_torch/{stats,distributed,logging,checkpoint}/` | Statistical diagnostics, sample-parallel collectives, structured records, and resumable training state. |
 | `src/nqs_torch/_backend.py` | PyTorch device discovery and resolution, optional runtime availability, and hardware capabilities. |
 | `src/nqs_torch/_dispatch.py` | Operator-level implementation policy, explicit execution validation, and capability-based fallbacks. |
 | `src/nqs_torch/_kernels/triton/` | Triton DSL, launchers, layout transforms, and kernel tuning, organized by operation or domain. Keep vendor-specific instructions in the applicable implementation. |
@@ -48,8 +54,11 @@ The domain layer selects implementations and passes data explicitly. Kernels may
 - Build Hamiltonians from ordered local bases, named local matrices and ordered operator strings. A compiled `H` can serve ED, a matrix-row query or a future VMC estimator. `H.connections(x)` returns the bra rows `H[x,y] = <x|H|y>` for the supplied batch, including a documented diagonal and off-diagonal representation. This call scales with queried configurations and their connections; ED alone needs global sector indexing. Keep wavefunctions, samplers and RNG state outside H.
 - Accept quantum-chemistry integrals and offsets from any source as numeric data. Keep PySCF object handling in the optional `nqs_torch._pyscf` extraction layer. Record integral convention, orbital order, active space, frozen-core/nuclear offset, local basis, fermionic signs, bit packing, units and dtype where they affect results. Preserve the ordered Q symmetry product. SZ and SGF expose their conserved charges explicitly. Treat local fermion parity independently of neutral boson number. Device-specific caches and optimized representations belong to the execution backend.
 - Keep estimator methods orthogonal to execution backends. Direct proposals return actual bra coefficients and unconditional probabilities including null attempts. Verify new generic estimators with a custom Hamiltonian and a user callable while preserving exact rows and ED.
+- Public VMC configurations are int64 tensors with shape `[batch, sites]`. Models return `log|ψ| + iφ`, or real `log|ψ|` for positive amplitudes. This stage uses FP64 real trainable parameters and permits complex128 amplitudes. Keep evaluation deterministic for a configuration. Production samplers use explicit generators and legal configurations without enumerating the sector. Bound enumeration and dense SR/MinSR workspaces before allocation.
+- Preserve rank-local sample order and chain/time IDs for uncertainty estimates. Combine per-occurrence weights and multiplicities once and normalize globally. Retain independent draws on repeated rows when using stochastic local energy. Use globally centered residuals and log derivatives for every gradient and metric, and retain cross-rank terms in sample-space MinSR.
+- A sampler owns transition laws and chain state. An estimator computes observables and a gradient transforms center values into parameter derivatives. Natural-gradient solvers consume those derivatives and the sample weights. The driver composes them and applies the result through the user-selected PyTorch optimizer. Keep Hamiltonian construction, model evaluation, and proposal rules independently callable.
 - Validate against FP64/complex128 references. For nonzero amplitudes, check `E_loc(x) = sum_y H[x,y] * psi(y) / psi(x)` with the diagonal and constant included once. For ED measure true residuals and orthogonality; compare degenerate subspaces with the appropriate basis convention. For VMC preserve complex conjugation, proposal ratios, and precision of accumulation. Assess sampling uncertainty with correlated samples and independent seeds where relevant. Reference energies stay outside training and stopping decisions.
-- In distributed work, specify global and per-rank batch or chain counts. Partition work once, use rank-specific RNG streams, reduce weighted sums and counts, and record slowest-rank time. Resumable runs need each rank's RNG/chain state and a complete checkpoint marker. Public tensor contracts remain independent of CUDA, SM 8.9 and future Ascend/MUSA representations.
+- In distributed work, specify global and per-rank batch or chain counts. Partition work once, use rank-specific RNG streams, reduce weighted sums and counts, and record slowest-rank time. Write VMC checkpoints as one HDF5 `.chk` per saved state. Include every rank's RNG and chain state and publish atomically after all writes succeed. Public tensor contracts remain independent of CUDA, SM 8.9 and future Ascend/MUSA representations.
 
 ## Examples and tests
 
@@ -127,6 +136,8 @@ uv pip check
 ```
 
 Stage inputs and finish environment installation, import checks and test collection before requesting paid GPUs. When validating a native CUDA change, build the extension ahead of the GPU job with a matching CUDA 12.x toolkit and `TORCH_CUDA_ARCH_LIST=7.0`. The SAI `CPU-MISC` build route uses `gcc/12.4.0` and `cuda/12.6.3` modules. Check the current CPU partition price and QoS before using it for this build. Verify the SM70 cubin with `cuobjdump --list-elf` and pass the compiled library as `NQS_TEST_CUDA_SIMT_LIBRARY` for the GPU suite.
+
+The SAI home allocation has a 100 GB capacity budget and an inode soft limit. Check both for the actual staging path with `sai storage local-quota --format json -- PATH` before staging or building. Reuse one verified wheelhouse and compatible environments. Put build intermediates, caches and test scratch on node-local storage. After a run, copy checkpoints, results and provenance to mu01, verify the copies, then promptly remove obsolete remote test outputs, duplicate staging trees and reproducible caches. Check active jobs and launch inputs before cleaning.
 
 ```bash
 # SAI login node, from the synced source snapshot, after a fresh resource check.

@@ -182,7 +182,9 @@ def test_sampling_nodes_and_reused_conjugate_view():
 
 
 @pytest.mark.gpu
-def test_sampling_replay_on_nondefault_stream():
+def test_sampling_replay_on_nondefault_stream(monkeypatch):
+    from nqs_torch.local_energy import _api
+
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         h = one_site(np.array([[1, 0.2, -0.3], [0.2, 2, 0], [-0.3, 0, 3]]))
@@ -201,9 +203,15 @@ def test_sampling_replay_on_nondefault_stream():
         exact = local_energy(qc, constant_log, x, execution="torch")
         x = x.repeat(512, 1)
         for method in ("direct", "semistochastic"):
-            options = dict(method=method, threshold=0.4, n_draws=17)
-            a = local_energy(qc, constant_log, x, **options, generator=rng(29, x.device))
-            b = local_energy(qc, constant_log, x, **options, generator=rng(29, x.device))
+            options = dict(method=method, threshold=0.4, n_draws=17, chunk_size=257)
+            generator = rng(29, x.device)
+            a = local_energy(qc, constant_log, x, **options, generator=generator)
+            state = generator.get_state()
+            generator.manual_seed(29)
+            with monkeypatch.context() as patch:
+                patch.setattr(_api, "_PACKED_STOCHASTIC_EVENTS", 1)
+                b = local_energy(qc, constant_log, x, **options, generator=generator)
+            assert torch.equal(generator.get_state(), state)
             torch.testing.assert_close(a, b, atol=1e-12, rtol=0)
             samples = a.reshape(-1, len(exact))
             error = (samples.mean(0) - exact).abs()

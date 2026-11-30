@@ -8,11 +8,12 @@ import numpy as np
 import torch
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch.hilbert import Q, Space
+from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
 from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
-from ._space import _LEGACY_AXES, _LEGACY_CHARGES, Q, Space, _charge_axes
 
 __all__ = ["Q", "ConnectionEvents", "Connections", "Hamiltonian", "HamiltonianDriver"]
 

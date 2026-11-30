@@ -1,9 +1,10 @@
 # nqs.torch
 
-nqs.torch 是一个面向神经量子态、格点模型和量子化学的 Python/PyTorch 项目。它提供自定义与分子 Hamiltonian、稀疏精确对角化，以及对用户波函数的精确批量局域能。
+nqs.torch 是一个面向神经量子态、格点模型和量子化学的 Python/PyTorch 项目。它提供自定义与分子 Hamiltonian、稀疏精确对角化、批量局域能和基于 PyTorch 波函数的变分蒙特卡洛。
 
 ## 文档
 
 - [自定义 Hamiltonian](docs/hamiltonian.md)
 - [分子 Hamiltonian 与局域能](docs/molecular_local_energy.md)
 - [稀疏精确对角化](docs/exact.md)
+- [变分蒙特卡洛](docs/vmc.md)

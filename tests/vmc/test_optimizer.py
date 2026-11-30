@@ -1,0 +1,241 @@
+"""Dense and matrix-free natural gradients for real coordinates and complex ψ."""
+
+from copy import deepcopy
+
+import numpy as np
+import pytest
+import torch
+
+from nqs_torch.distributed import SampleParallel
+from nqs_torch.driver import VMC
+from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+from nqs_torch.hilbert import Q, Space
+from nqs_torch.models import NNBF
+from nqs_torch.optimizer import QGT, SR, MatrixFreeSR, MinSR
+from nqs_torch.sampler import ExactSampler, SampleBatch
+from nqs_torch.vqs import MCState
+from nqs_torch.vqs._mc_state import MonteCarloEstimate
+
+
+def test_dense_solvers_against_complex_numpy_covariance():
+    rng = np.random.default_rng(861)
+    derivatives = rng.normal(size=(9, 7)) + 1j * rng.normal(size=(9, 7))
+    weights = rng.uniform(size=9)
+    weights /= weights.sum()
+    centered = derivatives - weights @ derivatives
+    values = rng.normal(size=9) + 1j * rng.normal(size=9)
+    residual = values - weights @ values
+    expected_metric = (centered.conj().T * weights) @ centered
+    force = 2 * ((centered.conj().T * weights) @ residual).real
+    diagonal_shift = 0.17
+    reference = np.linalg.solve(expected_metric.real + diagonal_shift * np.eye(7), force)
+    qgt = QGT(torch.from_numpy(derivatives), torch.from_numpy(weights))
+    target = torch.from_numpy(residual)
+    torch.testing.assert_close(qgt.dense(), torch.from_numpy(expected_metric.real))
+    torch.testing.assert_close(qgt.force(target), torch.from_numpy(force))
+    for result in (
+        qgt.solve(qgt.force(target), diag_shift=diagonal_shift),
+        MinSR(diag_shift=diagonal_shift).solve(qgt, target),
+    ):
+        torch.testing.assert_close(result.direction, torch.from_numpy(reference))
+        assert result.residual < 1e-12
+
+
+def test_nn_derivatives_and_streamed_sr_agree():
+    torch.manual_seed(862)
+    vacuum, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
+    space = Space([(vacuum, occupied)] * 4, sector={0: 2})
+    x = space.index.unrank(torch.arange(6))
+    model = NNBF(space, hidden_sizes=(2,), n_determinants=2, complex_phase=True)
+    derivatives = LogDerivatives(model, x, chunk_size=2)
+    vector = torch.randn(derivatives.n_parameters, dtype=torch.float64)
+    matrix = derivatives.jacobian()
+    torch.testing.assert_close(derivatives.jvp(vector), matrix @ vector.to(matrix.dtype))
+    derivatives.prepare(1 << 20)
+    torch.testing.assert_close(derivatives.jvp(vector), matrix @ vector.to(matrix.dtype))
+    weights = torch.arange(1, 7, dtype=torch.float64) / 21
+    values = torch.linspace(-1, 1, 6, dtype=torch.float64) * (1 + 2j)
+    mean = weights.to(values.dtype) @ values
+    estimate = MonteCarloEstimate(SampleBatch(x), values, weights, mean)
+    target = QGT(matrix, weights).force(values - mean)
+    torch.testing.assert_close(flatten(derivatives.adjoint(values)), (matrix.mH @ values).real)
+    gradient = target.split([p.numel() for p in model.parameters()])
+    options = dict(chunk_size=2, parallel=SampleParallel())
+    results = [
+        solver.direction(model, estimate, gradient, **options)
+        for solver in (SR(0.1), MinSR(0.1), MatrixFreeSR(0.1, tolerance=1e-9))
+    ]
+    for result in results:
+        torch.testing.assert_close(result.direction, results[0].direction, atol=1e-8, rtol=1e-7)
+        assert result.residual < 1e-9
+    torch.testing.assert_close(flatten(gradient), target)
+    with pytest.raises(MemoryError, match="budget|limit"):
+        MinSR(memory_budget_bytes=8).direction(model, estimate, gradient, **options)
+
+    # Hooks can change the differentiated function even on a built-in NNBF.
+    with model.register_forward_hook(lambda _module, _args, logs: 0.5 * logs):
+        hooked = LogDerivatives(model, x, chunk_size=2)
+        hooked.prepare(1 << 20)
+        torch.testing.assert_close(hooked.jvp(vector), 0.5 * (matrix @ vector.to(matrix.dtype)))
+        assert MinSR(0.1)._direction_with_force(model, estimate, **options) is None
+        metric = QGT(0.5 * matrix, weights)
+        expected = MinSR(0.1).solve(metric, values - mean)
+        actual = MinSR(0.1).direction(model, estimate, tuple(g * 0.5 for g in gradient), **options)
+        torch.testing.assert_close(actual.direction, expected.direction)
+
+    class MaskedWavefunction(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.tensor([1.0, 2.0], dtype=torch.float64))
+
+        def forward(self, x):
+            mask = x[:, 0] == 1
+            real = (self.theta[0] * x[:, 1]).clone()
+            real[mask] += self.theta[1]
+            return torch.complex(real, self.theta[1] * x[:, -1])
+
+    masked = LogDerivatives(MaskedWavefunction(), x, chunk_size=4)
+    exact = torch.stack((x[:, 1], x[:, 0] + 1j * x[:, -1]), dim=1).to(torch.complex128)
+    torch.testing.assert_close(masked.jacobian(), exact)
+
+
+def test_coalesced_centers_keep_the_weighted_complex_minsr_direction():
+    x = torch.tensor([[0], [1], [0], [2], [1]])
+    weights = torch.tensor([1.0, 2.0, 3.0, 1.0, 4.0], dtype=torch.float64) / 11
+    e = torch.tensor([1j, 0.5, 3 - 1j, 7j, -2j], dtype=torch.complex128)
+    mean = (e * weights).sum()
+    estimate = MonteCarloEstimate(SampleBatch(x), e, weights, mean)
+    grouped = estimate.for_derivatives
+    parameters = torch.tensor([[1, 0.4j], [0.5, 2j], [2 - 1j, 0]], dtype=e.dtype)
+    full = QGT(parameters[x[:, 0]], weights)
+    compressed = QGT(parameters[grouped.samples.configurations[:, 0]], grouped.weights)
+    solver = MinSR(diag_shift=0.1)
+    expected = solver.solve(full, e - mean).direction
+    actual = solver.solve(compressed, grouped.centered_values).direction
+    torch.testing.assert_close(actual, expected, atol=2e-12, rtol=1e-12)
+
+
+def test_constant_local_energy_has_exactly_zero_force_after_grouping():
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
+    model = NNBF(space, hidden_sizes=(3,), complex_phase=True)
+    x = space.index.unrank(torch.arange(6)).repeat_interleave(43, dim=0)
+    state = MCState(model, sampler=None)
+    energy = -74.9628016459653 + 0.13j
+
+    def constant(H, model, x, *, generator):
+        return torch.full((len(x),), energy, dtype=torch.complex128)
+
+    estimate = state.estimate(None, estimator=constant, samples=SampleBatch(x))
+    _, gradient = state.expectation_gradient(estimate)
+    result = MinSR(0.05).direction(
+        model, estimate.for_derivatives, gradient, chunk_size=8, parallel=SampleParallel()
+    )
+    assert estimate.mean.item() == energy
+    assert not estimate.for_derivatives.centered_values.any()
+    assert not flatten(gradient).any() and not result.direction.any() and result.residual == 0
+
+
+@pytest.mark.parametrize("complex_phase", [False, True])
+def test_factored_minsr_matches_the_materialized_nnbf_jacobian(complex_phase, monkeypatch):
+    torch.manual_seed(53)
+    empty, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
+    space = Space([(empty, occupied)] * 5, sector={0: 2})
+    x = space.index.unrank(torch.arange(10))
+    model = NNBF(space, hidden_sizes=(5, 3), complex_phase=complex_phase)
+    weights = torch.arange(1, 11, dtype=torch.float64) / 55
+    values = torch.linspace(-1, 1, 10, dtype=torch.float64)
+    if complex_phase:
+        values = torch.complex(values, (3 * values).cos())
+    mean = (weights * values).sum()
+    estimate = MonteCarloEstimate(SampleBatch(x), values, weights, mean)
+    derivatives = LogDerivatives(model, x, chunk_size=4)
+    jacobian = derivatives.jacobian()
+    if complex_phase:
+        # Shared hidden layers make the amplitude-phase cross terms nonzero.
+        assert (jacobian.real @ jacobian.imag.T).norm() > 0.01
+    metric = QGT(jacobian, weights)
+    force = metric.force(values - mean)
+    gradient = force.split([p.numel() for p in model.parameters()])
+    solver = MinSR(0.12)
+    expected = solver.solve(metric, values - mean)
+
+    def recompute_derivatives(*_args, **_kwargs):
+        pytest.fail("FP64 NNBF products should reuse the factors already formed for MinSR")
+
+    monkeypatch.setattr(LogDerivatives, "jvp", recompute_derivatives)
+    monkeypatch.setattr(LogDerivatives, "adjoint", recompute_derivatives)
+    actual = solver.direction(model, estimate, gradient, chunk_size=4, parallel=SampleParallel())
+    fused, actual_force = solver._direction_with_force(
+        model, estimate, chunk_size=4, parallel=SampleParallel()
+    )
+    torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
+    torch.testing.assert_close(actual.direction, expected.direction, atol=1e-10, rtol=1e-9)
+    torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
+    assert actual.residual < 1e-10 and fused.residual < 1e-10
+
+
+@pytest.mark.parametrize("complex_phase,budget_mib", [(False, 23), (True, 75)])
+def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, budget_mib):
+    torch.manual_seed(4388)
+    empty, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
+    space = Space([(empty, occupied)] * 12, sector={0: 4})
+    x = space.index.unrank(torch.arange(495)).repeat((2, 1))[:687]
+    model = NNBF(space, hidden_sizes=(4,), complex_phase=complex_phase, n_determinants=2)
+    weights = torch.linspace(0.6, 2.1, len(x), dtype=torch.float64)
+    weights /= weights.sum().item()
+    values = torch.linspace(-0.6, 0.8, len(x), dtype=torch.float64)
+    if complex_phase:
+        values = torch.complex(values, (3 * values).cos())
+    mean = (weights * values).sum()
+    estimate = MonteCarloEstimate(SampleBatch(x), values, weights, mean)
+    options = dict(chunk_size=64, parallel=SampleParallel())
+    dense, dense_force = MinSR(0.06)._direction_with_force(model, estimate, **options)
+    limited = MinSR(0.06, memory_budget_bytes=budget_mib << 20)
+    tiled, tiled_force = limited._direction_with_force(model, estimate, **options)
+    torch.testing.assert_close(tiled_force, dense_force, atol=2e-11, rtol=2e-10)
+    torch.testing.assert_close(tiled.direction, dense.direction, atol=5e-10, rtol=3e-9)
+    assert tiled.residual < 1e-8
+
+
+def test_vmc_reuses_nnbf_factors_without_bypassing_a_custom_solver(monkeypatch):
+    torch.manual_seed(42)
+    empty, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
+    space = Space([(empty, occupied)] * 5, sector={0: 2})
+    template = NNBF(space, hidden_sizes=(3,), complex_phase=True)
+
+    class SeparateGradient(MinSR):
+        def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+            assert gradient is not None
+            return super().direction(
+                model, estimate, gradient, chunk_size=chunk_size, parallel=parallel
+            )
+
+    def diagonal(_H, _model, x, *, generator):
+        del generator
+        return (x * torch.arange(x.shape[1], device=x.device)).sum(1).double()
+
+    def make(solver):
+        model = deepcopy(template)
+        state = MCState(model, ExactSampler(space), n_samples=40, chunk_size=6, seed=142)
+        return VMC(
+            None,
+            state=state,
+            estimator=diagonal,
+            optimizer=torch.optim.SGD(model.parameters(), lr=0.02),
+            preconditioner=solver,
+        )
+
+    before, after = make(SeparateGradient(0.15)), make(MinSR(0.15))
+    expected = before.step()
+
+    def redundant_gradient(*_args, **_kwargs):
+        pytest.fail("the force should come from the already constructed MinSR factors")
+
+    monkeypatch.setattr("nqs_torch.vqs._mc_state.energy_gradient", redundant_gradient)
+    result = after.step()
+    assert result.energy == expected.energy
+    assert result.gradient_norm == pytest.approx(expected.gradient_norm, abs=1e-11)
+    torch.testing.assert_close(
+        after.state.model.state_dict(), before.state.model.state_dict(), atol=1e-10, rtol=1e-9
+    )

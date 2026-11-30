@@ -1,0 +1,190 @@
+"""Sample-space MinSR from row-wise factored log derivatives."""
+
+import torch
+import torch.distributed as dist
+
+from nqs_torch._dispatch import use_root_gram
+from nqs_torch.gradient._factors import _factor_adjoint, _parameter_layout
+from nqs_torch.gradient._log_derivatives import flatten
+
+from ._qgt import diagonal_shift
+from .solver import SolveResult, positive_definite, relative_residual
+
+
+def _factor_project(blocks, vector):
+    """Apply the realified Jacobian without recomputing a model forward."""
+    projected = blocks[0][1].new_zeros(blocks[0][1].shape[:2])
+    for activations, delta, weight, biases in blocks:
+        matrix = vector[weight].view(delta.shape[-1], activations.shape[-1])
+        tangent = activations @ matrix.T
+        for bias in biases:
+            tangent.add_(vector[bias])
+        projected.add_((delta * tangent[:, None, :]).sum(dim=-1))
+    return projected
+
+
+def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
+    """Center the global Gram, then solve on the ranks that own it."""
+
+    def solve():
+        n = len(weights)
+        blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
+        projection = blocks @ weights
+        blocks.sub_(projection[..., :, None]).sub_(projection.transpose(0, 1)[..., None, :])
+        blocks.add_((projection @ weights)[..., None, None])
+        root_w = weights.sqrt()
+        blocks.mul_(root_w[:, None]).mul_(root_w[None, :])
+        gram.diagonal().add_(shift)
+        with torch.profiler.record_function("vmc::sample_space_solve"):
+            return positive_definite(gram, rhs)
+
+    group = parallel.group
+    if not use_root_gram(gram, group):
+        parallel.sum_(gram)
+        return solve()
+
+    root = dist.get_global_rank(group, 0)
+    with torch.profiler.record_function("vmc::communication"):
+        dist.reduce(gram, dst=root, group=group)
+    # Broadcast the failure flag with the coefficients so peers cannot wait on a failed solve.
+    packet = rhs.new_empty(len(rhs) + 1)
+    error = None
+    if parallel.rank == 0:
+        try:
+            packet[:-1].copy_(solve())
+            packet[-1] = 0
+        except RuntimeError as exc:
+            error = exc
+            packet.zero_()
+            packet[-1] = 1
+    with torch.profiler.record_function("vmc::communication"):
+        dist.broadcast(packet, src=root, group=group)
+    if packet[-1].item():
+        raise RuntimeError("MinSR Gram factorization failed on group rank zero") from error
+    return packet[:-1]
+
+
+def factored_minsr(
+    derivatives, widths, estimate, gradient, shift, budget, parallel, *, components=1
+):
+    """Solve on global samples while communicating factor columns instead of Jacobian rows.
+
+    Factors (A,D) encode weight derivatives D[b] ⊗ A[b]. Their Gram is the
+    elementwise product of two feature Grams. Bias and base-orbital blocks add
+    D Dᵀ once per associated parameter vector.
+    """
+    shift = diagonal_shift(shift)
+    parameter_layout = _parameter_layout(derivatives, widths)
+    if gradient is None and parameter_layout is None:
+        return None
+    x = estimate.samples.configurations
+    counts = parallel.row_counts(len(x), x.device)
+    n = sum(counts)
+    rows = n * components
+    derivative_counts = tuple(count * components for count in counts)
+    width_sum = sum(i + o for i, o, _ in widths)
+    input_max = max(i for i, _, _ in widths)
+    output_max = max(o for _, o, _ in widths)
+    factor_work = (
+        40 * len(x) * components * width_sum
+        + 8 * (n + max(counts) * parallel.size) * input_max
+        + 16 * rows * parallel.partition(output_max)[1]
+    )
+    factor_work = parallel.max_(torch.tensor(factor_work, device=x.device)).item()
+    tile = max(n, 1)
+    if 48 * rows**2 + factor_work > budget:
+        if x.device.type != "cpu":
+            return None
+        # Keep the full Gram and Cholesky, but bound the two temporary feature products.
+        tile = min(tile, 512)
+        if 24 * rows**2 + 8 * tile * n * (1 + components**2) + factor_work > budget:
+            return None
+    with torch.profiler.record_function("vmc::log_derivative_factors"):
+        factors = derivatives.factors(
+            widths, components, retain_coefficients=parameter_layout is None
+        )
+    unavailable = parallel.sum_(torch.tensor(int(factors is None), device=x.device))
+    if unavailable:
+        return None
+
+    centered = estimate.centered_values
+    energy = (
+        torch.view_as_real(centered.to(torch.complex128))
+        if components == 2
+        else centered.real[:, None]
+    )
+    root_mass = estimate.weights.sqrt()[:, None]
+    rhs = 2 * root_mass * energy
+    local_rows = torch.cat((estimate.weights[:, None], rhs), dim=1)
+    sample_data = parallel.gather_vector(
+        local_rows.flatten(), tuple(count * local_rows.shape[1] for count in counts)
+    ).view(n, local_rows.shape[1])
+    weights = sample_data[:, 0].contiguous()
+    epsilon = sample_data[:, 1:].flatten().contiguous()
+    with torch.profiler.record_function("vmc::kernel_gram"):
+        gram = torch.zeros((rows, rows), dtype=torch.float64, device=x.device)
+        blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
+        for activations, delta, bias_count in factors:
+            width = activations.shape[1]
+            # Replicate narrow activations and sum wide cotangent products once.
+            across = (
+                parallel.gather_vector(
+                    activations.flatten(), tuple(count * width for count in counts)
+                )
+                .view(n, width)
+                .to(torch.float64)
+            )
+            columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
+            for first in range(0, n, tile):
+                last = min(first + tile, n)
+                activation_gram = across[first:last] @ across.T
+                activation_gram.add_(bias_count)
+                update = (columns[first * components : last * components] @ columns.T).view(
+                    last - first, components, n, components
+                )
+                blocks[:, :, first:last].addcmul_(activation_gram, update.permute(1, 3, 0, 2))
+    coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
+    coef = coef.view(n, components) * weights.sqrt()[:, None]
+    coef.sub_(weights[:, None] * coef.sum(0))
+    offset = sum(counts[: parallel.rank])
+    local = coef[offset : offset + len(x)]
+    if parameter_layout is None:
+        target = torch.view_as_complex(local.contiguous()) if components == 2 else local[:, 0]
+        solution = parallel.sum_(flatten(derivatives.adjoint(target)))
+
+        def metric(vector):
+            projection = derivatives.jvp(vector)
+            if components == 1:
+                projection = projection.real
+            mean = parallel.sum_((estimate.weights * projection).sum())
+            centered = estimate.weights * (projection - mean)
+            return parallel.sum_(flatten(derivatives.adjoint(centered))) + shift * vector
+
+    else:
+        layout = [
+            (activations, delta.reshape(len(x), components, delta.shape[-1]), weight, biases)
+            for (activations, delta, _), (weight, biases) in zip(
+                factors, parameter_layout, strict=True
+            )
+        ]
+        n_parameters = derivatives.n_parameters
+        solution = parallel.sum_(_factor_adjoint(layout, local, n_parameters))
+        mass = estimate.weights[:, None]
+
+        def metric(vector):
+            projection = _factor_project(layout, vector)
+            mean = parallel.sum_((mass * projection).sum(dim=0))
+            target = mass * (projection - mean)
+            return parallel.sum_(_factor_adjoint(layout, target, n_parameters)) + shift * vector
+
+    if gradient is None:
+        with torch.profiler.record_function("vmc::force_from_factors"):
+            target = 2 * mass * energy
+            force = parallel.sum_(_factor_adjoint(layout, target, n_parameters))
+    else:
+        force = flatten(gradient)
+    residual = relative_residual(metric, solution, force)
+    if not residual <= 1e-6:
+        raise RuntimeError(f"factored MinSR failed the primal residual check ({residual:.3e})")
+    result = SolveResult(solution, residual, 1)
+    return (result, force) if gradient is None else result

@@ -1,0 +1,373 @@
+"""Metropolis correctness, estimator substitution and exact resume."""
+
+import json
+from hashlib import file_digest
+from math import log
+from types import SimpleNamespace
+
+import h5py
+import pytest
+import torch
+from torch import nn
+
+from nqs_torch import HamiltonianDriver
+from nqs_torch.checkpoint import _identity, load_checkpoint, load_model_state, save_checkpoint
+from nqs_torch.driver import VMC
+from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.hilbert import Q, Space
+from nqs_torch.local_energy import _api
+from nqs_torch.models import NNBF
+from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch
+from nqs_torch.sampler.rules import (
+    CompositeRule,
+    ConstrainedRule,
+    DoubleExcitationRule,
+    FermionHopRule,
+    LocalRule,
+    UniformExcitationRule,
+)
+from nqs_torch.stats import energy_statistics
+from nqs_torch.vqs import MCState
+
+from .test_core import single_site
+
+
+@pytest.mark.parametrize("sites,restricted,cap", [(24, True, 1024), (32, False, 512)])
+def test_cpu_direct_estimator_tiles_nnbf(monkeypatch, sites, restricted, cap):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(sites, target=driver.Q(sites, 0))
+    i = torch.ones(sites - 1, dtype=torch.float64).diag(1)
+    H = driver.get_qc_hamiltonian(h1e=i + i.T, g2e=torch.zeros((sites,) * 4, dtype=i.dtype))
+    x = H.space.random_states(3, generator=torch.Generator().manual_seed(17))
+    model = NNBF(H.space, hidden_sizes=(3,), spin_restricted=restricted)
+    seen = []
+    evaluate = _api._evaluate
+
+    def observe(model, states, chunk_size):
+        seen.append(chunk_size)
+        return evaluate(model, states, chunk_size)
+
+    monkeypatch.setattr(_api, "_evaluate", observe)
+    options = dict(method="direct", threshold=0.01, n_draws=3)
+    auto = LocalEnergyEstimator(**options)
+    reference = LocalEnergyEstimator(**options, execution="torch")
+    a, b = [torch.Generator().manual_seed(5) for _ in range(2)]
+    ab = auto(H, model, x, generator=a)
+    bb = reference(H, model, x, generator=b)
+    torch.testing.assert_close(ab, bb, atol=2e-12, rtol=0)
+    assert seen == [cap, 4096] and torch.equal(a.get_state(), b.get_state())
+    LocalEnergyEstimator(**options, chunk_size=128)(H, model, x, generator=a)
+    assert seen[-1] == 128
+    with pytest.raises(TypeError, match="integer"):
+        LocalEnergyEstimator(**options, chunk_size=2048.0)(H, model, x)
+
+
+def test_energy_statistics_pairs_autocovariances_from_lag_zero():
+    values = torch.tensor([3, 3, -2, -2, 3, 3, -4, -4], dtype=torch.float64)
+    weights = torch.full_like(values, 1 / len(values))
+    times = torch.arange(len(values))
+    samples = SampleBatch(times[:, None], chain_ids=torch.zeros_like(times), time_ids=times)
+    stats = energy_statistics(samples, values, weights, torch.dot(weights, values))
+    # Lag sums start 76, 14, -48, -7. Only the pair (0, 1) contributes.
+    tau = 1 + 2 * 14 / 76
+    assert stats.autocorrelation_time == pytest.approx(tau)
+    assert stats.effective_samples == pytest.approx(8 / tau)
+    assert stats.standard_error == pytest.approx((76 / (8 * 7) * tau) ** 0.5)
+
+
+def test_energy_statistics_preserves_lag_pairs_with_sparse_time_ids():
+    values = torch.tensor([1, 1, 1, -1, -1, -1, -1], dtype=torch.float64)
+    weights = torch.full_like(values, 1 / len(values))
+    mean = torch.dot(weights, values)
+    chains = torch.tensor([0, 0, 0, 0, 0, 101, 101])
+    configurations = torch.zeros((len(values), 1), dtype=torch.int64)
+    low, high = torch.iinfo(torch.int64).min, torch.iinfo(torch.int64).max
+    sparse = torch.tensor([low, low + 1, low + 2, high - 1, high, low, low + 1])
+    dense = torch.tensor([0, 1, 2, 7, 8, 0, 1])
+    expected, observed = [
+        energy_statistics(
+            SampleBatch(configurations, chain_ids=chains, time_ids=times),
+            values,
+            weights,
+            mean,
+            max_lag=4,
+        )
+        for times in (dense, sparse)
+    ]
+    assert observed.autocorrelation_time > 1
+    assert observed.autocorrelation_time == pytest.approx(expected.autocorrelation_time)
+    assert observed.standard_error == pytest.approx(expected.standard_error)
+    assert observed.effective_samples == pytest.approx(expected.effective_samples)
+
+
+def test_hastings_corrects_independence_rule():
+    space = Space([[Q(), Q()]])
+    q = torch.tensor([0.2, 0.8], dtype=torch.float64)
+
+    def rule(space, x, *, generator):
+        proposed = torch.multinomial(q, len(x), generator=generator, replacement=True)
+        return proposed[:, None], (q[x[:, 0]] / q[proposed]).log()
+
+    exact = ExactSampler(space)
+    sampler = MetropolisSampler(space, rule=rule, n_chains=1024, n_discard=8)
+    target = torch.tensor([0.65, 0.35], dtype=torch.float64)
+
+    def model(x):
+        return target[x[:, 0]].log() / 2
+
+    for source in (sampler, exact):
+        sample, _ = source.sample(
+            model, n_samples=24_576, generator=torch.Generator().manual_seed(801)
+        )
+        probability = sample.configurations.double().mean().item()
+        assert probability == pytest.approx(0.35, abs=0.03)
+    p01 = q[1] * min(1, (target[1] * q[0] / (target[0] * q[1])).item())
+    p10 = q[0] * min(1, (target[0] * q[1] / (target[1] * q[0])).item())
+    torch.testing.assert_close(target[0] * p01, target[1] * p10)
+
+
+def test_tempered_sampling_recovers_born_weights_without_overflow():
+    log_ratio = log(3.0)
+    sampler = MetropolisSampler(
+        Space([[Q(), Q()]]), rule=LocalRule(), n_chains=1024, n_discard=24, sampling_power=1.0
+    )
+
+    def model(x):
+        bit = x[:, 0].double()
+        return torch.complex(1000 + bit * log_ratio, bit)
+
+    samples, _ = sampler.sample(
+        model, n_samples=32_768, generator=torch.Generator().manual_seed(1907)
+    )
+    x = samples.configurations
+    torch.testing.assert_close(samples.log_psi, model(x), atol=0, rtol=0)
+    torch.testing.assert_close(
+        samples.weights, ((x[:, 0].double() - 1) * log_ratio).exp(), atol=2e-13, rtol=0
+    )
+    assert x.double().mean().item() == pytest.approx(0.75, abs=0.02)
+    assert samples.normalized_weights().dot(x[:, 0].double()).item() == pytest.approx(0.9, abs=0.01)
+
+
+def test_double_move_and_constrained_support_in_fixed_irrep():
+    groups = ("U1Fermi", "AbelianPG")
+    sites = [[Q(0, 0, groups=groups), Q(1, g, groups=groups)] for g in (0, 0, 1, 1)]
+    space = Space(sites, sector={0: 2, 1: 0})
+    x = space.index.unrank(torch.arange(2))
+    y = x.repeat(128, 1)
+    rng = torch.Generator().manual_seed(821)
+    proposed, _ = FermionHopRule()(space, y, generator=rng)
+    assert not space.contains(proposed).any()
+    proposed, _ = DoubleExcitationRule()(space, y, generator=rng)
+    assert (space.contains(proposed) & (proposed != y).any(1)).any()
+    sampler = MetropolisSampler(
+        space,
+        n_chains=128,
+        rule=CompositeRule((FermionHopRule(), DoubleExcitationRule(), ConstrainedRule())),
+    )
+    sample, _ = sampler.sample(
+        lambda x: torch.zeros_like(x[:, 0], dtype=torch.float64), n_samples=1024, generator=rng
+    )
+    assert space.contains(sample.configurations).all()
+    assert torch.unique(sample.configurations, dim=0).shape[0] == 2
+
+
+def test_fermionic_edges_keep_a_symmetric_opposite_move():
+    groups = ("U1Fermi", "U1")
+    basis = [Q(*v, groups=groups) for v in ((0, 0), (1, 1), (1, -1), (2, 0))]
+    space = Space([basis] * 3, sector={0: 2, 1: 0})
+    x = torch.tensor([[1, 0, 2]]).expand(64, -1)
+    rule = FermionHopRule(((0, 1),))
+    rng = torch.Generator().manual_seed(812)
+    y, correction = rule(space, x, generator=rng)
+    expected_moved = y[:, 1] == 1
+    assert correction is None and space.contains(y).all()
+    assert expected_moved.any() and (~expected_moved).any()
+    assert torch.equal(y[:, 2], x[:, 2])
+    again, _ = rule(space, y, generator=torch.Generator().manual_seed(812))
+    torch.testing.assert_close(again, x)
+
+
+@pytest.mark.gpu
+def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
+    from nqs_torch.sampler import rules
+
+    sz = ("U1Fermi", "U1")
+    sgf = ("U1Fermi",)
+    spin_site = [Q(*v, groups=sz) for v in ((0, 0), (1, 1), (1, -1), (2, 0))]
+    spinor_site = [Q(0, groups=sgf), Q(1, groups=sgf)]
+    spaces = (
+        Space([spin_site] * 11, sector={0: 10, 1: 2}),
+        Space([spin_site] * 5, sector={0: 4, 1: 4}),
+        Space([spinor_site] * 51, sector={0: 23}),
+    )
+    for space in spaces:
+        sample = space.random_states(61, generator=torch.Generator().manual_seed(822)).cuda()
+        storage = torch.empty(
+            (len(sample), sample.shape[1] * 2), device=sample.device, dtype=sample.dtype
+        )
+        x = storage[:, ::2]
+        x.copy_(sample)
+        for rule in (FermionHopRule(), DoubleExcitationRule()):
+            a = torch.Generator(device=x.device).manual_seed(923)
+            b = a.clone_state()
+            observed, ratio = rule(space, x, generator=a)
+            with monkeypatch.context() as scope:
+                scope.setattr(rules, "use_triton_fermion_moves", lambda *_: False)
+                expected, _ = rule(space, x, generator=b)
+            assert ratio is None
+            assert torch.equal(observed, expected)
+            assert torch.equal(a.get_state(), b.get_state())
+
+
+def test_uniform_excitation_counts_every_small_sz_and_sgf_move_once():
+    groups = ("U1Fermi", "U1")
+    basis = [Q(*v, groups=groups) for v in ((0, 0), (1, 1), (1, -1), (2, 0))]
+    sz = Space([basis] * 3, sector={0: 2, 1: 0})
+    sgf = Space([[Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))]] * 4, sector={0: 2})
+    rule = UniformExcitationRule()
+    generator = torch.Generator().manual_seed(888)
+    draws = 8192
+    for space in (sz, sgf):
+        n = space.index.dimension
+        starts = space.index.unrank(torch.arange(n)).repeat_interleave(draws, dim=0)
+        proposed, correction = rule(space, starts, generator=generator)
+        assert correction is None and space.contains(proposed).all()
+        targets = space.index.rank(proposed)
+        encoded = targets + n * torch.arange(n).repeat_interleave(draws)
+        counts = torch.bincount(encoded, minlength=n * n).reshape(n, n)
+        torch.testing.assert_close(
+            counts.double() / draws,
+            torch.full((n, n), 1 / n, dtype=torch.float64),
+            atol=0.016,
+            rtol=0,
+        )
+
+
+def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
+    H = single_site(torch.tensor([[0, -1.0], [-1.0, 0.3]], dtype=torch.float64))
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = nn.Parameter(torch.tensor(0.25, dtype=torch.float64))
+
+        def forward(self, x):
+            return self.theta * x[:, 0]
+
+    def make():
+        model = Model()
+        sampler = MetropolisSampler(H.space, rule=LocalRule(), n_chains=17, n_discard=3)
+        state = MCState(model, sampler, n_samples=73, seed=207)
+        return VMC(
+            H,
+            state=state,
+            optimizer=torch.optim.Adam(model.parameters(), lr=0.04),
+            estimator=LocalEnergyEstimator(method="direct", threshold=2.0, n_draws=5),
+        )
+
+    vmc = make()
+    vmc.run(n_steps=3)
+    save_checkpoint(vmc, tmp_path, fingerprint="two-level-model")
+    with h5py.File(tmp_path / "checkpoint.chk", "r") as saved:
+        assert saved.attrs["complete"] and saved.attrs["iteration"] == 3
+        assert saved["model/theta"].dtype.name == "float64"
+        assert saved["ranks/0/chains/configurations"].shape == (17, 1)
+    rng = torch.get_rng_state()
+    expected = vmc.step()
+    resumed = make()
+    load_checkpoint(resumed, tmp_path, fingerprint="two-level-model")
+    assert torch.equal(torch.get_rng_state(), rng)
+    observed = resumed.step()
+    assert observed.iteration == expected.iteration and observed.energy == expected.energy
+    assert observed.statistics == expected.statistics
+    assert observed.acceptance_rate == expected.acceptance_rate
+    torch.testing.assert_close(resumed.state.model.theta, vmc.state.model.theta, atol=0, rtol=0)
+    assert torch.equal(
+        resumed.state.sampler_state.configurations, vmc.state.sampler_state.configurations
+    )
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_checkpoint(resumed, tmp_path, fingerprint="other")
+    with h5py.File(tmp_path / "checkpoint.chk", "r+") as saved:
+        saved["ranks/0"].create_dataset("device_rng", shape=(16,), dtype="u1")
+    before = torch.get_rng_state()
+    sampler_rng = resumed.state.sampler_rng.get_state()
+    estimator_rng = resumed.state.estimator_rng.get_state()
+    theta = resumed.state.model.theta.detach().clone()
+    chains = resumed.state.sampler_state
+    adam = resumed.optimizer.state[resumed.state.model.theta]
+    with pytest.raises(ValueError, match="device type"):
+        load_checkpoint(resumed, tmp_path, fingerprint="two-level-model")
+    assert resumed.iteration == observed.iteration
+    assert resumed.state.sampler_state is chains
+    assert resumed.optimizer.state[resumed.state.model.theta] is adam
+    assert torch.equal(resumed.state.model.theta, theta)
+    assert torch.equal(torch.get_rng_state(), before)
+    assert torch.equal(resumed.state.sampler_rng.get_state(), sampler_rng)
+    assert torch.equal(resumed.state.estimator_rng.get_state(), estimator_rng)
+
+
+def test_checkpoint_replaces_only_after_a_complete_write(tmp_path, monkeypatch):
+    model = nn.Linear(2, 1, dtype=torch.float64)
+    model.register_buffer("phase/data", torch.tensor([2 + 3j], dtype=torch.complex128))
+    model.register_buffer("reduced_precision", torch.tensor([0.1, -3], dtype=torch.bfloat16))
+    model.register_buffer("empty", torch.empty(0, 2, dtype=torch.float32))
+    optimizer = torch.optim.Adam(model.parameters())
+    vmc = SimpleNamespace(state=SimpleNamespace(model=model), optimizer=optimizer, iteration=17)
+    path = tmp_path / "run.chk"
+    save_checkpoint(vmc, path, fingerprint="model")
+    assert set(tmp_path.iterdir()) == {path}
+    assert h5py.is_hdf5(path)
+    state = load_model_state(path)
+    assert state._metadata == model.state_dict()._metadata
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(state[key], value, atol=0, rtol=0)
+    original = path.read_bytes()
+
+    def fail(_fd):
+        raise OSError("simulated disk write failure")
+
+    monkeypatch.setattr("nqs_torch.checkpoint.os.fsync", fail)
+    vmc.iteration += 1
+    with pytest.raises(OSError, match="disk write failure"):
+        save_checkpoint(vmc, path, fingerprint="model")
+    assert path.read_bytes() == original and set(tmp_path.iterdir()) == {path}
+
+
+def test_checkpoint_reads_legacy_manifest(tmp_path):
+    model = nn.Linear(1, 1, bias=False, dtype=torch.float64)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.125, momentum=0.8)
+    state = SimpleNamespace(model=model, reset=lambda: None)
+    vmc = SimpleNamespace(state=state, optimizer=optimizer, iteration=11)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    saved_weight = model.weight.detach().clone()
+    saved_rng = torch.get_rng_state()
+    generation = tmp_path / ("a" * 32)
+    generation.mkdir()
+    torch.save(
+        {"model": model.state_dict(), "optimizer": optimizer.state_dict(), "iteration": 11},
+        generation / "shared.pt",
+    )
+    torch.save({"cpu_rng": saved_rng}, generation / "rank-0.pt")
+    hashes = {}
+    for shard in generation.iterdir():
+        with shard.open("rb") as stream:
+            hashes[shard.name] = file_digest(stream, "sha256").hexdigest()
+    manifest = {
+        "version": 1,
+        "complete": True,
+        "identity": _identity(vmc, "legacy"),
+        "generation": generation.name,
+        "world_size": 1,
+        "sha256": hashes,
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    vmc.iteration = 0
+    optimizer.step()
+    torch.rand(4)
+    load_checkpoint(vmc, tmp_path, fingerprint="legacy")
+    assert vmc.iteration == 11 and torch.equal(saved_rng, torch.get_rng_state())
+    assert torch.equal(model.weight, saved_weight)
+    assert torch.equal(load_model_state(tmp_path)["weight"], saved_weight)
+    assert torch.equal(optimizer.state[model.weight]["momentum_buffer"], model.weight.grad)

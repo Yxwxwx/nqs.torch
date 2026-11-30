@@ -1,0 +1,185 @@
+"""Batched Metropolis-Hastings with user-supplied transition rules."""
+
+from dataclasses import dataclass
+from math import isfinite
+from operator import index
+
+import torch
+
+from nqs_torch._wavefunction import wavefunction_values
+from nqs_torch.distributed import SampleParallel
+
+from ._state import SampleBatch
+from .rules import ConstrainedRule
+
+
+@dataclass(frozen=True)
+class SamplerState:
+    """Persistent states and acceptance counters from the most recent sample call."""
+
+    configurations: torch.Tensor
+    sweeps: int = 0
+    accepted: int = 0
+    attempts: int = 0
+
+    @property
+    def acceptance_rate(self):
+        return self.accepted / self.attempts if self.attempts else None
+
+
+class MetropolisSampler:
+    """Sample with independent chains and one explicit device RNG per rank.
+
+    n_chains is rank-local. A sweep performs sweep_size proposals per chain;
+    n_discard sweeps apply on initialization. Each call refreshes the current
+    log wavefunction, so chains can persist through parameter updates.
+
+    Powers below two sample from |ψ|**sampling_power and return Born importance
+    weights. Use the same parallel group for this sampler and weight consumers.
+    """
+
+    def __init__(
+        self,
+        space,
+        *,
+        rule=None,
+        n_chains=128,
+        sweep_size=1,
+        n_discard=16,
+        sampling_power=2.0,
+        parallel=SampleParallel(),
+    ):
+        self.space = space
+        self.rule = ConstrainedRule() if rule is None else rule
+        self.sampling_power = float(sampling_power)
+        self.parallel = parallel
+        if not isfinite(self.sampling_power) or not 0 < self.sampling_power <= 2:
+            raise ValueError("sampling_power must be finite and in (0, 2]")
+        self.n_chains, self.sweep_size, self.n_discard = map(
+            index, (n_chains, sweep_size, n_discard)
+        )
+        if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
+            raise ValueError(
+                "positive chain and sweep sizes and nonnegative n_discard are required"
+            )
+
+    def _initial(self, model, generator):
+        x = self.space.random_states(self.n_chains, generator=generator)
+        logs = wavefunction_values(model, x)
+        for _ in range(32):
+            nodes = logs.real == -torch.inf
+            if not torch.any(nodes):
+                return x, logs
+            new = self.space.random_states(self.n_chains, generator=generator)
+            x = torch.where(nodes[:, None], new, x)
+            logs = torch.where(nodes, wavefunction_values(model, x), logs)
+        raise ValueError("could not initialize all Metropolis chains away from nodes")
+
+    def _born_weights(self, logabs, invalid):
+        temper = self.sampling_power < 2.0
+        if temper:
+            local_peak = logabs.max() if len(logabs) else logabs.new_full((), -torch.inf)
+            peak, invalid = self.parallel.max_(torch.stack((local_peak, invalid)))
+        if invalid:
+            raise ValueError(
+                "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
+            )
+        return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if temper else None
+
+    def _trial(self, model, x, logs, generator):
+        """Evaluate the log Hastings ratio, with zero weight for forbidden trials."""
+        proposed, correction = self.rule(self.space, x, generator=generator)
+        if (
+            proposed.dtype != torch.int64
+            or proposed.device != x.device
+            or proposed.shape != x.shape
+        ):
+            raise ValueError("rules must return int64 proposals matching the chain batch")
+        legal = self.space.contains(proposed)
+        candidate = torch.where(legal[:, None], proposed, x)
+        new_logs = wavefunction_values(model, candidate).to(logs.dtype)
+        valid = _valid_log(new_logs)
+        invalid = (~valid).any()
+        nonzero = valid & (new_logs.real != -torch.inf)
+        log_alpha = self.sampling_power * (new_logs.real - logs.real)
+        if correction is not None:
+            if (
+                correction.shape != (len(x),)
+                or correction.device != x.device
+                or not correction.is_floating_point()
+            ):
+                raise ValueError("proposal log ratios must be real [n_chains] on the same device")
+            correction_valid = torch.isfinite(correction) | (correction == -torch.inf)
+            invalid |= (~correction_valid & legal).any()
+            log_alpha = log_alpha + correction
+            # A zero reverse probability is an unconditional rejection.
+            nonzero &= correction_valid & (correction != -torch.inf)
+        return candidate, new_logs, log_alpha, legal & nonzero, invalid
+
+    def _transition(self, model, x, logs, generator):
+        candidate, new_logs, log_ratio, allowed, invalid = self._trial(model, x, logs, generator)
+        u = torch.rand(len(x), device=x.device, dtype=torch.float64, generator=generator)
+        accept = allowed & (u.log() < log_ratio)
+        return (
+            torch.where(accept[:, None], candidate, x),
+            torch.where(accept, new_logs, logs),
+            invalid,
+        )
+
+    @torch.no_grad()
+    def sample(self, model, *, n_samples, generator, state=None):
+        """Return time-major SampleBatch and the updated persistent SamplerState."""
+        n_samples = index(n_samples)
+        if n_samples < 0:
+            raise ValueError("sample count must be nonnegative")
+        if not n_samples:
+            x = torch.empty((0, len(self.space.dims)), device=generator.device, dtype=torch.int64)
+            if self.sampling_power == 2.0:
+                return SampleBatch(x), state
+            empty = x.new_empty(0, dtype=torch.float64)
+            return SampleBatch(x, weights=self._born_weights(empty, empty.new_zeros(()))), state
+        if state is None:
+            x, logs = self._initial(model, generator)
+            sweep = 0
+        else:
+            x = self.space.check(state.configurations)
+            if len(x) != self.n_chains or x.device != generator.device:
+                raise ValueError("persistent chains do not match the sampler and generator")
+            logs = wavefunction_values(model, x)
+            sweep = state.sweeps
+        dtype = torch.complex128 if logs.is_complex() else torch.float64
+        logs = logs.to(dtype)
+        steps = (n_samples + self.n_chains - 1) // self.n_chains
+        states, log_values = [], []
+        discard = self.n_discard if sweep == 0 else 0
+        count = torch.zeros((), device=x.device, dtype=torch.int64)
+        invalid = ~_valid_log(logs).all()
+        for i in range(discard + steps):
+            for _ in range(self.sweep_size):
+                next_x, logs, failure = self._transition(model, x, logs, generator)
+                invalid |= failure
+                if i >= discard:
+                    count += (next_x != x).any(1).sum()
+                x = next_x
+            if i >= discard:
+                states.append(x)
+                log_values.append(logs)
+        logs = torch.cat(log_values)[:n_samples]
+        weights = self._born_weights(logs.real, invalid | (logs.real == -torch.inf).any())
+        before = sweep + discard
+        ids = torch.arange(n_samples, device=x.device)
+        samples = SampleBatch(
+            torch.cat(states)[:n_samples],
+            weights=weights,
+            chain_ids=ids % self.n_chains,
+            time_ids=before + 1 + ids // self.n_chains,
+            log_psi=logs,
+        )
+        return samples, SamplerState(
+            x, before + steps, int(count), steps * self.n_chains * self.sweep_size
+        )
+
+
+def _valid_log(logs):
+    valid = torch.isfinite(logs.real) | (logs.real == -torch.inf)
+    return valid & torch.isfinite(logs.imag) if logs.is_complex() else valid

@@ -1,0 +1,34 @@
+"""Tensor contracts shared by sampling, estimators and differentiation."""
+
+import torch
+
+
+def wavefunction_values(model, states):
+    """Read one model batch while retaining its autograd history and dtype."""
+    values = model(states)
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.shape != (len(states),)
+        or values.device != states.device
+        or not (values.is_floating_point() or values.is_complex())
+    ):
+        raise ValueError("model must return a floating or complex logψ[B] on the input device")
+    return values
+
+
+def wavefunction_logs(model, states, chunk_size):
+    """Evaluate enumerated configurations in FP64 or complex128."""
+    if not len(states):
+        return states.new_empty(0, dtype=torch.complex128)
+    logs = torch.cat([wavefunction_values(model, batch) for batch in states.split(chunk_size)])
+    return logs.to(torch.complex128 if logs.is_complex() else torch.float64)
+
+
+def model_device(model):
+    """Use the first model parameter or buffer for default state allocation."""
+    if isinstance(model, torch.nn.Module):
+        for tensors in (model.parameters(), model.buffers()):
+            first = next(tensors, None)
+            if first is not None:
+                return first.device
+    return torch.device("cpu")

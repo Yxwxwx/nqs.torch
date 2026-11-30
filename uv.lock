@@ -162,6 +162,7 @@ name = "nqs-torch"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "h5py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "numpy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "scipy", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -186,6 +187,7 @@ native = [
 
 [package.metadata]
 requires-dist = [
+    { name = "h5py", specifier = ">=3.12" },
     { name = "numpy" },
     { name = "pyscf", marker = "extra == 'pyscf'", specifier = ">=2.15.1" },
     { name = "scipy" },

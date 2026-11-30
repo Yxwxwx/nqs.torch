@@ -1,0 +1,95 @@
+"""Select the occupied and virtual ranks of sampled fermionic hops."""
+
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _select(states, sites, active, offsets, spin_ptr, src0, dst0, src1, dst1):
+    spin = tl.load(spin_ptr + offsets, active, 0).to(tl.int32)
+    donor_rank = tl.load(src0 + offsets, active, 0)
+    virtual_rank = tl.load(dst0 + offsets, active, 0)
+    donor_rank = tl.where(spin == 0, donor_rank, tl.load(src1 + offsets, active, 0))
+    virtual_rank = tl.where(spin == 0, virtual_rank, tl.load(dst1 + offsets, active, 0))
+    occupied = (states >> spin[:, None]) & 1
+    donors = (occupied == 1) & active[:, None]
+    empty = (occupied == 0) & active[:, None] & (sites[None, :] >= 0)
+    left_rank = tl.cumsum(donors.to(tl.int32), axis=1) - 1
+    right_rank = tl.cumsum(empty.to(tl.int32), axis=1, reverse=True) - 1
+    donor = tl.max(tl.where(donors & (left_rank == donor_rank[:, None]), sites[None, :], -1), 1)
+    virtual = tl.max(tl.where(empty & (right_rank == virtual_rank[:, None]), sites[None, :], -1), 1)
+    return spin, donor, virtual
+
+
+@triton.jit
+def _moves(
+    x,
+    channel,
+    src0,
+    dst0,
+    src1,
+    dst1,
+    out,
+    batch,
+    sites: tl.constexpr,
+    stride_row: tl.constexpr,
+    stride_site: tl.constexpr,
+    degree: tl.constexpr,
+    B: tl.constexpr,
+    L: tl.constexpr,
+):
+    rows = tl.program_id(0) * B + tl.arange(0, B)
+    pos = tl.arange(0, L)
+    active = rows < batch
+    mask = active[:, None] & (pos[None, :] < sites)
+    # Padded sites are excluded from both prefix counts.
+    states = tl.load(x + rows[:, None] * stride_row + pos[None, :] * stride_site, mask, 0)
+    positions = tl.where(pos < sites, pos, -1)
+    spin, donor, virtual = _select(
+        states, positions, active, rows * degree, channel, src0, dst0, src1, dst1
+    )
+    legal = (donor >= 0) & (virtual >= 0)
+    flips = tl.where(
+        (pos[None, :] == donor[:, None]) | (pos[None, :] == virtual[:, None]), 1 << spin[:, None], 0
+    )
+    if degree == 2:
+        second_spin, second_donor, second_virtual = _select(
+            states, positions, active, rows * degree + 1, channel, src0, dst0, src1, dst1
+        )
+        legal &= (second_donor >= 0) & (second_virtual >= 0)
+        legal &= (spin != second_spin) | ((donor != second_donor) & (virtual != second_virtual))
+        flips ^= tl.where(
+            (pos[None, :] == second_donor[:, None]) | (pos[None, :] == second_virtual[:, None]),
+            1 << second_spin[:, None],
+            0,
+        )
+    tl.store(
+        out + rows[:, None] * sites + pos[None, :],
+        states ^ tl.where(legal[:, None], flips, 0),
+        mask,
+    )
+
+
+def fermion_moves(x, channel, draws):
+    """Use the same sampled ranks as the reference, with virtuals counted from the right."""
+    out = x.new_empty(x.shape)
+    first = draws[0]
+    second = draws[-1]
+    sites = x.shape[1]
+    with torch.cuda.device(x.device):
+        _moves[(triton.cdiv(len(x), 4),)](
+            x,
+            channel,
+            *first,
+            *second,
+            out,
+            len(x),
+            sites,
+            *x.stride(),
+            channel.shape[1],
+            4,
+            triton.next_power_of_2(sites),
+            num_warps=2 if sites <= 16 else 4,
+        )
+    return out

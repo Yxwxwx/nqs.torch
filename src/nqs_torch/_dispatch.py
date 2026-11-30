@@ -40,9 +40,57 @@ def use_triton_reduction(triton, dtype, capacity, packed_molecule):
     )
 
 
+def use_root_gram(gram, group):
+    """Reduce to one solver rank within the measured NVIDIA NCCL range."""
+    return (
+        2048 <= gram.shape[0] < 4096
+        and group is not None
+        and is_nvidia(gram.device)
+        and torch.distributed.get_world_size(group) > 1
+        and torch.distributed.get_backend(group) == "nccl"
+    )
+
+
 def use_triton_validation(device, execution, sites, charges):
     """Dispatch the fused bounds and conserved-charge check for bounded metadata."""
-    return sites <= 128 and charges <= 8 and use_nvidia_triton(device, execution)
+    return use_nvidia_triton(device, execution) and sites <= 128 and charges <= 8
+
+
+def use_triton_fermion_moves(x, bits, ms2):
+    """Use device-local rank selection for the canonical SZ and SGF layouts."""
+    return (
+        0 < len(x)
+        and x.dtype == torch.int64
+        and x.shape[1] <= 128
+        and (bits == 1 or ms2 is not None)
+        and use_nvidia_triton(x.device)
+    )
+
+
+def use_triton_slater_gather(projected, orbitals):
+    """Use the measured Volta range for large FP64 inference projections."""
+    return (
+        projected.shape[0] >= 512
+        and projected.shape[-1] >= 28
+        and projected.numel() >= 5 << 19
+        and projected.dtype == orbitals.dtype == torch.float64
+        and projected.is_contiguous()
+        and orbitals.is_contiguous()
+        and use_nvidia_triton(projected.device)
+        and torch.cuda.get_device_capability(projected.device) == (7, 0)
+    )
+
+
+def slater_adjoint_chunk(device, rows, max_rows):
+    """Amortize Volta launches when the exact adjoint can fit a larger batch."""
+    if (
+        rows > 256
+        and min(rows, 1024) <= max_rows
+        and is_nvidia(device)
+        and torch.cuda.get_device_capability(device) == (7, 0)
+    ):
+        return 1024
+    return 256
 
 
 def use_warp_slogdet(matrix):

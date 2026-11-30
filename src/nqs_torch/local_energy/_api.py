@@ -16,10 +16,13 @@ from .._dispatch import (
     use_triton_reduction,
     validate_execution,
 )
+from .._wavefunction import wavefunction_values
 from ..hamiltonian import Connections, Hamiltonian
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
 from ._sampling import row_events
+
+_PACKED_STOCHASTIC_EVENTS = 1 << 20
 
 
 def _evaluate(model, states, chunk_size):
@@ -27,14 +30,7 @@ def _evaluate(model, states, chunk_size):
     output = None
     start = 0
     for batch in states.split(chunk_size):
-        logs = model(batch)
-        if (
-            not isinstance(logs, torch.Tensor)
-            or logs.shape != (len(batch),)
-            or logs.device != batch.device
-            or not (logs.is_floating_point() or logs.is_complex())
-        ):
-            raise ValueError("model must return a floating or complex logψ[B] on the input device")
+        logs = wavefunction_values(model, batch)
         dtype = torch.complex128 if logs.is_complex() else torch.float64
         if len(batch) == size:
             # Device kernels read flat storage and NumPy needs resolved tensor views.
@@ -317,7 +313,8 @@ def _packed_stochastic(provider, model, x, chunk_size, threshold, n_draws, gener
             del dense_values, orbital, selected
             blocks.append((centers, diagonal, offsets, keys, values, reweight, capacity))
             retained += len(values)
-            if start + row_chunk < len(x) and retained < 1 << 18:
+            # Neighbor amplitudes can be reused across row blocks without sharing draws.
+            if start + row_chunk < len(x) and retained < _PACKED_STOCHASTIC_EVENTS:
                 continue
             centers, diagonal, offsets, keys, values, reweight, capacity = _join_sampled_rows(
                 blocks
