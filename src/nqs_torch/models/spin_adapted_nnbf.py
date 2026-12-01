@@ -1,0 +1,377 @@
+"""Second-quantized spin-adapted backflow in the common spatial-orbital SZ basis."""
+
+from operator import index
+
+import torch
+from torch import nn
+
+from nqs_torch._dispatch import use_warp_slogdet_shape, validate_execution
+
+from ._ops._determinant import tile_capacity
+from ._ops._occupation import check_shape, hole_phase, occupied_rows
+from ._ops._spin_slater import spin_slater
+from .spin import SpinExpansion, prepare_spin_expansion, projected_loss, verify_expansion
+from .spin._cg_tree import tree_data, validate_tree
+
+
+def _backbone(sites, columns, hidden_sizes, dtype, device):
+    widths = (3 * sites, *map(index, hidden_sizes), sites * columns)
+    if min(widths[:-1]) < 1:
+        raise ValueError("hidden sizes must be positive")
+    if not columns:
+        return None
+    layers = [nn.Embedding(3, 3, dtype=dtype, device=device), nn.Flatten()]
+    for left, right in zip(widths, widths[1:-1]):
+        layers.extend((nn.Linear(left, right, dtype=dtype, device=device), nn.SiLU()))
+    layers.append(nn.Linear(widths[-2], widths[-1], dtype=dtype, device=device))
+    return nn.Sequential(*layers, nn.Unflatten(-1, (sites, columns)))
+
+
+class SpinAdaptedNNBF(nn.Module):
+    """Spatial backflow combined with a fixed, exact or fitted CG spin function.
+
+    A user backbone accepts int64 total occupations [B,K] and returns real or
+    complex spatial orbitals [B,K,columns]. Alpha and beta share the same basis.
+    """
+
+    def __init__(
+        self,
+        space,
+        *,
+        two_s,
+        two_sz=None,
+        hidden_sizes=(128,),
+        backbone=None,
+        spin_tree=None,
+        decomposition="fourier",
+        spin_tol=1e-7,
+        spin_rank=None,
+        max_spin_rank=128,
+        max_spin_terms=4096,
+        spin_seed=0,
+        representation="auto",
+        n_core_pairs=0,
+        spin_expansion=None,
+        determinant_chunk_size=None,
+        memory_budget_bytes=256 << 20,
+        execution="auto",
+        dtype=torch.float64,
+        device=None,
+    ):
+        super().__init__()
+        validate_execution(execution)
+        if dtype not in (torch.float32, torch.float64):
+            raise TypeError("SpinAdaptedNNBF uses real float32 or float64 parameters")
+        bits, electrons, ms2 = space.fermion_layout
+        if bits != 2 or ms2 is None:
+            raise ValueError(
+                "SpinAdaptedNNBF requires canonical SZ with fixed particle number and two_sz"
+            )
+        if two_sz is not None and index(two_sz) != ms2:
+            raise ValueError("two_sz must match the space projection")
+        two_s = index(two_s)
+        sites = len(space.dims)
+        holes = 2 * sites - electrons
+        if not abs(ms2) <= two_s <= min(electrons, holes) or (electrons - two_s) % 2:
+            raise ValueError("two_s is incompatible with the electron count and projection")
+        reference = space.charges[0][1] - space.charges[0][2]
+        for site in space.charges[1:]:
+            difference = site[1] - site[2]
+            if any(difference.values[i] != reference.values[i] for i in space.axes if i > 1):
+                raise ValueError("the fixed charge sector must be invariant under spin exchange")
+
+        if representation == "auto":
+            representation = "hole" if holes < electrons else "electron"
+        if representation not in ("electron", "hole"):
+            raise ValueError("representation must be 'auto', 'electron' or 'hole'")
+        effective, projection = (holes, -ms2) if representation == "hole" else (electrons, ms2)
+        pairs = index(n_core_pairs)
+        if not 0 <= 2 * pairs <= effective:
+            raise ValueError("core pairs must fit within the effective particle count")
+        active = effective - 2 * pairs
+        if spin_expansion is not None:
+            if not isinstance(spin_expansion, SpinExpansion):
+                raise TypeError("spin_expansion must be a SpinExpansion")
+            if spin_tree is None:
+                spin_tree = spin_expansion.tree
+        tree = validate_tree(active, two_s, projection, spin_tree)
+        budget, rank_cap, term_cap = map(
+            index, (memory_budget_bytes, max_spin_rank, max_spin_terms)
+        )
+        if determinant_chunk_size is not None and index(determinant_chunk_size) < 1:
+            raise ValueError("determinant_chunk_size must be positive")
+        if spin_expansion is None:
+            spin_expansion = prepare_spin_expansion(
+                active,
+                two_s=two_s,
+                two_sz=projection,
+                spin_tree=tree,
+                decomposition=decomposition,
+                spin_tol=spin_tol,
+                spin_rank=spin_rank,
+                max_spin_rank=rank_cap,
+                max_spin_terms=term_cap,
+                spin_seed=spin_seed,
+                representation=representation,
+                memory_budget_bytes=budget,
+            )
+        elif spin_rank is not None and (
+            decomposition != "projected_cp" or index(spin_rank) != len(spin_expansion.coefficients)
+        ):
+            raise ValueError("spin_rank does not match the imported projected CP plan")
+        factors, weights, loss, partners = verify_expansion(
+            spin_expansion,
+            tree,
+            projection,
+            decomposition,
+            representation,
+            spin_tol,
+            rank_cap,
+            term_cap,
+            budget,
+        )
+        if decomposition == "projected_cp" and (
+            factors.real.dtype != dtype or weights.real.dtype != dtype
+        ):
+            complex_dtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+            factors, weights = (
+                tensor.to(complex_dtype if tensor.is_complex() else dtype)
+                for tensor in (factors, weights)
+            )
+            loss = projected_loss(tree, projection, factors.numpy(), weights.numpy())
+            if loss > spin_tol:
+                raise ValueError(
+                    f"projected CP loss {loss:.6g} at model precision exceeds spin_tol"
+                )
+        self._identity = {
+            "version": spin_expansion.version,
+            "order": spin_expansion.order,
+            "tree": tree_data(tree),
+            "decomposition": decomposition,
+            "representation": representation,
+            "two_s": two_s,
+            "two_sz": ms2,
+            "two_sz_effective": projection,
+            "effective_particles": effective,
+            "sites": sites,
+            "core_pairs": pairs,
+        }
+        self._spin_loss = loss
+        self._spin_tree = tree
+        self._operator_budget = budget
+        self._term_cap = (
+            len(weights) if determinant_chunk_size is None else index(determinant_chunk_size)
+        )
+        self.execution = execution
+        self.backbone = (
+            _backbone(sites, effective - pairs, hidden_sizes, dtype, device)
+            if backbone is None
+            else backbone
+        )
+        if self.backbone is not None:
+            if not isinstance(self.backbone, nn.Module):
+                raise TypeError("backbone must be an nn.Module")
+            if any(not p.is_floating_point() for p in self.backbone.parameters()):
+                raise TypeError("backbone parameters must be real floating-point tensors")
+            if backbone is not None and device is not None:
+                self.backbone.to(device=device)
+        self.register_buffer(
+            "_spin_factors", factors.real.to(device=device, dtype=dtype).contiguous().clone()
+        )
+        self.register_buffer(
+            "_spin_weights", weights.real.to(device=device, dtype=dtype).contiguous().clone()
+        )
+        complex_plan = factors.is_complex() or weights.is_complex()
+        for name, tensor in (("_spin_factors_imag", factors), ("_spin_weights_imag", weights)):
+            imag = tensor.imag if tensor.is_complex() else torch.zeros_like(tensor)
+            self.register_buffer(
+                name,
+                imag.to(device=device, dtype=dtype).contiguous().clone() if complex_plan else None,
+            )
+        self.register_buffer("_modes", torch.arange(2 * sites, device=device), persistent=False)
+        columns = torch.arange(effective - pairs, device=device)
+        self.register_buffer(
+            "_columns",
+            torch.cat((columns[:active], columns[active:].repeat_interleave(2))),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_core_spin",
+            torch.eye(2, dtype=dtype, device=device).repeat(pairs, 1),
+            persistent=False,
+        )
+        # Canonical Fourier pairs have conjugate factors and weights. For real
+        # spatial orbitals the pair contributes twice the real part of one term.
+        representatives = multiplicities = None
+        if complex_plan and partners is not None:
+            partners = torch.from_numpy(partners)
+            terms = torch.arange(len(weights))
+            representatives = terms[terms <= partners]
+            multiplicities = 1 + (representatives != partners[representatives]).to(dtype)
+            representatives, multiplicities = (
+                tensor.to(device=device) for tensor in (representatives, multiplicities)
+            )
+        self.register_buffer("_representatives", representatives, persistent=False)
+        self.register_buffer("_multiplicities", multiplicities, persistent=False)
+
+    @property
+    def representation(self):
+        return self._identity["representation"]
+
+    @property
+    def two_s(self):
+        return self._identity["two_s"]
+
+    @property
+    def two_sz(self):
+        return self._identity["two_sz"]
+
+    @property
+    def two_sz_effective(self):
+        return self._identity["two_sz_effective"]
+
+    @property
+    def n_effective_electrons(self):
+        return self._identity["effective_particles"]
+
+    @property
+    def n_spatial_columns(self):
+        return self.n_effective_electrons - self._identity["core_pairs"]
+
+    @property
+    def n_spin_terms(self):
+        return self._spin_weights.numel()
+
+    @property
+    def spin_loss(self):
+        """Squared loss of the prepared spin expansion, separate from wavefunction S²."""
+        return self._spin_loss
+
+    def get_extra_state(self):
+        factors, weights = self._expansion_tensors()
+        plan = SpinExpansion(self._spin_tree, self.two_sz_effective, factors, weights)
+        return {
+            "identity": self._identity.copy(),
+            "spin_loss": self.spin_loss,
+            "fingerprint": plan.fingerprint,
+        }
+
+    def set_extra_state(self, state):
+        if state["identity"] != self._identity:
+            raise ValueError("checkpoint spin model metadata does not match the requested model")
+        self._spin_loss = state["spin_loss"]
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        extra = state_dict.get(prefix + "_extra_state")
+        if extra is not None:
+            if extra["identity"] != self._identity:
+                raise ValueError(
+                    "checkpoint spin model metadata does not match the requested model"
+                )
+            SpinExpansion.from_state_dict(state_dict, prefix=prefix)
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def _expansion_tensors(self):
+        factors, weights = self._spin_factors, self._spin_weights
+        if self._spin_factors_imag is not None:
+            factors = torch.complex(factors, self._spin_factors_imag)
+            weights = torch.complex(weights, self._spin_weights_imag)
+        return factors, weights
+
+    def _spin_tensors(self):
+        factors, weights = self._expansion_tensors()
+        if len(self._core_spin):
+            factors = torch.cat((factors, self._core_spin.expand(self.n_spin_terms, -1, -1)), dim=1)
+        return factors.transpose(1, 2), weights
+
+    def _tile_sizes(self, batch):
+        order = self.n_effective_electrons
+        # Bound explicit matrix/cofactor scratch and the gathered rows saved for
+        # differentiation. A user backbone's activations are outside this budget.
+        saved = 16 * batch * max(1, order**2) if torch.is_grad_enabled() else 0
+        capacity = tile_capacity(order, self._operator_budget - saved)
+        terms = min(self._term_cap, self.n_spin_terms, capacity)
+        return max(1, capacity // terms), terms
+
+    def _inference_chunk(self, sample_chunk, term_chunk, factors, weights):
+        order = self.n_effective_electrons
+        if (
+            self.execution == "auto"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and not weights.is_complex()
+            and term_chunk == self.n_spin_terms
+            and use_warp_slogdet_shape(
+                factors.device, factors.dtype, order, sample_chunk * term_chunk
+            )
+            and hasattr(torch.ops.nqs_torch_simt, "warp_slogdet")
+        ):
+            # One tile of real FP64 terms: the warp LU keeps its factors in
+            # registers. Budget gathered rows, spin values, the matrix tile
+            # and small indexing/polar tensors; no cofactor buffers are live.
+            capacity = self._operator_budget // (40 * order**2 + 128)
+            return max(sample_chunk, capacity // term_chunk)
+        return sample_chunk
+
+    def _evaluate(self, x, log_scale):
+        check_shape(x, self._identity["sites"])
+        sample_chunk, term_chunk = self._tile_sizes(len(x))
+        factors, weights = self._spin_tensors()
+        inference_chunk = self._inference_chunk(sample_chunk, term_chunk, factors, weights)
+        columns = self.n_spatial_columns
+        result = []
+        for batch in x.split(inference_chunk):
+            local = 3 - batch if self.representation == "hole" else batch
+            rows = occupied_rows(local, self._modes, 2, self.n_effective_electrons)
+            spatial = (
+                self._spin_weights.new_empty((len(batch), batch.shape[1], 0))
+                if self.backbone is None
+                else self.backbone((local & 1) + (local >> 1))
+            )
+            if (
+                not isinstance(spatial, torch.Tensor)
+                or spatial.shape != (len(batch), batch.shape[1], columns)
+                or spatial.device != batch.device
+                or spatial.real.dtype != self._spin_weights.dtype
+            ):
+                raise ValueError(
+                    "backbone must return floating spatial orbitals [B,K,columns] on the input device at the model precision"
+                )
+            real_projection = (
+                not spatial.is_complex() and self._identity["decomposition"] == "fourier"
+            )
+            term_factors, term_weights = factors, weights
+            if real_projection and self._representatives is not None:
+                term_factors = factors.index_select(0, self._representatives)
+                term_weights = weights.index_select(0, self._representatives) * self._multiplicities
+            # A user backbone may produce complex orbitals with a real spin
+            # plan. Only real tiles qualify for the smaller warp workspace.
+            chunk = sample_chunk if spatial.is_complex() else inference_chunk
+            for orbitals, occupied in zip(spatial.split(chunk), rows.split(chunk), strict=True):
+                gathered = orbitals.gather(1, (occupied // 2)[..., None].expand(-1, -1, columns))
+                if len(self._core_spin):
+                    gathered = gathered.index_select(-1, self._columns)
+                phase = hole_phase(occupied) if self.representation == "hole" else None
+                result.append(
+                    spin_slater(
+                        gathered,
+                        occupied & 1,
+                        term_factors,
+                        term_weights,
+                        log_scale,
+                        term_chunk,
+                        self.execution,
+                        real_projection,
+                        phase,
+                    )
+                )
+        return result[0] if len(result) == 1 else torch.cat(result)
+
+    def forward(self, x):
+        """Return [B] log amplitudes in the original electron Fock basis."""
+        return self._evaluate(x, None)
+
+    def amplitude(self, x, *, log_scale=0.0):
+        """Evaluate scaled amplitudes with the determinant polynomial derivative at nodes."""
+        return self._evaluate(x, log_scale)

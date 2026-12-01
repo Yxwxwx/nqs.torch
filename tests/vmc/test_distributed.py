@@ -18,7 +18,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.models import NNBF
+from nqs_torch.models import NNBF, SpinAdaptedNNBF
 from nqs_torch.models._slater_adjoint import SlaterAdjoint
 from nqs_torch.optimizer import QGT, MinSR, _ntk
 from nqs_torch.sampler import MetropolisSampler, SampleBatch
@@ -69,6 +69,24 @@ def _check_dense_full_sum(state, H, matrix, configurations):
     torch.testing.assert_close(energy, exact.detach(), atol=2e-13, rtol=0)
     torch.testing.assert_close(computed, gradient, atol=2e-12, rtol=0)
     return energy
+
+
+def test_spin_adapted_full_sum_uses_same_global_wavefunction(workers):
+    parallel, device = workers
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(4, target=driver.Q(4, 0))
+    h1 = -np.eye(4, k=1) - np.eye(4, k=-1)
+    g2 = np.zeros((4,) * 4)
+    g2[np.arange(4), np.arange(4), np.arange(4), np.arange(4)] = 2
+    H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
+    torch.manual_seed(94)
+    model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(8,)).to(device)
+    x = H.index.unrank(torch.arange(H.index.dimension, device=device))
+    state = FullSumState(H.space, model, parallel=parallel, chunk_size=9, execution="torch")
+    _check_dense_full_sum(
+        state, H, torch.as_tensor(H.to_scipy_csr().toarray(), device=device).to(torch.complex128), x
+    )
 
 
 def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
@@ -220,6 +238,15 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
     reference = energy_gradient(model, x, expected_weights, values - exact_mean)
     torch.testing.assert_close(centered_gradient, reference)
     torch.testing.assert_close(grad, reference)
+    direct = LogDerivatives(model, x, chunk_size=2).jacobian()
+    expected_dense = MinSR(0.1).solve(QGT(direct, expected_weights), values - exact_mean)
+    fused_dense, fused_force = MinSR(0.1)._direction_with_force(
+        model, estimate.for_derivatives, chunk_size=2, parallel=parallel
+    )
+    torch.testing.assert_close(fused_force, flatten(reference), atol=1e-12, rtol=1e-11)
+    torch.testing.assert_close(
+        fused_dense.direction, expected_dense.direction, atol=1e-12, rtol=1e-11
+    )
     sampler = MetropolisSampler(
         Space([[Q(), Q(), Q()]]),
         rule=LocalRule(),

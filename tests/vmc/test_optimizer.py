@@ -77,11 +77,13 @@ def test_nn_derivatives_and_streamed_sr_agree():
         hooked = LogDerivatives(model, x, chunk_size=2)
         hooked.prepare(1 << 20)
         torch.testing.assert_close(hooked.jvp(vector), 0.5 * (matrix @ vector.to(matrix.dtype)))
-        assert MinSR(0.1)._direction_with_force(model, estimate, **options) is None
         metric = QGT(0.5 * matrix, weights)
         expected = MinSR(0.1).solve(metric, values - mean)
         actual = MinSR(0.1).direction(model, estimate, tuple(g * 0.5 for g in gradient), **options)
+        fused, force = MinSR(0.1)._direction_with_force(model, estimate, **options)
         torch.testing.assert_close(actual.direction, expected.direction)
+        torch.testing.assert_close(fused.direction, expected.direction)
+        torch.testing.assert_close(force, 0.5 * target)
 
     class MaskedWavefunction(torch.nn.Module):
         def __init__(self):
@@ -239,3 +241,44 @@ def test_vmc_reuses_nnbf_factors_without_bypassing_a_custom_solver(monkeypatch):
     torch.testing.assert_close(
         after.state.model.state_dict(), before.state.model.state_dict(), atol=1e-10, rtol=1e-9
     )
+
+
+def test_vmc_reuses_dense_log_derivatives_without_bypassing_custom_force(monkeypatch):
+    class Wavefunction(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.linspace(0.1, 0.4, 4, dtype=torch.float64))
+
+        def forward(self, x):
+            x = x.to(self.theta)
+            return torch.complex(x @ self.theta, x.flip(1) @ self.theta)
+
+    class SeparateForce(MCState):
+        def expectation_gradient(self, estimate):
+            return super().expectation_gradient(estimate)
+
+    space = Space([[Q(), Q()]] * 4)
+
+    def make(state_type):
+        model = Wavefunction()
+        state = state_type(model, ExactSampler(space), n_samples=24, chunk_size=5, seed=42)
+        return VMC(
+            None,
+            state=state,
+            estimator=lambda _, model, x, generator: x.sum(1).double() + 1j * x[:, 0],
+            optimizer=torch.optim.SGD(model.parameters(), lr=0.02),
+            preconditioner=MinSR(0.1),
+        )
+
+    before, after = make(SeparateForce), make(MCState)
+    expected = before.step()
+
+    def redundant_gradient(*_args, **_kwargs):
+        pytest.fail("the force should come from the already constructed dense log derivatives")
+
+    monkeypatch.setattr("nqs_torch.vqs._mc_state.energy_gradient", redundant_gradient)
+    actual = after.step()
+    assert actual.energy == expected.energy
+    assert actual.gradient_norm == pytest.approx(expected.gradient_norm, abs=1e-11)
+    assert actual.solver_residual < 1e-10
+    torch.testing.assert_close(after.state.model.theta, before.state.model.theta)

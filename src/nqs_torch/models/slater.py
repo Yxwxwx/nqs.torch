@@ -1,0 +1,166 @@
+"""Single and weighted sums of Slater determinants in the ordered Fock basis."""
+
+from operator import index
+
+import numpy as np
+import torch
+from torch import nn
+
+from nqs_torch._dispatch import validate_execution
+
+from ._ops._determinant import determinant_sum
+from ._ops._multi_slater import multislater
+from ._ops._occupation import occupied_rows
+
+
+def _parameters(value, shape, complex_enabled, dtype, device, initialize):
+    if dtype not in (torch.float32, torch.float64):
+        raise TypeError("Slater models use real float32 or float64 parameters")
+    if value is None:
+        real = torch.empty(shape, dtype=dtype, device=device)
+        initialize(real)
+        imaginary = torch.zeros_like(real) if complex_enabled else None
+    else:
+        # Convert Python sequences through their inferred NumPy precision so
+        # float64 initialization does not first round through torch's default dtype.
+        if not isinstance(value, torch.Tensor):
+            value = np.asarray(value)
+        value = torch.as_tensor(value, device=device).detach()
+        if value.shape != shape:
+            raise ValueError(f"initial tensor must have shape {shape}, got {tuple(value.shape)}")
+        if value.is_complex() and not complex_enabled:
+            raise ValueError("complex initialization requires enabling complex parameters")
+        real = value.real.to(dtype).clone()
+        imaginary = None
+        if complex_enabled:
+            imaginary = (
+                value.imag.to(dtype).clone() if value.is_complex() else torch.zeros_like(real)
+            )
+    return nn.Parameter(real), None if imaginary is None else nn.Parameter(imaginary)
+
+
+def _spectral_input(real, imaginary):
+    return torch.complex(real, imaginary) if imaginary is not None else real
+
+
+def _orthogonal(orbitals):
+    if orbitals.shape[-1]:
+        for matrix in orbitals.reshape(-1, *orbitals.shape[-2:]):
+            nn.init.orthogonal_(matrix)
+
+
+class Slater(nn.Module):
+    """A trainable determinant with [spin orbitals, electrons] orbital columns."""
+
+    def __init__(
+        self,
+        space,
+        *,
+        orbitals=None,
+        complex_orbitals=False,
+        execution="auto",
+        dtype=torch.float64,
+        device=None,
+    ):
+        super().__init__()
+        validate_execution(execution)
+        self.execution = execution
+        self._bits, self.n_electrons, _ = space.fermion_layout
+        modes = self._bits * len(space.dims)
+        self.orbitals, self.orbitals_imag = _parameters(
+            orbitals, (modes, self.n_electrons), complex_orbitals, dtype, device, _orthogonal
+        )
+        self.register_buffer(
+            "_modes", torch.arange(modes, device=self.orbitals.device), persistent=False
+        )
+
+    def _evaluate(self, x, log_scale):
+        rows = occupied_rows(x, self._modes, self._bits, self.n_electrons)
+        orbitals = _spectral_input(self.orbitals, self.orbitals_imag)
+        matrices = orbitals[rows].unsqueeze(1)
+        return determinant_sum(
+            matrices, orbitals.new_ones(1), log_scale=log_scale, execution=self.execution
+        )
+
+    def forward(self, x):
+        """Return [B] complex log amplitude in ascending spin-orbital order."""
+        return self._evaluate(x, None)
+
+    def amplitude(self, x, *, log_scale=0.0):
+        """Evaluate scaled amplitudes, including their derivatives at nodes."""
+        return self._evaluate(x, log_scale)
+
+
+class MultiSlater(nn.Module):
+    """A trainable weighted sum of determinants and independent orbital sets."""
+
+    def __init__(
+        self,
+        space,
+        n_determinants=2,
+        *,
+        orbitals=None,
+        coefficients=None,
+        complex_orbitals=False,
+        complex_coefficients=False,
+        determinant_chunk_size=None,
+        memory_budget_bytes=256 << 20,
+        execution="auto",
+        dtype=torch.float64,
+        device=None,
+    ):
+        super().__init__()
+        validate_execution(execution)
+        self.execution = execution
+        n_determinants = index(n_determinants)
+        if n_determinants < 1:
+            raise ValueError("n_determinants must be positive")
+        self._operator_budget = index(memory_budget_bytes)
+        self._term_cap = (
+            n_determinants if determinant_chunk_size is None else index(determinant_chunk_size)
+        )
+        if min(self._operator_budget, self._term_cap) < 1:
+            raise ValueError("determinant_chunk_size and memory_budget_bytes must be positive")
+        self._bits, self.n_electrons, _ = space.fermion_layout
+        modes = self._bits * len(space.dims)
+        self.orbitals, self.orbitals_imag = _parameters(
+            orbitals,
+            (n_determinants, modes, self.n_electrons),
+            complex_orbitals,
+            dtype,
+            device,
+            _orthogonal,
+        )
+        self.coefficients, self.coefficients_imag = _parameters(
+            coefficients,
+            (n_determinants,),
+            complex_coefficients,
+            dtype,
+            self.orbitals.device,
+            nn.init.ones_,
+        )
+        self.register_buffer(
+            "_modes", torch.arange(modes, device=self.orbitals.device), persistent=False
+        )
+
+    def _evaluate(self, x, log_scale):
+        rows = occupied_rows(x, self._modes, self._bits, self.n_electrons)
+        orbitals = _spectral_input(self.orbitals, self.orbitals_imag)
+        coefficients = _spectral_input(self.coefficients, self.coefficients_imag)
+        return multislater(
+            orbitals,
+            coefficients,
+            rows,
+            log_scale,
+            self._term_cap,
+            self._operator_budget,
+            self.execution,
+        )
+
+    def forward(self, x):
+        """Return [B] complex log amplitude, with real part -inf at a node."""
+        return self._evaluate(x, None)
+
+    def amplitude(self, x, *, log_scale=0.0):
+        """Evaluate the differentiable scaled sum, including singular terms."""
+        return self._evaluate(x, log_scale)

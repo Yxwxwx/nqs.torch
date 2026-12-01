@@ -276,12 +276,12 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
             monkeypatch.setattr(torch.ops.nqs_torch_simt, "warp_slogdet", invoke)
             a = torch.randn((256, 33, 33), dtype=torch.float64, generator=generator).cuda()
             b = torch.randn((2049, 3, 3), dtype=torch.complex128, generator=generator).cuda()
-            for matrix in (a[:255], a, a.mT, a[:, 1:, 1:], b[:256], b, b[:256].conj()):
+            for matrix in (a[:31], a[:32], a, a.mT, a[:, 1:, 1:], b[:256], b, b[:256].conj()):
                 expected = torch.linalg.slogdet(matrix)
                 actual = auto_slogdet(matrix)
                 torch.testing.assert_close(actual.sign, expected.sign, rtol=0, atol=1e-10)
                 torch.testing.assert_close(actual.logabsdet, expected.logabsdet, atol=1e-10, rtol=0)
-            assert calls == [a.data_ptr(), a.data_ptr(), b.data_ptr()]
+            assert calls == [a.data_ptr()] * 3 + [b.data_ptr()]
     stream.synchronize()
 
 

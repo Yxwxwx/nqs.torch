@@ -67,7 +67,7 @@ energy = state.expect(H).real
 
 自定义 sampler 实现 `sample(model, *, state, n_samples, generator)`，返回 `SampleBatch` 和下一次调用所需的采样状态。自定义 estimator 接收 `(H, model, x, *, generator)`，在 `x` 的设备上返回 `[B]` 个逐行物理量。自定义预条件器实现 `direction(model, estimate, gradient, *, chunk_size, parallel)`，返回 `nqs_torch.optimizer.solver.SolveResult`，方向按可训练参数的模块顺序展平。三者均可独立替换。
 
-MinSR 在样本空间求解。NNBF 的每层权重导数可拆成激活与反传系数的外积。使用连续复相位时，每个样本对应振幅与相位两行，保留共享参数的交叉项。分布式因子路径汇集窄的激活矩阵，将反传系数按列分片，再对各 rank 的局部 Gram 之和做一次全局归约。FP64 NNBF 复用这些因子将样本空间解变换回参数方向，并在参数空间检查真实残差。标准 `MCState` 与 `MinSR` 组合时，同一组因子也计算全局能量协方差力，该时间计入 `natural_gradient`。此路径将存储限制在因子和样本空间矩阵。一般模型可使用稠密 MinSR 或分块的 `MatrixFreeSR`。
+MinSR 在样本空间求解。NNBF 的每层权重导数可拆成激活与反传系数的外积。使用连续复相位时，每个样本对应振幅与相位两行，保留共享参数的交叉项。分布式因子路径汇集窄的激活矩阵，将反传系数按列分片，再对各 rank 的局部 Gram 之和做一次全局归约。FP64 NNBF 复用这些因子将样本空间解变换回参数方向，并在参数空间检查真实残差。此路径将存储限制在因子和样本空间矩阵。一般模型可使用稠密 MinSR 或分块的 `MatrixFreeSR`。标准 `MCState` 与 `MinSR` 组合时，全局能量协方差力与 MinSR 方向复用同一组因子或稠密 log derivative，计时一并记入 `natural_gradient`。
 
 NVIDIA NCCL 上，因子化 MinSR 在 2048 至 4095 行的区间把 Gram 规约到进程组的 rank 0。该 rank 中心化矩阵并求解，再广播样本空间系数。每个 rank 仍参与参数方向和残差的全局计算。
 

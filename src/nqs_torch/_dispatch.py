@@ -81,6 +81,17 @@ def use_triton_slater_gather(projected, orbitals):
     )
 
 
+def use_triton_cofactors(spatial, factors, execution):
+    """Select the real FP64 determinant path measured on Volta."""
+    return (
+        not torch.compiler.is_compiling()
+        and 8 <= spatial.shape[-1] <= 64
+        and spatial.dtype == factors.dtype == torch.float64
+        and use_nvidia_triton(spatial.device, execution)
+        and torch.cuda.get_device_capability(spatial.device) == (7, 0)
+    )
+
+
 def slater_adjoint_chunk(device, rows, max_rows):
     """Amortize Volta launches when the exact adjoint can fit a larger batch."""
     if (
@@ -93,27 +104,22 @@ def slater_adjoint_chunk(device, rows, max_rows):
     return 256
 
 
+def use_warp_slogdet_shape(device, dtype, width, count):
+    """Select measured Volta factorization shapes before allocating a matrix tile."""
+    if dtype == torch.complex128:
+        suitable = 1 <= width <= 64 and 256 <= count <= 2048
+    else:
+        suitable = dtype == torch.float64 and 33 <= width <= 64 and count >= 32
+    return suitable and is_nvidia(device) and torch.cuda.get_device_capability(device) == (7, 0)
+
+
 def use_warp_slogdet(matrix):
     """Dispatch contiguous FP64 and complex128 inference batches on Volta."""
-    if (
-        matrix.dtype not in (torch.float64, torch.complex128)
-        or matrix.ndim < 2
-        or matrix.requires_grad
-        or matrix.is_neg()
-        or matrix.is_conj()
-        or not is_nvidia(matrix.device)
-    ):
+    if matrix.ndim < 2 or matrix.requires_grad or matrix.is_neg() or matrix.is_conj():
         return False
     width = matrix.shape[-1]
     if width == 0 or matrix.shape[-2] != width:
         return False
-    count = matrix.numel() // (width * width)
-    if matrix.dtype == torch.complex128:
-        suitable = 1 <= width <= 64 and 256 <= count <= 2048
-    else:
-        suitable = 33 <= width <= 64 and count >= 256
-    return (
-        suitable
-        and (matrix.is_contiguous() or matrix.mT.is_contiguous())
-        and torch.cuda.get_device_capability(matrix.device) == (7, 0)
+    return (matrix.is_contiguous() or matrix.mT.is_contiguous()) and use_warp_slogdet_shape(
+        matrix.device, matrix.dtype, width, matrix.numel() // (width * width)
     )

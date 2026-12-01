@@ -55,6 +55,9 @@ class MinSR:
 
     def solve(self, qgt, centered_energy, *, counts=None):
         """Solve the realified sample-space system and check the primal residual."""
+        return self._solve_with_force(qgt, centered_energy, counts)[0]
+
+    def _solve_with_force(self, qgt, centered_energy, counts):
         shift = diagonal_shift(self.diag_shift)
         rows, parallel = qgt.design, qgt.parallel
         if counts is None:
@@ -63,16 +66,17 @@ class MinSR:
         width = parallel.partition(qgt.n_parameters)[1]
         work = (2 * rows.numel() + global_rows * width) * 8 + 24 * global_rows**2
         _require_workspace(work, self.memory_budget_bytes, rows.device, parallel)
-        epsilon = parallel.gather_vector(qgt._epsilon(centered_energy), counts)
+        local_epsilon = qgt._epsilon(centered_energy)
+        epsilon = parallel.gather_vector(local_epsilon, counts)
         column_shard = parallel.shard_columns(rows, counts)
         gram = parallel.sum_(column_shard @ column_shard.T)
         gram.diagonal().add_(shift)
         coefficients = positive_definite(gram, epsilon)
         offset = sum(counts[: parallel.rank])
         vector = parallel.sum_(rows.T @ coefficients[offset : offset + len(rows)])
-        target = qgt.force(centered_energy)
+        target = parallel.sum_(rows.T @ local_epsilon)
         residual = relative_residual(lambda p: qgt.matvec(p, diag_shift=shift), vector, target)
-        return SolveResult(vector, residual, 1)
+        return SolveResult(vector, residual, 1), target
 
     def _factored(self, derivatives, estimate, gradient, parallel):
         model = derivatives.model
@@ -91,24 +95,32 @@ class MinSR:
         )
 
     def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
-        """Use one factorization of the log derivatives for the force and MinSR."""
+        """Reuse the log derivatives for both the force and the MinSR direction."""
         if getattr(self.direction, "__func__", None) is not MinSR.direction:
             return None
-        return self._factored(_derivatives(model, estimate, chunk_size), estimate, None, parallel)
+        derivatives = _derivatives(model, estimate, chunk_size)
+        result = self._factored(derivatives, estimate, None, parallel)
+        if result is not None or getattr(self.solve, "__func__", None) is not MinSR.solve:
+            return result
+        qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
+        return self._solve_with_force(qgt, estimate.centered_values, counts)
 
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
         derivatives = _derivatives(model, estimate, chunk_size)
         result = self._factored(derivatives, estimate, gradient, parallel)
         if result is not None:
             return result
+        qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
+        return self.solve(qgt, estimate.centered_values, counts=counts)
+
+    def _dense_qgt(self, derivatives, estimate, parallel):
         p, b = derivatives.n_parameters, len(derivatives.x)
         counts = parallel.row_counts(2 * b, derivatives.x.device)
         n = sum(counts)
         width = parallel.partition(p)[1]
         work = 96 * b * p + 8 * n * width + 24 * n**2
         _require_workspace(work, self.memory_budget_bytes, derivatives.x.device, parallel)
-        qgt = QGT(derivatives.jacobian(), estimate.weights, parallel=parallel)
-        return self.solve(qgt, estimate.centered_values, counts=counts)
+        return QGT(derivatives.jacobian(), estimate.weights, parallel=parallel), counts
 
 
 @dataclass(frozen=True)

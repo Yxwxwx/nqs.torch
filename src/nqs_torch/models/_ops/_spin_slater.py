@@ -1,0 +1,97 @@
+"""Tiled spin-factor multiplication and determinant sum on occupied spatial rows."""
+
+from functools import partial
+
+import torch
+
+from nqs_torch._dispatch import use_triton_cofactors
+
+from ._determinant import _cofactors, accumulate_terms, finish_sum, signed_log
+
+
+def _tiles(spatial, spins, factors, weights, chunk):
+    # The gathered spatial rows [B,N,N] are shared by every term. Advanced
+    # indexing yields only the occupied spin factors [B,R_chunk,N,N].
+    for group, coefficients in zip(factors.split(chunk), weights.split(chunk), strict=True):
+        terms = torch.arange(len(group), device=spins.device)
+        spin_values = group[terms[None, :, None], spins[:, None, :]]
+        yield spatial[:, None] * spin_values, spin_values, coefficients
+
+
+class _SpinSum(torch.autograd.Function):
+    """Retain shared operands, recomputing one term tile at a time for VJP/JVP."""
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(
+        spatial, spins, factors, weights, log_scale, chunk, execution, real_projection, accelerator
+    ):
+        peak = spatial.real.new_full((len(spatial), 1), -torch.inf)
+        total = spatial.new_zeros(
+            len(spatial), dtype=torch.promote_types(factors.dtype, spatial.dtype)
+        )
+        for matrix, _, coefficients in _tiles(spatial, spins, factors, weights, chunk):
+            total, peak = accumulate_terms(total, peak, matrix, coefficients, execution)
+        if real_projection:
+            total = total.real
+        return finish_sum(total, peak, log_scale)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        spatial, spins, factors, weights, log_scale, chunk, _, real_projection, accelerator = inputs
+        _, peak = output
+        ctx.mark_non_differentiable(peak)
+        scale = peak if log_scale is None else log_scale
+        ctx.save_for_backward(spatial, spins, factors, weights, scale)
+        ctx.save_for_forward(spatial, spins, factors, weights, scale)
+        ctx.chunk = chunk
+        ctx.real_projection = real_projection
+        ctx.cofactors = (
+            _cofactors if accelerator is None else partial(_cofactors, accelerator=accelerator)
+        )
+
+    @staticmethod
+    def backward(ctx, grad, _grad_peak):
+        spatial, spins, factors, weights, scale = ctx.saved_tensors
+        result = torch.zeros_like(spatial)
+        for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):
+            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:2]), scale)
+            contribution = grad[:, None, None] * (cofactor * spin_values).sum(1).conj()
+            result = result + (contribution if spatial.is_complex() else contribution.real)
+        return result, None, None, None, None, None, None, None, None
+
+    @staticmethod
+    def jvp(ctx, tangent, *_):
+        spatial, spins, factors, weights, scale = ctx.saved_tensors
+        result = spatial.new_zeros(len(spatial))
+        for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):
+            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:2]), scale)
+            result = result + ((cofactor * spin_values).sum(1) * tangent).sum(dim=(-1, -2))
+        return (result.real if ctx.real_projection else result), None
+
+
+def spin_slater(
+    spatial, spins, factors, weights, log_scale, chunk, execution, real_projection, basis_phase
+):
+    """Evaluate on gathered rows; factors [R,2,N] and weights [R] are fixed."""
+    dtype = torch.promote_types(factors.dtype, weights.dtype)
+    factors, weights = factors.to(dtype), weights.to(dtype)
+    scale = (
+        None
+        if log_scale is None
+        else torch.as_tensor(log_scale, device=spatial.device, dtype=spatial.real.dtype).detach()
+    )
+    accelerator = None
+    if torch.is_grad_enabled() and use_triton_cofactors(spatial, factors, execution):
+        from nqs_torch._kernels.triton.models.cofactors import cofactors
+
+        accelerator = cofactors
+    if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
+        execution = "torch"
+    value, peak = _SpinSum.apply(
+        spatial, spins, factors, weights, scale, chunk, execution, real_projection, accelerator
+    )
+    if basis_phase is not None:
+        value = value * basis_phase
+    return signed_log(value, peak[:, 0]) if log_scale is None else value
