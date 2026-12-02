@@ -133,6 +133,16 @@ def test_selected_dense_graphs_and_scaling():
     # The physical node is still zero if exp(scale) alone is beyond FP64.
     assert m.amplitude(x[:1], log_scale=0).item() == 0j
 
+    x_chunks = torch.tensor([[1, 0], [0, 1], [1, 1], [1, 0], [0, 0], [0, 0]])
+    budget = m._fixed_bytes + 32 * len(x_chunks) + 2 * m._plan.row_bytes
+    bounded = TensorNetworkWavefunction(
+        m.space, t, site_inds=("a", "b"), memory_budget_bytes=budget
+    )
+    with torch.no_grad():
+        torch.testing.assert_close(bounded(x_chunks), m(x_chunks))
+    with pytest.raises(MemoryError, match="saved intermediates"):
+        bounded(x_chunks)
+
     from nqs_torch.wavefunction import prepare_neighbors
 
     chain = qtn.MPS_rand_state(20, 5, seed=271, dtype="complex128")
@@ -263,6 +273,8 @@ def test_sparse_charge_blocks_and_graded_exchange():
     x = torch.tensor([[2, 1], [1, 2], [2, 1]])
     expected = torch.tensor([-0.75 + 0.2j, 0.25 + 0.5j, -0.75 + 0.2j], dtype=torch.complex128)
     torch.testing.assert_close(m(x).exp(), expected)
+    with pytest.raises(NotImplementedError, match="configuration vmap"):
+        torch.vmap(lambda row: m(row[None])[0])(x)
     m.amplitude(x, log_scale=0).real.sum().backward()
     assert sorted(p.grad.item() for name, p in m.named_parameters() if name.endswith("real")) == [
         1.0,
@@ -324,6 +336,25 @@ def test_projected_born_law_and_raw_sample_logs():
         lp = sum(conditional_log_probs(free, prefix[:, :j], site=j)[0, row[j]] for j in range(2))
         assert lp.exp().item() == pytest.approx(omega)
 
+    # A compressed TN tree must preserve independent stochastic observations on repeats.
+    from nqs_torch.estimator import LocalEnergyEstimator
+    from nqs_torch.vqs import MCState
+
+    h = spin_h(2)
+    m = TensorNetworkWavefunction(h.space, tn, site_inds=tn.site_inds)
+    counted = AutoregressiveSampler(h.space, method="tree").sample(
+        m, n_samples=79, generator=torch.Generator().manual_seed(8)
+    )[0]
+    est = LocalEnergyEstimator(method="semistochastic", threshold=3.0, n_draws=1)
+    state = MCState(m, None, seed=21, chunk_size=256)
+    rng = torch.Generator().set_state(state.estimator_rng.get_state())
+    obs = state.estimate(h, samples=counted, estimator=est)
+    expanded = est(h, m, counted.configurations.repeat_interleave(counted.counts, 0), generator=rng)
+    for i, draws in enumerate(expanded.split(counted.counts.tolist())):
+        torch.testing.assert_close(obs.values[i], draws.mean())
+        torch.testing.assert_close(obs.m2_abs[i], (draws - draws.mean()).abs().square().sum())
+    assert obs.m2_abs.sum() > 0 and torch.equal(rng.get_state(), state.estimator_rng.get_state())
+
 
 def test_mps_session_lifetime_and_workspace():
     from nqs_torch.sampler import AutoregressiveSampler
@@ -338,6 +369,8 @@ def test_mps_session_lifetime_and_workspace():
     assert sample(0, memory_budget_bytes=1).configurations.shape == (0, 2)
     with pytest.raises(MemoryError, match="budget"):
         sample(8, memory_budget_bytes=100)
+    with pytest.raises(MemoryError, match="output"):
+        sample(50000, memory_budget_bytes=32000)
     with pytest.raises(ValueError, match="cache"):
         sample(2, cache="contiguous")
     config = dict(space=model.space, device=torch.device("cpu"))
@@ -357,6 +390,8 @@ def test_mps_session_lifetime_and_workspace():
     with pytest.raises(ValueError, match="zero Born"):
         conditional_log_probs(model, child[:1], site=1)
     assert log_born_normalizer(model, **config).exp().item() == pytest.approx(0.40)
+    only = sample(2**36, method="tree")
+    assert only.configurations.tolist() == [[1, 0]] and only.counts.tolist() == [2**36]
     with torch.no_grad():
         next(model.parameters()).zero_()
     with pytest.raises(ValueError, match="zero or nonfinite"):

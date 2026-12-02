@@ -124,6 +124,7 @@ class SparseContraction:
             for block in t.data.blocks.values()
         )
 
+    @torch.compiler.disable(reason="symmray uses configuration-dependent sparse block layouts")
     def __call__(self, arrays, x, exponent):
         import quimb.tensor as qtn
 

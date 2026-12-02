@@ -39,3 +39,24 @@ symmray 的 sparse 布局保留每个块的实、虚 PyTorch 参数，并用 qui
 一般图使用 cotengra 的固定精确路径。批量物理选择的前向按工作区预算分块；开启梯度时还须容纳整批保留的计算图。开链可将同一站点不同物理态的矩阵合并到一次矩阵乘，避免为每行复制整块虚键矩阵。小键维、短链保留普通收缩。在紧凑精确局域能路径中，满足工作量和预算条件的开链可以共享中心构型的左右单层振幅环境，对邻居只收缩第一处到最后一处变更之间的区间。它返回含相位和原始尺度的完整对数振幅。乘积模型会同时评价各个因子。定点环境仅限当前参数和当前批次，训练更新后重新构造。
 
 计算中复数张量拆分为实参数坐标。固定样本与单独波函数调用一样，可以用 `LogDerivatives`、SR、MinSR 和 MatrixFreeSR。模型以纯数据保存图、参数共享、局域基、块布局和依赖版本；优化器、迭代和各 rank 的采样随机数继续由同一 HDF5 checkpoint 管理。
+
+## 支持范围
+
+| 表示 | 精确振幅和普通反传 | 自回归采样 | 微分与优化 |
+|---|---|---|---|
+| 密集开边界 MPS | CPU、NVIDIA V100，实 FP64 和复 complex128 | 无约束和按 Space 投影的精确 IID/tree | 实参数坐标的 Jacobian、JVP/VJP、SR、MinSR、MatrixFreeSR |
+| 密集树、小型 PEPS | CPU、V100，物理腿按用户顺序，收缩必须在预算内 | Metropolis 可采这些模型 | 支持 PyTorch 自动微分，小图可用独立稠密向量检验 |
+| symmray sparse U1、U1×U1 | CPU、V100，按组态选择块，含分级费米交换 | Metropolis；稀疏 MPS 使用同一矩阵行估计器 | 普通反传、参数替换；小型固定块已验证 JVP/VJP 和三种 SR。Jacobian 可逐行回退到受预算约束的普通反传 |
+| block2 SZ 导入 | C1、显式四态基序，实际 DMRG 系数在 CPU 校核 | 使用导入后的 symmray 模型 | 可训练或冻结，优化过程中由 PyTorch 持有参数 |
+
+稀疏块的布局依赖所选局域态。直接传入 `x[B,L]` 可保留顺序和重复项。额外套一层组态 `vmap` 和稀疏全图编译超出这一路径的支持范围。flat、packed、SU2 reduced、SGF/SOC 与带非平凡分子点群的 block2 导入各需独立的物理映射。稀疏 CUDA 参考路径会将构型标签拷至主机选择块，数值块和普通反传在张量设备上完成。
+
+对拓扑、批次形状稳定并且会重复求值的密集模型，可直接尝试 PyTorch 编译接口。先在目标设备用一批合法组态对拍原始输出，再单独评估编译成本和后续调用耗时。
+
+```python
+expected = model(x)
+compiled = torch.compile(model, fullgraph=True, dynamic=False)
+torch.testing.assert_close(compiled(x).exp(), expected.exp())
+```
+
+单机多卡使用已有的 `SampleParallel`。每个 rank 保有同一模型，每个样本只归一个 rank；所有 rank 通过同一个 HDF5 checkpoint 恢复各自的随机数和链状态。

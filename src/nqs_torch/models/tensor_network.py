@@ -228,6 +228,14 @@ class TensorNetworkWavefunction(nn.Module):
             or x.device != anchor.device
         ):
             raise ValueError("expected same-device int64 configurations [batch, sites]")
+        if (
+            self._sparse
+            and not torch.compiler.is_compiling()
+            and torch._C._functorch.is_batchedtensor(x)
+        ):
+            raise NotImplementedError(
+                "configuration vmap cannot batch symmray block selections; pass [B,L] directly"
+            )
         if not len(x):
             return anchor.new_empty(0, dtype=torch.complex128)
         available = self._budget - self._fixed_bytes - 32 * len(x)
