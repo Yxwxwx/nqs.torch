@@ -1,6 +1,7 @@
 """Built-in wavefunctions implementing the ordinary PyTorch module contract."""
 
 from .autoregressive import Autoregressive
+from .composite import ProductWavefunction
 from .jastrow import Jastrow
 from .nnbf import NNBF
 from .rbm import RBM
@@ -13,6 +14,7 @@ __all__ = [
     "Autoregressive",
     "Transformer",
     "TensorNetworkWavefunction",
+    "ProductWavefunction",
     "NNBF",
     "RBM",
     "Jastrow",

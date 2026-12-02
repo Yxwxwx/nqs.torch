@@ -6,11 +6,17 @@ import sys
 import numpy as np
 import pytest
 import torch
+from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.models import TensorNetworkWavefunction
+from nqs_torch.models import ProductWavefunction, TensorNetworkWavefunction
 from nqs_torch.vqs import FullSumState
+from nqs_torch.wavefunction import (
+    conditional_log_probs,
+    finalize_autoregressive,
+    log_derivative_factors,
+)
 
 
 def spin_space(*dims):
@@ -32,7 +38,7 @@ def spin_h(length):
 def test_optional_boundary_and_parameter_ownership():
     script = """
 import sys
-from nqs_torch.models import TensorNetworkWavefunction
+from nqs_torch.models import TensorNetworkWavefunction, ProductWavefunction
 assert all(name not in sys.modules for name in ('quimb','cotengra','symmray','pyblock2','pyscf'))
 import torch
 assert not torch.cuda.is_initialized()
@@ -151,3 +157,39 @@ def test_node_amplitude_and_dense_transforms():
     jv = torch.func.jvp(call, (p,), (v,))[1]
     jt = torch.func.vjp(call, p)[1](w)[0]
     torch.testing.assert_close((jv * w).sum(), jt @ v)
+
+
+def test_product_nodes_law_and_capability_isolation():
+    qtn = pytest.importorskip("quimb.tensor")
+    h = spin_h(1)
+    g = qtn.TensorNetwork([qtn.Tensor(np.array([0.0, 1.0]), inds=("s",))])
+    m = TensorNetworkWavefunction(h.space, g, site_inds=("s",))
+
+    class Field(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.21, dtype=torch.float64))
+
+        def forward(self, x):
+            return (x[:, 0] + 1) * self.weight
+
+    f = Field()
+    product = ProductWavefunction(m, f)
+    x = torch.tensor([[0], [1]])
+    torch.testing.assert_close(
+        product.amplitude(x, log_scale=0), m.amplitude(x, log_scale=0) * f(x).exp()
+    )
+    _, (grad, gf) = FullSumState(h.space, product).expect_and_grad(h)
+    assert grad[0].item() == pytest.approx(2 * np.exp(-0.21)) and gf.abs() < 1e-13
+    assert all(
+        op.resolve(product) is None
+        for op in (conditional_log_probs, finalize_autoregressive, log_derivative_factors)
+    )
+    frozen = TensorNetworkWavefunction(h.space, g, site_inds=("s",), trainable=False)
+    assert tuple(ProductWavefunction(frozen, f).parameters()) == (f.weight,)
+    with torch.no_grad():
+        next(m.parameters())[0] = 0.3
+    assert not torch.allclose(product(x).real.softmax(0), m(x).real.softmax(0))
+    phase = Field()
+    phase.register_forward_hook(lambda m, args, v: 1j * v)
+    torch.testing.assert_close(ProductWavefunction(m, phase)(x).real, m(x).real)
