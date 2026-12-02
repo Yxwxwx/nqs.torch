@@ -42,6 +42,8 @@ expansion = MultiSlater(
 `exp(-s) ψ(x)` 和节点上的振幅导数。`log_scale` 是数值缩放量，求导时视作常量。
 单行列式 `Slater(x)` 对非零振幅使用带主元的 `slogdet`。实参数的 JVP 和 VJP 可通过 LU 求解。需要在节点处求振幅导数时使用 `Slater.amplitude(x)`。多行列式展开保留每个子式的余子式贡献，包括值为零而导数非零的项。
 
+在单张 V100 上，56 站点、40 费米子的复数 Slater 用 32 个样本做一次精确局域能、MinSR 和 SGD 更新，同轨迹配对复测从约 300 ms 降至 11–13 ms。耗时差主要来自梯度阶段。两个实数 14 阶行列式的 N₂ NNBF 在同样的样本数下，每步约 17–18 ms。
+
 运行示例：`uv run --no-sync python examples/builtin_wavefunctions.py`。
 
 ### 自定义波函数的邻居求值

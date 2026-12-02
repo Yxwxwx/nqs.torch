@@ -14,6 +14,9 @@ def slogdet(matrix):
     if (
         matrix.device.type == "cuda"
         and not torch.compiler.is_compiling()
+        # Small real batches already use PyTorch; avoid two dispatcher probes
+        # for each projection, tail and sampling call in NNBF.
+        and (matrix.dtype != torch.float64 or (matrix.ndim >= 2 and matrix.shape[-1] > 16))
         and not torch._C._are_functorch_transforms_active()
         and torch.autograd.forward_ad._current_level < 0
     ):
