@@ -8,7 +8,12 @@ from tempfile import TemporaryDirectory
 
 _SOURCES = {
     "csrc/cuda/local_energy": ("packed_unique_bindings.cpp", "packed_unique.cu", "packed_unique.h"),
-    "csrc/cuda/linalg": ("batched_lu_bindings.cpp", "batched_lu.cu", "batched_lu.h"),
+    "csrc/cuda/linalg": (
+        "batched_lu_bindings.cpp",
+        "batched_lu.cu",
+        "cublas_lu.cu",
+        "batched_lu.h",
+    ),
 }
 
 

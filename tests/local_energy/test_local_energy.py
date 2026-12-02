@@ -325,8 +325,69 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
                 actual = auto_slogdet(matrix)
                 torch.testing.assert_close(actual.sign, expected.sign, rtol=0, atol=1e-10)
                 torch.testing.assert_close(actual.logabsdet, expected.logabsdet, atol=1e-10, rtol=0)
-            assert calls == [a.data_ptr()] * 3 + [b.data_ptr()]
+            assert calls == [a.data_ptr()] * 4 + [b.data_ptr()] * 2
     stream.synchronize()
+
+
+@pytest.mark.gpu
+def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch):
+    from nqs_torch.linalg import slogdet
+
+    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
+    if not library or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires the explicitly built Volta library")
+    torch.ops.load_library(library)
+    op = torch.ops.nqs_torch_simt.cublas_lu
+    calls = []
+
+    def observe(matrix):
+        calls.append(torch.cuda.current_stream())
+        return op(matrix)
+
+    monkeypatch.setattr(torch.ops.nqs_torch_simt, "cublas_lu", observe)
+    stream = torch.cuda.Stream()
+    preference = torch.backends.cuda.preferred_linalg_library()
+    with torch.cuda.stream(stream):
+        gen = torch.Generator().manual_seed(189)
+        orig = torch.randn((2, 9, 68, 68), generator=gen, dtype=torch.complex128)
+        orig[0, 0, :, 0] = 0
+        for host in (orig, orig.mT, orig[..., ::2, ::2]):
+            a = host.cuda()
+            expected = torch.linalg.slogdet(host)
+            phase, logabs = slogdet(a)
+            torch.testing.assert_close((phase.cpu(), logabs.cpu()), tuple(expected))
+            torch.testing.assert_close(a.cpu(), host, rtol=0, atol=0)
+        # A column with subnormal components is nonzero. The row exchange
+        # flips its phase even when the vendor pivot score underflows.
+        small = torch.eye(36, dtype=torch.complex128)
+        small[:2, :2] = torch.tensor(
+            [[0, complex(1e-311, -1e-311)], [1, 2]], dtype=torch.complex128
+        )
+        phase, logabs = slogdet(small.cuda())
+        torch.testing.assert_close(
+            phase.cpu(), torch.tensor((-1 + 1j) / np.sqrt(2), dtype=phase.dtype)
+        )
+        torch.testing.assert_close(
+            logabs.cpu(), torch.tensor(np.log(1e-311) + np.log(2) / 2, dtype=logabs.dtype)
+        )
+        assert calls == [stream] * 4
+        a = orig[1].cuda()
+        direction = torch.ones_like(a)
+        jvp = torch.func.jvp
+        expected = jvp(torch.linalg.slogdet, (a,), (direction,))
+        torch.testing.assert_close(jvp(slogdet, (a,), (direction,)), expected)
+        torch.testing.assert_close(torch.func.vmap(slogdet)(a), torch.linalg.slogdet(a))
+        assert len(calls) == 4
+        # Inductor inspects registered operator schemas, including this namespace.
+        monkeypatch.undo()
+        compiled = torch.compile(slogdet, fullgraph=True)
+        torch.testing.assert_close(compiled(a), torch.linalg.slogdet(a))
+        for shape in ((0, 36, 36), (2, 0, 0), (3, 1, 1)):
+            a = torch.ones(shape, dtype=torch.complex128, device="cuda")
+            torch.testing.assert_close(slogdet(a), torch.linalg.slogdet(a))
+        with pytest.raises(RuntimeError):
+            slogdet(orig.cuda()[..., :-1])
+    assert torch.backends.cuda.preferred_linalg_library() == preference
 
 
 @pytest.mark.gpu

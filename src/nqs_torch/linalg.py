@@ -2,20 +2,35 @@
 
 import torch
 
-from ._dispatch import use_warp_slogdet
+from ._dispatch import use_cublas_slogdet, use_warp_slogdet
 
 
 def slogdet(matrix):
     """Return (sign or unit phase, logabsdet) for batches of square matrices.
 
     A loaded native extension can accelerate supported inference batches.
-    Gradients, compilation and other layouts or devices use PyTorch.
+    PyTorch supplies differentiation and compiled execution.
     """
-    if not torch.compiler.is_compiling():
-        warp = getattr(torch.ops.nqs_torch_simt, "warp_slogdet", None)
-        if warp is not None and use_warp_slogdet(matrix):
+    if (
+        matrix.device.type == "cuda"
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+    ):
+        if (
+            use_cublas_slogdet(matrix)
+            and (lu := getattr(torch.ops.nqs_torch_simt, "cublas_lu", None)) is not None
+        ):
+            from ._kernels.triton.linalg.slogdet import slogdet as reduce_lu
+
+            source = matrix.mT if matrix.mT.is_contiguous() else matrix.contiguous()
+            return reduce_lu(source, *lu(source))
+        if (
+            use_warp_slogdet(matrix)
+            and (warp := getattr(torch.ops.nqs_torch_simt, "warp_slogdet", None)) is not None
+        ):
             # For contiguous row-major input, factor its transpose without a copy.
-            column_major = matrix.mT if matrix.is_contiguous() else matrix
+            column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT
             logabsdet, sign = warp(column_major).unbind(-1)
             return torch.return_types.linalg_slogdet((sign, logabsdet.real))
     return torch.linalg.slogdet(matrix)

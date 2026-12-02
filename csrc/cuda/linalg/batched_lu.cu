@@ -3,10 +3,8 @@
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
-#include <cublas_v2.h>
 
 #include <math_constants.h>
 
@@ -19,25 +17,6 @@
 
 namespace nqs_torch {
 namespace {
-
-__global__ void matrix_pointers(double* data, double** pointers, int count, int stride) {
-    const auto i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < count) {
-        pointers[i] = data + i * stride;
-    }
-}
-
-int64_t matrix_order(const at::Tensor& matrix, bool allow_complex = false) {
-    TORCH_CHECK(matrix.is_cuda() && (matrix.scalar_type() == at::kDouble ||
-                                    (allow_complex && matrix.scalar_type() == at::kComplexDouble)),
-                "batched factorization expects a supported CUDA float64 or complex128 tensor");
-    TORCH_CHECK(!matrix.requires_grad() && !matrix.is_neg() && !matrix.is_conj(),
-                "batched factorization requires materialized inference storage");
-    TORCH_CHECK(matrix.dim() >= 2 && matrix.size(-1) == matrix.size(-2) &&
-                    matrix.transpose(-2, -1).is_contiguous(),
-                "batched factorization requires contiguous, column-major square matrices");
-    return matrix.size(-1);
-}
 
 template <int N, typename Input, typename Compute>
 __global__ void warp_slogdet_kernel(const Input* matrices, Compute* logs, int count) {
@@ -245,31 +224,8 @@ __global__ void complex_slogdet(const Input* input, Scalar* output, int order) {
 
 }  // namespace
 
-std::tuple<at::Tensor, at::Tensor> batched_lu_(at::Tensor matrix) {
-    const auto width = matrix_order(matrix);
-    TORCH_CHECK(0 < width && width <= 64, "batched_lu_ requires matrix order 1 through 64");
-    const auto count = matrix.numel() / (width * width);
-    TORCH_CHECK(count <= std::numeric_limits<int>::max(), "batched_lu_ batch exceeds cuBLAS limits");
-    const c10::cuda::CUDAGuard guard(matrix.device());
-    auto pivots = at::empty(matrix.sizes().slice(0, matrix.dim() - 1), matrix.options().dtype(at::kInt));
-    auto info = at::empty(matrix.sizes().slice(0, matrix.dim() - 2), matrix.options().dtype(at::kInt));
-    if (count != 0) {
-        static_assert(sizeof(double*) == sizeof(std::int64_t));
-        auto addresses = at::empty({count}, matrix.options().dtype(at::kLong));
-        auto** pointers = reinterpret_cast<double**>(addresses.data_ptr<std::int64_t>());
-        const auto stream = at::cuda::getCurrentCUDAStream();
-        matrix_pointers<<<(count + 255) / 256, 256, 0, stream>>>(
-            matrix.data_ptr<double>(), pointers, count, width * width);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        TORCH_CUDABLAS_CHECK(cublasDgetrfBatched(
-            at::cuda::getCurrentCUDABlasHandle(), width, pointers, width,
-            pivots.data_ptr<int>(), info.data_ptr<int>(), count));
-    }
-    return {pivots, info};
-}
-
 at::Tensor warp_slogdet(const at::Tensor& matrix) {
-    const auto width = matrix_order(matrix, true);
+    const auto width = matrix_order(matrix);
     const bool complex = matrix.is_complex();
     TORCH_CHECK(width >= (complex ? 1 : warp_min_order) && width <= warp_max_order,
                 "warp_slogdet requires matrix order 33 through 64 for float64 or 1 through 64 for complex128");

@@ -104,12 +104,18 @@ def slater_adjoint_chunk(device, rows, max_rows):
     return 256
 
 
+def _small_complex_warp(width, count):
+    return width <= 24 or (width <= 32 and count <= 128)
+
+
 def use_warp_slogdet_shape(device, dtype, width, count):
     """Select measured Volta factorization shapes before allocating a matrix tile."""
     if dtype == torch.complex128:
-        suitable = 1 <= width <= 64 and 256 <= count <= 2048
+        suitable = (
+            width >= 1 and 1 <= count <= (2**31 - 1) // 2 and _small_complex_warp(width, count)
+        ) or (1 <= width <= 64 and 256 <= count <= 2048)
     else:
-        suitable = dtype == torch.float64 and 33 <= width <= 64 and count >= 32
+        suitable = dtype == torch.float64 and 33 <= width <= 64 and 1 <= count <= (2**31 - 1) // 2
     return suitable and is_nvidia(device) and torch.cuda.get_device_capability(device) == (7, 0)
 
 
@@ -120,8 +126,34 @@ def use_warp_slogdet(matrix):
     width = matrix.shape[-1]
     if width == 0 or matrix.shape[-2] != width:
         return False
-    return (matrix.is_contiguous() or matrix.mT.is_contiguous()) and use_warp_slogdet_shape(
-        matrix.device, matrix.dtype, width, matrix.numel() // (width * width)
+    count = matrix.numel() // (width * width)
+    compact_copy = matrix.dtype == torch.complex128 and _small_complex_warp(width, count)
+    return (
+        matrix.layout == torch.strided
+        and (compact_copy or matrix.is_contiguous() or matrix.mT.is_contiguous())
+        and use_warp_slogdet_shape(matrix.device, matrix.dtype, width, count)
+    )
+
+
+def use_cublas_slogdet(matrix):
+    """Volta shapes where a private batched LU and a fused reduction win."""
+    if matrix.ndim < 2 or matrix.shape[-2] != matrix.shape[-1] or matrix.layout != torch.strided:
+        return False
+    n = matrix.shape[-1]
+    if not 1 <= n <= 128:
+        return False
+    count = matrix.numel() // (n * n)
+    suitable = (matrix.dtype == torch.complex128 and not _small_complex_warp(n, count)) or (
+        matrix.dtype == torch.float64 and (16 < n <= 32 or n > 64)
+    )
+    return (
+        suitable
+        and 1 <= count <= 2**31 - 1
+        and not matrix.requires_grad
+        and not matrix.is_conj()
+        and not matrix.is_neg()
+        and use_nvidia_triton(matrix.device)
+        and torch.cuda.get_device_capability(matrix.device) == (7, 0)
     )
 
 
