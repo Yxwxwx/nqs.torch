@@ -19,3 +19,9 @@ uv sync --locked --extra tensor-network
 `ProductWavefunction(tn, correlator)` 接受普通 PyTorch 模块。模型对数振幅等于各因子之和。冻结 TN 可以只训练神经网络，设置 `trainable=True` 可以联合训练。一般实振幅因子会改变 Born 分布，可使用已有的 MetropolisSampler。相位因子保留 Born 分布。有限因子不能填补 TN 的真零节点。含节点的因子在 FullSum 的节点梯度计算中必须提供真实的 `amplitude(x, log_scale=...)`。当前概率为零且参数导数非零的组态可能对精确梯度有贡献，普通 MC 只观察到非零概率的组态。
 
 局域提议需要能连接所关心的支持集。对支撑很稀疏的模型，可用合法且振幅非零的 `SamplerState.configurations` 初始化持久链。Metropolis 初始化最多重抽 32 轮，遇到不可用初态会报错。[混合 VMC 单文件示例](../examples/tensor_network_vmc.py) · [三种拓扑与精确能量](../examples/tensor_network_graphs.py)
+
+## Abelian 块与 block2 SZ
+
+symmray 的 sparse 布局保留每个块的实、虚 PyTorch 参数，并用 quimb 精确收缩选中的物理块。支持显式完整目标的 U1 和 U1×U1。对 SZ，外部块电荷取 `((N+ms2)//2, (N-ms2)//2)`。相连虚腿的电荷重数相同、方向相反。所有物理腿在最终收缩中按 `site_inds` 排列，symmray 负责交换奇宇称腿的符号。
+
+费米网络还需传 `site_basis[site][local_id]=(external_id, sign)`，分别标明外部基序和单个基矢的相位。示例采用空、α、β、α†β† 四态和 C1 轨道，在一次全局相位对齐后逐项核对 block2 系数、模长和能量，再训练乘积波函数。用 `trainable=False` 可以冻结导入的块。示例中的 block2 可独立安装，核心只接收 quimb 对象。[block2 SZ 导出与混合训练](../examples/block2_tensor_network_vmc.py)

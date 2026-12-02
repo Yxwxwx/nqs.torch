@@ -3,6 +3,7 @@
 import json
 import math
 from collections import Counter
+from copy import deepcopy
 from importlib.metadata import version
 from operator import index
 
@@ -26,6 +27,7 @@ class TensorNetworkWavefunction(nn.Module):
         tn,
         *,
         site_inds,
+        site_basis=None,
         trainable=True,
         dtype=torch.float64,
         device=None,
@@ -58,8 +60,18 @@ class TensorNetworkWavefunction(nn.Module):
                     raise ValueError(f"inconsistent bond dimension for {name!r}")
         if tuple(sizes[i] for i in inds) != space.dims:
             raise ValueError("physical dimensions do not match Space in the supplied order")
-        packed, self._skeleton = qtn.pack(tn)
-        self._tids = tuple(packed)
+        packed, skeleton = qtn.pack(tn)
+        sparse = any(isinstance(p, dict) for p in packed.values())
+        if sparse:
+            from nqs_torch._quimb._symmetry import SparseContraction
+
+            self._plan = SparseContraction(
+                tn, deepcopy(skeleton), space, inds, site_basis, optimize
+            )
+        elif site_basis is not None:
+            raise ValueError("site_basis specifies external symmray charge blocks")
+        self._sparse = sparse
+        self._sectors = []
         self._layout = []
         identities, ranges = {}, []
         self._leaves = []
@@ -100,17 +112,23 @@ class TensorNetworkWavefunction(nn.Module):
             return lid
 
         for params in packed.values():
-            if isinstance(params, dict):
-                raise TypeError("this layout requires a supported symmray sparse representation")
-            self._layout.append(register(params))
+            if sparse:
+                keys = sorted(params)
+                if not keys:
+                    raise ValueError("the sparse network contains a tensor without any blocks")
+                self._sectors.append(keys)
+                self._layout.append(tuple(register(params[k]) for k in keys))
+            else:
+                self._layout.append(register(params))
         self._complex = any(len(names) == 2 for names in self._leaves)
         self._exponent = float(tn.exponent) * math.log(10)
         if not math.isfinite(self._exponent):
             raise ValueError("the quimb network exponent must be finite")
-        self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
+        if not sparse:
+            self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
         self._fixed_bytes = sum(
             16 * getattr(self, names[0]).numel() for names in self._leaves if self._complex
-        )
+        ) + getattr(self._plan, "fixed_bytes", 0)
         # Internal bond names can be random. Their incidence and dimensions identify the graph.
         labels = {ind: i for i, ind in enumerate(dict.fromkeys((*inds, *sizes)))}
         description = dict(
@@ -129,6 +147,9 @@ class TensorNetworkWavefunction(nn.Module):
             exponent=self._exponent,
             versions={k: version(k) for k in ("quimb", "cotengra", "autoray")},
         )
+        if sparse:
+            description.update(sparse=self._plan.metadata, site_basis=self._plan.basis)
+            description["versions"]["symmray"] = version("symmray")
         self._description = json.dumps(description, sort_keys=True, allow_nan=False)
 
     @property
@@ -155,6 +176,11 @@ class TensorNetworkWavefunction(nn.Module):
             real = getattr(self, names[0])
             a = torch.complex(real, getattr(self, names[1])) if len(names) == 2 else real
             values.append(a.to(torch.complex128) if self._complex else a)
+        if self._sparse:
+            return tuple(
+                {k: values[i] for k, i in zip(keys, ids, strict=True)}
+                for keys, ids in zip(self._sectors, self._layout, strict=True)
+            )
         return tuple(values[i] for i in self._layout)
 
     def _evaluate(self, x, log_scale):

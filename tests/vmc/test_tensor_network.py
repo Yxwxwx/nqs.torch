@@ -193,3 +193,58 @@ def test_product_nodes_law_and_capability_isolation():
     phase = Field()
     phase.register_forward_hook(lambda m, args, v: 1j * v)
     torch.testing.assert_close(ProductWavefunction(m, phase)(x).real, m(x).real)
+
+
+def test_sparse_charge_blocks_and_graded_exchange():
+    qtn = pytest.importorskip("quimb.tensor")
+    sr = pytest.importorskip("symmray")
+    groups = ("U1Fermi",)
+    site = [Q(0, groups=groups), Q(1, groups=groups)]
+    space = Space([site, site], target=Q(2, groups=groups))
+    ix = sr.BlockIndex({0: 1, 1: 1}, dual=False)
+    array = sr.FermionicArray(
+        (ix, ix), charge=2, blocks={(1, 1): np.array([[2.0]])}, label=0, symmetry="U1"
+    )
+    graph = qtn.TensorNetwork([qtn.Tensor(array, inds=("b", "a"))])
+    basis = [((0, 1), (1, 1))] * 2
+    model = TensorNetworkWavefunction(space, graph, site_inds=("a", "b"), site_basis=basis)
+    x = torch.ones((2, 2), dtype=torch.long)
+    values = model.amplitude(x, log_scale=0)
+    torch.testing.assert_close(values.real, torch.tensor([-2.0, -2.0], dtype=torch.float64))
+    values.real.sum().backward()
+    assert next(model.parameters()).grad.item() == pytest.approx(-2.0)
+    wrong = Space([site, site], target=Q(1, groups=groups))
+    with pytest.raises(ValueError, match="charge"):
+        TensorNetworkWavefunction(wrong, graph, site_inds=("a", "b"), site_basis=basis)
+
+    groups = ("U1", "U1")
+    charges = [(0, 0), (1, 0), (0, 1)]
+    site = [Q(*v, groups=groups) for v in charges]
+    space = Space([site, site], target=Q(1, 1, groups=groups))
+    ix = sr.BlockIndex(
+        {v: 1 for v in charges}, dual=False, linearmap=tuple((v, 0) for v in charges)
+    )
+    a = sr.AbelianArray(
+        (ix, ix),
+        charge=(1, 1),
+        symmetry="U1U1",
+        blocks={
+            ((1, 0), (0, 1)): np.array([[0.25 + 0.5j]]),
+            ((0, 1), (1, 0)): np.array([[-0.75 + 0.2j]]),
+        },
+    )
+    graph = qtn.TensorNetwork([qtn.Tensor(a, inds=("l", "r"))])
+    m = TensorNetworkWavefunction(space, graph, site_inds=("l", "r"))
+    x = torch.tensor([[2, 1], [1, 2], [2, 1]])
+    expected = torch.tensor([-0.75 + 0.2j, 0.25 + 0.5j, -0.75 + 0.2j], dtype=torch.complex128)
+    torch.testing.assert_close(m(x).exp(), expected)
+    m.amplitude(x, log_scale=0).real.sum().backward()
+    assert sorted(p.grad.item() for name, p in m.named_parameters() if name.endswith("real")) == [
+        1.0,
+        2.0,
+    ]
+    params = dict(m.named_parameters())
+    torch.testing.assert_close(
+        torch.func.functional_call(m, {k: 2 * v for k, v in params.items()}, (x,)).exp(),
+        2 * expected,
+    )
