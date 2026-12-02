@@ -99,3 +99,21 @@ def linearize_log_wavefunction(model, x, *, memory_budget_bytes):
 def log_derivative_factors(model):
     """Describe factor dimensions before allocating the sample-space workspace."""
     return model()
+
+
+@_operation
+def conditional_log_probs(model, prefix, *, site):
+    """Normalized log Born probabilities for legal local successors at site."""
+    return model(prefix, site=site)
+
+
+@_operation
+def prepare_autoregressive(model, *, space, device, cache, memory_budget_bytes):
+    """Create an incremental decode session owned by one sample call."""
+    return model(space=space, device=device, cache=cache, memory_budget_bytes=memory_budget_bytes)
+
+
+@_operation
+def finalize_autoregressive(model, x, *, log_probability):
+    """Combine accumulated log Born probability with the absolute wavefunction phase."""
+    return model(x, log_probability=log_probability)

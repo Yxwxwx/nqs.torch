@@ -8,6 +8,7 @@ import torch
 from nqs_torch._dispatch import use_triton_validation
 
 from ._configuration import ConstrainedProposal, fermion_layout
+from ._prefix import PrefixConstraint, suffix_counts
 from ._symmetry import _LEGACY_AXES, _XOR, Q, _combine
 
 
@@ -151,15 +152,12 @@ class Space:
     @cached_property
     def _suffix(self):
         """Python integers preserve all legal tails even when global ranks overflow."""
-        suffix = [{(0,) * len(self.axes): 1}]
-        for site in reversed(self.local):
-            counts = {}
-            for q in site:
-                for tail, count in suffix[-1].items():
-                    total = self.add(q, tail)
-                    counts[total] = counts.get(total, 0) + count
-            suffix.append(counts)
-        return suffix[::-1]
+        return suffix_counts(self)
+
+    @cached_property
+    def prefix_constraint(self):
+        """Reusable legal-prefix transitions without global sector indexing."""
+        return PrefixConstraint(self)
 
     @cached_property
     def index(self):

@@ -1,7 +1,5 @@
 """Bounded enumeration, constrained random states, and multiword encoding."""
 
-from functools import cached_property
-from math import log
 from operator import index
 
 import torch
@@ -31,46 +29,23 @@ class ConstrainedProposal:
         self.space = space
         self._tables = {}
 
-    @cached_property
-    def _levels(self):
-        space = self.space
-        if space.target not in space._suffix[0]:
-            raise ValueError("selected charge sector is empty")
-        levels = []
-        remaining = [space.target]
-        for site, suffix in zip(space.local, space._suffix[1:], strict=True):
-            transition_rows, choice_rows, log_probabilities = [], [], []
-            destinations = {}
-            for rest in remaining:
-                next_ids = []
-                for q in site:
-                    tail = space.add(rest, q, sign=-1)
-                    next_ids.append(
-                        destinations.setdefault(tail, len(destinations)) if tail in suffix else -1
-                    )
-                choices = [i for i, tail in enumerate(next_ids) if tail >= 0]
-                log_probabilities.append(-log(len(choices)))
-                transition_rows.append(next_ids)
-                choice_rows.append(choices + [0] * (len(site) - len(choices)))
-            levels.append((transition_rows, choice_rows, log_probabilities))
-            remaining = tuple(destinations)
-        return levels
-
     def _on(self, device):
         if device not in self._tables:
-            self._tables[device] = [
-                (
-                    torch.tensor(transitions, device=device, dtype=torch.int64),
-                    torch.tensor(choices, device=device, dtype=torch.int64),
-                    torch.tensor(probabilities, device=device, dtype=torch.float64),
-                    torch.tensor(
-                        [sum(t >= 0 for t in row) for row in transitions],
-                        device=device,
-                        dtype=torch.int64,
-                    ),
+            levels = []
+            for table in self.space.prefix_constraint.tables("cpu"):
+                valid = table >= 0
+                count = valid.sum(1)
+                # Stable partition preserves the old viable-ID order and RNG replay.
+                choices = (~valid).long().argsort(dim=1, stable=True)
+                levels.append(
+                    (
+                        table.to(device),
+                        choices.to(device),
+                        -count.to(torch.float64).log().to(device),
+                        count.to(device),
+                    )
                 )
-                for transitions, choices, probabilities in self._levels
-            ]
+            self._tables[device] = levels
         return self._tables[device]
 
     def sample(self, size, *, generator):
