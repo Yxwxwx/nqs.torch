@@ -110,7 +110,13 @@ class VMC:
 
                 def summarize():
                     return energy_statistics(
-                        samples, estimate.values, estimate.weights, estimate.mean, parallel=parallel
+                        estimate.samples,
+                        estimate.values,
+                        estimate.weights,
+                        estimate.mean,
+                        parallel=parallel,
+                        m2_real=estimate.m2_real,
+                        m2_abs=estimate.m2_abs,
                     )
 
                 statistics = stage("statistics", summarize)

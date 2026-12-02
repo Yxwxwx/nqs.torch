@@ -8,6 +8,8 @@ import torch
 from nqs_torch.local_energy import local_energy
 from nqs_torch.wavefunction import inference_chunk_size
 
+from ._observations import Observations, observe_counts
+
 
 @dataclass(frozen=True)
 class LocalEnergyEstimator:
@@ -45,3 +47,9 @@ class LocalEnergyEstimator:
             generator=generator,
         )
         return result if inverse is None else result[inverse]
+
+    def estimate_batch(self, H, model, samples, *, generator, chunk_size):
+        """Compute means and within-row moments for independent repeated draws."""
+        if self.method == "exact" or self.threshold == 0:
+            return Observations(self(H, model, samples.configurations, generator=generator))
+        return observe_counts(self, H, model, samples, generator, min(chunk_size, self.chunk_size))

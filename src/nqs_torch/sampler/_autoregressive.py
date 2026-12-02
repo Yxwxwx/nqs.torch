@@ -1,4 +1,4 @@
-"""Independent Born draws from a wavefunction's normalized conditional probabilities."""
+"""Independent Born draws and their exact multinomial prefix tree."""
 
 from operator import index
 
@@ -11,33 +11,77 @@ from nqs_torch.wavefunction import conditional_log_probs, finalize_autoregressiv
 from ._state import SampleBatch
 
 
+def _multinomial_counts(logs, counts, generator):
+    """Conditional binomials use FP64 trials (exact integers through 2**53)."""
+    p = logs.exp()
+    mass = p.flip((1,)).cumsum(1).flip((1,))
+    result = torch.empty(p.shape, dtype=torch.int64, device=p.device)
+    remaining = counts
+    for i in range(p.shape[1] - 1):
+        ratio = p[:, i] / torch.where(mass[:, i] > 0, mass[:, i], 1.0)
+        draw = torch.binomial(remaining.double(), ratio, generator=generator).long()
+        result[:, i] = draw
+        remaining = remaining - draw
+    result[:, -1] = remaining
+    return result
+
+
 class AutoregressiveSampler:
-    """Rank-local sampling in the space's declared site order with an explicit RNG."""
+    """Rank-local IID draws or unique leaves with positive occurrence counts."""
 
     def __init__(
         self,
         space,
         *,
         method="iid",
+        traversal="auto",
         chunk_size=2048,
         memory_budget_bytes=2 << 30,
         execution="auto",
         validate=False,
     ):
         validate_execution(execution)
-        if method != "iid":
-            raise ValueError("expected sampling method iid")
-        self.space, self.method = space, method
+        if method not in ("iid", "tree") or traversal not in ("bfs", "dfs", "auto"):
+            raise ValueError("expected iid/tree sampling and auto/bfs/dfs traversal")
+        if method == "iid" and traversal != "auto":
+            raise ValueError("traversal applies only to tree sampling")
+        self.space, self.method, self.traversal = space, method, traversal
         self.chunk_size, self.memory_budget_bytes = map(index, (chunk_size, memory_budget_bytes))
         if min(self.chunk_size, self.memory_budget_bytes) < 1:
             raise ValueError("chunk size and workspace budget must be positive")
         self.execution, self.validate = execution, validate
+        self.diagnostics = {}
+
+    def _conditional(self, condition, prefix, site):
+        values = condition(prefix, site=site)
+        if (
+            not isinstance(values, torch.Tensor)
+            or values.shape != (len(prefix), self.space.dims[site])
+            or values.dtype != torch.float64
+            or values.device != prefix.device
+        ):
+            raise ValueError(
+                "conditional_log_probs must return FP64 [batch, local_dim] on the input device"
+            )
+        if self.validate:
+            node = self.space.prefix_constraint.initial(len(prefix), device=prefix.device)
+            for j in range(site):
+                node = self.space.prefix_constraint.advance(node, site=j, values=prefix[:, j])
+            legal = self.space.prefix_constraint.allowed(node, site=site)
+            if (
+                not (values.logsumexp(-1).abs() < 1e-11).all()
+                or not values[~legal].isneginf().all()
+            ):
+                raise ValueError("invalid normalization or nonzero forbidden probability")
+        return values
 
     @torch.no_grad()
     def sample(self, model, *, n_samples, generator, state=None):
         n_samples = index(n_samples)
-        if state is not None or n_samples < 0:
-            raise ValueError("AR sampling needs nonnegative n_samples and no persistent state")
+        if state is not None or not 0 <= n_samples <= torch.iinfo(torch.int64).max:
+            raise ValueError(
+                "AR sampling needs nonnegative int64 n_samples and no persistent state"
+            )
         if getattr(model, "space", self.space) is not self.space:
             raise ValueError("model and sampler must have the same space")
         device = generator.device
@@ -45,55 +89,115 @@ class AutoregressiveSampler:
             t.device != device for t in (*model.parameters(), *model.buffers())
         ):
             raise ValueError("model and sampler generator must use the same device")
-        conditional = conditional_log_probs.resolve(model)
-        if conditional is None:
+        condition = conditional_log_probs.resolve(model)
+        if condition is None:
             raise TypeError("AR sampling requires conditional_log_probs")
         length = len(self.space.dims)
+        self.diagnostics = dict(
+            n_samples_local=n_samples, n_prefix_evaluations=0, max_frontier=0, tree_peak_bytes=0
+        )
         if not n_samples:
-            return SampleBatch(torch.empty((0, length), device=device, dtype=torch.int64)), None
-        finish = finalize_autoregressive.resolve(model)
+            x = torch.empty((0, length), device=device, dtype=torch.int64)
+            return SampleBatch(x, counts=x[:, 0] if self.method == "tree" else None), None
+        finalize = finalize_autoregressive.resolve(model)
+
+        def finish(x, logp):
+            value = None if finalize is None else finalize(x, log_probability=logp)
+            logs = check_wavefunction_values(model(x) if value is None else value, x)
+            if self.validate and (
+                not torch.allclose(2 * logs.real, logp, atol=1e-11, rtol=1e-10)
+                or not torch.allclose(logs, model(x), atol=1e-11, rtol=1e-10)
+            ):
+                raise ValueError("conditional probabilities or phases disagree with model forward")
+            return logs
+
+        sample = self._tree if self.method == "tree" else self._iid
+        return sample(condition, finish, n_samples, generator), None
+
+    def _iid(self, condition, finish, n_samples, generator):
+        length = len(self.space.dims)
         row_bytes = 8 * length + 16
         space_left = self.memory_budget_bytes - n_samples * row_bytes
-        chunk = min(self.chunk_size, space_left // (row_bytes + 48 * max(self.space.dims)))
+        chunk = min(self.chunk_size, space_left // (row_bytes + 64 * max(self.space.dims)))
         if chunk < 1:
             raise MemoryError("IID output and conditional workspace exceed sampling budget")
-        x = torch.empty((n_samples, length), device=device, dtype=torch.int64)
+        x = torch.empty((n_samples, length), device=generator.device, dtype=torch.int64)
         logs = None
         for start in range(0, n_samples, chunk):
             batch = x[start : start + chunk]
-            logp = torch.zeros(len(batch), device=device, dtype=torch.float64)
-            for site, dim in enumerate(self.space.dims):
-                prefix = batch[:, :site]
-                values = conditional(prefix, site=site)
-                if (
-                    values is None
-                    or values.shape != (len(batch), dim)
-                    or values.dtype != torch.float64
-                    or values.device != device
-                ):
-                    raise ValueError(
-                        "conditional_log_probs must return FP64 [batch, local_dim] on the input device"
-                    )
-                if self.validate:
-                    node = self.space.prefix_constraint.initial(len(batch), device=device)
-                    for j in range(site):
-                        node = self.space.prefix_constraint.advance(
-                            node, site=j, values=batch[:, j]
-                        )
-                    legal = self.space.prefix_constraint.allowed(node, site=site)
-                    if (
-                        not torch.allclose(values.logsumexp(-1), torch.zeros_like(logp), atol=1e-11)
-                        or not values[~legal].isneginf().all()
-                    ):
-                        raise ValueError("invalid normalization or nonzero forbidden probability")
+            logp = torch.zeros(len(batch), device=x.device, dtype=torch.float64)
+            for site in range(length):
+                values = self._conditional(condition, batch[:, :site], site)
                 choice = torch.multinomial(values.exp(), 1, generator=generator)
                 batch[:, site] = choice[:, 0]
                 logp += values.gather(1, choice)[:, 0]
-            value = None if finish is None else finish(batch, log_probability=logp)
-            if value is None:
-                value = model(batch)
-            value = check_wavefunction_values(value, batch)
+            value = finish(batch, logp)
             if logs is None:
                 logs = value.new_empty(n_samples)
             logs[start : start + len(batch)] = value
-        return SampleBatch(x, log_psi=logs), None
+        self.diagnostics.update(
+            n_prefix_evaluations=n_samples * length, max_frontier=min(n_samples, chunk)
+        )
+        return SampleBatch(x, log_psi=logs)
+
+    def _tree(self, condition, finish, n_samples, generator):
+        if n_samples > 2**53:
+            raise ValueError("a tree's FP64 binomial trial count must be at most 2**53")
+        device = generator.device
+        root = torch.empty((1, 0), dtype=torch.int64, device=device)
+        pending = [
+            (root, root.new_tensor([n_samples]), torch.zeros(1, device=device, dtype=torch.float64))
+        ]
+        leaves, multiplicities, amplitudes = [], [], []
+        pending_bytes = 16
+        output_bytes = 0
+        length = len(self.space.dims)
+        diagnostics = self.diagnostics
+        while pending:
+            prefix, count, logp = pending.pop()
+            size, site = prefix.shape
+            parent_bytes = size * (8 * site + 16)
+            pending_bytes -= parent_bytes
+            dim = self.space.dims[site]
+            # Reserve both leaf lists and the final concatenation. Each live parent
+            # can produce at most dim children; budget before drawing or gathering them.
+            per_row = dim * (8 * (site + 1) + 128) + 64
+            retained = pending_bytes + parent_bytes + 2 * output_bytes
+            capacity = min(self.chunk_size, (self.memory_budget_bytes - retained) // per_row)
+            if capacity < 1:
+                raise MemoryError("tree frontier, leaves and workspace exceed sampling budget")
+            if site == 1 and self.traversal == "dfs":
+                capacity = 1
+            if size > capacity:
+                # Own the deferred storage; a small tensor view must not retain a wide frontier.
+                pending.append(
+                    (prefix[capacity:].clone(), count[capacity:].clone(), logp[capacity:].clone())
+                )
+                pending_bytes += (size - capacity) * (8 * site + 16)
+                prefix, count, logp = prefix[:capacity], count[:capacity], logp[:capacity]
+            peak = retained + len(prefix) * per_row
+            diagnostics["tree_peak_bytes"] = max(diagnostics["tree_peak_bytes"], peak)
+            diagnostics["max_frontier"] = max(diagnostics["max_frontier"], size)
+            diagnostics["n_prefix_evaluations"] += len(prefix)
+            logs = self._conditional(condition, prefix, site)
+            counts = _multinomial_counts(logs, count, generator)
+            parent, token = (counts > 0).nonzero(as_tuple=True)
+            child = torch.cat((prefix[parent], token[:, None]), dim=1)
+            child_count = counts[parent, token]
+            child_logp = logp[parent] + logs[parent, token]
+            if site + 1 == length:
+                leaf_bytes = len(child) * (8 * length + 24)
+                if 2 * (output_bytes + leaf_bytes) + pending_bytes > self.memory_budget_bytes:
+                    raise MemoryError("unique leaf output exceeds sampling budget")
+                leaves.append(child)
+                multiplicities.append(child_count)
+                amplitudes.append(finish(child, child_logp))
+                output_bytes += leaf_bytes
+            else:
+                pending.append((child, child_count, child_logp))
+                pending_bytes += len(child) * (8 * (site + 1) + 16)
+
+        def join(parts):
+            return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+        return SampleBatch(join(leaves), counts=join(multiplicities), log_psi=join(amplitudes))

@@ -44,6 +44,8 @@ class SampleBatch:
                 or x.device != values.device
             ):
                 raise ValueError(f"{name} must have shape [B] on the configuration device")
+        if self.counts is not None and (self.chain_ids is not None or self.time_ids is not None):
+            raise ValueError("counts cannot replace ordered chain observations")
         if self.weights is not None and not self.weights.is_floating_point():
             raise TypeError("sample weights must be real floating point")
         for name in ("counts", "chain_ids", "time_ids"):

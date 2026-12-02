@@ -9,6 +9,7 @@ import torch
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.estimator._observations import Observations, observe_counts
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.sampler import SampleBatch
 
@@ -22,6 +23,9 @@ class MonteCarloEstimate:
     weights: torch.Tensor
     mean: torch.Tensor
     _centered: torch.Tensor | None = None
+
+    m2_real: torch.Tensor | None = None
+    m2_abs: torch.Tensor | None = None
 
     @property
     def centered_values(self):
@@ -94,7 +98,22 @@ class MCState:
             estimator = LocalEnergyEstimator(chunk_size=self.chunk_size)
         if samples is None:
             samples = self.sample()
-        values = estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
+        weights = samples.normalized_weights(self.parallel)
+        if samples.counts is None:
+            obs = Observations(
+                estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
+            )
+        else:
+            batch_estimator = getattr(estimator, "estimate_batch", None)
+            if batch_estimator is not None:
+                obs = batch_estimator(
+                    H, self.model, samples, generator=self.estimator_rng, chunk_size=self.chunk_size
+                )
+            else:
+                obs = observe_counts(
+                    estimator, H, self.model, samples, self.estimator_rng, self.chunk_size
+                )
+        values = obs.values
         if (
             values.shape != (len(samples.configurations),)
             or values.device != samples.configurations.device
@@ -110,12 +129,13 @@ class MCState:
         checks = self.parallel.max_(torch.cat((anchor, (~torch.isfinite(values)).any()[None])))
         if checks[2]:
             raise ValueError("estimator returned nonfinite sample values")
-        weights = samples.normalized_weights(self.parallel)
         # Remove a common offset before the reduction so a constant observable has zero force.
         anchor = torch.complex(checks[0], checks[1])
         offsets = values - anchor
         shift = self.parallel.sum_((weights * offsets).sum())
-        return MonteCarloEstimate(samples, values, weights, anchor + shift, offsets - shift)
+        return MonteCarloEstimate(
+            samples, values, weights, anchor + shift, offsets - shift, obs.m2_real, obs.m2_abs
+        )
 
     def expect(self, H, *, estimator=None):
         """Return the sample-weighted global expectation."""

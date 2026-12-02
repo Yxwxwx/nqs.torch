@@ -152,3 +152,98 @@ def test_fullsum_force_matches_dense_rayleigh_finite_differences():
                 (plus - minus) / (2 * eps), (grad * direction).sum(), rtol=1e-5, atol=1e-7
             )
         param.copy_(initial)
+
+
+def test_tree_multinomial_law_budget_and_replay():
+    model = Autoregressive(spin_space(2), Table(2))
+    x = model.space.index.unrank(torch.arange(4))
+    p = (2 * model(x).real.detach()).exp()
+    n = 256
+    rows = []
+    for seed in range(1870, 2126):
+        sampler = AutoregressiveSampler(
+            model.space, method="tree", traversal=("dfs" if seed % 2 else "bfs")
+        )
+        batch, _ = sampler.sample(model, n_samples=n, generator=torch.Generator().manual_seed(seed))
+        assert int(batch.counts.sum()) == n and (batch.counts > 0).all()
+        ranks = model.space.index.rank(batch.configurations)
+        assert ranks.unique().numel() == len(ranks)
+        rows.append(torch.zeros(4, dtype=torch.float64).scatter_(0, ranks, batch.counts.double()))
+    frequency = torch.stack(rows)
+    cov = n * (torch.diag(p) - p[:, None] * p)
+    assert ((frequency.mean(0) - n * p).abs() < 6 * (cov.diag() / len(rows)).sqrt()).all()
+    se = ((cov.diag()[:, None] * cov.diag() + cov.square()) / (len(rows) - 1)).sqrt()
+    assert ((frequency.T.cov() - cov).abs() < 6 * se).all()
+    model = Autoregressive(spin_space(131), Table(2))
+    with torch.no_grad():
+        model.amplitude_model.logits[:, 1] = -torch.inf
+    sampler = AutoregressiveSampler(
+        model.space, method="tree", chunk_size=1, memory_budget_bytes=32000
+    )
+    rng = torch.Generator().manual_seed(99)
+    got, _ = sampler.sample(model, n_samples=2**40, generator=rng)
+    assert got.configurations.shape == (1, 131) and not got.configurations.any()
+    assert got.counts.tolist() == [2**40]
+    with pytest.raises(ValueError, match="binomial"):
+        sampler.sample(model, n_samples=2**53 + 1, generator=rng)
+    with pytest.raises(MemoryError):
+        AutoregressiveSampler(model.space, method="tree", memory_budget_bytes=400).sample(
+            model, n_samples=1, generator=rng
+        )
+
+
+def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
+    from nqs_torch.sampler import SampleBatch
+    from nqs_torch.stats import energy_statistics
+    from nqs_torch.vqs import MCState
+    from nqs_torch.estimator import LocalEnergyEstimator
+
+    h = transverse_field(3)
+    model = Autoregressive(h.space, Table(2), Phase())
+    state = MCState(model, AutoregressiveSampler(h.space), chunk_size=3)
+    x = h.index.unrank(torch.tensor([2, 5, 7, 1]))
+    counts = torch.tensor([8, 2, 4, 0])
+    weights = torch.tensor([1.0, 0.5, 2.0, 0.25], dtype=torch.float64)
+
+    class Stream:
+        def __init__(self):
+            self.offset = 0
+
+        def __call__(self, h, m, x, *, generator):
+            j = torch.arange(self.offset, self.offset + len(x), dtype=torch.float64)
+            self.offset += len(x)
+            return torch.complex(1e4 + j.sin() + x[:, 0], j.cos() * 2)
+
+    def compare(counted, flat, est):
+        a = state.estimate(h, samples=counted, estimator=est())
+        b = state.estimate(h, samples=flat, estimator=est())
+        torch.testing.assert_close(a.mean, b.mean)
+        torch.testing.assert_close(
+            state.expectation_gradient(a)[1], state.expectation_gradient(b)[1]
+        )
+
+        def stats(o):
+            return energy_statistics(
+                o.samples, o.values, o.weights, o.mean, m2_real=o.m2_real, m2_abs=o.m2_abs
+            )
+
+        sa, sb = stats(a), stats(b)
+        for k in (
+            "observation_variance",
+            "standard_error",
+            "effective_samples",
+            "autocorrelation_time",
+        ):
+            assert getattr(sa, k) == pytest.approx(getattr(sb, k), abs=1e-10)
+        return sa
+
+    for weight in (None, weights):
+        counted = SampleBatch(x, weights=weight, counts=counts)
+        flat = SampleBatch(
+            x.repeat_interleave(counts, 0),
+            weights=None if weight is None else weight.repeat_interleave(counts),
+        )
+        for est in (Stream, LocalEnergyEstimator):
+            sa = compare(counted, flat, est)
+            if weight is None:
+                assert sa.effective_samples == pytest.approx(14) and sa.autocorrelation_time == 1
