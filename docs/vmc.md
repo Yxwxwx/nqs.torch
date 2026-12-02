@@ -121,3 +121,5 @@ torchrun --standalone --nproc-per-node=4 examples/hydrogen_chain_vmc.py \
 ### 独立自回归抽样
 
 `AutoregressiveSampler` 可返回逐次独立抽样，也可返回每个唯一组态的出现次数。相同的 `MCState`、优化器、四卡样本分配与 HDF5 检查点适用于这两种表示。[自回归 VMC](autoregressive.md)
+
+变分态同样可以持有可训练 quimb 张量、冻结的外部 MPS 或它们与神经网络的乘积。[TN × NQS 单文件训练示例](../examples/tensor_network_vmc.py)

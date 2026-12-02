@@ -128,6 +128,26 @@ def test_selected_dense_graphs_and_scaling():
         torch.tensor([0.0, -2.0], dtype=torch.complex128),
     )
 
+    from nqs_torch.wavefunction import prepare_neighbors
+
+    chain = qtn.MPS_rand_state(20, 5, seed=271, dtype="complex128")
+    m = TensorNetworkWavefunction(spin_space(*([2] * 20)), chain, site_inds=chain.site_inds)
+    centers = torch.randint(2, (8, 20), generator=torch.Generator().manual_seed(15))
+    parent = torch.tensor([3, 0, 3, 5, 1, 1])
+    y = centers[parent].clone()
+    y[1:, 2] ^= 1
+    y[3, 16] ^= 1
+    y[5, 3] ^= 1
+    with torch.no_grad():
+        prepared = prepare_neighbors(m, centers, n_neighbors=len(centers) * 20)
+        torch.testing.assert_close(prepared.logpsi.exp(), m(centers).exp())
+        torch.testing.assert_close(
+            prepared.evaluate(parent, y).exp(), m(y).exp(), rtol=1e-10, atol=1e-12
+        )
+        assert prepared.evaluate(parent[:0], y[:0]).numel() == 0
+        with m.register_forward_hook(lambda module, args, value: value + 0.5):
+            assert prepare_neighbors(m, centers, n_neighbors=len(centers) * 20) is None
+
 
 def test_node_amplitude_and_dense_transforms():
     qtn = pytest.importorskip("quimb.tensor")
@@ -336,3 +356,72 @@ def test_mps_session_lifetime_and_workspace():
         next(model.parameters()).zero_()
     with pytest.raises(ValueError, match="zero or nonfinite"):
         sample(2)
+
+
+def test_mps_metric_solvers_and_checkpoint_trajectory(tmp_path):
+    from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+    from nqs_torch.distributed import SampleParallel
+    from nqs_torch.driver import VMC
+    from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+    from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
+    from nqs_torch.sampler import AutoregressiveSampler, SampleBatch
+    from nqs_torch.vqs import MCState
+    from nqs_torch.vqs._mc_state import MonteCarloEstimate
+
+    qtn = pytest.importorskip("quimb.tensor")
+    h = spin_h(2)
+    a = np.array([[0.2 - 0.4j, 0.8 + 0.1j], [-0.3 + 0.4j, 1.2 - 0.3j]])
+    b = np.array([[0.7 + 0.2j, -0.6 - 0.2j], [0.8 - 0.2j, 0.6 + 0.3j]])
+
+    def build():
+        g = qtn.MatrixProductState([a.copy(), b.copy()], shape="lrp")
+        m = TensorNetworkWavefunction(h.space, g, site_inds=g.site_inds)
+        state = MCState(
+            m, AutoregressiveSampler(h.space, method="tree", validate=True), n_samples=71, seed=541
+        )
+        return VMC(h, state=state, optimizer=torch.optim.Adam(m.parameters(), lr=0.008))
+
+    vmc = build()
+    m = vmc.state.model
+    x = h.space.index.unrank(torch.arange(4))
+    rows = []
+    for i, j in x.tolist():
+        psi = a[:, i] @ b[:, j]
+        da, db = np.zeros_like(a), np.zeros_like(b)
+        da[:, i], db[:, j] = b[:, j] / psi, a[:, i] / psi
+        rows.append(np.concatenate([v.ravel() for v in (da, 1j * da, db, 1j * db)]))
+    jac = torch.from_numpy(np.stack(rows))
+    derivatives = LogDerivatives(m, x, chunk_size=3)
+    torch.testing.assert_close(derivatives.jacobian(), jac)
+    v = torch.arange(jac.shape[1], dtype=torch.float64) / 9
+    values = torch.tensor([0.3 + 0.5j, -1.1j, 0.4 - 1j, 1 + 0.1j], dtype=torch.complex128)
+    torch.testing.assert_close(derivatives.jvp(v), jac @ v.to(jac.dtype))
+    torch.testing.assert_close(flatten(derivatives.adjoint(values)), (jac.mH @ values).real)
+    w = torch.tensor([0.13, 0.23, 0.25, 0.39], dtype=torch.float64)
+    centered = jac - w.to(jac.dtype) @ jac
+    metric = ((centered.mH * w) @ centered).real + 0.19 * torch.eye(len(v), dtype=v.dtype)
+    mean = w.to(jac.dtype) @ values
+    force = 2 * (centered.mH @ (w * (values - mean))).real
+    ref = torch.linalg.solve(metric, force)
+    est = MonteCarloEstimate(SampleBatch(x), values, w, mean)
+    for solver in (SR(0.19), MinSR(0.19), MatrixFreeSR(0.19, tolerance=1e-10)):
+        result = solver.direction(
+            m,
+            est,
+            force.split([p.numel() for p in m.parameters()]),
+            parallel=SampleParallel(),
+            chunk_size=3,
+        )
+        torch.testing.assert_close(result.direction, ref, atol=1e-9, rtol=1e-9)
+        assert (metric @ result.direction - force).norm() / force.norm() < 1e-9
+
+    vmc.step()
+    save_checkpoint(vmc, tmp_path, fingerprint="mps-charge-test")
+    expected = vmc.step()
+    resumed = build()
+    load_checkpoint(resumed, tmp_path, fingerprint="mps-charge-test")
+    observed = resumed.step()
+    assert (observed.energy, observed.iteration) == (expected.energy, expected.iteration)
+    for p, q in zip(m.parameters(), resumed.state.model.parameters(), strict=True):
+        torch.testing.assert_close(p, q, atol=0, rtol=0)
+    assert torch.equal(vmc.state.sampler_rng.get_state(), resumed.state.sampler_rng.get_state())

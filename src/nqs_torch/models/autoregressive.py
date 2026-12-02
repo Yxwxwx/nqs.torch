@@ -5,17 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
-
-
-def _require(condition, message):
-    # Derivative transforms receive validated physical rows. Tensor-dependent control
-    # flow is unsupported inside vmap; normal CUDA evaluation enqueues the check.
-    if not torch._C._are_functorch_transforms_active():
-        if condition.device.type == "cpu" and not torch.compiler.is_compiling():
-            if not condition:
-                raise ValueError(message)
-        else:
-            torch._assert_async(condition, message)
+from nqs_torch._wavefunction import _require
 
 
 def _normalized(logits, allowed):

@@ -12,8 +12,9 @@ import torch
 from torch import nn
 
 from nqs_torch._quimb._contraction import DenseContraction, polar, scaled_amplitude
+from nqs_torch._wavefunction import _require
 
-from .autoregressive import _require
+from ._ops._neighbors import has_plain_forward
 
 
 class TensorNetworkWavefunction(nn.Module):
@@ -125,9 +126,8 @@ class TensorNetworkWavefunction(nn.Module):
         if not math.isfinite(self._exponent):
             raise ValueError("the quimb network exponent must be finite")
         if not sparse:
-            from nqs_torch._quimb._sampling import mps_axes
+            from nqs_torch._quimb._mps import MPSContraction, mps_axes
 
-            self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
             self._mps_axes = mps_axes(tensors, inds)
             if self._mps_axes is not None:
                 self._mps_shapes = []
@@ -141,6 +141,18 @@ class TensorNetworkWavefunction(nn.Module):
                 self.conditional_log_probs = self._conditional
                 self.prepare_autoregressive = self._prepare
                 self.log_born_normalizer = self._normalizer
+                self.prepare_neighbors = self._neighbors
+            # Tiny chains spend more time in GEMM setup and differentiation than
+            # moving physical slices. Keep cotengra's tensor plan in that regime.
+            if (
+                self._mps_axes is not None
+                and len(inds) * max(max(shape[1:]) for shape in self._mps_shapes) ** 2 >= 128
+            ):
+                self._plan = MPSContraction(
+                    self._mps_axes, self._mps_shapes, 16 if self._complex else 8
+                )
+            else:
+                self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
         self._fixed_bytes = sum(
             16 * getattr(self, names[0]).numel() for names in self._leaves if self._complex
         ) + getattr(self._plan, "fixed_bytes", 0)
@@ -241,6 +253,17 @@ class TensorNetworkWavefunction(nn.Module):
                 else scaled_amplitude(value, scale, shift).to(torch.complex128)
             )
         return output[0] if len(output) == 1 else torch.cat(output)
+
+    def _neighbors(self, x, *, n_neighbors):
+        from nqs_torch._quimb._neighbors import prepare
+
+        if type(self) is not TensorNetworkWavefunction or not has_plain_forward(self):
+            return None
+        # Grouping intervals pays off when the ordinary neighbor batch would
+        # contract enough site tensors per center to amortize the two sweeps.
+        if len(self._sites) * n_neighbors < 256 * len(x):
+            return None
+        return prepare(self, x, n_neighbors=n_neighbors)
 
     @torch.no_grad()
     def _prepare(self, *, space, device, cache, memory_budget_bytes):

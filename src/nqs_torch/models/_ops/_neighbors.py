@@ -6,18 +6,25 @@ from torch.nn.modules import module as nn_module
 from ._occupation import occupation_bits
 
 
+def has_plain_forward(model):
+    """Prepared amplitudes are valid only for the original unhooked forward."""
+    return (
+        not nn_module._global_forward_hooks
+        and not nn_module._global_forward_pre_hooks
+        and not model._forward_hooks
+        and not model._forward_pre_hooks
+        and model._compiled_call_impl is None
+        and "forward" not in vars(model)
+    )
+
+
 def supports_cpu_neighbors(model, x, parameter, *, minimum_neighbors, n_neighbors):
     """Keep modified forward methods and their hooks on the ordinary path."""
     return (
         x.device.type == "cpu"
         and parameter.dtype == torch.float64
         and n_neighbors >= minimum_neighbors
-        and not nn_module._global_forward_hooks
-        and not nn_module._global_forward_pre_hooks
-        and not model._forward_hooks
-        and not model._forward_pre_hooks
-        and model._compiled_call_impl is None
-        and "forward" not in vars(model)
+        and has_plain_forward(model)
     )
 
 

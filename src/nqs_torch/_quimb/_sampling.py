@@ -2,49 +2,11 @@
 
 import torch
 
+from nqs_torch._wavefunction import _require
 from nqs_torch.hilbert import PrefixConstraint
-from nqs_torch.models.autoregressive import _require
 
 from ._contraction import rescale
-
-
-def mps_axes(tensors, physical):
-    """Find a chain in the declared physical order, including a single physical vector."""
-    if len(tensors) != len(physical):
-        return None
-    owners = {p: j for j, t in enumerate(tensors) for p in t.inds if p in physical}
-    order = [owners[p] for p in physical]
-    if len(set(order)) != len(order):
-        return None
-    labels = [tensors[j].inds for j in order]
-    bonds = []
-    for a, b in zip(labels, labels[1:]):
-        common = set(a) & set(b)
-        if len(common) != 1:
-            return None
-        bonds.append(common.pop())
-    if len(set(bonds)) != len(bonds):
-        return None
-    result = []
-    for i, (ix, p) in enumerate(zip(labels, physical, strict=True)):
-        expected = (p, *bonds[max(0, i - 1) : i + 1])
-        if len(expected) != len(ix) or set(expected) != set(ix):
-            return None
-        result.append((order[i], tuple(ix.index(name) for name in expected)))
-    return tuple(result)
-
-
-def site_matrices(arrays, axes):
-    """Expose views in [physical, left, right] order without changing tensor gauges."""
-    result = []
-    for i, (tid, order) in enumerate(axes):
-        a = arrays[tid].permute(order)
-        if i == 0:
-            a = a.unsqueeze(1)
-        if i == len(axes) - 1:
-            a = a.unsqueeze(-1)
-        result.append(a)
-    return result
+from ._mps import site_matrices
 
 
 class MPSSession:
@@ -153,8 +115,10 @@ class MPSSession:
             raise ValueError("expected same-device int64 prefix with width equal to site")
         if not len(prefix):
             return self.log_normalizer.new_empty((0, self._dims[site])), cache
-        if len(prefix) * self.workspace(site) + self.fixed_bytes > self.memory_budget_bytes:
+        work = len(prefix) * self.workspace(site) + self.fixed_bytes
+        if work > self.memory_budget_bytes:
             raise MemoryError("MPS prefix contraction exceeds sampling workspace")
+        self.peak_bytes = max(self.peak_bytes, work)
         if cache is None:
             left = self.matrices[0][0].new_ones((len(prefix), 1))
             node = prefix.new_zeros(len(prefix))

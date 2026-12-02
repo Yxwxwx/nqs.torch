@@ -476,3 +476,45 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
         replay.state.sampler.memory_budget_bytes = 1
     with pytest.raises(RuntimeError, match="rank-local"):
         replay.state.sample()
+
+
+def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
+    qtn = pytest.importorskip("quimb.tensor")
+    from nqs_torch.models import TensorNetworkWavefunction
+    from nqs_torch.sampler import AutoregressiveSampler
+
+    from .test_tensor_network import spin_h
+
+    parallel, device = workers
+    h = spin_h(3)
+
+    def make():
+        g = qtn.MPS_rand_state(3, 2, dtype="complex128", seed=27)
+        m = TensorNetworkWavefunction(h.space, g, site_inds=g.site_inds, device=device)
+        s = AutoregressiveSampler(h.space, method="tree", validate=True)
+        state = MCState(m, s, n_samples=2, seed=73, parallel=parallel)
+        return VMC(h, state=state, optimizer=torch.optim.SGD(m.parameters(), lr=0.002))
+
+    vmc = make()
+    state = vmc.state
+    x = torch.tensor([[1, 0, 0], [0, 1, 0], [1, 0, 0], [1, 1, 1], [0, 0, 0]], device=device)
+    offset, count = parallel.partition(len(x))
+    single = MCState(state.model, None)
+    want = single.expectation_gradient(single.estimate(h, samples=SampleBatch(x)))
+    got = state.expectation_gradient(
+        state.estimate(h, samples=SampleBatch(x[offset : offset + count]))
+    )
+    torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-12)
+    assert vmc.step().statistics.effective_samples == pytest.approx(2)
+    path = parallel.broadcast_object(str(tmp_path / "mps.chk") if parallel.rank == 0 else None)
+    save_checkpoint(vmc, path, fingerprint="distributed-mps")
+    state.n_samples = 23
+    expected = vmc.step()
+    resumed = make()
+    load_checkpoint(resumed, path, fingerprint="distributed-mps")
+    resumed.state.n_samples = 23
+    actual = resumed.step()
+    assert actual.energy == expected.energy and actual.sampling["n_samples_global"] == 23
+    assert torch.equal(state.sampler_rng.get_state(), resumed.state.sampler_rng.get_state())
+    for p, q in zip(state.model.parameters(), resumed.state.model.parameters(), strict=True):
+        torch.testing.assert_close(p, q, atol=0, rtol=0)

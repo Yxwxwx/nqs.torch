@@ -3,6 +3,17 @@
 import torch
 
 
+def _require(condition, message):
+    # Derivative transforms receive validated physical rows. Tensor-dependent control
+    # flow is unsupported inside vmap; normal CUDA evaluation enqueues the check.
+    if not torch._C._are_functorch_transforms_active():
+        if condition.device.type == "cpu" and not torch.compiler.is_compiling():
+            if not condition:
+                raise ValueError(message)
+        else:
+            torch._assert_async(condition, message)
+
+
 def wavefunction_values(model, states):
     """Read one model batch while retaining its autograd history and dtype."""
     return check_wavefunction_values(model(states), states)

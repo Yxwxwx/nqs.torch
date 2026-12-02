@@ -65,3 +65,5 @@ torchrun --standalone --nproc-per-node=4 examples/molecular_autoregressive_vmc.p
 ```
 
 首次运行分子例子会用可选 PySCF 生成活性空间积分，并随 checkpoint 保存一份 NPZ，以固定简并轨道的方向。也可以直接提供带 `h1`、`g2`、`ecore`、`noa`、`nob` 的数值文件，此时只需基础包。[完整分子、分布式与重启例子](../examples/molecular_autoregressive_vmc.py)
+
+对于具有精确条件概率的开边界 MPS，采样器复用同一次调用的电荷分辨右环境。`log_born_normalizer` 提供当前扇区的原始尺度，用于检验采样概率。[MPS 条件概率与原始振幅](tensor_network.md)

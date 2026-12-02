@@ -3,9 +3,10 @@
 import torch
 from torch import nn
 
-from nqs_torch._wavefunction import wavefunction_values
+from nqs_torch._wavefunction import _require, wavefunction_values
+from nqs_torch.wavefunction import PreparedNeighbors, prepare_neighbors
 
-from .autoregressive import _require
+from ._ops._neighbors import has_plain_forward
 
 
 class ProductWavefunction(nn.Module):
@@ -30,8 +31,35 @@ class ProductWavefunction(nn.Module):
                     raise ValueError("factors must have the same ordered basis and sector")
         self.factors = nn.ModuleList(factors)
 
+    @staticmethod
+    def _combine(values):
+        logs = sum(values)
+        if logs.is_complex():
+            return torch.complex(logs.real, torch.where(logs.real.isneginf(), 0.0, logs.imag))
+        return logs
+
     def forward(self, x):
-        return sum(wavefunction_values(f, x) for f in self.factors)
+        return self._combine(wavefunction_values(f, x) for f in self.factors)
+
+    def prepare_neighbors(self, x, *, n_neighbors):
+        if type(self) is not ProductWavefunction or not has_plain_forward(self):
+            return None
+        plans = [
+            prepare_neighbors(f, x, n_neighbors=n_neighbors) if has_plain_forward(f) else None
+            for f in self.factors
+        ]
+        if all(p is None for p in plans):
+            return None
+
+        def combine(parent, states):
+            return self._combine(
+                wavefunction_values(f, states)
+                if p is None
+                else (p.logpsi if parent is None else p.evaluate(parent, states))
+                for f, p in zip(self.factors, plans, strict=True)
+            )
+
+        return PreparedNeighbors(combine(None, x), combine)
 
     def amplitude(self, x, *, log_scale):
         """Scale each factor independently and preserve finite-factor and exact-node tangents."""

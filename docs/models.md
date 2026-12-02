@@ -219,3 +219,5 @@ H₁₂ 和 Fe₂S₂ 的完整更新耗时区间仍重叠。
 ## 自回归波函数
 
 `Autoregressive` 将用户的因果 logits 网络与可选相位网络组合起来。`Transformer` 提供全序列求导与逐位 KV 解码。两者都能直接传给现有变分态。[模型与采样接口](autoregressive.md)
+
+quimb 的 MPS、树和小型 PEPS 可以作为普通波函数接入同一 VMC 接口；`ProductWavefunction` 支持与用户自己的 PyTorch 关联因子联合训练。[张量网络波函数](tensor_network.md)

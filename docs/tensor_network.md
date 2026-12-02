@@ -33,3 +33,9 @@ symmray 的 sparse 布局保留每个块的实、虚 PyTorch 参数，并用 qui
 `log_born_normalizer(model, space=space, device=device)` 返回同设备 FP64 标量 log Z。普通前向和样本始终给出原始波函数的尺度和相位。`validate=True` 复用一次采样的右环境检验 `2*log_psi.real-logZ`。每次采样从当前参数重新建环境。`cache="auto"` 同时复用左前缀，`cache="none"` 重新收缩左前缀。tree 样本的 `counts` 是出现次数。诊断项 `cache_materialization_bytes` 统计分支实际复制的前缀字节，`kv_materialization_bytes` 保留相同含义。多卡沿用样本并行，每个 rank 独立构造本地树。[投影 MPS 采样示例](../examples/tensor_network_autoregressive.py)
 
 采样预检使用模型和采样器两者中较小的预算，计算共享右环境、可达电荷表、构造工作区和最终前向所需空间；分支与输出在剩余预算中分块。模型参数、PyTorch 分配器保留空间和线性代数库内部工作区另计。一般图和周期 MPS 可用 Metropolis。稀疏块布局当前使用按行有界的 symmray 收缩。
+
+## 收缩与内存
+
+一般图使用 cotengra 的固定精确路径。批量物理选择的前向按工作区预算分块；开启梯度时还须容纳整批保留的计算图。开链可将同一站点不同物理态的矩阵合并到一次矩阵乘，避免为每行复制整块虚键矩阵。小键维、短链保留普通收缩。在紧凑精确局域能路径中，满足工作量和预算条件的开链可以共享中心构型的左右单层振幅环境，对邻居只收缩第一处到最后一处变更之间的区间。它返回含相位和原始尺度的完整对数振幅。乘积模型会同时评价各个因子。定点环境仅限当前参数和当前批次，训练更新后重新构造。
+
+计算中复数张量拆分为实参数坐标。固定样本与单独波函数调用一样，可以用 `LogDerivatives`、SR、MinSR 和 MatrixFreeSR。模型以纯数据保存图、参数共享、局域基、块布局和依赖版本；优化器、迭代和各 rank 的采样随机数继续由同一 HDF5 checkpoint 管理。
