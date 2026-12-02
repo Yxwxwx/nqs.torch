@@ -53,6 +53,46 @@ def single_site(matrix):
     return driver.get_hamiltonian(b.finalize())
 
 
+def test_plain_wavefunction_sampled_gradient_on_custom_mixed_sites():
+    from nqs_torch.vqs import MCState
+
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1", "Z3")
+    driver.initialize_system(2, sector={0: 0})
+    q = driver.Q(0, 1)
+    flip = np.array([[0, 1j], [-1j, 0]])
+    ladder = np.diag([1.0, 2.0], 1) + np.diag([1.0, 2.0], -1)
+    driver.ghamil = driver.get_custom_hamiltonian(
+        [[(q, 2)], [(q, 3)]],
+        [{"": np.eye(2), "X": flip}, {"": np.eye(3), "T": ladder}],
+    )
+    expr = driver.expr_builder().add_term("XT", [0, 1], 0.7).add_const(0.31)
+    h = driver.get_hamiltonian(expr.finalize())
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = nn.Parameter(torch.tensor(0.17, dtype=torch.float64))
+
+        def forward(self, x):
+            return self.theta * (x[:, 0] - 2 * x[:, 1]) * (1 + 0.4j)
+
+    model = Model()
+    state = MCState(model, ExactSampler(h.space), n_samples=41, seed=83, chunk_size=7)
+    samples = state.sample()
+    estimate = state.estimate(h, samples=samples)
+    mean, (grad,) = state.expectation_gradient(estimate)
+    rows = torch.cartesian_prod(torch.arange(2), torch.arange(3))
+    psi = model(rows).detach().exp()
+    matrix = torch.from_numpy(0.7 * np.kron(flip, ladder) + 0.31 * np.eye(6))
+    x = samples.configurations
+    expected = ((matrix @ psi) / psi)[3 * x[:, 0] + x[:, 1]]
+    derivative = (x[:, 0] - 2 * x[:, 1]).double() * (1 + 0.4j)
+    torch.testing.assert_close(estimate.values, expected, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(mean, expected.mean())
+    torch.testing.assert_close(grad, 2 * (derivative.conj() * (expected - mean)).real.mean())
+
+
 def test_full_sum_custom_model_log_adjoint():
     matrix = torch.tensor([[0.3, 0.4j], [-0.4j, -0.2]], dtype=torch.complex128)
     h = single_site(matrix)
