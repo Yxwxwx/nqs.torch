@@ -7,3 +7,9 @@ uv sync --locked --extra tensor-network
 ```
 
 锁文件使用 quimb 1.16.0、cotengra 0.8.4、symmray 0.5.0 和 autoray 0.11.0。基础安装可以直接使用已有的神经波函数。block2 仅用于外部 DMRG 初态与参考数据。[quimb 的 PyTorch 接口](https://quimb.readthedocs.io/en/latest/examples/ex_quimb_within_torch.html) · [symmray 的块布局](https://symmray.readthedocs.io/en/latest/block_layout.html)
+
+## 原始振幅与可训练参数
+
+`TensorNetworkWavefunction(space, tn, site_inds=...)` 将第 i 个整数局域态绑定到明确指定的第 i 条物理腿；每条开腿必须恰好出现一次并与对应局域维数相符。密集的 MPS、小树和可在预算内精确收缩的 PEPS 使用同一个入口。quimb 的图和 cotengra 的路径决定收缩顺序。每批从当前 PyTorch 参数中选出物理切片，共享的张量只登记一次。复张量的实部和虚部是独立的 FP64 参数，`trainable=False` 将它们登记为缓冲区。
+
+`model(x)` 返回原始 complex128 对数振幅，含符号或相位。节点为 `-inf+0j`。`model.amplitude(x, log_scale=s)` 直接计算缩放后的振幅，保留节点导数。沿收缩树按组态保存尺度，quimb 网络的十进制指数转换为自然对数。参数所有权在构造时转给独立副本。HDF5 恢复时先重建同一结构，模型会核对站点顺序、局域基、电荷、张量连接与参数共享关系。

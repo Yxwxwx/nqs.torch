@@ -1,0 +1,209 @@
+"""Exact quimb tensor-network amplitudes with trainable real PyTorch coordinates."""
+
+import json
+import math
+from collections import Counter
+from importlib.metadata import version
+from operator import index
+
+import numpy as np
+import torch
+from torch import nn
+
+from nqs_torch._quimb._contraction import DenseContraction, polar, scaled_amplitude
+
+from .autoregressive import _require
+
+
+class TensorNetworkWavefunction(nn.Module):
+    """Map x[:, i] to site_inds[i]. Forward returns raw complex128 log amplitudes."""
+
+    sample_log_reuse = False
+
+    def __init__(
+        self,
+        space,
+        tn,
+        *,
+        site_inds,
+        trainable=True,
+        dtype=torch.float64,
+        device=None,
+        optimize="auto",
+        memory_budget_bytes=2 << 30,
+    ):
+        super().__init__()
+        import quimb.tensor as qtn
+
+        if not isinstance(tn, qtn.TensorNetwork) or dtype != torch.float64:
+            raise TypeError("expected a quimb TensorNetwork and real FP64 parameter coordinates")
+        if not isinstance(optimize, str):
+            raise TypeError("optimize must name an exact cotengra path strategy")
+        self.space = space
+        self._budget = index(memory_budget_bytes)
+        if self._budget <= 0:
+            raise ValueError("memory budget must be positive")
+        inds = tuple(site_inds)
+        if len(inds) != len(space.dims) or len(set(inds)) != len(inds):
+            raise ValueError("provide one distinct physical index per site in Space order")
+        self._sites = inds
+        tensors = tuple(tn.tensor_map.values())
+        counts = Counter(i for t in tensors for i in t.inds)
+        if {i for i, n in counts.items() if n == 1} != set(inds):
+            raise ValueError("physical indices must cover exactly the open legs of the network")
+        sizes = {}
+        for t in tensors:
+            for name, size in zip(t.inds, t.shape, strict=True):
+                if size < 1 or sizes.setdefault(name, size) != size:
+                    raise ValueError(f"inconsistent bond dimension for {name!r}")
+        if tuple(sizes[i] for i in inds) != space.dims:
+            raise ValueError("physical dimensions do not match Space in the supplied order")
+        packed, self._skeleton = qtn.pack(tn)
+        self._tids = tuple(packed)
+        self._layout = []
+        identities, ranges = {}, []
+        self._leaves = []
+
+        def register(array):
+            if not isinstance(array, (np.ndarray, torch.Tensor)):
+                raise TypeError("expected dense NumPy or Torch parameter leaves")
+            if isinstance(array, np.ndarray) and any(s < 0 for s in array.strides):
+                raise ValueError("negative-stride parameter views are unsupported")
+            t = torch.as_tensor(array).detach()
+            if not (t.is_floating_point() or t.is_complex()):
+                raise TypeError("tensor-network parameters must be floating point or complex")
+            key = (t.device, t.data_ptr(), t.shape, t.stride(), t.dtype, t.is_conj(), t.is_neg())
+            if key in identities:
+                return identities[key]
+            start = t.data_ptr()
+            end = (
+                start
+                + (1 + sum((n - 1) * s for n, s in zip(t.shape, t.stride()))) * t.element_size()
+            )
+            if any(dev == t.device and lo < end and start < hi for dev, lo, hi in ranges):
+                raise ValueError("overlapping parameter views must be identical to preserve tying")
+            ranges.append((t.device, start, end))
+            lid = len(self._leaves)
+            identities[key] = lid
+            names = []
+            for component, suffix in (
+                ((t.real, "real"), (t.imag, "imag")) if t.is_complex() else ((t, "real"),)
+            ):
+                name = f"tensor_{lid}_{suffix}"
+                value = component.to(device=device, dtype=dtype, copy=True).contiguous()
+                if trainable:
+                    self.register_parameter(name, nn.Parameter(value))
+                else:
+                    self.register_buffer(name, value)
+                names.append(name)
+            self._leaves.append(tuple(names))
+            return lid
+
+        for params in packed.values():
+            if isinstance(params, dict):
+                raise TypeError("this layout requires a supported symmray sparse representation")
+            self._layout.append(register(params))
+        self._complex = any(len(names) == 2 for names in self._leaves)
+        self._exponent = float(tn.exponent) * math.log(10)
+        if not math.isfinite(self._exponent):
+            raise ValueError("the quimb network exponent must be finite")
+        self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
+        self._fixed_bytes = sum(
+            16 * getattr(self, names[0]).numel() for names in self._leaves if self._complex
+        )
+        # Internal bond names can be random. Their incidence and dimensions identify the graph.
+        labels = {ind: i for i, ind in enumerate(dict.fromkeys((*inds, *sizes)))}
+        description = dict(
+            format=1,
+            site_inds=inds,
+            groups=space.charges[0][0].types,
+            charges=tuple(tuple(q.values for q in row) for row in space.charges),
+            axes=space.axes,
+            target=space.target,
+            legacy_parity=space.legacy_parity,
+            tensors=[([labels[i] for i in t.inds], t.shape) for t in tensors],
+            leaves=self._leaves,
+            layout=self._layout,
+            trainable=bool(trainable),
+            optimize=optimize,
+            exponent=self._exponent,
+            versions={k: version(k) for k in ("quimb", "cotengra", "autoray")},
+        )
+        self._description = json.dumps(description, sort_keys=True, allow_nan=False)
+
+    @property
+    def memory_budget_bytes(self):
+        return self._budget
+
+    def get_extra_state(self):
+        return json.loads(self._description)
+
+    def set_extra_state(self, state):
+        if state != self.get_extra_state():
+            raise ValueError(
+                "checkpoint tensor-network topology, basis or parameter layout differs"
+            )
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        if (key := prefix + "_extra_state") in state_dict:
+            self.set_extra_state(state_dict[key])
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def _arrays(self):
+        values = []
+        for names in self._leaves:
+            real = getattr(self, names[0])
+            a = torch.complex(real, getattr(self, names[1])) if len(names) == 2 else real
+            values.append(a.to(torch.complex128) if self._complex else a)
+        return tuple(values[i] for i in self._layout)
+
+    def _evaluate(self, x, log_scale):
+        anchor = getattr(self, self._leaves[0][0])
+        if (
+            x.ndim != 2
+            or x.shape[1] != len(self._sites)
+            or x.dtype != torch.int64
+            or x.device != anchor.device
+        ):
+            raise ValueError("expected same-device int64 configurations [batch, sites]")
+        if not len(x):
+            return anchor.new_empty(0, dtype=torch.complex128)
+        available = self._budget - self._fixed_bytes - 32 * len(x)
+        chunk = available // self._plan.row_bytes
+        if chunk < 1 or (
+            torch.is_grad_enabled()
+            and any(p.requires_grad for p in self.parameters())
+            and len(x) > chunk
+        ):
+            raise MemoryError(
+                "tensor-network contraction, saved intermediates or output exceed budget"
+            )
+        arrays = self._arrays()
+        output = []
+        if isinstance(log_scale, torch.Tensor) and log_scale.ndim and log_scale.shape != (len(x),):
+            raise ValueError("log_scale must be a real scalar or one value per configuration")
+        for start in range(0, len(x), chunk):
+            states = x[start : start + chunk]
+            shift = (
+                log_scale[start : start + chunk]
+                if isinstance(log_scale, torch.Tensor) and log_scale.ndim
+                else log_scale
+            )
+            _require(
+                self.space.contains(states, execution="torch").all(),
+                "illegal local ID or configuration outside the selected sector",
+            )
+            value, scale = self._plan(arrays, states, self._exponent)
+            output.append(
+                polar(value, scale)
+                if log_scale is None
+                else scaled_amplitude(value, scale, shift).to(torch.complex128)
+            )
+        return output[0] if len(output) == 1 else torch.cat(output)
+
+    def forward(self, x):
+        return self._evaluate(x, None)
+
+    def amplitude(self, x, *, log_scale):
+        """Return exp(-log_scale) times the actual amplitude, including its node derivative."""
+        return self._evaluate(x, log_scale)
