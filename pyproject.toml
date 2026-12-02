@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 nvidia = ["triton>=3.7.1"]
 pyscf = ["pyscf>=2.15.1"]
+tensor-network = ["quimb>=1.16.0", "cotengra>=0.8.4", "symmray>=0.5.0"]
 
 [dependency-groups]
 dev = ["pytest>=8", "ruff>=0.12"]
