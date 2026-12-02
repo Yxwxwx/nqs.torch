@@ -248,3 +248,91 @@ def test_sparse_charge_blocks_and_graded_exchange():
         torch.func.functional_call(m, {k: 2 * v for k, v in params.items()}, (x,)).exp(),
         2 * expected,
     )
+
+
+def projected_mps(scale=1):
+    qtn = pytest.importorskip("quimb.tensor")
+    weights = np.sqrt(np.array([[0.45, 0.05], [0.40, 0.10]]))
+    left = scale * np.diag([1.0, -1.0])
+    tn = qtn.MatrixProductState([left, weights], shape="lrp")
+    site = [Q(k, groups=("U1",)) for k in range(2)]
+    space = Space([site, site], target=site[1])
+    return TensorNetworkWavefunction(space, tn, site_inds=tn.site_inds), tn
+
+
+def test_projected_born_law_and_raw_sample_logs():
+    from nqs_torch.sampler import AutoregressiveSampler
+    from nqs_torch.wavefunction import log_born_normalizer
+
+    m, _ = projected_mps()
+    phase, tn = projected_mps(-3j)
+    x = torch.tensor([[0, 1], [1, 0]])
+    root = x[:1, :0]
+    for model, scale in ((m, 1), (phase, -3j)):
+        z = log_born_normalizer(model, space=model.space, device=x.device)
+        assert z.item() == pytest.approx(np.log(0.45 * abs(scale) ** 2))
+        prob = conditional_log_probs(model, root, site=0).exp()
+        torch.testing.assert_close(prob, torch.tensor([[1 / 9, 8 / 9]], dtype=torch.float64))
+        torch.testing.assert_close(
+            conditional_log_probs(model, x[:, :1], site=1).exp(),
+            torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64),
+        )
+        expected = torch.tensor([np.sqrt(0.05), -np.sqrt(0.40)], dtype=torch.complex128) * scale
+        torch.testing.assert_close(model(x).exp(), expected)
+        for method, cache in (("iid", "none"), ("tree", "auto"), ("tree", "none")):
+            sampler = AutoregressiveSampler(
+                model.space, method=method, cache=cache, validate=True, chunk_size=64
+            )
+            batch, _ = sampler.sample(
+                model, n_samples=1024, generator=torch.Generator().manual_seed(271)
+            )
+            counts = batch.counts if method == "tree" else torch.ones(len(batch.configurations))
+            assert (
+                int(counts.sum()) == 1024
+                and abs(counts[batch.configurations[:, 0] == 0].sum().item() / 1024 - 1 / 9) < 0.04
+            )
+            torch.testing.assert_close(batch.log_psi.exp(), expected[batch.configurations[:, 0]])
+    free = TensorNetworkWavefunction(spin_space(2, 2), tn, site_inds=tn.site_inds)
+    for seed in range(4):
+        row, omega = tn.sample_configuration(seed=seed)
+        prefix = torch.tensor([row])
+        lp = sum(conditional_log_probs(free, prefix[:, :j], site=j)[0, row[j]] for j in range(2))
+        assert lp.exp().item() == pytest.approx(omega)
+
+
+def test_mps_session_lifetime_and_workspace():
+    from nqs_torch.sampler import AutoregressiveSampler
+    from nqs_torch.wavefunction import log_born_normalizer, prepare_autoregressive
+
+    model, _ = projected_mps()
+
+    def sample(n, **kwargs):
+        sampler = AutoregressiveSampler(model.space, validate=True, **kwargs)
+        return sampler.sample(model, n_samples=n, generator=torch.Generator().manual_seed(7))[0]
+
+    assert sample(0, memory_budget_bytes=1).configurations.shape == (0, 2)
+    with pytest.raises(MemoryError, match="budget"):
+        sample(8, memory_budget_bytes=100)
+    with pytest.raises(ValueError, match="cache"):
+        sample(2, cache="contiguous")
+    config = dict(space=model.space, device=torch.device("cpu"))
+    session = prepare_autoregressive(model, **config, cache="auto", memory_budget_bytes=1 << 20)
+    root = torch.empty((1, 0), dtype=torch.long)
+    _, anchor = session.step(root, site=0, cache=session.initial(1))
+    copies = session.branch(anchor, torch.tensor([0, 0]))
+    child = torch.tensor([[0], [1]])
+    a, _ = session.step(child, site=1, cache=copies)
+    torch.testing.assert_close(a.exp(), torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64))
+    assert session.materialized_bytes > 0
+    session.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        session.step(root, site=0, cache=None)
+    with torch.no_grad():
+        next(model.parameters())[0].zero_()
+    with pytest.raises(ValueError, match="zero Born"):
+        conditional_log_probs(model, child[:1], site=1)
+    assert log_born_normalizer(model, **config).exp().item() == pytest.approx(0.40)
+    with torch.no_grad():
+        next(model.parameters()).zero_()
+    with pytest.raises(ValueError, match="zero or nonfinite"):
+        sample(2)

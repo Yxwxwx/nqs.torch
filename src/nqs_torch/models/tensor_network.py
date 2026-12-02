@@ -125,7 +125,22 @@ class TensorNetworkWavefunction(nn.Module):
         if not math.isfinite(self._exponent):
             raise ValueError("the quimb network exponent must be finite")
         if not sparse:
+            from nqs_torch._quimb._sampling import mps_axes
+
             self._plan = DenseContraction(tensors, inds, optimize, 16 if self._complex else 8)
+            self._mps_axes = mps_axes(tensors, inds)
+            if self._mps_axes is not None:
+                self._mps_shapes = []
+                for i, (tid, order) in enumerate(self._mps_axes):
+                    dims = [tensors[tid].shape[j] for j in order]
+                    if i == 0:
+                        dims.insert(1, 1)
+                    if i == len(inds) - 1:
+                        dims.append(1)
+                    self._mps_shapes.append(tuple(dims))
+                self.conditional_log_probs = self._conditional
+                self.prepare_autoregressive = self._prepare
+                self.log_born_normalizer = self._normalizer
         self._fixed_bytes = sum(
             16 * getattr(self, names[0]).numel() for names in self._leaves if self._complex
         ) + getattr(self._plan, "fixed_bytes", 0)
@@ -226,6 +241,36 @@ class TensorNetworkWavefunction(nn.Module):
                 else scaled_amplitude(value, scale, shift).to(torch.complex128)
             )
         return output[0] if len(output) == 1 else torch.cat(output)
+
+    @torch.no_grad()
+    def _prepare(self, *, space, device, cache, memory_budget_bytes):
+        from nqs_torch._quimb._sampling import MPSSession
+
+        if (
+            space is not self.space
+            or torch.device(device) != getattr(self, self._leaves[0][0]).device
+        ):
+            raise ValueError("MPS sampling must use the model's Space and device")
+        return MPSSession(self, device, cache, memory_budget_bytes)
+
+    def _normalizer(self, *, space, device):
+        session = self._prepare(
+            space=space, device=device, cache="none", memory_budget_bytes=self._budget
+        )
+        try:
+            return session.log_normalizer
+        finally:
+            session.close()
+
+    @torch.no_grad()
+    def _conditional(self, prefix, *, site):
+        session = self._prepare(
+            space=self.space, device=prefix.device, cache="none", memory_budget_bytes=self._budget
+        )
+        try:
+            return session.step(prefix, site=site, cache=None)[0]
+        finally:
+            session.close()
 
     def forward(self, x):
         return self._evaluate(x, None)

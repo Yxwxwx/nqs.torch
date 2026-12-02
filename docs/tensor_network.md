@@ -25,3 +25,11 @@ uv sync --locked --extra tensor-network
 symmray 的 sparse 布局保留每个块的实、虚 PyTorch 参数，并用 quimb 精确收缩选中的物理块。支持显式完整目标的 U1 和 U1×U1。对 SZ，外部块电荷取 `((N+ms2)//2, (N-ms2)//2)`。相连虚腿的电荷重数相同、方向相反。所有物理腿在最终收缩中按 `site_inds` 排列，symmray 负责交换奇宇称腿的符号。
 
 费米网络还需传 `site_basis[site][local_id]=(external_id, sign)`，分别标明外部基序和单个基矢的相位。示例采用空、α、β、α†β† 四态和 C1 轨道，在一次全局相位对齐后逐项核对 block2 系数、模长和能量，再训练乘积波函数。用 `trainable=False` 可以冻结导入的块。示例中的 block2 可独立安装，核心只接收 quimb 对象。[block2 SZ 导出与混合训练](../examples/block2_tensor_network_vmc.py)
+
+## OBC MPS 的精确独立采样
+
+物理腿按开链顺序排列的 dense MPS 可接 `AutoregressiveSampler(space, method="iid")` 或 `method="tree"`。右环境按剩余电荷分块，通过 quimb 的无截断 LQ 构造正半定权重的因子。指定扇区时分支权重包含该扇区所有合法尾部的振幅平方。相同可达性下，这些分支也可以有完全不同的概率。权重为零的前缀没有条件概率，直接查询会报告错误。
+
+`log_born_normalizer(model, space=space, device=device)` 返回同设备 FP64 标量 log Z。普通前向和样本始终给出原始波函数的尺度和相位。`validate=True` 复用一次采样的右环境检验 `2*log_psi.real-logZ`。每次采样从当前参数重新建环境。`cache="auto"` 同时复用左前缀，`cache="none"` 重新收缩左前缀。tree 样本的 `counts` 是出现次数。诊断项 `cache_materialization_bytes` 统计分支实际复制的前缀字节，`kv_materialization_bytes` 保留相同含义。多卡沿用样本并行，每个 rank 独立构造本地树。[投影 MPS 采样示例](../examples/tensor_network_autoregressive.py)
+
+采样预检使用模型和采样器两者中较小的预算，计算共享右环境、可达电荷表、构造工作区和最终前向所需空间；分支与输出在剩余预算中分块。模型参数、PyTorch 分配器保留空间和线性代数库内部工作区另计。一般图和周期 MPS 可用 Metropolis。稀疏块布局当前使用按行有界的 symmray 收缩。

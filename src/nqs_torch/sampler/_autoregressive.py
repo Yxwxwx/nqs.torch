@@ -11,6 +11,7 @@ from nqs_torch._wavefunction import check_wavefunction_values
 from nqs_torch.wavefunction import (
     conditional_log_probs,
     finalize_autoregressive,
+    log_born_normalizer,
     prepare_autoregressive,
 )
 
@@ -166,8 +167,10 @@ class AutoregressiveSampler:
             value = None if finalize is None else finalize(x, log_probability=logp)
             logs = check_wavefunction_values(model(x) if value is None else value, x)
             if self.validate and (
-                not torch.allclose(2 * logs.real, logp, atol=1e-11, rtol=1e-10)
-                or not torch.allclose(logs, model(x), atol=1e-11, rtol=1e-10)
+                not torch.allclose(2 * logs.real - log_z, logp, atol=1e-11, rtol=1e-10)
+                or (
+                    value is not None and not torch.allclose(logs, model(x), atol=1e-11, rtol=1e-10)
+                )
             ):
                 raise ValueError("conditional probabilities or phases disagree with model forward")
             return logs
@@ -183,33 +186,67 @@ class AutoregressiveSampler:
         if session is None and self.cache not in ("none", "auto"):
             raise ValueError("model does not support the requested decode cache")
         try:
+            shared = getattr(session, "fixed_bytes", 0)
+            budget = (
+                min(
+                    self.memory_budget_bytes,
+                    getattr(session, "memory_budget_bytes", self.memory_budget_bytes),
+                )
+                - shared
+            )
+            if self._compiled is not None and shared:
+                raise ValueError(
+                    "compiled IID requires a tensor-only conditional without shared environments"
+                )
+            log_z = 0.0
+            if self.validate:
+                norm = getattr(session, "log_normalizer", None)
+                if norm is None:
+                    norm = log_born_normalizer(model, space=self.space, device=device)
+                if norm is not None:
+                    if (
+                        not isinstance(norm, torch.Tensor)
+                        or norm.shape != ()
+                        or norm.dtype != torch.float64
+                        or norm.device != device
+                        or not norm.isfinite()
+                    ):
+                        raise ValueError(
+                            "log_born_normalizer must be a finite same-device FP64 scalar"
+                        )
+                    log_z = norm
             with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
-                result = sample(condition, finish, n_samples, generator, session)
+                result = sample(condition, finish, n_samples, generator, session, budget)
             if session is not None:
                 self.diagnostics.update(
                     cache_bytes=session.peak_bytes,
+                    cache_materialization_bytes=session.materialized_bytes,
                     kv_materialization_bytes=session.materialized_bytes,
+                )
+            if self.method == "tree" and shared:
+                self.diagnostics["tree_peak_bytes"] = max(
+                    self.diagnostics["tree_peak_bytes"] + shared, session.peak_bytes
                 )
             return result, None
         finally:
             if session is not None:
                 session.close()
 
-    def _iid(self, condition, finish, n_samples, generator, session):
+    def _iid(self, condition, finish, n_samples, generator, session, budget):
         length = len(self.space.dims)
         row_bytes = 8 * length + 16
-        space_left = self.memory_budget_bytes - n_samples * row_bytes
+        space_left = budget - n_samples * row_bytes
         chunk = min(self.chunk_size, space_left // (2 * row_bytes + 64 * max(self.space.dims)))
         if session is not None:
+            decode_bytes = session.workspace(length - 1) + session.row_bytes(length)
+            if hasattr(session, "forward_row_bytes"):
+                decode_bytes = max(
+                    session.forward_row_bytes,
+                    *(session.workspace(i) + session.row_bytes(i + 1) for i in range(length)),
+                )
             chunk = min(
                 chunk,
-                space_left
-                // (
-                    2 * row_bytes
-                    + 64 * max(self.space.dims)
-                    + session.workspace(length - 1)
-                    + session.row_bytes(length)
-                ),
+                space_left // (2 * row_bytes + 64 * max(self.space.dims) + decode_bytes),
             )
         if chunk < 1:
             raise MemoryError("IID output and conditional workspace exceed sampling budget")
@@ -262,7 +299,7 @@ class AutoregressiveSampler:
         )
         return SampleBatch(x, log_psi=logs)
 
-    def _tree(self, condition, finish, n_samples, generator, session):
+    def _tree(self, condition, finish, n_samples, generator, session, budget):
         if n_samples > 2**53:
             raise ValueError("a tree's FP64 binomial trial count must be at most 2**53")
         device = generator.device
@@ -324,6 +361,8 @@ class AutoregressiveSampler:
             suffix_bytes += max(
                 session.workspace(j) + session.row_bytes(j + 1) for j in range(length)
             )
+        forward_bytes = getattr(session, "forward_row_bytes", 0)
+        suffix_bytes += forward_bytes
         suffix_min_rows = max(16, min(n_samples, self.chunk_size) // 8)
         while pending:
             prefix, count, logp, cache = pending.popleft() if bfs else pending.pop()
@@ -337,15 +376,17 @@ class AutoregressiveSampler:
             per_row = dim * (8 * (site + 1) + 128) + 64
             if session is not None:
                 per_row += session.workspace(site) + dim * reserve_branch(site + 1)
+            if site + 1 == length:
+                per_row += dim * forward_bytes
             retained = pending_bytes + parent_bytes + 2 * output_bytes
             if (
                 shared_tensors is not None
-                and retained + min(size, self.chunk_size) * per_row > self.memory_budget_bytes
+                and retained + min(size, self.chunk_size) * per_row > budget
             ):
                 retained = 2 * output_bytes + frontier_bytes(
                     (*pending, (prefix, count, logp, cache))
                 )
-            capacity = min(self.chunk_size, (self.memory_budget_bytes - retained) // per_row)
+            capacity = min(self.chunk_size, (budget - retained) // per_row)
             if capacity < 1:
                 raise MemoryError("tree frontier, leaves and workspace exceed sampling budget")
             if site == 1 and self.traversal == "dfs":
@@ -372,7 +413,7 @@ class AutoregressiveSampler:
                 and length - site >= 4
                 and (site % 4 == 0 or len(prefix) == n_samples)
                 and len(prefix) >= suffix_min_rows
-                and retained + len(prefix) * suffix_bytes <= self.memory_budget_bytes
+                and retained + len(prefix) * suffix_bytes <= budget
                 and (len(prefix) == n_samples or int(count.max()) == 1)
             )
             depth = length - site if singletons else 1
@@ -413,11 +454,10 @@ class AutoregressiveSampler:
                 del updated, parent, token, counts, logs
             if site + depth == length:
                 leaf_bytes = len(child) * (8 * length + 24)
-                if 2 * (output_bytes + leaf_bytes) + pending_bytes > self.memory_budget_bytes:
+                if 2 * (output_bytes + leaf_bytes) + pending_bytes > budget:
                     if (
                         shared_tensors is None
-                        or 2 * (output_bytes + leaf_bytes) + frontier_bytes(pending)
-                        > self.memory_budget_bytes
+                        or 2 * (output_bytes + leaf_bytes) + frontier_bytes(pending) > budget
                     ):
                         raise MemoryError("unique leaf output exceeds sampling budget")
                 leaves.append(child)

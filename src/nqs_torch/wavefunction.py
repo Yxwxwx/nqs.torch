@@ -115,6 +115,12 @@ def prepare_autoregressive(model, *, space, device, cache, memory_budget_bytes):
 
 
 @_operation
+def log_born_normalizer(model, *, space, device):
+    """Exact log sum of |ψ|² in this Space for a raw autoregressive wavefunction."""
+    return model(space=space, device=device)
+
+
+@_operation
 def finalize_autoregressive(model, x, *, log_probability):
     """Combine accumulated log Born probability with the absolute wavefunction phase."""
     return model(x, log_probability=log_probability)
@@ -136,7 +142,12 @@ def _sampling_signature(model, device):
     modules = tuple(model.modules())
     if any(m._forward_hooks or m._forward_pre_hooks for m in modules):
         return None
-    adapters = (conditional_log_probs, prepare_autoregressive, finalize_autoregressive)
+    adapters = (
+        conditional_log_probs,
+        prepare_autoregressive,
+        finalize_autoregressive,
+        log_born_normalizer,
+    )
     return (
         id(model),
         id(getattr(model, "space", None)),
