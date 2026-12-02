@@ -6,5 +6,15 @@ from .nnbf import NNBF
 from .rbm import RBM
 from .slater import MultiSlater, Slater
 from .spin_adapted_nnbf import SpinAdaptedNNBF
+from .transformer import Transformer
 
-__all__ = ["Autoregressive", "NNBF", "RBM", "Jastrow", "Slater", "MultiSlater", "SpinAdaptedNNBF"]
+__all__ = [
+    "Autoregressive",
+    "Transformer",
+    "NNBF",
+    "RBM",
+    "Jastrow",
+    "Slater",
+    "MultiSlater",
+    "SpinAdaptedNNBF",
+]

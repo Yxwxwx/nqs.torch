@@ -247,3 +247,77 @@ def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
             sa = compare(counted, flat, est)
             if weight is None:
                 assert sa.effective_samples == pytest.approx(14) and sa.autocorrelation_time == 1
+
+
+def transformer_oracle(device):
+    from nqs_torch.models import Transformer
+    from nqs_torch.optimizer import SR, MinSR, MatrixFreeSR
+    from nqs_torch.vqs import MCState
+    from nqs_torch.sampler import SampleBatch
+    from nqs_torch.wavefunction import prepare_autoregressive
+    from nqs_torch.driver import VMC
+
+    torch.manual_seed(118)
+    h = transverse_field(4)
+    model = Transformer(
+        h.space, d_model=8, n_heads=2, n_layers=2, dim_feedforward=12, device=device
+    )
+    rows = h.index.unrank(torch.arange(16, device=device))
+    direct = model(rows)
+    torch.testing.assert_close(
+        (2 * direct.real).exp().sum(), direct.real.new_ones(()), rtol=1e-10, atol=1e-11
+    )
+    measured = {}
+    for mode in ("contiguous", "shared_prefix"):
+        session = prepare_autoregressive(
+            model, space=h.space, device=rows.device, cache=mode, memory_budget_bytes=2**22
+        )
+        prefix = rows[:1, :0]
+        cache = session.initial(1)
+        for site in range(4):
+            logp, updated = session.step(prefix, site=site, cache=cache)
+            torch.testing.assert_close(
+                logp, model.conditional_log_probs(prefix, site=site), atol=1e-11, rtol=1e-10
+            )
+            parent = torch.arange(len(prefix), device=device).flip((0,)).repeat_interleave(2)
+            cache = session.branch(updated, parent)
+            prefix = torch.cat(
+                [prefix[parent], torch.arange(2, device=device).repeat(len(prefix))[:, None]], dim=1
+            )
+        measured[mode] = session.retained(cache)
+        session.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            session.step(prefix[:, :3], site=3, cache=cache)
+        for method, traversal in (("iid", "auto"), ("tree", "dfs"), ("tree", "bfs")):
+            s = AutoregressiveSampler(
+                h.space, method=method, traversal=traversal, cache=mode, chunk_size=7, validate=True
+            )
+            g = torch.Generator(device=device).manual_seed(95)
+            batch, _ = s.sample(model, n_samples=53, generator=g)
+            torch.testing.assert_close(batch.log_psi, model(batch.configurations))
+    assert measured["shared_prefix"] < measured["contiguous"]
+    state = MCState(
+        model, AutoregressiveSampler(h.space, method="tree"), n_samples=23, chunk_size=16
+    )
+    sample = SampleBatch(rows, weights=(2 * direct.real.detach()).exp())
+    est = state.estimate(h, samples=sample)
+    energy, gradient = state.expectation_gradient(est)
+    reference = FullSumState(h.space, model, execution="torch").expect_and_grad(h)
+    torch.testing.assert_close((energy, gradient), reference, atol=1e-10, rtol=1e-9)
+    directions = []
+    for solver in (SR(0.4), MinSR(0.4), MatrixFreeSR(0.4, tolerance=1e-11)):
+        result = solver.direction(model, est, gradient, chunk_size=16, parallel=state.parallel)
+        directions.append(result.direction)
+    for value in directions[1:]:
+        torch.testing.assert_close(value, directions[0], atol=2e-8, rtol=1e-7)
+    step = VMC(h, state=state, optimizer=torch.optim.Adam(model.parameters())).step()
+    assert step.statistics.effective_samples == pytest.approx(23) and step.acceptance_rate is None
+
+
+def test_transformer_decode_branches_and_differentiable_full_sequence():
+    transformer_oracle("cpu")
+
+
+@pytest.mark.gpu
+def test_transformer_fp64_on_accelerator():
+    transformer_oracle(torch.device("cuda", torch.cuda.current_device()))

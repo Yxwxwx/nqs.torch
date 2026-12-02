@@ -1,0 +1,216 @@
+"""Causal pre-norm Transformer and batch-scoped FP64 autoregressive decoding."""
+
+from typing import NamedTuple
+
+import torch
+from torch import nn
+
+from .autoregressive import Autoregressive, _normalized
+
+
+class _Block(nn.Module):
+    def __init__(self, width, heads, hidden, factory):
+        super().__init__()
+        self.heads = heads
+        self.norm = nn.LayerNorm(width, **factory)
+        self.qkv = nn.Linear(width, 3 * width, **factory)
+        self.output = nn.Linear(width, width, **factory)
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(width, **factory),
+            nn.Linear(width, hidden, **factory),
+            nn.GELU(),
+            nn.Linear(hidden, width, **factory),
+        )
+
+    def forward(self, x, history=None, mask=None):
+        b, t, w = x.shape
+        q, k, v = (
+            self.qkv(self.norm(x))
+            .reshape(b, t, 3, self.heads, w // self.heads)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        if history is not None:
+            k = torch.cat((history[0], k), dim=2)
+            v = torch.cat((history[1], v), dim=2)
+        # Explicit math attention supports both forward- and reverse-mode transforms on SM70.
+        scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
+        if mask is not None:
+            scores = scores.masked_fill(mask, -torch.inf)
+        attended = scores.softmax(-1) @ v
+        x = x + self.output(attended.transpose(1, 2).reshape(b, t, w))
+        return x + self.mlp(x), (k, v)
+
+
+class _Decoder(nn.Module):
+    def __init__(self, length, dim, width, heads, layers, hidden, factory):
+        super().__init__()
+        self.width, self.hidden, self.heads = width, hidden, heads
+        self.tokens = nn.Embedding(dim + 1, width, **factory)
+        self.position = nn.Embedding(length, width, **factory)
+        self.blocks = nn.ModuleList(_Block(width, heads, hidden, factory) for _ in range(layers))
+        self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
+
+    def decode(self, tokens, start=0, history=None):
+        t = tokens.shape[1]
+        x = self.tokens(tokens) + self.position.weight[start : start + t]
+        mask = None
+        if t > 1:
+            mask = torch.ones((t, start + t), device=tokens.device, dtype=torch.bool).triu(
+                start + 1
+            )
+        keys = []
+        for i, block in enumerate(self.blocks):
+            x, kv = block(x, None if history is None else history[i], mask)
+            keys.append(kv)
+        return self.head(x), tuple(keys)
+
+    def forward(self, tokens):
+        return self.decode(tokens)[0]
+
+
+class _Phase(nn.Module):
+    def __init__(self, length, dim, factory):
+        super().__init__()
+        self.angles = nn.Parameter(torch.empty((length, dim), **factory))
+        nn.init.normal_(self.angles, std=0.01)
+
+    def forward(self, x):
+        return self.angles.gather(1, x.T).sum(0)
+
+
+class _Cache(NamedTuple):
+    node: torch.Tensor
+    layers: tuple
+    paths: torch.Tensor | None
+
+
+class _DecodeSession:
+    """For shared history each depth owns K,V only for distinct consumed prefixes."""
+
+    def __init__(self, model, device, shared, budget):
+        self.model = model
+        self.decoder = model.amplitude_model
+        self.tables = model.constraint.tables(device)
+        self.device, self.shared, self.budget = device, shared, budget
+        self.peak_bytes = self.materialized_bytes = 0
+
+    def initial(self, batch_size):
+        node = torch.zeros(batch_size, dtype=torch.int64, device=self.device)
+        return _Cache(node, (), node.new_empty((batch_size, 0)) if self.shared else None)
+
+    def row_bytes(self, site):
+        decoder = self.decoder
+        return (
+            8 * (1 + site * int(self.shared))
+            + 2 * len(decoder.blocks) * site * decoder.width * decoder.tokens.weight.element_size()
+        )
+
+    def workspace(self, site):
+        dec = self.decoder
+        return 3 * self.row_bytes(site + 1) + 8 * (
+            12 * dec.width + 3 * dec.hidden + 3 * dec.heads * (site + 1)
+        )
+
+    def retained(self, cache):
+        if cache is None:
+            return 0
+        data = (cache.node,) if cache.paths is None else (cache.node, cache.paths)
+        pages = cache.layers if self.shared else (cache.layers,)
+        return sum(t.untyped_storage().nbytes() for t in data) + sum(
+            t.untyped_storage().nbytes() for page in pages for pair in page for t in pair
+        )
+
+    @torch.no_grad()
+    def step(self, prefix, *, site, cache):
+        if self.model is None:
+            raise RuntimeError("decode session is closed")
+        if len(prefix) * self.workspace(site) + self.retained(cache) > self.budget:
+            raise MemoryError("incremental KV history and attention workspace exceed budget")
+        node = cache.node
+        if site:
+            token = prefix[:, -1:]
+            node = self.tables[site - 1][node, token[:, 0]]
+        else:
+            token = node.new_full((len(prefix), 1), self.model.bos)
+        history = cache.layers
+        if self.shared and site:
+            history = tuple(
+                tuple(
+                    torch.stack(
+                        [page[layer][kv][cache.paths[:, i]] for i, page in enumerate(cache.layers)],
+                        dim=2,
+                    )
+                    for kv in range(2)
+                )
+                for layer in range(len(self.decoder.blocks))
+            )
+            self.materialized_bytes += len(prefix) * (self.row_bytes(site) - 8 * (1 + site))
+        logits, updated = self.decoder.decode(token, start=site, history=history if site else None)
+        if self.shared:
+            # Own only the new token; a view into concatenated history would retain it.
+            page = tuple(tuple(t[:, :, -1].contiguous().clone() for t in pair) for pair in updated)
+            paths = torch.cat(
+                (cache.paths, torch.arange(len(node), device=node.device)[:, None]), dim=1
+            )
+            out = _Cache(node, (*cache.layers, page), paths)
+        else:
+            out = _Cache(node, updated, None)
+        self.peak_bytes = max(self.peak_bytes, self.retained(out))
+        return _normalized(
+            logits[:, 0, : self.tables[site].shape[1]], self.tables[site][node] >= 0
+        ), out
+
+    def branch(self, cache, parent):
+        if self.shared:
+            result = _Cache(cache.node[parent], cache.layers, cache.paths[parent])
+        else:
+            result = _Cache(
+                cache.node[parent],
+                tuple(tuple(t[parent] for t in pair) for pair in cache.layers),
+                None,
+            )
+        self.peak_bytes = max(self.peak_bytes, self.retained(result))
+        return result
+
+    def close(self):
+        self.model = self.decoder = None
+
+
+class Transformer(Autoregressive):
+    """Normalized decoder-only model on the declared sites, with optional learned phase."""
+
+    def __init__(
+        self,
+        space,
+        *,
+        d_model=64,
+        n_heads=4,
+        n_layers=4,
+        dim_feedforward=256,
+        complex_phase=True,
+        phase_model=None,
+        dtype=torch.float64,
+        device=None,
+    ):
+        if min(d_model, n_heads, n_layers, dim_feedforward) < 1 or d_model % n_heads:
+            raise ValueError(
+                "positive Transformer dimensions and d_model divisible by n_heads required"
+            )
+        if dtype != torch.float64:
+            raise ValueError("autoregressive Transformer requires FP64 parameters")
+        factory = dict(dtype=dtype, device=device)
+        dim = max(space.dims)
+        decoder = _Decoder(
+            len(space.dims), dim, d_model, n_heads, n_layers, dim_feedforward, factory
+        )
+        if phase_model is None and complex_phase:
+            phase_model = _Phase(len(space.dims), dim, factory)
+        super().__init__(space, decoder, phase_model)
+
+    def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
+        if space is not self.space or self.amplitude_model.tokens.weight.device != device:
+            raise ValueError("decode session requires the model's space and device")
+        if cache not in ("contiguous", "shared_prefix", "auto"):
+            return None
+        return _DecodeSession(self, device, cache == "shared_prefix", memory_budget_bytes)
