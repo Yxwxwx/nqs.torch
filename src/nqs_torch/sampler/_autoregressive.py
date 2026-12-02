@@ -1,10 +1,11 @@
 """Independent Born draws and their exact multinomial prefix tree."""
 
+from collections import deque
 from operator import index
 
 import torch
 
-from nqs_torch._dispatch import validate_execution
+from nqs_torch._dispatch import use_nvidia_triton, validate_execution
 from nqs_torch._wavefunction import check_wavefunction_values
 from nqs_torch.wavefunction import (
     conditional_log_probs,
@@ -15,6 +16,34 @@ from nqs_torch.wavefunction import (
 from ._state import SampleBatch
 
 
+def _check_condition(values, prefix, dim):
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.shape != (len(prefix), dim)
+        or values.dtype != torch.float64
+        or values.device != prefix.device
+    ):
+        raise ValueError(
+            "conditional_log_probs must return FP64 [batch, local_dim] on the input device"
+        )
+
+
+def _binary_rollout(condition, uniforms):
+    """Fixed-shape tensor program; the caller owns the generator and final phase."""
+    length, rows = uniforms.shape
+    x = uniforms.new_empty((rows, length), dtype=torch.int64)
+    logp = uniforms.new_zeros(rows)
+    for i in range(length):
+        prefix = x[:, :i]
+        logs = condition(prefix, site=i)
+        _check_condition(logs, prefix, 2)
+        a, b = logs.unbind(1)
+        one = (a < b) ^ (uniforms[i] < torch.minimum(a, b).exp())
+        x[:, i] = one.long()
+        logp = logp + torch.where(one, b, a)
+    return x, logp
+
+
 def _multinomial_counts(logs, counts, generator):
     """Conditional binomials use FP64 trials (exact integers through 2**53)."""
     p = logs.exp()
@@ -22,8 +51,11 @@ def _multinomial_counts(logs, counts, generator):
     result = torch.empty(p.shape, dtype=torch.int64, device=p.device)
     remaining = counts
     for i in range(p.shape[1] - 1):
-        ratio = p[:, i] / torch.where(mass[:, i] > 0, mass[:, i], 1.0)
-        draw = torch.binomial(remaining.double(), ratio, generator=generator).long()
+        head, tail = p[:, i], mass[:, i + 1]
+        # When 1 - p rounds to one, sampling the rarer side still resolves its events.
+        ratio = torch.minimum(head, tail) / torch.where(mass[:, i] > 0, mass[:, i], 1.0)
+        rare = torch.binomial(remaining.double(), ratio, generator=generator).long()
+        draw = torch.where(head > tail, remaining - rare, rare)
         result[:, i] = draw
         remaining = remaining - draw
     result[:, -1] = remaining
@@ -34,6 +66,7 @@ class AutoregressiveSampler:
     """Rank-local IID draws or unique leaves with positive occurrence counts."""
 
     provides_sample_logs = True
+    rank_local = True
 
     def __init__(
         self,
@@ -61,21 +94,29 @@ class AutoregressiveSampler:
             raise ValueError("chunk size and workspace budget must be positive")
         self.execution, self.validate = execution, validate
         self.diagnostics = {}
+        self._compiled = None
+
+    def compile(self):
+        """Explicitly compile the fixed-shape binary IID loop for tensor-only conditionals."""
+        if (
+            self.method != "iid"
+            or self.cache != "none"
+            or self.execution != "auto"
+            or self.validate
+            or any(d != 2 for d in self.space.dims)
+        ):
+            raise ValueError(
+                "compiled IID requires binary sites, cache='none', execution='auto' and validate=False"
+            )
+        self._compiled = torch.compile(_binary_rollout, fullgraph=True, dynamic=False)
+        return self
 
     def _conditional(self, condition, prefix, site, session, cache):
         if session is None:
             values = condition(prefix, site=site)
         else:
             values, cache = session.step(prefix, site=site, cache=cache)
-        if (
-            not isinstance(values, torch.Tensor)
-            or values.shape != (len(prefix), self.space.dims[site])
-            or values.dtype != torch.float64
-            or values.device != prefix.device
-        ):
-            raise ValueError(
-                "conditional_log_probs must return FP64 [batch, local_dim] on the input device"
-            )
+        _check_condition(values, prefix, self.space.dims[site])
         if self.validate:
             node = self.space.prefix_constraint.initial(len(prefix), device=prefix.device)
             for j in range(site):
@@ -98,6 +139,8 @@ class AutoregressiveSampler:
         if getattr(model, "space", self.space) is not self.space:
             raise ValueError("model and sampler must have the same space")
         device = generator.device
+        if device.type != "cpu" and device.index is None:
+            device = torch.empty(0, device=device).device
         if isinstance(model, torch.nn.Module) and any(
             t.device != device for t in (*model.parameters(), *model.buffers())
         ):
@@ -107,7 +150,11 @@ class AutoregressiveSampler:
             raise TypeError("AR sampling requires conditional_log_probs")
         length = len(self.space.dims)
         self.diagnostics = dict(
-            n_samples_local=n_samples, n_prefix_evaluations=0, max_frontier=0, tree_peak_bytes=0
+            n_samples_local=n_samples,
+            n_prefix_evaluations=0,
+            conditional_batches=0,
+            max_frontier=0,
+            tree_peak_bytes=0,
         )
         if not n_samples:
             x = torch.empty((0, length), device=device, dtype=torch.int64)
@@ -125,17 +172,15 @@ class AutoregressiveSampler:
             return logs
 
         sample = self._tree if self.method == "tree" else self._iid
-        session = None
-        if self.cache != "none":
-            session = prepare_autoregressive(
-                model,
-                space=self.space,
-                device=device,
-                cache=self.cache,
-                memory_budget_bytes=self.memory_budget_bytes,
-            )
-            if session is None and self.cache != "auto":
-                raise ValueError("model does not support the requested decode cache")
+        session = prepare_autoregressive(
+            model,
+            space=self.space,
+            device=device,
+            cache=self.cache,
+            memory_budget_bytes=self.memory_budget_bytes,
+        )
+        if session is None and self.cache not in ("none", "auto"):
+            raise ValueError("model does not support the requested decode cache")
         try:
             result = sample(condition, finish, n_samples, generator, session)
             if session is not None:
@@ -152,13 +197,13 @@ class AutoregressiveSampler:
         length = len(self.space.dims)
         row_bytes = 8 * length + 16
         space_left = self.memory_budget_bytes - n_samples * row_bytes
-        chunk = min(self.chunk_size, space_left // (row_bytes + 64 * max(self.space.dims)))
+        chunk = min(self.chunk_size, space_left // (2 * row_bytes + 64 * max(self.space.dims)))
         if session is not None:
             chunk = min(
                 chunk,
                 space_left
                 // (
-                    row_bytes
+                    2 * row_bytes
                     + 64 * max(self.space.dims)
                     + session.workspace(length - 1)
                     + session.row_bytes(length)
@@ -168,21 +213,50 @@ class AutoregressiveSampler:
             raise MemoryError("IID output and conditional workspace exceed sampling budget")
         x = torch.empty((n_samples, length), device=generator.device, dtype=torch.int64)
         logs = None
+        binary = self.execution == "auto" and all(d == 2 for d in self.space.dims)
+        draw = None
+        if binary and self._compiled is None and use_nvidia_triton(x.device, self.execution):
+            from nqs_torch._kernels.triton.sampler.binary import draw_binary as draw
+
         for start in range(0, n_samples, chunk):
             batch = x[start : start + chunk]
             logp = torch.zeros(len(batch), device=x.device, dtype=torch.float64)
             cache = None if session is None else session.initial(len(batch))
-            for site in range(length):
-                values, cache = self._conditional(condition, batch[:, :site], site, session, cache)
-                choice = torch.multinomial(values.exp(), 1, generator=generator)
-                batch[:, site] = choice[:, 0]
-                logp += values.gather(1, choice)[:, 0]
+            uniforms = (
+                torch.rand(
+                    (length, len(batch)), dtype=torch.float64, device=x.device, generator=generator
+                )
+                if binary
+                else None
+            )
+            if self._compiled is not None:
+                result, logp = self._compiled(condition, uniforms)
+                batch.copy_(result)
+            else:
+                for site in range(length):
+                    values, cache = self._conditional(
+                        condition, batch[:, :site], site, session, cache
+                    )
+                    if draw is not None:
+                        draw(values, uniforms[site], batch[:, site], logp)
+                        continue
+                    if uniforms is None:
+                        choice = torch.multinomial(values.exp(), 1, generator=generator)
+                    else:
+                        # Compare against the smaller probability directly, including exact nodes.
+                        a, b = values.unbind(1)
+                        rare = uniforms[site] < torch.minimum(a, b).exp()
+                        choice = ((a < b) ^ rare).long()[:, None]
+                    batch[:, site] = choice[:, 0]
+                    logp += values.gather(1, choice)[:, 0]
             value = finish(batch, logp)
             if logs is None:
                 logs = value.new_empty(n_samples)
             logs[start : start + len(batch)] = value
         self.diagnostics.update(
-            n_prefix_evaluations=n_samples * length, max_frontier=min(n_samples, chunk)
+            n_prefix_evaluations=n_samples * length,
+            conditional_batches=((n_samples + chunk - 1) // chunk) * length,
+            max_frontier=min(n_samples, chunk),
         )
         return SampleBatch(x, log_psi=logs)
 
@@ -192,27 +266,35 @@ class AutoregressiveSampler:
         device = generator.device
         root = torch.empty((1, 0), dtype=torch.int64, device=device)
         root_cache = None if session is None else session.initial(1)
-        pending = [
-            (
-                root,
-                root.new_tensor([n_samples]),
-                torch.zeros(1, device=device, dtype=torch.float64),
-                root_cache,
-            )
-        ]
+        pending = deque(
+            [
+                (
+                    root,
+                    root.new_tensor([n_samples]),
+                    torch.zeros(1, device=device, dtype=torch.float64),
+                    root_cache,
+                )
+            ]
+        )
         leaves, multiplicities, amplitudes = [], [], []
 
         def retained_cache(cache):
             return 0 if session is None else session.retained(cache)
 
+        def tensors_bytes(*arrays):
+            return sum(a.untyped_storage().nbytes() for a in arrays)
+
         pending_bytes = 16 + retained_cache(root_cache)
+        waiting_rows = 1
         output_bytes = 0
         length = len(self.space.dims)
         diagnostics = self.diagnostics
+        bfs = self.traversal == "bfs"
         while pending:
-            prefix, count, logp, cache = pending.pop()
+            prefix, count, logp, cache = pending.popleft() if bfs else pending.pop()
             size, site = prefix.shape
-            parent_bytes = size * (8 * site + 16) + retained_cache(cache)
+            parent_bytes = tensors_bytes(prefix, count, logp) + retained_cache(cache)
+            waiting_rows -= size
             pending_bytes -= parent_bytes
             dim = self.space.dims[site]
             # Reserve both leaf lists and the final concatenation. Each live parent
@@ -227,17 +309,28 @@ class AutoregressiveSampler:
             if site == 1 and self.traversal == "dfs":
                 capacity = 1
             if size > capacity:
-                # Own the deferred storage; a small tensor view must not retain a wide frontier.
+                # Balance blocks so a single overflow child cannot launch an entire tiny subtree.
+                blocks = (size + capacity - 1) // capacity
+                capacity = (size + blocks - 1) // blocks
+                # Account the backing storage while either frontier slice is still live.
                 deferred = None if session is None else session.branch(cache, slice(capacity, None))
-                pending.append((prefix[capacity:], count[capacity:], logp[capacity:], deferred))
+                rest = (prefix[capacity:], count[capacity:], logp[capacity:], deferred)
+                if bfs:
+                    pending.appendleft(rest)
+                else:
+                    pending.append(rest)
                 # Deferred slices retain the entire original parent storage.
-                pending_bytes += (size - capacity) * (8 * site + 16) + retained_cache(deferred)
+                pending_bytes += tensors_bytes(prefix, count, logp) + retained_cache(deferred)
+                waiting_rows += size - capacity
                 prefix, count, logp = prefix[:capacity], count[:capacity], logp[:capacity]
                 cache = None if session is None else session.branch(cache, slice(capacity))
             peak = retained + len(prefix) * per_row
             diagnostics["tree_peak_bytes"] = max(diagnostics["tree_peak_bytes"], peak)
-            diagnostics["max_frontier"] = max(diagnostics["max_frontier"], size)
+            diagnostics["max_frontier"] = max(
+                diagnostics["max_frontier"], waiting_rows + len(prefix)
+            )
             diagnostics["n_prefix_evaluations"] += len(prefix)
+            diagnostics["conditional_batches"] += 1
             logs, updated = self._conditional(condition, prefix, site, session, cache)
             counts = _multinomial_counts(logs, count, generator)
             parent, token = (counts > 0).nonzero(as_tuple=True)
@@ -255,7 +348,11 @@ class AutoregressiveSampler:
             else:
                 child_cache = None if session is None else session.branch(updated, parent)
                 pending.append((child, child_count, child_logp, child_cache))
-                pending_bytes += len(child) * (8 * (site + 1) + 16) + retained_cache(child_cache)
+                pending_bytes += tensors_bytes(child, child_count, child_logp) + retained_cache(
+                    child_cache
+                )
+                waiting_rows += len(child)
+            del cache, updated, parent, token, counts, logs
 
         def join(parts):
             return parts[0] if len(parts) == 1 else torch.cat(parts)

@@ -4,12 +4,14 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+
 
 def _require(condition, message):
     # Derivative transforms receive validated physical rows. Tensor-dependent control
     # flow is unsupported inside vmap; normal CUDA evaluation enqueues the check.
     if not torch._C._are_functorch_transforms_active():
-        if condition.device.type == "cpu":
+        if condition.device.type == "cpu" and not torch.compiler.is_compiling():
             if not condition:
                 raise ValueError(message)
         else:
@@ -31,8 +33,10 @@ def _normalized(logits, allowed):
 class Autoregressive(nn.Module):
     """Compose causal logits on right-shifted tokens and a real phase on complete rows."""
 
-    def __init__(self, space, amplitude_model, phase_model=None):
+    def __init__(self, space, amplitude_model, phase_model=None, *, execution="auto"):
         super().__init__()
+        validate_execution(execution)
+        self.execution = execution
         self.space = space
         self.amplitude_model = amplitude_model
         self.phase_model = phase_model
@@ -46,6 +50,18 @@ class Autoregressive(nn.Module):
         if x.dtype != torch.int64 or x.ndim != 2:
             raise ValueError("expected int64 local IDs [batch, sites]")
         length = x.shape[1]
+        if (
+            self.space.axes
+            and length >= 4
+            and self.bos <= 32
+            and x.is_cuda
+            and not torch._C._are_functorch_transforms_active()
+            and use_nvidia_triton(x.device, self.execution)
+        ):
+            from nqs_torch._kernels.triton.hilbert.prefix import prefix_masks
+
+            width = self.space.dims[length] if last else self.bos
+            return prefix_masks(x, self.constraint.packed_tables(x.device), width, last)
         tables = self.constraint.tables(x.device)
         if not self.space.axes:
             dims = x.new_tensor(self.space.dims)

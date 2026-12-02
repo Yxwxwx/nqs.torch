@@ -86,11 +86,28 @@ class MCState:
     def sample(self):
         """Return this rank's share of the global batch at the current parameters."""
         _, n_local = self.parallel.partition(self.n_samples)
-        samples, state = self.sampler.sample(
-            self.model, state=self.sampler_state, n_samples=n_local, generator=self.sampler_rng
+        samples, state = self._local_call(
+            self.sampler.sample,
+            self.model,
+            state=self.sampler_state,
+            n_samples=n_local,
+            generator=self.sampler_rng,
         )
         self.sampler_state = state
         return samples
+
+    def _local_call(self, fn, *args, **kwargs):
+        if self.parallel.group is None or not getattr(self.sampler, "rank_local", False):
+            return fn(*args, **kwargs)
+        error = None
+        try:
+            result = fn(*args, **kwargs)
+        except Exception as exc:
+            error = exc
+        failed = torch.tensor(error is not None, device=self.sampler_rng.device, dtype=torch.int32)
+        if self.parallel.max_(failed).item():
+            raise RuntimeError("rank-local sample or estimate failed") from error
+        return result
 
     def _sample_for_estimate(self, estimator):
         # Only this private immediately-consumed sample can supply a center cache.
@@ -126,13 +143,25 @@ class MCState:
         ):
             known = samples.log_psi
         weights = samples.normalized_weights(self.parallel)
-        if samples.counts is None and known is None:
-            obs = Observations(
-                estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
-            )
-        else:
+        if samples.counts is not None:
+            positive = weights > 0
+            if not positive.all():
+                samples = SampleBatch(
+                    samples.configurations[positive],
+                    weights=None if samples.weights is None else samples.weights[positive],
+                    counts=samples.counts[positive],
+                    log_psi=None if samples.log_psi is None else samples.log_psi[positive],
+                )
+                known = None if known is None else known[positive]
+                weights = weights[positive]
+
+        def observe():
             batch_estimator = getattr(estimator, "estimate_batch", None)
-            if batch_estimator is not None:
+            if samples.counts is None and known is None:
+                obs = Observations(
+                    estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
+                )
+            elif batch_estimator is not None:
                 obs = batch_estimator(
                     H,
                     self.model,
@@ -145,12 +174,26 @@ class MCState:
                 obs = observe_counts(
                     estimator, H, self.model, samples, self.estimator_rng, self.chunk_size
                 )
+            shape = (len(samples.configurations),)
+            device = samples.configurations.device
+            if (
+                not isinstance(obs.values, torch.Tensor)
+                or obs.values.shape != shape
+                or obs.values.device != device
+            ):
+                raise ValueError("estimator must return [B] on the configuration device")
+            if (obs.m2_real is None) != (obs.m2_abs is None) or any(
+                t.shape != shape or t.device != device or not t.is_floating_point()
+                for t in (obs.m2_real, obs.m2_abs)
+                if t is not None
+            ):
+                raise ValueError(
+                    "both within-row moments must be real [B] on the configuration device"
+                )
+            return obs
+
+        obs = self._local_call(observe)
         values = obs.values
-        if (
-            values.shape != (len(samples.configurations),)
-            or values.device != samples.configurations.device
-        ):
-            raise ValueError("estimator must return [B] on the configuration device")
         # Empty ranks and real/complex model outputs need agreement on collective dtype.
         values = values.to(torch.complex128)
         anchor = (
@@ -158,7 +201,15 @@ class MCState:
             if len(values)
             else values.real.new_full((2,), -torch.inf)
         )
-        checks = self.parallel.max_(torch.cat((anchor, (~torch.isfinite(values)).any()[None])))
+        invalid = ~torch.isfinite(values).all()
+        if obs.m2_real is not None:
+            invalid |= ~(
+                torch.isfinite(obs.m2_real)
+                & torch.isfinite(obs.m2_abs)
+                & (obs.m2_real >= 0)
+                & (obs.m2_abs >= 0)
+            ).all()
+        checks = self.parallel.max_(torch.cat((anchor, invalid[None])))
         if checks[2]:
             raise ValueError("estimator returned nonfinite sample values")
         # Remove a common offset before the reduction so a constant observable has zero force.

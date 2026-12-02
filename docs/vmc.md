@@ -117,3 +117,7 @@ torchrun --standalone --nproc-per-node=4 examples/hydrogen_chain_vmc.py \
   --device cuda --integrals h50.npz --orbitals h50-rhf-orbitals.npz \
   --spin-restricted --steps 20 --checkpoint h50.chk --checkpoint-every 5
 ```
+
+### 独立自回归抽样
+
+`AutoregressiveSampler` 可返回逐次独立抽样，也可返回每个唯一组态的出现次数。相同的 `MCState`、优化器、四卡样本分配与 HDF5 检查点适用于这两种表示。[自回归 VMC](autoregressive.md)

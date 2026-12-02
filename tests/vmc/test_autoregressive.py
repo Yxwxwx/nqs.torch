@@ -80,9 +80,14 @@ def test_prefix_automaton_and_proposal_against_independent_enumeration():
     large = Space([(b, c)] * 150, sector={0: 75})
     assert large.index.dimension > 2**127
     assert large.prefix_constraint.nbytes < 2**20
+    bad = torch.tensor([-1, 999])
+    assert not constraint.allowed(bad, site=0).any()
+    assert constraint.advance(bad, site=0, values=bad).tolist() == [-1, -1]
 
 
 def test_iid_conditionals_normalization_phase_and_registered_model():
+    from unittest.mock import patch
+
     space = Space(
         [(Q(), Q(1, 0, 0)), (Q(), Q(1, 0, 0), Q(2, 0, 0)), (Q(), Q(1, 0, 0))], sector={0: 2}
     )
@@ -119,6 +124,20 @@ def test_iid_conditionals_normalization_phase_and_registered_model():
     assert torch.equal(rng.get_state(), saved)
     with pytest.raises(TypeError, match="conditional"):
         sampler.sample(Phase(), generator=rng, n_samples=1)
+    with pytest.raises(ValueError, match="binary"):
+        sampler.compile()
+    binary = Autoregressive(spin_space(4), Table(2), Phase())
+    small = AutoregressiveSampler(binary.space, cache="none")
+    g = torch.Generator().manual_seed(133)
+    baseline = small.sample(binary, generator=g, n_samples=13)[0]
+    compile_graph = torch.compile
+    with patch(
+        "torch.compile", side_effect=lambda fun, **kw: compile_graph(fun, backend="eager", **kw)
+    ):
+        small.compile()
+    optimized = small.sample(binary, generator=g.manual_seed(133), n_samples=13)[0]
+    torch.testing.assert_close(optimized.configurations, baseline.configurations)
+    torch.testing.assert_close(optimized.log_psi, baseline.log_psi)
     with pytest.raises(ValueError, match="illegal"):
         model(torch.zeros((1, 3), dtype=torch.long))
     with torch.no_grad():
@@ -155,6 +174,14 @@ def test_fullsum_force_matches_dense_rayleigh_finite_differences():
 
 
 def test_tree_multinomial_law_budget_and_replay():
+    from nqs_torch.sampler._autoregressive import _multinomial_counts
+
+    # At this probability 1-p rounds to one in FP64, yet rare events are observable.
+    g = torch.Generator().manual_seed(106)
+    logs = torch.tensor([[0.0, np.log(1e-17)]], dtype=torch.float64).expand(256, 2)
+    trials = torch.full((256,), 2**53)
+    tiny = _multinomial_counts(logs, trials, g)
+    assert torch.equal(tiny.sum(1), trials) and 1 <= tiny[:, 1].sum() < 55
     model = Autoregressive(spin_space(2), Table(2))
     x = model.space.index.unrank(torch.arange(4))
     p = (2 * model(x).real.detach()).exp()
@@ -247,6 +274,20 @@ def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
             sa = compare(counted, flat, est)
             if weight is None:
                 assert sa.effective_samples == pytest.approx(14) and sa.autocorrelation_time == 1
+    for method in ("direct", "semistochastic"):
+        est = LocalEnergyEstimator(method=method, threshold=2, n_draws=3, chunk_size=3)
+        state.estimator_rng.manual_seed(592)
+        out = state.estimate(h, samples=SampleBatch(x, counts=counts), estimator=est)
+        rng = torch.Generator().manual_seed(592)
+        expanded = torch.cat(
+            [est(h, model, part, generator=rng) for part in flat.configurations.split(3)]
+        )
+        for i, observations in enumerate(expanded.split(counts[:3].tolist())):
+            delta = observations - observations.mean()
+            torch.testing.assert_close(out.values[i], observations.mean())
+            torch.testing.assert_close(out.m2_real[i], delta.real.square().sum())
+            torch.testing.assert_close(out.m2_abs[i], delta.abs().square().sum())
+        assert torch.equal(state.estimator_rng.get_state(), rng.get_state())
 
 
 def transformer_oracle(device):
@@ -320,7 +361,18 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
 
 @pytest.mark.gpu
 def test_transformer_fp64_on_accelerator():
-    transformer_oracle(torch.device("cuda", torch.cuda.current_device()))
+    device = torch.device("cuda", torch.cuda.current_device())
+    transformer_oracle(device)
+    groups = ("U1", "Z3", "AbelianPG")
+    q = [Q(*v, groups=groups) for v in ((0, 0, 0), (-2, 2, 1), (1, 1, 4))]
+    space = Space([q, q[:2], q, q, q[:2], q, q, q], sector={0: 0, 2: 0})
+    x = space.random_states(35, generator=torch.Generator(device=device).manual_seed(315))
+    ar = Autoregressive(space, Table(3)).to(device)
+    for last, y in [(False, x), (False, x[::2]), (True, x[:, :4]), (True, x[:, :-1])]:
+        ar.execution = "torch"
+        expected = ar._masks(y, last=last)
+        ar.execution = "auto"
+        torch.testing.assert_close(ar._masks(y, last=last), expected)
 
 
 def test_prefix_neighbors_packed_cache_and_stale_sample_logs():

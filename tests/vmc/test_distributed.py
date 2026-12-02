@@ -414,3 +414,65 @@ def test_spin_restricted_minsr_checkpoint_continues_on_four_ranks(workers, tmp_p
     assert torch.equal(
         resumed.state.sampler_state.configurations, original.state.sampler_state.configurations
     )
+
+
+def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_path):
+    from nqs_torch.models import Transformer
+    from nqs_torch.sampler import AutoregressiveSampler
+
+    from .test_autoregressive import transverse_field
+
+    parallel, device = workers
+    h = transverse_field(4)
+
+    def build():
+        torch.manual_seed(241)
+        m = Transformer(h.space, d_model=4, n_heads=1, n_layers=1, dim_feedforward=8).to(device)
+        s = AutoregressiveSampler(h.space, method="tree")
+        state = MCState(m, s, n_samples=2, parallel=parallel, seed=191)
+        return VMC(
+            h,
+            state=state,
+            optimizer=torch.optim.Adam(m.parameters(), lr=0.002),
+            estimator=LocalEnergyEstimator(method="semistochastic", threshold=2.0, n_draws=3),
+        )
+
+    vmc = build()
+    step = vmc.step()
+    assert step.sampling["n_unique_local_sum"] == 2
+    assert step.statistics.effective_samples == pytest.approx(2)
+    path = parallel.broadcast_object(str(tmp_path / "ar.chk") if parallel.rank == 0 else None)
+    save_checkpoint(vmc, path, fingerprint="ar-test")
+    vmc.state.n_samples = 11
+    expected = vmc.step()
+    replay = build()
+    load_checkpoint(replay, path, fingerprint="ar-test")
+    replay.state.n_samples = 11
+    actual = replay.step()
+    for a, b in zip(vmc.state.model.parameters(), replay.state.model.parameters(), strict=True):
+        torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert actual.energy == expected.energy and actual.sampling["n_samples_global"] == 11
+    assert actual.statistics.effective_samples == pytest.approx(11)
+    assert replay.state.sampler_state is None
+    for name in ("sampler_rng", "estimator_rng"):
+        assert torch.equal(
+            getattr(vmc.state, name).get_state(), getattr(replay.state, name).get_state()
+        )
+    # Compare a globally centered, sampled force with the same rows evaluated on one rank.
+    obs = replay.state.estimate(h)
+    rows = parallel.row_counts(len(obs.weights), device)
+    x = torch.stack(
+        [parallel.gather_vector(col.contiguous(), rows) for col in obs.samples.configurations.T],
+        dim=1,
+    )
+    ws = parallel.gather_vector(obs.weights, rows)
+    vals = parallel.gather_vector(obs.values, rows)
+    _, want = MCState(replay.state.model, replay.state.sampler).expectation_gradient(
+        MonteCarloEstimate(SampleBatch(x), vals, ws, (vals * ws).sum())
+    )
+    _, got = replay.state.expectation_gradient(obs)
+    torch.testing.assert_close(got, want, atol=1e-10, rtol=1e-9)
+    if parallel.rank == 0:
+        replay.state.sampler.memory_budget_bytes = 1
+    with pytest.raises(RuntimeError, match="rank-local"):
+        replay.state.sample()

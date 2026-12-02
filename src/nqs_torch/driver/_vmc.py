@@ -29,6 +29,8 @@ class VMCStep:
     peak_gpu_bytes: int | None = None
     solver_residual: float | None = None
     solver_iterations: int | None = None
+    sampling: dict | None = None
+    peak_gpu_reserved_bytes: int | None = None
 
 
 class VMC:
@@ -71,6 +73,7 @@ class VMC:
             raise ValueError("VMC needs at least one trainable parameter")
         self.optimizer.zero_grad(set_to_none=True)
         statistics, acceptance_rate, solver = None, None, None
+        sampling = None
         if hasattr(self.state, "estimate"):
             draw = getattr(self.state, "_sample_for_estimate", None)
             samples = (
@@ -125,6 +128,24 @@ class VMC:
                     )
 
                 statistics = stage("statistics", summarize)
+                sampler = getattr(self.state, "sampler", None)
+                metrics = getattr(sampler, "diagnostics", None)
+                if isinstance(metrics, dict) and "n_samples_local" in metrics:
+                    batch = estimate.samples
+                    unique = (
+                        len(batch.configurations)
+                        if batch.counts is not None
+                        else len(batch.configurations.unique(dim=0))
+                    )
+                    local = metrics["n_samples_local"]
+                    n, u = parallel.sum_(batch.configurations.new_tensor([local, unique])).tolist()
+                    sampling = dict(
+                        metrics,
+                        n_samples_global=n,
+                        n_unique_local=unique,
+                        n_unique_local_sum=u,
+                        compression_ratio=n / u if u else None,
+                    )
                 sampler_state = getattr(self.state, "sampler_state", None)
                 if sampler_state is not None and hasattr(sampler_state, "attempts"):
                     counters = torch.tensor(
@@ -146,7 +167,7 @@ class VMC:
         self.state.reset()
         self.iteration += 1
         seconds = perf_counter() - start
-        peak_gpu, peak_cpu = None, None
+        peak_gpu, peak_cpu, reserved = None, None, None
         if diagnostics:
             timed = torch.tensor([*timings.values(), seconds], device=device, dtype=torch.float64)
             *times, seconds = parallel.max_(timed).tolist()
@@ -154,8 +175,12 @@ class VMC:
             peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
             if device.type == "cuda":
                 peak_gpu = torch.cuda.max_memory_allocated(device)
-            peaks = torch.tensor([peak_cpu, peak_gpu or 0], device=device, dtype=torch.int64)
-            peak_cpu, _peak_gpu = parallel.max_(peaks).tolist()
+                reserved = torch.cuda.max_memory_reserved(device)
+            peaks = torch.tensor(
+                [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
+            )
+            peak_cpu, _peak_gpu, _reserved = parallel.max_(peaks).tolist()
+            reserved = _reserved if device.type == "cuda" else None
             peak_gpu = _peak_gpu if device.type == "cuda" else None
         return VMCStep(
             self.iteration,
@@ -169,6 +194,8 @@ class VMC:
             peak_gpu,
             None if solver is None else solver.residual,
             None if solver is None else solver.iterations,
+            sampling,
+            reserved,
         )
 
     def run(self, n_steps, *, callback=None, log_every=1):

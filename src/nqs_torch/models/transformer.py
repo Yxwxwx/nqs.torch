@@ -36,11 +36,24 @@ class _Block(nn.Module):
         if history is not None:
             k = torch.cat((history[0], k), dim=2)
             v = torch.cat((history[1], v), dim=2)
-        # Explicit math attention supports both forward- and reverse-mode transforms on SM70.
-        scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
-        if mask is not None:
-            scores = scores.masked_fill(mask, -torch.inf)
-        attended = scores.softmax(-1) @ v
+        if (
+            x.device.type == "cpu"
+            and not torch.is_grad_enabled()
+            and not torch._C._are_functorch_transforms_active()
+        ):
+            attended = nn.functional.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                attn_mask=(~mask if mask is not None and history is not None else None),
+                is_causal=mask is not None and history is None,
+            )
+        else:
+            # Math attention supports forward and reverse AD, including vmap on Volta.
+            scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
+            if mask is not None:
+                scores = scores.masked_fill(mask, -torch.inf)
+            attended = scores.softmax(-1) @ v
         x = x + self.output(attended.transpose(1, 2).reshape(b, t, w))
         return x + self.mlp(x), (k, v)
 
@@ -91,18 +104,23 @@ class _Cache(NamedTuple):
 class _DecodeSession:
     """For shared history each depth owns K,V only for distinct consumed prefixes."""
 
-    def __init__(self, model, device, shared, budget):
+    def __init__(self, model, device, policy, budget):
         self.model = model
         self.decoder = model.amplitude_model
         self.tables = model.constraint.tables(device)
-        self.device, self.shared, self.budget = device, shared, budget
+        self.device, self.budget = device, budget
+        self.shared, self.uncached = policy == "shared_prefix", policy == "none"
         self.peak_bytes = self.materialized_bytes = 0
 
     def initial(self, batch_size):
+        if self.uncached:
+            return None
         node = torch.zeros(batch_size, dtype=torch.int64, device=self.device)
         return _Cache(node, (), node.new_empty((batch_size, 0)) if self.shared else None)
 
     def row_bytes(self, site):
+        if self.uncached:
+            return 0
         decoder = self.decoder
         return (
             8 * (1 + site * int(self.shared))
@@ -111,6 +129,20 @@ class _DecodeSession:
 
     def workspace(self, site):
         dec = self.decoder
+        if self.uncached:
+            t = site + 1
+            return (
+                8
+                * t
+                * (
+                    12 * dec.width
+                    + 2 * len(dec.blocks) * dec.width
+                    + 3 * dec.hidden
+                    + 3 * dec.heads * t
+                    + 4 * self.model.bos
+                    + 10
+                )
+            )
         return 3 * self.row_bytes(site + 1) + 8 * (
             12 * dec.width + 3 * dec.hidden + 3 * dec.heads * (site + 1)
         )
@@ -120,9 +152,13 @@ class _DecodeSession:
             return 0
         data = (cache.node,) if cache.paths is None else (cache.node, cache.paths)
         pages = cache.layers if self.shared else (cache.layers,)
-        return sum(t.untyped_storage().nbytes() for t in data) + sum(
-            t.untyped_storage().nbytes() for page in pages for pair in page for t in pair
-        )
+        storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in data}
+        for page in pages:
+            for pair in page:
+                for t in pair:
+                    buf = t.untyped_storage()
+                    storage[buf.data_ptr()] = buf.nbytes()
+        return sum(storage.values())
 
     @torch.no_grad()
     def step(self, prefix, *, site, cache):
@@ -130,6 +166,8 @@ class _DecodeSession:
             raise RuntimeError("decode session is closed")
         if len(prefix) * self.workspace(site) + self.retained(cache) > self.budget:
             raise MemoryError("incremental KV history and attention workspace exceed budget")
+        if self.uncached:
+            return self.model.conditional_log_probs(prefix, site=site), None
         node = cache.node
         if site:
             token = prefix[:, -1:]
@@ -152,7 +190,10 @@ class _DecodeSession:
         logits, updated = self.decoder.decode(token, start=site, history=history if site else None)
         if self.shared:
             # Own only the new token; a view into concatenated history would retain it.
-            page = tuple(tuple(t[:, :, -1].contiguous().clone() for t in pair) for pair in updated)
+            page = tuple(
+                tuple(t[:, :, -1].clone(memory_format=torch.contiguous_format) for t in pair)
+                for pair in updated
+            )
             paths = torch.cat(
                 (cache.paths, torch.arange(len(node), device=node.device)[:, None]), dim=1
             )
@@ -165,6 +206,8 @@ class _DecodeSession:
         ), out
 
     def branch(self, cache, parent):
+        if self.uncached:
+            return None
         if self.shared:
             result = _Cache(cache.node[parent], cache.layers, cache.paths[parent])
         else:
@@ -183,8 +226,6 @@ class _DecodeSession:
 class Transformer(Autoregressive):
     """Normalized decoder-only model on the declared sites, with optional learned phase."""
 
-    sample_log_reuse = True
-
     def __init__(
         self,
         space,
@@ -198,6 +239,7 @@ class Transformer(Autoregressive):
         phase_model=None,
         dtype=torch.float64,
         device=None,
+        execution="auto",
     ):
         if min(d_model, n_heads, n_layers, dim_feedforward) < 1 or d_model % n_heads:
             raise ValueError(
@@ -212,7 +254,10 @@ class Transformer(Autoregressive):
         )
         if phase_model is None and complex_phase:
             phase_model = _Phase(len(space.dims), dim, factory)
-        super().__init__(space, decoder, phase_model)
+        super().__init__(space, decoder, phase_model, execution=execution)
+        self.sample_log_reuse = type(self) is Transformer and (
+            phase_model is None or type(phase_model) is _Phase
+        )
         self.neighbor_cache_bytes = index(neighbor_cache_bytes)
         if self.neighbor_cache_bytes < 0:
             raise ValueError("neighbor cache bytes must be nonnegative")
@@ -220,9 +265,9 @@ class Transformer(Autoregressive):
     def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
             raise ValueError("decode session requires the model's space and device")
-        if cache not in ("contiguous", "shared_prefix", "auto"):
+        if cache not in ("contiguous", "shared_prefix", "auto", "none"):
             return None
-        return _DecodeSession(self, device, cache == "shared_prefix", memory_budget_bytes)
+        return _DecodeSession(self, device, cache, memory_budget_bytes)
 
     def prepare_neighbors(self, x, *, n_neighbors):
         """Reuse center K,V up to the first changed token in compact exact rows."""

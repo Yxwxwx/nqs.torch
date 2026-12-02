@@ -60,21 +60,49 @@ class PrefixConstraint:
             levels.append(torch.tensor(rows, dtype=torch.int64))
             retained += 8 * slots
             remaining = destinations
-        self.nbytes = retained
-        self._devices = {torch.device("cpu"): tuple(levels)}
+        # Include level offsets and widths in the same transfer as the transition IDs.
+        offset = 2 * len(levels)
+        self._levels = []
+        layout = []
+        for t in levels:
+            self._levels.append((offset, t.shape))
+            layout.extend((offset, t.shape[1]))
+            offset += t.numel()
+        packed = torch.cat([torch.tensor(layout, dtype=torch.int64), *(t.view(-1) for t in levels)])
+        self.nbytes = packed.nbytes
+        self._packed = {torch.device("cpu"): packed}
+        self._devices = {}
+
+    def packed_tables(self, device):
+        """Level (offset, width) pairs followed by row-major successor IDs."""
+        device = torch.device(device)
+        if device.index is None and device.type != "cpu":
+            device = torch.empty(0, device=device).device
+        if device not in self._packed:
+            self._packed[device] = self._packed[torch.device("cpu")].to(device)
+        return self._packed[device]
 
     def tables(self, device):
-        device = torch.device(device)
+        packed = self.packed_tables(device)
+        device = packed.device
         if device not in self._devices:
-            self._devices[device] = tuple(t.to(device) for t in self._devices[torch.device("cpu")])
+            self._devices[device] = tuple(
+                packed.narrow(0, offset, shape.numel()).view(shape)
+                for offset, shape in self._levels
+            )
         return self._devices[device]
 
     def initial(self, batch_size, *, device):
         return torch.zeros(batch_size, device=device, dtype=torch.int64)
 
     def allowed(self, node, *, site):
-        return self.tables(node.device)[site][node] >= 0
+        table = self.tables(node.device)[site]
+        valid = (node >= 0) & (node < len(table))
+        return (table[node.clamp(0, len(table) - 1)] >= 0) & valid[:, None]
 
     def advance(self, node, *, site, values):
         """Advance validated IDs; an illegal transition has destination -1."""
-        return self.tables(node.device)[site][node, values]
+        table = self.tables(node.device)[site]
+        valid = (node >= 0) & (node < len(table)) & (values >= 0) & (values < table.shape[1])
+        result = table[node.clamp(0, len(table) - 1), values.clamp(0, table.shape[1] - 1)]
+        return torch.where(valid, result, -1)

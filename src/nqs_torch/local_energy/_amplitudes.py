@@ -6,7 +6,7 @@ from ..hilbert._configuration import pack_ids
 
 
 class AmplitudeCache:
-    """FIFO window of full keys and absolute logs. A miss always evaluates the model."""
+    """Bounded window of full keys and absolute logs. A miss always evaluates the model."""
 
     def __init__(self, space, budget, seed=None, info=None):
         self.bits = max(1, (max(space.dims) - 1).bit_length()) if space is not None else None

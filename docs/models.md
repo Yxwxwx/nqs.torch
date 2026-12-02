@@ -215,3 +215,7 @@ H₁₂ 和 Fe₂S₂ 的完整更新耗时区间仍重叠。
   每块因子为形状 `[B,in]` 的激活和可视作 `[B,components,out]` 的导数，
   两者外积给出权重梯度。`products` 可为 `None` 或本批的 `LogLinearization`。
   内存预算、样本权重、全局中心化与求解仍由求解器管理。
+
+## 自回归波函数
+
+`Autoregressive` 将用户的因果 logits 网络与可选相位网络组合起来。`Transformer` 提供全序列求导与逐位 KV 解码。两者都能直接传给现有变分态。[模型与采样接口](autoregressive.md)

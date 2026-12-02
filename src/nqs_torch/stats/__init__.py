@@ -109,6 +109,7 @@ def energy_statistics(
         raise ValueError("max_lag must be positive")
     tau = _autocorrelation(score, samples, zero_lag, parallel, max_lag)
     n_eff = 1 / mass_sq
-    error = (zero_lag * tau * n_eff / (n_eff - 1)) ** 0.5 if n_eff > 1 else float("nan")
+    dof = max(n_eff - 1, 1) if samples.chain_ids is not None else n_eff - 1
+    error = (zero_lag * tau * n_eff / dof) ** 0.5 if n_eff > 1 else float("nan")
     energy = mean.item()
     return EnergyStats(energy.real, energy.imag, error, variance, tau, max(1.0, n_eff / tau))
