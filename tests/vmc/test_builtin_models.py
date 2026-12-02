@@ -106,6 +106,22 @@ def test_slater_and_multislater_against_independent_determinants():
         Slater(_sgf(3, 1), orbitals=torch.zeros(3, 1, dtype=torch.complex128))
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_single_complex_slater_log_differential(device):
+    diagonal = torch.tensor([2j, -1 + 0.3j, 1e-14 + 2e-14j], dtype=torch.complex128, device=device)
+    model = Slater(_sgf(3, 3), orbitals=diagonal.diag(), complex_orbitals=True, device=device)
+    x = torch.ones(1, 3, dtype=torch.int64, device=device)
+    params = dict(model.named_parameters())
+    delta = {k: torch.ones_like(p) for k, p in params.items()}
+    value, tangent = jvp(lambda p: functional_call(model, p, (x,)), (params,), (delta,))
+    expected = ((1 + 1j) / diagonal).sum()
+    torch.testing.assert_close(tangent[0], expected, rtol=1e-12, atol=1e-12)
+    target = torch.full_like(value, 0.4 - 0.7j)
+    grad = torch.autograd.grad(model(x), tuple(params.values()), target)
+    torch.testing.assert_close(sum(g.sum() for g in grad), (target.conj() * expected).real.sum())
+    torch.testing.assert_close(value.exp(), diagonal.prod()[None], atol=1e-26, rtol=1e-12)
+
+
 @torch.no_grad()
 def test_builtin_neighbor_values_with_wide_changes_and_slater_nodes():
     space = _sz(4, 4, 0)

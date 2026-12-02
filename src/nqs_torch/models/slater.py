@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from nqs_torch._dispatch import validate_execution
+from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import PreparedNeighbors
 
 from ._ops._determinant import determinant_sum
@@ -76,21 +77,24 @@ class Slater(nn.Module):
             "_modes", torch.arange(modes, device=self.orbitals.device), persistent=False
         )
 
-    def _evaluate(self, x, log_scale):
+    def _occupied_matrix(self, x):
         rows = occupied_rows(x, self._modes, self._bits, self.n_electrons)
         orbitals = _spectral_input(self.orbitals, self.orbitals_imag)
-        matrices = orbitals[rows].unsqueeze(1)
-        return determinant_sum(
-            matrices, orbitals.new_ones(1), log_scale=log_scale, execution=self.execution
-        )
+        return orbitals[rows]
 
     def forward(self, x):
         """Return [B] complex log amplitude in ascending spin-orbital order."""
-        return self._evaluate(x, None)
+        # A single nonzero log determinant has an LU-based differential.
+        factor = torch.linalg.slogdet if self.execution == "torch" else slogdet
+        phase, logabs = factor(self._occupied_matrix(x))
+        return torch.complex(logabs, torch.where(phase == 0, 0.0, phase.angle()))
 
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes, including their derivatives at nodes."""
-        return self._evaluate(x, log_scale)
+        matrix = self._occupied_matrix(x).unsqueeze(1)
+        return determinant_sum(
+            matrix, matrix.new_ones(1), log_scale=log_scale, execution=self.execution
+        )
 
     def prepare_neighbors(self, x, *, n_neighbors):
         """Reuse fixed-within-call orbitals for rank-one and rank-two row changes."""
