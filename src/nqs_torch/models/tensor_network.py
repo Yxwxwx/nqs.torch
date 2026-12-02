@@ -11,8 +11,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from nqs_torch._quimb._contraction import DenseContraction, polar, scaled_amplitude
-from nqs_torch._wavefunction import _require
+from nqs_torch._quimb._contraction import DenseContraction, polar
+from nqs_torch._wavefunction import _require, scale_amplitude
 
 from ._ops._neighbors import has_plain_forward
 
@@ -85,6 +85,14 @@ class TensorNetworkWavefunction(nn.Module):
             t = torch.as_tensor(array).detach()
             if not (t.is_floating_point() or t.is_complex()):
                 raise TypeError("tensor-network parameters must be floating point or complex")
+            span = 1
+            for stride, extent in sorted(zip(t.stride(), t.shape)):
+                if extent > 1:
+                    if stride < span:
+                        raise ValueError(
+                            "overlapping parameter views inside one tensor are unsupported"
+                        )
+                    span += (extent - 1) * stride
             key = (t.device, t.data_ptr(), t.shape, t.stride(), t.dtype, t.is_conj(), t.is_neg())
             if key in identities:
                 return identities[key]
@@ -213,7 +221,8 @@ class TensorNetworkWavefunction(nn.Module):
     def _evaluate(self, x, log_scale):
         anchor = getattr(self, self._leaves[0][0])
         if (
-            x.ndim != 2
+            not isinstance(x, torch.Tensor)
+            or x.ndim != 2
             or x.shape[1] != len(self._sites)
             or x.dtype != torch.int64
             or x.device != anchor.device
@@ -250,7 +259,7 @@ class TensorNetworkWavefunction(nn.Module):
             output.append(
                 polar(value, scale)
                 if log_scale is None
-                else scaled_amplitude(value, scale, shift).to(torch.complex128)
+                else scale_amplitude(value, scale - shift).to(torch.complex128)
             )
         return output[0] if len(output) == 1 else torch.cat(output)
 
@@ -269,6 +278,9 @@ class TensorNetworkWavefunction(nn.Module):
     def _prepare(self, *, space, device, cache, memory_budget_bytes):
         from nqs_torch._quimb._sampling import MPSSession
 
+        device = torch.device(device)
+        if device.type != "cpu" and device.index is None:
+            device = torch.empty(0, device=device).device
         if (
             space is not self.space
             or torch.device(device) != getattr(self, self._leaves[0][0]).device

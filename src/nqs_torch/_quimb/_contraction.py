@@ -19,11 +19,6 @@ def polar(value, scale):
     return torch.complex(value.abs().log() + scale, torch.where(value == 0, 0.0, value.angle()))
 
 
-def scaled_amplitude(value, scale, log_scale):
-    """Use the contracted mantissa directly so zero entries retain their tangents."""
-    return value * (scale - log_scale).exp()
-
-
 class DenseContraction:
     def __init__(self, tensors, site_inds, optimize, element_bytes):
         import cotengra as ctg

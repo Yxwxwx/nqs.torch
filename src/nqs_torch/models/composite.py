@@ -3,7 +3,7 @@
 import torch
 from torch import nn
 
-from nqs_torch._wavefunction import _require, wavefunction_values
+from nqs_torch._wavefunction import _require, scale_amplitude, wavefunction_values
 from nqs_torch.wavefunction import PreparedNeighbors, prepare_neighbors
 
 from ._ops._neighbors import has_plain_forward
@@ -79,4 +79,4 @@ class ProductWavefunction(nn.Module):
                 value = amplitude(x, log_scale=shift)
             total = total + shift
             product = product * value
-        return product * total.exp()
+        return scale_amplitude(product, total)

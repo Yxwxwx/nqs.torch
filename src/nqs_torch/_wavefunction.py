@@ -1,5 +1,7 @@
 """Tensor contracts shared by sampling, estimators and differentiation."""
 
+import math
+
 import torch
 
 
@@ -12,6 +14,20 @@ def _require(condition, message):
                 raise ValueError(message)
         else:
             torch._assert_async(condition, message)
+
+
+def scale_amplitude(value, log_multiplier):
+    """Apply a real exponential scale without overflowing the multiplier at a node."""
+    # Beyond this interval every nonzero FP64 component already over/underflows.
+    # ldexp scales its mantissa directly, retaining exact zero and representable products.
+    bounded = log_multiplier.clamp(-2048.0, 2048.0)
+    power = (bounded / math.log(2)).round().detach()
+    fraction = (bounded - power * math.log(2)).exp()
+    power = power.to(torch.int32)
+    if value.is_complex():
+        parts = torch.view_as_real(value.resolve_conj())
+        return torch.view_as_complex(torch.ldexp(parts * fraction[..., None], power[..., None]))
+    return torch.ldexp(value * fraction, power)
 
 
 def wavefunction_values(model, states):

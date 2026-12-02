@@ -65,6 +65,8 @@ assert not torch.cuda.is_initialized()
     assert leaf.grad is None and p.grad is not None
     with pytest.raises(ValueError, match="overlapping"):
         TensorNetworkWavefunction(m.space, graph(leaf, leaf.T), site_inds=("s", "t"))
+    with pytest.raises(ValueError, match="overlapping"):
+        TensorNetworkWavefunction(m.space, graph(leaf[:1].expand(2, 2), leaf), site_inds=("s", "t"))
     frozen = TensorNetworkWavefunction(m.space, g, site_inds=("s", "t"), trainable=False)
     assert not list(frozen.parameters()) and list(frozen.buffers())
     with pytest.raises(ValueError, match="topology"):
@@ -127,6 +129,9 @@ def test_selected_dense_graphs_and_scaling():
         m.amplitude(x, log_scale=450 * np.log(10.0)),
         torch.tensor([0.0, -2.0], dtype=torch.complex128),
     )
+
+    # The physical node is still zero if exp(scale) alone is beyond FP64.
+    assert m.amplitude(x[:1], log_scale=0).item() == 0j
 
     from nqs_torch.wavefunction import prepare_neighbors
 
