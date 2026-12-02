@@ -33,6 +33,8 @@ def _multinomial_counts(logs, counts, generator):
 class AutoregressiveSampler:
     """Rank-local IID draws or unique leaves with positive occurrence counts."""
 
+    provides_sample_logs = True
+
     def __init__(
         self,
         space,

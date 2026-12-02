@@ -81,8 +81,11 @@ class ConstrainedProposal:
 
 def pack_configurations(space, x):
     """Pack legal states into int64 [B,words], low bits first, with no word-count limit."""
-    x = space.check(x)
-    bits = max(1, (max(space.dims) - 1).bit_length())
+    return pack_ids(space.check(x), max(1, (max(space.dims) - 1).bit_length()))
+
+
+def pack_ids(x, bits):
+    """Pack validated site IDs using the same low-first word layout."""
     per_word = 64 // bits
     shifts = bits * torch.arange(min(per_word, x.shape[1]), device=x.device)
     return torch.stack(

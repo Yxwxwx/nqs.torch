@@ -72,7 +72,12 @@ class VMC:
         self.optimizer.zero_grad(set_to_none=True)
         statistics, acceptance_rate, solver = None, None, None
         if hasattr(self.state, "estimate"):
-            samples = stage("sample", self.state.sample)
+            draw = getattr(self.state, "_sample_for_estimate", None)
+            samples = (
+                stage("sample", self.state.sample)
+                if draw is None
+                else stage("sample", draw, self.estimator)
+            )
             estimate = stage(
                 "local_energy",
                 self.state.estimate,

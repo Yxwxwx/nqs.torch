@@ -61,6 +61,7 @@ def _operation(function):
         method = resolve(model)
         return None if method is None else method(*args, **kwargs)
 
+    call.implementation = registry.dispatch
     call.register = registry.register
     call.resolve = resolve
     return call
@@ -117,3 +118,36 @@ def prepare_autoregressive(model, *, space, device, cache, memory_budget_bytes):
 def finalize_autoregressive(model, x, *, log_probability):
     """Combine accumulated log Born probability with the absolute wavefunction phase."""
     return model(x, log_probability=log_probability)
+
+
+def _sampling_signature(model, device):
+    """Identify deterministic sample logs across the sampler-to-estimator handoff."""
+    import torch
+    from torch.nn.modules import module
+
+    if (
+        not getattr(model, "sample_log_reuse", False)
+        or not isinstance(model, torch.nn.Module)
+        or torch.is_inference_mode_enabled()
+        or module._global_forward_hooks
+        or module._global_forward_pre_hooks
+    ):
+        return None
+    modules = tuple(model.modules())
+    if any(m._forward_hooks or m._forward_pre_hooks for m in modules):
+        return None
+    adapters = (conditional_log_probs, prepare_autoregressive, finalize_autoregressive)
+    return (
+        id(model),
+        id(getattr(model, "space", None)),
+        tuple((id(m), m.training, getattr_static(m, "forward")) for m in modules),
+        tuple(
+            (id(t), t._version, t.dtype, t.device) for t in (*model.parameters(), *model.buffers())
+        ),
+        tuple(
+            (operation.implementation(type(model)), getattr_static(model, operation.__name__, None))
+            for operation in adapters
+        ),
+        torch.is_autocast_enabled(device.type),
+        torch.get_autocast_dtype(device.type),
+    )

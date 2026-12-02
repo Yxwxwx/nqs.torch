@@ -1,11 +1,12 @@
 """Independent observable estimators for variational states."""
 
 from dataclasses import dataclass
+from functools import partial
 from operator import index
 
 import torch
 
-from nqs_torch.local_energy import local_energy
+from nqs_torch.local_energy._api import _local_energy
 from nqs_torch.wavefunction import inference_chunk_size
 
 from ._observations import Observations, observe_counts
@@ -21,7 +22,13 @@ class LocalEnergyEstimator:
     chunk_size: int = 4096
     execution: str = "auto"
 
+    amplitude_cache_bytes: int = 0
+    reuse_sample_logs: bool = True
+
     def __call__(self, H, model, x, *, generator=None):
+        return self._evaluate(H, model, x, generator=generator)
+
+    def _evaluate(self, H, model, x, *, generator=None, known=None):
         chunk_size = self.chunk_size
         if (
             self.method == "direct"
@@ -35,7 +42,7 @@ class LocalEnergyEstimator:
         inverse = None
         if len(x) > 1 and (self.method == "exact" or self.threshold == 0):
             x, inverse = torch.unique(x, dim=0, return_inverse=True)
-        result = local_energy(
+        result = _local_energy(
             H,
             model,
             x,
@@ -45,11 +52,18 @@ class LocalEnergyEstimator:
             chunk_size=chunk_size,
             execution=self.execution,
             generator=generator,
+            amplitude_cache_bytes=self.amplitude_cache_bytes,
+            known=known,
         )
         return result if inverse is None else result[inverse]
 
-    def estimate_batch(self, H, model, samples, *, generator, chunk_size):
+    def estimate_batch(self, H, model, samples, *, generator, chunk_size, known_logs=None):
         """Compute means and within-row moments for independent repeated draws."""
-        if self.method == "exact" or self.threshold == 0:
-            return Observations(self(H, model, samples.configurations, generator=generator))
-        return observe_counts(self, H, model, samples, generator, min(chunk_size, self.chunk_size))
+        evaluate = self
+        if known_logs is not None:
+            evaluate = partial(self._evaluate, known=(samples.configurations, known_logs))
+        if samples.counts is None or self.method == "exact" or self.threshold == 0:
+            return Observations(evaluate(H, model, samples.configurations, generator=generator))
+        return observe_counts(
+            evaluate, H, model, samples, generator, min(chunk_size, self.chunk_size)
+        )

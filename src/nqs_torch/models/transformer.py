@@ -1,9 +1,12 @@
 """Causal pre-norm Transformer and batch-scoped FP64 autoregressive decoding."""
 
+from operator import index
 from typing import NamedTuple
 
 import torch
 from torch import nn
+
+from nqs_torch.wavefunction import PreparedNeighbors
 
 from .autoregressive import Autoregressive, _normalized
 
@@ -180,6 +183,8 @@ class _DecodeSession:
 class Transformer(Autoregressive):
     """Normalized decoder-only model on the declared sites, with optional learned phase."""
 
+    sample_log_reuse = True
+
     def __init__(
         self,
         space,
@@ -189,6 +194,7 @@ class Transformer(Autoregressive):
         n_layers=4,
         dim_feedforward=256,
         complex_phase=True,
+        neighbor_cache_bytes=0,
         phase_model=None,
         dtype=torch.float64,
         device=None,
@@ -207,6 +213,9 @@ class Transformer(Autoregressive):
         if phase_model is None and complex_phase:
             phase_model = _Phase(len(space.dims), dim, factory)
         super().__init__(space, decoder, phase_model)
+        self.neighbor_cache_bytes = index(neighbor_cache_bytes)
+        if self.neighbor_cache_bytes < 0:
+            raise ValueError("neighbor cache bytes must be nonnegative")
 
     def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
@@ -214,3 +223,64 @@ class Transformer(Autoregressive):
         if cache not in ("contiguous", "shared_prefix", "auto"):
             return None
         return _DecodeSession(self, device, cache == "shared_prefix", memory_budget_bytes)
+
+    def prepare_neighbors(self, x, *, n_neighbors):
+        """Reuse center K,V up to the first changed token in compact exact rows."""
+        if not self.neighbor_cache_bytes or not len(x) or not n_neighbors:
+            return None
+        decoder = self.amplitude_model
+        length = x.shape[1]
+        per_row = (
+            8
+            * length
+            * (
+                6 * decoder.width * len(decoder.blocks)
+                + 3 * decoder.heads * length
+                + 3 * decoder.hidden
+                + 3 * self.bos
+                + 8
+            )
+        )
+        capacity = self.neighbor_cache_bytes // per_row - len(x)
+        if capacity < 1:
+            return None
+        allowed = self._masks(x)
+        logits, history = decoder.decode(self._tokens(x[:, :-1]))
+        chosen = _normalized(logits, allowed)
+        partial = chosen.gather(2, x[:, :, None]).squeeze(2).cumsum(1)
+        partial = nn.functional.pad(partial, (1, 0))
+        centers = self.finalize_autoregressive(x, log_probability=partial[:, -1])
+
+        def suffix(parent, y):
+            changed = x[parent] != y
+            first = torch.where(changed.any(1), changed.long().argmax(1), length)
+            out = partial[parent, -1]
+            mask = self._masks(y)
+            for k in first.unique().tolist():
+                if k == length:
+                    continue
+                rows = (first == k).nonzero().flatten()
+                orig = parent[rows]
+                values = partial[orig, k] + chosen[orig, k, y[rows, k]]
+                if k + 1 < length:
+                    selected = tuple(
+                        tuple(t[:, :, : k + 1][orig] for t in pair) for pair in history
+                    )
+                    logits, _ = decoder.decode(y[rows, k:-1], start=k + 1, history=selected)
+                    allowed = mask[k + 1 :] if mask.ndim == 2 else mask[rows, k + 1 :]
+                    tail = _normalized(logits, allowed)
+                    values = values + tail.gather(-1, y[rows, k + 1 :, None]).squeeze(-1).sum(1)
+                out[rows] = values
+            return self.finalize_autoregressive(y, log_probability=out)
+
+        def evaluate(parent, y):
+            if len(y) <= capacity:
+                return suffix(parent, y)
+            return torch.cat(
+                [
+                    suffix(p, b)
+                    for p, b in zip(parent.split(capacity), y.split(capacity), strict=True)
+                ]
+            )
+
+        return PreparedNeighbors(centers, evaluate)

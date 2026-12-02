@@ -12,6 +12,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.estimator._observations import Observations, observe_counts
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.sampler import SampleBatch
+from nqs_torch.wavefunction import _sampling_signature
 
 
 @dataclass(frozen=True)
@@ -91,15 +92,41 @@ class MCState:
         self.sampler_state = state
         return samples
 
+    def _sample_for_estimate(self, estimator):
+        # Only this private immediately-consumed sample can supply a center cache.
+        self._fresh = None
+        if (
+            not getattr(self.model, "sample_log_reuse", False)
+            or not getattr(self.sampler, "provides_sample_logs", False)
+            or not getattr(estimator, "reuse_sample_logs", estimator is None)
+        ):
+            return self.sample()
+        key = _sampling_signature(self.model, self.sampler_rng.device)
+        batch = self.sample()
+        if key is not None and batch.log_psi is not None:
+            self._fresh = (batch, batch.configurations._version, batch.log_psi._version, key)
+        return batch
+
     @torch.no_grad()
     def estimate(self, H, *, estimator=None, samples=None):
         """Evaluate one observable with globally normalized sample weights."""
         if estimator is None:
             estimator = LocalEnergyEstimator(chunk_size=self.chunk_size)
         if samples is None:
-            samples = self.sample()
+            samples = self._sample_for_estimate(estimator)
+        fresh = getattr(self, "_fresh", None)
+        self._fresh = None
+        known = None
+        if (
+            fresh is not None
+            and fresh[0] is samples
+            and fresh[1:3] == (samples.configurations._version, samples.log_psi._version)
+            and fresh[3] == _sampling_signature(self.model, self.sampler_rng.device)
+            and getattr(H, "space", None) is getattr(self.sampler, "space", None)
+        ):
+            known = samples.log_psi
         weights = samples.normalized_weights(self.parallel)
-        if samples.counts is None:
+        if samples.counts is None and known is None:
             obs = Observations(
                 estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
             )
@@ -107,7 +134,12 @@ class MCState:
             batch_estimator = getattr(estimator, "estimate_batch", None)
             if batch_estimator is not None:
                 obs = batch_estimator(
-                    H, self.model, samples, generator=self.estimator_rng, chunk_size=self.chunk_size
+                    H,
+                    self.model,
+                    samples,
+                    generator=self.estimator_rng,
+                    chunk_size=self.chunk_size,
+                    **({"known_logs": known} if known is not None else {}),
                 )
             else:
                 obs = observe_counts(
@@ -169,5 +201,6 @@ class MCState:
 
     def reset(self, *, chains=False):
         """Discard model-dependent data. Optionally discard persistent chains as well."""
+        self._fresh = None
         if chains:
             self.sampler_state = None

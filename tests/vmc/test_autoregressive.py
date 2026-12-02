@@ -193,10 +193,10 @@ def test_tree_multinomial_law_budget_and_replay():
 
 
 def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
+    from nqs_torch.estimator import LocalEnergyEstimator
     from nqs_torch.sampler import SampleBatch
     from nqs_torch.stats import energy_statistics
     from nqs_torch.vqs import MCState
-    from nqs_torch.estimator import LocalEnergyEstimator
 
     h = transverse_field(3)
     model = Autoregressive(h.space, Table(2), Phase())
@@ -250,12 +250,12 @@ def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
 
 
 def transformer_oracle(device):
-    from nqs_torch.models import Transformer
-    from nqs_torch.optimizer import SR, MinSR, MatrixFreeSR
-    from nqs_torch.vqs import MCState
-    from nqs_torch.sampler import SampleBatch
-    from nqs_torch.wavefunction import prepare_autoregressive
     from nqs_torch.driver import VMC
+    from nqs_torch.models import Transformer
+    from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
+    from nqs_torch.sampler import SampleBatch
+    from nqs_torch.vqs import MCState
+    from nqs_torch.wavefunction import prepare_autoregressive
 
     torch.manual_seed(118)
     h = transverse_field(4)
@@ -321,3 +321,73 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
 @pytest.mark.gpu
 def test_transformer_fp64_on_accelerator():
     transformer_oracle(torch.device("cuda", torch.cuda.current_device()))
+
+
+def test_prefix_neighbors_packed_cache_and_stale_sample_logs():
+    from nqs_torch import local_energy
+    from nqs_torch.estimator import LocalEnergyEstimator
+    from nqs_torch.local_energy._amplitudes import AmplitudeCache
+    from nqs_torch.models import Transformer
+    from nqs_torch.vqs import MCState
+
+    torch.manual_seed(731)
+    h = transverse_field(6)
+    m = Transformer(
+        h.space, d_model=8, n_heads=2, n_layers=1, dim_feedforward=12, neighbor_cache_bytes=2**23
+    )
+    x = h.index.unrank(torch.tensor([0, 51, 23]))
+    with torch.no_grad():
+        prepared = m.prepare_neighbors(x, n_neighbors=13)
+        parent = torch.tensor([2, 1, 1, 0, 0, 0])
+        y = x[parent].clone()
+        for j in range(1, 6):
+            y[j, 6 - j] ^= 1
+        torch.testing.assert_close(prepared.evaluate(parent, y), m(y), atol=1e-11, rtol=1e-10)
+        torch.testing.assert_close(local_energy(h, m, x), local_energy(h, m, x, execution="torch"))
+    m.neighbor_cache_bytes = 0
+    centers = x.repeat(4, 1)
+    for method, threshold in [("exact", 0.0), ("semistochastic", 2.0), ("direct", 2.0)]:
+        g = torch.Generator().manual_seed(738)
+        opts = dict(method=method, threshold=threshold, n_draws=17, generator=g, chunk_size=2)
+        ref = local_energy(h, m, centers, **opts)
+        end = g.get_state()
+        g.manual_seed(738)
+        info = {}
+        got = local_energy(h, m, centers, amplitude_cache_bytes=2**15, cache_info=info, **opts)
+        torch.testing.assert_close(ref, got)
+        assert torch.equal(end, g.get_state()) and info["hits"] > 0
+        assert info["cache_bytes"] <= 2**15
+    st = MCState(m, AutoregressiveSampler(h.space, method="tree"), n_samples=25)
+
+    class Inspect(LocalEnergyEstimator):
+        def estimate_batch(self, h, model, samples, *, known_logs=None, **kw):
+            seen.append(known_logs is not None)
+            return super().estimate_batch(h, model, samples, known_logs=known_logs, **kw)
+
+    est = Inspect()
+    seen = []
+    st.estimate(h, estimator=est)
+    samples = st._sample_for_estimate(est)
+    with torch.no_grad():
+        m.amplitude_model.head[-1].bias[0] += 0.6
+    stale = st.estimate(h, estimator=est, samples=samples)
+    torch.testing.assert_close(
+        stale.values, local_energy(h, m, samples.configurations).to(torch.complex128)
+    )
+    st.estimate(h, estimator=est, samples=st.sample())
+    assert seen == [True, False, False]
+    cache = AmplitudeCache(spin_space(195), 128)
+    ids = torch.zeros((4, 195), dtype=torch.long)
+    ids[1, 63] = 1
+    ids[2, 128] = 1
+    ids[3, 194] = 1
+    keys = cache.encode(ids)
+
+    def fn(a):
+        return (a * torch.arange(195)).sum(1).double()
+
+    torch.testing.assert_close(cache.evaluate(keys, ids, fn), fn(ids))
+    torch.testing.assert_close(
+        cache.evaluate(keys.flip((0,)), ids.flip((0,)), fn), fn(ids).flip((0,))
+    )
+    assert cache.hits > 0 and cache.evicted > 0

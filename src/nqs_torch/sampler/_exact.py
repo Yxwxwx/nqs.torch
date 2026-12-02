@@ -13,6 +13,8 @@ from ._state import SampleBatch
 class ExactSampler:
     """Draw exact IID samples from |ψ|² with explicit state and memory limits."""
 
+    provides_sample_logs = True
+
     def __init__(self, space, *, chunk_size=256, max_states=100_000, memory_budget_bytes=1 << 28):
         self.space = space
         self.memory_budget_bytes = index(memory_budget_bytes)

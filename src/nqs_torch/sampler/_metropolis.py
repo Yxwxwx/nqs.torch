@@ -38,6 +38,8 @@ class MetropolisSampler:
     weights. Use the same parallel group for this sampler and weight consumers.
     """
 
+    provides_sample_logs = True
+
     def __init__(
         self,
         space,
