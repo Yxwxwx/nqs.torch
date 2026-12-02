@@ -35,16 +35,16 @@ step = vmc.run(10)
 | `finalize_autoregressive(x, *, log_probability)` | 可选。用累计 log Born 概率和整行相位构造绝对 logψ。缺省时调用完整前向。 |
 | `prepare_autoregressive(*, space, device, cache, memory_budget_bytes)` | 可选。返回一次采样拥有的解码 session，或返回 None 使用通用条件求值。 |
 
-增量 session 的 `initial(B)` 创建空历史。`step(prefix, site=i, cache=c)` 在 i=0 消费 BOS，其余位置消费前缀的最后一个 token，返回归一化条件和新历史。`branch(c, parent)` 按索引或切片选择父历史，多个子分支可安全共享历史。调度器使用 `workspace(site)`、`row_bytes(site)` 的每行字节上界和 `retained(cache)` 的驻留字节数，并读取 `peak_bytes`、`materialized_bytes`。异常和正常退出时均调用 `close()`。
+增量 session 的 `initial(B)` 创建空历史。`step(prefix, site=i, cache=c)` 在 i=0 消费 BOS，其余位置消费前缀的最后一个 token，返回归一化条件和新历史。`branch(c, parent)` 按索引或切片选择父历史，多个子分支可安全共享历史。调度器使用 `workspace(site)`、`row_bytes(site)` 的每行字节上界和 `retained(cache)` 的驻留字节数，并读取 `peak_bytes`、`materialized_bytes`。共享缓存可提供 `branch_bytes(site)` 表示每个子分支新增的字节上界，及 `storage_tensors(cache)` 返回其持有的全部张量。接近预算时，调度器按实际底层存储为共享页计费一次。异常和正常退出时均调用 `close()`。
 
 ## 采样方法与工作区
 
 `sampler.sample(model, n_samples=N, generator=g)` 返回 `(SampleBatch, None)`。`g` 是与模型同设备的显式生成器。默认 `method="iid"` 返回按抽样顺序排列的 N 行。选择 `"tree"` 后，对共享前缀按条件多项分布分配整数计数，返回唯一叶及其出现次数。两种方法对应同一个 Born 分布。算法、调度、chunk 和设备会影响随机数消费顺序。零样本 rank 保持 RNG 状态。
 
 - `traversal="auto"` 和 `"bfs"` 均按批展开前缀。`"bfs"` 优先同层队列，`"auto"` 遇到分块时先完成当前子树。`"dfs"` 优先处理根的单个子树。工作区不会通过删除小概率分支来缩小树。FP64 二项抽取支持每个 rank 至多 2⁵³ 次树抽样。
-- `cache="auto"` 在内置 Transformer 上使用连续 KV 历史。可显式比较 `"none"`、`"contiguous"` 与 `"shared_prefix"`。共享形式为同级父历史保存一份 K/V，用各行的索引重建注意力输入；它会增加临时 gather。历史只在这次调用内有效。
+- 内置 Transformer 的 `cache="auto"` 在 V100 上为 FP64、序列长度至多 128、每头维度至多 32 的增量解码选择共享 KV 页。每个实际前缀写一次 K/V，各子分支按自己的路径直接读取祖先页。其余形状和设备默认使用连续 KV。可显式选择 `"none"`、`"contiguous"` 或 `"shared_prefix"`。共享模式在可移植实现中按索引重建历史。session 独占其缓存，在同一个 CUDA 流上创建、扩展和消费它。
 - `chunk_size=2048` 限制一起求值的前缀数。默认 `memory_budget_bytes=2 << 30`，树调度计入前缀、叶输出与拼接、索引、解码历史和估算的临时工作区。预算连最小工作单元或输出都容不下时抛出 `MemoryError`。模型参数、常驻量子数表、框架分配器预留以及用户自定义网络的内部激活需另计。
-- `validate=True` 独立检查合法性、归一化，以及抽样返回的绝对 logψ 与完整前向的一致性。适合首次接入新模型。生产采样默认关闭逐步对拍。采样器的 `execution="torch"` 使用可移植抽样；模型的同名参数独立控制量子数掩码。双侧都设为 `"torch"` 即可对拍。
+- `validate=True` 独立检查合法性、归一化，以及抽样返回的绝对 logψ 与完整前向的一致性。适合首次接入新模型。生产采样默认关闭逐步对拍。采样器的 `execution="torch"` 使用可移植抽样；模型的同名参数独立控制量子数掩码与增量解码。双侧都设为 `"torch"` 即可对拍。
 - 对二态、固定形状、纯张量的条件模型，可以显式调用 `AutoregressiveSampler(space, method="iid", cache="none").compile()`。首次调用由 TorchInductor 编译整段生成循环，随机数仍由传入的生成器产生，末端仍调用模型相位。模型或批形状改变可能重编译。适用于重复调用；小批量偶发运行应计入冷启动。
 
 ## 计数、误差与振幅复用
@@ -55,7 +55,7 @@ step = vmc.run(10)
 
 ## 多卡、日志与 restart
 
-用每 rank 一个模型、一张卡和显式 `SampleParallel`。传给 `MCState` 的 `n_samples` 是全局次数，各 rank 独立生成自己的份额，共同归一并计算梯度。诊断记录各 rank 唯一行数之和，因此两个 rank 上的相同组态各计一次。`VMC.run(..., log_every=k)` 只在选定步收集完整统计。HDF5 checkpoint 保存模型、优化器、迭代数和每个 rank 的两个生成器状态。保持 rank 数、样本划分、模型参数化、轨道顺序和积分一致即可连续运行。
+用每 rank 一个模型、一张卡和显式 `SampleParallel`。传给 `MCState` 的 `n_samples` 是全局次数，各 rank 用各自的生成器独立展开自己的前缀树。采样结束后共同归一并计算梯度，逐 token 解码期间没有跨卡集合通信。诊断记录各 rank 唯一行数之和，因此两个 rank 上的相同组态各计一次。`VMC.run(..., log_every=k)` 只在选定步收集完整统计。HDF5 checkpoint 保存模型、优化器、迭代数和每个 rank 的两个生成器状态。保持 rank 数、样本划分、模型参数化、轨道顺序和积分一致即可连续运行。
 
 ```bash
 python examples/molecular_autoregressive_vmc.py --checkpoint molecule.chk

@@ -1,11 +1,13 @@
 """Causal pre-norm Transformer and batch-scoped FP64 autoregressive decoding."""
 
+from functools import partial
 from operator import index
 from typing import NamedTuple
 
 import torch
 from torch import nn
 
+from nqs_torch._dispatch import prefix_projection_rows, use_triton_prefix_attention
 from nqs_torch.wavefunction import PreparedNeighbors
 
 from .autoregressive import Autoregressive, _normalized
@@ -25,37 +27,43 @@ class _Block(nn.Module):
             nn.Linear(hidden, width, **factory),
         )
 
-    def forward(self, x, history=None, mask=None):
+    def forward(self, x, history=None, mask=None, *, prefix_attention=None, layer=0, project=None):
         b, t, w = x.shape
-        q, k, v = (
-            self.qkv(self.norm(x))
-            .reshape(b, t, 3, self.heads, w // self.heads)
-            .permute(2, 0, 3, 1, 4)
-            .unbind(0)
-        )
-        if history is not None:
-            k = torch.cat((history[0], k), dim=2)
-            v = torch.cat((history[1], v), dim=2)
-        if (
-            x.device.type == "cpu"
-            and not torch.is_grad_enabled()
-            and not torch._C._are_functorch_transforms_active()
-        ):
-            attended = nn.functional.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                attn_mask=(~mask if mask is not None and history is not None else None),
-                is_causal=mask is not None and history is None,
-            )
+        qkv = self.qkv(self.norm(x)) if project is None else project(x, self.norm, self.qkv)
+        qkv = qkv.reshape(b, t, 3, self.heads, w // self.heads)
+        if prefix_attention is None:
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+            if history is not None:
+                k = torch.cat((history[0], k), dim=2)
+                v = torch.cat((history[1], v), dim=2)
+            if (
+                x.device.type == "cpu"
+                and not torch.is_grad_enabled()
+                and not torch._C._are_functorch_transforms_active()
+            ):
+                attended = nn.functional.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    attn_mask=(~mask if mask is not None and history is not None else None),
+                    is_causal=mask is not None and history is None,
+                )
+            else:
+                # Math attention supports forward and reverse AD, including vmap on Volta.
+                scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
+                if mask is not None:
+                    scores = scores.masked_fill(mask, -torch.inf)
+                attended = scores.softmax(-1) @ v
+            history = (k, v)
         else:
-            # Math attention supports forward and reverse AD, including vmap on Volta.
-            scores = (q * (q.shape[-1] ** -0.5)) @ k.transpose(-1, -2)
-            if mask is not None:
-                scores = scores.masked_fill(mask, -torch.inf)
-            attended = scores.softmax(-1) @ v
+            attended = prefix_attention(qkv, layer)
         x = x + self.output(attended.transpose(1, 2).reshape(b, t, w))
-        return x + self.mlp(x), (k, v)
+        mlp = (
+            self.mlp(x)
+            if project is None
+            else self.mlp[3](project(x, self.mlp[0], self.mlp[1], gelu=True))
+        )
+        return x + mlp, history
 
 
 class _Decoder(nn.Module):
@@ -67,7 +75,38 @@ class _Decoder(nn.Module):
         self.blocks = nn.ModuleList(_Block(width, heads, hidden, factory) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
 
-    def decode(self, tokens, start=0, history=None):
+    def can_fuse_projections(self):
+        # User replacements and PyTorch module hooks must still see ordinary module calls.
+        if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+            return False
+        if any(
+            m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m) for m in self.modules()
+        ):
+            return False
+        if type(self.head) is not nn.Sequential or len(self.head) != 2:
+            return False
+        pairs = [tuple(self.head)]
+        for block in self.blocks:
+            mlp = block.mlp
+            if (
+                type(mlp) is not nn.Sequential
+                or len(mlp) != 4
+                or type(mlp[2]) is not nn.GELU
+                or mlp[2].approximate != "none"
+            ):
+                return False
+            pairs.extend(((block.norm, block.qkv), (mlp[0], mlp[1])))
+        return all(
+            type(norm) is nn.LayerNorm
+            and norm.normalized_shape == (self.width,)
+            and norm.weight is not None
+            and norm.bias is not None
+            and type(linear) is nn.Linear
+            and linear.bias is not None
+            for norm, linear in pairs
+        )
+
+    def decode(self, tokens, start=0, history=None, prefix_attention=None, project=None):
         t = tokens.shape[1]
         x = self.tokens(tokens) + self.position.weight[start : start + t]
         mask = None
@@ -77,9 +116,17 @@ class _Decoder(nn.Module):
             )
         keys = []
         for i, block in enumerate(self.blocks):
-            x, kv = block(x, None if history is None else history[i], mask)
+            x, kv = block(
+                x,
+                None if history is None else history[i],
+                mask,
+                prefix_attention=prefix_attention,
+                layer=i,
+                project=project,
+            )
             keys.append(kv)
-        return self.head(x), tuple(keys)
+        logits = self.head(x) if project is None else project(x, self.head[0], self.head[1])
+        return logits, tuple(keys)
 
     def forward(self, tokens):
         return self.decode(tokens)[0]
@@ -99,6 +146,8 @@ class _Cache(NamedTuple):
     node: torch.Tensor
     layers: tuple
     paths: torch.Tensor | None
+    history_bytes: int = 0
+    owner: object = None
 
 
 class _DecodeSession:
@@ -109,14 +158,34 @@ class _DecodeSession:
         self.decoder = model.amplitude_model
         self.tables = model.constraint.tables(device)
         self.device, self.budget = device, budget
-        self.shared, self.uncached = policy == "shared_prefix", policy == "none"
+        self.paged = (
+            self.decoder.tokens.weight.dtype == torch.float64
+            and policy in ("auto", "shared_prefix")
+            and use_triton_prefix_attention(
+                device, model.execution, self.decoder.width // self.decoder.heads, len(self.tables)
+            )
+        )
+        self.shared, self.uncached = self.paged or policy == "shared_prefix", policy == "none"
+        self.owner = object()
+        self.project_rows = (
+            prefix_projection_rows(self.decoder.width, max(self.decoder.hidden, model.bos))
+            if self.paged
+            else 0
+        )
+        self.project = None
+        if self.project_rows and self.decoder.can_fuse_projections():
+            from nqs_torch._kernels.triton.models.prefix_projection import project
+
+            self.project = project
         self.peak_bytes = self.materialized_bytes = 0
 
     def initial(self, batch_size):
         if self.uncached:
             return None
         node = torch.zeros(batch_size, dtype=torch.int64, device=self.device)
-        return _Cache(node, (), node.new_empty((batch_size, 0)) if self.shared else None)
+        return _Cache(
+            node, (), node.new_empty((batch_size, 0)) if self.shared else None, owner=self.owner
+        )
 
     def row_bytes(self, site):
         if self.uncached:
@@ -126,6 +195,27 @@ class _DecodeSession:
             8 * (1 + site * int(self.shared))
             + 2 * len(decoder.blocks) * site * decoder.width * decoder.tokens.weight.element_size()
         )
+
+    def branch_bytes(self, site):
+        # A paged child owns its node and addresses, while the parent pages remain live.
+        return 8 * (1 + site) if self.paged else self.row_bytes(site)
+
+    @staticmethod
+    def _kv_bytes(layers):
+        # At the first position K and V are views into the same QKV projection.
+        storage = {}
+        for pair in layers:
+            for tensor in pair:
+                buf = tensor.untyped_storage()
+                storage[buf.data_ptr()] = buf.nbytes()
+        return sum(storage.values())
+
+    def storage_tensors(self, cache):
+        if self.paged:
+            return (cache.node, cache.paths, *cache.layers)
+        data = (cache.node,) if cache.paths is None else (cache.node, cache.paths)
+        pages = cache.layers if self.shared else (cache.layers,)
+        return (*data, *(t for page in pages for pair in page for t in pair))
 
     def workspace(self, site):
         dec = self.decoder
@@ -143,6 +233,16 @@ class _DecodeSession:
                     + 10
                 )
             )
+        if self.paged:
+            # Two path tables, one new KV page, embeddings, projections and legal logits.
+            return 8 * (
+                2 * (site + 1)
+                + 2 * len(dec.blocks) * dec.width
+                + 12 * dec.width
+                + 3 * dec.hidden
+                + 4 * self.model.bos
+                + 16
+            )
         return 3 * self.row_bytes(site + 1) + 8 * (
             12 * dec.width + 3 * dec.hidden + 3 * dec.heads * (site + 1)
         )
@@ -150,20 +250,29 @@ class _DecodeSession:
     def retained(self, cache):
         if cache is None:
             return 0
-        data = (cache.node,) if cache.paths is None else (cache.node, cache.paths)
-        pages = cache.layers if self.shared else (cache.layers,)
-        storage = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in data}
-        for page in pages:
-            for pair in page:
-                for t in pair:
-                    buf = t.untyped_storage()
-                    storage[buf.data_ptr()] = buf.nbytes()
-        return sum(storage.values())
+        size = cache.history_bytes + cache.node.untyped_storage().nbytes()
+        return size if cache.paths is None else size + cache.paths.untyped_storage().nbytes()
 
     @torch.no_grad()
     def step(self, prefix, *, site, cache):
         if self.model is None:
             raise RuntimeError("decode session is closed")
+        if self.paged:
+            if (
+                not isinstance(cache, _Cache)
+                or cache.owner is not self.owner
+                or prefix.device != self.device
+                or prefix.dtype != torch.int64
+                or prefix.shape != (len(cache.node), site)
+                or cache.paths.shape != prefix.shape
+                or not 0 <= site < len(self.tables)
+            ):
+                raise ValueError(
+                    "prefix and KV history must belong to the same decode session and depth"
+                )
+            if torch.cuda.current_device() != self.device.index:
+                with torch.cuda.device(self.device):
+                    return self.step(prefix, site=site, cache=cache)
         if len(prefix) * self.workspace(site) + self.retained(cache) > self.budget:
             raise MemoryError("incremental KV history and attention workspace exceed budget")
         if self.uncached:
@@ -175,7 +284,18 @@ class _DecodeSession:
         else:
             token = node.new_full((len(prefix), 1), self.model.bos)
         history = cache.layers
-        if self.shared and site:
+        prefix_attention = None
+        if self.paged:
+            from nqs_torch._kernels.triton.models.prefix_attention import attend, extend_paths
+
+            dec = self.decoder
+            page = dec.tokens.weight.new_empty(
+                (len(node), len(dec.blocks), 2, dec.heads, dec.width // dec.heads)
+            )
+            paths = extend_paths(cache.paths, page)
+            prefix_attention = partial(attend, page=page, paths=paths)
+            history = None
+        elif self.shared and site:
             history = tuple(
                 tuple(
                     torch.stack(
@@ -187,8 +307,18 @@ class _DecodeSession:
                 for layer in range(len(self.decoder.blocks))
             )
             self.materialized_bytes += len(prefix) * (self.row_bytes(site) - 8 * (1 + site))
-        logits, updated = self.decoder.decode(token, start=site, history=history if site else None)
-        if self.shared:
+        logits, updated = self.decoder.decode(
+            token,
+            start=site,
+            history=history if site else None,
+            prefix_attention=prefix_attention,
+            project=self.project if len(node) <= self.project_rows else None,
+        )
+        if self.paged:
+            out = _Cache(
+                node, (*cache.layers, page), paths, cache.history_bytes + page.nbytes, self.owner
+            )
+        elif self.shared:
             # Own only the new token; a view into concatenated history would retain it.
             page = tuple(
                 tuple(t[:, :, -1].clone(memory_format=torch.contiguous_format) for t in pair)
@@ -197,25 +327,35 @@ class _DecodeSession:
             paths = torch.cat(
                 (cache.paths, torch.arange(len(node), device=node.device)[:, None]), dim=1
             )
-            out = _Cache(node, (*cache.layers, page), paths)
+            out = _Cache(
+                node, (*cache.layers, page), paths, cache.history_bytes + self._kv_bytes(page)
+            )
         else:
-            out = _Cache(node, updated, None)
+            out = _Cache(node, updated, None, self._kv_bytes(updated))
         self.peak_bytes = max(self.peak_bytes, self.retained(out))
-        return _normalized(
-            logits[:, 0, : self.tables[site].shape[1]], self.tables[site][node] >= 0
-        ), out
+        table = self.tables[site]
+        logits = logits[:, 0, : table.shape[1]]
+        if self.paged and table.shape[1] <= 32 and logits.dtype == torch.float64:
+            from nqs_torch._kernels.triton.hilbert.prefix import conditional_logs
+
+            return conditional_logs(logits, node, table), out
+        return _normalized(logits, table[node] >= 0), out
 
     def branch(self, cache, parent):
         if self.uncached:
             return None
         if self.shared:
-            result = _Cache(cache.node[parent], cache.layers, cache.paths[parent])
-        else:
             result = _Cache(
                 cache.node[parent],
-                tuple(tuple(t[parent] for t in pair) for pair in cache.layers),
-                None,
+                cache.layers,
+                cache.paths[parent],
+                cache.history_bytes,
+                cache.owner,
             )
+        else:
+            layers = tuple(tuple(t[parent] for t in pair) for pair in cache.layers)
+            size = cache.history_bytes if isinstance(parent, slice) else self._kv_bytes(layers)
+            result = _Cache(cache.node[parent], layers, None, size)
         self.peak_bytes = max(self.peak_bytes, self.retained(result))
         return result
 

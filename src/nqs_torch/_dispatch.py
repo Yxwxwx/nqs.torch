@@ -123,3 +123,31 @@ def use_warp_slogdet(matrix):
     return (matrix.is_contiguous() or matrix.mT.is_contiguous()) and use_warp_slogdet_shape(
         matrix.device, matrix.dtype, width, matrix.numel() // (width * width)
     )
+
+
+def use_triton_prefix_attention(device, execution, head_width, length):
+    """A single FP64 attention tile per prefix and head on Volta."""
+    return (
+        head_width <= 32
+        and length <= 128
+        and use_nvidia_triton(device, execution)
+        and torch.cuda.get_device_capability(device) == (7, 0)
+    )
+
+
+def use_triton_count_tree(device, execution, dims):
+    """Use the measured small-alphabet FP64 tree kernels on Volta."""
+    return (
+        min(dims) >= 2
+        and max(dims) <= 8
+        and len(dims) <= 256
+        and use_nvidia_triton(device, execution)
+        and torch.cuda.get_device_capability(device) == (7, 0)
+    )
+
+
+def prefix_projection_rows(width, hidden):
+    """Batch limit for warp GEMV. Larger projections use the PyTorch library path."""
+    if width > 128 or hidden > 256:
+        return 0
+    return 512 if width <= 32 else 128

@@ -1,11 +1,12 @@
 """Independent Born draws and their exact multinomial prefix tree."""
 
 from collections import deque
+from contextlib import nullcontext
 from operator import index
 
 import torch
 
-from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._dispatch import use_nvidia_triton, use_triton_count_tree, validate_execution
 from nqs_torch._wavefunction import check_wavefunction_values
 from nqs_torch.wavefunction import (
     conditional_log_probs,
@@ -182,7 +183,8 @@ class AutoregressiveSampler:
         if session is None and self.cache not in ("none", "auto"):
             raise ValueError("model does not support the requested decode cache")
         try:
-            result = sample(condition, finish, n_samples, generator, session)
+            with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+                result = sample(condition, finish, n_samples, generator, session)
             if session is not None:
                 self.diagnostics.update(
                     cache_bytes=session.peak_bytes,
@@ -284,12 +286,45 @@ class AutoregressiveSampler:
         def tensors_bytes(*arrays):
             return sum(a.untyped_storage().nbytes() for a in arrays)
 
+        shared_tensors = getattr(session, "storage_tensors", None)
+        reserve_branch = (
+            None if session is None else getattr(session, "branch_bytes", session.row_bytes)
+        )
+
+        def frontier_bytes(entries):
+            # Slices and sibling subtrees may keep the same page alive many times.
+            storage = {}
+            for x, c, lp, kv in entries:
+                history = shared_tensors(kv) if kv is not None else ()
+                for tensor in (x, c, lp, *history):
+                    buf = tensor.untyped_storage()
+                    storage[buf.data_ptr()] = buf.nbytes()
+            return sum(storage.values())
+
         pending_bytes = 16 + retained_cache(root_cache)
         waiting_rows = 1
         output_bytes = 0
         length = len(self.space.dims)
         diagnostics = self.diagnostics
         bfs = self.traversal == "bfs"
+        split_counts = _multinomial_counts
+        gather_children = None
+        if use_triton_count_tree(root.device, self.execution, self.space.dims):
+            from nqs_torch._kernels.triton.sampler.tree import (
+                children,
+                multinomial_counts,
+                record_singletons,
+            )
+
+            gather_children, split_counts = children, multinomial_counts
+        # A count-one prefix can only produce one child at every remaining depth.
+        # Bound the entire suffix before replacing dynamic compaction with a dense rollout.
+        suffix_bytes = 4 * (8 * length + 24) + 128 * max(self.space.dims)
+        if gather_children is not None and session is not None:
+            suffix_bytes += max(
+                session.workspace(j) + session.row_bytes(j + 1) for j in range(length)
+            )
+        suffix_min_rows = max(16, min(n_samples, self.chunk_size) // 8)
         while pending:
             prefix, count, logp, cache = pending.popleft() if bfs else pending.pop()
             size, site = prefix.shape
@@ -301,8 +336,15 @@ class AutoregressiveSampler:
             # can produce at most dim children; budget before drawing or gathering them.
             per_row = dim * (8 * (site + 1) + 128) + 64
             if session is not None:
-                per_row += session.workspace(site) + dim * session.row_bytes(site + 1)
+                per_row += session.workspace(site) + dim * reserve_branch(site + 1)
             retained = pending_bytes + parent_bytes + 2 * output_bytes
+            if (
+                shared_tensors is not None
+                and retained + min(size, self.chunk_size) * per_row > self.memory_budget_bytes
+            ):
+                retained = 2 * output_bytes + frontier_bytes(
+                    (*pending, (prefix, count, logp, cache))
+                )
             capacity = min(self.chunk_size, (self.memory_budget_bytes - retained) // per_row)
             if capacity < 1:
                 raise MemoryError("tree frontier, leaves and workspace exceed sampling budget")
@@ -324,35 +366,71 @@ class AutoregressiveSampler:
                 waiting_rows += size - capacity
                 prefix, count, logp = prefix[:capacity], count[:capacity], logp[:capacity]
                 cache = None if session is None else session.branch(cache, slice(capacity))
-            peak = retained + len(prefix) * per_row
-            diagnostics["tree_peak_bytes"] = max(diagnostics["tree_peak_bytes"], peak)
+            singletons = (
+                split_counts is not _multinomial_counts
+                and self.traversal == "auto"
+                and length - site >= 4
+                and (site % 4 == 0 or len(prefix) == n_samples)
+                and len(prefix) >= suffix_min_rows
+                and retained + len(prefix) * suffix_bytes <= self.memory_budget_bytes
+                and (len(prefix) == n_samples or int(count.max()) == 1)
+            )
+            depth = length - site if singletons else 1
+            cost = suffix_bytes if singletons else per_row
+            diagnostics["tree_peak_bytes"] = max(
+                diagnostics["tree_peak_bytes"], retained + len(prefix) * cost
+            )
             diagnostics["max_frontier"] = max(
                 diagnostics["max_frontier"], waiting_rows + len(prefix)
             )
-            diagnostics["n_prefix_evaluations"] += len(prefix)
-            diagnostics["conditional_batches"] += 1
-            logs, updated = self._conditional(condition, prefix, site, session, cache)
-            counts = _multinomial_counts(logs, count, generator)
-            parent, token = (counts > 0).nonzero(as_tuple=True)
-            child = torch.cat((prefix[parent], token[:, None]), dim=1)
-            child_count = counts[parent, token]
-            child_logp = logp[parent] + logs[parent, token]
-            if site + 1 == length:
+            diagnostics["n_prefix_evaluations"] += len(prefix) * depth
+            diagnostics["conditional_batches"] += depth
+            child_cache = None
+            if singletons:
+                child = prefix.new_empty((len(prefix), length))
+                child[:, :site] = prefix
+                child_logp = logp.clone(memory_format=torch.contiguous_format)
+                for j in range(site, length):
+                    logs, cache = self._conditional(condition, child[:, :j], j, session, cache)
+                    draws = split_counts(logs, count, generator)
+                    record_singletons(draws, logs, child[:, j], child_logp)
+                child_count = torch.ones_like(count)
+                del draws, logs
+            else:
+                logs, updated = self._conditional(condition, prefix, site, session, cache)
+                counts = split_counts(logs, count, generator)
+                parent, token = counts.nonzero(as_tuple=True)
+                if gather_children is None:
+                    child = torch.cat((prefix[parent], token[:, None]), dim=1)
+                    child_count = counts[parent, token]
+                    child_logp = logp[parent] + logs[parent, token]
+                else:
+                    child, child_count, child_logp = gather_children(
+                        prefix, counts, logs, logp, parent, token
+                    )
+                if site + 1 < length and session is not None:
+                    child_cache = session.branch(updated, parent)
+                del updated, parent, token, counts, logs
+            if site + depth == length:
                 leaf_bytes = len(child) * (8 * length + 24)
                 if 2 * (output_bytes + leaf_bytes) + pending_bytes > self.memory_budget_bytes:
-                    raise MemoryError("unique leaf output exceeds sampling budget")
+                    if (
+                        shared_tensors is None
+                        or 2 * (output_bytes + leaf_bytes) + frontier_bytes(pending)
+                        > self.memory_budget_bytes
+                    ):
+                        raise MemoryError("unique leaf output exceeds sampling budget")
                 leaves.append(child)
                 multiplicities.append(child_count)
                 amplitudes.append(finish(child, child_logp))
                 output_bytes += leaf_bytes
             else:
-                child_cache = None if session is None else session.branch(updated, parent)
                 pending.append((child, child_count, child_logp, child_cache))
                 pending_bytes += tensors_bytes(child, child_count, child_logp) + retained_cache(
                     child_cache
                 )
                 waiting_rows += len(child)
-            del cache, updated, parent, token, counts, logs
+            del cache, child_cache
 
         def join(parts):
             return parts[0] if len(parts) == 1 else torch.cat(parts)

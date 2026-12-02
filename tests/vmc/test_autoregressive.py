@@ -443,3 +443,71 @@ def test_prefix_neighbors_packed_cache_and_stale_sample_logs():
         cache.evaluate(keys.flip((0,)), ids.flip((0,)), fn), fn(ids).flip((0,))
     )
     assert cache.hits > 0 and cache.evicted > 0
+
+
+@pytest.mark.gpu
+def test_shared_kv_branches_and_singleton_suffix_on_a_cuda_stream():
+    from nqs_torch.models import Transformer
+    from nqs_torch.sampler._autoregressive import _multinomial_counts
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    generator = torch.Generator(device=device).manual_seed(7193)
+    space = Space([(Q(), Q(), Q())] * 17)
+    model = Transformer(space, d_model=24, n_heads=2, n_layers=2, dim_feedforward=47, device=device)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream), torch.no_grad():
+        sampler = AutoregressiveSampler(space, method="tree", chunk_size=73)
+        candidate, _ = sampler.sample(model, n_samples=145, generator=generator)
+        end = generator.get_state()
+        generator.manual_seed(7193)
+        model.execution = "torch"
+        reference, _ = AutoregressiveSampler(
+            space, method="tree", chunk_size=73, execution="torch"
+        ).sample(model, n_samples=145, generator=generator)
+        assert torch.equal(candidate.configurations, reference.configurations)
+        assert torch.equal(candidate.counts, reference.counts) and torch.equal(
+            end, generator.get_state()
+        )
+        torch.testing.assert_close(
+            candidate.log_psi, model(candidate.configurations), atol=1e-11, rtol=1e-10
+        )
+        if torch.cuda.get_device_capability(device) == (7, 0):
+            from nqs_torch._kernels.triton.sampler.tree import multinomial_counts
+
+            # Flipping a nearly certain category still resolves the tiny probability at 2**53.
+            logs = torch.tensor(
+                [[0.0, -40.0, -torch.inf]], device=device, dtype=torch.float64
+            ).expand(129, -1)
+            trials = torch.full((129,), 2**53, device=device)
+            generator.manual_seed(290)
+            actual = multinomial_counts(logs, trials, generator)
+            generator.manual_seed(290)
+            assert torch.equal(actual, _multinomial_counts(logs, trials, generator))
+            assert actual[:, 1].sum() > 0 and not actual[:, 2].any()
+            model.execution = "auto"
+            first, second = [
+                model.prepare_autoregressive(
+                    space=space, device=device, cache="shared_prefix", memory_budget_bytes=2**22
+                )
+                for _ in range(2)
+            ]
+            prefix = trials.new_empty((1, 0))
+            with pytest.raises(ValueError, match="same decode session"):
+                second.step(prefix, site=0, cache=first.initial(1))
+            # A hook that changes the MLP must affect both full and incremental forward.
+            hook = (
+                model.amplitude_model.blocks[0]
+                .mlp[2]
+                .register_forward_hook(lambda _, args, value: value + 0.5)
+            )
+            try:
+                sample, _ = sampler.sample(model, n_samples=31, generator=generator)
+                torch.testing.assert_close(
+                    sample.log_psi, model(sample.configurations), atol=1e-11, rtol=1e-10
+                )
+            finally:
+                hook.remove()
+            first.close()
+            second.close()
+    torch.cuda.current_stream(device).wait_stream(stream)
