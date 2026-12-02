@@ -348,7 +348,23 @@ def test_packed_spinor_connections_across_word_boundary():
     def model(x):
         return x[:, 64].double() * (0.3 + 0.2j)
 
+    prepared = []
+
+    def prepare_neighbors(centers, *, n_neighbors):
+        prepared.append(n_neighbors)
+        logs = model(centers)
+
+        def evaluate(parent, neighbors):
+            delta = neighbors[:, 64] - centers[parent, 64]
+            return logs[parent] + delta.double() * (0.3 + 0.2j)
+
+        return logs, evaluate
+
+    model.prepare_neighbors = prepare_neighbors
     for mode in ("exact", "semistochastic", "direct"):
-        got = local_energy(hamiltonian, model, x, method=mode, threshold=0.1, n_draws=12)
+        got = local_energy(
+            hamiltonian, model, x, method=mode, threshold=0.1, n_draws=12, chunk_size=2
+        )
         ref = local_energy(hamiltonian, model, x, execution="torch")
         torch.testing.assert_close(got, ref, atol=1e-12, rtol=0)
+    assert prepared == [4]

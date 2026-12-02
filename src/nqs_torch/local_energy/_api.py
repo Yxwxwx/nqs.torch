@@ -16,21 +16,27 @@ from .._dispatch import (
     use_triton_reduction,
     validate_execution,
 )
-from .._wavefunction import wavefunction_values
+from .._wavefunction import check_wavefunction_values, wavefunction_values
 from ..hamiltonian import Connections, Hamiltonian
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
+from ..wavefunction import prepare_neighbors
 from ._sampling import row_events
 
 _PACKED_STOCHASTIC_EVENTS = 1 << 20
 
 
-def _evaluate(model, states, chunk_size):
+def _evaluate(model, states, chunk_size, *, parents=None):
     size = len(states)
     output = None
     start = 0
     for batch in states.split(chunk_size):
-        logs = wavefunction_values(model, batch)
+        end = start + len(batch)
+        logs = (
+            wavefunction_values(model, batch)
+            if parents is None
+            else check_wavefunction_values(model(batch, parents[start:end]), batch)
+        )
         dtype = torch.complex128 if logs.is_complex() else torch.float64
         if len(batch) == size:
             # Device kernels read flat storage and NumPy needs resolved tensor views.
@@ -42,10 +48,40 @@ def _evaluate(model, states, chunk_size):
             output = logs.new_empty(size, dtype=dtype)
             output[:start].copy_(previous[:start])
         # A later forward may overwrite the model's returned storage.
-        end = start + len(batch)
         output[start:end].copy_(logs)
         start = end
     return output
+
+
+def _neighbor_logs(model, centers, rows, chunk_size, *, bits=None):
+    """Try model-provided reuse for compact exact rows, keeping the usual log layout."""
+    if rows.row_offsets is None or not len(rows.values):
+        return None
+    prepared = prepare_neighbors(model, centers, n_neighbors=len(rows.values))
+    if prepared is None:
+        return None
+    center_logs, evaluate = prepared
+    center_logs = check_wavefunction_values(center_logs, centers).detach().clone()
+    parents = torch.repeat_interleave(
+        torch.arange(len(centers), device=centers.device),
+        rows.row_offsets.diff(),
+        output_size=len(rows.values),
+    )
+    states = rows.states
+    if bits is not None:
+        if states.ndim == 2:
+            states = states.mT
+
+        def evaluate_batch(keys, parent):
+            config = unpack(keys.mT if keys.ndim == 2 else keys, centers.shape[1], bits)
+            return evaluate(parent, config)
+    else:
+
+        def evaluate_batch(config, parent):
+            return evaluate(parent, config)
+
+    neighbor_logs = _evaluate(evaluate_batch, states, chunk_size, parents=parents)
+    return torch.cat((center_logs, neighbor_logs)).resolve_conj().resolve_neg()
 
 
 def _unique_configurations(states, dims):
@@ -414,11 +450,17 @@ def _tensor_estimate(H, model, x, chunk_size, execution, method, threshold, n_dr
                         (multiplier.new_zeros(len(strong.values)), multiplier)
                     )
         with record("local_energy.wavefunction"):
-            states = torch.cat((batch, rows.states)) if len(rows.values) else batch
             inverse = None
-            if len(rows.values):
-                states, inverse = _unique_state_rows(states, dims, execution)
-            logs = _evaluate(model, states, chunk_size)
+            logs = (
+                _neighbor_logs(model, batch, rows, chunk_size)
+                if method == "exact" and execution == "auto"
+                else None
+            )
+            if logs is None:
+                states = torch.cat((batch, rows.states)) if len(rows.values) else batch
+                if len(rows.values):
+                    states, inverse = _unique_state_rows(states, dims, execution)
+                logs = _evaluate(model, states, chunk_size)
         with record("local_energy.reduction"):
             energy, codes = _torch_rows(rows, len(batch), logs, inverse, H.dtype, **reduction)
         energies.append(energy)
@@ -449,6 +491,8 @@ def local_energy(
     Exact is the default. Semistochastic draws from weak coalesced matrix elements;
     direct draws from a provider's paths. Both keep the diagonal exact, and a zero
     threshold selects exact evaluation without consuming the caller's generator.
+    Compact exact rows in automatic execution can use a model's optional
+    ``prepare_neighbors`` method; other paths use its ordinary forward.
     """
     chunk_size = index(chunk_size)
     if chunk_size < 1:
@@ -525,12 +569,19 @@ def local_energy(
 
         with record("local_energy.wavefunction"):
             inverse = None
-            if stream_packed:
+            logs = (
+                _neighbor_logs(
+                    model, batch, rows, chunk_size, bits=packed[2] if packed is not None else None
+                )
+                if execution == "auto"
+                else None
+            )
+            if logs is None and stream_packed:
                 codes, _, bits = packed
                 logs, inverse = _evaluate_packed(
                     model, codes, rows.states, x.shape[1], bits, chunk_size
                 )
-            else:
+            elif logs is None:
                 if (
                     packed is not None
                     and padded_lattice

@@ -5,7 +5,11 @@ import torch
 
 def wavefunction_values(model, states):
     """Read one model batch while retaining its autograd history and dtype."""
-    values = model(states)
+    return check_wavefunction_values(model(states), states)
+
+
+def check_wavefunction_values(values, states):
+    """Validate values from either a forward call or prepared neighbor evaluation."""
     if (
         not isinstance(values, torch.Tensor)
         or values.shape != (len(states),)

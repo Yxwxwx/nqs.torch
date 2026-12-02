@@ -6,15 +6,14 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
-from nqs_torch._wavefunction import model_device, wavefunction_logs
+from nqs_torch._wavefunction import check_wavefunction_values, model_device, wavefunction_logs
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 from nqs_torch.hamiltonian import Hamiltonian
 from nqs_torch.hilbert._configuration import bounded_dimension
-from nqs_torch.models import NNBF
-from nqs_torch.models._slater_adjoint import SlaterAdjoint
 from nqs_torch.sampler import SampleBatch
+from nqs_torch.wavefunction import prepare_log_adjoint
 
 from ._full_sum_operator import apply_csr, build_csr
 
@@ -179,11 +178,10 @@ class FullSumState:
 
     @torch.no_grad()
     def _joint_grad(self, H):
-        if (
-            self.execution == "torch"
-            or type(self) is not FullSumState
-            or type(self.model) is not NNBF
-        ):
+        if self.execution == "torch" or type(self) is not FullSumState:
+            return None
+        prepare = prepare_log_adjoint.resolve(self.model)
+        if prepare is None and self.parallel.group is None:
             self._gradient_states = None
             return None
         device = model_device(self.model)
@@ -199,11 +197,17 @@ class FullSumState:
         if x is None:
             x = self._configurations(device)
         chunk = None if self._automatic_chunk and matrix is not None else self.chunk_size
-        joint = SlaterAdjoint.create(self.model, x, chunk, available)
-        logs, invalid = joint.prepare() if joint is not None else (None, x.new_ones(()))
+        prepared = (
+            prepare(x, chunk_size=chunk, memory_budget_bytes=available)
+            if len(x) and prepare is not None
+            else None
+        )
+        logs, adjoint, invalid = prepared if prepared is not None else (None, None, x.new_ones(()))
         if bool(self.parallel.max_(invalid)):
             self._gradient_states = None
             return None
+        logs = check_wavefunction_values(logs, x)
+        logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
         if isinstance(matrix, torch.Tensor):
             self._gradient_states = x
         scale = self.parallel.max_(logs.real.max().clone())
@@ -211,7 +215,7 @@ class FullSumState:
             H, *self._amplitudes(x, logs, scale)
         )
         cotangent = (2 / norm) * (applied - energy.real * amplitude) * amplitude.conj()
-        gradient = self.parallel.sum_(joint.adjoint(cotangent))
+        gradient = self.parallel.sum_(adjoint(cotangent))
         return energy, unflatten(gradient, trainable_parameters(self.model))
 
     def expect_and_grad(self, H):

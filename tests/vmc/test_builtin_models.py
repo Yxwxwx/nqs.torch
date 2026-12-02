@@ -106,6 +106,43 @@ def test_slater_and_multislater_against_independent_determinants():
         Slater(_sgf(3, 1), orbitals=torch.zeros(3, 1, dtype=torch.complex128))
 
 
+@torch.no_grad()
+def test_builtin_neighbor_values_with_wide_changes_and_slater_nodes():
+    space = _sz(4, 4, 0)
+    configurations = space.index.unrank(torch.arange(space.index.dimension))
+    x = configurations[[2, 29]]
+    parent = torch.arange(len(x)).repeat_interleave(len(configurations))
+    y = configurations.repeat(len(x), 1)
+    torch.manual_seed(91)
+    jastrow = Jastrow(space, encoding="occupation", use_visible_bias=True)
+    jastrow.couplings.normal_(std=0.1)
+    jastrow.visible_bias.normal_(std=0.1)
+    orbitals = torch.randn((8, 4), dtype=torch.complex128)
+    slater = Slater(space, orbitals=orbitals, complex_orbitals=True)
+    assert jastrow.prepare_neighbors(x, n_neighbors=len(y)) is None
+    # The Jastrow evaluator can be used in chunks of a larger connection batch.
+    for model, n_neighbors in ((jastrow, 4096), (slater, len(y))):
+        logs, evaluate = model.prepare_neighbors(x, n_neighbors=n_neighbors)
+        torch.testing.assert_close(logs.exp(), model(x).exp(), rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(
+            evaluate(parent, y).exp(), model(y).exp(), rtol=1e-12, atol=1e-12
+        )
+    with jastrow.register_forward_hook(lambda _m, _x, result: result + 0.1):
+        assert jastrow.prepare_neighbors(x, n_neighbors=4096) is None
+
+    # A center with an identity block has one-electron neighbors at exact nodes.
+    center = configurations[(configurations == torch.tensor([3, 3, 0, 0])).all(1)]
+    slater.orbitals[:4] = torch.eye(4, dtype=torch.float64)
+    slater.orbitals[4:].zero_()
+    slater.orbitals_imag.zero_()
+    _, evaluate = slater.prepare_neighbors(center, n_neighbors=len(configurations))
+    logpsi = evaluate(torch.zeros(len(configurations), dtype=torch.int64), configurations)
+    torch.testing.assert_close(logpsi, slater(configurations))
+
+    slater.orbitals.zero_()
+    assert slater.prepare_neighbors(x, n_neighbors=len(y)) is None
+
+
 def test_singular_complex_term_and_zero_coefficient_under_transforms():
     space = _sgf(4, 3)
     # The first determinant vanishes but its derivative with respect to A[0,0] is 6.

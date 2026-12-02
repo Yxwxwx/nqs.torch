@@ -4,6 +4,7 @@ import torch
 from torch.func import functional_call, jacrev, jvp, vmap
 
 from nqs_torch._wavefunction import wavefunction_values
+from nqs_torch.wavefunction import linearize_log_wavefunction
 
 from . import trainable_parameters, vjp
 
@@ -31,32 +32,35 @@ class LogDerivatives:
         named = [(key, p.detach()) for key, p in model.named_parameters() if p.requires_grad]
         self.names, self.parameters = map(tuple, zip(*named, strict=True))
         self.n_parameters = sum(p.numel() for p in self.parameters)
-        self._coefficients = {}
+        self._products = {}
 
-    def _call(self, parameters, x, coefficients=None):
+    def _call(self, parameters, x):
         state = dict(zip(self.names, parameters, strict=True))
-        options = {} if coefficients is None else {"_log_derivative_coefficients": coefficients}
-        return wavefunction_values(
-            lambda states: functional_call(self.model, state, (states,), options), x
-        )
+        return wavefunction_values(lambda states: functional_call(self.model, state, (states,)), x)
 
     @torch.no_grad()
     def prepare(self, memory_budget_bytes):
-        """Cache optional model-provided derivative coefficients within the budget."""
-        prepare = getattr(self.model, "log_derivative_coefficients", None)
-        if prepare is None or memory_budget_bytes <= 0:
+        """Retain optional batch products within the shared workspace budget."""
+        prepare = linearize_log_wavefunction.resolve(self.model)
+        if prepare is None:
             return
+        self._products.clear()
         for start in range(0, len(self.x), self.chunk_size):
-            coefficients = prepare(self.x[start : start + self.chunk_size])
-            if coefficients is None:
-                continue
-            memory_budget_bytes -= coefficients.numel() * coefficients.element_size()
-            if memory_budget_bytes < 0:
+            if memory_budget_bytes <= 0:
                 break
-            self._coefficients[start] = coefficients
+            result = prepare(
+                self.x[start : start + self.chunk_size], memory_budget_bytes=memory_budget_bytes
+            )
+            if result is not None:
+                products, size = result
+                if not 0 <= size <= memory_budget_bytes:
+                    raise ValueError("linearization exceeds the requested workspace budget")
+                self._products[start] = products
+                memory_budget_bytes -= size
 
-    def factors(self, width, components=1, *, retain_coefficients=True):
-        """Collect low-rank row factors and optionally retain Slater differentials."""
+    def factors(self, layout, *, retain_products):
+        """Collect row factors in batch order and retain requested derivative products."""
+        components = layout.components
         options = {"dtype": self.parameters[0].dtype, "device": self.x.device}
         blocks = [
             (
@@ -64,17 +68,17 @@ class LogDerivatives:
                 torch.empty((len(self.x) * components, o), **options),
                 bias,
             )
-            for i, o, bias in width
+            for i, o, bias in layout.widths
         ]
         for start in range(0, len(self.x), self.chunk_size):
             x = self.x[start : start + self.chunk_size]
-            coefficients = self.model.log_derivative_coefficients(x)
-            if coefficients is None:
-                self._coefficients.clear()
+            result = layout.evaluate(x, retain_products=retain_products)
+            if result is None:
+                self._products.clear()
                 return None
-            if retain_coefficients:
-                self._coefficients[start] = coefficients
-            factors = self.model.ntk_factors(x, coefficients)
+            factors, products = result
+            if products is not None:
+                self._products[start] = products
             for (ac, dc, _), (a, d) in zip(blocks, factors, strict=True):
                 ac[start : start + len(x)] = a
                 dc[start * components : (start + len(x)) * components] = d.reshape(-1, dc.shape[1])
@@ -136,34 +140,33 @@ class LogDerivatives:
     @torch.enable_grad()
     def jvp(self, vector):
         """Apply the complex log derivative to a flat real parameter direction."""
-        direction = unflatten(vector, self.parameters)
+        direction = None
         output = torch.empty(len(self.x), device=self.x.device, dtype=torch.complex128)
         for start in range(0, len(self.x), self.chunk_size):
             states = self.x[start : start + self.chunk_size]
-            coefficients = self._coefficients.get(start)
-            _, deriv = jvp(
-                lambda p: self._call(p, states, coefficients), (self.parameters,), (direction,)
-            )
+            products = self._products.get(start)
+            if products is not None and products.jvp is not None:
+                deriv = products.jvp(vector)
+            else:
+                if direction is None:
+                    direction = unflatten(vector, self.parameters)
+                _, deriv = jvp(lambda p: self._call(p, states), (self.parameters,), (direction,))
             output[start : start + len(states)] = deriv
         return output
 
     def adjoint(self, target):
         """Apply the real adjoint using the same prepared representation as the JVP."""
         parameters = trainable_parameters(self.model)
-        if not self._coefficients:
+        if not self._products:
             return vjp(self.model, parameters, self.x, target, chunk_size=self.chunk_size)
-        result = tuple(torch.zeros_like(p) for p in parameters)
-        for start, x in enumerate(self.x.split(self.chunk_size)):
-            offset = start * self.chunk_size
-            coefficients = self._coefficients.get(offset)
-            call = self.model
-            if coefficients is not None:
-                from functools import partial
-
-                call = partial(self.model, _log_derivative_coefficients=coefficients)
-            parts = vjp(
-                call, parameters, x, target[offset : offset + len(x)], chunk_size=self.chunk_size
-            )
-            for total, value in zip(result, parts, strict=True):
-                total.add_(value)
-        return result
+        result = None
+        for offset in range(0, len(self.x), self.chunk_size):
+            x = self.x[offset : offset + self.chunk_size]
+            products = self._products.get(offset)
+            batch = target[offset : offset + len(x)]
+            if products is not None and products.vjp is not None:
+                flat = products.vjp(batch)
+            else:
+                flat = flatten(vjp(self.model, parameters, x, batch, chunk_size=self.chunk_size))
+            result = flat if result is None else result + flat
+        return unflatten(result, parameters)

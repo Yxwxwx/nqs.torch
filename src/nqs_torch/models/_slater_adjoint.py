@@ -4,8 +4,7 @@ import torch
 
 from nqs_torch._backend import is_nvidia
 from nqs_torch._dispatch import slater_adjoint_chunk
-from nqs_torch.gradient._factors import _factor_adjoint, _parameter_layout
-from nqs_torch.gradient._log_derivatives import LogDerivatives
+from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 
 
 class SlaterAdjoint:
@@ -22,8 +21,8 @@ class SlaterAdjoint:
         automatic = chunk_size is None
         if automatic:
             chunk_size = 256
-        derivatives = LogDerivatives(model, x, chunk_size=chunk_size)
-        layout = _parameter_layout(derivatives, widths)
+        n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        layout = _parameter_layout(model.parameters(), model.ntk_parameter_blocks(), widths)
         if layout is None:
             return None
         terms, _, order = model.orbitals.shape
@@ -33,13 +32,13 @@ class SlaterAdjoint:
         coefficients = len(x) * slater * model.orbitals.element_size()
         # Persistent coefficients plus one batch of LU/solve and gradient factors.
         per_row = 112 * slater + 64 * features + 48 * model.orbitals.numel() + 32 * x.shape[1]
-        spare = memory_budget_bytes - coefficients - 16 * len(x) - 24 * derivatives.n_parameters
+        spare = memory_budget_bytes - coefficients - 16 * len(x) - 24 * n_parameters
         max_rows = spare // per_row
         if automatic:
             chunk_size = slater_adjoint_chunk(x.device, len(x), max_rows)
         if coefficients > 128 << 20 or min(len(x), chunk_size) > max_rows:
             return None
-        return cls(model, x, chunk_size, layout, derivatives.n_parameters, components)
+        return cls(model, x, chunk_size, layout, n_parameters, components)
 
     def __init__(self, model, x, chunk_size, layout, n_parameters, components):
         self.model = model

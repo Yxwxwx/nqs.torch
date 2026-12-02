@@ -53,6 +53,50 @@ def single_site(matrix):
     return driver.get_hamiltonian(b.finalize())
 
 
+def test_full_sum_custom_model_log_adjoint():
+    matrix = torch.tensor([[0.3, 0.4j], [-0.4j, -0.2]], dtype=torch.complex128)
+    h = single_site(matrix)
+
+    class Operator:
+        space, dtype = h.space, h.dtype
+        connections = staticmethod(h.connections)
+
+    class Model(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor(0.7, dtype=torch.float64))
+            self.decline = False
+            self.calls = []
+
+        def forward(self, x):
+            return self.weight * (1 + x[:, 0]) * (0.2 + 0.3j)
+
+        def prepare_log_adjoint(self, x, *, chunk_size, memory_budget_bytes):
+            self.calls.append("prepare")
+            assert chunk_size == 2 and memory_budget_bytes > 0
+            if self.decline:
+                return None
+            features = (1 + x[:, 0].double()) * (0.2 + 0.3j)
+
+            def adjoint(target):
+                self.calls.append("adjoint")
+                return (target.conj() * features).real.sum().reshape(1)
+
+            return self(x), adjoint, x.new_zeros(())
+
+    model = Model()
+    psi = model(torch.arange(2)[:, None]).exp()
+    energy = psi.vdot(matrix @ psi) / psi.abs().square().sum()
+    gradient = torch.autograd.grad(energy.real, model.weight)
+    auto = FullSumState(h.space, model, chunk_size=2)
+    portable = FullSumState(h.space, model, chunk_size=2, execution="torch")
+    for state, decline in ((auto, False), (auto, True), (portable, False)):
+        model.decline = decline
+        result = state.expect_and_grad(Operator())
+        torch.testing.assert_close(result, (energy, gradient), rtol=0, atol=1e-14)
+    assert model.calls == ["prepare", "adjoint", "prepare"]
+
+
 def test_constrained_proposal_normalizes_over_heterogeneous_partial_sector():
     groups = ("AbelianPG", "Z3", "U1")
     q = lambda *v: Q(*v, groups=groups)  # noqa: E731
@@ -411,7 +455,8 @@ def test_full_sum_volta_uses_budgeted_adjoint_chunks(monkeypatch):
     automatic.sample().configurations.zero_()
     assert automatic._gradient_states is None
     torch.testing.assert_close(automatic.expect_and_grad(H), updated, atol=2e-10, rtol=1e-8)
-    assert enumerations == [device, device]
+    # sample() allocates public mutable configurations and invalidates the cached slice.
+    assert enumerations == [device, device, device]
 
 
 def test_sample_counts_and_weights_represent_occurrences():

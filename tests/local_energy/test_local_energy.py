@@ -89,6 +89,50 @@ def test_pure_diagonal_with_complex_model():
     )
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_custom_neighbor_evaluator_through_custom_hamiltonian(device):
+    matrix = np.array([[1.0, 2j, 0], [-2j, 0, 1], [0, 1, 2]])
+    h = one_site(matrix)
+    calls = []
+
+    class Operator:
+        dtype = h.dtype
+        connections = staticmethod(h.connections)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.psi = torch.nn.Parameter(torch.tensor([0.5, 2.0, 0.25], dtype=torch.float64))
+
+        def forward(self, x):
+            return self.psi[x[:, 0]].log()
+
+        def prepare_neighbors(self, x, *, n_neighbors):
+            calls.append((len(x), n_neighbors))
+            centers = self(x)
+
+            def evaluate(parent, y):
+                assert len(y) <= 2
+                # Parent indices still address the same centers across edge chunks.
+                return centers[parent] + (self.psi[y[:, 0]] / self.psi[x[parent, 0]]).log()
+
+            return centers, evaluate
+
+    model = Model().to(device)
+    x = torch.tensor([[2], [1], [0], [1]], device=device)
+    for _ in range(2):
+        psi = model.psi.detach().cpu().numpy()
+        expected = (matrix @ psi / psi)[x[:, 0].cpu()]
+        np.testing.assert_allclose(
+            local_energy(Operator(), model, x, chunk_size=2).cpu(), expected, atol=1e-14
+        )
+        with torch.no_grad():
+            model.psi[1] *= 0.5
+    assert calls == [(2, 3)] * 4
+    local_energy(h, model, x, chunk_size=2, execution="torch")
+    assert len(calls) == 4
+
+
 def test_user_nnbf_partial_cancellation_and_node():
     from pathlib import Path
     from runpy import run_path

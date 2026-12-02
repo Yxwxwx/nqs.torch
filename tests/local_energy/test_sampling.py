@@ -6,6 +6,7 @@ import torch
 from test_local_energy import one_site
 
 from nqs_torch import HamiltonianDriver, local_energy
+from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.hamiltonian import ConnectionEvents
 from nqs_torch.hamiltonian._proposal import RNG_STEPS, categorical, quantile_levels, static_cdf
 from nqs_torch.local_energy._sampling import row_events
@@ -83,6 +84,8 @@ def test_external_exact_rows_threshold_and_sampling_moments():
 
 
 def test_direct_external_probabilities_counts_and_large_effective_weight():
+    batches = []
+
     class Direct:
         dtype = torch.float64
 
@@ -110,22 +113,27 @@ def test_direct_external_probabilities_counts_and_large_effective_weight():
             )
 
     def model(x):
+        batches.append(len(x))
         return -100 * x[:, 0].to(torch.float64)
 
-    torch.testing.assert_close(
-        local_energy(
-            Direct(),
-            model,
-            torch.tensor([[0], [0]]),
-            method="direct",
-            threshold=1.0,
-            n_draws=4,
-            generator=rng(),
-        ),
-        torch.full((2,), 0.5e300 * np.exp(-20), dtype=torch.float64),
-        rtol=1e-13,
-        atol=0,
-    )
+    def inference_chunk_size(*, device, chunk_size):
+        assert device.type == "cpu" and chunk_size == 4096
+        return 1
+
+    model.inference_chunk_size = inference_chunk_size
+    x = torch.tensor([[0], [0]])
+    for execution, max_batch in (("auto", 1), ("torch", 2)):
+        estimator = LocalEnergyEstimator(
+            method="direct", threshold=1.0, n_draws=4, execution=execution
+        )
+        batches.clear()
+        torch.testing.assert_close(
+            estimator(Direct(), model, x, generator=rng()),
+            torch.full((2,), 0.5e300 * np.exp(-20), dtype=torch.float64),
+            rtol=1e-13,
+            atol=0,
+        )
+        assert max(batches) == max_batch
 
 
 def test_custom_direct_paths_replay_and_nulls():

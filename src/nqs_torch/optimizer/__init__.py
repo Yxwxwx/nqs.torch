@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+from nqs_torch.wavefunction import log_derivative_factors
 
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
@@ -79,19 +80,24 @@ class MinSR:
         return SolveResult(vector, residual, 1), target
 
     def _factored(self, derivatives, estimate, gradient, parallel):
-        model = derivatives.model
-        widths = getattr(model, "ntk_factor_widths", lambda: None)()
-        if widths is None:
+        layout = log_derivative_factors(derivatives.model)
+        if parallel.group is None and layout is None:
+            return None
+        # Share a rank's refusal with the row counts already needed for the Gram.
+        counts = parallel.row_counts(
+            len(derivatives.x) if layout is not None else -1, derivatives.x.device
+        )
+        if -1 in counts:
             return None
         return factored_minsr(
             derivatives,
-            widths,
+            layout,
+            counts,
             estimate,
             gradient,
             self.diag_shift,
             self.memory_budget_bytes,
             parallel,
-            components=getattr(model, "ntk_factor_components", lambda: 1)(),
         )
 
     def _direction_with_force(self, model, estimate, *, chunk_size, parallel):

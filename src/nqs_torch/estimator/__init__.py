@@ -6,7 +6,7 @@ from operator import index
 import torch
 
 from nqs_torch.local_energy import local_energy
-from nqs_torch.models import NNBF
+from nqs_torch.wavefunction import inference_chunk_size
 
 
 @dataclass(frozen=True)
@@ -26,16 +26,10 @@ class LocalEnergyEstimator:
             and self.threshold != 0
             and self.execution == "auto"
             and isinstance(x, torch.Tensor)
-            and x.device.type == "cpu"
-            and type(model) is NNBF
-            and model.phase is None
-            and model.orbitals.dtype == torch.float64
         ):
-            # Bound the repeated projection and LU working set in CPU direct estimates.
-            if model.spin_restricted and 12 <= model.order <= 32:
-                chunk_size = min(index(chunk_size), 1024)
-            elif not model.spin_restricted and model.orbitals.numel() >= 4096:
-                chunk_size = min(index(chunk_size), 512)
+            suggestion = inference_chunk_size(model, device=x.device, chunk_size=chunk_size)
+            if suggestion is not None:
+                chunk_size = min(index(chunk_size), index(suggestion))
         inverse = None
         if len(x) > 1 and (self.method == "exact" or self.threshold == 0):
             x, inverse = torch.unique(x, dim=0, return_inverse=True)

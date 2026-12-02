@@ -1,20 +1,15 @@
 """Parameter layout and adjoint for factored log-wavefunction derivatives."""
 
-import torch
 
-
-def _parameter_layout(derivatives, widths):
-    layout = getattr(derivatives.model, "ntk_parameter_blocks", None)
-    if layout is None or derivatives.parameters[0].dtype != torch.float64:
-        return None
+def _parameter_layout(parameters, blocks, widths):
+    """Map factor parameters onto the trainable flattened vector."""
     offsets = {}
     start = 0
-    for parameter in derivatives.model.parameters():
+    for parameter in parameters:
         if parameter.requires_grad:
             stop = start + parameter.numel()
             offsets[id(parameter)] = slice(start, stop)
             start = stop
-    blocks = layout()
     references = [id(parameter) for weight, biases in blocks for parameter in (weight, *biases)]
     if (
         len(blocks) != len(widths)

@@ -42,6 +42,45 @@ expansion = MultiSlater(
 `exp(-s) ψ(x)` 和节点上的振幅导数。`log_scale` 是数值缩放量，求导时视作常量。
 运行示例：`uv run --no-sync python examples/builtin_wavefunctions.py`。
 
+### 自定义波函数的邻居求值
+
+任意自定义波函数只需实现普通的 `forward(x)`（也可以是一个 callable）。
+如果模型能复用中心构型的中间量，可以额外实现
+`prepare_neighbors(x, *, n_neighbors)`。精确局域能在 `execution="auto"` 且
+使用紧凑连接行时调用它；自定义 Hamiltonian 仍使用现有的 `dtype` 和
+`connections(x, *, execution="auto")` 接口。
+
+- `x` 是当前批次的中心构型 `[B,L]`，`n_neighbors` 是该批次的非对角连接总数。
+  方法返回 `(center_logpsi, evaluate)`，或返回 `None` 走普通求值。
+- `center_logpsi` 遵守 `forward` 的合同；`evaluate(parent, y)` 返回 `[M]` 的
+  `logψ(y)`，包括相位。`parent` 为 `[M]` 的 `int64` 中心行号，`y` 为
+  `[M,L]` 的 `int64` 邻居构型，均在输入设备上。可以用 `x[parent]` 确定改动。
+  估计器可能分多批调用 `evaluate`，每批最多 `chunk_size` 个邻居。
+- 缓存只用于这一次准备产生的调用，不需要写入模型或 checkpoint。
+  求值无梯度，模型仍须保持确定性。采样、随机局域能和求导使用各自原有的接口。
+
+内置 `Jastrow` 可复用中心局部场，`Slater` 可复用中心占据矩阵的分解。两者在
+CPU FP64、连接足以摊销准备成本时使用快路径，并对不适合增量求值的连接回退
+到普通求值。`RBM` 使用批量前向。
+
+### 自定义波函数的推理分块和伴随求值
+
+- `LocalEnergyEstimator` 在自动执行非零阈值的 `direct` 估计时，可调用模型的
+  `inference_chunk_size(*, device, chunk_size)`。返回正整数建议上限，
+  估计器同时遵守调用方传入的 `chunk_size`。
+- `FullSumState.expect_and_grad` 可调用
+  `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)`。`x` 是本 rank 的
+  构型，`chunk_size=None` 表示模型可以在给定内存预算内选择分块。方法返回
+  `(logpsi, adjoint, invalid)`，或返回 `None` 使用自动微分。`invalid` 是输入设备上
+  的标量 `int64` 张量，非零表示本批无法使用伴随；任一 rank 拒绝时共同回退。
+  `adjoint(cotangent)` 返回实参数的平坦梯度，顺序与 `model.parameters()` 中
+  `requires_grad=True` 的参数一致，计算的是
+  固定 `cotangent` 后 `Re(sum(conj(cotangent) * logpsi))` 对参数的导数。
+  准备和伴随均在无梯度模式下执行。
+
+内置 `NNBF` 通过这两个接口控制推理工作区、复用 Slater LU。估计器和变分态
+只依赖这些可选能力；在调用方设置 `execution="torch"` 会跳过相应接口。
+
 ## 自旋适配 backflow
 
 ```python
@@ -148,3 +187,31 @@ H₁₂ 和 Fe₂S₂ 的完整更新耗时区间仍重叠。
 
 高阶 Fourier 行列式求和可能严重相消。H₅₀ 的随机轨道对照中，FP32 相对振幅误差
 约为 `0.77`。此类问题应使用默认 FP64，并单独检查波函数的 S² 残差。
+
+## 为自定义 Ansatz 注册批次优化
+
+普通 callable 和只实现 `forward(x)` 的模块可以直接用于局域能。
+`nqs_torch.wavefunction` 中的每个操作也允许通过
+`@prepare_neighbors.register(ExternalModel)` 等装饰器注册类外实现。
+先按 Python 类型分派查找注册的适配器（含子类），否则使用实例的同名方法。
+两者均可返回 `None` 请求通用路径，适配器拒绝后直接回退。实现异常会传给调用方。
+应用在每个 rank 初始化时注册一次；同一类型的后续注册会覆盖前一次。
+适配器负责检查所支持的子类、重写、hooks、精度、设备和布局。
+包装模型可显式提供自身的能力。参见 [可运行的自定义示例](../examples/custom_ansatz_dispatch.py)。
+
+邻居和 FullSum 操作分别返回 `PreparedNeighbors(logpsi, evaluate)`、
+`PreparedLogAdjoint(logpsi, vjp, invalid)`。二元组与三元组也继续可用。
+每次准备仅对当前参数、缓冲区和输入批次有效。
+
+- MatrixFreeSR 按块调用 `linearize_log_wavefunction(model, x, *, memory_budget_bytes)`。
+  返回 `(LogLinearization(jvp, vjp), retained_bytes)`。单个乘积可以是 `None`，
+  此时该方向使用自动微分。输入方向和输出伴随使用可训练实参数的扁平顺序。
+  JVP 返回每行的复对数导数，VJP 遵循上文的实内积。缓存总字节数受预算限制。
+- MinSR 通过 `log_derivative_factors(model)` 取得 `FactorLayout`。
+  `widths` 的每项是输入宽度、输出宽度和共享偏置数，`parameters` 对应
+  `(weight, biases)`。各 rank 采用相同参数及布局。`components` 为 1 或 2，
+  后者按样本交错排列对数模和相位。
+  `evaluate(x, *, retain_products)` 返回 `(factors, products)` 或拒绝。
+  每块因子为形状 `[B,in]` 的激活和可视作 `[B,components,out]` 的导数，
+  两者外积给出权重梯度。`products` 可为 `None` 或本批的 `LogLinearization`。
+  内存预算、样本权重、全局中心化与求解仍由求解器管理。

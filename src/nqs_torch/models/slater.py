@@ -7,9 +7,11 @@ import torch
 from torch import nn
 
 from nqs_torch._dispatch import validate_execution
+from nqs_torch.wavefunction import PreparedNeighbors
 
 from ._ops._determinant import determinant_sum
 from ._ops._multi_slater import multislater
+from ._ops._neighbors import sparse_changes, supports_cpu_neighbors
 from ._ops._occupation import occupied_rows
 
 
@@ -89,6 +91,60 @@ class Slater(nn.Module):
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes, including their derivatives at nodes."""
         return self._evaluate(x, log_scale)
+
+    def prepare_neighbors(self, x, *, n_neighbors):
+        """Reuse fixed-within-call orbitals for rank-one and rank-two row changes."""
+        order = self.n_electrons
+        width = len(self._modes)
+        if (
+            type(self) is not Slater
+            or order < 2
+            or 16 * len(x) * width * order > 64 << 20
+            or not supports_cpu_neighbors(
+                self, x, self.orbitals, minimum_neighbors=8 * len(x), n_neighbors=n_neighbors
+            )
+        ):
+            return None
+        orbitals = _spectral_input(self.orbitals, self.orbitals_imag)
+        occupied = occupied_rows(x, self._modes, self._bits, order)
+        center = orbitals[occupied]
+        inverse, info = torch.linalg.inv_ex(center)
+        condition = center.abs().sum(2).amax(1) * inverse.abs().sum(2).amax(1)
+        if not ((info == 0) & (condition <= 1e4)).all():
+            return None
+        sign, logabs = torch.linalg.slogdet(center)
+        logs = torch.complex(logabs, sign.angle())
+        rotations = orbitals @ inverse
+        positions = torch.searchsorted(occupied, self._modes.expand(len(x), -1).contiguous())
+
+        def evaluate(parent, states):
+            indices, change, counts = sparse_changes(x[parent], states, self._bits)
+            removed = torch.where(change < 0, indices, width).topk(2, largest=False).values
+            added = torch.where(change > 0, indices, width).topk(2, largest=False).values
+            old = positions[parent[:, None], removed % width].clamp_max(order - 1)
+            new = positions[parent[:, None], added % width]
+            # Unchanged orbitals keep their relative order; account for the removed
+            # orbitals and the ordinal of each insertion in the new sorted basis.
+            new = new - (removed[:, None, :] < added[:, :, None]).sum(2)
+            parity = old + new
+            double = counts == 4
+            swapped = (parity[:, 0] + double * (parity[:, 1] + 1)) & 1
+            row = parent[:, None]
+            block = rotations[row[:, :, None], (added % width)[:, :, None], old[:, None, :]]
+            diagonal = block[:, 0, 0] * block[:, 1, 1]
+            cross = block[:, 0, 1] * block[:, 1, 0]
+            ratio = torch.where(double, diagonal - cross, block[:, 0, 0])
+            scale = torch.where(double, diagonal.abs() + cross.abs(), ratio.abs()).clamp_min(1)
+            fallback = (
+                ((counts != 2) & ~double) | ~torch.isfinite(ratio) | (ratio.abs() <= 1e-8 * scale)
+            )
+            ratio = ratio * sign[parent] * (1 - 2 * swapped)
+            result = torch.complex(logabs[parent] + ratio.abs().log(), ratio.angle())
+            if fallback.any():
+                result[fallback] = self(states[fallback])
+            return result
+
+        return PreparedNeighbors(logs, evaluate)
 
 
 class MultiSlater(nn.Module):

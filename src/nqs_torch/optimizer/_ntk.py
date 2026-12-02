@@ -4,7 +4,7 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch._dispatch import use_root_gram
-from nqs_torch.gradient._factors import _factor_adjoint, _parameter_layout
+from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
 from ._qgt import diagonal_shift
@@ -64,9 +64,7 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
     return packet[:-1]
 
 
-def factored_minsr(
-    derivatives, widths, estimate, gradient, shift, budget, parallel, *, components=1
-):
+def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budget, parallel):
     """Solve on global samples while communicating factor columns instead of Jacobian rows.
 
     Factors (A,D) encode weight derivatives D[b] ⊗ A[b]. Their Gram is the
@@ -74,11 +72,15 @@ def factored_minsr(
     D Dᵀ once per associated parameter vector.
     """
     shift = diagonal_shift(shift)
-    parameter_layout = _parameter_layout(derivatives, widths)
+    widths, components = layout.widths, layout.components
+    parameter_layout = (
+        _parameter_layout(derivatives.model.parameters(), layout.parameters, widths)
+        if derivatives.parameters[0].dtype == torch.float64
+        else None
+    )
     if gradient is None and parameter_layout is None:
         return None
     x = estimate.samples.configurations
-    counts = parallel.row_counts(len(x), x.device)
     n = sum(counts)
     rows = n * components
     derivative_counts = tuple(count * components for count in counts)
@@ -100,9 +102,7 @@ def factored_minsr(
         if 24 * rows**2 + 8 * tile * n * (1 + components**2) + factor_work > budget:
             return None
     with torch.profiler.record_function("vmc::log_derivative_factors"):
-        factors = derivatives.factors(
-            widths, components, retain_coefficients=parameter_layout is None
-        )
+        factors = derivatives.factors(layout, retain_products=parameter_layout is None)
     unavailable = parallel.sum_(torch.tensor(int(factors is None), device=x.device))
     if unavailable:
         return None

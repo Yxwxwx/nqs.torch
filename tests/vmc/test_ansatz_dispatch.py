@@ -1,0 +1,141 @@
+"""Optional operations on third-party models and partially prepared derivatives."""
+
+import pytest
+import torch
+
+from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+from nqs_torch.wavefunction import LogLinearization, PreparedNeighbors, prepare_neighbors
+
+
+def test_registration_inherits_declines_and_propagates_errors():
+    class External:
+        def prepare_neighbors(self, x, *, n_neighbors):
+            return x, self
+
+    class Derived(External):
+        pass
+
+    model = Derived()
+    x = torch.arange(2)
+    assert isinstance(prepare_neighbors(model, x, n_neighbors=2), PreparedNeighbors)
+
+    class Proxy:
+        def __getattr__(self, name):
+            return getattr(model, name)
+
+    assert prepare_neighbors(Proxy(), x, n_neighbors=2) is None
+
+    @prepare_neighbors.register(External)
+    def adapter(model, x, *, n_neighbors):
+        if n_neighbors == 0:
+            return None
+        raise TypeError("adapter failure")
+
+    assert prepare_neighbors(model, x, n_neighbors=0) is None
+    with pytest.raises(TypeError, match="adapter failure"):
+        prepare_neighbors(model, x, n_neighbors=2)
+
+
+def test_partial_linearization_with_frozen_parameter():
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.ones(1, dtype=torch.float64))
+            self.offset = torch.nn.Parameter(torch.ones(1), requires_grad=False)
+
+        def forward(self, x):
+            return self.scale * x[:, 0] * (1 + 2j) + self.offset
+
+        def linearize_log_wavefunction(self, x, *, memory_budget_bytes):
+            if x[0, 0] > 1:
+                return None
+            return LogLinearization(jvp=lambda d: d * x[:, 0] * (1 + 2j)), 0
+
+    x = torch.arange(4)[:, None]
+    model = Model()
+    derivatives = LogDerivatives(model, x, chunk_size=2)
+    derivatives.prepare(32)
+    direction = torch.tensor([0.3], dtype=torch.float64)
+    u = torch.tensor([1j, 1, -1j, 4j], dtype=torch.complex128)
+    torch.testing.assert_close(derivatives.jvp(direction), direction * x[:, 0] * (1 + 2j))
+    expected = torch.autograd.grad((u.conj() * model(x)).real.sum(), model.scale)
+    torch.testing.assert_close(flatten(derivatives.adjoint(u)), expected[0])
+
+
+def test_nnbf_batch_products_and_factors_against_autograd():
+    from nqs_torch.hilbert import Q, Space
+    from nqs_torch.models import NNBF
+    from nqs_torch.wavefunction import linearize_log_wavefunction, log_derivative_factors
+
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
+    torch.manual_seed(871)
+    model = NNBF(space, hidden_sizes=(3,), complex_phase=True)
+    x = space.index.unrank(torch.arange(6))
+    params = tuple(model.parameters())
+    u = torch.randn(len(x), dtype=torch.complex128)
+    direction = torch.randn_like(flatten(params))
+    layout = log_derivative_factors(model)
+    factors, _ = layout.evaluate(x, retain_products=False)
+    gradients = {}
+    for (weight, biases), (activation, delta) in zip(layout.parameters, factors, strict=True):
+        weighted = (torch.view_as_real(u)[:, :, None] * delta).sum(1)
+        gradients[weight] = weighted.T @ activation
+        for bias in biases:
+            gradients[bias] = weighted.sum(0).reshape_as(bias)
+    expected = torch.autograd.grad((u.conj() * model(x)).real.sum(), params)
+    torch.testing.assert_close(tuple(gradients[p] for p in params), expected)
+    model.orbitals.requires_grad_(False)
+    model.extra = torch.nn.Parameter(torch.ones(1, dtype=torch.float64))
+    derivatives = LogDerivatives(model, x, chunk_size=len(x))
+    jac = derivatives.jacobian()
+    direction = direction[: derivatives.n_parameters]
+    assert log_derivative_factors(model) is None
+    assert linearize_log_wavefunction(model, x, memory_budget_bytes=1) is None
+    products, size = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    assert 0 < size <= 1 << 20
+    torch.testing.assert_close(products.jvp(direction), jac @ direction.to(jac.dtype))
+    torch.testing.assert_close(products.vjp(u), (jac.mH @ u).real)
+    model.requires_grad_(False)
+    assert linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20) is None
+    model.extra.requires_grad_(True)
+    products, _ = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    torch.testing.assert_close(products.vjp(u), torch.zeros_like(model.extra))
+
+
+def test_registered_neighbor_logs_match_dense_rows_at_a_neighbor_node():
+    import numpy as np
+
+    from nqs_torch import HamiltonianDriver, local_energy
+
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups()
+    driver.initialize_system(1)
+    matrix = np.array([[0.1, 2j, 1], [-2j, -1, 0.2j], [1, -0.2j, 0.3]])
+    driver.ghamil = driver.get_custom_hamiltonian(
+        [[(driver.Q(), 3)]], [{"": np.eye(3), "A": matrix}]
+    )
+    h = driver.get_hamiltonian(driver.expr_builder().add_term("A", [0], 1).finalize())
+    psi = torch.tensor([1j, 0, -0.4 + 0.2j], dtype=torch.complex128)
+
+    class Wavefunction:
+        def __call__(self, x):
+            return psi[x[:, 0]].log()
+
+    calls = []
+
+    @prepare_neighbors.register(Wavefunction)
+    def adapter(model, x, *, n_neighbors):
+        centers = model(x)
+
+        def evaluate(parent, y):
+            calls.append(len(y))
+            assert torch.all(x[parent] != y)
+            return model(y)
+
+        return PreparedNeighbors(centers, evaluate)
+
+    x = torch.tensor([[0], [2], [0], [2]])
+    result = local_energy(h, Wavefunction(), x, chunk_size=2)
+    torch.testing.assert_close(result, (torch.as_tensor(matrix) @ psi)[x[:, 0]] / psi[x[:, 0]])
+    assert len(calls) > 1 and max(calls) <= 2

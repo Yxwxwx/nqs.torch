@@ -4,9 +4,13 @@ from math import prod
 
 import torch
 from torch import nn
+from torch.nn.modules import module as nn_module
 
 from nqs_torch._dispatch import use_triton_slater_gather
 from nqs_torch.linalg import slogdet
+from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
+
+from ._slater_linearization import slater_products
 
 
 class NNBF(nn.Module):
@@ -150,6 +154,20 @@ class NNBF(nn.Module):
         values = torch.linalg.det(slaters)
         return values.prod(1) if self.spin_restricted else values
 
+    def inference_chunk_size(self, *, device, chunk_size):
+        """Cap the repeated CPU projection and LU working set for direct estimates."""
+        if (
+            type(self) is NNBF
+            and device.type == "cpu"
+            and self.phase is None
+            and self.orbitals.dtype == torch.float64
+        ):
+            if self.spin_restricted and 12 <= self.order <= 32:
+                return min(chunk_size, 1024)
+            if not self.spin_restricted and self.orbitals.numel() >= 4096:
+                return min(chunk_size, 512)
+        return chunk_size
+
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""
         slaters, angle = self._slaters(x)
@@ -164,6 +182,19 @@ class NNBF(nn.Module):
         return (
             amplitude if angle is None else amplitude * torch.polar(torch.ones_like(angle), angle)
         )
+
+    @torch.no_grad()
+    def prepare_log_adjoint(self, x, *, chunk_size, memory_budget_bytes):
+        """Reuse a bounded Slater factorization for logs and a subsequent VJP."""
+        if type(self) is not NNBF:
+            return None
+        from ._slater_adjoint import SlaterAdjoint
+
+        joint = SlaterAdjoint.create(self, x, chunk_size, memory_budget_bytes)
+        if joint is None:
+            return None
+        logs, invalid = joint.prepare()
+        return PreparedLogAdjoint(logs, joint.adjoint, invalid)
 
     @torch.no_grad()
     def log_derivative_coefficients(self, x):
@@ -183,6 +214,14 @@ class NNBF(nn.Module):
         # Analytical derivatives describe this forward and its unmodified layers.
         return (
             type(self) is NNBF
+            and not any(
+                (
+                    nn_module._global_forward_hooks,
+                    nn_module._global_forward_pre_hooks,
+                    nn_module._global_backward_hooks,
+                    nn_module._global_backward_pre_hooks,
+                )
+            )
             and type(self.backflow) is nn.Linear
             and type(self.features) is nn.Sequential
             and not any(
@@ -190,6 +229,7 @@ class NNBF(nn.Module):
                 or module._forward_pre_hooks
                 or module._backward_hooks
                 or module._backward_pre_hooks
+                or module._compiled_call_impl is not None
                 or "forward" in vars(module)
                 for module in self.modules()
             )
@@ -276,13 +316,40 @@ class NNBF(nn.Module):
             delta = delta @ layer.weight
         return factors
 
-    def forward(self, x, *, _log_derivative_coefficients=None):
+    def linearize_log_wavefunction(self, x, *, memory_budget_bytes):
+        """Cache only the determinant differentials within the remaining budget."""
+        size = (
+            len(x)
+            * (2 if self.spin_restricted else 1)
+            * self.orbitals.shape[0]
+            * self.order**2
+            * self.orbitals.element_size()
+        )
+        if size > memory_budget_bytes or not any(p.requires_grad for p in self.parameters()):
+            return None
+        coefficients = self.log_derivative_coefficients(x)
+        return None if coefficients is None else (slater_products(self, x, coefficients), size)
+
+    def log_derivative_factors(self):
+        """Describe the affine blocks before the solver admits their workspace."""
+        widths = self.ntk_factor_widths()
+        if widths is None:
+            return None
+
+        def evaluate(x, *, retain_products):
+            coefficients = self.log_derivative_coefficients(x)
+            if coefficients is None:
+                return None
+            products = slater_products(self, x, coefficients) if retain_products else None
+            return self.ntk_factors(x, coefficients), products
+
+        return FactorLayout(
+            widths, self.ntk_parameter_blocks(), self.ntk_factor_components(), evaluate
+        )
+
+    def forward(self, x):
         """Return log magnitude plus the determinant sign and learned phase."""
         slaters, angle = self._slaters(x)
-        if _log_derivative_coefficients is not None:
-            # The surrogate has the same differential at the prepared parameters.
-            magnitude = (slaters * _log_derivative_coefficients).flatten(1).sum(1)
-            return magnitude if angle is None else torch.complex(magnitude, angle)
         differentiable = torch.is_grad_enabled()
         terms = torch.linalg.slogdet(slaters.detach()) if differentiable else slogdet(slaters)
         signs, logabs = self._term_logs(*terms)
