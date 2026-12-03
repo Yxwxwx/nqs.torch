@@ -46,6 +46,31 @@ class External(nn.Module):
         return self.layers(2 * x.to(torch.float64) - 1).squeeze(-1)
 
 
+class Contextual(External):
+    def __init__(self, condition, autocast_device="cpu"):
+        super().__init__()
+        self.condition = condition
+        self.autocast_device = autocast_device
+
+    def forward(self, states):
+        values = super().forward(states)
+        if self.condition == "mode":
+            enabled = self.training
+        elif self.condition == "child":
+            enabled = self.layers.training
+        elif self.condition == "inference":
+            enabled = torch.is_inference_mode_enabled()
+        elif self.condition == "autocast":
+            enabled = torch.is_autocast_enabled(self.autocast_device)
+        elif self.condition == "combined":
+            enabled = torch.is_inference_mode_enabled() and torch.is_autocast_enabled(
+                self.autocast_device
+            )
+        else:
+            enabled = torch.is_grad_enabled()
+        return values if enabled else 2 * values
+
+
 def test_policy_rules_fallback_and_serialization():
     model = External()
     x = torch.tensor([[0, 1, 0]])
@@ -94,21 +119,6 @@ def test_external_network_master_identity_and_functional_replay():
     assert model.layers[0].weight is model.layers[2].weight
     assert all(p.dtype == torch.float64 for p in params)
 
-    class Contextual(External):
-        def __init__(self, condition):
-            super().__init__()
-            self.condition = condition
-
-        def forward(self, states):
-            values = super().forward(states)
-            if self.condition == "mode":
-                enabled = self.training
-            elif self.condition == "child":
-                enabled = self.layers.training
-            else:
-                enabled = torch.is_grad_enabled()
-            return values if enabled else 2 * values
-
     fallback = PrecisionPolicy.mixed(forward_dtype=torch.float32)
     for condition in ("mode", "child", "grad"):
         model = Contextual(condition)
@@ -121,6 +131,15 @@ def test_external_network_master_identity_and_functional_replay():
                 torch.testing.assert_close(wavefunction_values(model, x), model(x), atol=0, rtol=0)
                 expected = model(x)
         torch.testing.assert_close(evaluate(model, x, precision=fallback), expected, atol=0, rtol=0)
+        with pytest.raises(ValueError, match="no eligible wavefunction regions"):
+            evaluate(model, x, precision=policy)
+
+    for condition in ("inference", "autocast", "combined"):
+        model = Contextual(condition)
+        with precision_scope(model, fallback) as report:
+            assert report["effective"] == {} and report["fallback"]
+            with torch.inference_mode(), torch.autocast("cpu"):
+                torch.testing.assert_close(wavefunction_values(model, x), model(x), atol=0, rtol=0)
         with pytest.raises(ValueError, match="no eligible wavefunction regions"):
             evaluate(model, x, precision=policy)
 
@@ -306,6 +325,13 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     torch.testing.assert_close(
         default_untied, evaluate(untied, x, precision=fp32_policy()), atol=0, rtol=0
     )
+    contextual = Contextual("combined", "cuda").cuda()
+    with precision_scope(contextual, "mixed") as report:
+        assert report["effective"] == {} and report["fallback"]
+        with torch.inference_mode(), torch.autocast("cuda"):
+            torch.testing.assert_close(
+                wavefunction_values(contextual, x), contextual(x), atol=0, rtol=0
+            )
     policy = PrecisionPolicy.mixed()
     for path in ("layers.0", "layers.2"):
         policy = policy.with_module(path, forward_dtype=torch.float16)

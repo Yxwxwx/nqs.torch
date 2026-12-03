@@ -2,6 +2,7 @@
 
 import operator
 from copy import copy, deepcopy
+from itertools import product
 
 import torch
 from torch import fx, nn
@@ -75,11 +76,16 @@ def _trace_stateless(model):
     graph = tracer.trace(copy(model))
     signature = str(graph)
     probe = deepcopy(model, {id(p): p for p in model.parameters()})
+    device = next(model.parameters()).device.type
     for training in (False, True):
         for module in probe.modules():
             module.training = training
-        for grad in (False, True):
-            with torch.set_grad_enabled(grad):
+        for inference, autocast, grad in product((False, True), repeat=3):
+            with (
+                torch.inference_mode(inference),
+                torch.autocast(device, enabled=autocast),
+                torch.set_grad_enabled(grad),
+            ):
                 alternative = fx.Tracer().trace(copy(probe))
             if str(alternative) != signature:
                 return None
