@@ -1,15 +1,68 @@
 # nqs.torch
 
-nqs.torch 是一个面向神经量子态、格点模型和量子化学的 Python/PyTorch 项目。它提供自定义与分子 Hamiltonian、稀疏精确对角化、批量局域能和基于 PyTorch 波函数的变分蒙特卡洛。
+[简体中文](docs/zh/README.zh-CN.md) · [Documentation](docs/README.md) · [License](LICENSE)
 
-## 文档
+**nqs.torch** is a PyTorch library for neural quantum states (NQS), sparse exact diagonalization (ED), and variational Monte Carlo (VMC) across lattice models and *ab initio* quantum chemistry.
 
-- [自定义 Hamiltonian](docs/hamiltonian.md)
-- [分子角动量与阿贝尔双群](docs/symmetry.md)
-- [分子 Hamiltonian 与局域能](docs/molecular_local_energy.md)
-- [稀疏精确对角化](docs/exact.md)
-- [变分蒙特卡洛](docs/vmc.md)
-- [内置波函数与自旋适配 backflow](docs/models.md)
-- [自回归波函数与直接 Born 抽样](docs/autoregressive.md)
-- [quimb 张量网络与神经关联因子](docs/tensor_network.md)
-- [C++ 和 CUDA 算子的编辑环境](docs/native_development.md)
+Hamiltonians, symmetry sectors, wavefunctions, samplers, local-energy estimators, and natural-gradient preconditioners are designed as independent, composable components. The same compiled Hamiltonian feeds exact diagonalization, batched local-energy evaluation, and VMC training, and any PyTorch `nn.Module` returning $\log\psi(x)$ plugs directly into the training stack.
+
+## Requirements
+
+- Python 3.12 and PyTorch `>=2.12,<3`
+- A compatible NVIDIA driver for GPU execution; a CUDA Toolkit is required only if you compile the optional native CUDA extension
+
+## Installation
+
+Install the base package from PyPI.
+
+```bash
+pip install nqs-torch
+```
+
+For NVIDIA GPUs with a compatible CUDA-enabled PyTorch build, install the `cuda` extra.
+
+```bash
+pip install 'nqs-torch[cuda]'
+```
+
+For **V100 on Linux x86-64**, select the `cu126` extra and the official PyTorch CUDA 12.6 index. This pins the validated PyTorch build, `2.14.1+cu126`.
+
+```bash
+pip install 'nqs-torch[cu126]' --extra-index-url https://download.pytorch.org/whl/cu126
+```
+
+Choose any additional extras with pip, for example `pip install 'nqs-torch[pyscf,tensor-network]'`.
+
+| Extra | Purpose |
+| --- | --- |
+| `cuda` | Triton kernels for NVIDIA GPU acceleration |
+| `cu126` | Triton and PyTorch `2.14.1+cu126` for V100 |
+| `pyscf` | Active-space molecular integral extraction from PySCF |
+| `tensor-network` | Tensor-network wavefunctions via `quimb`, `cotengra`, and `symmray` |
+
+From a repository checkout, use `pip install .` or replace `nqs-torch` with `.` in the extra commands. Run `python examples/hubbard_2d.py` from the checkout to verify the setup on CPU.
+
+For optional native CUDA operators (packed configuration hashing and batched `slogdet` kernels), see the [CUDA operators guide](docs/native_development.md).
+
+## Capabilities
+
+### Wavefunction ansätze
+
+All built-in and custom models share a single PyTorch contract: given an `int64[batch, sites]` configuration tensor, return $\log\psi(x)$ (real for positive amplitudes, or complex $\log|\psi(x)| + i\phi(x)$).
+
+- **Neural-network backflow (`NNBF`, `SpinAdaptedNNBF`).** Configuration-dependent Slater determinants for fixed-electron spaces, with optional continuous phase, spin-restricted orbitals, and exact or compact spin-adapted expansions for fixed total spin $S$. ([Molecular VMC](examples/molecular_vmc.py) · [Spin-adapted VMC](examples/spin_adapted_vmc.py))
+- **Autoregressive networks (`Transformer`, `Autoregressive`).** Causal factorizations of $|\psi(x)|^2$ with optional phase networks, exact Abelian symmetry masking, and direct IID or counted-tree sampling from the Born distribution. ([Autoregressive VMC](examples/autoregressive_vmc.py))
+- **Tensor networks and hybrid TN + NN (`TensorNetworkWavefunction`, `ProductWavefunction`).** Wrap `quimb` tensor networks as differentiable PyTorch modules, pair them with neural correlators (frozen or jointly trained), sample open-boundary MPS directly in a symmetry sector, and contract Abelian block-sparse `symmray` networks. ([Hybrid TN + NN VMC](examples/tensor_network_vmc.py) · [block2 MPS import](examples/block2_tensor_network_vmc.py))
+- **Reference ansätze (`Slater`, `MultiSlater`, `RBM`, `Jastrow`).** Standard variational building blocks with optional neighbor-update reuse. ([Built-in wavefunctions](examples/builtin_wavefunctions.py))
+
+### Hamiltonians, exact diagonalization, and VMC
+
+- **Custom lattice Hamiltonians.** Define arbitrary local Hilbert spaces, local operator matrices, and ordered fermionic/bosonic/spin operator strings under arbitrary products of Abelian symmetry groups (`U1`, `U1Fermi`, `Zk`, `ZkFermi`, `AbelianPG`, `LZ`, `JZ`). ([Heisenberg](examples/heisenberg.py) · [Hubbard–Holstein](examples/electron_boson.py))
+- **Molecular and relativistic Hamiltonians.** Construct Slater–Condon Hamiltonians directly from numerical integrals (or via PySCF) for RHF, UHF, GHF, and no-pair DHF references, supporting complex spinors, Abelian point and double groups, and conserved $L_z$ or $J_z$. ([Molecular ED](examples/molecular_ed.py) · [Relativistic local energy](examples/relativistic_local_energy.py))
+- **Sparse exact diagonalization.** Compute low-lying eigenpairs via SciPy ARPACK on CPU or restarted block Rayleigh–Ritz on GPUs, choosing between assembled CSR, matrix-free operators, and row-sharded multi-GPU solves. ([Multi-GPU ED](examples/distributed_ed.py))
+- **Batched local energy.** Evaluate $E_{\mathrm{loc}}(x)$ with `exact`, `semistochastic`, or `direct` importance-sampled estimators, with automatic packed-state deduplication and bounded memory streaming. ([Semistochastic & direct local energy](examples/semistochastic_local_energy.py))
+- **Composable VMC.** Combine Metropolis or autoregressive samplers, local-energy estimators, ordinary PyTorch optimizers, and natural-gradient preconditioners (`SR`, `MinSR`, `MatrixFreeSR`), with sample-parallel multi-GPU execution and atomic HDF5 checkpoints. ([Custom VMC](examples/custom_vmc.py) · [Multi-GPU molecular VMC](examples/hydrogen_chain_vmc.py))
+
+## Documentation
+
+Browse the full set of topic guides in [docs/README.md](docs/README.md) (English) or [docs/zh/README.md](docs/zh/README.md) (简体中文).

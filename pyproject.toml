@@ -8,6 +8,8 @@ version = "0.1.0"
 description = "Neural quantum states for PyTorch devices."
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
+license = "LGPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
     "h5py>=3.12",
     "numpy",
@@ -16,6 +18,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+cu126 = ["torch==2.14.1+cu126", "triton>=3.7.1"]
+cuda = ["triton>=3.7.1"]
 nvidia = ["triton>=3.7.1"]
 pyscf = ["pyscf>=2.15.1"]
 tensor-network = ["quimb>=1.16.0", "cotengra>=0.8.4", "symmray>=0.5.0"]

@@ -36,7 +36,8 @@ The domain layer selects implementations and passes data explicitly. Kernels may
 
 ## Documentation and internal records
 
-- Keep `README.md` to a project introduction, a summary of its capabilities, and links to public documentation.
+- Keep English guides in `docs/` and their linked Simplified Chinese counterparts in `docs/zh/`. Keep established technical terms in English in Chinese documentation. Use `docs/zh/README.zh-CN.md` for the Chinese project README.
+- Keep `README.md` to a project introduction, requirements, basic installation, a summary of capabilities, and links to public documentation.
 - Put public module articles, API details, and workflow instructions in `docs/`. Link to runnable demonstrations in `examples/`.
 - Treat `runs/` and `logs/` as local workspaces for the maintainer and agent. Keep run inputs in `runs/` and internal notes, benchmark recipes, and validation records in `logs/`. Keep benchmark and profiling tools and their native companion sources in the local `benchmarks/`, `profiling/`, and `csrc/benchmarks/` directories. Keep these directories out of Git and package artifacts. Keep public documentation and workflows executable in a clean checkout.
 

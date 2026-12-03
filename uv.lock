@@ -213,6 +213,13 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cu126 = [
+    { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
+cuda = [
+    { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+]
 nvidia = [
     { name = "triton", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
@@ -244,9 +251,12 @@ requires-dist = [
     { name = "scipy" },
     { name = "symmray", marker = "extra == 'tensor-network'", specifier = ">=0.5.0" },
     { name = "torch", specifier = ">=2.12,<3", index = "https://download.pytorch.org/whl/cu126" },
+    { name = "torch", marker = "extra == 'cu126'", specifier = "==2.14.1+cu126", index = "https://download.pytorch.org/whl/cu126" },
+    { name = "triton", marker = "extra == 'cu126'", specifier = ">=3.7.1" },
+    { name = "triton", marker = "extra == 'cuda'", specifier = ">=3.7.1" },
     { name = "triton", marker = "extra == 'nvidia'", specifier = ">=3.7.1" },
 ]
-provides-extras = ["nvidia", "pyscf", "tensor-network"]
+provides-extras = ["cu126", "cuda", "nvidia", "pyscf", "tensor-network"]
 
 [package.metadata.requires-dev]
 dev = [
