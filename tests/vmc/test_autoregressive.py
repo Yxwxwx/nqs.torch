@@ -422,6 +422,23 @@ def _check_mixed_transformer(device, monkeypatch):
             patch.setattr(model, "execution", "torch")
             reference = evaluate(model, rows, precision=policy)
             assert not writes
+            reference_rows = rows.repeat((8, 1))
+            fp64_reference = evaluate(model, reference_rows, precision="reference")
+            assert not writes
+            patch.setattr(model, "execution", "auto")
+            evaluate(model, rows, precision="reference")
+            assert not writes
+            fp64_fused = evaluate(model, reference_rows, precision="reference")
+            assert writes == {torch.float64}
+            torch.testing.assert_close(fp64_fused, fp64_reference, atol=1e-12, rtol=1e-12)
+            writes.clear()
+            norm = model.amplitude_model.head[0]
+            calls = []
+            with norm.register_forward_hook(lambda *_: calls.append(True)):
+                hooked = evaluate(model, reference_rows, precision="reference")
+            assert calls == [True]
+            assert not writes
+            torch.testing.assert_close(hooked, fp64_reference, atol=0, rtol=0)
         torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
         torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
         assert torch.equal(found.imag, reference.imag)

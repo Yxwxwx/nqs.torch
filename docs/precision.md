@@ -32,7 +32,7 @@ The same value policy serves sampling, center configurations, and connected conf
 
 Automatic graph qualification checks combinations of training, gradient, inference and device autocast modes. If these settings change the traced graph, the model follows its original `forward` with native arithmetic. Use explicit precision boundaries to opt into lowering for a mode-dependent model.
 
-During eligible Volta Transformer inference, one kernel computes LayerNorm in FP64 and writes directly to the dtype of the next projection. The FP32 feed-forward expansion reads the FP32 output of that kernel. `execution="torch"` uses PyTorch LayerNorm with the same precision policy.
+During eligible Volta Transformer inference, one kernel computes LayerNorm in FP64 and writes directly to the dtype of the next projection. The FP32 feed-forward expansion reads the FP32 output of that kernel. Eligible full-sequence reference evaluations keep both the LayerNorm reduction and its output in FP64. `execution="torch"` uses PyTorch LayerNorm with the same precision policy.
 
 For bounded CUDA Transformer batches, mixed derivative replay reduces repeated token and phase contributions in FP64 without atomic updates to their parameter tables. Larger layouts use the existing PyTorch lookup backward. This local reduction leaves the sampling and optimizer settings intact.
 

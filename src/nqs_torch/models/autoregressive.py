@@ -88,8 +88,8 @@ class Autoregressive(nn.Module):
         _require(valid.all(), "illegal local ID or prefix outside the selected charge sector")
         return tables[length][node] >= 0 if last else torch.stack(masks, dim=1)
 
-    def _logits(self, tokens):
-        logits = self.amplitude_model(tokens)
+    def _logits(self, tokens, **kwargs):
+        logits = self.amplitude_model(tokens, **kwargs)
         if logits.shape != (*tokens.shape, self.bos) or logits.device != tokens.device:
             raise ValueError("amplitude_model must return logits [B,T,d_max] on the input device")
         return logits

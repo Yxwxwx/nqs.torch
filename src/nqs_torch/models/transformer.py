@@ -135,7 +135,11 @@ class _Decoder(nn.Module):
         if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
             return False
         if any(
-            m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m) for m in self.modules()
+            m._forward_hooks
+            or m._forward_pre_hooks
+            or m._compiled_call_impl is not None
+            or "forward" in vars(m)
+            for m in self.modules()
         ):
             return False
         if type(self.head) is not nn.Sequential or len(self.head) != 2:
@@ -207,8 +211,8 @@ class _Decoder(nn.Module):
             logits = logits.to(self.tokens.weight.dtype)
         return logits, tuple(keys)
 
-    def forward(self, tokens):
-        return self.decode(tokens)[0]
+    def forward(self, tokens, *, project=None):
+        return self.decode(tokens, project=project)[0]
 
 
 def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
@@ -228,6 +232,24 @@ def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
     else:
         normalized = nn.functional.layer_norm(x, norm.normalized_shape, weight, bias, norm.eps)
     return dense(linear, normalized, activation=nn.functional.gelu if gelu else None)
+
+
+def _reference_projection(x, norm, linear, *, gelu=False):
+    weight, bias = norm.weight, norm.bias
+    if weight.shape == bias.shape == (x.shape[-1],) and all(
+        tensor.device == x.device
+        and tensor.dtype == torch.float64
+        and tensor.is_contiguous()
+        and not tensor.is_neg()
+        for tensor in (x, weight, bias)
+    ):
+        from nqs_torch._kernels.triton.models.normalization import normalize
+
+        x = normalize(x, weight, bias, norm.eps, torch.float64)
+    else:
+        x = norm(x)
+    x = linear(x)
+    return nn.functional.gelu(x) if gelu else x
 
 
 def _mixed_decode_projection(x, norm, linear, *, gelu=False, residual=None):
@@ -540,6 +562,28 @@ class Transformer(Autoregressive):
         self.neighbor_cache_bytes = index(neighbor_cache_bytes)
         if self.neighbor_cache_bytes < 0:
             raise ValueError("neighbor cache bytes must be nonnegative")
+
+    def _logits(self, tokens):
+        decoder = self.amplitude_model
+        if (
+            type(self) is Transformer
+            and type(decoder) is _Decoder
+            and not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and decoder.tokens.weight.dtype == torch.float64
+            and 32 <= decoder.width <= 128
+            and tokens.numel() >= 16384
+            and not torch.is_autocast_enabled()
+            and torch.autograd.forward_ad._current_level < 0
+            and not torch._C._are_functorch_transforms_active()
+            and precision_identity() is None
+            and is_volta(tokens.device)
+            and use_nvidia_triton(tokens.device, self.execution)
+            and decoder.can_fuse_projections()
+        ):
+            # The fused reduction and its output both stay in FP64.
+            return super()._logits(tokens, project=_reference_projection)
+        return super()._logits(tokens)
 
     def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
