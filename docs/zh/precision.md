@@ -32,6 +32,8 @@ Sampler、中心组态及连接组态共享同一 value policy。符合条件的
 
 在符合条件的 Volta Transformer 推理中，一个 kernel 以 FP64 计算 LayerNorm，并直接写入下一次 projection 所需的 dtype。FP32 feed-forward expansion 直接读取 FP32 输出。`execution="torch"` 在相同精度策略下使用 PyTorch LayerNorm。
 
+Transformer 的 CUDA mixed derivative replay 在工作区容许时，以 FP64 归约重复的 token 和相位梯度，避免对同一参数做原子累加。更大的输入沿用 PyTorch lookup backward。这个局部优化保持采样和优化器设置。
+
 ## 局部规则和独立求值
 
 ```python

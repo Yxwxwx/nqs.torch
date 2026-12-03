@@ -32,6 +32,8 @@ The same value policy serves sampling, center configurations, and connected conf
 
 During eligible Volta Transformer inference, one kernel computes LayerNorm in FP64 and writes directly to the dtype of the next projection. The FP32 feed-forward expansion reads the FP32 output of that kernel. `execution="torch"` uses PyTorch LayerNorm with the same precision policy.
 
+For bounded CUDA Transformer batches, mixed derivative replay reduces repeated token and phase contributions in FP64 without atomic updates to their parameter tables. Larger layouts use the existing PyTorch lookup backward. This local reduction leaves the sampling and optimizer settings intact.
+
 ## Overrides and standalone evaluation
 
 ```python

@@ -205,6 +205,35 @@ def test_volta_transformer_fp64_normalization_in_mixed_forward(monkeypatch):
         assert torch.equal(found.imag, reference.imag)
 
 
+@pytest.mark.gpu
+def test_transformer_mixed_table_gradients_repeat_for_fixed_rows():
+    from nqs_torch._dispatch import use_wavefunction_compute
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not use_wavefunction_compute(device, torch.float32):
+        pytest.skip("mixed compute is unavailable on this GPU")
+    torch.manual_seed(81)
+    space = Space([(Q(), Q())] * 8)
+    model = Transformer(space, d_model=32, n_heads=4, n_layers=1, dim_feedforward=64, device=device)
+    states = torch.randint(2, (257, 8), device=device)
+    cotangent = torch.randn(len(states), dtype=torch.complex128, device=device)
+    parameters = tuple(model.parameters())
+
+    def adjoint():
+        logs = wavefunction_values(model, states)
+        return flatten(torch.autograd.grad(logs, parameters, cotangent))
+
+    with precision_scope(model, fp32_policy(), role="derivative"):
+        expected = adjoint()
+        for _ in range(3):
+            torch.testing.assert_close(adjoint(), expected, atol=0, rtol=0)
+        direction = torch.randn_like(expected)
+        replay = LogDerivatives(model, states, chunk_size=len(states)).jvp(direction)
+        torch.testing.assert_close(
+            cotangent.vdot(replay).real, expected.dot(direction), atol=2e-5, rtol=2e-6
+        )
+
+
 def test_unconstrained_proposal_preserves_uniform_draw_order_and_log_probability():
     dims = (3, 1, 5, 2)
     space = Space([tuple(Q() for _ in range(d)) for d in dims])

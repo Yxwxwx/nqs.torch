@@ -25,6 +25,27 @@ from nqs_torch.wavefunction import PreparedNeighbors
 
 from .autoregressive import Autoregressive, _normalized
 
+_MAX_LOOKUP_ELEMENTS = 1 << 20
+
+
+class _TokenEmbedding(nn.Embedding):
+    def forward(self, tokens):
+        if (
+            tokens.is_cuda
+            and torch.is_grad_enabled()
+            and self.weight.requires_grad
+            and precision_identity() is not None
+            and self.padding_idx is None
+            and self.max_norm is None
+            and not self.scale_grad_by_freq
+            and not self.sparse
+            and tokens.numel() * self.weight.numel() <= _MAX_LOOKUP_ELEMENTS
+        ):
+            # The mask gives autograd a reduction over tokens instead of atomic updates.
+            selected = nn.functional.one_hot(tokens, self.num_embeddings).bool()
+            return torch.where(selected[..., None], self.weight, 0.0).sum(dim=-2)
+        return super().forward(tokens)
+
 
 class _Block(nn.Module):
     def __init__(self, width, heads, hidden, factory):
@@ -104,7 +125,7 @@ class _Decoder(nn.Module):
     def __init__(self, length, dim, width, heads, layers, hidden, factory):
         super().__init__()
         self.width, self.hidden, self.heads = width, hidden, heads
-        self.tokens = nn.Embedding(dim + 1, width, **factory)
+        self.tokens = _TokenEmbedding(dim + 1, width, **factory)
         self.position = nn.Embedding(length, width, **factory)
         self.blocks = nn.ModuleList(_Block(width, heads, hidden, factory) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
@@ -242,6 +263,16 @@ class _Phase(nn.Module):
         nn.init.normal_(self.angles, std=0.01)
 
     def forward(self, x):
+        dim = self.angles.shape[1]
+        if (
+            x.is_cuda
+            and torch.is_grad_enabled()
+            and self.angles.requires_grad
+            and precision_identity() is not None
+            and x.numel() * dim <= _MAX_LOOKUP_ELEMENTS
+        ):
+            selected = nn.functional.one_hot(x.T, dim).bool()
+            return torch.where(selected, self.angles[:, None, :], 0.0).sum(-1).sum(0)
         return self.angles.gather(1, x.T).sum(0)
 
 
