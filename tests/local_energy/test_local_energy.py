@@ -516,8 +516,8 @@ def test_musa_native_operators_on_current_stream(gpu_device):
         with pytest.raises(RuntimeError):
             ops.packed_unique(words.to(torch.float64))
         rng = torch.Generator().manual_seed(2608)
-        for dtype in (torch.float64, torch.complex128):
-            host = torch.randn((16, 7, 7), generator=rng, dtype=dtype)
+        for dtype, order in ((torch.float64, 7), (torch.complex128, 40)):
+            host = torch.randn((16, order, order), generator=rng, dtype=dtype)
             host[0, :, -1] = 0
             matrix = host.to(gpu_device).mT.conj()
             lu, pivots, info = ops.batched_lu(matrix)

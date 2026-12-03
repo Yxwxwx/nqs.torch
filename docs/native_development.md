@@ -1,4 +1,4 @@
-# 编辑 C++ 和 CUDA 算子
+# 编辑与构建原生算子
 
 在仓库根目录运行以下命令，为 `csrc/` 生成当前环境的编译数据库。脚本读取已安装 PyTorch 的头文件目录和 C++ ABI。编辑 CUDA 源文件还需要与 PyTorch 匹配的 NVIDIA 开发工具包，包括 cuBLAS 和 CCCL 头文件。可加载集群的 CUDA module，或将 `CUDA_HOME` 设为工具包根目录。
 
@@ -15,4 +15,4 @@ clang-format --dry-run --Werror csrc/cuda/*/*.{cpp,cu,h}
 clang-tidy -p csrc csrc/cuda/linalg/cublas_lu.cu
 ```
 
-MUSA 的 SDK、PyTorch 扩展 ABI、目标架构以及实机检查方法见[后端迁移与 MUSA 实机验证](musa.md)。
+MUSA 的绑定、头文件和 `.mu` 实现在 `csrc/musa/<operator>/`。使用供应商的 PyTorch 扩展构建器和 mcc，在相同 PyTorch、SDK 和设备架构上加载生成的共享库。wheel 附带可选扩展源码。构建与双卡验证命令见[后端迁移与 MUSA 实机验证](musa.md)。
