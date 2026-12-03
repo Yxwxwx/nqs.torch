@@ -530,3 +530,10 @@ def test_musa_native_operators_on_current_stream(gpu_device):
             torch.testing.assert_close(logs.cpu(), want.logabsdet, atol=2e-12, rtol=1e-11)
             with pytest.raises(RuntimeError, match="square"):
                 ops.batched_lu(matrix[:, :, :-1])
+    # The raw native operator also has to rebind a previously used muBLAS handle.
+    with runtime.stream(runtime.default_stream(gpu_device)):
+        host = torch.randn((23, 7, 7), generator=rng, dtype=torch.float64)
+        source = host.to(gpu_device) + 1
+        lu, pivots, _ = ops.batched_lu(source)
+        p, lower, upper = torch.lu_unpack(lu.cpu(), pivots.cpu())
+        torch.testing.assert_close(p @ lower @ upper, host + 1, atol=1e-11, rtol=1e-11)

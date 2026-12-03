@@ -38,6 +38,19 @@ def test_device_scope_user_model_and_derivatives(gpu_device):
             assert bits.amax().item() == 1 + 2**-40
             assert bits.amin().item() == -1 - 2**-40
 
+    runtime = torch.get_device_module(gpu_device)
+    streams = (runtime.Stream(device=gpu_device), runtime.default_stream(gpu_device))
+    host = torch.randn((11, 11), dtype=torch.float64, generator=gen)
+    with device_scope(gpu_device):
+        for i, stream in enumerate(streams * 2):
+            with runtime.stream(stream):
+                for dtype in (torch.float64, torch.complex128):
+                    ref = host.to(dtype) + i
+                    matrix = host.to(gpu_device, dtype=dtype) + i
+                    torch.testing.assert_close((matrix @ matrix).cpu(), ref @ ref)
+                    lu = torch.linalg.lu_factor_ex(matrix)
+                    torch.testing.assert_close(lu.LU.cpu(), torch.linalg.lu_factor_ex(ref).LU)
+
 
 def test_device_spectral_factors_and_slogdet(gpu_device):
     rng = torch.Generator().manual_seed(77)

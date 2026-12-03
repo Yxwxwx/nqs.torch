@@ -1,5 +1,7 @@
 """Scoped FP64 and complex128 ATen decompositions for the MP22 vendor runtime."""
 
+from ctypes import CDLL, c_int, c_void_p
+from functools import cache
 from math import log, prod
 
 import torch
@@ -32,6 +34,23 @@ _INPLACE = {
     for name in ("exp", "log", "sqrt")
 }
 _BINARY = (aten.add.Tensor, aten.sub.Tensor, aten.mul.Tensor, aten.div.Tensor)
+_BLAS = {
+    "addbmm",
+    "addmm",
+    "addmv",
+    "addr",
+    "baddbmm",
+    "bmm",
+    "cholesky_inverse",
+    "cholesky_solve",
+    "geqrf",
+    "linear",
+    "matmul",
+    "mm",
+    "mv",
+    "ormqr",
+    "triangular_solve",
+}
 _WHERE = (aten.where.self, aten.where.ScalarSelf, aten.where.ScalarOther)
 _ACTIVATIONS = (
     aten.silu.default,
@@ -46,6 +65,29 @@ _ACTIVATIONS = (
     aten.logsumexp.default,
     aten._log_softmax_backward_data.default,
 )
+
+
+@cache
+def _set_blas_stream():
+    setter = CDLL("libmublas.so.1").mublasSetStream
+    setter.argtypes, setter.restype = (c_void_p, c_void_p), c_int
+    return setter
+
+
+def _bind_default_blas_stream(device):
+    # SDK 5.2 treats a null stream as a no-op. musaStreamLegacy (driver_types.h)
+    # addresses the same physical default stream even after a nondefault launch.
+    runtime = torch.musa
+    if runtime.current_stream(device).musa_stream:
+        return
+    if runtime.current_device() != device.index:
+        with runtime.device(device):
+            handle = runtime.current_blas_handle()
+    else:
+        handle = runtime.current_blas_handle()
+    status = _set_blas_stream()(handle, 1)
+    if status:
+        raise RuntimeError(f"muBLAS could not bind the default stream (status {status})")
 
 
 def where(mask, a, b):
@@ -137,6 +179,9 @@ class MusaPrecision(TorchDispatchMode):
                 return torch.bitwise_and(*args)
         if x is None:
             return func(*args, **kw)
+        op = func.overloadpacket.__name__
+        if op in _BLAS or op.startswith(("_linalg_", "linalg_")):
+            _bind_default_blas_stream(x.device)
         if func in _ACTIVATIONS and x.dtype == torch.float64:
             from torch._decomp import decomposition_table
 
@@ -389,9 +434,12 @@ class MusaPrecision(TorchDispatchMode):
             bias, a, b = args
             alpha, beta = kw.get("alpha", 1), kw.get("beta", 1)
             out = torch.mm(a.resolve_conj().contiguous(), b.resolve_conj().contiguous())
-            if alpha != 1:
-                out = out * alpha
-            return out if beta == 0 else out + bias * beta
+            with self:
+                if alpha != 1:
+                    out = out * alpha
+                if beta == 0:
+                    return out
+                return torch.add(out, bias, alpha=beta)
         if (
             func is aten.linalg_qr.default
             and x.is_complex()

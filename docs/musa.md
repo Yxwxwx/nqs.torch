@@ -33,7 +33,7 @@ with device_scope(x.device):
     log_psi.real.sum().backward()
 ```
 
-作用域只在调用线程内生效。SDK 5.2 的 FP64 二维矩阵乘可用，部分矩阵向量、批量和逐元素入口会报错或丢失精度。后端用设备上的 muBLAS 和 PyTorch 多张量算子完成这些运算。原镜像的 `eigh`、`svd` 会将矩阵送回主机；nqs 的参考路径在设备上做 Hermitian Jacobi 和单边 Jacobi 分解。分子扇区、积分次序与用户波函数的接口沿用公共契约。[torch_musa 上游源码](https://github.com/MooreThreads/torch_musa)
+作用域只在调用线程内生效。SDK 5.2 的 FP64 二维矩阵乘可用，部分矩阵向量、批量和逐元素入口会报错或丢失精度。后端用设备上的 muBLAS 和 PyTorch 多张量算子完成这些运算。切回默认流时，后端显式绑定 SDK 的 `musaStreamLegacy`，保证矩阵乘和分解随调用方的流执行。原镜像的 `eigh`、`svd` 会将矩阵送回主机，nqs 的参考路径在设备上做 Hermitian Jacobi 和单边 Jacobi 分解。分子扇区、积分次序与用户波函数的接口沿用公共契约。[torch_musa 上游源码](https://github.com/MooreThreads/torch_musa)
 
 ## 加速算子与双卡
 

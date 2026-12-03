@@ -69,6 +69,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batched_lu(const at::Tensor& matr
             static_cast<char*>(lu.data_ptr()), n * n * matrix.element_size(), addresses, count);
         C10_MUSA_KERNEL_LAUNCH_CHECK();
         auto handle = at::musa::getCurrentMUSABlasHandle();
+        // SDK 5.2 ignores a null stream after the same handle used another stream.
+        if (!stream.stream())
+            TORCH_CHECK(mublasSetStream(handle, musaStreamLegacy) == MUBLAS_STATUS_SUCCESS,
+                        "muBLAS failed to bind the default stream");
         auto status =
             matrix.is_complex()
                 ? mublasZgetrfBatched(handle, n, reinterpret_cast<muDoubleComplex**>(addresses), n,
