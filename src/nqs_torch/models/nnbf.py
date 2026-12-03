@@ -283,7 +283,7 @@ class NNBF(nn.Module):
         ):
             return None
         regions = {
-            f"features.{i}": True
+            f"features.{i}": True if i == 0 else torch.float32
             for i, layer in enumerate(self.features)
             if type(layer) is nn.Linear
         }

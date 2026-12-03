@@ -301,3 +301,19 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     expected = torch.autograd.grad(model(x).sum(), trainable)
     torch.testing.assert_close(found, expected, atol=2e-5, rtol=5e-6)
     assert tuple(model.parameters()) == master
+
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
+    backflow = NNBF(space, hidden_sizes=(8, 8), device="cuda")
+    configs = space.index.unrank(torch.arange(6, device="cuda"))
+    one_affine = fp32_policy().with_module("features.0", forward_dtype=torch.float16)
+    with torch.no_grad(), precision_scope(backflow, "mixed") as report:
+        assert report["effective"] == {
+            "features.0": ["torch.float16", "torch.float32"],
+            "features.2": ["torch.float32", "torch.float32"],
+            "backflow": ["torch.float32", "torch.float32"],
+        }
+        default = wavefunction_values(backflow, configs)
+    torch.testing.assert_close(
+        default, evaluate(backflow, configs, precision=one_affine), atol=0, rtol=0
+    )

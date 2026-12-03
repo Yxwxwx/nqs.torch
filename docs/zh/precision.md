@@ -27,7 +27,7 @@ print(state.precision_report())
 | Local-energy 比值、权重、force、QGT 与求解 | 保持 FP64 或 complex128 契约 |
 | Master parameters、optimizer、TN contraction | 原有表示 |
 
-Sampler、中心组态及连接组态共享同一 value policy。符合条件的无状态实数 PyTorch 网络可以直接使用混合精度。输入仿射层与后续仿射层不共享参数时，可以使用 FP16，后续仿射层使用 FP32。NNBF 中生成轨道位移的 projection 使用 FP32。Spin-adapted backbone 直接生成空间轨道，也使用 FP32。Transformer 仅在 feed-forward expansion 使用 FP16，attention projection、residual projection 和 logits 使用 FP32。`ProductWavefunction` 中符合条件的神经因子沿用各自网络的规则。其余模型和未验证设备使用原生精度。需要严格要求启用时，可设置 `on_unsupported="error"`。
+Sampler、中心组态及连接组态共享同一 value policy。符合条件的无状态实数 PyTorch 网络可以直接使用混合精度。输入仿射层与后续仿射层不共享参数时，可以使用 FP16，后续仿射层使用 FP32。NNBF 读取占据组态的第一层使用 FP16，后续隐藏层和生成轨道位移的 projection 使用 FP32。Spin-adapted backbone 直接生成空间轨道，也使用 FP32。Transformer 仅在 feed-forward expansion 使用 FP16，attention projection、residual projection 和 logits 使用 FP32。`ProductWavefunction` 中符合条件的神经因子沿用各自网络的规则。其余模型和未验证设备使用原生精度。需要严格要求启用时，可设置 `on_unsupported="error"`。
 
 ## 局部规则和独立求值
 
