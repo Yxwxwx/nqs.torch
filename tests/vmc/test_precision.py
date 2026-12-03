@@ -147,7 +147,12 @@ def test_transformer_sampling_and_evaluation_share_mixed_values():
         rtol=0,
     )
     torch.testing.assert_close((2 * logs.real).exp().sum(), torch.ones((), dtype=torch.float64))
-    with precision_scope(model, policy):
+    with precision_scope(model, policy) as report:
+        effective = report["effective"]
+        assert effective["amplitude_model.blocks.0.mlp.1"] == ["torch.float32", "torch.float32"]
+        assert effective["amplitude_model.blocks.0.qkv"] == ["reference", "reference"]
+        assert effective["amplitude_model.head.1"] == ["reference", "reference"]
+        assert model.amplitude_model.activation_dtype() == torch.float64
         plan = model.prepare_neighbors(rows[:1], n_neighbors=9)
         neighbors = plan.evaluate(torch.zeros(9, dtype=torch.int64), rows[1:])
         torch.testing.assert_close(neighbors, logs[1:], atol=2e-6, rtol=2e-6)
@@ -277,6 +282,14 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     master = tuple(model.parameters())
     with torch.no_grad(), precision_scope(model, "mixed") as protected:
         assert protected["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
+    untied = deepcopy(model)
+    untied.layers[2].weight = nn.Parameter(untied.layers[2].weight.detach().clone())
+    with torch.no_grad(), precision_scope(untied, "mixed") as protected:
+        assert protected["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
+        default_untied = wavefunction_values(untied, x)
+    torch.testing.assert_close(
+        default_untied, evaluate(untied, x, precision=fp32_policy()), atol=0, rtol=0
+    )
     policy = PrecisionPolicy.mixed()
     for path in ("layers.0", "layers.2"):
         policy = policy.with_module(path, forward_dtype=torch.float16)

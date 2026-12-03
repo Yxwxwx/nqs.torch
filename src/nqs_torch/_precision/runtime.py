@@ -52,15 +52,8 @@ def _describe(model, *, try_graph):
 
         graph, paths = real_network(model)
         if paths:
-            first, *later = paths
-            regions = dict.fromkeys(paths, torch.float32)
-            later_parameters = {
-                id(p) for path in later for p in graph.get_submodule(path).parameters()
-            }
-            # Downstream rounding feeds the logarithmic output; start with the input projection.
-            if all(id(p) not in later_parameters for p in graph.get_submodule(first).parameters()):
-                regions[first] = True
-            return regions, {id(model): (graph, paths)}
+            # Tracing qualifies graph structure. FP16 needs explicit numerical qualification.
+            return dict.fromkeys(paths, torch.float32), {id(model): (graph, paths)}
     return {}, {}
 
 

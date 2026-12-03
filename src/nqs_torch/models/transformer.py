@@ -57,7 +57,7 @@ class _Block(nn.Module):
                 k = torch.cat((history[0], k), dim=2)
                 v = torch.cat((history[1], v), dim=2)
             if (
-                (x.device.type == "cpu" or mixed)
+                (x.device.type == "cpu" or (mixed and x.dtype == torch.float32))
                 and not torch.is_grad_enabled()
                 and not torch._C._are_functorch_transforms_active()
             ):
@@ -135,6 +135,12 @@ class _Decoder(nn.Module):
             for norm, linear in pairs
         )
 
+    def activation_dtype(self):
+        """Use the native residual and K,V dtype when the logit head is protected."""
+        if dense_dtype(self.head[1]) != "reference":
+            return torch.float32
+        return self.tokens.weight.dtype
+
     def decode(self, tokens, start=0, history=None, prefix_attention=None, project=None):
         mixed = not torch.compiler.is_compiling() and uses_precision(self)
         if mixed and project is None:
@@ -142,7 +148,7 @@ class _Decoder(nn.Module):
         t = tokens.shape[1]
         x = self.tokens(tokens) + self.position.weight[start : start + t]
         if mixed:
-            x = x.to(torch.float32)
+            x = x.to(self.activation_dtype())
         mask = None
         if t > 1:
             mask = torch.ones((t, start + t), device=tokens.device, dtype=torch.bool).triu(
@@ -365,7 +371,7 @@ class _DecodeSession:
             dec = self.decoder
             page = dec.tokens.weight.new_empty(
                 (len(node), len(dec.blocks), 2, dec.heads, dec.width // dec.heads),
-                dtype=torch.float32 if self.mixed else dec.tokens.weight.dtype,
+                dtype=dec.activation_dtype() if self.mixed else dec.tokens.weight.dtype,
             )
             paths = extend_paths(cache.paths, page)
             prefix_attention = partial(attend, page=page, paths=paths)
@@ -485,7 +491,7 @@ class Transformer(Autoregressive):
         return _DecodeSession(self, device, cache, memory_budget_bytes)
 
     def precision_regions(self):
-        """Allow FP16 in feed-forward expansion while protecting attention and logits."""
+        """Lower feed-forward expansion to FP32 while protecting attention and logits."""
         decoder = self.amplitude_model
         if (
             type(self) is not Transformer
@@ -504,7 +510,7 @@ class Transformer(Autoregressive):
             return None
         expansions = {block.mlp[1] for block in decoder.blocks}
         return {
-            f"amplitude_model.{path}": True if layer in expansions else torch.float32
+            f"amplitude_model.{path}": torch.float32 if layer in expansions else False
             for path, layer in decoder.named_modules()
             if type(layer) is nn.Linear
         }
