@@ -41,6 +41,17 @@ where = ["src"]
     "csrc/cuda/linalg/batched_lu_bindings.cpp",
 ]
 
+"share/nqs-torch/csrc/musa/local_energy" = [
+    "csrc/musa/local_energy/packed_unique.mu",
+    "csrc/musa/local_energy/packed_unique.h",
+    "csrc/musa/local_energy/packed_unique_bindings.cpp",
+]
+"share/nqs-torch/csrc/musa/linalg" = [
+    "csrc/musa/linalg/batched_lu.mu",
+    "csrc/musa/linalg/batched_lu.h",
+    "csrc/musa/linalg/batched_lu_bindings.cpp",
+]
+
 [tool.uv]
 environments = ["sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'"]
 

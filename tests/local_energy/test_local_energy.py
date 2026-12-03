@@ -265,7 +265,7 @@ def test_padded_cuda_exchange_and_signed_model():
 
 @pytest.mark.gpu
 def test_cuda_packed_unique_on_current_stream():
-    from nqs_torch._kernels.native.cuda.local_energy.unique import try_unique_codes
+    from nqs_torch._kernels.native.unique import try_unique_codes
     from nqs_torch.hamiltonian._packed import unpack
     from nqs_torch.local_energy._api import _distinct_packed_states
 
@@ -493,3 +493,40 @@ def test_cuda_long_rows_with_empty_tiles_and_nodes():
     assert values[0].imag.item() == 0
     torch.testing.assert_close(values[1], 1 + logs[-3].exp(), atol=1e-13, rtol=1e-13)
     assert values[4].item() == 0.25
+
+
+@pytest.mark.gpu
+def test_musa_native_operators_on_current_stream(gpu_device):
+    from nqs_torch.linalg import slogdet
+
+    library = os.getenv("NQS_TEST_MUSA_LIBRARY")
+    if gpu_device.type != "musa" or not library:
+        pytest.skip("requires the MUSA native library")
+    torch.ops.load_library(library)
+    ops = torch.ops.nqs_torch_musa
+    runtime = torch.get_device_module(gpu_device)
+    with runtime.stream(runtime.Stream(device=gpu_device)):
+        host = torch.tensor([-(2**63), 0, -1, 0, 2**55 + 1]).repeat(257)
+        words = host.to(gpu_device)
+        keys, inverse = ops.packed_unique(words)
+        torch.testing.assert_close(keys.cpu()[inverse.cpu()], host, atol=0, rtol=0)
+        states, inverse = ops.packed_states(words[:17], words[17:], 32, 2)
+        expected = (host[:, None] >> (2 * torch.arange(32))) & 3
+        assert torch.equal(states.cpu()[inverse.cpu()], expected)
+        with pytest.raises(RuntimeError):
+            ops.packed_unique(words.to(torch.float64))
+        rng = torch.Generator().manual_seed(2608)
+        for dtype in (torch.float64, torch.complex128):
+            host = torch.randn((16, 7, 7), generator=rng, dtype=dtype)
+            host[0, :, -1] = 0
+            matrix = host.to(gpu_device).mT.conj()
+            lu, pivots, info = ops.batched_lu(matrix)
+            perm, lower, upper = torch.lu_unpack(lu.cpu(), pivots.cpu())
+            torch.testing.assert_close(perm @ lower @ upper, host.mH, atol=1e-11, rtol=1e-11)
+            assert info[0].item() > 0 and info[1:].count_nonzero().item() == 0
+            sign, logs = slogdet(matrix)
+            want = torch.linalg.slogdet(host.mH)
+            torch.testing.assert_close(sign.cpu(), want.sign, atol=2e-12, rtol=1e-11)
+            torch.testing.assert_close(logs.cpu(), want.logabsdet, atol=2e-12, rtol=1e-11)
+            with pytest.raises(RuntimeError, match="square"):
+                ops.batched_lu(matrix[:, :, :-1])
