@@ -66,7 +66,7 @@ def solve_block(
     apply, d, k, *, dtype, device, tol, maxiter, seed, subspace, cholesky=False, shard=None
 ):
     """Return lowest Ritz pairs, using residual expansion and thick restarts."""
-    rng_device = device if device.type == "cuda" else torch.device("cpu")
+    rng_device = device if device.type in ("cuda", "musa") else torch.device("cpu")
     gram, norms = (_gram, _norms) if shard is None else (shard.gram, shard.norms)
     local_rows = d if shard is None else shard.size
     rng = torch.Generator(device=rng_device).manual_seed(

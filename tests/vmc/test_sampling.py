@@ -1,7 +1,7 @@
 """Metropolis correctness, estimator substitution and exact resume."""
 
 import json
-from hashlib import file_digest
+from hashlib import sha256
 from math import log
 from types import SimpleNamespace
 
@@ -353,7 +353,7 @@ def test_checkpoint_reads_legacy_manifest(tmp_path):
     hashes = {}
     for shard in generation.iterdir():
         with shard.open("rb") as stream:
-            hashes[shard.name] = file_digest(stream, "sha256").hexdigest()
+            hashes[shard.name] = sha256(stream.read()).hexdigest()
     manifest = {
         "version": 1,
         "complete": True,

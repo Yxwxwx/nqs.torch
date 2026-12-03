@@ -1,7 +1,9 @@
 """PyTorch device discovery and optional runtime capabilities."""
 
 from functools import cache
+from importlib import import_module
 from importlib.util import find_spec
+from os import getenv
 
 import torch
 
@@ -16,9 +18,30 @@ def is_nvidia(device):
     return device.type == "cuda" and torch.version.cuda is not None and torch.version.hip is None
 
 
+def torch_device(device):
+    """Register an explicitly requested MUSA device before PyTorch parses its name."""
+    if (
+        isinstance(device, str)
+        and device.partition(":")[0] == "musa"
+        and not hasattr(torch, "musa")
+    ):
+        try:
+            import_module("torch_musa")
+        except ModuleNotFoundError as error:
+            if error.name != "torch_musa":
+                raise
+            raise RuntimeError("a MUSA device requires the matching torch_musa runtime") from error
+    return torch.device(device)
+
+
+def accelerator_module(device):
+    """Return the runtime with device, stream, memory and RNG APIs used by this package."""
+    return torch.get_device_module(device) if device.type in ("cuda", "musa") else None
+
+
 def resolve_device(device, dtype):
     """Resolve an actual PyTorch device and check precision on nonstandard accelerators."""
-    device = torch.device(device)
+    device = torch_device(device)
     if device.type == "cpu":
         return torch.device("cpu")
     if device.type == "cuda":
@@ -29,7 +52,20 @@ def resolve_device(device, dtype):
         return device
     if device.type == "meta":
         raise ValueError("ED requires a device that stores real tensor data")
+    if device.type == "musa":
+        runtime = accelerator_module(device)
+        if not runtime.is_available():
+            raise RuntimeError("MUSA requested but the PyTorch accelerator is unavailable")
+        device = torch.device(
+            "musa", runtime.current_device() if device.index is None else device.index
+        )
+        if getenv("TORCH_USE_MUSA_DOUBLE_CAST") in {"ON", "1", "on", "true"}:
+            raise RuntimeError("disable TORCH_USE_MUSA_DOUBLE_CAST for scientific precision")
+        return _musa_precision(device, dtype)
+    return _check_precision(device, dtype)
 
+
+def _check_precision(device, dtype):
     # Some accelerator runtimes accept float64 but can lower it to single precision.
     value = 1.0 + 2.0**-40
     expected = complex(value, -value) if dtype == torch.complex128 else value
@@ -45,8 +81,13 @@ def resolve_device(device, dtype):
     return probe.device
 
 
+# The MUSA caller resolves the current ordinal before caching a scalar transfer.
+_musa_precision = cache(_check_precision)
+
+
 def available_memory(device, requested):
     """Preserve the caller's budget on devices without a common memory-query API."""
-    if device.type == "cuda":
-        return min(requested, torch.cuda.mem_get_info(device)[0])
+    runtime = accelerator_module(device)
+    if runtime is not None:
+        return min(requested, runtime.mem_get_info(device)[0])
     return requested

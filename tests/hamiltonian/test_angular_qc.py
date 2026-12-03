@@ -566,7 +566,7 @@ def test_complex_spatial_extraction_against_ao_contractions():
 
 
 @pytest.mark.gpu
-def test_angular_channels_on_device():
+def test_angular_channels_on_device(gpu_device):
     mj, _, _, soc = soc_data()
     m, spatial = scalar_data()
     h, g = integrals(m[:, None], (0,))
@@ -587,10 +587,10 @@ def test_angular_channels_on_device():
                 keep.append(i)
         block = full[np.ix_(keep, keep)]
         for execution in ("torch", "auto"):
-            verify_rows(H, states[keep], block, "cuda", execution, estimators=True)
+            verify_rows(H, states[keep], block, gpu_device, execution, estimators=True)
             for rep in ("csr", "matrix_free"):
-                sol = H.diagonalize(k=1, device="cuda", representation=rep, execution=execution)
-                assert sol.eigenvectors.is_cuda
+                sol = H.diagonalize(k=1, device=gpu_device, representation=rep, execution=execution)
+                assert sol.eigenvectors.device == gpu_device
                 ref = np.linalg.eigvalsh(block)[0]
                 assert abs(sol.eigenvalues.item() - ref) < 1e-10
                 assert (
@@ -604,11 +604,11 @@ def test_angular_channels_on_device():
     large = build(
         ("JZ", "U1Fermi"), [(big, 1), (-big, 1)], {0: -big, 1: 1}, 1, np.eye(2), np.zeros((2,) * 4)
     )
-    assert large.space.contains(torch.tensor([[0, 1], [1, 0]], device="cuda")).tolist() == [
+    assert large.space.contains(torch.tensor([[0, 1], [1, 0]], device=gpu_device)).tolist() == [
         True,
         False,
     ]
-    verify_weak_proposals("cuda")
+    verify_weak_proposals(gpu_device)
 
 
 def test_angular_weak_proposals_match_fock_coefficients():

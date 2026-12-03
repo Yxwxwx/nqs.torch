@@ -8,6 +8,7 @@ from numbers import Integral
 import numpy as np
 import torch
 
+from nqs_torch._backend import torch_device
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
@@ -419,13 +420,13 @@ class Hamiltonian:
             from ._qc_proposal import MolecularProposal
 
             build = MolecularProposal
-            specialized = (use_nvidia_triton(torch.device(device), execution),)
+            specialized = (use_nvidia_triton(torch_device(device), execution),)
         else:
             raise ValueError(
                 "molecular direct connections require a fixed electron count; "
                 "use method='semistochastic' for exact-row sampling"
             )
-        key = (threshold, torch.device(device), *specialized)
+        key = (threshold, torch_device(device), *specialized)
         cached = getattr(self, "_direct_proposal", None)
         if cached is not None and cached[0] == key:
             return cached[1]

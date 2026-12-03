@@ -7,6 +7,7 @@ from time import perf_counter
 
 import torch
 
+from nqs_torch._backend import accelerator_module
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
@@ -49,12 +50,13 @@ class VMC:
     def step(self, *, diagnostics=True):
         """Compute and apply one variational gradient update."""
         device = model_device(self.state.model)
+        runtime = accelerator_module(device) if diagnostics else None
         parallel = getattr(self.state, "parallel", SampleParallel())
         timings = {}
 
         def sync():
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
+            if runtime is not None:
+                runtime.synchronize(device)
 
         def stage(name, fn, *args, **kwargs):
             start = perf_counter()
@@ -173,15 +175,15 @@ class VMC:
             *times, seconds = parallel.max_(timed).tolist()
             timings = dict(zip(timings, times, strict=True))
             peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
-            if device.type == "cuda":
-                peak_gpu = torch.cuda.max_memory_allocated(device)
-                reserved = torch.cuda.max_memory_reserved(device)
+            if runtime is not None:
+                peak_gpu = runtime.max_memory_allocated(device)
+                reserved = runtime.max_memory_reserved(device)
             peaks = torch.tensor(
                 [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
             )
             peak_cpu, _peak_gpu, _reserved = parallel.max_(peaks).tolist()
-            reserved = _reserved if device.type == "cuda" else None
-            peak_gpu = _peak_gpu if device.type == "cuda" else None
+            reserved = _reserved if runtime is not None else None
+            peak_gpu = _peak_gpu if runtime is not None else None
         return VMCStep(
             self.iteration,
             energy.item(),

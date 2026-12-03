@@ -6,6 +6,7 @@ from operator import index
 
 import torch
 
+from nqs_torch._backend import accelerator_module
 from nqs_torch._dispatch import use_nvidia_triton, use_triton_count_tree, validate_execution
 from nqs_torch._wavefunction import check_wavefunction_values
 from nqs_torch.wavefunction import (
@@ -215,7 +216,8 @@ class AutoregressiveSampler:
                             "log_born_normalizer must be a finite same-device FP64 scalar"
                         )
                     log_z = norm
-            with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            runtime = accelerator_module(device)
+            with runtime.device(device) if runtime is not None else nullcontext():
                 result = sample(condition, finish, n_samples, generator, session, budget)
             if session is not None:
                 self.diagnostics.update(

@@ -14,3 +14,5 @@ uv run --no-sync python tools/clangd.py
 clang-format --dry-run --Werror csrc/cuda/*/*.{cpp,cu,h}
 clang-tidy -p csrc csrc/cuda/linalg/cublas_lu.cu
 ```
+
+MUSA 的 SDK、PyTorch 扩展 ABI、目标架构以及实机检查方法见[后端迁移与 MUSA 实机验证](musa.md)。

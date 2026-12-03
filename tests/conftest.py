@@ -7,17 +7,26 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from nqs_torch._backend import accelerator_module, resolve_device, torch_device
+
+
+@pytest.fixture
+def gpu_device():
+    """Use the accelerator selected by the test launcher, including its current rank."""
+    return resolve_device(os.getenv("VMC_TEST_DEVICE", "cuda"), torch.float64)
+
 
 @pytest.fixture(scope="session")
 def distributed_device():
     if int(os.environ.get("WORLD_SIZE", "1")) < 2:
         pytest.skip("launch distributed tests with at least two torchrun workers")
-    device = torch.device(os.getenv("NQS_TEST_DIST_DEVICE") or os.getenv("VMC_TEST_DEVICE", "cpu"))
-    if device.type == "cuda":
-        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        torch.cuda.set_device(device)
+    device = torch_device(os.getenv("NQS_TEST_DIST_DEVICE") or os.getenv("VMC_TEST_DEVICE", "cpu"))
+    runtime = accelerator_module(device)
+    if runtime is not None:
+        device = torch.device(device.type, int(os.environ["LOCAL_RANK"]))
+        runtime.set_device(device)
     dist.init_process_group(
-        "nccl" if device.type == "cuda" else "gloo",
+        {"cuda": "nccl", "musa": "mccl", "cpu": "gloo"}[device.type],
         timeout=timedelta(seconds=75),
         device_id=device if device.type == "cuda" else None,
     )

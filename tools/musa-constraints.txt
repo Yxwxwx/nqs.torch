@@ -1,0 +1,7 @@
+# SDK 5.2 vendor image, CPython 3.10. Reuse its installed torch and Triton wheels.
+torch==2.11.0.post1
+torch-musa==2.11.0.post1
+triton==3.2.0
+numpy==1.25.0
+scipy==1.15.3
+h5py==3.12.1

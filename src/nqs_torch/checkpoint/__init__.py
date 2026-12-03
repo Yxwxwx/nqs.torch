@@ -3,7 +3,7 @@
 import json
 import os
 from dataclasses import fields
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -11,6 +11,7 @@ from uuid import uuid4
 import h5py
 import torch
 
+from nqs_torch._backend import accelerator_module
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.sampler import SamplerState
@@ -24,8 +25,11 @@ _VERSION = 2
 
 
 def _digest(path):
+    digest = sha256()
     with path.open("rb") as stream:
-        return file_digest(stream, "sha256").hexdigest()
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _identity(vmc, fingerprint):
@@ -54,8 +58,9 @@ def _identity(vmc, fingerprint):
 
 def _local_state(vmc, device):
     result = {"cpu_rng": torch.get_rng_state()}
-    if device.type == "cuda":
-        result["device_rng"] = torch.cuda.get_rng_state(device)
+    runtime = accelerator_module(device)
+    if runtime is not None:
+        result.update(device_type=device.type, device_rng=runtime.get_rng_state(device))
     state = vmc.state
     if hasattr(state, "sampler_rng"):
         sampler = state.sampler_state
@@ -228,7 +233,12 @@ def load_checkpoint(vmc, path, *, fingerprint):
                     "iteration": int(file.attrs["iteration"]),
                 }
                 local = _hdf5.read(file["ranks"][str(parallel.rank)])
-        if (device.type == "cuda") != ("device_rng" in local):
+        # Earlier checkpoints only recorded a device generator for CUDA.
+        saved_device = local.get("device_type", "cuda" if "device_rng" in local else "cpu")
+        runtime = accelerator_module(device)
+        if (runtime is not None) != ("device_rng" in local) or (
+            runtime is not None and saved_device != device.type
+        ):
             raise ValueError("checkpoint device type must match for restart")
     except Exception as exc:
         error = exc
@@ -237,8 +247,8 @@ def load_checkpoint(vmc, path, *, fingerprint):
     vmc.optimizer.load_state_dict(shared["optimizer"])
     vmc.iteration = shared["iteration"]
     torch.set_rng_state(local["cpu_rng"])
-    if device.type == "cuda":
-        torch.cuda.set_rng_state(local["device_rng"], device)
+    if runtime is not None:
+        runtime.set_rng_state(local["device_rng"], device)
     if hasattr(vmc.state, "sampler_rng"):
         state = vmc.state
         state.sampler_rng.set_state(local["sampler_rng"])

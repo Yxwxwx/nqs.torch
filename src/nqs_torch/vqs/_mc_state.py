@@ -6,6 +6,7 @@ from operator import index
 
 import torch
 
+from nqs_torch._backend import torch_device
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
@@ -76,7 +77,7 @@ class MCState:
         self.n_samples, self.chunk_size = map(index, (n_samples, chunk_size))
         if min(self.n_samples, self.chunk_size) < 1:
             raise ValueError("sample count and chunk size must be positive")
-        device = model_device(model) if device is None else torch.device(device)
+        device = model_device(model) if device is None else torch_device(device)
         self.seed = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng = torch.Generator(device=device).manual_seed(seed_rank)
