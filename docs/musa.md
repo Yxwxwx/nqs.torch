@@ -65,4 +65,4 @@ torch.ops.load_library("/path/to/nqs_musa_ops.so")
 3. **逐算子打开加速。** 在封闭的样例上直接调用 Triton 或原生入口，检查边界、奇异矩阵、无效槽、设备和当前流。比较同一张卡、相同输入和精度下的稳态时间及显存，再在 `_dispatch.py` 设置适用范围。记录冷编译时间。用另一种尺寸复核阈值。
 4. **验证多卡所有权。** 每个进程绑定 `LOCAL_RANK`，先检查不等长与空分片通信，再用相同全局输入检查谱、能量、梯度、MinSR 更新及逐 rank 的 checkpoint 恢复。分别测固定总样本和固定每卡样本的最慢 rank 时间。
 
-当前 Python 3.10 镜像可运行普通 PyTorch 编写的 MPS 与神经网络的组合。项目声明的 quimb、symmray 版本要求 Python 3.11 或更高，使用这两个库的可选 TN 接口需另行验证。
+项目通过 `TensorNetworkWavefunction` 接入 quimb 张量网络，含对称性的稀疏费米网络使用 symmray。项目声明的 quimb 和 symmray 版本要求 Python 3.11 或更高，这套正式接口在当前 S4000 的 Python 3.10 镜像上尚未验证。本轮用一个独立的 PyTorch MPS 探针验证了通用波函数接口的双卡训练和 HDF5 重启。[正式张量网络接口](tensor_network.md)
