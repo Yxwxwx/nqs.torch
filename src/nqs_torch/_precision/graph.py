@@ -1,7 +1,7 @@
 """Qualify ordinary stateless real networks without modifying their modules."""
 
 import operator
-from copy import copy
+from copy import copy, deepcopy
 
 import torch
 from torch import fx, nn
@@ -68,6 +68,24 @@ def _real_arguments(args, kwargs):
     return real(args) and all(map(real, kwargs.values()))
 
 
+def _trace_stateless(model):
+    # Keep live child modules in the retained graph. Probe mode changes on a
+    # separate module tree, sharing the same Parameters without copying data.
+    tracer = fx.Tracer()
+    graph = tracer.trace(copy(model))
+    signature = str(graph)
+    probe = deepcopy(model, {id(p): p for p in model.parameters()})
+    for training in (False, True):
+        for module in probe.modules():
+            module.training = training
+        for grad in (False, True):
+            with torch.set_grad_enabled(grad):
+                alternative = fx.Tracer().trace(copy(probe))
+            if str(alternative) != signature:
+                return None
+    return fx.GraphModule(tracer.root, graph)
+
+
 def real_network(model):
     """Return a qualified graph and its Linear paths, or decline the contract."""
     if (
@@ -104,13 +122,12 @@ def real_network(model):
     if dtypes not in ({torch.float32}, {torch.float64}):
         return None, ()
     try:
-        # Trace a separate root so scalar bookkeeping in a user forward stays isolated.
-        graph = fx.symbolic_trace(copy(model))
+        graph = _trace_stateless(model)
     except torch.OutOfMemoryError:
         raise
     except (TypeError, ValueError, AttributeError, RuntimeError, fx.proxy.TraceError):
         return None, ()
-    if [(k, id(p)) for k, p in graph.named_parameters()] != [
+    if graph is None or [(k, id(p)) for k, p in graph.named_parameters()] != [
         (k, id(p)) for k, p in model.named_parameters()
     ]:
         return None, ()

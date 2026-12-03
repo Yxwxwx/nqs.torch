@@ -94,6 +94,36 @@ def test_external_network_master_identity_and_functional_replay():
     assert model.layers[0].weight is model.layers[2].weight
     assert all(p.dtype == torch.float64 for p in params)
 
+    class Contextual(External):
+        def __init__(self, condition):
+            super().__init__()
+            self.condition = condition
+
+        def forward(self, states):
+            values = super().forward(states)
+            if self.condition == "mode":
+                enabled = self.training
+            elif self.condition == "child":
+                enabled = self.layers.training
+            else:
+                enabled = torch.is_grad_enabled()
+            return values if enabled else 2 * values
+
+    fallback = PrecisionPolicy.mixed(forward_dtype=torch.float32)
+    for condition in ("mode", "child", "grad"):
+        model = Contextual(condition)
+        with precision_scope(model, fallback) as report:
+            assert report["effective"] == {} and report["fallback"]
+            assert model.training and model.layers.training
+            torch.testing.assert_close(wavefunction_values(model, x), model(x), atol=0, rtol=0)
+            model.eval()
+            with torch.no_grad():
+                torch.testing.assert_close(wavefunction_values(model, x), model(x), atol=0, rtol=0)
+                expected = model(x)
+        torch.testing.assert_close(evaluate(model, x, precision=fallback), expected, atol=0, rtol=0)
+        with pytest.raises(ValueError, match="no eligible wavefunction regions"):
+            evaluate(model, x, precision=policy)
+
 
 def test_complex_nnbf_replay_keeps_slater_precision_and_factored_adjoint():
     torch.manual_seed(13)
