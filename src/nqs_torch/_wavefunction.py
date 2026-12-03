@@ -1,8 +1,22 @@
 """Tensor contracts shared by sampling, estimators and differentiation."""
 
 import math
+from functools import wraps
 
 import torch
+
+from ._backend import device_scope
+
+
+def on_model_device(function):
+    """Keep standalone state calculations in the same numerical scope as a driver step."""
+
+    @wraps(function)
+    def run(self, *args, **kwargs):
+        with device_scope(model_device(self.model)):
+            return function(self, *args, **kwargs)
+
+    return run
 
 
 def _require(condition, message):

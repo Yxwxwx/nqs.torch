@@ -16,8 +16,10 @@ def main():
     import torch.distributed as dist
     import torch_musa
 
+    from nqs_torch._backend import resolve_device
+
     rank = int(os.environ["LOCAL_RANK"]) if args.distributed else args.device
-    device = torch.device("musa", rank)
+    device = resolve_device(torch.device("musa", rank), torch.float64)
     torch.musa.set_device(device)
     record = {
         "device": str(device),

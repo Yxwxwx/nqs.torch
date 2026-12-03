@@ -6,7 +6,12 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
-from nqs_torch._wavefunction import check_wavefunction_values, model_device, wavefunction_logs
+from nqs_torch._wavefunction import (
+    check_wavefunction_values,
+    model_device,
+    on_model_device,
+    wavefunction_logs,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
@@ -58,6 +63,7 @@ class FullSumState:
             raise MemoryError("sector vectors and gather padding exceed the enumeration budget")
 
     @torch.no_grad()
+    @on_model_device
     def sample(self):
         """Recompute the local lexicographic slice with a common Born weight scale."""
         return self._samples()[0]
@@ -169,6 +175,7 @@ class FullSumState:
         total_norm, total_energy = self.parallel.sum_(torch.stack((norm, numerator)))
         return samples, amplitude, scale, applied, total_norm.real, total_energy / total_norm.real
 
+    @on_model_device
     def expect(self, H):
         """Return the exact normalized expectation, including its complex component."""
         return self._evaluate(H)[-1]
@@ -215,6 +222,7 @@ class FullSumState:
         gradient = self.parallel.sum_(adjoint(cotangent))
         return energy, unflatten(gradient, trainable_parameters(self.model))
 
+    @on_model_device
     def expect_and_grad(self, H):
         """Differentiate a Hermitian expectation in real parameter coordinates.
 

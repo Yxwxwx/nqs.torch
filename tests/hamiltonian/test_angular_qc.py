@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from nqs_torch import HamiltonianDriver, local_energy
+from nqs_torch import HamiltonianDriver, device_scope, local_energy
 from nqs_torch.hilbert import AbelianDoubleGroup
 
 OFFSET = 0.413
@@ -124,7 +124,8 @@ def verify_rows(h, states, matrix, device, execution, *, estimators=False):
         assert len(set(columns)) == len(columns) and order[i] not in columns
         result[i, columns] = coeff[start:end].cpu().numpy()
     np.testing.assert_allclose(result, matrix[order], atol=2e-12, rtol=1e-13)
-    psi = logpsi(x).exp().cpu().numpy()
+    # Evaluate the independent Fock oracle and wavefunction entirely in CPU FP64.
+    psi = logpsi(x.cpu()).exp().numpy()
     expected = ((matrix @ psi) / psi)[order]
     for method in ("exact", "semistochastic", "direct") if estimators else ("exact",):
         e = local_energy(
@@ -646,10 +647,11 @@ def verify_weak_proposals(device):
         values = matrix[bra, cols]
         np.testing.assert_allclose(events.values.cpu(), values, atol=2e-12, rtol=0)
         if events is weak:
-            np.testing.assert_allclose(
-                events.log_probability.exp().cpu(), abs(values) / masses[bra], atol=1e-12
-            )
-    psi = logpsi(x).exp().cpu().numpy()
+            with device_scope(x.device):
+                probabilities = events.log_probability.exp()
+            np.testing.assert_allclose(probabilities.cpu(), abs(values) / masses[bra], atol=1e-12)
+    # Evaluate the independent Fock oracle and wavefunction entirely in CPU FP64.
+    psi = logpsi(x.cpu()).exp().numpy()
     expected = (matrix @ psi) / psi
     for method in ("direct", "semistochastic"):
         rows = x.repeat(192, 1)

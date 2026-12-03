@@ -1,6 +1,7 @@
 """PyTorch device discovery and optional runtime capabilities."""
 
-from functools import cache
+from contextlib import nullcontext
+from functools import cache, wraps
 from importlib import import_module
 from importlib.util import find_spec
 from os import getenv
@@ -32,6 +33,42 @@ def torch_device(device):
                 raise
             raise RuntimeError("a MUSA device requires the matching torch_musa runtime") from error
     return torch.device(device)
+
+
+def device_scope(device):
+    """Run ordinary user PyTorch code with this device's scientific tensor operations.
+
+    The context is thread-local and nestable. CPU and CUDA use PyTorch directly.
+    """
+    device = torch_device(device)
+    if device.type != "musa":
+        return nullcontext()
+    resolve_device(device, torch.float64)
+    from ._kernels.torch.musa import MusaPrecision, active
+
+    return nullcontext() if active() else MusaPrecision()
+
+
+def on_requested_device(function):
+    """Apply a calculation's keyword-only device to its complete tensor operation."""
+
+    @wraps(function)
+    def run(*args, **kwargs):
+        with device_scope(kwargs.get("device", "cpu")):
+            return function(*args, **kwargs)
+
+    return run
+
+
+def on_configurations(function):
+    """Use the configuration tensor's device for an independently callable row or proposal."""
+
+    @wraps(function)
+    def run(self, x, *args, **kwargs):
+        with device_scope(getattr(x, "device", "cpu")):
+            return function(self, x, *args, **kwargs)
+
+    return run
 
 
 def accelerator_module(device):

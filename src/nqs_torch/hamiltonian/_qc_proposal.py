@@ -5,6 +5,8 @@ from math import log
 import numpy as np
 import torch
 
+from nqs_torch._backend import on_configurations
+
 from ._proposal import (
     RNG_STEPS,
     ConnectionEvents,
@@ -194,6 +196,7 @@ class MolecularProposal:
         sign = 1 - 2 * ((prefix[row, i] + prefix[row, a] - (i < a).to(x.dtype)) & 1)
         return ConnectionEvents(row, self._states(x, row, i, a), values[row, slot] * sign, log_p)
 
+    @on_configurations
     def deterministic(self, x):
         """Exact diagonal and the legal singles and doubles at or above threshold."""
         occupied = self._occupied(x)
@@ -243,6 +246,7 @@ class MolecularProposal:
         h = self.values[slots].abs().masked_fill(~legal, 0)
         return h, slots
 
+    @on_configurations
     def draw(self, x, *, n_draws, generator):
         """Choose a legal short candidate or a draw from an unscreened static tail."""
         if not self.threshold or not len(x):

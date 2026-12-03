@@ -7,7 +7,7 @@ from operator import index
 import torch
 
 from nqs_torch._backend import torch_device
-from nqs_torch._wavefunction import model_device
+from nqs_torch._wavefunction import model_device, on_model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.estimator._observations import Observations, observe_counts
@@ -84,6 +84,7 @@ class MCState:
         self.estimator_rng = torch.Generator(device=device).manual_seed((seed_rank + 1) % (1 << 64))
         self.sampler_state = None
 
+    @on_model_device
     def sample(self):
         """Return this rank's share of the global batch at the current parameters."""
         _, n_local = self.parallel.partition(self.n_samples)
@@ -126,6 +127,7 @@ class MCState:
         return batch
 
     @torch.no_grad()
+    @on_model_device
     def estimate(self, H, *, estimator=None, samples=None):
         """Evaluate one observable with globally normalized sample weights."""
         if estimator is None:
@@ -229,6 +231,7 @@ class MCState:
         """Return the global mean and energy gradient estimated from the same samples."""
         return self.expectation_gradient(self.estimate(H, estimator=estimator))
 
+    @on_model_device
     def expectation_gradient(self, estimate):
         """Transform a frozen local-energy estimate into the global covariance gradient."""
         estimate = estimate.for_derivatives

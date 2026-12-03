@@ -2,7 +2,14 @@
 
 import torch
 
-from nqs_torch.exact._operator import _assemble_csr, _bytes_per_row, _csr_budget, _device_csr_mm
+from nqs_torch._dispatch import use_device_assembly
+from nqs_torch.exact._operator import (
+    _assemble_csr,
+    _assemble_device_csr,
+    _bytes_per_row,
+    _csr_budget,
+    _device_csr_mm,
+)
 
 
 def build_csr(H, start, count, device, budget, chunk):
@@ -13,6 +20,8 @@ def build_csr(H, start, count, device, budget, chunk):
     chunk = min(chunk, 128, (budget - reserved) // per_row)
     if not count or chunk < 1:
         return None, 0
+    if use_device_assembly(device):
+        return _assemble_device_csr(H, chunk, start, start + count, device, "auto"), upper
     spare = budget - reserved - chunk * per_row
     matrix = _assemble_csr(H, chunk, start, start + count, spare)
     owned = matrix.indptr.nbytes + matrix.indices.nbytes + matrix.data.nbytes

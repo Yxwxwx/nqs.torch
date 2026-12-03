@@ -8,6 +8,8 @@ from operator import index
 import numpy as np
 import torch
 
+from nqs_torch._backend import device_scope
+
 from .._dispatch import (
     TRITON_COMPACT_MAX_SLOTS,
     TRITON_DIRECT_LATTICE_MAX_BATCH,
@@ -536,19 +538,20 @@ def local_energy(
     Compact exact rows in automatic execution can use a model's optional
     ``prepare_neighbors`` method; other paths use its ordinary forward.
     """
-    return _local_energy(
-        H,
-        model,
-        x,
-        chunk_size=chunk_size,
-        execution=execution,
-        method=method,
-        threshold=threshold,
-        n_draws=n_draws,
-        generator=generator,
-        amplitude_cache_bytes=amplitude_cache_bytes,
-        cache_info=cache_info,
-    )
+    with device_scope(getattr(x, "device", "cpu")):
+        return _local_energy(
+            H,
+            model,
+            x,
+            chunk_size=chunk_size,
+            execution=execution,
+            method=method,
+            threshold=threshold,
+            n_draws=n_draws,
+            generator=generator,
+            amplitude_cache_bytes=amplitude_cache_bytes,
+            cache_info=cache_info,
+        )
 
 
 @torch.no_grad()

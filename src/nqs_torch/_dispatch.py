@@ -25,6 +25,11 @@ def use_nvidia_csr(device, execution):
     return execution == "auto" and is_nvidia(device)
 
 
+def use_device_assembly(device):
+    """The MUSA implementation constructs both CSR and matrix-free rows on the accelerator."""
+    return device.type == "musa"
+
+
 def use_column_spmv(tuned, dtype, dimension, width):
     """Choose column-wise vendor SpMV for sufficiently large, skinny FP64 CSR."""
     return tuned and dtype == torch.float64 and dimension >= 65536 and 1 <= width <= 6

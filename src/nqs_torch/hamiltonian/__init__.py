@@ -8,7 +8,7 @@ from numbers import Integral
 import numpy as np
 import torch
 
-from nqs_torch._backend import torch_device
+from nqs_torch._backend import on_configurations, on_requested_device, torch_device
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
@@ -382,6 +382,7 @@ class Hamiltonian:
         """Float64 or complex128 coefficients and row values."""
         return self._plan.dtype
 
+    @on_configurations
     def connections(self, x, *, execution="auto"):
         """Query H[x,y] for integer local state IDs [B,L] on a PyTorch device.
 
@@ -400,6 +401,7 @@ class Hamiltonian:
         unpacked = rows.unpack(x.shape[1], bits)
         return unpacked._replace(diagonal=unpacked.diagonal.to(self.dtype))
 
+    @on_requested_device
     def prepare_connections(self, *, threshold, device, execution="auto"):
         """Prepare a read-only direct proposal for validated states on the given device."""
         threshold = float(threshold)

@@ -3,6 +3,8 @@
 import numpy as np
 import torch
 
+from nqs_torch._backend import on_configurations
+
 from ._proposal import RNG_STEPS, ConnectionEvents, categorical, static_cdf
 
 _SLOT_WORKSPACE = 1 << 17
@@ -88,6 +90,7 @@ class RowProposal:
         states = x[row].scatter_(1, site[keep], ket[keep])
         return ConnectionEvents(row, states, h[keep], None if log_p is None else log_p[keep])
 
+    @on_configurations
     def deterministic(self, x):
         """Evaluate the constant, potential self-connections, and strong paths."""
         diagonal = torch.full((len(x),), self.constant, dtype=self.dtype, device=x.device)
@@ -103,6 +106,7 @@ class RowProposal:
                     events.append(self._off_diagonal(x, group, row, slots.repeat(len(x))))
         return diagonal, self._combine(x, events)
 
+    @on_configurations
     def draw(self, x, *, n_draws, generator):
         """Draw from the static weak slot distribution; inactive paths are null attempts."""
         if not len(self.cdf) or not len(x):

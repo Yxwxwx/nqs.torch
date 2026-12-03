@@ -2,6 +2,7 @@
 
 import torch
 
+from ._backend import device_scope
 from ._dispatch import use_cublas_slogdet, use_warp_slogdet
 
 
@@ -36,4 +37,5 @@ def slogdet(matrix):
             column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT
             logabsdet, sign = warp(column_major).unbind(-1)
             return torch.return_types.linalg_slogdet((sign, logabsdet.real))
-    return torch.linalg.slogdet(matrix)
+    with device_scope(matrix.device):
+        return torch.linalg.slogdet(matrix)

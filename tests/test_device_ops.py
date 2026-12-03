@@ -1,0 +1,65 @@
+"""Scientific precision and device independence of ordinary PyTorch operations in nqs."""
+
+import pytest
+import torch
+
+from nqs_torch import device_scope
+
+pytestmark = pytest.mark.gpu
+
+
+def test_device_scope_user_model_and_derivatives(gpu_device):
+    gen = torch.Generator().manual_seed(6992)
+    for dtype in (torch.float64, torch.complex128):
+        x = torch.randn((4, 5), dtype=dtype, generator=gen)
+        weight = torch.randn((3, 5), dtype=dtype, generator=gen)
+
+        def evaluate(a, b):
+            a = a.detach().requires_grad_()
+            output = torch.nn.functional.linear(a, b).tanh()
+            gradient = torch.autograd.grad(output.real.square().sum(), a)[0]
+            return output, gradient
+
+        expected = evaluate(x, weight)
+        with device_scope(gpu_device):
+            got = evaluate(x.to(gpu_device), weight.to(gpu_device))
+            for observed, reference in zip(got, expected, strict=True):
+                assert observed.device == gpu_device
+                torch.testing.assert_close(observed.cpu(), reference, atol=2e-12, rtol=1e-10)
+            bits = torch.tensor(
+                [1.0, 1.0 + 2**-40, -1.0 - 2**-40], device=gpu_device, dtype=torch.float64
+            )
+            assert bits.amax().item() == 1 + 2**-40
+            assert bits.amin().item() == -1 - 2**-40
+
+
+def test_device_spectral_factors_and_slogdet(gpu_device):
+    rng = torch.Generator().manual_seed(77)
+    for dtype in (torch.float64, torch.complex128):
+        a = torch.randn((3, 5, 3), dtype=dtype, generator=rng)
+        a[1, :, 0] = a[1, :, 1]
+        a[2].zero_()
+        h = a.mH @ a
+        with device_scope(gpu_device):
+            for source in (a, a.mH):
+                u, s, vh = torch.linalg.svd(source.to(gpu_device), full_matrices=False)
+                u, s, vh = u.cpu(), s.cpu(), vh.cpu()
+                torch.testing.assert_close((u * s[:, None]) @ vh, source, rtol=1e-10, atol=2e-12)
+                for z in (u, vh.mH):
+                    gram = z.mH @ z
+                    torch.testing.assert_close(
+                        gram,
+                        torch.eye(gram.shape[-1], dtype=dtype).expand_as(gram),
+                        atol=3e-12,
+                        rtol=1e-10,
+                    )
+            upper = h.clone()
+            i, j = torch.tril_indices(3, 3, -1)
+            upper[:, i, j] = torch.nan
+            e, q = torch.linalg.eigh(upper.to(gpu_device), UPLO="U")
+            torch.testing.assert_close(e.cpu(), torch.linalg.eigvalsh(h), atol=1e-11, rtol=1e-11)
+            torch.testing.assert_close(
+                h @ q.cpu(), q.cpu() * e.cpu()[:, None], atol=1e-11, rtol=1e-11
+            )
+            sign, logabs = torch.linalg.slogdet(h[2].to(gpu_device))
+            assert sign.item() == 0 and logabs.item() == -torch.inf

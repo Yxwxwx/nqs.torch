@@ -7,7 +7,7 @@ from time import perf_counter
 
 import torch
 
-from nqs_torch._backend import accelerator_module
+from nqs_torch._backend import accelerator_module, device_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
@@ -50,6 +50,10 @@ class VMC:
     def step(self, *, diagnostics=True):
         """Compute and apply one variational gradient update."""
         device = model_device(self.state.model)
+        with device_scope(device):
+            return self._step(device, diagnostics)
+
+    def _step(self, device, diagnostics):
         runtime = accelerator_module(device) if diagnostics else None
         parallel = getattr(self.state, "parallel", SampleParallel())
         timings = {}

@@ -8,14 +8,15 @@ import numpy as np
 import torch
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
 
-from nqs_torch._backend import available_memory, resolve_device
-from nqs_torch._dispatch import use_nvidia_csr, validate_execution
+from nqs_torch._backend import available_memory, on_requested_device, resolve_device
+from nqs_torch._dispatch import use_device_assembly, use_nvidia_csr, validate_execution
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
 
 from ._block import solve_block
 from ._operator import (
     DEFAULT_BUDGET,
     _assemble_csr,
+    _assemble_device_csr,
     _budgeted_chunk,
     _bytes_per_row,
     _csr_budget,
@@ -153,7 +154,7 @@ def _checked_csr(h, chunk, budget, assume, execution):
     return matrix, "full sector sparse comparison (1e-12 absolute)"
 
 
-def _check_matrix_free(h, assume, execution):
+def _check_matrix_free(h, assume, execution, *, device=None):
     compiled = _uses_compiled_rows(h)
     if compiled and h._plan.hermitian:
         return "compiled adjoint pairing"
@@ -168,6 +169,24 @@ def _check_matrix_free(h, assume, execution):
             "use CSR to check the full sector or declare assume_hermitian=True"
         )
     query = _row_query(h, execution, validated=True)
+
+    if device is not None and use_device_assembly(device):
+        for x in h.index.iter_chunks(1, device):
+            diagonal, _, states, values = query(x)
+            mismatch = (diagonal - diagonal.conj()).abs().sum()
+            for ys, coeff in zip(states.split(32), values.split(32)):
+                if len(ys):
+                    _, offsets, targets, reverse = query(ys)
+                    rows = torch.arange(len(ys), device=device).repeat_interleave(
+                        offsets.diff(), output_size=len(reverse)
+                    )
+                    adjoint = coeff.new_zeros(len(ys)).index_add_(
+                        0, rows, reverse * (targets == x).all(-1)
+                    )
+                    mismatch = torch.maximum(mismatch, (coeff - adjoint.conj()).abs().amax())
+            if bool(mismatch > 1e-12):
+                raise ValueError("Hamiltonian is not Hermitian: a reverse matrix entry differs")
+        return "device reverse-entry comparison (1e-12 absolute)"
 
     def row(state):
         if compiled:
@@ -188,6 +207,7 @@ def _check_matrix_free(h, assume, execution):
     return "streamed full-sector reverse-entry comparison (1e-12 absolute)"
 
 
+@on_requested_device
 def diagonalize(
     h,
     *,
@@ -313,7 +333,12 @@ def diagonalize(
         representation, reason = "analytic", "one-dimensional sector"
     else:
         if has_csr:
-            if shard is None:
+            resident_csr = use_device_assembly(device)
+            if resident_csr:
+                rows = slice(0, d) if shard is None else shard.rows
+                sparse = _assemble_device_csr(h, chunk, rows.start, rows.stop, device, execution)
+                hermiticity = _check_matrix_free(h, assume_hermitian, execution, device=device)
+            elif shard is None:
                 matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian, execution)
             else:
                 hermiticity = _check_matrix_free(h, assume_hermitian, execution)
@@ -324,14 +349,15 @@ def diagonalize(
                     h, chunk, shard.rows.start, shard.rows.stop, available, execution=execution
                 )
             if not on_cpu and representation != "dense":
-                sparse = torch.sparse_csr_tensor(
-                    torch.from_numpy(matrix.indptr).to(device),
-                    torch.from_numpy(matrix.indices).to(device),
-                    torch.from_numpy(matrix.data).to(device),
-                    size=matrix.shape,
-                    device=device,
-                    check_invariants=False,
-                )
+                if not resident_csr:
+                    sparse = torch.sparse_csr_tensor(
+                        torch.from_numpy(matrix.indptr).to(device),
+                        torch.from_numpy(matrix.indices).to(device),
+                        torch.from_numpy(matrix.data).to(device),
+                        size=matrix.shape,
+                        device=device,
+                        check_invariants=False,
+                    )
 
                 def apply(v):
                     if shard is not None:
@@ -341,7 +367,11 @@ def diagonalize(
                     return _device_csr_mm(sparse, v, tune=nvidia_tuning)
 
             elif representation == "dense":
-                dense = torch.from_numpy(matrix.toarray()).to(device)
+                dense = (
+                    sparse.to_dense()
+                    if resident_csr
+                    else torch.from_numpy(matrix.toarray()).to(device)
+                )
 
                 def apply(v):
                     return dense @ v
@@ -353,7 +383,7 @@ def diagonalize(
                     return torch.from_numpy(cpu_matmul(v.numpy()))
 
         else:
-            hermiticity = _check_matrix_free(h, assume_hermitian, execution)
+            hermiticity = _check_matrix_free(h, assume_hermitian, execution, device=device)
             chunk = _budgeted_chunk(h, budget, vector_bytes, chunk, min(d, k + 2))
             available = budget - vector_bytes - _bytes_per_row(h, min(d, k + 2))
             apply = _matrix_free(
