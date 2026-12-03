@@ -50,6 +50,34 @@ class TinyModel(nn.Module):
         return torch.complex(magnitude, phase) if self.complex_phase else magnitude
 
 
+def test_optional_collective_reduces_refusals_and_preserves_errors(workers):
+    from nqs_torch._precision.failure import NumericalFailure, optional_collective
+
+    parallel, device = workers
+    rank = parallel.rank
+
+    def local(mode):
+        if rank == 0 and mode != "success":
+            return None
+        if rank == 1 and mode in ("numerical", "exception"):
+            raise NumericalFailure("rank-one numerical failure")
+        if rank == 2 and mode == "exception":
+            raise RuntimeError("rank-two runtime failure")
+        return rank
+
+    for fields in ((), (rank, 8 * rank)):
+        result, metadata = optional_collective(local, parallel, device, "success", metadata=fields)
+        assert result == rank
+        expected = tuple((i, 8 * i) for i in range(parallel.size)) if fields else ()
+        assert metadata == expected
+        result, _ = optional_collective(local, parallel, device, "missing", metadata=fields)
+        assert result is None
+        with pytest.raises(NumericalFailure):
+            optional_collective(local, parallel, device, "numerical", metadata=fields)
+        with pytest.raises(RuntimeError):
+            optional_collective(local, parallel, device, "exception", metadata=fields)
+
+
 def _check_dense_full_sum(state, H, matrix, configurations):
     amplitudes = state.model.amplitude(configurations).to(torch.complex128)
     exact = amplitudes.vdot(matrix @ amplitudes) / amplitudes.abs().square().sum()

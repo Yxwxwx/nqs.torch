@@ -5,8 +5,11 @@ import torch.distributed as dist
 
 from nqs_torch._backend import is_volta
 from nqs_torch._dispatch import use_root_gram
-from nqs_torch._precision.failure import NumericalSolverError, before_collective
-from nqs_torch._precision.runtime import compute_operand_bytes
+from nqs_torch._precision.failure import (
+    NumericalSolverError,
+    before_collective,
+    optional_collective,
+)
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
@@ -90,7 +93,7 @@ def _packed_factor_views(factors, counts, derivative_counts, parallel):
     return zip(across, columns, strict=True)
 
 
-def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budget, parallel):
+def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, budget, parallel):
     """Solve on global samples while communicating factor columns instead of Jacobian rows.
 
     Factors (A,D) encode weight derivatives D[b] ⊗ A[b]. Their Gram is the
@@ -107,20 +110,18 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
     if gradient is None and parameter_layout is None:
         return None
     x = estimate.samples.configurations
+    counts, operand_bytes = zip(*metadata, strict=True)
     n = sum(counts)
     rows = n * components
     derivative_counts = tuple(count * components for count in counts)
     width_sum = sum(i + o for i, o, _ in widths)
     input_max = max(i for i, _, _ in widths)
     output_max = max(o for _, o, _ in widths)
-    factor_work = (
-        40 * len(x) * components * width_sum
-        + 8 * (n + max(counts) * parallel.size) * input_max
-        + 16 * rows * parallel.partition(output_max)[1]
+    width, extra = divmod(output_max, parallel.size)
+    factor_work = 8 * (n + max(counts) * parallel.size) * input_max + max(
+        40 * count * components * width_sum + 16 * rows * (width + (rank < extra)) + operand
+        for rank, (count, operand) in enumerate(zip(counts, operand_bytes, strict=True))
     )
-    factor_work = parallel.max_(
-        torch.tensor(factor_work + compute_operand_bytes(), device=x.device)
-    ).item()
     tile = max(n, 1)
     if 48 * rows**2 + factor_work > budget:
         if x.device.type != "cpu":
@@ -130,11 +131,14 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
         if 24 * rows**2 + 8 * tile * n * (1 + components**2) + factor_work > budget:
             return None
     with torch.profiler.record_function("vmc::log_derivative_factors"):
-        factors = before_collective(
-            derivatives.factors, layout, retain_products=parameter_layout is None
+        factors, _ = optional_collective(
+            derivatives.factors,
+            parallel,
+            x.device,
+            layout,
+            retain_products=parameter_layout is None,
         )
-    unavailable = parallel.sum_(torch.tensor(int(factors is None), device=x.device))
-    if unavailable:
+    if factors is None:
         return None
 
     centered = estimate.centered_values

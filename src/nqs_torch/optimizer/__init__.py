@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import torch
 
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import before_collective, optional_collective
 from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors
@@ -83,19 +83,19 @@ class MinSR:
         return SolveResult(vector, residual, 1), target
 
     def _factored(self, derivatives, estimate, gradient, parallel):
-        layout = before_collective(log_derivative_factors, derivatives.model)
-        if parallel.group is None and layout is None:
-            return None
-        # Share a rank's refusal with the row counts already needed for the Gram.
-        counts = parallel.row_counts(
-            len(derivatives.x) if layout is not None else -1, derivatives.x.device
+        layout, metadata = optional_collective(
+            log_derivative_factors,
+            parallel,
+            derivatives.x.device,
+            derivatives.model,
+            metadata=(len(derivatives.x), compute_operand_bytes()),
         )
-        if -1 in counts:
+        if layout is None:
             return None
         return factored_minsr(
             derivatives,
             layout,
-            counts,
+            metadata,
             estimate,
             gradient,
             self.diag_shift,

@@ -92,6 +92,10 @@ class PrefixConstraint:
             )
         return self._devices[device]
 
+    def widths(self, device):
+        """Local alphabet widths from the device's packed transition metadata."""
+        return self.packed_tables(device)[1 : 2 * len(self._levels) : 2]
+
     def initial(self, batch_size, *, device):
         return torch.zeros(batch_size, device=device, dtype=torch.int64)
 

@@ -60,6 +60,7 @@ def test_prefix_automaton_and_proposal_against_independent_enumeration():
 
         rows = [x for x in rows if legal(x)]
         constraint = space.prefix_constraint
+        assert constraint.widths("cpu").tolist() == [len(site) for site in sites]
         for x in rows:
             node = constraint.initial(1, device="cpu")
             logp = 0.0

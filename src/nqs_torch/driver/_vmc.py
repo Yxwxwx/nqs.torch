@@ -228,11 +228,10 @@ class VMC:
         mixed = getattr(self.state, "_precision_execution", None) is not None
 
         def valid():
-            if (
-                not torch.isfinite(energy)
-                or not torch.isfinite(norm)
-                or (mixed and solver is not None and not torch.isfinite(solver.direction).all())
-            ):
+            finite = torch.isfinite(energy) & torch.isfinite(norm)
+            if mixed and solver is not None:
+                finite &= torch.isfinite(solver.direction).all()
+            if not finite:
                 raise _InvalidUpdate("VMC energy, gradient and direction must be finite")
 
         before_collective(valid)

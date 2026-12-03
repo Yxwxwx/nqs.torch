@@ -67,7 +67,7 @@ class Autoregressive(nn.Module):
             return prefix_masks(x, self.constraint.packed_tables(x.device), width, last)
         tables = self.constraint.tables(x.device)
         if not self.space.axes:
-            dims = x.new_tensor(self.space.dims)
+            dims = self.constraint.widths(x.device)
             _require(((x >= 0) & (x < dims[:length])).all(), "invalid local state ID")
             return (
                 torch.ones_like(tables[length], dtype=torch.bool)
