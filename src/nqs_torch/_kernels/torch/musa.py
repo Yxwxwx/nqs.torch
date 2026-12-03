@@ -1,5 +1,7 @@
 """Scoped FP64 and complex128 ATen decompositions for the MP22 vendor runtime."""
 
+from math import log, prod
+
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode, _get_current_dispatch_mode_stack
 
@@ -31,6 +33,18 @@ _INPLACE = {
 }
 _BINARY = (aten.add.Tensor, aten.sub.Tensor, aten.mul.Tensor, aten.div.Tensor)
 _WHERE = (aten.where.self, aten.where.ScalarSelf, aten.where.ScalarOther)
+_ACTIVATIONS = (
+    aten.silu.default,
+    aten.silu_backward.default,
+    aten.gelu.default,
+    aten.gelu_backward.default,
+    aten.native_layer_norm.default,
+    aten.native_layer_norm_backward.default,
+    aten._softmax.default,
+    aten._softmax_backward_data.default,
+    aten._log_softmax.default,
+    aten._log_softmax_backward_data.default,
+)
 
 
 def where(mask, a, b):
@@ -111,11 +125,57 @@ class MusaPrecision(TorchDispatchMode):
         kw = kwargs or {}
         tensors = [a for a in args if isinstance(a, torch.Tensor) and a.device.type == "musa"]
         x = next((a for a in tensors if a.dtype in _DTYPES and a.layout == torch.strided), None)
+        if func is aten.topk.default and tensors and args[0].dtype == torch.int64 and args[0].ndim:
+            # muDNN TopK rejects int64. Sorting the original keys preserves their high bits.
+            values, k, *options = args
+            dim = options[0] if options else -1
+            descending = options[1] if len(options) > 1 else True
+            return tuple(t.narrow(dim, 0, k) for t in values.sort(dim=dim, descending=descending))
         if func is aten.mul.Tensor and tensors and all(a.dtype == torch.bool for a in tensors):
             if len(tensors) == 2 or isinstance(args[1], bool):
                 return torch.bitwise_and(*args)
         if x is None:
             return func(*args, **kw)
+        if func in _ACTIVATIONS and x.dtype == torch.float64:
+            from torch._decomp import decomposition_table
+
+            with self:
+                return decomposition_table[func](*args, **kw)
+        if func is aten.sum.dim_IntList and x.ndim and args[1]:
+            dims = tuple(d % x.ndim for d in args[1])
+            tail = tuple(range(x.ndim - len(dims), x.ndim))
+            if dims != tail or not x.is_contiguous():
+                # A strided vendor sum can leak adjacent values into an exactly zero fiber.
+                keep = tuple(i for i in range(x.ndim) if i not in dims)
+                shape = tuple(x.shape[i] for i in keep)
+                packed = (
+                    x.permute(*keep, *dims)
+                    .contiguous()
+                    .reshape(*shape, prod(x.shape[i] for i in dims))
+                )
+                reduced = torch.sum(packed, -1, **kw)
+                if len(args) > 2 and args[2]:
+                    return reduced.reshape(
+                        tuple(1 if i in dims else n for i, n in enumerate(x.shape))
+                    )
+                return reduced
+        if func is aten.rsqrt.default:
+            with self:
+                return torch.sqrt(x).reciprocal()
+        if func in (aten.addcmul.default, aten.addcmul_.default):
+            dest, a, b = args
+            with self:
+                term = a * b
+                return (dest.add_ if func is aten.addcmul_.default else dest.add)(
+                    term, alpha=kw.get("value", 1)
+                )
+        if func in (*_WHERE, *_BINARY) and any(
+            isinstance(a, torch.Tensor)
+            and a.device != x.device
+            and (a.ndim or a.device.type != "cpu")
+            for a in args
+        ):
+            raise RuntimeError("all tensor operands must be on the same device")
         if func in (aten._linalg_eigh.default, aten._linalg_svd.default):
             from ._musa_spectral import decompose
 
@@ -135,20 +195,36 @@ class MusaPrecision(TorchDispatchMode):
             # ATen's backward consumes these LU factors in the same orientation.
             with self:
                 source = x.mT if x.is_contiguous() and not x.is_complex() else x
-                lu, pivots, _ = torch.linalg.lu_factor_ex(source.resolve_conj())
+                lu, pivots, info = torch.linalg.lu_factor_ex(source.resolve_conj())
+                if not x.numel():
+                    phase = x.new_ones(x.shape[:-2])
+                    return phase, phase.real.new_zeros(phase.shape), lu, pivots
                 diag = lu.diagonal(dim1=-2, dim2=-1)
                 swaps = (pivots != torch.arange(1, x.shape[-1] + 1, device=x.device)).sum(-1)
                 sign = diag.sgn().prod(-1) * (1 - 2 * (swaps % 2)).to(x.dtype)
-                return sign, diag.abs().log().sum(-1), lu, pivots
+                magnitudes = diag.abs().log()
+                logabs = magnitudes.sum(-1)
+                # Vendor LU can lose a nonzero subnormal pivot. Recompute suspect rows
+                # at their original scale, retaining ATen's LU/pivot orientation for AD.
+                from ._musa_lu import repair_polar
+
+                suspect = (
+                    (info > 0) | ~logabs.isfinite() | (magnitudes.abs().amax(-1) > 450 * log(2))
+                )
+                repair_polar(x, suspect, sign, logabs)
+                return sign, logabs, lu, pivots
         if func is aten.isfinite.default:
             parts = torch.view_as_real(x.resolve_conj()) if x.is_complex() else x
             exponent = 0x7FF0000000000000
             finite = (parts.contiguous().view(torch.int64) & exponent) != exponent
             return finite.all(-1) if x.is_complex() else finite
+        if func is aten.isnan.default and x.is_complex():
+            return x.real.isnan() | x.imag.isnan()
         if func is aten.tanh_backward.default:
             grad, output = args
-            deriv = torch.ones_like(output) - output * output
-            return grad.resolve_conj() * deriv.conj().resolve_conj()
+            with self:
+                deriv = torch.ones_like(output) - output * output
+                return grad.resolve_conj() * deriv.conj().resolve_conj()
         if func is aten.pow.Tensor_Scalar and x.is_complex() and args[1] in (0, 1, 2):
             if args[1] == 0:
                 return torch.ones_like(x)
@@ -166,12 +242,26 @@ class MusaPrecision(TorchDispatchMode):
         if func in _BINARY:
             a, b = args[:2]
             dtype = torch.result_type(a, b)
+            if (
+                func is aten.div.Tensor
+                and a.is_complex()
+                and (
+                    not b.is_complex()
+                    if isinstance(b, torch.Tensor)
+                    else not isinstance(b, complex)
+                )
+            ):
+                # A complex reciprocal of a nonzero subnormal real scale can overflow.
+                with self:
+                    return torch.complex(a.real / b, a.imag / b)
             if func in (aten.mul.Tensor, aten.div.Tensor) and dtype == torch.float64:
                 # The vendor binary path copies both FP64 operands to host.
                 # Multi-tensor kernels require equal contiguous shapes for the fast route.
                 op = torch._foreach_mul if func is aten.mul.Tensor else torch._foreach_div
                 if isinstance(b, torch.Tensor):
-                    left, right = torch.broadcast_tensors(a.to(dtype), b.to(dtype))
+                    left, right = torch.broadcast_tensors(
+                        a.to(x.device, dtype), b.to(x.device, dtype)
+                    )
                     return op([left.contiguous()], [right.contiguous()])[0]
                 return op([a.to(dtype).contiguous()], b)[0]
             if (isinstance(b, complex) and not a.is_complex()) or (
@@ -267,7 +357,7 @@ class MusaPrecision(TorchDispatchMode):
             a, b = args
             if not a.numel() or not b.numel():
                 return x.new_zeros((a.shape[0], b.shape[1]))
-            if x.is_complex():
+            if x.is_complex() or not (a.is_contiguous() and b.is_contiguous()):
                 return torch.mm(a.resolve_conj().contiguous(), b.resolve_conj().contiguous())
         if func is aten.bmm.default:
             a, b = args

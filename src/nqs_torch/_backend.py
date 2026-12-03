@@ -1,6 +1,6 @@
 """PyTorch device discovery and optional runtime capabilities."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import cache, wraps
 from importlib import import_module
 from importlib.util import find_spec
@@ -43,10 +43,31 @@ def device_scope(device):
     device = torch_device(device)
     if device.type != "musa":
         return nullcontext()
-    resolve_device(device, torch.float64)
+    device = resolve_device(device, torch.float64)
     from ._kernels.torch.musa import MusaPrecision, active
 
-    return nullcontext() if active() else MusaPrecision()
+    precision = nullcontext() if active() else MusaPrecision()
+    if accelerator_module(device).current_device() == device.index:
+        return precision
+    return _on_device(device, precision)
+
+
+@contextmanager
+def _on_device(device, precision):
+    with accelerator_module(device).device(device), precision:
+        yield
+
+
+@cache
+def has_mp22_triton(device):
+    """Match the compiler to the requested accelerator before selecting a verified kernel."""
+    if device.type != "musa" or not has_triton():
+        return False
+    from triton.runtime import driver
+
+    with accelerator_module(device).device(device):
+        target = driver.active.get_current_target()
+        return target.backend == "musa" and target.arch == 22 and target.warp_size == 128
 
 
 def on_requested_device(function):

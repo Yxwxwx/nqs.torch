@@ -26,6 +26,12 @@ def test_device_scope_user_model_and_derivatives(gpu_device):
             for observed, reference in zip(got, expected, strict=True):
                 assert observed.device == gpu_device
                 torch.testing.assert_close(observed.cpu(), reference, atol=2e-12, rtol=1e-10)
+            # This strided reduction must preserve an exactly zero fiber in the adjoint.
+            z = torch.zeros((7, 4, 3), dtype=dtype)
+            z[:, :, 1:] = x.real.flatten()[:2].to(dtype)
+            torch.testing.assert_close(
+                z.to(gpu_device).sum(-2).cpu(), z.sum(-2), atol=0, rtol=1e-15
+            )
             bits = torch.tensor(
                 [1.0, 1.0 + 2**-40, -1.0 - 2**-40], device=gpu_device, dtype=torch.float64
             )
@@ -61,5 +67,9 @@ def test_device_spectral_factors_and_slogdet(gpu_device):
             torch.testing.assert_close(
                 h @ q.cpu(), q.cpu() * e.cpu()[:, None], atol=1e-11, rtol=1e-11
             )
+            empty = torch.empty((2, 0, 0), dtype=dtype, device=gpu_device)
+            phase, logs = torch.linalg.slogdet(empty)
+            torch.testing.assert_close(phase.cpu(), torch.ones(2, dtype=dtype))
+            torch.testing.assert_close(logs.cpu(), torch.zeros(2, dtype=torch.float64))
             sign, logabs = torch.linalg.slogdet(h[2].to(gpu_device))
             assert sign.item() == 0 and logabs.item() == -torch.inf

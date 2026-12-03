@@ -154,6 +154,34 @@ def _checked_csr(h, chunk, budget, assume, execution):
     return matrix, "full sector sparse comparison (1e-12 absolute)"
 
 
+def _check_device_csr(h, matrix, chunk, assume):
+    if _uses_compiled_rows(h) and h._plan.hermitian:
+        return "compiled adjoint pairing"
+    if assume:
+        return "user declaration"
+    # Binary-search the sorted reverse row. Scratch scales with the row chunk.
+    ptr, cols, values = matrix.crow_indices(), matrix.col_indices(), matrix.values()
+    slots = max(1, _row_slots(h))
+    block = chunk * slots
+    mismatch = values.real.new_zeros(())
+    for start in range(0, values.numel(), block):
+        ids = torch.arange(start, min(start + block, values.numel()), device=values.device)
+        bra = torch.searchsorted(ptr[1:], ids, right=True)
+        ket = cols[ids].long()
+        lo, end = ptr[ket].long(), ptr[ket + 1].long()
+        hi = end
+        for _ in range(slots.bit_length()):
+            mid = lo + (hi - lo) // 2
+            left = cols[mid.clamp_max(values.numel() - 1)] < bra
+            lo, hi = torch.where(left & (lo < hi), mid + 1, lo), torch.where(left, hi, mid)
+        pos = lo.clamp_max(values.numel() - 1)
+        partner = torch.where((lo < end) & (cols[pos] == bra), values[pos].conj(), 0)
+        mismatch = torch.maximum(mismatch, (values[ids] - partner).abs().amax())
+    if bool(mismatch > 1e-12):
+        raise ValueError("Hamiltonian is not Hermitian: H differs from H†")
+    return "full device sparse comparison (1e-12 absolute)"
+
+
 def _check_matrix_free(h, assume, execution, *, device=None):
     compiled = _uses_compiled_rows(h)
     if compiled and h._plan.hermitian:
@@ -337,7 +365,11 @@ def diagonalize(
             if resident_csr:
                 rows = slice(0, d) if shard is None else shard.rows
                 sparse = _assemble_device_csr(h, chunk, rows.start, rows.stop, device, execution)
-                hermiticity = _check_matrix_free(h, assume_hermitian, execution, device=device)
+                hermiticity = (
+                    _check_device_csr(h, sparse, chunk, assume_hermitian)
+                    if shard is None
+                    else _check_matrix_free(h, assume_hermitian, execution, device=device)
+                )
             elif shard is None:
                 matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian, execution)
             else:
@@ -367,11 +399,15 @@ def diagonalize(
                     return _device_csr_mm(sparse, v, tune=nvidia_tuning)
 
             elif representation == "dense":
-                dense = (
-                    sparse.to_dense()
-                    if resident_csr
-                    else torch.from_numpy(matrix.toarray()).to(device)
-                )
+                if resident_csr:
+                    values = sparse.values()
+                    rows = torch.arange(d, device=device).repeat_interleave(
+                        sparse.crow_indices().diff().long(), output_size=len(values)
+                    )
+                    dense = values.new_zeros((d, d))
+                    dense[rows, sparse.col_indices().long()] = values
+                else:
+                    dense = torch.from_numpy(matrix.toarray()).to(device)
 
                 def apply(v):
                     return dense @ v

@@ -74,6 +74,9 @@ def decompose(x, *, hermitian=False, upper=False, full=False):
         a = x.resolve_conj().contiguous().clone()
     if not bool(torch.isfinite(a).all()):
         raise torch.linalg.LinAlgError("Jacobi decomposition requires finite entries")
+    if not hermitian:
+        norms = col_norm(a)
+        a = a / where(norms == 0, 1, norms).unsqueeze(-2)
     schedule = pairs(n, x.device)
     eps = torch.finfo(torch.float64).eps
     for _ in range(40):
@@ -92,31 +95,41 @@ def decompose(x, *, hermitian=False, upper=False, full=False):
                 use = off > eps
             else:
                 left, right = a[..., p], a[..., q]
-                ap, aq = col_norm(left), col_norm(right)
-                cross = (
-                    (left / where(ap == 0, 1, ap)[..., None, :]).conj().resolve_conj()
-                    * (right / where(aq == 0, 1, aq)[..., None, :])
-                ).sum(-2)
+                ap, aq = norms[..., p], norms[..., q]
+                cross = (left.conj().resolve_conj() * right).sum(-2)
                 mag = cross.abs()
                 scale = torch.maximum(ap, aq)
                 scale = where(scale == 0, 1, scale)
                 al, be = ap / scale, aq / scale
                 d = (be - al) * (be + al) * 0.5
                 off = mag * al * be
-                use = (mag > eps * 2) & (off != 0)
+                use = (mag > eps * 2) & (ap != 0) & (aq != 0)
             any_change |= use.any()
             denom = d.abs() + torch.hypot(d, off)
             t = where(use, where(d < 0, -off, off) / where(denom == 0, 1, denom), 0)
             c = (1 + t.square()).sqrt().reciprocal()
             s = (cross / where(mag == 0, 1, mag)) * (c * t)
             rotate(v, p, q, c, s)
-            rotate(a, p, q, c, s)
             if hermitian:
+                rotate(a, p, q, c, s)
                 # Apply the conjugate transpose of the same rotation to the rows.
                 left = a[..., p, :].clone()
                 right = a[..., q, :].clone()
                 a[..., p, :] = c[..., None] * left - s[..., None] * right
                 a[..., q, :] = s.conj().resolve_conj()[..., None] * left + c[..., None] * right
+            else:
+                # Rotate unit columns. Cancel the small norm analytically before rounding
+                # the tangent, preserving the direction even at a subnormal singular value.
+                signed = where(d < 0, -cross, cross)
+                ratio = where(use, signed, 0) / where(use, denom, 1)
+                next_left = (
+                    left - right * (ratio.conj().resolve_conj() * be.square()).unsqueeze(-2)
+                ) * c.unsqueeze(-2)
+                next_right = (right + left * (ratio * al.square()).unsqueeze(-2)) * c.unsqueeze(-2)
+                nl, nr = col_norm(next_left), col_norm(next_right)
+                norms[..., p], norms[..., q] = ap * nl, aq * nr
+                a[..., p] = next_left / where(nl == 0, 1, nl).unsqueeze(-2)
+                a[..., q] = next_right / where(nr == 0, 1, nr).unsqueeze(-2)
         if not bool(any_change):
             break
     else:
@@ -127,11 +140,10 @@ def decompose(x, *, hermitian=False, upper=False, full=False):
         keys = bits ^ ((bits >> 63) & 0x7FFFFFFFFFFFFFFF)
         order = keys.argsort(-1)
         return vals.gather(-1, order), sorted_columns(v, order)
-    vals = col_norm(a).contiguous()
+    vals = norms.contiguous()
     order = vals.view(torch.int64).argsort(dim=-1, descending=True)
     vals = vals.gather(-1, order)
-    a = sorted_columns(a, order) / where(vals == 0, 1, vals)[..., None, :]
-    u = a
+    u = where((vals != 0).unsqueeze(-2), sorted_columns(a, order), 0)
     # Nonzero columns already form left singular vectors. Complete an exact null
     # subspace by orthogonal projection of a well-conditioned canonical direction.
     if full and m > n:
