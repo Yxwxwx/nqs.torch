@@ -1,4 +1,4 @@
-"""Recognize and execute one-word two-state diagonal and exchange transitions."""
+"""Recognize and execute one-word binary diagonal and fixed flip transitions."""
 
 from collections import defaultdict
 from itertools import product
@@ -9,7 +9,7 @@ import torch
 from ._packed import PaddedConnections, compact_cpu, compact_torch, pack_cpu
 
 
-def exchange_tables(h, dtype, *, reverse=False):
+def exchange_tables(h, dtype, *, reverse=False, allow_flips=False):
     """Reuse the same compiled terms for local connections and full-sector ED."""
     n = len(h.space.dims)
     diagonals = defaultdict(lambda: np.zeros(4, dtype=dtype))
@@ -28,6 +28,8 @@ def exchange_tables(h, dtype, *, reverse=False):
                 key = bra[0] if len(bra) == 1 else 2 * bra[0] + bra[1]
                 if bra == changed:
                     diagonals[shifts][key] += amplitude
+                elif allow_flips and all(a != b for a, b in zip(bra, changed, strict=True)):
+                    exchanges[shifts][key] += amplitude
                 elif len(bra) == 2 and sum(bra) == 1 and changed == bra[::-1]:
                     exchanges[shifts][key] += amplitude
                 else:
@@ -36,25 +38,19 @@ def exchange_tables(h, dtype, *, reverse=False):
 
 
 class PackedExchangeRows:
-    def __init__(self, diagonals, exchanges, constant):
-        d_index, d_weight = [], []
-        for sites, values in diagonals.items():
-            if len(sites) == 1:
-                sites = sites * 2
-                values = values[[0, 0, 0, 1]]
-            d_index.append(sites)
-            d_weight.append(values)
+    def __init__(self, diagonals, exchanges, constant, *, padded_only=False):
         self._tables = (
-            np.asarray(d_index, dtype=np.int32).reshape(-1, 2),
-            np.asarray(d_weight, dtype=np.float64).reshape(-1, 4),
-            np.asarray(list(exchanges), dtype=np.int32).reshape(-1, 2),
-            np.asarray(list(exchanges.values()), dtype=np.float64).reshape(-1, 4),
+            *_pair_tables(diagonals),
+            *_pair_tables(exchanges),
             np.asarray(constant, dtype=np.float64),
         )
         self.constant = constant
+        self._padded_only = padded_only
         self._devices = {}
 
     def packed(self, x, nvidia, *, padded=False):
+        if self._padded_only and not (nvidia and padded):
+            return None
         if nvidia:
             from .._kernels.triton.hamiltonian.packed import exchange_rows, pack_cuda
 
@@ -84,6 +80,21 @@ class PackedExchangeRows:
         )
 
 
+def _pair_tables(terms):
+    sites, weights = [], []
+    for positions, values in terms.items():
+        if len(positions) == 1:
+            # Duplicating a site produces lookup indices 0 and 3 and one XOR bit.
+            positions = positions * 2
+            values = values[[0, 0, 0, 1]]
+        sites.append(positions)
+        weights.append(values)
+    return (
+        np.asarray(sites, dtype=np.int32).reshape(-1, 2),
+        np.asarray(weights, dtype=np.float64).reshape(-1, 4),
+    )
+
+
 def lower_exchange(h):
     if h._definition is None or h.dtype != torch.float64:
         return None
@@ -91,6 +102,9 @@ def lower_exchange(h):
     if n > 32 or h.space.dims != (2,) * n:
         return None
     tables = exchange_tables(h, np.float64)
-    if tables is None:
-        return None
-    return PackedExchangeRows(*tables, h._plan.constant)
+    if tables is not None:
+        return PackedExchangeRows(*tables, h._plan.constant)
+    tables = exchange_tables(h, np.float64, allow_flips=True)
+    if tables is not None:
+        return PackedExchangeRows(*tables, h._plan.constant, padded_only=True)
+    return None

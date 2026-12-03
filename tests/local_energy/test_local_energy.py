@@ -262,6 +262,27 @@ def test_padded_cuda_exchange_and_signed_model():
     with pytest.raises(ValueError, match=r"rows \[1, 3\]"):
         local_energy(h, nodal_model, x, chunk_size=chunk_size)
 
+    d = HamiltonianDriver()
+    d.initialize_system(32)
+    flip = np.fliplr(np.eye(2))
+    rotation = np.array([[0.0, -1.0], [1.0, 0.0]])
+    ops = {"": np.eye(2), "X": flip, "A": rotation, "Z": np.diag([1.0, -1.0])}
+    d.ghamil = d.get_custom_hamiltonian([[(d.Q(), 2)]] * 32, [ops] * 32)
+    builder = d.expr_builder().add_const(0.375).add_term("X", [0, 31], -0.75)
+    builder.add_term("AA", [1, 31], 0.25).add_term("ZZ", [0, 31], 0.5)
+    h = d.get_hamiltonian(builder.finalize())
+    x = (torch.arange(16, device="cuda")[:, None] >> torch.arange(32, device="cuda")) & 1
+    x[1::2, -1] = 1
+    assert h._packed_rows(x, "auto", padded=True)[1].row_offsets is None
+    assert h._packed_rows(x, "auto") is None
+    old_rows = h.connections(x, execution="torch")
+    for value, expected in zip(h.connections(x), old_rows, strict=True):
+        torch.testing.assert_close(value, expected, atol=0, rtol=0)
+    expected = local_energy(h, model, x, execution="torch", chunk_size=256)
+    torch.testing.assert_close(
+        local_energy(h, model, x, chunk_size=256), expected, rtol=1e-12, atol=1e-12
+    )
+
 
 @pytest.mark.gpu
 def test_cuda_packed_unique_on_current_stream():
