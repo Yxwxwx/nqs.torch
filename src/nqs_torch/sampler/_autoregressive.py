@@ -174,7 +174,7 @@ class AutoregressiveSampler:
                 if value is None
                 else check_wavefunction_values(value, x)
             )
-            if mixed and not torch.isfinite(logs).all():
+            if mixed and self.validate and not torch.isfinite(logs).all():
                 raise NumericalValueError("autoregressive sampling produced invalid log amplitudes")
             # Full and incremental dense kernels can order the same FP32 sums differently.
             atol, rtol = (2e-6, 2e-6) if mixed else (1e-11, 1e-10)
@@ -235,6 +235,9 @@ class AutoregressiveSampler:
                 result = (
                     sample(*args) if self.method == "tree" else sample(*args, compiled=compiled)
                 )
+            # Check completed amplitudes before handing the batch to the estimator.
+            if mixed and not self.validate and not torch.isfinite(result.log_psi).all():
+                raise NumericalValueError("autoregressive sampling produced invalid log amplitudes")
             if session is not None:
                 self.diagnostics.update(
                     cache_bytes=session.peak_bytes,

@@ -179,6 +179,7 @@ class _Decoder(nn.Module):
             if (
                 type(model) is Transformer
                 and 16 <= self.width <= 128
+                and tokens.shape[1] > 1
                 and not torch.is_grad_enabled()
                 and not torch._C._are_functorch_transforms_active()
                 and is_volta(tokens.device)
@@ -335,6 +336,9 @@ class _DecodeSession:
             from nqs_torch._kernels.triton.models.prefix_projection import project
 
             self.project = _mixed_decode_projection if self.mixed else project
+            if self.mixed:
+                # This path fuses operand conversion with each incremental projection.
+                self.project_rows = min(512, 2 * self.project_rows)
         self.peak_bytes = self.materialized_bytes = 0
 
     def initial(self, batch_size):

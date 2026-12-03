@@ -391,6 +391,7 @@ def test_transformer_fp64_on_accelerator(monkeypatch):
 def _check_mixed_transformer(device, monkeypatch):
     from nqs_torch._backend import is_volta
     from nqs_torch._dispatch import use_nvidia_triton, use_wavefunction_compute
+    from nqs_torch._precision.failure import NumericalValueError
     from nqs_torch._wavefunction import wavefunction_values
     from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
     from nqs_torch.models import Transformer
@@ -442,6 +443,30 @@ def _check_mixed_transformer(device, monkeypatch):
         torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
         torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
         assert torch.equal(found.imag, reference.imag)
+
+        prefix = torch.empty((193, 0), dtype=torch.int64, device=device)
+        with torch.no_grad(), precision_scope(model, policy):
+            session = model.prepare_autoregressive(
+                space=space, device=device, cache="auto", memory_budget_bytes=64 << 20
+            )
+            try:
+                assert session.project_rows >= len(prefix)
+                incremental, _ = session.step(prefix, site=0, cache=session.initial(len(prefix)))
+                expected = model.conditional_log_probs(prefix, site=0)
+                torch.testing.assert_close(incremental, expected, atol=2e-6, rtol=2e-6)
+            finally:
+                session.close()
+
+        with monkeypatch.context() as patch, precision_scope(model, policy):
+            patch.setattr(
+                model,
+                "finalize_autoregressive",
+                lambda x, *, log_probability: torch.full_like(log_probability, torch.nan),
+            )
+            sampler = AutoregressiveSampler(space, method="iid", chunk_size=16)
+            generator = torch.Generator(device=device).manual_seed(34)
+            with pytest.raises(NumericalValueError, match="invalid log amplitudes"):
+                sampler.sample(model, n_samples=33, generator=generator)
 
     states = torch.randint(2, (257, 8), device=device)
     cotangent = torch.randn(len(states), dtype=torch.complex128, device=device)
