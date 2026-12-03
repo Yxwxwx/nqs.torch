@@ -6,6 +6,7 @@ from operator import index
 
 import torch
 
+from nqs_torch._dispatch import use_triton_metropolis
 from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
@@ -89,8 +90,7 @@ class MetropolisSampler:
             )
         return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if temper else None
 
-    def _trial(self, model, x, logs, generator):
-        """Evaluate the log Hastings ratio, with zero weight for forbidden trials."""
+    def _proposal(self, model, x, logs, generator):
         proposed, correction = self.rule(self.space, x, generator=generator)
         if (
             proposed.dtype != torch.int64
@@ -101,10 +101,6 @@ class MetropolisSampler:
         legal = self.space.contains(proposed)
         candidate = torch.where(legal[:, None], proposed, x)
         new_logs = wavefunction_values(model, candidate).to(logs.dtype)
-        valid = _valid_log(new_logs)
-        invalid = (~valid).any()
-        nonzero = valid & (new_logs.real != -torch.inf)
-        log_alpha = self.sampling_power * (new_logs.real - logs.real)
         if correction is not None:
             if (
                 correction.shape != (len(x),)
@@ -112,6 +108,16 @@ class MetropolisSampler:
                 or not correction.is_floating_point()
             ):
                 raise ValueError("proposal log ratios must be real [n_chains] on the same device")
+        return candidate, new_logs, legal, correction
+
+    def _trial(self, model, x, logs, generator):
+        """Evaluate the log Hastings ratio, with zero weight for forbidden trials."""
+        candidate, new_logs, legal, correction = self._proposal(model, x, logs, generator)
+        valid = _valid_log(new_logs)
+        invalid = (~valid).any()
+        nonzero = valid & (new_logs.real != -torch.inf)
+        log_alpha = self.sampling_power * (new_logs.real - logs.real)
+        if correction is not None:
             correction_valid = torch.isfinite(correction) | (correction == -torch.inf)
             invalid |= (~correction_valid & legal).any()
             log_alpha = log_alpha + correction
@@ -171,31 +177,63 @@ class MetropolisSampler:
         steps = (n_samples + self.n_chains - 1) // self.n_chains
         states, log_values = [], []
         discard = self.n_discard if sweep == 0 else 0
-        count = torch.zeros((), device=x.device, dtype=torch.int64)
-        invalid = ~_valid_log(logs).all()
+        advance = None
+        counters = None
+        if type(self) is MetropolisSampler and use_triton_metropolis(x):
+            from nqs_torch._kernels.triton.sampler.metropolis import advance
+
+            counters = x.new_zeros(2)
+            count, invalid = counters.unbind()
+            invalid.copy_(~_valid_log(logs).all())
+        else:
+            count = x.new_zeros(())
+            invalid = ~_valid_log(logs).all()
         for i in range(discard + steps):
             for _ in range(self.sweep_size):
-                next_x, logs, failure = self._transition(model, x, logs, generator)
-                invalid |= failure
-                if i >= discard:
-                    count += (next_x != x).any(1).sum()
+                if advance is None:
+                    next_x, logs, failure = self._transition(model, x, logs, generator)
+                    invalid |= failure
+                    if i >= discard:
+                        count += (next_x != x).any(1).sum()
+                else:
+                    candidate, trial, legal, correction = self._proposal(model, x, logs, generator)
+                    u = torch.rand(
+                        len(x), device=x.device, dtype=torch.float64, generator=generator
+                    )
+                    next_x, logs = advance(
+                        x,
+                        candidate,
+                        logs,
+                        trial,
+                        legal,
+                        correction,
+                        u,
+                        self.sampling_power,
+                        invalid,
+                        count if i >= discard else None,
+                    )
                 x = next_x
             if i >= discard:
                 states.append(x)
                 log_values.append(logs)
         logs = torch.cat(log_values)[:n_samples]
         invalid |= (logs.real == -torch.inf).any()
-        if self.sampling_power == 2 and invalid:
-            raise NumericalValueError(
-                "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
-            )
+        if self.sampling_power == 2:
+            # Recover diagnostics with one host read in the fused path.
+            accepted, failed = counters.tolist() if counters is not None else (count, invalid)
+            if failed:
+                raise NumericalValueError(
+                    "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
+                )
+        else:
+            accepted = count
         before = sweep + discard
         return (
             torch.cat(states)[:n_samples],
             logs,
-            invalid,
+            invalid.to(torch.bool),
             before,
-            SamplerState(x, before + steps, int(count), steps * self.n_chains * self.sweep_size),
+            SamplerState(x, before + steps, int(accepted), steps * self.n_chains * self.sweep_size),
         )
 
 

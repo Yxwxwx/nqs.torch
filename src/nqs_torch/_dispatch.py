@@ -76,6 +76,11 @@ def use_triton_fermion_moves(x, bits, ms2):
     )
 
 
+def use_triton_metropolis(x):
+    """Fuse the rank-local acceptance update for narrow configuration batches."""
+    return 0 < x.shape[1] <= 128 and use_nvidia_triton(x.device) and is_volta(x.device)
+
+
 def use_triton_slater_gather(projected, orbitals):
     """Use the measured Volta range for large FP64 inference projections."""
     return (
