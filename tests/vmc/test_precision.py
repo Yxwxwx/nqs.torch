@@ -10,14 +10,16 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch._precision.failure import NumericalValueError
-from nqs_torch._precision.runtime import uses_precision
+from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.driver import VMC
 from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.gradient import vjp
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hilbert import Q, Space
+from nqs_torch.local_energy import _api
 from nqs_torch.models import NNBF, Transformer
 from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
 from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler
@@ -356,6 +358,32 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     expected = torch.autograd.grad(model(x).sum(), trainable)
     torch.testing.assert_close(found, expected, atol=2e-5, rtol=5e-6)
     assert tuple(model.parameters()) == master
+
+    from nqs_torch._kernels.native.cuda.vjp_graph import replay_vjp
+
+    configs = x[:256]
+    cotangent = torch.randn(len(configs), dtype=torch.complex128, device=x.device)
+
+    def covector(rows, target):
+        return flatten(vjp(model, trainable, rows, target, chunk_size=256))
+
+    with precision_scope(model, "mixed", role="derivative"):
+        replayed = replay_vjp(model, configs, cotangent, 256, covector)
+        assert replayed is not None
+        saved = replayed.clone()
+        torch.testing.assert_close(replayed, covector(configs, cotangent), atol=2e-12, rtol=0)
+        with torch.no_grad():
+            model.layers[4].bias.add_(0.01)
+        changed = replay_vjp(model, configs, cotangent * 0.5, 256, covector)
+        torch.testing.assert_close(changed, covector(configs, cotangent * 0.5), atol=2e-12, rtol=0)
+        assert torch.equal(saved, replayed)
+
+    states = x.repeat((3, 1))
+    with torch.no_grad(), precision_scope(model, "mixed"):
+        logs = _api._evaluate_states(model, states, 256, None, "auto")
+        assert precision_identity()[0].neighbor_graph is not None
+        expected_logs = _api._evaluate_states(model, states, 256, None, "torch")
+        torch.testing.assert_close(logs, expected_logs, atol=2e-12, rtol=0)
 
     groups = ("U1Fermi",)
     space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})

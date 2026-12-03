@@ -1,4 +1,4 @@
-"""Replay fixed-size FP64 NNBF log batches for packed local-energy rows."""
+"""Replay fixed-size wavefunction log batches for local-energy rows."""
 
 import torch
 
@@ -28,13 +28,10 @@ def _capture(execution, model, batch, stream, key):
     return key, graph, fixed, logs, copies
 
 
-def replay_neighbors(model, states, chunk_size):
+def replay_neighbors(model, states, chunk_size, *, external=False):
     """Return owned log amplitudes or decline capture for this evaluation."""
     if (
-        type(model) is not NNBF
-        or model.phase is not None
-        or model.spin_restricted
-        or len(states) < 2 * chunk_size
+        len(states) < (1 if external else 2) * chunk_size
         or not 256 <= chunk_size <= 2048
         or not "2.14" <= torch.__version__ < "2.15"
         or torch.is_grad_enabled()
@@ -48,6 +45,11 @@ def replay_neighbors(model, states, chunk_size):
     if identity is None or identity[2] or not uses_precision(model):
         return None
     execution = identity[0]
+    if external:
+        if id(model) not in execution._graphs:
+            return None
+    elif type(model) is not NNBF or model.phase is not None or model.spin_restricted:
+        return None
     batch = states[:chunk_size]
     structure = model_graph_key(execution, model, batch, 0)
     if structure is None:
@@ -62,7 +64,8 @@ def replay_neighbors(model, states, chunk_size):
     # Refresh once for this block. Each full chunk reuses the same storage and dtype.
     for master, view in copies:
         view.copy_(master, non_blocking=True)
-    output = states.new_empty(len(states), dtype=torch.complex128)
+    dtype = torch.complex128 if logs.is_complex() else torch.float64
+    output = states.new_empty(len(states), dtype=dtype)
     for start in range(0, len(states), chunk_size):
         batch = states[start : start + chunk_size]
         if len(batch) == chunk_size:

@@ -68,6 +68,7 @@ class PrecisionExecution:
         self._operands = {}
         self.sampler_graph = None
         self.neighbor_graph = None
+        self.vjp_graph = None
         self._regions = {}
         self._effective = {}
         self._reason = None

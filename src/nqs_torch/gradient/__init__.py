@@ -3,6 +3,7 @@
 import torch
 
 from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.runtime import uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
@@ -49,13 +50,20 @@ def energy_gradient(
     target = 2 * weights * centered_energy
 
     def local_gradient():
-        result = vjp(model, params, x, target, chunk_size=chunk_size)
         if packed:
-            # Allocate the communication buffer before the coordinated failure check.
             from ._log_derivatives import flatten
 
-            return flatten(result)
-        return result
+            def compute(rows, cotangent):
+                return flatten(vjp(model, params, rows, cotangent, chunk_size=chunk_size))
+
+            if x.device.type == "cuda" and uses_precision(model):
+                from nqs_torch._kernels.native.cuda.vjp_graph import replay_vjp
+
+                captured = replay_vjp(model, x, target, chunk_size, compute)
+                if captured is not None:
+                    return captured
+            return compute(x, target)
+        return vjp(model, params, x, target, chunk_size=chunk_size)
 
     gradient = before_collective(local_gradient)
     if packed:

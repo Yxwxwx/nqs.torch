@@ -14,7 +14,12 @@ from nqs_torch._precision.failure import (
     coordination_scope,
 )
 from nqs_torch._precision.policy import REFERENCE, PrecisionPolicy, as_policy
-from nqs_torch._precision.runtime import PrecisionExecution, precision_identity, reference_scope
+from nqs_torch._precision.runtime import (
+    PrecisionExecution,
+    precision_identity,
+    reference_scope,
+    uses_precision,
+)
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
@@ -381,7 +386,7 @@ class MCState:
     @_precision_role("derivative")
     def expectation_gradient(self, estimate):
         """Transform a frozen local-energy estimate into the global covariance gradient."""
-        estimate = estimate.for_derivatives
+        estimate = self._gradient_rows(estimate)
         derivatives = energy_gradient(
             self.model,
             estimate.samples.configurations,
@@ -391,6 +396,21 @@ class MCState:
             parallel=self.parallel,
         )
         return estimate.mean, derivatives
+
+    def _gradient_rows(self, estimate):
+        x = estimate.samples.configurations
+        if (
+            self.parallel.group is not None
+            and x.device.type == "cuda"
+            and uses_precision(self.model)
+        ):
+            from .._kernels.native.cuda.vjp_graph import eligible_execution
+
+            # Preserve each weighted residual in the linear covariance VJP. The
+            # normal rank batch can replay without a shape-changing unique pass.
+            if eligible_execution(self.model, x, self.chunk_size):
+                return estimate
+        return estimate.for_derivatives
 
     def _fused_direction(self, preconditioner):
         # A fused covariance force is valid only for the standard state gradient.

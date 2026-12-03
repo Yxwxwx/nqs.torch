@@ -56,8 +56,14 @@ def _evaluate(model, states, chunk_size, *, parents=None):
     return output
 
 
-def _evaluate_states(model, states, chunk_size, cache):
+def _evaluate_states(model, states, chunk_size, cache, execution):
     if cache is None:
+        if execution == "auto" and states.device.type == "cuda" and uses_precision(model):
+            from .._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
+
+            logs = replay_neighbors(model, states, chunk_size, external=True)
+            if logs is not None:
+                return logs
         return _evaluate(model, states, chunk_size)
     return cache.evaluate(cache.encode(states), states, lambda x: _evaluate(model, x, chunk_size))
 
@@ -508,7 +514,7 @@ def _tensor_estimate(
                 states = torch.cat((batch, rows.states)) if len(rows.values) else batch
                 if len(rows.values):
                     states, inverse = _unique_state_rows(states, dims, execution)
-                logs = _evaluate_states(model, states, chunk_size, cache)
+                logs = _evaluate_states(model, states, chunk_size, cache, execution)
         with record("local_energy.reduction"):
             energy, codes = _torch_rows(rows, len(batch), logs, inverse, H.dtype, **reduction)
         energies.append(energy)
@@ -697,7 +703,7 @@ def _local_energy(
                     states = torch.cat((batch, rows.states)) if rows.values.numel() else batch
                     if execution == "auto" and len(rows.values):
                         states, inverse = _unique_state_rows(states, H.space.dims, execution)
-                logs = _evaluate_states(model, states, chunk_size, cache)
+                logs = _evaluate_states(model, states, chunk_size, cache, execution)
         with record("local_energy.reduction"):
             if use_fused:
                 from .._kernels.triton.local_energy.reduce import reduce_rows

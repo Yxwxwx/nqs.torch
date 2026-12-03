@@ -63,6 +63,8 @@ On Volta with PyTorch 2.14, VMC can replay short fixed-shape Metropolis trajecto
 
 For packed molecular rows, eligible mixed-precision NNBFs can also replay full neighbor batches. Each block refreshes the compute operands from the current master parameters and preserves the configured wavefunction chunk size. The last partial chunk uses eager evaluation.
 
+Qualified external networks can replay complete neighbor batches and the local covariance VJP for bounded, fixed-size batches. The VJP retains each occurrence's normalized weight and reads live master parameters. The global gradient reduction uses the existing FP64 path.
+
 ## Retry, resume and final evaluation
 
 With `on_failure="reference"`, a detected numerical failure before the optimizer update can trigger one coordinated retry. The state discards the failed estimates and stored chains, preserves advanced random streams, and reruns with reference arithmetic and the sampler's configured burn-in. Later steps retain reference arithmetic until `set_precision(...)` changes it. Independently supplied distributed components must keep rank-local work and collectives in matching order. Use fixed-configuration comparisons to detect finite rounding errors before long runs.

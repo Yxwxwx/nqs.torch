@@ -63,6 +63,8 @@ with precision_scope(model, policy), torch.no_grad():
 
 计算 packed 分子行时，符合条件的混合精度 NNBF 也可重放完整的邻居批次。每个 block 从当前 master parameters 刷新 compute operands，并沿用指定的波函数 chunk size。最后不足一块的组态走 eager 求值。
 
+符合条件的自定义网络可重放完整的邻居批次，也可对有界固定大小的批次重放局部协方差 VJP。VJP 保留每次采样的归一化权重，并读取当前 master parameters。全局梯度沿用 FP64 归约。
+
 ## 回退、续算和最终测量
 
 `on_failure="reference"` 允许在检测到更新前的数值失败时，由各 rank 协调重试一次。状态丢弃失败估计和旧链，保留已推进的随机流，并按 reference 分布重新执行 sampler 的 burn-in。后续步骤继续使用 reference，直到显式调用 `set_precision(...)`。自定义分布式组件需要保证各 rank 的局部计算和 collective 顺序匹配。长时间训练前，用固定组态对拍检查有限值的舍入误差。
