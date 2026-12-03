@@ -89,20 +89,20 @@ class OccupationTemplates:
         pairs, inverse = np.unique(doubles.reshape(-1, 2), axis=0, return_inverse=True)
         return *pairs.T, *inverse.reshape(-1, 2).T
 
-    def supports(self, device, nvidia):
-        return nvidia or (
+    def supports(self, device, triton):
+        return triton or (
             self.n * self.bits <= 64 and device.type == "cpu" and hasattr(np, "bitwise_count")
         )
 
-    def _cuda_rows(self, x, values_only=False):
-        from .._kernels.triton.hamiltonian.packed import pack_cuda
+    def _triton_rows(self, x, values_only=False):
+        from .._kernels.triton.hamiltonian.packed import pack_words
         from .._kernels.triton.hamiltonian.qc_occupations import logical_rows
 
         if x.device not in self.device_tables:
             self.device_tables[x.device] = tuple(
                 torch.from_numpy(np.ascontiguousarray(a)).to(x.device) for a in self.host
             )
-        codes = pack_cuda(x, self.bits)
+        codes = pack_words(x, self.bits)
         diag, data, values = logical_rows(
             codes,
             self.device_tables[x.device],
@@ -116,15 +116,15 @@ class OccupationTemplates:
         return codes, diag, data, values
 
     def sample_data(self, x):
-        return self._cuda_rows(x, values_only=True)
+        return self._triton_rows(x, values_only=True)
 
     def sample_states(self, centers, orb, selected):
         from .._kernels.triton.hamiltonian.qc_occupations import materialize
 
         return materialize(centers, orb, self.device_tables[centers.device], selected, self.slots)
 
-    def rows(self, x, nvidia, *, padded=False):
-        if nvidia:
+    def rows(self, x, triton, *, padded=False):
+        if triton:
             from .._kernels.triton.hamiltonian.qc_occupations import compact_logical
 
             if self.n * self.bits > 64:
@@ -134,7 +134,7 @@ class OccupationTemplates:
                 offsets = torch.searchsorted(positions, borders)
                 keys = self.sample_states(codes, orbital, positions)
                 return codes, PackedConnections(diag, offsets, keys, values.flatten()[positions])
-            codes, diag, keys, values = self._cuda_rows(x)
+            codes, diag, keys, values = self._triton_rows(x)
             if padded:
                 return codes, PaddedConnections(diag, keys.flatten(), values)
             # Avoid a row-wide Triton scan for large excitation tables.

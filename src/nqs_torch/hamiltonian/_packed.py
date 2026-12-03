@@ -5,7 +5,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from .._dispatch import use_nvidia_triton
+from .._dispatch import use_shared_triton
 from ._rows import Connections
 
 
@@ -22,7 +22,7 @@ class PackedConnections(NamedTuple):
 
 
 class PaddedConnections(NamedTuple):
-    """Fixed-width CUDA rows. Invalid lanes hold their bra code and weight zero."""
+    """Fixed-width packed rows. Invalid lanes hold their bra code and weight zero."""
 
     diagonal: torch.Tensor
     states: torch.Tensor
@@ -50,13 +50,13 @@ def unpack(codes, sites, bits):
     if (
         codes.dtype in (torch.int32, torch.int64)
         and bits in (1, 2)
-        and use_nvidia_triton(codes.device)
+        and use_shared_triton(codes.device)
     ):
-        from .._kernels.triton.hamiltonian.packed import unpack_cuda
+        from .._kernels.triton.hamiltonian.packed import unpack_words
 
         words = 1 if codes.ndim == 1 else codes.shape[0]
         if 0 < bits * sites <= words * 8 * codes.element_size():
-            return unpack_cuda(codes, sites, bits)
+            return unpack_words(codes, sites, bits)
     shifts = bits * torch.arange(sites, device=codes.device, dtype=codes.dtype)
     return ((codes[:, None] >> shifts) & width).to(torch.int64)
 

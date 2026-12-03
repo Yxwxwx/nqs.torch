@@ -119,9 +119,9 @@ class Space:
         x = self._integer_states(x)
         dims, table, sites = self._device_tables(x.device)
         if use_triton_validation(x.device, execution, len(self.dims), len(self.axes)):
-            from .._kernels.triton.hilbert.validation import space_flags_cuda
+            from .._kernels.triton.hilbert.validation import space_flags
 
-            return space_flags_cuda(x, dims, table, self.operations, self.target)
+            return space_flags(x, dims, table, self.operations, self.target)
         in_bounds = (x >= 0) & (x < dims)
         safe = torch.where(in_bounds, x, 0)
         return in_bounds.all(1) & self._charge_mask(safe, table, sites)
@@ -131,11 +131,11 @@ class Space:
         x = self._integer_states(x)
         dims, table, sites = self._device_tables(x.device)
         if use_triton_validation(x.device, execution, len(self.dims), len(self.axes)):
-            from .._kernels.triton.hilbert.validation import space_flags_cuda
+            from .._kernels.triton.hilbert.validation import space_flags
 
             if not len(x):
                 return x
-            flags = space_flags_cuda(x, dims, table, self.operations, self.target, error_codes=True)
+            flags = space_flags(x, dims, table, self.operations, self.target, error_codes=True)
             invalid = int(flags.max().item())
             if invalid == 2:
                 raise ValueError("configuration contains an out-of-range local state ID")

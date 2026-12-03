@@ -2,7 +2,7 @@
 
 import torch
 
-from ._backend import has_triton, is_nvidia
+from ._backend import has_mp22_triton, has_triton, is_nvidia
 
 TRITON_COMPACT_MAX_SLOTS = 4096
 TRITON_PADDED_LATTICE_MIN_SITES = 10
@@ -15,9 +15,14 @@ def validate_execution(execution):
 
 
 def use_nvidia_triton(device, execution="auto"):
-    """The existing Triton launchers have been validated on NVIDIA only."""
+    """Select an implementation qualified on NVIDIA."""
     validate_execution(execution)
     return execution == "auto" and is_nvidia(device) and has_triton()
+
+
+def use_shared_triton(device, execution="auto"):
+    """Select a kernel qualified on both NVIDIA and MP22; callers specify its shape limits."""
+    return use_nvidia_triton(device, execution) or (execution == "auto" and has_mp22_triton(device))
 
 
 def use_nvidia_csr(device, execution):
@@ -58,7 +63,7 @@ def use_root_gram(gram, group):
 
 def use_triton_validation(device, execution, sites, charges):
     """Dispatch the fused bounds and conserved-charge check for bounded metadata."""
-    return use_nvidia_triton(device, execution) and sites <= 128 and charges <= 8
+    return use_shared_triton(device, execution) and sites <= 128 and charges <= 8
 
 
 def use_triton_fermion_moves(x, bits, ms2):
@@ -68,7 +73,7 @@ def use_triton_fermion_moves(x, bits, ms2):
         and x.dtype == torch.int64
         and x.shape[1] <= 128
         and (bits == 1 or ms2 is not None)
-        and use_nvidia_triton(x.device)
+        and use_shared_triton(x.device)
     )
 
 

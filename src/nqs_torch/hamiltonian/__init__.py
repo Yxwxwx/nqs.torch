@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from nqs_torch._backend import on_configurations, on_requested_device, torch_device
-from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._dispatch import use_nvidia_triton, use_shared_triton, validate_execution
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
@@ -422,7 +422,7 @@ class Hamiltonian:
             from ._qc_proposal import MolecularProposal
 
             build = MolecularProposal
-            specialized = (use_nvidia_triton(torch_device(device), execution),)
+            specialized = (use_shared_triton(torch_device(device), execution),)
         else:
             raise ValueError(
                 "molecular direct connections require a fixed electron count; "
@@ -437,16 +437,19 @@ class Hamiltonian:
         return proposal
 
     def _packed_rows(self, x, execution, *, padded=False):
-        nvidia = use_nvidia_triton(x.device, execution)
-        if execution != "auto" or (not nvidia and x.device.type != "cpu"):
+        if execution != "auto":
             return None
-        if self._definition is None:
-            result = self._plan.packed(x, nvidia, padded=padded)
+        molecule = self._definition is None
+        triton = use_shared_triton(x.device) if molecule else use_nvidia_triton(x.device)
+        if not triton and x.device.type != "cpu":
+            return None
+        if molecule:
+            result = self._plan.packed(x, triton, padded=padded)
             bits = self._plan.bits
         elif self._hubbard is not None:
-            result, bits = self._hubbard.packed(x, nvidia, padded=padded), 2
+            result, bits = self._hubbard.packed(x, triton, padded=padded), 2
         elif self._exchange is not None:
-            result, bits = self._exchange.packed(x, nvidia, padded=padded), 1
+            result, bits = self._exchange.packed(x, triton, padded=padded), 1
         else:
             return None
         return (*result, bits) if result is not None else None

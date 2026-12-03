@@ -3,7 +3,7 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from .._complex import load_parts
 
@@ -36,6 +36,7 @@ def _local(
     weighted: tl.constexpr,
     R: tl.constexpr,
     TILES: tl.constexpr,
+    NATIVE_SQRT: tl.constexpr,
 ):
     row = tl.program_id(0)
     if padded:
@@ -103,7 +104,8 @@ def _local(
             safe = tl.where(largest > 0, largest, 1.0)
             vr = libdevice.div_rn(v, safe)
             vi = libdevice.div_rn(vi, safe)
-            norm = libdevice.sqrt_rn(vr * vr + vi * vi)
+            norm2 = vr * vr + vi * vi
+            norm = libdevice.sqrt_rn(norm2) if NATIVE_SQRT else tl.sqrt(norm2)
             log_v = libdevice.log(safe) + libdevice.log(norm)
         else:
             log_v = libdevice.log(tl.abs(v))
@@ -221,7 +223,10 @@ def reduce_rows(diagonal, offsets, values, logs, inverse, capacity, log_multipli
         log_multiplier is not None,
         block,
         tiles,
-        num_warps=4 if block <= 512 else 8,
+        logs.device.type != "musa",
+        num_warps=(1 if block <= 512 else 4)
+        if logs.device.type == "musa"
+        else (4 if block <= 512 else 8),
     )
     if tiles > 1:
         _merge[(b,)](

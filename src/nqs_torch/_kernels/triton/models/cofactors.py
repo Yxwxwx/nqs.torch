@@ -5,7 +5,20 @@ from math import prod
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
+
+if hasattr(tl, "gather"):
+
+    @triton.jit
+    def _permute(values, ids, i):
+        return tl.gather(values, ids, 0)
+
+else:
+
+    @triton.jit
+    def _permute(values, ids, i):
+        # Triton-MUSA 3.2 has no gather. The indices form a permutation.
+        return tl.sum(tl.where(i[:, None] == ids[None, :], values[:, None], 0.0), 0)
 
 
 @triton.jit
@@ -86,8 +99,8 @@ def _cofactors(matrix, weight, scale, result, order: tl.constexpr, block: tl.con
     adj = tl.where((row == last) & (col == last), 1.0, adj)
     # Transpose the adjugate and undo both pivot permutations. Cofactor (r,c)
     # excludes the scale of original row r and original column c.
-    row_log = tl.gather(row_log, row_ids, 0)
-    col_log = tl.gather(col_log, col_ids, 0)
+    row_log = _permute(row_log, row_ids, i)
+    col_log = _permute(col_log, col_ids, i)
     logabs = libdevice.log(tl.abs(adj)) + log_factor - row_log[None, :] - col_log[:, None]
     value = phase * tl.where(adj < 0, -1.0, 1.0) * libdevice.exp(logabs)
     value = tl.where(valid_rank & (adj != 0.0), value, 0.0)
@@ -102,7 +115,7 @@ def cofactors(matrix, weight, scale):
     order = matrix.shape[-1]
     result = torch.empty_like(matrix, memory_format=torch.contiguous_format)
     if count:
-        with torch.cuda.device(matrix.device):
+        with torch.get_device_module(matrix.device).device(matrix.device):
             _cofactors[(count,)](
                 matrix.contiguous(),
                 weight.contiguous(),

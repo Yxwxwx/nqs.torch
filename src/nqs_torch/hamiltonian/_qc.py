@@ -213,13 +213,13 @@ class MolecularRows:
             len(h) // self.bits, na, nb, self.bits, h, direct, mode_ids, pair_ids, self.constant
         )
 
-    def packed(self, x, nvidia, *, padded=False):
-        """Dispatch packed fixed-occupation rows, with two-word support on NVIDIA."""
-        if not nvidia and x.shape[1] * self.bits > 64:
+    def packed(self, x, triton, *, padded=False):
+        """Dispatch packed fixed-occupation rows, with two-word support on validated accelerators."""
+        if not triton and x.shape[1] * self.bits > 64:
             return None
-        if self.logical is None or not self.logical.supports(x.device, nvidia):
+        if self.logical is None or not self.logical.supports(x.device, triton):
             return None
-        return self.logical.rows(x, nvidia, padded=padded)
+        return self.logical.rows(x, triton, padded=padded)
 
     def rows(self, x):
         """Compact only legal nonzero connections and unpack just the emitted configurations."""

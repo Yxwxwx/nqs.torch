@@ -34,7 +34,7 @@ def add_gather(projected, orbitals, occupied):
     batch, determinants, modes, electrons = projected.shape
     slater = projected.new_empty((batch, determinants, electrons, electrons))
     tiles = triton.cdiv(determinants * electrons**2, 256)
-    with torch.cuda.device(projected.device):
+    with torch.get_device_module(projected.device).device(projected.device):
         _add_gather[(batch * tiles,)](
             projected, orbitals, occupied, slater, determinants, modes, electrons, tiles, 256
         )

@@ -1,8 +1,9 @@
-"""CUDA kernels for the packed and dense Hubbard row protocols."""
+"""Triton kernels for the packed and dense Hubbard row protocols."""
 
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+
+from .._bits import parity, popcount32
 
 
 @triton.jit
@@ -32,6 +33,7 @@ def _rows(
     modes: tl.constexpr,
     slots: tl.constexpr,
     dense: tl.constexpr,
+    NATIVE_POPC: tl.constexpr,
     block: tl.constexpr,
 ):
     # Flat row-slot tiles avoid padding a 65-slot row to 128 slots.
@@ -42,11 +44,11 @@ def _rows(
     flip = tl.load(flips + slot).to(tl.uint32)
     between = tl.load(interior + slot).to(tl.uint32)
     hop = tl.load(hopping + slot)
-    legal = (libdevice.popc((code & flip).to(tl.int32)) == 1) & (hop != 0)
-    parity = libdevice.popc((code & between).to(tl.int32)) & 1
-    both = libdevice.popc((code & (code >> 1) & 0x55555555).to(tl.int32))
+    legal = (popcount32((code & flip).to(tl.int32), NATIVE_POPC) == 1) & (hop != 0)
+    odd = parity((code & between).to(tl.int32), NATIVE_POPC)
+    both = popcount32((code & (code >> 1) & 0x55555555).to(tl.int32), NATIVE_POPC)
     diagonal = both.to(tl.float64) * tl.load(hopping + slots) + tl.load(hopping + slots + 1)
-    v = tl.where(slot == 0, diagonal, tl.where(legal, tl.where(parity == 0, hop, -hop), 0.0))
+    v = tl.where(slot == 0, diagonal, tl.where(legal, tl.where(odd == 0, hop, -hop), 0.0))
     ket = code ^ tl.where(legal, flip, 0)
     tl.store(values + idx, v, active)
     if dense:
@@ -61,4 +63,6 @@ def _rows(
 def launch(x, code, offsets, y, v, tables, n, sites, slots, dense):
     _pack[(triton.cdiv(n + 1, 32),)](x.contiguous(), code, offsets, n, sites, slots, not dense)
     block = 128
-    _rows[(triton.cdiv(n * slots, block),)](code, *tables, y, v, n, 2 * sites, slots, dense, block)
+    _rows[(triton.cdiv(n * slots, block),)](
+        code, *tables, y, v, n, 2 * sites, slots, dense, x.device.type != "musa", block
+    )

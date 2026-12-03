@@ -77,7 +77,7 @@ def fermion_moves(x, channel, draws):
     first = draws[0]
     second = draws[-1]
     sites = x.shape[1]
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         _moves[(triton.cdiv(len(x), 4),)](
             x,
             channel,

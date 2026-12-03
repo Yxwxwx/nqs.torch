@@ -1,10 +1,10 @@
-"""CUDA occupation-indexed Slater–Condon tiles and segmented compact output."""
+"""Packed occupation-indexed Slater–Condon tiles and segmented compact output."""
 
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
 
+from .._bits import parity as _word_parity
 from .._complex import load_parts, store_parts
 from .packed import _diagonal
 
@@ -58,14 +58,16 @@ def _below(i, word: tl.constexpr, wide: tl.constexpr):
 
 
 @triton.jit
-def _double_parity(state, high, i, j, a, b, WORD: tl.constexpr, WIDE: tl.constexpr):
+def _double_parity(
+    state, high, i, j, a, b, WORD: tl.constexpr, WIDE: tl.constexpr, POPC: tl.constexpr
+):
     pi, qi = _below(i, WORD, WIDE)
     pj, qj = _below(j, WORD, WIDE)
     pa, qa = _below(a, WORD, WIDE)
     pb, qb = _below(b, WORD, WIDE)
-    parity = libdevice.popc((state.to(WORD) & (pi ^ pj ^ pa ^ pb)).to(state.dtype))
+    parity = _word_parity((state.to(WORD) & (pi ^ pj ^ pa ^ pb)).to(state.dtype), POPC)
     if WIDE:
-        parity += libdevice.popc((high.to(WORD) & (qi ^ qj ^ qa ^ qb)).to(state.dtype))
+        parity += _word_parity((high.to(WORD) & (qi ^ qj ^ qa ^ qb)).to(state.dtype), POPC)
     return (parity + 1 + (i < a).to(tl.int32) + (i < b) + (j < a) + (j < b)) & 1
 
 
@@ -90,6 +92,7 @@ def _single(
     N: tl.constexpr,
     WRITE_KEYS: tl.constexpr,
     COMPLEX: tl.constexpr,
+    POPC: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.program_id(1) * B + tl.arange(0, B)
@@ -114,10 +117,10 @@ def _single(
     imag = hi + tl.sum(fi, axis=1) if COMPLEX else hi
     mi, qi = _below(i, WORD, wide)
     ma, qa = _below(a, WORD, wide)
-    parity = libdevice.popc((onv & (mi ^ ma)).to(state.dtype)) + (i < a).to(tl.int32)
+    parity = _word_parity((onv & (mi ^ ma)).to(state.dtype), POPC) + (i < a).to(tl.int32)
     if wide:
         high = tl.load(words + batch + row).to(WORD)
-        parity += libdevice.popc((high & (qi ^ qa)).to(state.dtype))
+        parity += _word_parity((high & (qi ^ qa)).to(state.dtype), POPC)
     idx = row * n_slots + slot
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(a, WORD)
@@ -144,6 +147,7 @@ def _double(
     WRITE_KEYS: tl.constexpr,
     FILTER_CHARGES: tl.constexpr,
     COMPLEX: tl.constexpr,
+    POPC: tl.constexpr,
 ):
     row = tl.program_id(0)
     slot = tl.program_id(1) * B + tl.arange(0, B)
@@ -172,7 +176,7 @@ def _double(
         high = tl.load(words + batch + row)
     # The pair lookup uses ascending pairs. Combine this conversion with
     # annihilating i,j and creating b,a, starting from this bra word.
-    parity = _double_parity(state, high, i, j, a, b, WORD, modes > 64)
+    parity = _double_parity(state, high, i, j, a, b, WORD, modes > 64, POPC)
     idx = row * n_slots + n_single + slot
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(j, WORD) ^ _bit(a, WORD) ^ _bit(b, WORD)
@@ -223,6 +227,7 @@ def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=
                 not values_only,
                 filter_charges,
                 values.is_complex(),
+                codes.device.type != "musa",
             )
     return diag, orb if values_only else packed, values
 
@@ -263,6 +268,7 @@ def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, bits, keys
             triton.next_power_of_2(na + nb),
             keys is not None,
             values.is_complex(),
+            codes.device.type != "musa",
         )
 
 

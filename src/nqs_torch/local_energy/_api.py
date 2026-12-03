@@ -15,6 +15,7 @@ from .._dispatch import (
     TRITON_DIRECT_LATTICE_MAX_BATCH,
     TRITON_PADDED_LATTICE_MIN_SITES,
     use_nvidia_triton,
+    use_shared_triton,
     use_triton_reduction,
     validate_execution,
 )
@@ -132,9 +133,9 @@ def _unique_state_rows(states, dims, execution):
         inverse[order] = heads.cumsum() - 1
         return states[torch.from_numpy(order[heads])], torch.from_numpy(inverse)
     if use_nvidia_triton(states.device, execution):
-        from .._kernels.triton.hamiltonian.packed import pack_cuda
+        from .._kernels.triton.hamiltonian.packed import pack_words
 
-        keys = [pack_cuda(part, bits) for part in words]
+        keys = [pack_words(part, bits) for part in words]
     else:
         keys = [
             (part << (bits * torch.arange(part.shape[1], device=states.device))).sum(1)
@@ -159,7 +160,7 @@ def _unique_word_indices(keys):
 
 def _distinct_packed_states(centers, neighbors, sites, bits, triton):
     if triton:
-        from .._kernels.native.cuda.local_energy.unique import try_unique_states
+        from .._kernels.native.unique import try_unique_states
 
         result = try_unique_states(centers, neighbors, sites, bits)
         if result is not None:
@@ -175,7 +176,7 @@ def _distinct_packed_codes(centers, neighbors, triton):
         unique, inverse = _unique_word_indices(codes.unbind(0))
         return codes[:, unique], inverse
     if triton:
-        from .._kernels.native.cuda.local_energy.unique import try_unique_codes
+        from .._kernels.native.unique import try_unique_codes
 
         packed = try_unique_codes(codes)
         if packed is not None:
@@ -184,7 +185,7 @@ def _distinct_packed_codes(centers, neighbors, triton):
 
 
 def _evaluate_packed(model, centers, keys, sites, bits, chunk_size, cache=None):
-    from .._kernels.triton.hamiltonian.packed import unpack_cuda
+    from .._kernels.triton.hamiltonian.packed import unpack_words
 
     codes, inverse = _distinct_packed_codes(centers, keys, True)
     # Amortize decoding launches across forwards without expanding every unique
@@ -192,7 +193,7 @@ def _evaluate_packed(model, centers, keys, sites, bits, chunk_size, cache=None):
     decode_chunk = max(1, (1 << 19) // (sites * chunk_size)) * chunk_size
 
     def decode_and_evaluate(batch):
-        states = unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits)
+        states = unpack_words(batch.mT if batch.ndim == 2 else batch, sites, bits)
         return _evaluate(model, states, chunk_size)
 
     inputs = codes.mT if codes.ndim == 2 else codes
@@ -394,7 +395,7 @@ def _tensor_estimate(
         builtin
         and method == "semistochastic"
         and n_draws
-        and use_nvidia_triton(x.device, execution)
+        and use_shared_triton(x.device, execution)
     ):
         logical = getattr(H._plan, "logical", None)
         if logical is not None and logical.slots and n_draws <= 4096:
@@ -631,12 +632,14 @@ def _local_energy(
 
     energies, statuses = [], []
     # Bound both the padded excitation workspace and each call to the model.
-    nvidia = use_nvidia_triton(x.device, execution)
+    triton = (use_shared_triton if H._definition is None else use_nvidia_triton)(
+        x.device, execution
+    )
     logical = None
     cpu_packed = x.device.type == "cpu" and x.shape[1] * getattr(H._plan, "bits", 2) <= 64
-    if execution == "auto" and (nvidia or cpu_packed):
+    if execution == "auto" and (triton or cpu_packed):
         logical = getattr(H._plan, "logical", None)
-    packed_molecule = logical is not None and logical.supports(x.device, nvidia)
+    packed_molecule = logical is not None and logical.supports(x.device, triton)
     if packed_molecule:
         capacity = slots = logical.slots
     else:
@@ -645,10 +648,10 @@ def _local_energy(
     row_chunk = min(chunk_size, max(1, (1 << 21) // max(1, slots)))
     stream_packed = (
         packed_molecule
-        and nvidia
+        and triton
         and (logical.bits * x.shape[1] > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
     )
-    use_fused = use_triton_reduction(nvidia, H.dtype, capacity, packed_molecule)
+    use_fused = use_triton_reduction(triton, H.dtype, capacity, packed_molecule)
     padded_molecule = packed_molecule and not stream_packed
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
@@ -686,7 +689,7 @@ def _local_energy(
                 elif packed is not None and rows.values.numel():
                     codes, _, bits = packed
                     states, inverse = _distinct_packed_states(
-                        codes, rows.states, x.shape[1], bits, nvidia
+                        codes, rows.states, x.shape[1], bits, triton
                     )
                 else:
                     states = torch.cat((batch, rows.states)) if rows.values.numel() else batch

@@ -56,12 +56,12 @@ class PackedExchangeRows:
 
     def packed(self, x, nvidia, *, padded=False):
         if nvidia:
-            from .._kernels.triton.hamiltonian.packed import exchange_rows, pack_cuda
+            from .._kernels.triton.hamiltonian.packed import exchange_rows, pack_words
 
             device = x.device
             if device not in self._devices:
                 self._devices[device] = tuple(torch.from_numpy(v).to(device) for v in self._tables)
-            words = pack_cuda(x, 1)
+            words = pack_words(x, 1)
             diagonal, keys, values = exchange_rows(words, self._devices[device])
             if padded:
                 return words, PaddedConnections(diagonal, keys.flatten(), values)

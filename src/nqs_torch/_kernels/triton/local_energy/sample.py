@@ -3,7 +3,7 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from .._complex import load_parts, store_parts
 
@@ -118,6 +118,8 @@ def _draw(
     D: tl.constexpr,
     GRID: tl.constexpr,
     COMPLEX: tl.constexpr,
+    TILE_STEPS: tl.constexpr,
+    SLOT_STEPS: tl.constexpr,
 ):
     row = tl.program_id(0)
     active = tl.load(tile_cdf + row * T + T - 1) != 0
@@ -126,7 +128,7 @@ def _draw(
     u = tl.load(levels + row * (2 * M) + d, use, 0)
     lo = tl.full((D,), 0, tl.int32)
     hi = tl.full((D,), T - 1, tl.int32)
-    for _ in tl.static_range((T - 1).bit_length()):
+    for _ in tl.static_range(TILE_STEPS):
         mid = (lo + hi) // 2
         below = tl.load(tile_cdf + row * T + mid, use, GRID) <= u
         lo = tl.where(below, mid + 1, lo)
@@ -138,7 +140,7 @@ def _draw(
     begin = tile * B
     lo = begin
     hi = tl.minimum(begin + B, S) - 1
-    for _ in tl.static_range(B.bit_length() - 1):
+    for _ in tl.static_range(SLOT_STEPS):
         mid = (lo + hi) // 2
         below = tl.load(cdf + row * S + mid, use, GRID) <= u
         lo = tl.where(below, mid + 1, lo)
@@ -207,5 +209,7 @@ def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=
         width,
         rng_steps,
         complex_values,
+        (tiles - 1).bit_length(),
+        block.bit_length() - 1,
     )
     return offsets, selected, out_v, out_m, max_row

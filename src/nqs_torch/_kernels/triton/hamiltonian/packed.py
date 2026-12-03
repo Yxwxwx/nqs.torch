@@ -1,4 +1,4 @@
-"""CUDA packing and word-based row generation using scheduler-local PyTorch streams."""
+"""Occupation packing and word-based row generation using scheduler-local PyTorch streams."""
 
 import torch
 import triton
@@ -30,7 +30,7 @@ def _pack(
     tl.store(codes + word * n_rows + rows, y, rows < n_rows)
 
 
-def pack_cuda(x, bits):
+def pack_words(x, bits):
     b, n = x.shape
     dtype = torch.int32 if n * bits <= 32 else torch.int64
     words = triton.cdiv(n * bits, 64)
@@ -74,7 +74,7 @@ def _unpack(
     )
 
 
-def unpack_cuda(codes, sites, bits):
+def unpack_words(codes, sites, bits):
     """Decode one or multiple unsigned occupation words held in signed storage."""
     size = codes.shape[-1]
     result = torch.empty((size, sites), dtype=torch.int64, device=codes.device)

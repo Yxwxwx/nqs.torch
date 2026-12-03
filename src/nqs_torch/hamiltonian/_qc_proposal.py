@@ -108,10 +108,10 @@ class MolecularProposal:
         )
 
     def sample_data(self, x):
-        from .._kernels.triton.hamiltonian.packed import pack_cuda
+        from .._kernels.triton.hamiltonian.packed import pack_words
         from .._kernels.triton.hamiltonian.qc_proposal import direct_candidates
 
-        codes = pack_cuda(x, self.bits)
+        codes = pack_words(x, self.bits)
         diagonal, orb, values = direct_candidates(
             codes,
             self._packed_tables,

@@ -5,7 +5,7 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 from .._complex import load_parts, store_parts
 from .qc_occupations import _bit, _double_parity, _flip_mask, fill_singles, occupied_rows
@@ -237,6 +237,7 @@ def _packed_targets(
     STEPS: tl.constexpr,
     LOG_GRID: tl.constexpr,
     B: tl.constexpr,
+    POPC: tl.constexpr,
 ):
     t = tl.program_id(0) * B + tl.arange(0, B)
     idx = tl.load(positions + t, t < count, -1)
@@ -261,7 +262,7 @@ def _packed_targets(
     high = tl.load(codes + batch + row, t < count, 0) if wide else low
     WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
     legal = two & _vacant(low, high, a, WORD, wide) & _vacant(low, high, b, WORD, wide)
-    sign = 1 - 2 * _double_parity(low, high, i, j, a, b, WORD, wide)
+    sign = 1 - 2 * _double_parity(low, high, i, j, a, b, WORD, wide, POPC)
     real, imag = load_parts(integral, double_slot, legal, COMPLEX)
     store_parts(values, t, real * sign, imag * sign, two, COMPLEX)
     prior = tl.load(multiplier + t, weak, 0)
@@ -364,5 +365,6 @@ def direct_targets(
         (max(tail, 1) - 1).bit_length(),
         math.log(rng_steps),
         128,
+        codes.device.type != "musa",
     )
     return keys

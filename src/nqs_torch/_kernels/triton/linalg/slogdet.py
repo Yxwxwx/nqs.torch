@@ -3,7 +3,7 @@
 import torch
 import triton
 import triton.language as tl
-from triton.language.extra.cuda import libdevice
+from triton.language.extra import libdevice
 
 
 @triton.jit
@@ -13,7 +13,17 @@ def _multiply(ar, ai, br, bi):
 
 @triton.jit
 def _polar(
-    source, lu, pivots, info, phase, logs, n: tl.constexpr, block: tl.constexpr, cx: tl.constexpr
+    source,
+    lu,
+    pivots,
+    info,
+    phase,
+    logs,
+    flags,
+    n: tl.constexpr,
+    block: tl.constexpr,
+    cx: tl.constexpr,
+    DEVICE_REPAIR: tl.constexpr,
 ):
     row = tl.program_id(0)
     k = tl.arange(0, block)
@@ -45,8 +55,12 @@ def _polar(
     # cuBLAS complex pivot scoring can underflow or overflow when squaring.
     # Its real reciprocal can overflow on a nonzero subnormal pivot as well.
     extreme = tl.max(tl.abs(logabs), 0) > 450 * 0.6931471805599453
-    if singular | extreme | (libdevice.isfinited(total) == 0):
-        _repair(row, source, lu, phase, logs, n, block, cx)
+    flagged = singular | extreme | (libdevice.isfinited(total) == 0)
+    if DEVICE_REPAIR:
+        if flagged:
+            _repair(row, source, lu, phase, logs, n, block, cx)
+    else:
+        tl.store(flags + row, flagged)
 
 
 @triton.jit
@@ -115,6 +129,8 @@ def slogdet(source, lu, pivots, info):
     logs = torch.empty_like(phase, dtype=lu.real.dtype)
     n = lu.shape[-1]
     complex_input = lu.is_complex()
+    in_kernel_repair = lu.device.type != "musa"
+    flags = logs if in_kernel_repair else torch.empty_like(logs, dtype=torch.bool)
     _polar[(logs.numel(),)](
         torch.view_as_real(source) if complex_input else source,
         torch.view_as_real(lu) if complex_input else lu,
@@ -122,9 +138,16 @@ def slogdet(source, lu, pivots, info):
         info,
         torch.view_as_real(phase) if complex_input else phase,
         logs,
+        flags,
         n,
         triton.next_power_of_2(n),
         complex_input,
+        in_kernel_repair,
         num_warps=1,
     )
+    if not in_kernel_repair:
+        # Triton-MUSA 3.2 aborts while lowering the conditional FP64 pivot loop.
+        from ...torch._musa_lu import repair_polar
+
+        repair_polar(source, flags, phase, logs)
     return torch.return_types.linalg_slogdet((phase, logs))

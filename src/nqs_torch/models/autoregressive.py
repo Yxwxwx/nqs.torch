@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._dispatch import use_shared_triton, validate_execution
 from nqs_torch._wavefunction import _require
 
 
@@ -44,9 +44,8 @@ class Autoregressive(nn.Module):
             self.space.axes
             and length >= 4
             and self.bos <= 32
-            and x.is_cuda
             and not torch._C._are_functorch_transforms_active()
-            and use_nvidia_triton(x.device, self.execution)
+            and use_shared_triton(x.device, self.execution)
         ):
             from nqs_torch._kernels.triton.hilbert.prefix import prefix_masks
 
