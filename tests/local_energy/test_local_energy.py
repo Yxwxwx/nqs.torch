@@ -537,3 +537,15 @@ def test_musa_native_operators_on_current_stream(gpu_device):
         lu, pivots, _ = ops.batched_lu(source)
         p, lower, upper = torch.lu_unpack(lu.cpu(), pivots.cpu())
         torch.testing.assert_close(p @ lower @ upper, host + 1, atol=1e-11, rtol=1e-11)
+        for dtype in (torch.float64, torch.complex128):
+            host = torch.eye(4, dtype=dtype).repeat(4, 1, 1)
+            host[0, 0, 0], host[1, 0, 0] = torch.nan, torch.inf
+            host[2, 0, 0], host[3, -1, -1] = -1.1e-310, 0
+            matrix = host.to(gpu_device)
+            _, _, info = ops.batched_lu(matrix)
+            assert info[:2].tolist() == [-1, -1]
+            sign, logs = slogdet(matrix)
+            torch.testing.assert_close(matrix.cpu(), host, atol=0, rtol=0, equal_nan=True)
+            assert sign.tolist() == [0, 0, -1, 0]
+            assert torch.isnan(logs[:2]).all() and logs[3].item() == -torch.inf
+            assert logs[2].item() == pytest.approx(np.log(1.1e-310), abs=1e-12)

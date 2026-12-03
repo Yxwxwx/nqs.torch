@@ -16,3 +16,5 @@ clang-tidy -p csrc csrc/cuda/linalg/cublas_lu.cu
 ```
 
 MUSA 的绑定、头文件和 `.mu` 实现在 `csrc/musa/<operator>/`。使用供应商的 PyTorch 扩展构建器和 mcc，在相同 PyTorch、SDK 和设备架构上加载生成的共享库。wheel 附带可选扩展源码。构建与双卡验证命令见[后端迁移与 MUSA 实机验证](musa.md)。
+
+MUSA 的批量 LU 在私有副本上工作。每个有限矩阵的 `info` 沿用 LAPACK 约定，正值是首个零主元的 1 基下标。含 NaN 或 Inf 的矩阵用 `info=-1` 标记，后续应忽略该行的 LU 因子。批内其余矩阵仍独立分解。局域能使用的 `slogdet` 在这种输入上返回零相位和 NaN 对数幅度。

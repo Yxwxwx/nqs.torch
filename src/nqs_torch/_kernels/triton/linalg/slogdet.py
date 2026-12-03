@@ -32,7 +32,8 @@ def _polar(
     re = tl.load(lu + offset, valid, other=1.0)
     pivot = tl.load(pivots + row * n + k, valid, other=0)
     swaps = tl.sum(((pivot != k + 1) & valid).to(tl.int32), 0)
-    singular = tl.load(info + row) > 0
+    status = tl.load(info + row)
+    singular = status > 0
     if cx:
         im = tl.load(lu + offset + 1, valid, other=0.0)
         # Normalize by component scale before squaring, including subnormal pivots.
@@ -60,7 +61,8 @@ def _polar(
         if flagged:
             _repair(row, source, lu, phase, logs, n, block, cx)
     else:
-        tl.store(flags + row, flagged)
+        # The MUSA adapter excludes nonfinite inputs from muBLAS and marks them -1.
+        tl.store(flags + row, flagged | (status < 0))
 
 
 @triton.jit
