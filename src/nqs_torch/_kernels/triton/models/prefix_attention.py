@@ -1,4 +1,4 @@
-"""FP64 single-token attention over KV pages shared by sibling prefixes."""
+"""Single-token attention over FP32 or FP64 KV pages shared by sibling prefixes."""
 
 import triton
 import triton.language as tl
@@ -64,7 +64,8 @@ def _attend(
     tl.store(dst, k, d < WIDTH)
     tl.store(dst + width, v, d < WIDTH)
     addr = tl.load(paths + row * length + t, t < length - 1, 0)
-    hist = addr.to(tl.pointer_type(tl.float64))[:, None] + layer_offset + head * WIDTH + d[None, :]
+    hist = addr.to(tl.pointer_type(page.dtype.element_ty))[:, None]
+    hist = hist + layer_offset + head * WIDTH + d[None, :]
     live = (t[:, None] < length - 1) & (d[None, :] < WIDTH)
     old_k = tl.load(hist, live, 0.0)
     old_v = tl.load(hist + width, live, 0.0)

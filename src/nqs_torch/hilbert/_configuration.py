@@ -1,5 +1,6 @@
 """Bounded enumeration, constrained random states, and multiword encoding."""
 
+from math import log
 from operator import index
 
 import torch
@@ -28,6 +29,8 @@ class ConstrainedProposal:
     def __init__(self, space):
         self.space = space
         self._tables = {}
+        self._unconstrained_dims = {}
+        self._uniform_log_probability = -sum(map(log, space.dims)) if not space.axes else None
 
     def _on(self, device):
         if device not in self._tables:
@@ -54,12 +57,19 @@ class ConstrainedProposal:
         if size < 0:
             raise ValueError("size must be nonnegative")
         device = generator.device
-        node = torch.zeros(size, device=device, dtype=torch.int64)
-        columns = []
-        log_probability = torch.zeros(size, device=device, dtype=torch.float64)
         uniforms = torch.rand(
             (len(self.space.dims), size), device=device, dtype=torch.float64, generator=generator
         )
+        if self._uniform_log_probability is not None:
+            dims = self._unconstrained_dims.get(device)
+            if dims is None:
+                dims = torch.tensor(self.space.dims, dtype=torch.float64, device=device)
+                self._unconstrained_dims[device] = dims
+            states = (uniforms.T * dims).to(torch.int64).contiguous()
+            return states, self.log_probability(states)
+        node = torch.zeros(size, device=device, dtype=torch.int64)
+        columns = []
+        log_probability = torch.zeros(size, device=device, dtype=torch.float64)
         for u, (transitions, choices, log_probs, counts) in zip(
             uniforms, self._on(device), strict=True
         ):
@@ -71,6 +81,8 @@ class ConstrainedProposal:
 
     def log_probability(self, x):
         """Compute proposal log probabilities for previously validated legal states."""
+        if self._uniform_log_probability is not None:
+            return x.new_full((len(x),), self._uniform_log_probability, dtype=torch.float64)
         node = torch.zeros(len(x), dtype=torch.int64, device=x.device)
         log_probability = torch.zeros(len(x), dtype=torch.float64, device=x.device)
         for site, (transitions, _, log_probs, _) in enumerate(self._on(x.device)):

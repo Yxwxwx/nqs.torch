@@ -41,6 +41,12 @@ class ProductWavefunction(nn.Module):
     def forward(self, x):
         return self._combine(wavefunction_values(f, x) for f in self.factors)
 
+    def precision_components(self):
+        """Resolve each factor's independent compute capability."""
+        if type(self) is ProductWavefunction and has_plain_forward(self):
+            return {f"factors.{i}": None for i in range(len(self.factors))}
+        return {}
+
     def prepare_neighbors(self, x, *, n_neighbors):
         if type(self) is not ProductWavefunction or not has_plain_forward(self):
             return None

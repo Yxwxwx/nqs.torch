@@ -29,6 +29,7 @@
 | 主题 | 文档 |
 | --- | --- |
 | 内置模型、spin-adapted NNBF 与自定义加速接口 | [波函数模型与扩展接口](models.md) |
+| 混合精度求值、derivative replay 与 reference 续算 | [波函数计算精度](precision.md) |
 | Autoregressive Transformer、对称性掩码与 counted-tree 抽样 | [Autoregressive 波函数](autoregressive.md) |
 | `quimb` tensor network、混合 TN + NN 与开边界 MPS 精确抽样 | [Tensor network 与混合波函数](tensor_network.md) |
 

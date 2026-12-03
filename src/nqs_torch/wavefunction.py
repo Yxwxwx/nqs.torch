@@ -131,6 +131,8 @@ def _sampling_signature(model, device):
     import torch
     from torch.nn.modules import module
 
+    from ._precision.runtime import precision_identity
+
     if (
         not getattr(model, "sample_log_reuse", False)
         or not isinstance(model, torch.nn.Module)
@@ -161,4 +163,5 @@ def _sampling_signature(model, device):
         ),
         torch.is_autocast_enabled(device.type),
         torch.get_autocast_dtype(device.type),
+        precision_identity(),
     )

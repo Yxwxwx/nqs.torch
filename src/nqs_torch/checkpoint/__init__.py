@@ -68,6 +68,8 @@ def _local_state(vmc, device):
             sampler_rng=state.sampler_rng.get_state(),
             estimator_rng=state.estimator_rng.get_state(),
         )
+        if hasattr(state, "precision_report"):
+            result["precision"] = state.precision_report()
     return result
 
 
@@ -228,26 +230,52 @@ def load_checkpoint(vmc, path, *, fingerprint):
                     "iteration": int(file.attrs["iteration"]),
                 }
                 local = _hdf5.read(file["ranks"][str(parallel.rank)])
-        if (device.type == "cuda") != ("device_rng" in local):
+        saved_precision = local.get("precision")
+        has_device_rng = "device_rng" in local
+        if saved_precision is None:
+            if (device.type == "cuda") != has_device_rng:
+                raise ValueError("checkpoint device type must match for restart")
+            changed_device = False
+        else:
+            stored_device = torch.device(saved_precision["device"])
+            if (stored_device.type == "cuda") != has_device_rng:
+                raise ValueError("checkpoint RNG does not match its saved device type")
+            changed_device = stored_device.type != device.type
+        prepare_precision = getattr(vmc.state, "_prepare_precision_resume", None)
+        precision = (
+            None
+            if prepare_precision is None
+            else prepare_precision(saved_precision, changed_device=changed_device)
+        )
+        if changed_device and precision is None:
             raise ValueError("checkpoint device type must match for restart")
     except Exception as exc:
         error = exc
     _check_collective(error, parallel, device)
+    if precision is not None:
+        vmc.state._check_precision_ranks(*precision[:2])
     vmc.state.model.load_state_dict(shared["model"])
     vmc.optimizer.load_state_dict(shared["optimizer"])
     vmc.iteration = shared["iteration"]
     torch.set_rng_state(local["cpu_rng"])
-    if device.type == "cuda":
+    if device.type == "cuda" and not changed_device:
         torch.cuda.set_rng_state(local["device_rng"], device)
     if hasattr(vmc.state, "sampler_rng"):
         state = vmc.state
-        state.sampler_rng.set_state(local["sampler_rng"])
-        state.estimator_rng.set_state(local["estimator_rng"])
-        chains = local["chains"]
+        if changed_device:
+            for rng in (state.sampler_rng, state.estimator_rng):
+                rng.manual_seed(rng.initial_seed())
+        else:
+            state.sampler_rng.set_state(local["sampler_rng"])
+            state.estimator_rng.set_state(local["estimator_rng"])
+        chains = None if precision is not None and precision[3] else local["chains"]
         if chains is not None:
             chains["configurations"] = chains["configurations"].to(device)
         state.sampler_state = None if chains is None else SamplerState(**chains)
-    vmc.state.reset()
+    if precision is None:
+        vmc.state.reset()
+    else:
+        vmc.state._resume_precision(*precision, changed_device=changed_device)
 
 
 def _generation_name(value):

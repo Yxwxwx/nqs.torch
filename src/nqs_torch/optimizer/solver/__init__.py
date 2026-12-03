@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import torch
 
+from nqs_torch._precision.failure import NumericalSolverError
+
 
 @dataclass(frozen=True)
 class SolveResult:
@@ -23,7 +25,7 @@ def positive_definite(matrix, rhs):
     """Solve a regularized FP64 real system using PyTorch Cholesky."""
     factor, info = torch.linalg.cholesky_ex(matrix)
     if info != 0:
-        raise RuntimeError(f"QGT factorization failed at pivot {info.item()}")
+        raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()}")
     return torch.cholesky_solve(rhs[:, None], factor)[:, 0]
 
 
@@ -42,7 +44,7 @@ def conjugate_gradient(apply, rhs, *, tolerance=1e-6, max_steps=100):
         value = apply(search)
         curvature = search.dot(value)
         if not torch.isfinite(curvature) or curvature <= 0:
-            raise RuntimeError("QGT is non-finite or not positive definite")
+            raise NumericalSolverError("QGT is non-finite or not positive definite")
         step = square / curvature
         x.add_(step * search)
         residual.sub_(step * value)
@@ -60,4 +62,6 @@ def conjugate_gradient(apply, rhs, *, tolerance=1e-6, max_steps=100):
     true = relative_residual(apply, x, rhs)
     if true <= tolerance:
         return SolveResult(x, true, max_steps)
-    raise RuntimeError(f"CG did not converge after {max_steps} iterations (residual {true:.3e})")
+    raise NumericalSolverError(
+        f"CG did not converge after {max_steps} iterations (residual {true:.3e})"
+    )

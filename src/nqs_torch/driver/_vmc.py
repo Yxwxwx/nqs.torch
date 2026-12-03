@@ -1,17 +1,24 @@
 """Variational energy minimization using a user-selected state and optimizer."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from operator import index
 from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
 
 import torch
 
+from nqs_torch._precision.failure import NumericalFailure, before_collective
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
 from nqs_torch.gradient._log_derivatives import unflatten
 from nqs_torch.stats import EnergyStats, energy_statistics
+
+
+class _InvalidUpdate(FloatingPointError, NumericalFailure):
+    pass
 
 
 @dataclass(frozen=True)
@@ -31,6 +38,7 @@ class VMCStep:
     solver_iterations: int | None = None
     sampling: dict | None = None
     peak_gpu_reserved_bytes: int | None = None
+    precision_fallback: dict | None = None
 
 
 class VMC:
@@ -72,6 +80,60 @@ class VMC:
         if not parameters:
             raise ValueError("VMC needs at least one trainable parameter")
         self.optimizer.zero_grad(set_to_none=True)
+        attempt_scope = getattr(self.state, "_precision_attempt", nullcontext)
+        fallback = getattr(self.state, "_retry_reference", None)
+        with attempt_scope():
+            try:
+                prepared = self._prepare_step(
+                    stage, parameters, parallel, device, diagnostics, timings
+                )
+            except NumericalFailure as exc:
+                if fallback is None or not fallback(exc, seconds=perf_counter() - start):
+                    raise
+                timings.clear()
+                prepared = self._prepare_step(
+                    stage, parameters, parallel, device, diagnostics, timings
+                )
+        energy, norm, direction, solver, statistics, acceptance_rate, sampling = prepared
+        for parameter, derivative in zip(parameters, direction, strict=True):
+            parameter.grad = derivative
+        stage("update", self.optimizer.step)
+        self.state.reset()
+        self.iteration += 1
+        seconds = perf_counter() - start
+        peak_gpu, peak_cpu, reserved = None, None, None
+        if diagnostics:
+            timed = torch.tensor([*timings.values(), seconds], device=device, dtype=torch.float64)
+            *times, seconds = parallel.max_(timed).tolist()
+            timings = dict(zip(timings, times, strict=True))
+            peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
+            if device.type == "cuda":
+                peak_gpu = torch.cuda.max_memory_allocated(device)
+                reserved = torch.cuda.max_memory_reserved(device)
+            peaks = torch.tensor(
+                [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
+            )
+            peak_cpu, _peak_gpu, _reserved = parallel.max_(peaks).tolist()
+            reserved = _reserved if device.type == "cuda" else None
+            peak_gpu = _peak_gpu if device.type == "cuda" else None
+        return VMCStep(
+            self.iteration,
+            energy.item(),
+            norm.item(),
+            seconds,
+            statistics,
+            acceptance_rate,
+            timings if diagnostics else None,
+            peak_cpu,
+            peak_gpu,
+            None if solver is None else solver.residual,
+            None if solver is None else solver.iterations,
+            sampling,
+            reserved,
+            getattr(self.state, "_precision_fallback", None),
+        )
+
+    def _prepare_step(self, stage, parameters, parallel, device, diagnostics, timings):
         statistics, acceptance_rate, solver = None, None, None
         sampling = None
         if hasattr(self.state, "estimate"):
@@ -105,9 +167,13 @@ class VMC:
             else:
                 energy, gradient = stage("gradient", self.state.expectation_gradient, estimate)
                 if self.preconditioner is not None:
+                    solve = self.preconditioner.direction
+                    execute = getattr(self.state, "_precision_call", None)
+                    if execute is not None:
+                        solve = partial(execute, "derivative", solve)
                     solver = stage(
                         "natural_gradient",
-                        self.preconditioner.direction,
+                        solve,
                         self.state.model,
                         estimate.for_derivatives,
                         gradient,
@@ -158,45 +224,19 @@ class VMC:
         else:
             energy, gradient = stage("rayleigh_gradient", self.state.expect_and_grad, self.H)
         norm = torch.stack([g.detach().norm() for g in gradient]).norm()
-        if not torch.isfinite(energy) or not torch.isfinite(norm):
-            raise FloatingPointError("VMC energy and gradient must be finite")
         direction = gradient if solver is None else unflatten(solver.direction, parameters)
-        for parameter, derivative in zip(parameters, direction, strict=True):
-            parameter.grad = derivative
-        stage("update", self.optimizer.step)
-        self.state.reset()
-        self.iteration += 1
-        seconds = perf_counter() - start
-        peak_gpu, peak_cpu, reserved = None, None, None
-        if diagnostics:
-            timed = torch.tensor([*timings.values(), seconds], device=device, dtype=torch.float64)
-            *times, seconds = parallel.max_(timed).tolist()
-            timings = dict(zip(timings, times, strict=True))
-            peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
-            if device.type == "cuda":
-                peak_gpu = torch.cuda.max_memory_allocated(device)
-                reserved = torch.cuda.max_memory_reserved(device)
-            peaks = torch.tensor(
-                [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
-            )
-            peak_cpu, _peak_gpu, _reserved = parallel.max_(peaks).tolist()
-            reserved = _reserved if device.type == "cuda" else None
-            peak_gpu = _peak_gpu if device.type == "cuda" else None
-        return VMCStep(
-            self.iteration,
-            energy.item(),
-            norm.item(),
-            seconds,
-            statistics,
-            acceptance_rate,
-            timings if diagnostics else None,
-            peak_cpu,
-            peak_gpu,
-            None if solver is None else solver.residual,
-            None if solver is None else solver.iterations,
-            sampling,
-            reserved,
-        )
+        mixed = getattr(self.state, "_precision_execution", None) is not None
+
+        def valid():
+            if (
+                not torch.isfinite(energy)
+                or not torch.isfinite(norm)
+                or (mixed and solver is not None and not torch.isfinite(solver.direction).all())
+            ):
+                raise _InvalidUpdate("VMC energy, gradient and direction must be finite")
+
+        before_collective(valid)
+        return energy, norm, direction, solver, statistics, acceptance_rate, sampling
 
     def run(self, n_steps, *, callback=None, log_every=1):
         """Run a fixed number of steps and observe the selected pre-update results."""

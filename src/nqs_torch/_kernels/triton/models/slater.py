@@ -24,7 +24,9 @@ def _add_gather(
     row = tl.load(occupied + batch * N + out // N % N, valid, 0)
     address = (out // (N * N) * M + row) * N + out % N
     valid_row = valid & (row < M)
-    value = tl.load(projected + batch * (D * M * N) + address, valid_row, float("nan"))
+    value = tl.load(projected + batch * (D * M * N) + address, valid_row, float("nan")).to(
+        slater.dtype.element_ty
+    )
     value += tl.load(base + address, valid_row, 0)
     tl.store(slater + batch * (D * N * N) + out, value, valid)
 
@@ -32,7 +34,7 @@ def _add_gather(
 def add_gather(projected, orbitals, occupied):
     """Read contiguous [B,D,M,N] projections and write [B,D,N,N] Slaters."""
     batch, determinants, modes, electrons = projected.shape
-    slater = projected.new_empty((batch, determinants, electrons, electrons))
+    slater = orbitals.new_empty((batch, determinants, electrons, electrons))
     tiles = triton.cdiv(determinants * electrons**2, 256)
     with torch.cuda.device(projected.device):
         _add_gather[(batch * tiles,)](

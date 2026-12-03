@@ -29,6 +29,7 @@ Each guide explains the physics and API contract first, then notes which runtime
 | Topic | Guide |
 | --- | --- |
 | Built-in ansätze, spin-adapted NNBF, and custom performance hooks | [Wavefunction models and extension points](models.md) |
+| Value precision, derivative replay, and reference restart | [Wavefunction compute precision](precision.md) |
 | Autoregressive Transformers, symmetry masking, and counted-tree sampling | [Autoregressive wavefunctions](autoregressive.md) |
 | `quimb` tensor networks, hybrid TN + NN, and exact MPS sampling | [Tensor-network and hybrid wavefunctions](tensor_network.md) |
 

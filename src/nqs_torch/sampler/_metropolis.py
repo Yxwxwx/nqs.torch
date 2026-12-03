@@ -6,6 +6,7 @@ from operator import index
 
 import torch
 
+from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
@@ -75,7 +76,7 @@ class MetropolisSampler:
             new = self.space.random_states(self.n_chains, generator=generator)
             x = torch.where(nodes[:, None], new, x)
             logs = torch.where(nodes, wavefunction_values(model, x), logs)
-        raise ValueError("could not initialize all Metropolis chains away from nodes")
+        raise NumericalValueError("could not initialize all Metropolis chains away from nodes")
 
     def _born_weights(self, logabs, invalid):
         temper = self.sampling_power < 2.0
@@ -83,7 +84,7 @@ class MetropolisSampler:
             local_peak = logabs.max() if len(logabs) else logabs.new_full((), -torch.inf)
             peak, invalid = self.parallel.max_(torch.stack((local_peak, invalid)))
         if invalid:
-            raise ValueError(
+            raise NumericalValueError(
                 "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
             )
         return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if temper else None
@@ -134,12 +135,28 @@ class MetropolisSampler:
         n_samples = index(n_samples)
         if n_samples < 0:
             raise ValueError("sample count must be nonnegative")
+        x, logs, invalid, before, new_state = before_collective(
+            self._draw, model, n_samples, generator, state
+        )
+        weights = self._born_weights(logs.real, invalid) if self.sampling_power < 2.0 else None
+        if not n_samples:
+            return SampleBatch(x, weights=weights), state
+        ids = torch.arange(n_samples, device=x.device)
+        samples = SampleBatch(
+            x,
+            weights=weights,
+            chain_ids=ids % self.n_chains,
+            time_ids=before + 1 + ids // self.n_chains,
+            log_psi=logs,
+        )
+        return samples, new_state
+
+    def _draw(self, model, n_samples, generator, state):
+        # Keep rank-local proposal evaluation ahead of tempered weight collectives.
         if not n_samples:
             x = torch.empty((0, len(self.space.dims)), device=generator.device, dtype=torch.int64)
-            if self.sampling_power == 2.0:
-                return SampleBatch(x), state
-            empty = x.new_empty(0, dtype=torch.float64)
-            return SampleBatch(x, weights=self._born_weights(empty, empty.new_zeros(()))), state
+            logs = x.new_empty(0, dtype=torch.float64)
+            return x, logs, x.new_zeros(()), 0, state
         if state is None:
             x, logs = self._initial(model, generator)
             sweep = 0
@@ -167,18 +184,18 @@ class MetropolisSampler:
                 states.append(x)
                 log_values.append(logs)
         logs = torch.cat(log_values)[:n_samples]
-        weights = self._born_weights(logs.real, invalid | (logs.real == -torch.inf).any())
+        invalid |= (logs.real == -torch.inf).any()
+        if self.sampling_power == 2 and invalid:
+            raise NumericalValueError(
+                "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
+            )
         before = sweep + discard
-        ids = torch.arange(n_samples, device=x.device)
-        samples = SampleBatch(
+        return (
             torch.cat(states)[:n_samples],
-            weights=weights,
-            chain_ids=ids % self.n_chains,
-            time_ids=before + 1 + ids // self.n_chains,
-            log_psi=logs,
-        )
-        return samples, SamplerState(
-            x, before + steps, int(count), steps * self.n_chains * self.sweep_size
+            logs,
+            invalid,
+            before,
+            SamplerState(x, before + steps, int(count), steps * self.n_chains * self.sweep_size),
         )
 
 

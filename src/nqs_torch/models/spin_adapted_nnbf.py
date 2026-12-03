@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from nqs_torch._dispatch import use_warp_slogdet_shape, validate_execution
+from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 
 from ._ops._determinant import tile_capacity
@@ -325,7 +326,7 @@ class SpinAdaptedNNBF(nn.Module):
             spatial = (
                 self._spin_weights.new_empty((len(batch), batch.shape[1], 0))
                 if self.backbone is None
-                else self.backbone((local & 1) + (local >> 1))
+                else precision_forward(self.backbone, (local & 1) + (local >> 1))
             )
             if (
                 not isinstance(spatial, torch.Tensor)
@@ -365,6 +366,12 @@ class SpinAdaptedNNBF(nn.Module):
                     )
                 )
         return result[0] if len(result) == 1 else torch.cat(result)
+
+    def precision_components(self):
+        """Keep the spin representation and Slater assembly in their original dtype."""
+        if type(self) is SpinAdaptedNNBF and self.backbone is not None:
+            return {"backbone": torch.float32}
+        return {}
 
     def forward(self, x):
         """Return [B] log amplitudes in the original electron Fock basis."""

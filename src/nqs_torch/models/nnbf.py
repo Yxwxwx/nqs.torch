@@ -6,7 +6,9 @@ import torch
 from torch import nn
 from torch.nn.modules import module as nn_module
 
-from nqs_torch._dispatch import use_triton_slater_gather
+from nqs_torch._backend import is_volta
+from nqs_torch._dispatch import use_triton_nnbf_occupations, use_triton_slater_gather
+from nqs_torch._precision.runtime import dense, dense_dtype, dense_parameter, uses_precision
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
@@ -78,14 +80,24 @@ class NNBF(nn.Module):
 
     def _slaters(self, x):
         # Restricted batches have an additional spin axis before the determinant axis.
-        occupied = self._occupations(x)
-        hidden = self.features(self._features_input(occupied))
-        angle = None if self.phase is None else self.phase(hidden).squeeze(-1)
+        mixed = uses_precision(self)
+        hidden, rows = self._features_and_rows(x, mixed)
+        if mixed:
+            layers = tuple(self.features)
+            for i in range(0, len(layers), 2):
+                following = layers[i + 2] if i + 2 < len(layers) else None
+                hidden = dense(layers[i], hidden, activation=layers[i + 1], next_layer=following)
+            angle = None if self.phase is None else dense(self.phase, hidden).squeeze(-1)
+        else:
+            hidden = self.features(hidden)
+            angle = None if self.phase is None else self.phase(hidden).squeeze(-1)
+        if mixed and angle is not None:
+            angle = angle.to(self.orbitals.dtype)
         if self.backflow is None:
             spin_axis = (2,) if self.spin_restricted else ()
             return self.orbitals[:, :0, :].expand(len(x), *spin_axis, -1, -1, -1), angle
-        projected = self.backflow(hidden).reshape(len(x), *self.orbitals.shape)
-        rows = self._occupied_rows(occupied)
+        projected = dense(self.backflow, hidden) if mixed else self.backflow(hidden)
+        projected = projected.reshape(len(x), *self.orbitals.shape)
         differentiable = torch.is_grad_enabled()
         if (
             not self.spin_restricted
@@ -95,11 +107,28 @@ class NNBF(nn.Module):
             from nqs_torch._kernels.triton.models.slater import add_gather
 
             return add_gather(projected, self.orbitals, rows[:, 0, :, 0]), angle
+        if mixed:
+            projected = projected.to(self.orbitals.dtype)
         # Inference can add the base orbitals in the projection's temporary buffer.
         slaters = self.orbitals + projected if differentiable else projected.add_(self.orbitals)
         if self.spin_restricted:
             slaters = slaters.unsqueeze(1).expand(-1, 2, -1, -1, -1)
         return slaters.gather(-2, rows), angle
+
+    def _features_and_rows(self, x, mixed):
+        if self.order and use_triton_nnbf_occupations(x, self.modes.numel()):
+            from nqs_torch._kernels.triton.models.occupations import encode
+
+            first = self.features[0] if len(self.features) else self.backflow
+            dtype = dense_dtype(first) if mixed else "reference"
+            if dtype == "reference":
+                dtype = self.orbitals.dtype
+            features, rows = encode(
+                x, self.modes.numel(), self.order, self.spin_resolved, self.spin_restricted, dtype
+            )
+            return features, self._expand_rows(rows)
+        occupied = self._occupations(x)
+        return self._features_input(occupied), self._occupied_rows(occupied)
 
     def _occupations(self, x):
         if self.spin_restricted:
@@ -114,6 +143,9 @@ class NNBF(nn.Module):
     def _occupied_rows(self, occupied):
         rows = torch.where(occupied != 0, self.modes, self.modes.numel())
         rows = rows.topk(self.order, dim=-1, largest=False).values
+        return self._expand_rows(rows)
+
+    def _expand_rows(self, rows):
         return rows[..., None, :, None].expand(
             *rows.shape[:-1], self.orbitals.shape[0], -1, self.order
         )
@@ -194,6 +226,13 @@ class NNBF(nn.Module):
         if not self._standard_derivatives():
             return None
         slaters, _ = self._slaters(x)
+        if is_volta(x.device):
+            from ._slater_adjoint import slater_differentials
+
+            columns = torch.arange(1, self.order + 1, device=x.device)
+            identity = torch.eye(self.order, device=x.device, dtype=slaters.dtype)
+            _, _, coeff, invalid = slater_differentials(self, slaters, columns, identity)
+            return coeff if bool(~invalid & torch.isfinite(coeff).all()) else None
         signs, logs = self._term_logs(*slogdet(slaters))
         inverse, info = torch.linalg.inv_ex(slaters)
         if bool((info != 0).any()):
@@ -227,6 +266,28 @@ class NNBF(nn.Module):
             )
         )
 
+    def precision_regions(self):
+        """Declare real affine boundaries while protecting Slater and phase assembly."""
+        if (
+            not self._standard_derivatives()
+            or len(self.features) % 2
+            or any(
+                type(layer) is not (nn.Linear if i % 2 == 0 else nn.GELU)
+                for i, layer in enumerate(self.features)
+            )
+            or (self.phase is not None and type(self.phase) is not nn.Linear)
+        ):
+            return None
+        regions = {
+            f"features.{i}": True
+            for i, layer in enumerate(self.features)
+            if type(layer) is nn.Linear
+        }
+        regions["backflow"] = torch.float32
+        if self.phase is not None:
+            regions["phase"] = False
+        return regions
+
     def ntk_factor_widths(self):
         """Feature widths for the exact Kronecker-row log-derivative blocks."""
         if not self._standard_derivatives() or not all(p.requires_grad for p in self.parameters()):
@@ -244,7 +305,9 @@ class NNBF(nn.Module):
         ):
             return None
         return tuple(
-            (weight.shape[1], weight.shape[0], len(biases))
+            (0, biases[0].numel(), len(biases))
+            if weight is None
+            else (weight.shape[1], weight.shape[0], len(biases))
             for weight, biases in self.ntk_parameter_blocks()
         )
 
@@ -252,17 +315,22 @@ class NNBF(nn.Module):
         """Map each factor block to its weight and any shared additive parameters."""
         heads = (self.backflow,) if self.phase is None else (self.backflow, self.phase)
         linears = (*heads, *reversed(self.features[::2]))
-        return tuple(
+        split_orbitals = dense_dtype(self.backflow) != "reference"
+        blocks = tuple(
             (
                 layer.weight,
                 tuple(
                     bias
-                    for bias in (layer.bias, self.orbitals if j == 0 else None)
+                    for bias in (
+                        layer.bias,
+                        self.orbitals if j == 0 and not split_orbitals else None,
+                    )
                     if bias is not None
                 ),
             )
             for j, layer in enumerate(linears)
         )
+        return (*blocks, (None, (self.orbitals,))) if split_orbitals else blocks
 
     def ntk_factor_components(self):
         """Complex logs have interleaved amplitude and phase rows in the real metric."""
@@ -271,42 +339,60 @@ class NNBF(nn.Module):
     @torch.no_grad()
     def ntk_factors(self, x, coefficients):
         """Each weight gradient is a row-wise outer product of activation and cotangent."""
-        occupied = self._occupations(x)
-        features = self._features_input(occupied)
+        mixed = uses_precision(self)
+        features, rows = self._features_and_rows(x, mixed)
         layers, activations = [], []
         for layer, gelu in zip(self.features[::2], self.features[1::2], strict=True):
-            before = layer(features)
+            before = dense(layer, features) if mixed else layer(features)
             layers.append((layer, before))
-            activations.append(features)
+            activations.append(features.to(before.dtype) if mixed else features)
             features = gelu(before)
 
-        # The base orbitals and the last affine bias have identical derivatives.
+        # The orbital differential is formed at determinant precision.
         spin_axis = (2,) if self.spin_restricted else ()
         delta = coefficients.new_zeros((len(x), *spin_axis, *self.orbitals.shape))
-        delta.scatter_(-2, self._occupied_rows(occupied), coefficients)
+        delta.scatter_(-2, rows, coefficients)
         if self.spin_restricted:
             # Alpha and beta Slaters depend on the same spatial orbital parameters.
             delta = delta.sum(1)
         delta = delta.flatten(1)
-        hidden_delta = delta @ self.backflow.weight
+        weight = (
+            dense_parameter(self.backflow, self.backflow.weight) if mixed else self.backflow.weight
+        )
+        projection_delta = delta.to(weight.dtype)
+        hidden_delta = (projection_delta @ weight).to(features.dtype)
+        backflow_features = features.to(weight.dtype)
+        orbital_factor = None
+        if dense_dtype(self.backflow) != "reference":
+            orbital_delta = (
+                delta
+                if self.phase is None
+                else torch.stack((delta, torch.zeros_like(delta)), dim=1)
+            )
+            orbital_factor = (features[:, :0], orbital_delta)
+        delta = projection_delta
         if self.phase is None:
-            factors = [(features, delta)]
+            factors = [(backflow_features, delta)]
             delta = hidden_delta
         else:
-            factors = [(features, torch.stack((delta, torch.zeros_like(delta)), dim=1))]
+            factors = [(backflow_features, torch.stack((delta, torch.zeros_like(delta)), dim=1))]
             phase_delta = delta.new_zeros((len(x), 2, 1))
             phase_delta[:, 1] = 1
-            factors.append((features, phase_delta))
-            delta = torch.stack((hidden_delta, self.phase.weight.expand_as(hidden_delta)), dim=1)
+            weight = dense_parameter(self.phase, self.phase.weight) if mixed else self.phase.weight
+            factors.append((features.to(weight.dtype), phase_delta))
+            delta = torch.stack(
+                (hidden_delta, weight.to(features.dtype).expand_as(hidden_delta)), dim=1
+            )
         for (layer, before), activation in zip(
             reversed(layers), reversed(activations), strict=True
         ):
-            gelu_slope = 0.5 * (1 + torch.erf(before * 0.7071067811865476))
-            gelu_slope += 0.3989422804014327 * before * (-0.5 * before.square()).exp()
-            delta = delta * (gelu_slope if self.phase is None else gelu_slope[:, None, :])
+            if self.phase is not None:
+                before = before[:, None, :].expand_as(delta)
+            delta = torch.ops.aten.gelu_backward(delta.to(before.dtype), before, approximate="none")
             factors.append((activation, delta))
-            delta = delta @ layer.weight
-        return factors
+            weight = dense_parameter(layer, layer.weight) if mixed else layer.weight
+            delta = delta @ weight
+        return factors if orbital_factor is None else [*factors, orbital_factor]
 
     def linearize_log_wavefunction(self, x, *, memory_budget_bytes):
         """Cache only the determinant differentials within the remaining budget."""

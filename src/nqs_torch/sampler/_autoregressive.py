@@ -7,7 +7,9 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_triton, use_triton_count_tree, validate_execution
-from nqs_torch._wavefunction import check_wavefunction_values
+from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._precision.runtime import uses_precision
+from nqs_torch._wavefunction import check_wavefunction_values, wavefunction_values
 from nqs_torch.wavefunction import (
     conditional_log_probs,
     finalize_autoregressive,
@@ -162,14 +164,27 @@ class AutoregressiveSampler:
             x = torch.empty((0, length), device=device, dtype=torch.int64)
             return SampleBatch(x, counts=x[:, 0] if self.method == "tree" else None), None
         finalize = finalize_autoregressive.resolve(model)
+        mixed = uses_precision(model)
+        compiled = None if mixed else self._compiled
 
         def finish(x, logp):
             value = None if finalize is None else finalize(x, log_probability=logp)
-            logs = check_wavefunction_values(model(x) if value is None else value, x)
+            logs = (
+                wavefunction_values(model, x)
+                if value is None
+                else check_wavefunction_values(value, x)
+            )
+            if mixed and not torch.isfinite(logs).all():
+                raise NumericalValueError("autoregressive sampling produced invalid log amplitudes")
+            # Full and incremental dense kernels can order the same FP32 sums differently.
+            atol, rtol = (2e-6, 2e-6) if mixed else (1e-11, 1e-10)
             if self.validate and (
-                not torch.allclose(2 * logs.real - log_z, logp, atol=1e-11, rtol=1e-10)
+                not torch.allclose(2 * logs.real - log_z, logp, atol=atol, rtol=rtol)
                 or (
-                    value is not None and not torch.allclose(logs, model(x), atol=1e-11, rtol=1e-10)
+                    value is not None
+                    and not torch.allclose(
+                        logs, wavefunction_values(model, x), atol=atol, rtol=rtol
+                    )
                 )
             ):
                 raise ValueError("conditional probabilities or phases disagree with model forward")
@@ -194,7 +209,7 @@ class AutoregressiveSampler:
                 )
                 - shared
             )
-            if self._compiled is not None and shared:
+            if compiled is not None and shared:
                 raise ValueError(
                     "compiled IID requires a tensor-only conditional without shared environments"
                 )
@@ -216,7 +231,10 @@ class AutoregressiveSampler:
                         )
                     log_z = norm
             with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
-                result = sample(condition, finish, n_samples, generator, session, budget)
+                args = (condition, finish, n_samples, generator, session, budget)
+                result = (
+                    sample(*args) if self.method == "tree" else sample(*args, compiled=compiled)
+                )
             if session is not None:
                 self.diagnostics.update(
                     cache_bytes=session.peak_bytes,
@@ -232,7 +250,7 @@ class AutoregressiveSampler:
             if session is not None:
                 session.close()
 
-    def _iid(self, condition, finish, n_samples, generator, session, budget):
+    def _iid(self, condition, finish, n_samples, generator, session, budget, *, compiled=None):
         length = len(self.space.dims)
         row_bytes = 8 * length + 16
         space_left = budget - n_samples * row_bytes
@@ -254,7 +272,7 @@ class AutoregressiveSampler:
         logs = None
         binary = self.execution == "auto" and all(d == 2 for d in self.space.dims)
         draw = None
-        if binary and self._compiled is None and use_nvidia_triton(x.device, self.execution):
+        if binary and compiled is None and use_nvidia_triton(x.device, self.execution):
             from nqs_torch._kernels.triton.sampler.binary import draw_binary as draw
 
         for start in range(0, n_samples, chunk):
@@ -268,8 +286,8 @@ class AutoregressiveSampler:
                 if binary
                 else None
             )
-            if self._compiled is not None:
-                result, logp = self._compiled(condition, uniforms)
+            if compiled is not None:
+                result, logp = compiled(condition, uniforms)
                 batch.copy_(result)
             else:
                 for site in range(length):

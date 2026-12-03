@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import torch
 
+from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors
 
@@ -19,7 +21,8 @@ def _derivatives(model, estimate, chunk_size):
 
 
 def _require_workspace(work, budget, device, parallel):
-    maximum = parallel.max_(torch.tensor(work, device=device, dtype=torch.int64)).item()
+    total = work + compute_operand_bytes()
+    maximum = parallel.max_(torch.tensor(total, device=device, dtype=torch.int64)).item()
     if maximum > budget:
         raise MemoryError(
             f"dense log derivatives and solve require about {maximum} bytes; limit {budget}"
@@ -39,7 +42,7 @@ class SR:
         _require_workspace(
             64 * b * p + 24 * p * p, self.memory_budget_bytes, derivatives.x.device, parallel
         )
-        qgt = QGT(derivatives.jacobian(), estimate.weights, parallel=parallel)
+        qgt = QGT(before_collective(derivatives.jacobian), estimate.weights, parallel=parallel)
         return qgt.solve(
             flatten(gradient),
             diag_shift=self.diag_shift,
@@ -72,7 +75,7 @@ class MinSR:
         column_shard = parallel.shard_columns(rows, counts)
         gram = parallel.sum_(column_shard @ column_shard.T)
         gram.diagonal().add_(shift)
-        coefficients = positive_definite(gram, epsilon)
+        coefficients = before_collective(positive_definite, gram, epsilon)
         offset = sum(counts[: parallel.rank])
         vector = parallel.sum_(rows.T @ coefficients[offset : offset + len(rows)])
         target = parallel.sum_(rows.T @ local_epsilon)
@@ -80,7 +83,7 @@ class MinSR:
         return SolveResult(vector, residual, 1), target
 
     def _factored(self, derivatives, estimate, gradient, parallel):
-        layout = log_derivative_factors(derivatives.model)
+        layout = before_collective(log_derivative_factors, derivatives.model)
         if parallel.group is None and layout is None:
             return None
         # Share a rank's refusal with the row counts already needed for the Gram.
@@ -126,7 +129,9 @@ class MinSR:
         width = parallel.partition(p)[1]
         work = 96 * b * p + 8 * n * width + 24 * n**2
         _require_workspace(work, self.memory_budget_bytes, derivatives.x.device, parallel)
-        return QGT(derivatives.jacobian(), estimate.weights, parallel=parallel), counts
+        return QGT(
+            before_collective(derivatives.jacobian), estimate.weights, parallel=parallel
+        ), counts
 
 
 @dataclass(frozen=True)
@@ -141,14 +146,15 @@ class MatrixFreeSR:
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
         shift = diagonal_shift(self.diag_shift)
         derivatives = _derivatives(model, estimate, chunk_size)
-        derivatives.prepare(self.linearization_budget_bytes)
+        budget = self.linearization_budget_bytes - compute_operand_bytes()
+        before_collective(derivatives.prepare, budget)
         weights = estimate.weights
 
         def matvec(vector):
-            projected = derivatives.jvp(vector)
+            projected = before_collective(derivatives.jvp, vector)
             mean = parallel.sum_((weights * projected).sum())
             target = weights * (projected - mean)
-            result = derivatives.adjoint(target)
+            result = before_collective(derivatives.adjoint, target)
             return parallel.sum_(flatten(result)) + shift * vector
 
         return conjugate_gradient(

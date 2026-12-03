@@ -1,8 +1,9 @@
 """PyTorch functional log derivatives on a frozen configuration batch."""
 
 import torch
-from torch.func import functional_call, jacrev, jvp, vmap
+from torch.func import jacrev, jvp, vmap
 
+from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.wavefunction import linearize_log_wavefunction
 
@@ -33,10 +34,22 @@ class LogDerivatives:
         self.names, self.parameters = map(tuple, zip(*named, strict=True))
         self.n_parameters = sum(p.numel() for p in self.parameters)
         self._products = {}
+        self._products_identity = None
+
+    def _cache_identity(self):
+        return (
+            precision_identity(),
+            self.x._version,
+            tuple((id(t), t._version) for t in (*self.model.parameters(), *self.model.buffers())),
+        )
+
+    def _check_products(self):
+        if self._products and self._products_identity != self._cache_identity():
+            self._products.clear()
 
     def _call(self, parameters, x):
         state = dict(zip(self.names, parameters, strict=True))
-        return wavefunction_values(lambda states: functional_call(self.model, state, (states,)), x)
+        return wavefunction_values(self.model, x, parameters=state)
 
     @torch.no_grad()
     def prepare(self, memory_budget_bytes):
@@ -45,6 +58,7 @@ class LogDerivatives:
         if prepare is None:
             return
         self._products.clear()
+        self._products_identity = self._cache_identity()
         for start in range(0, len(self.x), self.chunk_size):
             if memory_budget_bytes <= 0:
                 break
@@ -61,6 +75,9 @@ class LogDerivatives:
     def factors(self, layout, *, retain_products):
         """Collect row factors in batch order and retain requested derivative products."""
         components = layout.components
+        self._products.clear()
+        if retain_products:
+            self._products_identity = self._cache_identity()
         options = {"dtype": self.parameters[0].dtype, "device": self.x.device}
         blocks = [
             (
@@ -140,6 +157,7 @@ class LogDerivatives:
     @torch.enable_grad()
     def jvp(self, vector):
         """Apply the complex log derivative to a flat real parameter direction."""
+        self._check_products()
         direction = None
         output = torch.empty(len(self.x), device=self.x.device, dtype=torch.complex128)
         for start in range(0, len(self.x), self.chunk_size):
@@ -156,6 +174,7 @@ class LogDerivatives:
 
     def adjoint(self, target):
         """Apply the real adjoint using the same prepared representation as the JVP."""
+        self._check_products()
         parameters = trainable_parameters(self.model)
         if not self._products:
             return vjp(self.model, parameters, self.x, target, chunk_size=self.chunk_size)

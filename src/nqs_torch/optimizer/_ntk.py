@@ -4,6 +4,8 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch._dispatch import use_root_gram
+from nqs_torch._precision.failure import NumericalSolverError, before_collective
+from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
@@ -15,8 +17,11 @@ def _factor_project(blocks, vector):
     """Apply the realified Jacobian without recomputing a model forward."""
     projected = blocks[0][1].new_zeros(blocks[0][1].shape[:2])
     for activations, delta, weight, biases in blocks:
-        matrix = vector[weight].view(delta.shape[-1], activations.shape[-1])
-        tangent = activations @ matrix.T
+        if weight is None:
+            tangent = vector.new_zeros((len(delta), delta.shape[-1]))
+        else:
+            matrix = vector[weight].view(delta.shape[-1], activations.shape[-1])
+            tangent = activations @ matrix.T
         for bias in biases:
             tangent.add_(vector[bias])
         projected.add_((delta * tangent[:, None, :]).sum(dim=-1))
@@ -41,7 +46,7 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
     group = parallel.group
     if not use_root_gram(gram, group):
         parallel.sum_(gram)
-        return solve()
+        return before_collective(solve)
 
     root = dist.get_global_rank(group, 0)
     with torch.profiler.record_function("vmc::communication"):
@@ -56,10 +61,13 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
         except RuntimeError as exc:
             error = exc
             packet.zero_()
-            packet[-1] = 1
+            packet[-1] = 1 if isinstance(exc, NumericalSolverError) else 2
     with torch.profiler.record_function("vmc::communication"):
         dist.broadcast(packet, src=root, group=group)
-    if packet[-1].item():
+    status = packet[-1].item()
+    if status == 1:
+        raise NumericalSolverError("MinSR Gram factorization failed on group rank zero") from error
+    if status == 2:
         raise RuntimeError("MinSR Gram factorization failed on group rank zero") from error
     return packet[:-1]
 
@@ -92,7 +100,9 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
         + 8 * (n + max(counts) * parallel.size) * input_max
         + 16 * rows * parallel.partition(output_max)[1]
     )
-    factor_work = parallel.max_(torch.tensor(factor_work, device=x.device)).item()
+    factor_work = parallel.max_(
+        torch.tensor(factor_work + compute_operand_bytes(), device=x.device)
+    ).item()
     tile = max(n, 1)
     if 48 * rows**2 + factor_work > budget:
         if x.device.type != "cpu":
@@ -102,7 +112,9 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
         if 24 * rows**2 + 8 * tile * n * (1 + components**2) + factor_work > budget:
             return None
     with torch.profiler.record_function("vmc::log_derivative_factors"):
-        factors = derivatives.factors(layout, retain_products=parameter_layout is None)
+        factors = before_collective(
+            derivatives.factors, layout, retain_products=parameter_layout is None
+        )
     unavailable = parallel.sum_(torch.tensor(int(factors is None), device=x.device))
     if unavailable:
         return None
@@ -127,22 +139,28 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
         for activations, delta, bias_count in factors:
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.
-            across = (
-                parallel.gather_vector(
-                    activations.flatten(), tuple(count * width for count in counts)
+            across = None
+            if width:
+                across = (
+                    parallel.gather_vector(
+                        activations.flatten(), tuple(count * width for count in counts)
+                    )
+                    .view(n, width)
+                    .to(torch.float64)
                 )
-                .view(n, width)
-                .to(torch.float64)
-            )
             columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
             for first in range(0, n, tile):
                 last = min(first + tile, n)
-                activation_gram = across[first:last] @ across.T
-                activation_gram.add_(bias_count)
                 update = (columns[first * components : last * components] @ columns.T).view(
                     last - first, components, n, components
                 )
-                blocks[:, :, first:last].addcmul_(activation_gram, update.permute(1, 3, 0, 2))
+                update = update.permute(1, 3, 0, 2)
+                if across is None:
+                    blocks[:, :, first:last].add_(update, alpha=bias_count)
+                else:
+                    activation_gram = across[first:last] @ across.T
+                    activation_gram.add_(bias_count)
+                    blocks[:, :, first:last].addcmul_(activation_gram, update)
     coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
     coef = coef.view(n, components) * weights.sqrt()[:, None]
     coef.sub_(weights[:, None] * coef.sum(0))
@@ -150,15 +168,18 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
     local = coef[offset : offset + len(x)]
     if parameter_layout is None:
         target = torch.view_as_complex(local.contiguous()) if components == 2 else local[:, 0]
-        solution = parallel.sum_(flatten(derivatives.adjoint(target)))
+        solution = parallel.sum_(flatten(before_collective(derivatives.adjoint, target)))
 
         def metric(vector):
-            projection = derivatives.jvp(vector)
+            projection = before_collective(derivatives.jvp, vector)
             if components == 1:
                 projection = projection.real
             mean = parallel.sum_((estimate.weights * projection).sum())
             centered = estimate.weights * (projection - mean)
-            return parallel.sum_(flatten(derivatives.adjoint(centered))) + shift * vector
+            return (
+                parallel.sum_(flatten(before_collective(derivatives.adjoint, centered)))
+                + shift * vector
+            )
 
     else:
         layout = [
@@ -168,23 +189,28 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
             )
         ]
         n_parameters = derivatives.n_parameters
-        solution = parallel.sum_(_factor_adjoint(layout, local, n_parameters))
+        solution = parallel.sum_(before_collective(_factor_adjoint, layout, local, n_parameters))
         mass = estimate.weights[:, None]
 
         def metric(vector):
-            projection = _factor_project(layout, vector)
+            projection = before_collective(_factor_project, layout, vector)
             mean = parallel.sum_((mass * projection).sum(dim=0))
             target = mass * (projection - mean)
-            return parallel.sum_(_factor_adjoint(layout, target, n_parameters)) + shift * vector
+            return (
+                parallel.sum_(before_collective(_factor_adjoint, layout, target, n_parameters))
+                + shift * vector
+            )
 
     if gradient is None:
         with torch.profiler.record_function("vmc::force_from_factors"):
             target = 2 * mass * energy
-            force = parallel.sum_(_factor_adjoint(layout, target, n_parameters))
+            force = parallel.sum_(before_collective(_factor_adjoint, layout, target, n_parameters))
     else:
         force = flatten(gradient)
     residual = relative_residual(metric, solution, force)
     if not residual <= 1e-6:
-        raise RuntimeError(f"factored MinSR failed the primal residual check ({residual:.3e})")
+        raise NumericalSolverError(
+            f"factored MinSR failed the primal residual check ({residual:.3e})"
+        )
     result = SolveResult(solution, residual, 1)
     return (result, force) if gradient is None else result

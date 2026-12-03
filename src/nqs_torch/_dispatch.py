@@ -2,7 +2,7 @@
 
 import torch
 
-from ._backend import has_triton, is_nvidia
+from ._backend import has_triton, is_nvidia, is_volta
 
 TRITON_COMPACT_MAX_SLOTS = 4096
 TRITON_PADDED_LATTICE_MIN_SITES = 10
@@ -18,6 +18,15 @@ def use_nvidia_triton(device, execution="auto"):
     """The existing Triton launchers have been validated on NVIDIA only."""
     validate_execution(execution)
     return execution == "auto" and is_nvidia(device) and has_triton()
+
+
+def use_wavefunction_compute(device, dtype):
+    """Admit explicit CPU FP32 and the candidate Volta dense implementations."""
+    return (
+        dtype == "reference"
+        or (device.type == "cpu" and dtype == torch.float32)
+        or is_volta(device)
+    )
 
 
 def use_nvidia_csr(device, execution):
@@ -70,14 +79,32 @@ def use_triton_fermion_moves(x, bits, ms2):
 def use_triton_slater_gather(projected, orbitals):
     """Use the measured Volta range for large FP64 inference projections."""
     return (
-        projected.shape[0] >= 512
-        and projected.shape[-1] >= 28
-        and projected.numel() >= 5 << 19
-        and projected.dtype == orbitals.dtype == torch.float64
+        orbitals.dtype == torch.float64
+        and (
+            (projected.dtype == torch.float32 and projected.shape[0] >= 128)
+            or (
+                projected.dtype == torch.float64
+                and projected.shape[0] >= 512
+                and projected.shape[-1] >= 28
+                and projected.numel() >= 5 << 19
+            )
+        )
         and projected.is_contiguous()
         and orbitals.is_contiguous()
         and use_nvidia_triton(projected.device)
         and torch.cuda.get_device_capability(projected.device) == (7, 0)
+    )
+
+
+def use_triton_nnbf_occupations(x, width):
+    """Use warp scans for narrow ordered occupations in eager Volta code."""
+    return (
+        x.dtype == torch.int64
+        and 0 < width <= 128
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and use_nvidia_triton(x.device)
+        and is_volta(x.device)
     )
 
 

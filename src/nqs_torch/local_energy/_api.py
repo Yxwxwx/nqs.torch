@@ -16,6 +16,7 @@ from .._dispatch import (
     use_triton_reduction,
     validate_execution,
 )
+from .._precision.failure import NumericalValueError
 from .._wavefunction import check_wavefunction_values, wavefunction_values
 from ..hamiltonian import Connections, Hamiltonian, _row_query, _uses_compiled_rows, _with_execution
 from ..hamiltonian._packed import pack_cpu, unpack
@@ -312,9 +313,9 @@ def _checked_results(energies, statuses):
     codes = statuses[0] if len(statuses) == 1 else torch.cat(statuses)
     status = int(codes.max().item())
     if status == 2:
-        raise ValueError("model returned invalid logψ (NaN, +inf or nonfinite phase)")
+        raise NumericalValueError("model returned invalid logψ (NaN, +inf or nonfinite phase)")
     if status == 1:
-        raise ValueError(
+        raise NumericalValueError(
             f"local energy is undefined at zero-amplitude rows "
             f"{(codes == 1).nonzero().flatten().tolist()}"
         )

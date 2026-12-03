@@ -2,6 +2,7 @@
 
 import torch
 
+from nqs_torch._precision.failure import before_collective
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
@@ -40,7 +41,9 @@ def energy_gradient(
 ):
     """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
     params = trainable_parameters(model)
-    gradient = vjp(model, params, x, 2 * weights * centered_energy, chunk_size=chunk_size)
+    gradient = before_collective(
+        vjp, model, params, x, 2 * weights * centered_energy, chunk_size=chunk_size
+    )
     for component in gradient:
         parallel.sum_(component)
     return gradient

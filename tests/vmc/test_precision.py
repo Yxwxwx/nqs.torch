@@ -1,0 +1,303 @@
+"""Value and derivative precision at the ordinary wavefunction boundary."""
+
+from copy import deepcopy
+from math import log
+
+import h5py
+import numpy as np
+import pytest
+import torch
+from torch import nn
+
+from nqs_torch import HamiltonianDriver
+from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._precision.runtime import uses_precision
+from nqs_torch._wavefunction import wavefunction_values
+from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+from nqs_torch.driver import VMC
+from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+from nqs_torch.hilbert import Q, Space
+from nqs_torch.models import NNBF, Transformer
+from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
+from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler
+from nqs_torch.vqs import MCState
+from nqs_torch.wavefunction import log_derivative_factors
+
+
+def fp32_policy():
+    return PrecisionPolicy.mixed(forward_dtype=torch.float32, on_unsupported="error")
+
+
+class External(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.Sequential(
+            nn.Linear(3, 3, dtype=torch.float64),
+            nn.GELU(),
+            nn.Linear(3, 3, dtype=torch.float64),
+            nn.Tanh(),
+            nn.Linear(3, 1, dtype=torch.float64),
+        )
+        self.layers[2].weight = self.layers[0].weight
+        self.layers[0].bias.requires_grad_(False)
+
+    def forward(self, x):
+        return self.layers(2 * x.to(torch.float64) - 1).squeeze(-1)
+
+
+def test_policy_rules_fallback_and_serialization():
+    model = External()
+    x = torch.tensor([[0, 1, 0]])
+    policy = fp32_policy().with_module("layers.4", forward_dtype="reference")
+    assert PrecisionPolicy.from_dict(policy.to_dict()) == policy
+    torch.testing.assert_close(evaluate(model, x, precision="mixed"), model(x))
+    with pytest.raises(ValueError, match="unknown precision module path"):
+        evaluate(model, x, precision=policy.with_module("missing", forward_dtype="reference"))
+    with pytest.raises(ValueError, match="conflicting precision for tied parameter"):
+        evaluate(model, x, precision=policy.with_module("layers.2", forward_dtype="reference"))
+    with pytest.raises(ValueError, match="derivative_dtype"):
+        PrecisionPolicy.mixed(derivative_dtype=torch.float16)
+
+
+def test_external_network_master_identity_and_functional_replay():
+    torch.manual_seed(10)
+    model = External()
+    params = tuple(model.parameters())
+    original = deepcopy(model.state_dict())
+    x = torch.tensor([[0, 1, 0], [1, 0, 1], [0, 0, 1]])
+    expected = deepcopy(model).float().layers((2 * x - 1).float()).squeeze(-1).double()
+    policy = fp32_policy()
+    with precision_scope(model, policy, role="derivative") as report:
+        assert report["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
+        torch.testing.assert_close(wavefunction_values(model, x), expected)
+        derivatives = LogDerivatives(model, x, chunk_size=3)
+        jacobian = derivatives.jacobian()
+        vector = torch.linspace(-1, 1, derivatives.n_parameters, dtype=torch.float64)
+        torch.testing.assert_close(
+            derivatives.jvp(vector), jacobian @ vector.to(jacobian.dtype), atol=1e-7, rtol=1e-6
+        )
+        u = torch.tensor([1.0, -0.2, 0.4], dtype=torch.float64)
+        torch.testing.assert_close(
+            flatten(derivatives.adjoint(u)),
+            (jacobian.mH @ u.to(jacobian.dtype)).real,
+            atol=1e-7,
+            rtol=1e-6,
+        )
+    with torch.no_grad(), precision_scope(model, policy):
+        before = wavefunction_values(model, x)
+        model.layers[-1].bias.add_(1)
+        torch.testing.assert_close(wavefunction_values(model, x), before + 1, atol=1e-7, rtol=1e-6)
+        model.load_state_dict(original)
+        torch.testing.assert_close(wavefunction_values(model, x), before)
+    assert tuple(model.parameters()) == params
+    assert model.layers[0].weight is model.layers[2].weight
+    assert all(p.dtype == torch.float64 for p in params)
+
+
+def test_complex_nnbf_replay_keeps_slater_precision_and_factored_adjoint():
+    torch.manual_seed(13)
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
+    model = NNBF(space, hidden_sizes=(7, 5), complex_phase=True)
+    x = space.index.unrank(torch.arange(6))
+    u = torch.randn(len(x), dtype=torch.complex128)
+    policy = fp32_policy().with_module(
+        "phase", forward_dtype="reference", derivative_dtype="reference"
+    )
+    with precision_scope(model, policy, role="derivative") as report:
+        assert report["effective"]["phase"] == ["reference", "reference"]
+        slaters, angle = model._slaters(x)
+        assert slaters.dtype == angle.dtype == torch.float64
+        log = model(x)
+        assert log.dtype == torch.complex128
+        expected = flatten(
+            torch.autograd.grad((log * u.conj()).real.sum(), tuple(model.parameters()))
+        )
+        layout = log_derivative_factors(model)
+        factors, products = layout.evaluate(x, retain_products=True)
+        offsets = _parameter_layout(model.parameters(), layout.parameters, layout.widths)
+        assert offsets[-1][0] is None
+        blocks = [(a, d, w, b) for (a, d), (w, b) in zip(factors, offsets, strict=True)]
+        found = _factor_adjoint(blocks, torch.view_as_real(u), len(expected))
+        torch.testing.assert_close(found, expected, atol=3e-7, rtol=3e-6)
+        torch.testing.assert_close(products.vjp(u), expected, atol=3e-7, rtol=3e-6)
+    torch.testing.assert_close(evaluate(model, x, precision=policy), model(x), atol=2e-6, rtol=1e-6)
+
+
+def test_transformer_sampling_and_evaluation_share_mixed_values():
+    torch.manual_seed(31)
+    groups = ("U1",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 5, sector={0: 2})
+    model = Transformer(
+        space, d_model=8, n_heads=2, n_layers=1, dim_feedforward=16, neighbor_cache_bytes=1 << 20
+    )
+    rows = space.index.unrank(torch.arange(10))
+    policy = fp32_policy()
+    logs = evaluate(model, rows, precision=policy)
+    assert logs.dtype == torch.complex128
+    reference_derivative = PrecisionPolicy.mixed(
+        forward_dtype=torch.float32, derivative_dtype="reference"
+    )
+    torch.testing.assert_close(
+        evaluate(model, rows, precision=reference_derivative, role="derivative"),
+        model(rows),
+        atol=0,
+        rtol=0,
+    )
+    torch.testing.assert_close((2 * logs.real).exp().sum(), torch.ones((), dtype=torch.float64))
+    with precision_scope(model, policy):
+        plan = model.prepare_neighbors(rows[:1], n_neighbors=9)
+        neighbors = plan.evaluate(torch.zeros(9, dtype=torch.int64), rows[1:])
+        torch.testing.assert_close(neighbors, logs[1:], atol=2e-6, rtol=2e-6)
+    for method in ("tree", "iid"):
+        sampler = AutoregressiveSampler(space, method=method, cache="shared_prefix", validate=True)
+        state = MCState(model, sampler, n_samples=256, precision=policy)
+        samples = state.sample()
+        expected = evaluate(model, samples.configurations, precision=policy)
+        torch.testing.assert_close(samples.log_psi, expected, atol=2e-6, rtol=2e-6)
+        assert space.contains(samples.configurations).all()
+
+
+def test_unconstrained_proposal_preserves_uniform_draw_order_and_log_probability():
+    dims = (3, 1, 5, 2)
+    space = Space([tuple(Q() for _ in range(d)) for d in dims])
+    generator = torch.Generator().manual_seed(70)
+    oracle = generator.clone_state()
+    x, logp = space.constrained_proposal.sample(29, generator=generator)
+    uniforms = torch.rand((len(dims), len(x)), generator=oracle, dtype=torch.float64)
+    expect = torch.stack([(dim * u).long() for u, dim in zip(uniforms, dims, strict=True)], dim=1)
+    assert torch.equal(x, expect) and torch.equal(generator.get_state(), oracle.get_state())
+    torch.testing.assert_close(logp, x.new_full((len(x),), -log(30), dtype=torch.float64))
+    assert torch.equal(space.constrained_proposal.log_probability(x), logp)
+
+
+def _vmc(precision=None, *, estimator=None, parallel=None, device="cpu"):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups()
+    driver.initialize_system(3)
+    operators = {"": np.eye(2), "X": np.array([[0, 1], [1, 0]])}
+    driver.ghamil = driver.get_custom_hamiltonian([[(driver.Q(), 2)]] * 3, [operators] * 3)
+    h = driver.get_hamiltonian(driver.expr_builder().add_term("X", [0, 1, 2], -0.2).finalize())
+    model = External().to(device)
+    kwargs = {} if parallel is None else {"parallel": parallel}
+    sampler = MetropolisSampler(h.space, n_chains=4, n_discard=3, sampling_power=1.7, **kwargs)
+    state = MCState(model, sampler, n_samples=24, precision=precision, **kwargs)
+    return VMC(
+        h, state=state, optimizer=torch.optim.SGD(model.parameters(), lr=0.03), estimator=estimator
+    )
+
+
+def test_failed_mixed_step_resamples_and_commits_once():
+    class SometimesInvalid(LocalEnergyEstimator):
+        def __call__(self, h, model, x, *, generator=None):
+            if uses_precision(model):
+                raise NumericalValueError("injected mixed energy failure")
+            return super().__call__(h, model, x, generator=generator)
+
+    vmc = _vmc(fp32_policy(), estimator=SometimesInvalid())
+    vmc.state.sample()
+    sweep = vmc.state.sampler_state.sweeps
+    original = vmc.state.sampler_rng.get_state()
+    calls = []
+    vmc.optimizer.register_step_post_hook(lambda *_: calls.append(1))
+    result = vmc.step(diagnostics=False)
+    assert result.iteration == 1 and calls == [1]
+    assert result.precision_fallback["retries"] == 1
+    assert vmc.state.precision_report()["effective"] == {}
+    assert vmc.state.sampler_state.sweeps == sweep
+    assert not torch.equal(original, vmc.state.sampler_rng.get_state())
+    vmc.step(diagnostics=False)
+    assert vmc.state.sampler_state.sweeps > sweep and calls == [1, 1]
+
+
+def test_hdf5_policy_continuation_override_and_legacy_metadata(tmp_path):
+    original = _vmc(fp32_policy())
+    original.step(diagnostics=False)
+    path = tmp_path / "state.chk"
+    save_checkpoint(original, path, fingerprint="precision")
+    restored = _vmc()
+    load_checkpoint(restored, path, fingerprint="precision")
+    assert restored.state.precision == original.state.precision
+    assert restored.state.precision_report()["resume"]["changed_policy"] is False
+    assert restored.state.sampler_state.sweeps == original.state.sampler_state.sweeps
+    torch.testing.assert_close(
+        restored.state.sample().configurations, original.state.sample().configurations
+    )
+    override = _vmc("reference")
+    load_checkpoint(override, path, fingerprint="precision")
+    assert override.state.precision_report()["resume"]["changed_policy"] is True
+    assert override.state.sampler_state is None
+    with h5py.File(path, "a") as file:
+        del file["ranks/0/precision"]
+    legacy = _vmc()
+    load_checkpoint(legacy, path, fingerprint="precision")
+    assert legacy.state.precision_report()["requested"]["forward_dtype"] == "reference"
+    assert legacy.state.sampler_state is not None
+
+
+@pytest.mark.distributed
+def test_rank_local_replay_failure_retries_before_reduction(distributed_device, monkeypatch):
+    import torch.distributed as dist
+
+    from nqs_torch import gradient
+    from nqs_torch.distributed import SampleParallel
+
+    parallel = SampleParallel(dist.group.WORLD)
+    if parallel.size != 4:
+        pytest.skip("run with four workers")
+    torch.manual_seed(81)
+    vmc = _vmc(fp32_policy(), parallel=parallel, device=distributed_device)
+    with pytest.raises(ValueError, match="same requested and effective precision"):
+        vmc.state.set_precision("reference" if parallel.rank == 0 else fp32_policy())
+    original = gradient.vjp
+
+    def injected(model, *args, **kwargs):
+        if parallel.rank == 0 and uses_precision(model):
+            raise NumericalValueError("rank zero failed derivative replay")
+        return original(model, *args, **kwargs)
+
+    monkeypatch.setattr(gradient, "vjp", injected)
+    results = vmc.step(diagnostics=False)
+    assert results.iteration == 1 and results.precision_fallback["retries"] == 1
+    values = flatten(tuple(vmc.state.model.parameters())).detach().clone()
+    expected = values.clone()
+    dist.broadcast(expected, src=0)
+    torch.testing.assert_close(values, expected, atol=0, rtol=0)
+
+
+@pytest.mark.gpu
+def test_volta_fp16_value_fp32_replay_keep_master_parameters():
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("Volta mixed precision")
+    torch.manual_seed(46)
+    model = External().cuda()
+    x = torch.randint(2, (257, 3), device="cuda")
+    master = tuple(model.parameters())
+    with torch.no_grad(), precision_scope(model, "mixed") as protected:
+        assert protected["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
+    policy = PrecisionPolicy.mixed()
+    for path in ("layers.0", "layers.2"):
+        policy = policy.with_module(path, forward_dtype=torch.float16)
+    matmul = torch.backends.cuda.matmul
+    previous = (matmul.allow_fp16_reduced_precision_reduction, matmul.allow_fp16_accumulation)
+    with torch.no_grad(), precision_scope(model, policy) as report:
+        assert report["effective"]["layers.0"] == ["torch.float16", "torch.float32"]
+        assert (
+            not matmul.allow_fp16_reduced_precision_reduction and not matmul.allow_fp16_accumulation
+        )
+        mixed = wavefunction_values(model, x)
+        chunked = torch.cat([wavefunction_values(model, chunk) for chunk in x.split(17)])
+    assert previous == (
+        matmul.allow_fp16_reduced_precision_reduction,
+        matmul.allow_fp16_accumulation,
+    )
+    torch.testing.assert_close(chunked, mixed, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(mixed, model(x), atol=2e-4, rtol=2e-3)
+    trainable = [p for p in master if p.requires_grad]
+    with precision_scope(model, "mixed", role="derivative"):
+        found = torch.autograd.grad(wavefunction_values(model, x).sum(), trainable)
+    expected = torch.autograd.grad(model(x).sum(), trainable)
+    torch.testing.assert_close(found, expected, atol=2e-5, rtol=5e-6)
+    assert tuple(model.parameters()) == master

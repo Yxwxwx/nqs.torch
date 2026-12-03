@@ -5,18 +5,31 @@ from torch import nn
 from torch.nn import functional as F
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import _require
 
 
-def _normalized(logits, allowed):
+def _normalized(logits, allowed, *, sampling=False):
     if not logits.is_floating_point() or logits.is_complex():
         raise TypeError("conditional logits must be real floating point")
     logits = logits.to(torch.float64)
     masked = logits.masked_fill(~allowed, -torch.inf)
-    _require(
-        torch.isfinite(masked.amax(-1)).all() & ~(torch.isnan(logits) | logits.isposinf()).any(),
-        "invalid logits or no positive-probability legal successor",
-    )
+    valid = torch.isfinite(masked.amax(-1)).all() & ~(torch.isnan(logits) | logits.isposinf()).any()
+    error = "invalid logits or no positive-probability legal successor"
+    if (
+        not torch.compiler.is_compiling()
+        and precision_identity() is not None
+        and not torch._C._are_functorch_transforms_active()
+    ):
+        if sampling:
+            if not valid:
+                raise NumericalValueError(error)
+        else:
+            # Center/neighbor evaluation checks invalid logs at the row boundary.
+            masked = torch.where(valid, masked, torch.nan)
+    else:
+        _require(valid, error)
     return F.log_softmax(masked, dim=-1)
 
 
@@ -86,7 +99,7 @@ class Autoregressive(nn.Module):
             raise ValueError("prefix width must equal the requested site")
         allowed = self._masks(prefix, last=True)
         logits = self._logits(self._tokens(prefix))[:, -1, : self.space.dims[site]]
-        return _normalized(logits, allowed)
+        return _normalized(logits, allowed, sampling=True)
 
     def finalize_autoregressive(self, x, *, log_probability):
         logabs = log_probability * 0.5

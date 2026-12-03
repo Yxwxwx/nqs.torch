@@ -8,6 +8,14 @@ import torch
 from torch import nn
 
 from nqs_torch._dispatch import prefix_projection_rows, use_triton_prefix_attention
+from nqs_torch._precision.runtime import (
+    compute_parameter,
+    dense,
+    dense_dtype,
+    dense_parameter,
+    precision_identity,
+    uses_precision,
+)
 from nqs_torch.wavefunction import PreparedNeighbors
 
 from .autoregressive import Autoregressive, _normalized
@@ -27,9 +35,21 @@ class _Block(nn.Module):
             nn.Linear(hidden, width, **factory),
         )
 
-    def forward(self, x, history=None, mask=None, *, prefix_attention=None, layer=0, project=None):
+    def forward(
+        self,
+        x,
+        history=None,
+        mask=None,
+        *,
+        prefix_attention=None,
+        layer=0,
+        project=None,
+        mixed=False,
+    ):
         b, t, w = x.shape
         qkv = self.qkv(self.norm(x)) if project is None else project(x, self.norm, self.qkv)
+        if mixed:
+            qkv = qkv.to(x.dtype)
         qkv = qkv.reshape(b, t, 3, self.heads, w // self.heads)
         if prefix_attention is None:
             q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
@@ -37,7 +57,7 @@ class _Block(nn.Module):
                 k = torch.cat((history[0], k), dim=2)
                 v = torch.cat((history[1], v), dim=2)
             if (
-                x.device.type == "cpu"
+                (x.device.type == "cpu" or mixed)
                 and not torch.is_grad_enabled()
                 and not torch._C._are_functorch_transforms_active()
             ):
@@ -57,13 +77,22 @@ class _Block(nn.Module):
             history = (k, v)
         else:
             attended = prefix_attention(qkv, layer)
-        x = x + self.output(attended.transpose(1, 2).reshape(b, t, w))
-        mlp = (
-            self.mlp(x)
-            if project is None
-            else self.mlp[3](project(x, self.mlp[0], self.mlp[1], gelu=True))
-        )
-        return x + mlp, history
+        attended = attended.transpose(1, 2).reshape(b, t, w)
+        if project is _mixed_decode_projection:
+            x = project(attended, None, self.output, residual=x)
+            hidden = project(x, self.mlp[0], self.mlp[1], gelu=True)
+            return project(hidden, None, self.mlp[3], residual=x), history
+        if mixed:
+            x = x + dense(self.output, attended).to(x.dtype)
+            mlp = dense(self.mlp[3], project(x, self.mlp[0], self.mlp[1], gelu=True))
+        else:
+            x = x + self.output(attended)
+            mlp = (
+                self.mlp(x)
+                if project is None
+                else self.mlp[3](project(x, self.mlp[0], self.mlp[1], gelu=True))
+            )
+        return x + mlp.to(x.dtype) if mixed else x + mlp, history
 
 
 class _Decoder(nn.Module):
@@ -107,8 +136,13 @@ class _Decoder(nn.Module):
         )
 
     def decode(self, tokens, start=0, history=None, prefix_attention=None, project=None):
+        mixed = not torch.compiler.is_compiling() and uses_precision(self)
+        if mixed and project is None:
+            project = _mixed_projection
         t = tokens.shape[1]
         x = self.tokens(tokens) + self.position.weight[start : start + t]
+        if mixed:
+            x = x.to(torch.float32)
         mask = None
         if t > 1:
             mask = torch.ones((t, start + t), device=tokens.device, dtype=torch.bool).triu(
@@ -123,13 +157,49 @@ class _Decoder(nn.Module):
                 prefix_attention=prefix_attention,
                 layer=i,
                 project=project,
+                mixed=mixed,
             )
             keys.append(kv)
         logits = self.head(x) if project is None else project(x, self.head[0], self.head[1])
+        if mixed:
+            logits = logits.to(self.tokens.weight.dtype)
         return logits, tuple(keys)
 
     def forward(self, tokens):
         return self.decode(tokens)[0]
+
+
+def _mixed_projection(x, norm, linear, *, gelu=False):
+    weight = compute_parameter(norm.weight, x.dtype)
+    bias = compute_parameter(norm.bias, x.dtype)
+    normalized = nn.functional.layer_norm(x, norm.normalized_shape, weight, bias, norm.eps)
+    return dense(linear, normalized, activation=nn.functional.gelu if gelu else None)
+
+
+def _mixed_decode_projection(x, norm, linear, *, gelu=False, residual=None):
+    from nqs_torch._kernels.triton.models.prefix_projection import project
+
+    operands = None
+    if dense_dtype(linear) != "reference":
+        operands = (
+            dense_parameter(linear, linear.weight),
+            dense_parameter(linear, linear.bias, dtype=torch.float32),
+        )
+    norm_operands = None
+    if norm is not None:
+        norm_operands = (
+            compute_parameter(norm.weight, x.dtype),
+            compute_parameter(norm.bias, x.dtype),
+        )
+    return project(
+        x,
+        norm,
+        linear,
+        gelu=gelu,
+        operands=operands,
+        norm_operands=norm_operands,
+        residual=residual,
+    )
 
 
 class _Phase(nn.Module):
@@ -155,6 +225,7 @@ class _DecodeSession:
 
     def __init__(self, model, device, policy, budget):
         self.model = model
+        self.precision = precision_identity()
         self.decoder = model.amplitude_model
         self.tables = model.constraint.tables(device)
         self.device, self.budget = device, budget
@@ -173,10 +244,11 @@ class _DecodeSession:
             else 0
         )
         self.project = None
+        self.mixed = uses_precision(self.decoder)
         if self.project_rows and self.decoder.can_fuse_projections():
             from nqs_torch._kernels.triton.models.prefix_projection import project
 
-            self.project = project
+            self.project = _mixed_decode_projection if self.mixed else project
         self.peak_bytes = self.materialized_bytes = 0
 
     def initial(self, batch_size):
@@ -257,6 +329,8 @@ class _DecodeSession:
     def step(self, prefix, *, site, cache):
         if self.model is None:
             raise RuntimeError("decode session is closed")
+        if self.precision != precision_identity():
+            raise RuntimeError("decode session precision changed during sampling")
         if self.paged:
             if (
                 not isinstance(cache, _Cache)
@@ -290,7 +364,8 @@ class _DecodeSession:
 
             dec = self.decoder
             page = dec.tokens.weight.new_empty(
-                (len(node), len(dec.blocks), 2, dec.heads, dec.width // dec.heads)
+                (len(node), len(dec.blocks), 2, dec.heads, dec.width // dec.heads),
+                dtype=torch.float32 if self.mixed else dec.tokens.weight.dtype,
             )
             paths = extend_paths(cache.paths, page)
             prefix_attention = partial(attend, page=page, paths=paths)
@@ -339,7 +414,7 @@ class _DecodeSession:
             from nqs_torch._kernels.triton.hilbert.prefix import conditional_logs
 
             return conditional_logs(logits, node, table), out
-        return _normalized(logits, table[node] >= 0), out
+        return _normalized(logits, table[node] >= 0, sampling=True), out
 
     def branch(self, cache, parent):
         if self.uncached:
@@ -408,6 +483,31 @@ class Transformer(Autoregressive):
         if cache not in ("contiguous", "shared_prefix", "auto", "none"):
             return None
         return _DecodeSession(self, device, cache, memory_budget_bytes)
+
+    def precision_regions(self):
+        """Allow FP16 in feed-forward expansion while protecting attention and logits."""
+        decoder = self.amplitude_model
+        if (
+            type(self) is not Transformer
+            or self._compiled_call_impl is not None
+            or type(decoder) is not _Decoder
+            or not decoder.can_fuse_projections()
+            or any(
+                type(b) is not _Block
+                or type(b.output) is not nn.Linear
+                or type(b.mlp[3]) is not nn.Linear
+                or b.output.bias is None
+                or b.mlp[3].bias is None
+                for b in decoder.blocks
+            )
+        ):
+            return None
+        expansions = {block.mlp[1] for block in decoder.blocks}
+        return {
+            f"amplitude_model.{path}": True if layer in expansions else torch.float32
+            for path, layer in decoder.named_modules()
+            if type(layer) is nn.Linear
+        }
 
     def prepare_neighbors(self, x, *, n_neighbors):
         """Reuse center K,V up to the first changed token in compact exact rows."""

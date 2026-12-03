@@ -16,6 +16,11 @@ def is_nvidia(device):
     return device.type == "cuda" and torch.version.cuda is not None and torch.version.hip is None
 
 
+def is_volta(device):
+    """Identify the SM70 runtime used for wavefunction Tensor Core qualification."""
+    return is_nvidia(device) and torch.cuda.get_device_capability(device) == (7, 0)
+
+
 def resolve_device(device, dtype):
     """Resolve an actual PyTorch device and check precision on nonstandard accelerators."""
     device = torch.device(device)

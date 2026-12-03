@@ -4,6 +4,8 @@ import math
 
 import torch
 
+from ._precision.runtime import forward
+
 
 def _require(condition, message):
     # Derivative transforms receive validated physical rows. Tensor-dependent control
@@ -30,9 +32,9 @@ def scale_amplitude(value, log_multiplier):
     return torch.ldexp(value * fraction, power)
 
 
-def wavefunction_values(model, states):
+def wavefunction_values(model, states, *, parameters=None):
     """Read one model batch while retaining its autograd history and dtype."""
-    return check_wavefunction_values(model(states), states)
+    return check_wavefunction_values(forward(model, states, parameters), states)
 
 
 def check_wavefunction_values(values, states):
