@@ -41,9 +41,27 @@ def energy_gradient(
 ):
     """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
     params = trainable_parameters(model)
-    gradient = before_collective(
-        vjp, model, params, x, 2 * weights * centered_energy, chunk_size=chunk_size
+    packed = (
+        parallel.group is not None
+        and len(params) > 1
+        and all(p.dtype == params[0].dtype and p.device == params[0].device for p in params[1:])
     )
+    target = 2 * weights * centered_energy
+
+    def local_gradient():
+        result = vjp(model, params, x, target, chunk_size=chunk_size)
+        if packed:
+            # Allocate the communication buffer before the coordinated failure check.
+            from ._log_derivatives import flatten
+
+            return flatten(result)
+        return result
+
+    gradient = before_collective(local_gradient)
+    if packed:
+        from ._log_derivatives import unflatten
+
+        return unflatten(parallel.sum_(gradient), params)
     for component in gradient:
         parallel.sum_(component)
     return gradient

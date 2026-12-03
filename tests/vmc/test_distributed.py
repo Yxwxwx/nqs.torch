@@ -281,6 +281,47 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
 
 
+def test_gradient_reduction_packs_only_matching_dtypes(workers, monkeypatch):
+    parallel, device = workers
+
+    class Wavefunction(nn.Module):
+        def __init__(self, phase_dtype):
+            super().__init__()
+            self.weights = nn.Parameter(torch.ones(2, dtype=torch.float64, device=device))
+            self.phase = nn.Parameter(torch.ones(1, dtype=phase_dtype, device=device))
+
+        def forward(self, states):
+            real = states.to(self.weights.dtype) @ self.weights
+            phase = (states[:, 0] * self.phase).to(real.dtype)
+            return torch.complex(real, phase)
+
+    counts = (0, 3, 1, 4)
+    begin = sum(counts[: parallel.rank])
+    local = slice(begin, begin + counts[parallel.rank])
+    x = torch.arange(16, device=device).view(8, 2)
+    energy = x[:, 0] - 7 + 1j * (x[:, 1] - 8)
+    weights = torch.full((8,), 0.125, device=device, dtype=torch.float64)
+    calls = []
+    all_reduce = SampleParallel.sum_
+
+    def record(group, value):
+        if group.group is not None:
+            calls.append((value.numel(), value.dtype))
+        return all_reduce(group, value)
+
+    monkeypatch.setattr(SampleParallel, "sum_", record)
+    for dtype in (torch.float64, torch.float32):
+        calls.clear()
+        model = Wavefunction(dtype)
+        expected = energy_gradient(model, x, weights, energy)
+        actual = energy_gradient(model, x[local], weights[local], energy[local], parallel=parallel)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        expected_calls = (
+            [(3, torch.float64)] if dtype == torch.float64 else [(2, torch.float64), (1, dtype)]
+        )
+        assert calls == expected_calls
+
+
 def test_root_gram_subgroup_failure(workers, monkeypatch):
     parallel, device = workers
     group = dist.new_group([1, 2, 3])
