@@ -52,6 +52,8 @@ For complex custom models, register `precision_regions` for the model type or de
 
 No-gradient operand copies refresh after parameter changes. Use `state.invalidate_precision()` after out-of-band mutations that bypass PyTorch's version counters or changes to the model structure. The SM70 value scope temporarily sets process-wide CUDA matmul flags to enforce FP32 accumulation and restores them on exit. Keep concurrent changes to those flags outside mixed evaluation. A compiled reference autoregressive rollout keeps its existing path. Mixed autoregressive rollout uses the matching eager decode arithmetic.
 
+On Volta with PyTorch 2.14, VMC can replay short fixed-shape Metropolis trajectories as CUDA Graphs for eligible mixed-precision NNBFs and qualified real networks. Capture has a one-time cost per shape and uses live master parameters and the sampler's RNG on replay. Checkpoint restore rebuilds the graph on demand.
+
 ## Retry, resume and final evaluation
 
 With `on_failure="reference"`, a detected numerical failure before the optimizer update can trigger one coordinated retry. The state discards the failed estimates and stored chains, preserves advanced random streams, and reruns with reference arithmetic and the sampler's configured burn-in. Later steps retain reference arithmetic until `set_precision(...)` changes it. Independently supplied distributed components must keep rank-local work and collectives in matching order. Use fixed-configuration comparisons to detect finite rounding errors before long runs.

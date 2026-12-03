@@ -73,6 +73,7 @@ class PrecisionExecution:
         self.device = torch.device(device)
         self.generation = 0
         self._operands = {}
+        self.sampler_graph = None
         self._regions = {}
         self._effective = {}
         self._reason = None
@@ -191,6 +192,15 @@ class PrecisionExecution:
     def invalidate(self):
         self._operands.clear()
         self.generation += 1
+
+    @contextmanager
+    def capture_operands(self):
+        """Record casts from live master tensors without caching graph-owned copies."""
+        operands, self._operands = self._operands, {}
+        try:
+            yield
+        finally:
+            self._operands = operands
 
     def operand(self, tensor, dtype):
         if tensor is None or tensor.dtype == dtype:

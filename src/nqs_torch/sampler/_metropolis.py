@@ -8,6 +8,7 @@ import torch
 
 from nqs_torch._dispatch import use_triton_metropolis
 from nqs_torch._precision.failure import NumericalValueError, before_collective
+from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
@@ -170,16 +171,46 @@ class MetropolisSampler:
             x = self.space.check(state.configurations)
             if len(x) != self.n_chains or x.device != generator.device:
                 raise ValueError("persistent chains do not match the sampler and generator")
-            logs = wavefunction_values(model, x)
+            logs = None
             sweep = state.sweeps
-        dtype = torch.complex128 if logs.is_complex() else torch.float64
-        logs = logs.to(dtype)
         steps = (n_samples + self.n_chains - 1) // self.n_chains
-        states, log_values = [], []
         discard = self.n_discard if sweep == 0 else 0
-        advance = None
-        counters = None
-        if type(self) is MetropolisSampler and use_triton_metropolis(x):
+        fused = type(self) is MetropolisSampler and use_triton_metropolis(x)
+        result = None
+        identity = precision_identity() if fused and sweep and self.sampling_power == 2 else None
+        if identity is not None and not identity[2]:
+            from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
+
+            result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
+        if result is None:
+            result = self._trajectory(model, x, logs, n_samples, steps, discard, generator, fused)
+        batch, logs, x, count, invalid, counters = result
+        if self.sampling_power == 2:
+            # Recover diagnostics with one host read in the fused path.
+            accepted, failed = counters.tolist() if counters is not None else (count, invalid)
+            if failed:
+                raise NumericalValueError(
+                    "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
+                )
+        else:
+            accepted = count
+        before = sweep + discard
+        return (
+            batch,
+            logs,
+            invalid.to(torch.bool),
+            before,
+            SamplerState(x, before + steps, int(accepted), steps * self.n_chains * self.sweep_size),
+        )
+
+    def _trajectory(self, model, x, logs, n_samples, steps, discard, generator, fused):
+        """Run the device-local trajectory before reading counters or building sample metadata."""
+        if logs is None:
+            logs = wavefunction_values(model, x)
+        logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
+        states, log_values = [], []
+        advance = counters = None
+        if fused:
             from nqs_torch._kernels.triton.sampler.metropolis import advance
 
             counters = x.new_zeros(2)
@@ -218,23 +249,7 @@ class MetropolisSampler:
                 log_values.append(logs)
         logs = torch.cat(log_values)[:n_samples]
         invalid |= (logs.real == -torch.inf).any()
-        if self.sampling_power == 2:
-            # Recover diagnostics with one host read in the fused path.
-            accepted, failed = counters.tolist() if counters is not None else (count, invalid)
-            if failed:
-                raise NumericalValueError(
-                    "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
-                )
-        else:
-            accepted = count
-        before = sweep + discard
-        return (
-            torch.cat(states)[:n_samples],
-            logs,
-            invalid.to(torch.bool),
-            before,
-            SamplerState(x, before + steps, int(accepted), steps * self.n_chains * self.sweep_size),
-        )
+        return torch.cat(states)[:n_samples], logs, x, count, invalid, counters
 
 
 def _valid_log(logs):
