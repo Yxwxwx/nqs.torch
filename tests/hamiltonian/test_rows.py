@@ -9,8 +9,12 @@ import torch
 from nqs_torch import HamiltonianDriver, Q, local_energy
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-def test_packed_hopping_uses_local_matrices(device):
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param(None, marks=pytest.mark.gpu, id="accelerator")]
+)
+def test_packed_hopping_uses_local_matrices(device, request):
+    if device is None:
+        device = request.getfixturevalue("gpu_device")
     d = HamiltonianDriver()
     d.set_symmetry_groups("U1Fermi", "U1")
     d.initialize_system(3, target=d.Q(3, 1))
@@ -41,7 +45,7 @@ def test_packed_hopping_uses_local_matrices(device):
         return result
 
     torch.testing.assert_close(dense(actual), dense(reference), rtol=0, atol=0)
-    if device == "cuda":
+    if x.device.type != "cpu":
         bits = torch.stack((x & 1, x >> 1), dim=-1).flatten(1).byte()
         y, values, offsets = h.padded_fermion_connections(bits)
         target = (y[:, ::2] + 2 * y[:, 1::2]).cpu()

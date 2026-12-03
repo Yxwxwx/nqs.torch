@@ -93,7 +93,9 @@ def solve_block(
             products += k
             if bool((norms(errors) <= tol * scale).all()) or iteration == maxiter:
                 return e[:k], u, iteration, products, restarts
-        if basis.shape[1] + k > subspace:
+        # Use the remaining columns when the entire sector fits. A premature
+        # restart can repeatedly discard directions in a nearly degenerate cluster.
+        if subspace < d and basis.shape[1] + k > subspace:
             restarts += 1
             keep = min(k + 2, basis.shape[1], subspace - k)
             ritz = v[:, :keep]

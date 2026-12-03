@@ -163,7 +163,7 @@ def _check_device_csr(h, matrix, chunk, assume):
     ptr, cols, values = matrix.crow_indices(), matrix.col_indices(), matrix.values()
     slots = max(1, _row_slots(h))
     block = chunk * slots
-    mismatch = values.real.new_zeros(())
+    mismatch = torch.zeros((), device=values.device, dtype=torch.float64)
     for start in range(0, values.numel(), block):
         ids = torch.arange(start, min(start + block, values.numel()), device=values.device)
         bra = torch.searchsorted(ptr[1:], ids, right=True)

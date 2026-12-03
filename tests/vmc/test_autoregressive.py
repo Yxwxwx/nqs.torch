@@ -360,8 +360,8 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
 
 
 @pytest.mark.gpu
-def test_transformer_fp64_on_accelerator():
-    device = torch.device("cuda", torch.cuda.current_device())
+def test_transformer_fp64_on_accelerator(gpu_device):
+    device = gpu_device
     transformer_oracle(device)
     groups = ("U1", "Z3", "AbelianPG")
     q = [Q(*v, groups=groups) for v in ((0, 0, 0), (-2, 2, 1), (1, 1, 4))]

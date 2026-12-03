@@ -54,8 +54,8 @@ class PackedExchangeRows:
         self.constant = constant
         self._devices = {}
 
-    def packed(self, x, nvidia, *, padded=False):
-        if nvidia:
+    def packed(self, x, triton, *, padded=False):
+        if triton:
             from .._kernels.triton.hamiltonian.packed import exchange_rows, pack_words
 
             device = x.device

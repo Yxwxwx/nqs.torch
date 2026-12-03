@@ -95,23 +95,24 @@ def test_cpu_sparse_hermitian(complex_case, monkeypatch):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("complex_case", [False, True], ids=["real", "complex"])
-def test_cuda_sparse_hermitian(complex_case):
-    assert torch.cuda.is_available(), "run in a granted Slurm GPU allocation"
+def test_accelerator_sparse_hermitian(complex_case, gpu_device):
     matrix, spec, q = _matrix(complex_case)
     h = _one_site(matrix)
     x = torch.tensor([[0], [7], [0], [15]])
-    for a, b in zip(h.connections(x.cuda()), h.reference_connections(x)):
-        assert a.device.type == "cuda"
+    for a, b in zip(h.connections(x.to(gpu_device)), h.reference_connections(x)):
+        assert a.device == gpu_device
         torch.testing.assert_close(a.cpu(), b)
     for representation in ("csr", "matrix_free"):
-        sol = h.diagonalize(k=3, device="cuda", representation=representation)
-        assert sol.eigenvectors.is_cuda and sol.eigenvalues.is_cuda and sol.residuals.is_cuda
+        sol = h.diagonalize(k=3, device=gpu_device, representation=representation)
+        assert (
+            sol.eigenvectors.device == sol.eigenvalues.device == sol.residuals.device == gpu_device
+        )
         _verify(sol, matrix, spec, q, 3)
         print(representation, sol.eigenvalues.tolist(), sol.residuals.tolist(), sol.orthogonality)
 
 
 @pytest.mark.gpu
-def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
+def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch, gpu_device):
     from nqs_torch._kernels.triton.exact import binary
 
     driver = HamiltonianDriver()
@@ -126,17 +127,17 @@ def test_portable_matrix_free_bypasses_nvidia_lowering(monkeypatch):
     b.add_term("MP", [0, 1, 1, 2, 2, 3], 0.5)
     h = driver.get_hamiltonian(b.finalize(fermionic_ops=""))
     oracle = h.diagonalize(k=2, representation="dense").eigenvalues
-    states = h.index.unrank(torch.arange(6)).cuda()
+    states = h.index.unrank(torch.arange(6)).to(gpu_device)
     torch.testing.assert_close(h.index.rank(states).cpu(), torch.arange(6))
-    optimized = h.diagonalize(k=2, representation="matrix_free", device="cuda")
+    optimized = h.diagonalize(k=2, representation="matrix_free", device=gpu_device)
     torch.testing.assert_close(optimized.eigenvalues.cpu(), oracle, rtol=0, atol=1e-10)
 
     def forbidden(*args):
         pytest.fail("portable execution invoked a NVIDIA-specific kernel")
 
     monkeypatch.setattr(binary, "make_apply", forbidden)
-    roots = h.diagonalize(k=2, representation="matrix_free", execution="torch", device="cuda")
-    assert roots.eigenvectors.device.type == "cuda"
+    roots = h.diagonalize(k=2, representation="matrix_free", execution="torch", device=gpu_device)
+    assert roots.eigenvectors.device == gpu_device
     torch.testing.assert_close(roots.eigenvalues.cpu(), oracle, rtol=0, atol=1e-10)
 
 

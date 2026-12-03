@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from nqs_torch._backend import on_configurations, on_requested_device, torch_device
-from nqs_torch._dispatch import use_nvidia_triton, use_shared_triton, validate_execution
+from nqs_torch._dispatch import use_shared_triton, validate_execution
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
@@ -440,7 +440,7 @@ class Hamiltonian:
         if execution != "auto":
             return None
         molecule = self._definition is None
-        triton = use_shared_triton(x.device) if molecule else use_nvidia_triton(x.device)
+        triton = use_shared_triton(x.device)
         if not triton and x.device.type != "cpu":
             return None
         if molecule:
@@ -467,7 +467,7 @@ class Hamiltonian:
         return lower_exchange(self)
 
     def padded_fermion_connections(self, occupations, *, validate=True):
-        """CUDA rows for supported Hubbard models, in the padded interleaved 0/1 uint8 format.
+        """Accelerator rows for supported Hubbard models, in the padded interleaved 0/1 uint8 format.
 
         Returns (ket occupancies [B*S,2L], FP64 values [B*S], int64 offsets
         [B+1]). Slot zero is diagonal and each edge owns one slot per spin.
@@ -482,8 +482,8 @@ class Hamiltonian:
             or occupations.dtype != torch.uint8
         ):
             raise TypeError(f"expected uint8 occupations [B, {modes}]")
-        if not use_nvidia_triton(occupations.device):
-            raise RuntimeError("padded Hubbard rows require the NVIDIA Triton implementation")
+        if not use_shared_triton(occupations.device):
+            raise RuntimeError("padded Hubbard rows require a supported Triton device")
         if self._hubbard is None:
             raise ValueError("padded fermion connections require a supported real Hubbard model")
         if validate:

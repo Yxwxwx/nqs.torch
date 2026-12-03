@@ -632,9 +632,7 @@ def _local_energy(
 
     energies, statuses = [], []
     # Bound both the padded excitation workspace and each call to the model.
-    triton = (use_shared_triton if H._definition is None else use_nvidia_triton)(
-        x.device, execution
-    )
+    triton = use_shared_triton(x.device, execution)
     logical = None
     cpu_packed = x.device.type == "cpu" and x.shape[1] * getattr(H._plan, "bits", 2) <= 64
     if execution == "auto" and (triton or cpu_packed):

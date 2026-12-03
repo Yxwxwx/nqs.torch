@@ -7,13 +7,15 @@ import pytest
 import torch
 import torch.distributed as dist
 
-from nqs_torch._backend import accelerator_module, resolve_device, torch_device
+from nqs_torch._backend import accelerator_module, device_scope, resolve_device, torch_device
 
 
 @pytest.fixture
 def gpu_device():
     """Use the accelerator selected by the test launcher, including its current rank."""
-    return resolve_device(os.getenv("VMC_TEST_DEVICE", "cuda"), torch.float64)
+    device = resolve_device(os.getenv("VMC_TEST_DEVICE", "cuda"), torch.float64)
+    with device_scope(device):
+        yield device
 
 
 @pytest.fixture(scope="session")

@@ -117,6 +117,11 @@ def decompose(x, *, hermitian=False, upper=False, full=False):
                 right = a[..., q, :].clone()
                 a[..., p, :] = c[..., None] * left - s[..., None] * right
                 a[..., q, :] = s.conj().resolve_conj()[..., None] * left + c[..., None] * right
+                # A Jacobi rotation annihilates this pair exactly. Storing the
+                # analytic pivot block avoids iterating on roundoff in a null eigenspace.
+                a[..., p, p], a[..., q, q] = (ap - t * mag).to(x.dtype), (aq + t * mag).to(x.dtype)
+                remaining = where(use, 0, cross)
+                a[..., p, q], a[..., q, p] = remaining, remaining.conj().resolve_conj()
             else:
                 # Rotate unit columns. Cancel the small norm analytically before rounding
                 # the tangent, preserving the direction even at a subnormal singular value.

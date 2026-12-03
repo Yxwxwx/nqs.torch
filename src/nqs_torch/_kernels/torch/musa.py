@@ -43,6 +43,7 @@ _ACTIVATIONS = (
     aten._softmax.default,
     aten._softmax_backward_data.default,
     aten._log_softmax.default,
+    aten.logsumexp.default,
     aten._log_softmax_backward_data.default,
 )
 
@@ -191,6 +192,9 @@ class MusaPrecision(TorchDispatchMode):
                     empty = x.new_empty(0)
                     return empty, s, empty
                 return u, s, vh
+        if func is aten.linalg_slogdet.default:
+            with self:
+                return aten._linalg_slogdet.default(x)[:2]
         if func is aten._linalg_slogdet.default:
             # ATen's backward consumes these LU factors in the same orientation.
             with self:
@@ -335,21 +339,38 @@ class MusaPrecision(TorchDispatchMode):
             return same if func in (aten.eq.Scalar, aten.eq.Tensor) else ~same
         if func is aten.nonzero.default and x.is_complex():
             return ((x.real != 0) | (x.imag != 0)).nonzero()
-        if func in (aten.index_add_.default, aten.index_add.default) and x.is_complex():
+        if func in (aten.index_add_.default, aten.index_add.default):
             dest, dim, indices, src = args
-            real = torch.view_as_real(dest.resolve_conj())
-            target = real if func is aten.index_add_.default else real.clone()
-            target.index_add_(
-                dim % dest.ndim, indices, torch.view_as_real(src.resolve_conj()), **kw
+            inplace = func is aten.index_add_.default
+            # The vendor scatter kernel interprets a strided destination as contiguous.
+            storage = dest.resolve_conj().resolve_neg()
+            source = src.resolve_conj().resolve_neg()
+            if dest.is_complex():
+                if isinstance(kw.get("alpha"), complex):
+                    source = source * kw["alpha"]
+                    kw = {}
+                storage, source = torch.view_as_real(storage), torch.view_as_real(source)
+            target = (
+                storage
+                if inplace and storage.is_contiguous()
+                else storage.clone(memory_format=torch.contiguous_format)
             )
-            value = torch.view_as_complex(target)
-            if func is aten.index_add_.default:
-                if dest.is_conj():
+            target.index_add_(dim % dest.ndim, indices, source.contiguous(), **kw)
+            value = torch.view_as_complex(target) if dest.is_complex() else target
+            if inplace:
+                if target is not storage or dest.is_conj() or dest.is_neg():
                     dest.copy_(value)
                 return dest
             return value
         if func in (aten.norm.ScalarOpt_dim, aten.norm.Scalar):
             return torch.linalg.vector_norm(*args, **kw)
+        if func in (aten.dot.default, aten.vdot.default):
+            a, b = args
+            if a.ndim != 1 or b.shape != a.shape or a.dtype != b.dtype:
+                raise RuntimeError("dot requires equal-length vectors of the same dtype")
+            with self:
+                left = a.conj().resolve_conj() if func is aten.vdot.default else a
+                return (left * b.resolve_conj()).sum()
         if func is aten.mv.default and args[0].layout == torch.strided:
             a, b = args
             return torch.mm(a.resolve_conj().contiguous(), b.resolve_conj().reshape(-1, 1))[:, 0]

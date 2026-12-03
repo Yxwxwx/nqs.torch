@@ -16,7 +16,15 @@ class BinaryExchange:
         self.capacity = 1 << n
         words = np.arange(self.capacity, dtype=np.uint32)
         # This table is the sector index only. Exchange connections are made per block.
-        self.codes = words[np.bitwise_count(words) == population]
+        if hasattr(np, "bitwise_count"):
+            counts = np.bitwise_count(words)
+        else:
+            # NumPy 1.x: setting the next high bit adds one occupied mode.
+            counts = np.zeros(self.capacity, dtype=np.uint8)
+            for i in range(n):
+                half = 1 << i
+                counts[half : 2 * half] = counts[:half] + 1
+        self.codes = words[counts == population]
         self.rank = np.full(self.capacity, -1, dtype=np.int32)
         self.rank[self.codes] = np.arange(len(self.codes), dtype=np.int32)
         self.diagonal = diagonal
@@ -82,8 +90,6 @@ def lower_binary(h, dtype, remaining):
     ):
         return None
     if remaining < 12 * (1 << n) or any(site != space.local[0] for site in space.local[1:]):
-        return None
-    if not hasattr(np, "bitwise_count"):
         return None
     zero, one = space.local[0]
     population = None

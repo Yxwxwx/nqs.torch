@@ -10,7 +10,7 @@ from scipy.sparse.linalg import LinearOperator
 from nqs_torch._dispatch import (
     use_column_spmv,
     use_device_assembly,
-    use_nvidia_triton,
+    use_shared_triton,
     validate_execution,
 )
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
@@ -185,8 +185,8 @@ def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto")
 def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto", shard=None):
     basis = h.index
     device = torch.device(device)
-    nvidia = use_nvidia_triton(device, execution)
-    optimized = (device.type == "cpu" and execution == "auto" and shard is None) or nvidia
+    triton = use_shared_triton(device, execution)
+    optimized = (device.type == "cpu" and execution == "auto" and shard is None) or triton
     rows = slice(0, basis.dimension) if shard is None else shard.rows
     start, stop = rows.start, rows.stop
     binary = lower_binary(h, _numpy_dtype(h), index_budget) if optimized else None

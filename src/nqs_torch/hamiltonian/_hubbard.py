@@ -107,8 +107,8 @@ class HubbardRows:
         launch(x, code, offsets, y, v, self._device_tables[device], n, self.sites, slots, dense)
         return result
 
-    def packed(self, x, nvidia, *, padded=False):
-        if nvidia:
+    def packed(self, x, triton, *, padded=False):
+        if triton:
             keys, v, _, codes = self.padded(x, dense=False, with_codes=True)
             keys, v = keys.reshape(len(x), self.slots), v.reshape(len(x), self.slots)
             if padded:

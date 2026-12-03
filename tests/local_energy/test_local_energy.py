@@ -215,7 +215,7 @@ def test_user_nnbf_partial_cancellation_and_node():
 
 
 @pytest.mark.gpu
-def test_padded_cuda_exchange_and_signed_model():
+def test_padded_exchange_and_signed_model(gpu_device):
     d = HamiltonianDriver()
     d.set_symmetry_groups("U1")
     d.initialize_system(12, target=d.Q(0))
@@ -227,7 +227,7 @@ def test_padded_cuda_exchange_and_signed_model():
     builder = d.expr_builder().add_const(0.123456789)
     builder.add_term("PM", edge, 0.5).add_term("MP", edge, 0.5).add_term("ZZ", edge, 0.25)
     h = d.get_hamiltonian(builder.finalize())
-    x = h.index.unrank(torch.tensor([0, 390, 459, 390, 650])).cuda()
+    x = h.index.unrank(torch.tensor([0, 390, 459, 390, 650])).to(gpu_device)
     chunk_size = 8
     output = torch.empty((256, 2), dtype=torch.complex128, device=x.device)
 
