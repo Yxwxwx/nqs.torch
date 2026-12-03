@@ -54,11 +54,11 @@ def main():
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     device = torch.device(args.device)
-    if device.type == "cuda":
-        device = torch.device("cuda", int(os.getenv("LOCAL_RANK", "0")))
-        torch.cuda.set_device(device)
+    if device.type != "cpu":
+        device = torch.device(device.type, int(os.getenv("LOCAL_RANK", "0")))
+        torch.get_device_module(device).set_device(device)
     if int(os.getenv("WORLD_SIZE", "1")) > 1:
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        dist.init_process_group(dist.get_default_backend_for_device(device))
     parallel = SampleParallel(dist.group.WORLD if dist.is_initialized() else None)
     try:
         data = parallel.broadcast_object(integrals(args) if parallel.rank == 0 else None)

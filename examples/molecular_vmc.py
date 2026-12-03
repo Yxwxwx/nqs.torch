@@ -108,10 +108,10 @@ def main():
     device = torch.device(args.device)
     parallel = SampleParallel()
     if distributed:
-        if device.type == "cuda":
-            device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-            torch.cuda.set_device(device)
-        dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
+        if device.type != "cpu":
+            device = torch.device(device.type, int(os.environ["LOCAL_RANK"]))
+            torch.get_device_module(device).set_device(device)
+        dist.init_process_group(dist.get_default_backend_for_device(device))
         parallel = SampleParallel(dist.group.WORLD)
     if args.scf == "rhf":
         occupation = np.repeat(occupation > 0, 2)

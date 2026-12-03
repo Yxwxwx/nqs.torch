@@ -9,7 +9,8 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from nqs_torch import HamiltonianDriver
+from nqs_torch import HamiltonianDriver, device_scope
+from nqs_torch._backend import accelerator_module
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import VMC
@@ -32,9 +33,10 @@ pytestmark = pytest.mark.distributed
 
 @pytest.fixture(scope="module")
 def workers(distributed_device):
-    if dist.get_world_size() != 4:
-        pytest.skip("run with four torchrun workers inside a Slurm allocation")
-    return SampleParallel(dist.group.WORLD), distributed_device
+    if dist.get_world_size() not in (2, 4):
+        pytest.skip("run this workload with two or four torchrun workers")
+    with device_scope(distributed_device):
+        yield SampleParallel(dist.group.WORLD), distributed_device
 
 
 class TinyModel(nn.Module):
@@ -101,7 +103,9 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
     state = FullSumState(H.space, model, parallel=parallel, chunk_size=2)
     sample = state.sample()
     torch.testing.assert_close(sample.configurations, x[offset : offset + count])
-    across = parallel.gather_vector(sample.normalized_weights(parallel), (3, 3, 2, 2))
+    across = parallel.gather_vector(
+        sample.normalized_weights(parallel), parallel.row_counts(count, device)
+    )
     weights = model.amplitude(x).detach().abs().square()
     torch.testing.assert_close(across, weights / weights.sum())
     matrix = torch.as_tensor(H.to_scipy_csr().toarray(), dtype=torch.complex128, device=device)
@@ -178,7 +182,8 @@ def test_full_sum_custom_rows_empty_rank_and_restart(workers, tmp_path):
 
     vmc = make_vmc()
     _check_dense_full_sum(vmc.state, rows, matrix, states)
-    assert seen == ([parallel.rank] if parallel.rank < len(states) else [])
+    first, count = parallel.partition(len(states))
+    assert seen == list(range(first, first + count))
     vmc.step()
     path = parallel.broadcast_object(str(tmp_path) if parallel.rank == 0 else None)
     save_checkpoint(vmc, path, fingerprint="full-sum")
@@ -197,7 +202,7 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
         gram = torch.empty((rows, 0), device=device)
         expected_root = supported and device.type == "cuda" and torch.version.hip is None
         assert _ntk.use_root_gram(gram, parallel.group) is expected_root
-    counts = (0, 2, 4, 3)
+    counts = (0, 2, 4, 3) if parallel.size == 4 else (0, 9)
     off = sum(counts[: parallel.rank])
     end = off + counts[parallel.rank]
     rng = np.random.default_rng(496)
@@ -283,7 +288,7 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
 
 def test_root_gram_subgroup_failure(workers, monkeypatch):
     parallel, device = workers
-    group = dist.new_group([1, 2, 3])
+    group = dist.new_group(list(range(1, parallel.size)))
     if parallel.rank != 0:
         try:
             monkeypatch.setattr(_ntk, "use_root_gram", lambda *_: True)
@@ -327,9 +332,12 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
     save_checkpoint(vmc, path, fingerprint=str(complex_phase))
     if parallel.rank == 0:
         with h5py.File(os.path.join(path, "checkpoint.chk"), "r") as saved:
-            assert saved.attrs["complete"] and sorted(saved["ranks"]) == ["0", "1", "2", "3"]
+            assert saved.attrs["complete"] and sorted(saved["ranks"]) == list(
+                map(str, range(parallel.size))
+            )
     rng = torch.get_rng_state()
-    device_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    runtime = accelerator_module(device)
+    device_rng = runtime.get_rng_state(device) if runtime is not None else None
     expected = vmc.step()
     result = make()
     if complex_phase:
@@ -348,7 +356,7 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
     load_checkpoint(result, path, fingerprint=str(complex_phase))
     assert torch.equal(torch.get_rng_state(), rng)
     if device_rng is not None:
-        assert torch.equal(torch.cuda.get_rng_state(device), device_rng)
+        assert torch.equal(runtime.get_rng_state(device), device_rng)
     continued = result.step()
     assert continued.iteration == expected.iteration
     assert abs(continued.energy - expected.energy) < 1e-12 and continued.solver_residual < 1e-10
@@ -360,7 +368,9 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
     chain = result.state.sampler_state.configurations
     assert torch.equal(chain, vmc.state.sampler_state.configurations)
     copies = parallel.gather_vector(result.state.model.theta.detach(), [6] * parallel.size)
-    torch.testing.assert_close(copies.reshape(4, 6), result.state.model.theta.expand(4, 6))
+    torch.testing.assert_close(
+        copies.reshape(parallel.size, -1), result.state.model.theta.expand(parallel.size, -1)
+    )
 
 
 def test_spin_restricted_minsr_checkpoint_continues_on_four_ranks(workers, tmp_path):
@@ -413,12 +423,13 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
 
     parallel, device = workers
     h = transverse_field(4)
+    initial_samples = min(2, parallel.size - 1)
 
     def build():
         torch.manual_seed(241)
         m = Transformer(h.space, d_model=4, n_heads=1, n_layers=1, dim_feedforward=8).to(device)
         s = AutoregressiveSampler(h.space, method="tree")
-        state = MCState(m, s, n_samples=2, parallel=parallel, seed=191)
+        state = MCState(m, s, n_samples=initial_samples, parallel=parallel, seed=191)
         return VMC(
             h,
             state=state,
@@ -428,8 +439,8 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
 
     vmc = build()
     step = vmc.step()
-    assert step.sampling["n_unique_local_sum"] == 2
-    assert step.statistics.effective_samples == pytest.approx(2)
+    assert step.sampling["n_unique_local_sum"] == initial_samples
+    assert step.statistics.effective_samples == pytest.approx(initial_samples)
     path = parallel.broadcast_object(str(tmp_path / "ar.chk") if parallel.rank == 0 else None)
     save_checkpoint(vmc, path, fingerprint="ar-test")
     vmc.state.n_samples = 11

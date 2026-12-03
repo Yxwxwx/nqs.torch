@@ -38,7 +38,17 @@ class SampleParallel:
     def max_(self, value):
         """Reduce a real diagnostics tensor to the maximum across ranks."""
         if self.group is not None:
-            dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self.group)
+            if value.dtype == torch.float64 and dist.get_backend(self.group) == "mccl":
+                # MCCL 2.11.4 returns ones for FP64 MAX. Gather the small diagnostics on device.
+                from .._backend import device_scope
+
+                data = value.contiguous()
+                ranks = torch.empty((self.size, *data.shape), dtype=data.dtype, device=data.device)
+                dist.all_gather(list(ranks.unbind()), data, group=self.group)
+                with device_scope(value.device):
+                    value.copy_(ranks.amax(0))
+            else:
+                dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self.group)
         return value
 
     def broadcast_object(self, value):
@@ -70,6 +80,8 @@ class SampleParallel:
             across = self.gather_vector(parts, tuple(2 * count for count in counts))
             return torch.view_as_complex(across.view(-1, 2))
         width = max(counts)
+        if not width:
+            return local.new_empty(0)
         padded = local.new_zeros(width)
         padded[: len(local)].copy_(local)
         gathered = padded.new_empty(self.size * width)
@@ -86,14 +98,24 @@ class SampleParallel:
         q, r = divmod(rows.shape[1], self.size)
         widths = [q + (rank < r) for rank in range(self.size)]
         local_width = widths[self.rank]
-        send = torch.cat([columns.reshape(-1) for columns in rows.split(widths, dim=1)])
-        receive = rows.new_empty(sum(counts) * local_width)
+        pieces = [col.reshape(-1) for col in rows.split(widths, dim=1)]
+        send_counts = [len(rows) * width for width in widths]
+        recv_counts = [count * local_width for count in counts]
+        # MCCL 2.11.4 forwards zero-length P2P messages to mcclSend and aborts.
+        # Counts and widths are global, so every sender and receiver agrees on padding.
+        pad_empty = dist.get_backend(self.group) == "mccl" and (0 in counts or 0 in widths)
+        if pad_empty:
+            pieces = [part if part.numel() else rows.new_zeros(1) for part in pieces]
+        send = torch.cat(pieces)
+        ins = [max(1, n) for n in send_counts] if pad_empty else send_counts
+        outs = [max(1, n) for n in recv_counts] if pad_empty else recv_counts
+        receive = rows.new_empty(sum(outs))
         with torch.profiler.record_function("vmc::communication"):
             dist.all_to_all_single(
-                receive,
-                send,
-                output_split_sizes=[count * local_width for count in counts],
-                input_split_sizes=[len(rows) * width for width in widths],
-                group=self.group,
+                receive, send, output_split_sizes=outs, input_split_sizes=ins, group=self.group
+            )
+        if pad_empty:
+            receive = torch.cat(
+                [part[:size] for part, size in zip(receive.split(outs), recv_counts, strict=True)]
             )
         return receive.reshape(sum(counts), local_width)

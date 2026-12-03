@@ -5,7 +5,7 @@ from operator import index
 
 import torch
 
-from nqs_torch._dispatch import use_nvidia_csr, validate_execution
+from nqs_torch._dispatch import use_device_assembly, use_nvidia_csr, validate_execution
 from nqs_torch._wavefunction import (
     check_wavefunction_values,
     model_device,
@@ -121,7 +121,11 @@ class FullSumState:
         if (
             self.execution != "auto"
             or not _uses_compiled_rows(H)
-            or (device.type != "cpu" and not use_nvidia_csr(device, self.execution))
+            or (
+                device.type != "cpu"
+                and not use_device_assembly(device)
+                and not use_nvidia_csr(device, self.execution)
+            )
         ):
             self._csr = None
             return None, 0

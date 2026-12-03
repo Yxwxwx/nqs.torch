@@ -32,23 +32,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sites", type=int, default=20)
     parser.add_argument("--roots", type=int, default=4)
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--device", choices=("cuda", "musa", "cpu"), default="cuda")
     args = parser.parse_args()
     if args.sites < 4 or args.sites % 2:
         parser.error("--sites must be an even number of at least four")
     # Use the device assigned by torchrun, or the first visible GPU in a single process.
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
-    if args.device == "cuda":
-        device = torch.device("cuda", local_rank)
-        torch.cuda.set_device(device)
+    if args.device != "cpu":
+        device = torch.device(args.device, local_rank)
+        torch.get_device_module(device).set_device(device)
     else:
         device = torch.device("cpu")
 
     group = None
     if world_size > 1:
         dist.init_process_group(
-            "nccl" if device.type == "cuda" else "gloo", timeout=timedelta(minutes=2)
+            dist.get_default_backend_for_device(device), timeout=timedelta(minutes=2)
         )
         group = dist.group.WORLD
     try:

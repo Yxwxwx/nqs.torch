@@ -13,7 +13,7 @@ class SlaterAdjoint:
     @classmethod
     def create(cls, model, x, chunk_size, memory_budget_bytes):
         """Select the verified FP64 model layout and bound the coefficient workspace."""
-        if not len(x) or (x.device.type != "cpu" and not is_nvidia(x.device)):
+        if not len(x) or (x.device.type not in ("cpu", "musa") and not is_nvidia(x.device)):
             return None
         widths = model.ntk_factor_widths()
         if widths is None or model.orbitals.dtype != torch.float64:
