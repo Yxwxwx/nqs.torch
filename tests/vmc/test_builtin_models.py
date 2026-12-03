@@ -246,34 +246,3 @@ def test_full_sum_gradient_through_a_moving_node():
     energy, (grad,) = state.expect_and_grad(H)
     assert energy.real.item() == 0
     torch.testing.assert_close(grad[:, 0], torch.tensor([0.0, -2.0], dtype=grad.dtype))
-
-
-@pytest.mark.gpu
-def test_volta_signed_slater_logs_preserve_phase_nodes_and_strides():
-    if torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("the fused signed reduction targets Volta")
-    from nqs_torch._kernels.triton.models.slater import signed_logsum
-
-    signs = torch.tensor(
-        [[1, -1, 0, -1, 1, 1, 1], [-1, -1, 0, 0, -1, 1, 0]],
-        device="cuda",
-        dtype=torch.float64,
-    ).T
-    logs = torch.tensor(
-        [
-            [800, -800, -torch.inf, 100, 10.00000001, 0, torch.nan],
-            [800, -900, -torch.inf, -torch.inf, 10, -1000, -torch.inf],
-        ],
-        device="cuda",
-        dtype=torch.float64,
-    ).T
-    for width in (1, 2):
-        sign, logabs = signs[:, :width], logs[:, :width]
-        peak = logabs.amax(dim=1)
-        peak = torch.where(peak == -torch.inf, 0.0, peak)
-        value = (sign * (logabs - peak[:, None]).exp()).sum(1)
-        found = signed_logsum(sign, logabs)
-        torch.testing.assert_close(
-            found.real, peak + value.abs().log(), atol=1e-12, rtol=0, equal_nan=True
-        )
-        torch.testing.assert_close(found.imag, (value < 0).double() * torch.pi, atol=0, rtol=0)

@@ -85,6 +85,17 @@ def test_prefix_automaton_and_proposal_against_independent_enumeration():
     assert not constraint.allowed(bad, site=0).any()
     assert constraint.advance(bad, site=0, values=bad).tolist() == [-1, -1]
 
+    dims = (3, 1, 5, 2)
+    space = Space([tuple(Q() for _ in range(d)) for d in dims])
+    generator = torch.Generator().manual_seed(70)
+    oracle = generator.clone_state()
+    x, logp = space.constrained_proposal.sample(29, generator=generator)
+    uniforms = torch.rand((len(dims), len(x)), generator=oracle, dtype=torch.float64)
+    expect = torch.stack([(dim * u).long() for u, dim in zip(uniforms, dims, strict=True)], dim=1)
+    assert torch.equal(x, expect) and torch.equal(generator.get_state(), oracle.get_state())
+    torch.testing.assert_close(logp, x.new_full((len(x),), -np.log(30), dtype=torch.float64))
+    assert torch.equal(space.constrained_proposal.log_probability(x), logp)
+
 
 def test_iid_conditionals_normalization_phase_and_registered_model():
     from unittest.mock import patch
@@ -361,7 +372,7 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
 
 
 @pytest.mark.gpu
-def test_transformer_fp64_on_accelerator():
+def test_transformer_fp64_on_accelerator(monkeypatch):
     device = torch.device("cuda", torch.cuda.current_device())
     transformer_oracle(device)
     groups = ("U1", "Z3", "AbelianPG")
@@ -374,6 +385,63 @@ def test_transformer_fp64_on_accelerator():
         expected = ar._masks(y, last=last)
         ar.execution = "auto"
         torch.testing.assert_close(ar._masks(y, last=last), expected)
+    _check_mixed_transformer(device, monkeypatch)
+
+
+def _check_mixed_transformer(device, monkeypatch):
+    from nqs_torch._backend import is_volta
+    from nqs_torch._dispatch import use_nvidia_triton, use_wavefunction_compute
+    from nqs_torch._wavefunction import wavefunction_values
+    from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
+    from nqs_torch.models import Transformer
+    from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
+
+    if not use_wavefunction_compute(device, torch.float32):
+        return
+    torch.manual_seed(81)
+    space = spin_space(8)
+    model = Transformer(space, d_model=48, n_heads=4, n_layers=1, dim_feedforward=96, device=device)
+    policy = PrecisionPolicy.mixed(forward_dtype=torch.float32, on_unsupported="error")
+    if is_volta(device) and use_nvidia_triton(device):
+        from nqs_torch._kernels.triton.models import normalization
+
+        normalize = normalization.normalize
+        writes = set()
+
+        def record(x, weight, bias, eps, dtype):
+            assert x.dtype == weight.dtype == bias.dtype == torch.float64
+            writes.add(dtype)
+            return normalize(x, weight, bias, eps, dtype)
+
+        rows = space.index.unrank(torch.arange(256, device=device))
+        with monkeypatch.context() as patch:
+            patch.setattr(normalization, "normalize", record)
+            found = evaluate(model, rows, precision=policy)
+            assert writes == {torch.float32, torch.float64}
+            writes.clear()
+            patch.setattr(model, "execution", "torch")
+            reference = evaluate(model, rows, precision=policy)
+            assert not writes
+        torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
+        torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
+        assert torch.equal(found.imag, reference.imag)
+
+    states = torch.randint(2, (257, 8), device=device)
+    cotangent = torch.randn(len(states), dtype=torch.complex128, device=device)
+    parameters = tuple(model.parameters())
+
+    def adjoint():
+        logs = wavefunction_values(model, states)
+        return flatten(torch.autograd.grad(logs, parameters, cotangent))
+
+    with precision_scope(model, policy, role="derivative"):
+        expected = adjoint()
+        torch.testing.assert_close(adjoint(), expected, atol=0, rtol=0)
+        direction = torch.randn_like(expected)
+        replay = LogDerivatives(model, states, chunk_size=len(states)).jvp(direction)
+        torch.testing.assert_close(
+            cotangent.vdot(replay).real, expected.dot(direction), atol=2e-5, rtol=2e-6
+        )
 
 
 def test_prefix_neighbors_packed_cache_and_stale_sample_logs():

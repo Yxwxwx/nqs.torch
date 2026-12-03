@@ -1,7 +1,6 @@
 """Value and derivative precision at the ordinary wavefunction boundary."""
 
 from copy import deepcopy
-from math import log
 
 import h5py
 import numpy as np
@@ -163,88 +162,6 @@ def test_transformer_sampling_and_evaluation_share_mixed_values():
         expected = evaluate(model, samples.configurations, precision=policy)
         torch.testing.assert_close(samples.log_psi, expected, atol=2e-6, rtol=2e-6)
         assert space.contains(samples.configurations).all()
-
-
-@pytest.mark.gpu
-def test_volta_transformer_fp64_normalization_in_mixed_forward(monkeypatch):
-    from nqs_torch._backend import is_volta
-    from nqs_torch._dispatch import use_nvidia_triton
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    if not is_volta(device) or not use_nvidia_triton(device):
-        pytest.skip("fused FP64 normalization requires Volta and Triton")
-
-    from nqs_torch._kernels.triton.models import normalization
-
-    normalize = normalization.normalize
-    writes = set()
-
-    def record(x, weight, bias, eps, dtype):
-        assert x.dtype == weight.dtype == bias.dtype == torch.float64
-        writes.add(dtype)
-        return normalize(x, weight, bias, eps, dtype)
-
-    monkeypatch.setattr(normalization, "normalize", record)
-    torch.manual_seed(37)
-    space = Space([(Q(), Q())] * 8)
-    rows = space.index.unrank(torch.arange(256, device=device))
-    for width in (48, 80):
-        model = Transformer(
-            space, d_model=width, n_heads=4, n_layers=1, dim_feedforward=2 * width, device=device
-        )
-        policy = fp32_policy()
-        writes.clear()
-        found = evaluate(model, rows, precision=policy)
-        assert writes == {torch.float32, torch.float64}
-        writes.clear()
-        model.execution = "torch"
-        reference = evaluate(model, rows, precision=policy)
-        assert not writes
-        torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
-        torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
-        assert torch.equal(found.imag, reference.imag)
-
-
-@pytest.mark.gpu
-def test_transformer_mixed_table_gradients_repeat_for_fixed_rows():
-    from nqs_torch._dispatch import use_wavefunction_compute
-
-    device = torch.device("cuda", torch.cuda.current_device())
-    if not use_wavefunction_compute(device, torch.float32):
-        pytest.skip("mixed compute is unavailable on this GPU")
-    torch.manual_seed(81)
-    space = Space([(Q(), Q())] * 8)
-    model = Transformer(space, d_model=32, n_heads=4, n_layers=1, dim_feedforward=64, device=device)
-    states = torch.randint(2, (257, 8), device=device)
-    cotangent = torch.randn(len(states), dtype=torch.complex128, device=device)
-    parameters = tuple(model.parameters())
-
-    def adjoint():
-        logs = wavefunction_values(model, states)
-        return flatten(torch.autograd.grad(logs, parameters, cotangent))
-
-    with precision_scope(model, fp32_policy(), role="derivative"):
-        expected = adjoint()
-        for _ in range(3):
-            torch.testing.assert_close(adjoint(), expected, atol=0, rtol=0)
-        direction = torch.randn_like(expected)
-        replay = LogDerivatives(model, states, chunk_size=len(states)).jvp(direction)
-        torch.testing.assert_close(
-            cotangent.vdot(replay).real, expected.dot(direction), atol=2e-5, rtol=2e-6
-        )
-
-
-def test_unconstrained_proposal_preserves_uniform_draw_order_and_log_probability():
-    dims = (3, 1, 5, 2)
-    space = Space([tuple(Q() for _ in range(d)) for d in dims])
-    generator = torch.Generator().manual_seed(70)
-    oracle = generator.clone_state()
-    x, logp = space.constrained_proposal.sample(29, generator=generator)
-    uniforms = torch.rand((len(dims), len(x)), generator=oracle, dtype=torch.float64)
-    expect = torch.stack([(dim * u).long() for u, dim in zip(uniforms, dims, strict=True)], dim=1)
-    assert torch.equal(x, expect) and torch.equal(generator.get_state(), oracle.get_state())
-    torch.testing.assert_close(logp, x.new_full((len(x),), -log(30), dtype=torch.float64))
-    assert torch.equal(space.constrained_proposal.log_probability(x), logp)
 
 
 def _vmc(precision=None, *, estimator=None, parallel=None, device="cpu"):

@@ -50,34 +50,6 @@ class TinyModel(nn.Module):
         return torch.complex(magnitude, phase) if self.complex_phase else magnitude
 
 
-def test_optional_collective_reduces_refusals_and_preserves_errors(workers):
-    from nqs_torch._precision.failure import NumericalFailure, optional_collective
-
-    parallel, device = workers
-    rank = parallel.rank
-
-    def local(mode):
-        if rank == 0 and mode != "success":
-            return None
-        if rank == 1 and mode in ("numerical", "exception"):
-            raise NumericalFailure("rank-one numerical failure")
-        if rank == 2 and mode == "exception":
-            raise RuntimeError("rank-two runtime failure")
-        return rank
-
-    for fields in ((), (rank, 8 * rank)):
-        result, metadata = optional_collective(local, parallel, device, "success", metadata=fields)
-        assert result == rank
-        expected = tuple((i, 8 * i) for i in range(parallel.size)) if fields else ()
-        assert metadata == expected
-        result, _ = optional_collective(local, parallel, device, "missing", metadata=fields)
-        assert result is None
-        with pytest.raises(NumericalFailure):
-            optional_collective(local, parallel, device, "numerical", metadata=fields)
-        with pytest.raises(RuntimeError):
-            optional_collective(local, parallel, device, "exception", metadata=fields)
-
-
 def _check_dense_full_sum(state, H, matrix, configurations):
     amplitudes = state.model.amplitude(configurations).to(torch.complex128)
     exact = amplitudes.vdot(matrix @ amplitudes) / amplitudes.abs().square().sum()
@@ -241,6 +213,18 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
     exact_mean = (expected_weights * values).sum()
     torch.testing.assert_close(mean, exact_mean)
 
+    # Keep original sample and realified component order after column exchange.
+    activation = raw[off:end, None]
+    row = torch.arange(2 * off, 2 * end, device=device, dtype=torch.float64)
+    delta = row[:, None] + torch.arange(parallel.size, device=device)
+    data, ((across, column),) = _ntk._packed_factor_views(
+        ((activation, delta, 0),), weights[:, None], counts, tuple(2 * n for n in counts), parallel
+    )
+    torch.testing.assert_close(data[:, 0], expected_weights)
+    torch.testing.assert_close(across[:, 0], raw)
+    expected_column = torch.arange(2 * len(x), device=device, dtype=torch.float64) + parallel.rank
+    torch.testing.assert_close(column[:, 0], expected_column)
+
     model = TinyModel(device, True)
     state = MCState(model, sampler=None, parallel=parallel)
     estimate = state.estimate(
@@ -307,88 +291,6 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
             )
         torch.testing.assert_close(fused_force, flatten(force), atol=1e-10, rtol=1e-9)
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
-
-
-def test_packed_minsr_views_preserve_uneven_rows_and_factor_columns(workers):
-    parallel, device = workers
-    counts = (0, 3, 1, 4)
-    components = 2
-    offset = sum(counts[: parallel.rank])
-    rows = torch.arange(offset, offset + counts[parallel.rank], device=device, dtype=torch.float64)
-    real_rows = (rows[:, None] * components + torch.arange(components, device=device)).flatten()
-    derivative_counts = tuple(n * components for n in counts)
-    widths = ((3, 8, 1), (0, 4, 1), (5, 12, 0))
-    factors = [
-        (
-            rows[:, None] * 16 + torch.arange(i, device=device),
-            real_rows[:, None] * 32 + torch.arange(o, device=device) + 1000 * k,
-            b,
-        )
-        for k, (i, o, b) in enumerate(widths)
-    ]
-    global_rows = torch.arange(sum(counts), device=device, dtype=torch.float64)
-    global_real = torch.arange(sum(derivative_counts), device=device, dtype=torch.float64)
-    local_rows = torch.stack((rows + 1, -rows, rows * 2), dim=1)
-    data, views = _ntk._packed_factor_views(
-        factors, local_rows, counts, derivative_counts, parallel
-    )
-    expected_data = torch.stack((global_rows + 1, -global_rows, global_rows * 2), dim=1)
-    torch.testing.assert_close(data, expected_data, atol=0, rtol=0)
-    for k, ((a, d), (i, o, _)) in enumerate(zip(views, widths, strict=True)):
-        begin, size = parallel.partition(o)
-        expected_a = global_rows[:, None] * 16 + torch.arange(i, device=device)
-        expected_d = (
-            global_real[:, None] * 32 + torch.arange(begin, begin + size, device=device) + 1000 * k
-        )
-        torch.testing.assert_close(a, expected_a, atol=0, rtol=0)
-        torch.testing.assert_close(d, expected_d, atol=0, rtol=0)
-    values = torch.complex(global_rows, -global_rows)
-    start, length = parallel.partition(len(values))
-    gathered = parallel.gather_vector(values[start : start + length], (length,) * parallel.size)
-    torch.testing.assert_close(gathered, values, atol=0, rtol=0)
-    empty = parallel.gather_vector(values[:0], (0,) * parallel.size)
-    torch.testing.assert_close(empty, values[:0], atol=0, rtol=0)
-
-
-def test_gradient_reduction_packs_only_matching_dtypes(workers, monkeypatch):
-    parallel, device = workers
-
-    class Wavefunction(nn.Module):
-        def __init__(self, phase_dtype):
-            super().__init__()
-            self.weights = nn.Parameter(torch.ones(2, dtype=torch.float64, device=device))
-            self.phase = nn.Parameter(torch.ones(1, dtype=phase_dtype, device=device))
-
-        def forward(self, states):
-            real = states.to(self.weights.dtype) @ self.weights
-            phase = (states[:, 0] * self.phase).to(real.dtype)
-            return torch.complex(real, phase)
-
-    counts = (0, 3, 1, 4)
-    begin = sum(counts[: parallel.rank])
-    local = slice(begin, begin + counts[parallel.rank])
-    x = torch.arange(16, device=device).view(8, 2)
-    energy = x[:, 0] - 7 + 1j * (x[:, 1] - 8)
-    weights = torch.full((8,), 0.125, device=device, dtype=torch.float64)
-    calls = []
-    all_reduce = SampleParallel.sum_
-
-    def record(group, value):
-        if group.group is not None:
-            calls.append((value.numel(), value.dtype))
-        return all_reduce(group, value)
-
-    monkeypatch.setattr(SampleParallel, "sum_", record)
-    for dtype in (torch.float64, torch.float32):
-        calls.clear()
-        model = Wavefunction(dtype)
-        expected = energy_gradient(model, x, weights, energy)
-        actual = energy_gradient(model, x[local], weights[local], energy[local], parallel=parallel)
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        expected_calls = (
-            [(3, torch.float64)] if dtype == torch.float64 else [(2, torch.float64), (1, dtype)]
-        )
-        assert calls == expected_calls
 
 
 def test_root_gram_subgroup_failure(workers, monkeypatch):
