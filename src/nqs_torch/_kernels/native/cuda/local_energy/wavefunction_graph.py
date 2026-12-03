@@ -3,6 +3,7 @@
 import torch
 
 from nqs_torch._backend import is_volta
+from nqs_torch._dispatch import graph_kernels
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.models import NNBF
@@ -15,7 +16,7 @@ def _capture(execution, model, batch, stream, key):
     fixed = batch.clone()
     side = torch.cuda.Stream(device=batch.device)
     side.wait_stream(stream)
-    with execution.capture_operands() as operands, torch.cuda.stream(side):
+    with graph_kernels(), execution.capture_operands() as operands, torch.cuda.stream(side):
         # Warm the launchers and fill persistent cast buffers before capture.
         wavefunction_values(model, fixed)
         with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):

@@ -334,6 +334,7 @@ def test_cuda_packed_unique_on_current_stream():
 
 @pytest.mark.gpu
 def test_cuda_batched_lu_on_current_stream(monkeypatch):
+    from nqs_torch._dispatch import graph_kernels
     from nqs_torch.linalg import slogdet as auto_slogdet
 
     library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
@@ -358,6 +359,29 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
         assert info[0, 0].item() == 48 and torch.count_nonzero(info).item() == 1
         with pytest.raises(RuntimeError, match="column-major"):
             factor(matrix.contiguous())
+        if torch.cuda.get_device_capability() == (7, 0):
+            small = torch.randn((128, 10, 10), dtype=torch.float64, generator=generator)
+            small[0, :, -1] = 0
+            expected = torch.linalg.slogdet(small)
+            small = small.cuda()
+            graph = torch.cuda.CUDAGraph()
+            lu = torch.ops.nqs_torch_simt.cublas_lu
+            calls = []
+
+            def observe(matrix):
+                calls.append(torch.cuda.current_stream())
+                return lu(matrix)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.ops.nqs_torch_simt, "cublas_lu", observe)
+                with graph_kernels():
+                    auto_slogdet(small)
+                    with torch.cuda.graph(graph, stream=stream):
+                        captured = auto_slogdet(small)
+                graph.replay()
+                torch.testing.assert_close(tuple(v.cpu() for v in captured), tuple(expected))
+                auto_slogdet(small)
+            assert calls == [stream, stream]
         empty_pivots, empty_info = factor(matrix[:0])
         assert empty_pivots.shape == (0, 3, 48) and empty_info.shape == (0, 3)
         slogdet = torch.ops.nqs_torch_simt.warp_slogdet

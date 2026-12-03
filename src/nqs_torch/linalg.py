@@ -14,9 +14,6 @@ def slogdet(matrix):
     if (
         matrix.device.type == "cuda"
         and not torch.compiler.is_compiling()
-        # Small real batches already use PyTorch; avoid two dispatcher probes
-        # for each projection, tail and sampling call in NNBF.
-        and (matrix.dtype != torch.float64 or (matrix.ndim >= 2 and matrix.shape[-1] > 16))
         and not torch._C._are_functorch_transforms_active()
         and torch.autograd.forward_ad._current_level < 0
     ):
@@ -29,7 +26,8 @@ def slogdet(matrix):
             source = matrix.mT if matrix.mT.is_contiguous() else matrix.contiguous()
             return reduce_lu(source, *lu(source))
         if (
-            use_warp_slogdet(matrix)
+            (matrix.dtype != torch.float64 or (matrix.ndim >= 2 and matrix.shape[-1] > 16))
+            and use_warp_slogdet(matrix)
             and (warp := getattr(torch.ops.nqs_torch_simt, "warp_slogdet", None)) is not None
         ):
             # For contiguous row-major input, factor its transpose without a copy.

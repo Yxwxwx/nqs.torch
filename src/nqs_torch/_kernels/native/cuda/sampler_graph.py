@@ -2,6 +2,7 @@
 
 import torch
 
+from nqs_torch._dispatch import graph_kernels
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch.hilbert import Space
 from nqs_torch.sampler.rules import (
@@ -75,11 +76,12 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
         rng = generator.get_state()
         try:
             side.wait_stream(current)
-            with execution.capture_operands(), torch.cuda.stream(side):
+            with graph_kernels(), execution.capture_operands(), torch.cuda.stream(side):
                 sampler._trajectory(model, static, None, n_samples, steps, 0, generator, True)
             current.wait_stream(side)
             with (
                 torch.cuda.device(x.device),
+                graph_kernels(),
                 execution.capture_operands(),
                 torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"),
             ):

@@ -1,5 +1,8 @@
 """Select operator implementations without importing or initializing accelerators."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 
 from ._backend import has_triton, is_nvidia, is_volta
@@ -7,6 +10,17 @@ from ._backend import has_triton, is_nvidia, is_volta
 TRITON_COMPACT_MAX_SLOTS = 4096
 TRITON_PADDED_LATTICE_MIN_SITES = 10
 TRITON_DIRECT_LATTICE_MAX_BATCH = 128
+_GRAPH_KERNELS = ContextVar("nqs_torch_graph_kernels", default=False)
+
+
+@contextmanager
+def graph_kernels():
+    """Use the same capture-friendly implementations during warmup and capture."""
+    token = _GRAPH_KERNELS.set(True)
+    try:
+        yield
+    finally:
+        _GRAPH_KERNELS.reset(token)
 
 
 def validate_execution(execution):
@@ -190,8 +204,15 @@ def use_cublas_slogdet(matrix):
     if not 1 <= n <= 128:
         return False
     count = matrix.numel() // (n * n)
+    # Small real matrices amortize the private launchers over graph replays.
+    captured_small = (
+        _GRAPH_KERNELS.get()
+        and 2 <= n <= 16
+        and 128 <= count <= 4096
+        and matrix.dtype == torch.float64
+    )
     suitable = (matrix.dtype == torch.complex128 and not _small_complex_warp(n, count)) or (
-        matrix.dtype == torch.float64 and (16 < n <= 32 or n > 64)
+        matrix.dtype == torch.float64 and (16 < n <= 32 or n > 64 or captured_small)
     )
     return (
         suitable
