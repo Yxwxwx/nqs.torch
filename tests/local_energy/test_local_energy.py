@@ -254,6 +254,17 @@ def test_padded_cuda_exchange_and_signed_model():
         atol=1e-12,
     )
 
+    def chunked_model(states):
+        assert len(states) <= 64
+        return model(states)
+
+    torch.testing.assert_close(
+        local_energy(h, chunked_model, x.repeat((59, 1)), chunk_size=64),
+        expected.repeat(59),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
     def nodal_model(states):
         logs = model(states)
         match = (states == x[1]).all(dim=1)

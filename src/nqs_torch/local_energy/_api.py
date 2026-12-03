@@ -653,13 +653,23 @@ def _local_energy(
     else:
         capacity = H._plan.row_capacity
         slots = getattr(H._plan, "slot_count", capacity)
-    row_chunk = min(chunk_size, max(1, (1 << 21) // max(1, slots)))
+    row_limit = max(1, (1 << 21) // max(1, slots))
+    row_chunk = min(chunk_size, row_limit)
     stream_packed = (
         packed_molecule
         and nvidia
         and (logical.bits * x.shape[1] > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
     )
     use_fused = use_triton_reduction(nvidia, H.dtype, capacity, packed_molecule)
+    if (
+        use_fused
+        and len(x) > row_chunk
+        and x.shape[1] >= TRITON_PADDED_LATTICE_MIN_SITES
+        and H._definition is not None
+        and H._exchange is not None
+    ):
+        # Reuse distinct neighbor evaluations across rows while keeping each model chunk bounded.
+        row_chunk = min(4 * chunk_size, row_limit)
     padded_molecule = packed_molecule and not stream_packed
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
