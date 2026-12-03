@@ -1,0 +1,9 @@
+Checks: >
+  -*,
+  clang-analyzer-core.*,
+  bugprone-integer-division,
+  bugprone-sizeof-expression,
+  bugprone-use-after-move,
+  performance-for-range-copy,
+  performance-unnecessary-copy-initialization
+HeaderFilterRegex: '(^|/)csrc/.*'

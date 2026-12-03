@@ -4,6 +4,7 @@ from math import comb
 
 import numpy as np
 
+from nqs_torch.hamiltonian import _uses_compiled_rows
 from nqs_torch.hamiltonian._exchange import exchange_tables
 
 
@@ -72,7 +73,13 @@ def lower_binary(h, dtype, remaining):
     """Match homogeneous two-state charges fixing a population and exchange-only rows."""
     space = h.space
     n = len(space.dims)
-    if h._definition is None or not 2 <= n <= 24 or space.dims != (2,) * n or not space.axes:
+    if (
+        not _uses_compiled_rows(h)
+        or h._definition is None
+        or not 2 <= n <= 24
+        or space.dims != (2,) * n
+        or not space.axes
+    ):
         return None
     if remaining < 12 * (1 << n) or any(site != space.local[0] for site in space.local[1:]):
         return None

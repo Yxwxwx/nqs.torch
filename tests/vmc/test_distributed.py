@@ -1,7 +1,6 @@
 """Run on four actual Slurm workers with either Gloo or NCCL."""
 
 import os
-from datetime import timedelta
 
 import h5py
 import numpy as np
@@ -32,20 +31,10 @@ pytestmark = pytest.mark.distributed
 
 
 @pytest.fixture(scope="module")
-def workers():
-    if os.environ.get("WORLD_SIZE") != "4":
+def workers(distributed_device):
+    if dist.get_world_size() != 4:
         pytest.skip("run with four torchrun workers inside a Slurm allocation")
-    device = torch.device(os.environ.get("VMC_TEST_DEVICE", "cpu"))
-    if device.type == "cuda":
-        device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
-        torch.cuda.set_device(device)
-    dist.init_process_group(
-        "nccl" if device.type == "cuda" else "gloo", timeout=timedelta(seconds=75)
-    )
-    try:
-        yield SampleParallel(dist.group.WORLD), device
-    finally:
-        dist.destroy_process_group()
+    return SampleParallel(dist.group.WORLD), distributed_device
 
 
 class TinyModel(nn.Module):

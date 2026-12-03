@@ -194,6 +194,10 @@ Run profilers in separate captures when they compete for CUPTI or performance co
 - For nqs.cpp, compare equal ranks, physical model, weights/checkpoint, precision, samples/chains, updates, logging and checkpoint interval. The wall-time target is candidate/reference ≤ 1.00. Preserve the single-card workload on both sides for single-card comparisons. Existing anchors include `unit_test/backflow_regression.cpp`, `benchmark/README.md` and `docs/NQS_TECHNICAL_GUIDE.md`. N2 seed 3 is a two-rank reference. Fe2S2 seed 777, FP64, 4096 global walkers and 5000 updates is a later two-card comparison; archived times are historical context.
 - Report cold compilation, autotuning, and cache creation separately from steady-state execution. Warm both paths, alternate paired measurements and report median, dispersion, settings, independent numerical agreement and peak memory. Enclosing-stage times include relevant transfers, packing, sorting, communication and synchronization. Report the source revision, input path under `runs/`, output path under `logs/`, Slurm job IDs, bottleneck evidence, measured improvement and any outstanding check.
 
+## Git commits
+
+Create a Git commit only for a substantial, verified improvement, such as a working feature, a correctness fix, or a measured performance gain. Keep intermediate iterations in the working tree. Group the implementation, related tests, documentation, and formatting for the same improvement into one commit.
+
 ## Definition of done
 
 For refactors, record a correctness and representative performance baseline before editing. Verify production imports, tests, examples, and benchmark entry points after moving code. For performance-related changes, retain matched before/after correctness and timing evidence with input sizes, dtypes, baseline and candidate settings, warmup, latency or throughput, numerical discrepancies, and relevant peak memory. Review dependencies across layers, stale private paths, package contents, documentation, and any limits on the actual validation.

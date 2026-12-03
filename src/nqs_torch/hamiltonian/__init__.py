@@ -1,6 +1,7 @@
 """Block2-style custom Hamiltonians independent of eigensolvers and wavefunctions."""
 
-from functools import cached_property
+from functools import cached_property, partial
+from inspect import Parameter, signature
 from math import isfinite
 from numbers import Integral
 
@@ -16,6 +17,35 @@ from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
 
 __all__ = ["Q", "ConnectionEvents", "Connections", "Hamiltonian", "HamiltonianDriver"]
+
+
+def _uses_compiled_rows(h):
+    """Private row plans may bypass only an unmodified built-in provider."""
+    return type(h) is Hamiltonian and "connections" not in vars(h)
+
+
+def _with_execution(method, execution, *, opaque_keyword=False):
+    """Bind the optional selector once, without catching errors from user code."""
+    try:
+        parameters = signature(method).parameters.values()
+    except (TypeError, ValueError):
+        accepts_keyword = opaque_keyword  # Preserve the caller's established native signature.
+    else:
+        accepts_keyword = any(
+            p.kind == Parameter.VAR_KEYWORD
+            or (
+                p.name == "execution"
+                and p.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            )
+            for p in parameters
+        )
+    return partial(method, execution=execution) if accepts_keyword else method
+
+
+def _row_query(h, execution, *, validated=False, opaque_keyword=False):
+    if _uses_compiled_rows(h):
+        return partial(h._rows_checked if validated else h.connections, execution=execution)
+    return _with_execution(h.connections, execution, opaque_keyword=opaque_keyword)
 
 
 class HamiltonianDriver:

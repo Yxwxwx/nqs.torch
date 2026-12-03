@@ -29,6 +29,41 @@ def _matrix(complex_case):
     return (q * spectrum) @ q.conj().T, spectrum, q
 
 
+def test_ed_uses_public_rows_and_checks_their_hermiticity():
+    from nqs_torch.hamiltonian import Connections
+
+    # The compiled operator has zero off-diagonals; the replacement is dense.
+    h = _one_site(np.eye(4))
+    matrix = torch.tensor(
+        [[2, -1, 1, 0], [-1, -1, 0, 2], [1, 0, 1, 0], [0, 2, 0, 3]], dtype=torch.float64
+    )
+    selectors = []
+
+    def query(x, *, execution):
+        selectors.append(execution)
+        ids = x[:, 0]
+        elements = matrix[ids].clone()
+        diag = elements[torch.arange(len(ids)), ids].clone()
+        elements[torch.arange(len(ids)), ids] = 0
+        bra, ket = elements.nonzero(as_tuple=True)
+        offsets = torch.nn.functional.pad(torch.bincount(bra, minlength=len(x)).cumsum(0), (1, 0))
+        return Connections(diag, offsets, ket[:, None], elements[bra, ket])
+
+    h.connections = query
+    np.testing.assert_array_equal(h.to_scipy_csr(chunk_size=2).toarray(), matrix)
+    np.testing.assert_array_equal(h.as_linear_operator() @ np.eye(4), matrix)
+    lowest = torch.linalg.eigvalsh(matrix)[0]
+    for representation in ("dense", "csr", "matrix_free"):
+        selectors.clear()
+        result = h.diagonalize(k=1, representation=representation, execution="torch")
+        torch.testing.assert_close(result.eigenvalues[0], lowest)
+        assert set(selectors) == {"torch"}
+    matrix[0, 1] += 1
+    for representation in ("csr", "matrix_free"):
+        with pytest.raises(ValueError, match="Hermitian"):
+            h.diagonalize(k=1, representation=representation)
+
+
 def _verify(sol, matrix, spectrum, q, k):
     vec = sol.eigenvectors.cpu().numpy()
     roots = sol.eigenvalues.cpu().numpy()

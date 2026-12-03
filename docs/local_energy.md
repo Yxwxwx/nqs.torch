@@ -55,7 +55,9 @@ direct = local_energy(
 
 ## 接入自定义行提供者
 
-独立类型只需提供 `dtype` 与 `connections(x, *, execution)`。它负责验证自己的物理空间，并返回 `nqs_torch.hamiltonian.Connections`。矩阵行需合并同一目标并消零。估计器没有该对象的空间维数时按完整组态行去重。该接口适用于 `exact` 与 `semistochastic`。
+独立类型只需提供 `dtype` 与 `connections(x)`。支持后端选择的行提供者可声明关键字参数 `execution`，估计器会传入调用者的选择。行提供者负责验证自己的物理空间，合并同一目标并消零，返回 `nqs_torch.hamiltonian.Connections`。该接口适用于 `exact` 与 `semistochastic`。覆盖内置 H 的矩阵行后，若要使用 `direct`，还需提供与新矩阵行相符的提案。
+
+对于未公开 Python 签名的原生绑定，局域能沿用 `connections(x, execution=...)`，全空间期望值和 ED 调用 `connections(x)`。一个签名为 `connections(x, *, execution="auto")` 的 Python 方法可同时用于这三条路径。
 
 自带直接提案的对象可再提供 `prepare_connections(*, threshold, device)`，返回具有下列方法的只读计划。
 

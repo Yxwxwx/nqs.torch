@@ -17,7 +17,7 @@ from .._dispatch import (
     validate_execution,
 )
 from .._wavefunction import check_wavefunction_values, wavefunction_values
-from ..hamiltonian import Connections, Hamiltonian
+from ..hamiltonian import Connections, Hamiltonian, _row_query, _uses_compiled_rows, _with_execution
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
 from ..wavefunction import prepare_neighbors
@@ -386,9 +386,8 @@ def _packed_stochastic(
 
 
 def _tensor_estimate(
-    H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache
+    H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, builtin
 ):
-    builtin = isinstance(H, Hamiltonian)
     if (
         builtin
         and method == "semistochastic"
@@ -411,20 +410,36 @@ def _tensor_estimate(
     if builtin:
         dims = H.space.dims
         capacity = H._plan.row_capacity if method != "direct" else 0
-        connections = H._rows_checked
     else:
-        dims, capacity, connections = None, 0, H.connections
+        dims, capacity = None, 0
+    connections = (
+        _row_query(H, execution, validated=True, opaque_keyword=True)
+        if method != "direct"
+        else None
+    )
     plan = None
     if method == "direct":
         prepare = getattr(H, "prepare_connections", None)
-        if prepare is None:
+        inherited = getattr(prepare, "__func__", None) is Hamiltonian.prepare_connections
+        if prepare is None or (
+            inherited and getattr(H.connections, "__func__", None) is not Hamiltonian.connections
+        ):
             raise ValueError(
                 "direct connections are unavailable for this Hamiltonian; "
                 "use method='semistochastic' for exact-row sampling"
             )
-        options = {"execution": execution} if builtin else {}
-        plan = prepare(threshold=threshold, device=x.device, **options)
-        if builtin and n_draws and n_draws <= 4096 and getattr(plan, "packed_slots", 0):
+        plan = (
+            prepare(threshold=threshold, device=x.device, execution=execution)
+            if inherited
+            else _with_execution(prepare, execution)(threshold=threshold, device=x.device)
+        )
+        if (
+            builtin
+            and inherited
+            and n_draws
+            and n_draws <= 4096
+            and getattr(plan, "packed_slots", 0)
+        ):
             return _packed_stochastic(
                 plan, model, x, chunk_size, threshold, n_draws, generator, direct=True, cache=cache
             )
@@ -439,16 +454,14 @@ def _tensor_estimate(
         with record("local_energy.connections"):
             reduction = {}
             if method == "exact":
-                rows = connections(batch, execution=execution)
+                rows = connections(batch)
             else:
                 if plan is None:
                     packed = H._packed_rows(batch, execution) if builtin else None
                     if packed is not None:
                         exact_rows = packed[1]
-                    elif builtin:
-                        exact_rows = H._plan.rows(batch)
                     else:
-                        exact_rows = connections(batch, execution=execution)
+                        exact_rows = H._plan.rows(batch) if builtin else connections(batch)
                     diagonal, strong, weak = row_events(exact_rows, threshold, n_draws, generator)
                     if packed is not None:
                         strong = strong._replace(
@@ -566,56 +579,52 @@ def _local_energy(
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     validate_execution(execution)
-    if method != "exact" or not isinstance(H, Hamiltonian):
-        if method not in ("exact", "semistochastic", "direct"):
+    if method != "exact":
+        if method not in ("semistochastic", "direct"):
             raise ValueError("method must be 'exact', 'semistochastic' or 'direct'")
-        if method != "exact":
-            threshold = float(threshold)
-            n_draws = index(n_draws)
-            if not isfinite(threshold) or threshold < 0:
-                raise ValueError("threshold must be finite and nonnegative")
-            if n_draws < 0:
-                raise ValueError("n_draws must be nonnegative")
-            if threshold == 0:
-                method = "exact"
-        if isinstance(H, Hamiltonian):
-            if method == "exact":
-                return _local_energy(
-                    H,
-                    model,
-                    x,
-                    chunk_size=chunk_size,
-                    execution=execution,
-                    method="exact",
-                    threshold=0.0,
-                    n_draws=0,
-                    generator=None,
-                    amplitude_cache_bytes=budget,
-                    cache_info=cache_info,
-                    known=known,
-                )
-            x = H.space.check(x, execution=execution)
-        else:
-            if (
-                not isinstance(x, torch.Tensor)
-                or x.ndim != 2
-                or x.is_floating_point()
-                or x.is_complex()
-                or x.dtype == torch.bool
-            ):
-                raise TypeError("configurations must be an integer torch tensor [B,L]")
-            x = x.to(torch.int64)
-        if method != "exact" and generator is not None:
-            if not isinstance(generator, torch.Generator) or generator.device != x.device:
-                raise ValueError("generator must be a torch.Generator on the input device")
-        if not len(x):
-            return x.new_empty(0, dtype=H.dtype)
-        return _tensor_estimate(
-            H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache
-        )
-    x = H.space.check(x, execution=execution)
+        threshold = float(threshold)
+        n_draws = index(n_draws)
+        if not isfinite(threshold) or threshold < 0:
+            raise ValueError("threshold must be finite and nonnegative")
+        if n_draws < 0:
+            raise ValueError("n_draws must be nonnegative")
+        if threshold == 0:
+            method = "exact"
+    builtin = _uses_compiled_rows(H)
+    if isinstance(H, Hamiltonian):
+        x = H.space.check(x, execution=execution)
+    else:
+        if (
+            not isinstance(x, torch.Tensor)
+            or x.ndim != 2
+            or x.is_floating_point()
+            or x.is_complex()
+            or x.dtype == torch.bool
+        ):
+            raise TypeError("configurations must be an integer torch tensor [B,L]")
+        x = x.to(torch.int64)
+    if (
+        method != "exact"
+        and generator is not None
+        and (not isinstance(generator, torch.Generator) or generator.device != x.device)
+    ):
+        raise ValueError("generator must be a torch.Generator on the input device")
     if not len(x):
         return x.new_empty(0, dtype=H.dtype)
+    if method != "exact" or not builtin:
+        return _tensor_estimate(
+            H,
+            model,
+            x,
+            chunk_size,
+            execution,
+            method,
+            threshold,
+            n_draws,
+            generator,
+            cache,
+            builtin,
+        )
 
     energies, statuses = [], []
     # Bound both the padded excitation workspace and each call to the model.

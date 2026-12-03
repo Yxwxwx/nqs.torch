@@ -22,3 +22,5 @@ plan/
 /benchmarks/
 /profiling/
 /csrc/benchmarks/
+/csrc/compile_commands.json
+/csrc/.cache/

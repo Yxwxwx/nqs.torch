@@ -10,7 +10,7 @@ from nqs_torch._wavefunction import check_wavefunction_values, model_device, wav
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
-from nqs_torch.hamiltonian import Hamiltonian
+from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
 from nqs_torch.hilbert._configuration import bounded_dimension
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import prepare_log_adjoint
@@ -114,8 +114,7 @@ class FullSumState:
         self._row_workspace()
         if (
             self.execution != "auto"
-            or type(H) is not Hamiltonian
-            or "connections" in vars(H)
+            or not _uses_compiled_rows(H)
             or (device.type != "cpu" and not use_nvidia_csr(device, self.execution))
         ):
             self._csr = None
@@ -138,9 +137,7 @@ class FullSumState:
         if not len(states):
             return result
         chunk, _ = self._row_workspace()
-        connections = H.connections
-        if type(H) is Hamiltonian and "connections" not in vars(H):
-            connections = partial(connections, execution=self.execution)
+        connections = _row_query(H, self.execution)
         start = 0
         for batch in states.split(chunk):
             rows = connections(batch)

@@ -6,10 +6,10 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
-#include <cub/block/block_scan.cuh>
-#include <cuda_runtime.h>
 #include <algorithm>
 #include <cstdint>
+#include <cub/block/block_scan.cuh>
+#include <cuda_runtime.h>
 #include <tuple>
 #include <type_traits>
 
@@ -37,8 +37,8 @@ __device__ Word read_word(const Word* left, const Word* right, int center_count,
 
 template <class Word, class Unsigned>
 __global__ void insert_words(const Word* left, const Word* right, int center_count, int size,
-                             int mask, unsigned* slots,
-                             int* input_slot, int* slot_rank, Word* unique, int* count) {
+                             int mask, unsigned* slots, int* input_slot, int* slot_rank,
+                             Word* unique, int* count) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int slot = 0;
     bool owner = false;
@@ -73,11 +73,10 @@ __global__ void insert_words(const Word* left, const Word* right, int center_cou
     }
 }
 
-
 template <class Word, class Unsigned>
 __global__ void finish(const int* input_slot, const int* slot_rank, int size, int64_t* inverse,
-                       const Word* unique, int64_t* states, const int* used, int sites,
-                       int bits, int inverse_blocks, int decode_blocks) {
+                       const Word* unique, int64_t* states, const int* used, int sites, int bits,
+                       int inverse_blocks, int decode_blocks) {
     const int lane = threadIdx.x & 31;
     if (blockIdx.x < inverse_blocks) {
         const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -97,19 +96,19 @@ __global__ void finish(const int* input_slot, const int* slot_rank, int size, in
 
 using Result = std::tuple<at::Tensor, at::Tensor>;
 
-Result deduplicate(const at::Tensor& centers, const at::Tensor& neighbors,
-                   int64_t sites = 0, int64_t bits = 0) {
+Result deduplicate(const at::Tensor& centers, const at::Tensor& neighbors, int64_t sites = 0,
+                   int64_t bits = 0) {
     TORCH_CHECK(centers.is_cuda() && centers.dim() == 1, "expected a CUDA word vector");
     TORCH_CHECK(centers.scalar_type() == at::kInt || centers.scalar_type() == at::kLong,
                 "packed words require int32 or int64");
     const bool decode = neighbors.defined();
     auto size = centers.numel();
     if (decode) {
-        TORCH_CHECK(neighbors.device() == centers.device() && neighbors.dim() == 1
-                        && neighbors.scalar_type() == centers.scalar_type(),
+        TORCH_CHECK(neighbors.device() == centers.device() && neighbors.dim() == 1 &&
+                        neighbors.scalar_type() == centers.scalar_type(),
                     "center and neighbor word vectors must share device and dtype");
-        TORCH_CHECK((bits == 1 || bits == 2) && sites > 0
-                        && sites <= 8 * centers.element_size() / bits,
+        TORCH_CHECK((bits == 1 || bits == 2) && sites > 0 &&
+                        sites <= 8 * centers.element_size() / bits,
                     "site bits exceed packed word width");
         size += neighbors.numel();
     }
@@ -150,8 +149,8 @@ Result deduplicate(const at::Tensor& centers, const at::Tensor& neighbors,
         finish<Word, Unsigned><<<blocks + decode_blocks, threads, 0, stream>>>(
             locations.const_data_ptr<int>(), ranking.const_data_ptr<int>(), n,
             inverse.mutable_data_ptr<int64_t>(), unique.const_data_ptr<Word>(),
-            decode ? output.mutable_data_ptr<int64_t>() : nullptr,
-            used.const_data_ptr<int>(), sites, bits, blocks, decode_blocks);
+            decode ? output.mutable_data_ptr<int64_t>() : nullptr, used.const_data_ptr<int>(),
+            sites, bits, blocks, decode_blocks);
     };
     if (centers.scalar_type() == at::kInt)
         run(int32_t{});
@@ -161,15 +160,13 @@ Result deduplicate(const at::Tensor& centers, const at::Tensor& neighbors,
     return {output.narrow(0, 0, used.item<int>()), inverse};
 }
 
-}  // namespace
+} // namespace
 
 namespace nqs_torch {
-PackedUniqueResult unique_codes(const at::Tensor& input) {
-    return deduplicate(input, {});
-}
+PackedUniqueResult unique_codes(const at::Tensor& input) { return deduplicate(input, {}); }
 
-PackedUniqueResult packed_states(const at::Tensor& centers, const at::Tensor& neighbors, int64_t sites,
-                     int64_t bits) {
+PackedUniqueResult packed_states(const at::Tensor& centers, const at::Tensor& neighbors,
+                                 int64_t sites, int64_t bits) {
     return deduplicate(centers, neighbors, sites, bits);
 }
-}  // namespace nqs_torch
+} // namespace nqs_torch

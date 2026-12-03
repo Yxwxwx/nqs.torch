@@ -83,7 +83,7 @@ def test_external_exact_rows_threshold_and_sampling_moments():
         assert delta.abs() < 5 * result.std() / len(x) ** 0.5
 
 
-def test_direct_external_probabilities_counts_and_large_effective_weight():
+def test_direct_external_probabilities_counts_and_large_effective_weight(monkeypatch):
     batches = []
 
     class Direct:
@@ -121,6 +121,8 @@ def test_direct_external_probabilities_counts_and_large_effective_weight():
         return 1
 
     model.inference_chunk_size = inference_chunk_size
+    # A native prepare callback can accept only its two documented keywords.
+    monkeypatch.setattr(Direct.prepare_connections, "__signature__", object(), raising=False)
     x = torch.tensor([[0], [0]])
     for execution, max_batch in (("auto", 1), ("torch", 2)):
         estimator = LocalEnergyEstimator(

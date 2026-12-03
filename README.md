@@ -11,3 +11,4 @@ nqs.torch 是一个面向神经量子态、格点模型和量子化学的 Python
 - [内置波函数与自旋适配 backflow](docs/models.md)
 - [自回归波函数与直接 Born 抽样](docs/autoregressive.md)
 - [quimb 张量网络与神经关联因子](docs/tensor_network.md)
+- [C++ 和 CUDA 算子的编辑环境](docs/native_development.md)

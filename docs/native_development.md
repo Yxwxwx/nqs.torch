@@ -1,0 +1,16 @@
+# 编辑 C++ 和 CUDA 算子
+
+在仓库根目录运行以下命令，为 `csrc/` 生成当前环境的编译数据库。脚本读取已安装 PyTorch 的头文件目录和 C++ ABI。编辑 CUDA 源文件还需要与 PyTorch 匹配的 NVIDIA 开发工具包，包括 cuBLAS 和 CCCL 头文件。可加载集群的 CUDA module，或将 `CUDA_HOME` 设为工具包根目录。
+
+```bash
+uv run --no-sync python tools/clangd.py
+```
+
+打开仓库中的原生源码时，clangd 会读取 `csrc/.clangd` 和生成的 `csrc/compile_commands.json`。数据库包含本机绝对路径，切换虚拟环境、工具包或移动检出目录后重新运行命令。只有 CPU 开发环境时，脚本也能为 C++ 绑定和头文件生成条目。
+
+默认用 Volta 的 `sm_70` 分析 CUDA 源码；例如为另一架构运行 `tools/clangd.py --cuda-arch sm_89`。此参数仅供编辑器使用。实际扩展仍使用 PyTorch 的构建流程和 `TORCH_CUDA_ARCH_LIST`。
+
+```bash
+clang-format --dry-run --Werror csrc/cuda/*/*.{cpp,cu,h}
+clang-tidy -p csrc csrc/cuda/linalg/cublas_lu.cu
+```

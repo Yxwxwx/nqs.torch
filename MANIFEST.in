@@ -1,2 +1,8 @@
+include .python-version uv.lock
+include csrc/.clangd csrc/.clang-format csrc/.clang-tidy
 recursive-include csrc *.cpp *.cu *.h
 prune csrc/benchmarks
+recursive-include docs *.md
+recursive-include examples *.py
+recursive-include tests *.py
+include tools/*.py tools/*.sbatch tools/*.sh

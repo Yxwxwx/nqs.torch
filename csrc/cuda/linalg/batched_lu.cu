@@ -3,8 +3,8 @@
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 
 #include <math_constants.h>
 
@@ -31,7 +31,7 @@ __global__ void warp_slogdet_kernel(const Input* matrices, Compute* logs, int co
     // Unroll the columns so both rows stay in registers for the life of the warp.
     Compute lower[N], upper[N];
     bool bad = false;
-    #pragma unroll
+#pragma unroll
     for (int j = 0; j < N; ++j) {
         lower[j] = static_cast<Compute>(a[j * N + lane]);
         upper[j] = lane + 32 < N ? static_cast<Compute>(a[j * N + lane + 32]) : Compute{};
@@ -50,13 +50,13 @@ __global__ void warp_slogdet_kernel(const Input* matrices, Compute* logs, int co
     bool active_low = true, active_high = lane + 32 < N;
     Compute diag_low = 1.0, diag_high = 1.0;
     int parity = 0;
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < N; ++k) {
         const Compute low = active_low ? fabs(lower[k]) : -1.0;
         const Compute high = active_high ? fabs(upper[k]) : -1.0;
         const bool overflow = __any_sync(full, !isfinite(low) || !isfinite(high));
         Compute top = fmax(low, high);
-        #pragma unroll
+#pragma unroll
         for (int delta = 16; delta; delta >>= 1)
             top = fmax(top, __shfl_xor_sync(full, top, delta));
         const unsigned lo = __ballot_sync(full, low == top && active_low);
@@ -87,7 +87,7 @@ __global__ void warp_slogdet_kernel(const Input* matrices, Compute* logs, int co
         const Compute inv = normal ? __drcp_rn(d) : 0.0;
         const Compute lo_scale = normal ? lower[k] * inv : lower[k] / d;
         const Compute hi_scale = normal ? upper[k] * inv : upper[k] / d;
-        #pragma unroll
+#pragma unroll
         for (int j = k + 1; j < N; ++j) {
             const Compute v = __shfl_sync(full, upper_wins ? upper[j] : lower[j], pivot);
             if (active_low)
@@ -97,7 +97,7 @@ __global__ void warp_slogdet_kernel(const Input* matrices, Compute* logs, int co
         }
     }
     Compute total = log(fabs(diag_low)) + log(fabs(diag_high));
-    #pragma unroll
+#pragma unroll
     for (int delta = 16; delta; delta >>= 1)
         total += __shfl_down_sync(full, total, delta);
     if (lane == 0) {
@@ -120,11 +120,10 @@ constexpr auto warp_launchers(std::index_sequence<I...>) {
 }
 
 // A compile-time order lets the compiler assign the matrix columns to registers.
-constexpr auto warp_launch = warp_launchers<double, double>(
-    std::make_index_sequence<warp_max_order - warp_min_order + 1>{});
+constexpr auto warp_launch =
+    warp_launchers<double, double>(std::make_index_sequence<warp_max_order - warp_min_order + 1>{});
 
-template <typename Scalar>
-__device__ Scalar broadcast(Scalar value, int lane) {
+template <typename Scalar> __device__ Scalar broadcast(Scalar value, int lane) {
     return {__shfl_sync(0xffffffffu, value.real(), lane),
             __shfl_sync(0xffffffffu, value.imag(), lane)};
 }
@@ -165,9 +164,9 @@ __global__ void complex_slogdet(const Input* input, Scalar* output, int order) {
         const Scalar high = high_live ? data[k * order + second] : Scalar{};
         const Real low_abs = low_live ? hypot(low.real(), low.imag()) : Real{-1};
         const Real high_abs = high_live ? hypot(high.real(), high.imag()) : Real{-1};
-        const bool overflow = __any_sync(
-            full, !isfinite(low.real()) || !isfinite(low.imag()) ||
-                  !isfinite(high.real()) || !isfinite(high.imag()));
+        const bool overflow =
+            __any_sync(full, !isfinite(low.real()) || !isfinite(low.imag()) ||
+                                 !isfinite(high.real()) || !isfinite(high.imag()));
         Real top = fmax(low_abs, high_abs);
         for (int delta = 16; delta; delta >>= 1)
             top = fmax(top, __shfl_xor_sync(full, top, delta));
@@ -198,10 +197,10 @@ __global__ void complex_slogdet(const Input* input, Scalar* output, int order) {
             phase *= Scalar(scaled.real() / norm, scaled.imag() / norm);
         }
         const Scalar inverse(scaled.real() / norm2, -scaled.imag() / norm2);
-        const Scalar lo_factor = low_live ? Scalar(low.real() / scale, low.imag() / scale) * inverse
-                                          : Scalar{};
-        const Scalar hi_factor = high_live ? Scalar(high.real() / scale, high.imag() / scale) * inverse
-                                           : Scalar{};
+        const Scalar lo_factor =
+            low_live ? Scalar(low.real() / scale, low.imag() / scale) * inverse : Scalar{};
+        const Scalar hi_factor =
+            high_live ? Scalar(high.real() / scale, high.imag() / scale) * inverse : Scalar{};
         for (int j = k + 1; j < order; ++j) {
             const Scalar entry = lane == pivot_lane ? data[j * order + pivot_row] : Scalar{};
             const Scalar v = broadcast(entry, pivot_lane);
@@ -222,13 +221,14 @@ __global__ void complex_slogdet(const Input* input, Scalar* output, int order) {
     }
 }
 
-}  // namespace
+} // namespace
 
 at::Tensor warp_slogdet(const at::Tensor& matrix) {
     const auto width = matrix_order(matrix);
     const bool complex = matrix.is_complex();
     TORCH_CHECK(width >= (complex ? 1 : warp_min_order) && width <= warp_max_order,
-                "warp_slogdet requires matrix order 33 through 64 for float64 or 1 through 64 for complex128");
+                "warp_slogdet requires matrix order 33 through 64 for float64 or 1 through 64 for "
+                "complex128");
     const auto count = matrix.numel() / (width * width);
     TORCH_CHECK(count <= std::numeric_limits<int>::max() / 2, "warp_slogdet batch is too large");
     const c10::cuda::CUDAGuard guard(matrix.device());
@@ -242,18 +242,18 @@ at::Tensor warp_slogdet(const at::Tensor& matrix) {
             const int bytes = width * width * sizeof(Scalar);
             if (bytes > 48 * 1024)
                 // A fixed limit prevents concurrent launches from lowering one another's limit.
-                C10_CUDA_CHECK(cudaFuncSetAttribute((complex_slogdet<Scalar, Scalar>),
-                    cudaFuncAttributeMaxDynamicSharedMemorySize,
+                C10_CUDA_CHECK(cudaFuncSetAttribute(
+                    (complex_slogdet<Scalar, Scalar>), cudaFuncAttributeMaxDynamicSharedMemorySize,
                     warp_max_order * warp_max_order * sizeof(Scalar)));
             complex_slogdet<Scalar, Scalar><<<count, 32, bytes, stream>>>(
                 matrix.const_data_ptr<Scalar>(), result.data_ptr<Scalar>(), width);
         } else {
-            warp_launch[width - warp_min_order](
-                matrix.const_data_ptr<double>(), result.data_ptr<double>(), count, stream);
+            warp_launch[width - warp_min_order](matrix.const_data_ptr<double>(),
+                                                result.data_ptr<double>(), count, stream);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return result;
 }
 
-}  // namespace nqs_torch
+} // namespace nqs_torch

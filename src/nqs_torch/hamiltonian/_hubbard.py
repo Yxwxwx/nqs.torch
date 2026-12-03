@@ -1,6 +1,7 @@
-"""Triton execution for recognized real spinful Hubbard products (one 32-bit Fock word)."""
+"""Packed rows for real spin-conserving hopping and uniform double occupancy."""
 
 from collections import defaultdict
+from functools import reduce
 
 import numpy as np
 import torch
@@ -13,45 +14,50 @@ def lower_hubbard(h):
     n = len(h.space.dims)
     if n < 2 or n > 16 or h.dtype != torch.float64 or h.space.dims != (4,) * n:
         return None
-    if h._expression.odd != frozenset("cdCD"):
+    if any(not np.array_equal(p, [1, -1, -1, 1]) for p in h._plan._parities):
         return None
-    a, b = np.zeros((4, 4)), np.zeros((4, 4))
-    a[1, 0] = a[3, 2] = b[2, 0] = 1
-    b[3, 1] = -1
-    standard = {"c": a, "d": a.T, "C": b, "D": b.T, "N": np.diag([0, 0, 0, 1])}
-    for ops, parity in zip(h._definition.operators, h._plan._parities):
-        if not np.array_equal(parity, [1, -1, -1, 1]):
-            return None
-        if any(name not in ops or not np.array_equal(ops[name], m) for name, m in standard.items()):
-            return None
+    up, down = np.zeros((4, 4)), np.zeros((4, 4))
+    up[1, 0] = up[3, 2] = down[2, 0] = 1
+    down[3, 1] = -1
+    double = np.diag([0, 0, 0, 1])
+    operators = h._definition.operators
     coefficient = defaultdict(float)
     onsite = [0.0] * n
-    edges = set()
     for term, c in h._expression.original:
         if c == 0:
             continue
-        if np.imag(c) != 0:
+        if not term or np.imag(c) != 0:
             return None
-        if len(term) == 1 and term[0][1] == "N":
-            onsite[term[0][0]] += float(np.real(c))
+        i = term[0][0]
+        if all(site == i for site, _ in term):
+            product = reduce(np.matmul, (operators[i][name] for _, name in term))
+            if not np.array_equal(product, double):
+                return None
+            onsite[i] += float(np.real(c))
             continue
         if len(term) != 2:
             return None
         (i, a), (j, b) = term
-        if i == j or (a, b) not in {("c", "d"), ("C", "D")}:
+        left, right = operators[i][a], operators[j][b]
+        # RowPlan has already validated each matrix's declared fermion parity.
+        for spin, creator in enumerate((up, down)):
+            if np.array_equal(left, creator) and np.array_equal(right, creator.T):
+                coefficient[i, j, spin] += c.real
+                break
+            if np.array_equal(left, creator.T) and np.array_equal(right, creator):
+                coefficient[j, i, spin] -= c.real  # Anticommute across sites.
+                break
+        else:
             return None
-        coefficient[i, j, a] += float(np.real(c))
-        edges.add((min(i, j), max(i, j)))
-    if not edges or not all(u == onsite[0] for u in onsite):
+    if not coefficient or not all(u == onsite[0] for u in onsite):
         return None
     flip, interior, hops = [0], [0], [0.0]
+    edges = {(min(i, j), max(i, j)) for i, j, _ in coefficient}
     for i, j in sorted(edges):
-        v = coefficient[i, j, "c"]
-        if not all(
-            v == coefficient[p, q, spin] for p, q in ((i, j), (j, i)) for spin in ("c", "C")
-        ):
-            return None
         for spin in range(2):
+            v = coefficient[i, j, spin]
+            if v != coefficient[j, i, spin]:
+                return None
             p, q = 2 * i + spin, 2 * j + spin
             flip.append((1 << p) | (1 << q))
             interior.append((1 << q) - (1 << (p + 1)))
@@ -123,6 +129,3 @@ class HubbardRows:
         return torch.from_numpy(code.view(np.int32)), compact_cpu(
             both * self.interaction + self.constant, word ^ flip, w
         )
-
-    def compact(self, x):
-        return self.packed(x, True)[1].unpack(self.sites, 2)

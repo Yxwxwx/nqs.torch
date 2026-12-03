@@ -1,5 +1,7 @@
 # 稀疏精确对角化
 
+若为已编译的 H 覆盖 `connections`，CSR、矩阵自由乘法和求谱都使用新的矩阵行。此时每行最多按整个扇区的列数预留空间，厄米性按实际矩阵元核对。`H.to_scipy_csr(execution="torch")` 可显式选择可移植的行实现。
+
 先按[自定义 Hamiltonian](hamiltonian.md)定义物理算符和目标扇区。
 
 ## 求解接口

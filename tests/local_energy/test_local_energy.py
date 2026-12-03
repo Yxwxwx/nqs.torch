@@ -90,6 +90,61 @@ def test_pure_diagonal_with_complex_model():
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_overridden_matrix_rows_reach_sampled_and_full_sum_estimators(device, monkeypatch):
+    from nqs_torch.hamiltonian import Hamiltonian
+    from nqs_torch.vqs import FullSumState
+
+    base = one_site(np.diag([0.5, 1.5]))
+    calls = []
+
+    class Shifted(Hamiltonian):
+        def connections(self, x, *, execution):
+            calls.append(execution)
+            rows = super().connections(x, execution=execution)
+            return rows._replace(diagonal=rows.diagonal + 4)
+
+    shifted = Shifted(base._definition, base._expression, base.space)
+    original = base.connections
+
+    def rows_only(x):
+        rows = original(x)
+        return rows._replace(diagonal=rows.diagonal + 4)
+
+    base.connections = rows_only
+    x = torch.tensor([[1], [0], [1]], device=device)
+
+    class Uniform(torch.nn.Module):
+        def forward(self, y):
+            return self.log_amplitude.expand(len(y))
+
+    model = Uniform()
+    model.register_buffer("log_amplitude", torch.zeros((), dtype=torch.float64, device=device))
+    expected = torch.tensor([5.5, 4.5, 5.5], dtype=torch.float64, device=device)
+    for h in (base, shifted):
+        with pytest.raises(TypeError, match="integer torch tensor"):
+            local_energy(h, model, x.new_empty((0, 2)))
+        for execution in ("torch", "auto"):
+            for method, threshold in (("exact", 0), ("direct", 0), ("semistochastic", 0.25)):
+                result = local_energy(
+                    h, model, x, execution=execution, method=method, threshold=threshold
+                )
+                torch.testing.assert_close(result, expected)
+            assert FullSumState(h.space, model, execution=execution).expect(
+                h
+            ).real.item() == pytest.approx(5)
+        with pytest.raises(ValueError, match="direct connections are unavailable"):
+            local_energy(h, model, x, method="direct", threshold=0.25)
+    assert "torch" in calls and "auto" in calls
+
+    def opaque_signature(_):
+        raise ValueError("native binding has no Python signature")
+
+    monkeypatch.setattr("nqs_torch.hamiltonian.signature", opaque_signature)
+    assert FullSumState(base.space, model).expect(base).real.item() == pytest.approx(5)
+    torch.testing.assert_close(local_energy(shifted, model, x, execution="torch"), expected)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_custom_neighbor_evaluator_through_custom_hamiltonian(device):
     matrix = np.array([[1.0, 2j, 0], [-2j, 0, 1], [0, 1, 2]])
     h = one_site(matrix)

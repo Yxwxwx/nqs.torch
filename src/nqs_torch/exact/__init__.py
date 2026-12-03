@@ -10,6 +10,7 @@ from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator
 
 from nqs_torch._backend import available_memory, resolve_device
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
+from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
 
 from ._block import solve_block
 from ._operator import (
@@ -21,6 +22,7 @@ from ._operator import (
     _device_csr_mm,
     _matrix_free,
     _numpy_dtype,
+    _row_slots,
 )
 
 
@@ -139,9 +141,9 @@ def _arpack(apply, d, k, dtype, tol, maxiter, seed, ncv):
     return e, u, calls, complete
 
 
-def _checked_csr(h, chunk, budget, assume):
-    matrix = h.to_scipy_csr(chunk_size=chunk, memory_budget_bytes=budget)
-    if h._plan.hermitian:
+def _checked_csr(h, chunk, budget, assume, execution):
+    matrix = h.to_scipy_csr(chunk_size=chunk, memory_budget_bytes=budget, execution=execution)
+    if _uses_compiled_rows(h) and h._plan.hermitian:
         return matrix, "compiled adjoint pairing"
     if assume:
         return matrix, "user declaration"
@@ -151,23 +153,36 @@ def _checked_csr(h, chunk, budget, assume):
     return matrix, "full sector sparse comparison (1e-12 absolute)"
 
 
-def _check_matrix_free(h, assume):
-    if h._plan.hermitian:
+def _check_matrix_free(h, assume, execution):
+    compiled = _uses_compiled_rows(h)
+    if compiled and h._plan.hermitian:
         return "compiled adjoint pairing"
     if assume:
         return "user declaration"
-    work = h.index.dimension * max(1, h._plan.row_capacity) ** 2 * len(h.space.dims)
+    capacity = h._plan.row_capacity if compiled else _row_slots(h)
+    work = h.index.dimension * max(1, capacity) ** 2 * len(h.space.dims)
     # shortcut: stream all reverse entries for small cases; larger unpaired expressions need a declaration.
     if work > 2_000_000:
         raise ValueError(
             "matrix-free cannot prove Hermiticity by compiled adjoint pairing; "
             "use CSR to check the full sector or declare assume_hermitian=True"
         )
+    query = _row_query(h, execution, validated=True)
+
+    def row(state):
+        if compiled:
+            return h._plan.reference_row(state, h._definition, h._expression)
+        entries = query(torch.tensor([state], dtype=torch.int64))
+        values = dict(
+            zip(map(tuple, entries.states.tolist()), entries.values.tolist(), strict=True)
+        )
+        values[state] = entries.diagonal.item()
+        return values
+
     for x in h.index.iter_chunks(chunk_size=32):
         for bra in map(tuple, x.tolist()):
-            ref = h._plan.reference_row
-            for ket, value in ref(bra, h._definition, h._expression).items():
-                reverse = ref(ket, h._definition, h._expression).get(bra, 0)
+            for ket, value in row(bra).items():
+                reverse = row(ket).get(bra, 0)
                 if abs(value - np.conj(reverse)) > 1e-12:
                     raise ValueError(f"Hamiltonian is not Hermitian at {bra}, {ket}")
     return "streamed full-sector reverse-entry comparison (1e-12 absolute)"
@@ -257,7 +272,8 @@ def diagonalize(
                 vector_bytes += item * ((shard.world + 1) * resident * min(d, k + 2))
     csr_bytes = _csr_budget(h, None if shard is None else shard.padded_rows)
     csr_copies = 1 if on_cpu else 2
-    if not h._plan.hermitian and not assume_hermitian:
+    compiled = _uses_compiled_rows(h)
+    if not (compiled and h._plan.hermitian) and not assume_hermitian:
         csr_copies = max(csr_copies, 4)
     reason = "explicit user selection"
     if representation == "auto" and device.type not in ("cpu", "cuda"):
@@ -282,7 +298,7 @@ def diagonalize(
     cpu_matmul = None
     if d == 1:
         x = next(h.index.iter_chunks(1, device))
-        diagonal = h._plan.rows(x).diagonal
+        diagonal = _row_query(h, execution, validated=True)(x).diagonal
         if diagonal.is_complex() and abs(diagonal.imag.item()) > 1e-12:
             raise ValueError("D=1 Hamiltonian has a nonreal diagonal")
         e = diagonal.real
@@ -298,9 +314,9 @@ def diagonalize(
     else:
         if has_csr:
             if shard is None:
-                matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian)
+                matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian, execution)
             else:
-                hermiticity = _check_matrix_free(h, assume_hermitian)
+                hermiticity = _check_matrix_free(h, assume_hermitian, execution)
                 available = (
                     budget - vector_bytes - csr_copies * csr_bytes - chunk * _bytes_per_row(h)
                 )
@@ -337,7 +353,7 @@ def diagonalize(
                     return torch.from_numpy(cpu_matmul(v.numpy()))
 
         else:
-            hermiticity = _check_matrix_free(h, assume_hermitian)
+            hermiticity = _check_matrix_free(h, assume_hermitian, execution)
             chunk = _budgeted_chunk(h, budget, vector_bytes, chunk, min(d, k + 2))
             available = budget - vector_bytes - _bytes_per_row(h, min(d, k + 2))
             apply = _matrix_free(
@@ -349,7 +365,12 @@ def diagonalize(
                 shard=shard,
             )
 
-        if h._definition is not None and h._plan.row_capacity == 0 and representation != "dense":
+        if (
+            compiled
+            and h._definition is not None
+            and h._plan.row_capacity == 0
+            and representation != "dense"
+        ):
             e = torch.full((k,), np.real(h._plan.constant), dtype=torch.float64, device=device)
             start, stop = (0, d) if shard is None else (shard.rows.start, shard.rows.stop)
             u = torch.zeros((stop - start, k), dtype=dtype, device=device)

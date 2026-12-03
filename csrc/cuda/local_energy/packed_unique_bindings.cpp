@@ -4,7 +4,8 @@
 
 TORCH_LIBRARY_FRAGMENT(nqs_torch_simt, ops) {
     ops.def("packed_unique(Tensor input) -> (Tensor, Tensor)");
-    ops.def("packed_states(Tensor centers, Tensor neighbors, int sites, int bits) -> (Tensor, Tensor)");
+    ops.def(
+        "packed_states(Tensor centers, Tensor neighbors, int sites, int bits) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(nqs_torch_simt, CUDA, ops) {

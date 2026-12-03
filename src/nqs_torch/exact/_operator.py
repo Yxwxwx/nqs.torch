@@ -7,7 +7,8 @@ import torch
 from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import LinearOperator
 
-from nqs_torch._dispatch import use_column_spmv, use_nvidia_triton
+from nqs_torch._dispatch import use_column_spmv, use_nvidia_triton, validate_execution
+from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
 
 from ._binary import lower_binary
 
@@ -18,13 +19,15 @@ def _numpy_dtype(h):
     return np.dtype(np.complex128 if h.dtype == torch.complex128 else np.float64)
 
 
-def _upper_nnz(h):
+def _row_slots(h):
+    """Bound distinct columns including the diagonal, even for overridden rows."""
     d = h.index.dimension
-    return d * min(d, h._plan.row_capacity + 1)
+    return min(d, h._plan.row_capacity + 1) if _uses_compiled_rows(h) else d
 
 
 def _index_dtype(h):
-    return np.int32 if max(h.index.dimension, _upper_nnz(h)) <= np.iinfo(np.int32).max else np.int64
+    d = h.index.dimension
+    return np.int32 if d * max(1, _row_slots(h)) <= np.iinfo(np.int32).max else np.int64
 
 
 def _csr_budget(h, rows=None):
@@ -32,15 +35,16 @@ def _csr_budget(h, rows=None):
         rows = h.index.dimension
     item = _numpy_dtype(h).itemsize
     idx = np.dtype(_index_dtype(h)).itemsize
-    nnz = rows * min(h.index.dimension, h._plan.row_capacity + 1)
+    nnz = rows * _row_slots(h)
     return nnz * (item + idx) + (rows + 1) * idx
 
 
 def _bytes_per_row(h, columns=1):
     """Conservative tensor scratch bound for expansion, coalescing, and multiplication."""
     sites = len(h.space.dims)
-    slots = h._plan.row_capacity + 1
-    extra_slots = getattr(h._plan, "slot_count", 0)
+    compiled = _uses_compiled_rows(h)
+    slots = h._plan.row_capacity + 1 if compiled else h.index.dimension
+    extra_slots = getattr(h._plan, "slot_count", 0) if compiled else 0
     return 192 * sites * slots + 128 * slots * max(1, columns) + 96 * extra_slots + 256
 
 
@@ -62,17 +66,25 @@ def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
 
 def _general_blocks(h, chunk_size, start, stop, execution):
     basis = h.index
+    query = _row_query(h, execution, validated=True)
+    rank = basis._rank if _uses_compiled_rows(h) else basis.rank
     for x in basis.iter_chunks(chunk_size, start=start, stop=stop):
-        diag, offsets, states, values = h._rows_checked(x, execution)
-        yield diag.numpy(), offsets.numpy(), basis._rank(states).numpy(), values.numpy()
+        diag, offsets, states, values = query(x)
+        yield (
+            diag.numpy(force=True),
+            offsets.numpy(),
+            rank(states).numpy(),
+            values.numpy(force=True),
+        )
 
 
-def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
+def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET, execution="auto"):
     """Assemble sorted CSR on CPU, using a one-row upper bound and chunked fills."""
+    validate_execution(execution)
     d = h.index.dimension
     chunk_size = _budgeted_chunk(h, memory_budget_bytes, _csr_budget(h), chunk_size)
     available = memory_budget_bytes - _csr_budget(h) - chunk_size * _bytes_per_row(h)
-    return _assemble_csr(h, chunk_size, 0, d, available)
+    return _assemble_csr(h, chunk_size, 0, d, available, execution=execution)
 
 
 def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto"):
@@ -81,7 +93,7 @@ def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto")
     n_rows = stop - first
     index_type = _index_dtype(h)
     indptr = np.zeros(n_rows + 1, dtype=index_type)
-    columns = np.empty(n_rows * min(d, h._plan.row_capacity + 1), dtype=index_type)
+    columns = np.empty(n_rows * _row_slots(h), dtype=index_type)
     data = np.empty(len(columns), dtype=_numpy_dtype(h))
     start = 0
     cursor = 0
@@ -92,6 +104,7 @@ def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto")
         first == 0
         and stop == d
         and execution == "auto"
+        and _uses_compiled_rows(h)
         and h._definition is not None
         and 0 < d <= min(4096, chunk_size)
         and d * h._plan._total < 2**63
@@ -153,6 +166,9 @@ def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto
             return lambda v: apply(shard.gather(v))
         return apply
 
+    query = _row_query(h, execution, validated=True)
+    rank = basis._rank if _uses_compiled_rows(h) else basis.rank
+
     def apply(v):
         if shard is not None:
             v = shard.gather(v)
@@ -161,9 +177,9 @@ def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto
         )
         offset = start
         for x in basis.iter_chunks(chunk_size, v.device, start=start, stop=stop):
-            diag, offsets, states, vals = h._rows_checked(x, execution)
+            diag, offsets, states, vals = query(x)
             end = offset + len(x)
-            target = basis._rank(states)
+            target = rank(states)
             counts = offsets.diff()
             rows = torch.repeat_interleave(
                 torch.arange(len(x), device=v.device), counts, output_size=len(vals)
