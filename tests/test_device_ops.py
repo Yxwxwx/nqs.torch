@@ -73,3 +73,35 @@ def test_device_spectral_factors_and_slogdet(gpu_device):
             torch.testing.assert_close(logs.cpu(), torch.zeros(2, dtype=torch.float64))
             sign, logabs = torch.linalg.slogdet(h[2].to(gpu_device))
             assert sign.item() == 0 and logabs.item() == -torch.inf
+
+
+def test_musa_compiles_determinant_and_its_complex_gradient():
+    import os
+
+    from torch._dynamo.backends.registry import lookup_backend
+
+    from nqs_torch._backend import torch_device
+    from nqs_torch.linalg import slogdet
+
+    device = os.getenv("VMC_TEST_DEVICE", "cuda")
+    if device.partition(":")[0] != "musa":
+        pytest.skip("checks the MP22 Inductor lowering")
+    device = torch_device(device)
+    graphs = []
+
+    def backend(graph, inputs):
+        graphs.append(graph)
+        return lookup_backend("inductor")(graph, inputs)
+
+    fn = torch.compile(slogdet, fullgraph=True, backend=backend)
+    rng = torch.Generator().manual_seed(7218)
+    host = torch.randn((7, 4, 4), generator=rng, dtype=torch.complex128).requires_grad_()
+    matrix = host.detach().to(device).requires_grad_()
+    phase, logs = fn(matrix)
+    ref_phase, ref_logs = torch.linalg.slogdet(host)
+    grad = torch.autograd.grad((logs + phase.imag).sum(), matrix)[0]
+    expect = torch.autograd.grad((ref_logs + ref_phase.imag).sum(), host)[0]
+    assert graphs
+    torch.testing.assert_close(phase.cpu(), ref_phase, rtol=1e-10, atol=2e-12)
+    torch.testing.assert_close(logs.cpu(), ref_logs, rtol=1e-10, atol=2e-12)
+    torch.testing.assert_close(grad.cpu(), expect, rtol=1e-9, atol=1e-10)

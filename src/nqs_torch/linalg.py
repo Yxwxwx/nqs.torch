@@ -13,6 +13,14 @@ def slogdet(matrix):
     PyTorch supplies differentiation and compiled execution.
     """
     if (
+        matrix.device.type == "musa"
+        and torch.compiler.is_compiling()
+        and matrix.real.element_size() == 8
+    ):
+        from ._kernels.torch._musa_slogdet import compiled_slogdet
+
+        return torch.return_types.linalg_slogdet(compiled_slogdet(matrix))
+    if (
         matrix.device.type == "cuda"
         and not torch.compiler.is_compiling()
         # Small real batches already use PyTorch; avoid two dispatcher probes

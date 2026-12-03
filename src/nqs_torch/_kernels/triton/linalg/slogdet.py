@@ -1,4 +1,4 @@
-"""Reduce the diagonal and one-based pivots of packed cuBLAS factors on device."""
+"""Reduce the diagonal and one-based pivots of packed vendor LU factors on device."""
 
 import torch
 import triton
