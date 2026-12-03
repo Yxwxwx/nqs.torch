@@ -77,6 +77,41 @@ def test_nodes_and_large_but_representable_weighted_ratio():
         local_energy(h, model, torch.tensor([[0], [2], [1]]))
 
 
+@pytest.mark.gpu
+def test_volta_neighbor_graph_refreshes_live_operands_and_owns_logs():
+    if torch.cuda.get_device_capability() != (7, 0) or not "2.14" <= torch.__version__ < "2.15":
+        pytest.skip("CUDA Graph qualification requires Volta and PyTorch 2.14")
+
+    from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
+    from nqs_torch._precision.runtime import PrecisionExecution
+    from nqs_torch._wavefunction import wavefunction_values
+    from nqs_torch.hilbert import Q, Space
+    from nqs_torch.models import NNBF
+
+    group = ("U1Fermi",)
+    space = Space([(Q(0, groups=group), Q(1, groups=group))] * 12, sector={0: 6})
+    torch.manual_seed(74)
+    model = NNBF(space, hidden_sizes=(16, 16), device="cuda")
+    configs = space.index.unrank(torch.arange(649, device="cuda"))
+    execution = PrecisionExecution(model, configs.device, "mixed")
+
+    with torch.no_grad(), execution.scope("value"):
+        initial = replay_neighbors(model, configs, 256)
+        checkpoint = initial.clone()
+        cache = execution.neighbor_graph
+        assert cache is not None
+        for replace in (False, True):
+            model.backflow.weight.add_(0.01)
+            if replace:
+                model.backflow.weight.data = model.backflow.weight.detach().clone()
+            found = replay_neighbors(model, configs, 256)
+            expected = torch.cat([wavefunction_values(model, x) for x in configs.split(256)])
+            torch.testing.assert_close(found, expected, rtol=0, atol=2e-12)
+            assert torch.equal(initial, checkpoint)
+            assert (execution.neighbor_graph is not cache) == replace
+        assert not torch.equal(initial, found)
+
+
 def test_pure_diagonal_with_complex_model():
     h = one_site(np.diag([1.1, -0.2]))
 

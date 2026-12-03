@@ -17,6 +17,7 @@ from .._dispatch import (
     validate_execution,
 )
 from .._precision.failure import NumericalValueError
+from .._precision.runtime import uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
 from ..hamiltonian import Connections, Hamiltonian, _row_query, _uses_compiled_rows, _with_execution
 from ..hamiltonian._packed import pack_cpu, unpack
@@ -192,6 +193,12 @@ def _evaluate_packed(model, centers, keys, sites, bits, chunk_size, cache=None):
 
     def decode_and_evaluate(batch):
         states = unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits)
+        if len(states) >= 2 * chunk_size and uses_precision(model):
+            from .._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
+
+            logs = replay_neighbors(model, states, chunk_size)
+            if logs is not None:
+                return logs
         return _evaluate(model, states, chunk_size)
 
     inputs = codes.mT if codes.ndim == 2 else codes

@@ -1,12 +1,9 @@
 """Capture bounded, rank-local Metropolis trajectories on Volta."""
 
 import torch
-from torch import nn
 
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch.hilbert import Space
-from nqs_torch.models import NNBF
-from nqs_torch.models._ops._neighbors import has_plain_forward
 from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
@@ -14,6 +11,8 @@ from nqs_torch.sampler.rules import (
     ExchangeRule,
     FermionHopRule,
 )
+
+from ._graph import model_graph_key
 
 
 def _rule_key(rule, space):
@@ -28,56 +27,6 @@ def _rule_key(rule, space):
     ):
         return id(rule)
     return None
-
-
-def _model_key(execution, model, x, proposals):
-    # The checked FX graph and the built-in determinant forward have no Python side effects.
-    graph = execution._graphs.get(id(model))
-    if graph is None:
-        if (
-            type(model) is not NNBF
-            or model.orbitals.dtype != torch.float64
-            or not 1 <= model.order <= 32
-        ):
-            return None
-        if model.order > 16 and not hasattr(torch.ops.nqs_torch_simt, "cublas_lu"):
-            return None
-        structure = (
-            model.n_electrons,
-            model.order,
-            model.spin_restricted,
-            model.spin_resolved,
-            model.phase is not None,
-        )
-    else:
-        structure = (id(graph),)
-    layers = tuple(model.modules())
-    if not all(map(has_plain_forward, layers)):
-        return None
-    if graph is None and any(
-        type(layer) not in (nn.Sequential, nn.Linear, nn.GELU) for layer in layers[1:]
-    ):
-        return None
-    tensors = (*model.parameters(), *model.buffers())
-    if any(t.device != x.device or torch.is_inference(t) for t in tensors):
-        return None
-    # Bound the captured projection workspace independently of the physical system.
-    width = sum(layer.out_features for layer in layers if type(layer) is nn.Linear)
-    if len(x) * (proposals + 1) * width * 8 > 64 << 20:
-        return None
-    return (
-        structure,
-        tuple(
-            (
-                name,
-                id(layer),
-                type(layer).forward,
-                tuple((k, v) for k, v in vars(layer).items() if type(v) in (bool, int, float, str)),
-            )
-            for name, layer in model.named_modules()
-        ),
-        tuple((id(t), t.data_ptr(), t.shape, t.stride(), t.dtype) for t in tensors),
-    )
 
 
 def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator):
@@ -98,7 +47,7 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
     ):
         return None
     rule = _rule_key(sampler.rule, sampler.space)
-    model_key = _model_key(execution, model, x, proposals) if rule is not None else None
+    model_key = model_graph_key(execution, model, x, proposals) if rule is not None else None
     if model_key is None:
         execution.sampler_graph = None
         return None

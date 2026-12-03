@@ -54,6 +54,8 @@ with precision_scope(model, policy), torch.no_grad():
 
 在 Volta 和 PyTorch 2.14 上，VMC 可将符合条件的混合精度 NNBF 与实数网络的短程固定形状 Metropolis 轨迹捕获为 CUDA Graph。每种形状首次捕获有额外开销，重放使用当前 master parameters 和 sampler 的 RNG。从 checkpoint 恢复后按需重建 graph。
 
+计算 packed 分子行时，符合条件的混合精度 NNBF 也可重放完整的邻居批次。每个 block 从当前 master parameters 刷新 compute operands，并沿用指定的波函数 chunk size。最后不足一块的组态走 eager 求值。
+
 ## 回退、续算和最终测量
 
 `on_failure="reference"` 允许在检测到更新前的数值失败时，由各 rank 协调重试一次。状态丢弃失败估计和旧链，保留已推进的随机流，并按 reference 分布重新执行 sampler 的 burn-in。后续步骤继续使用 reference，直到显式调用 `set_precision(...)`。自定义分布式组件需要保证各 rank 的局部计算和 collective 顺序匹配。长时间训练前，用固定组态对拍检查有限值的舍入误差。

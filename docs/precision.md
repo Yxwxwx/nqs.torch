@@ -54,6 +54,8 @@ No-gradient operand copies refresh after parameter changes. Use `state.invalidat
 
 On Volta with PyTorch 2.14, VMC can replay short fixed-shape Metropolis trajectories as CUDA Graphs for eligible mixed-precision NNBFs and qualified real networks. Capture has a one-time cost per shape and uses live master parameters and the sampler's RNG on replay. Checkpoint restore rebuilds the graph on demand.
 
+For packed molecular rows, eligible mixed-precision NNBFs can also replay full neighbor batches. Each block refreshes the compute operands from the current master parameters and preserves the configured wavefunction chunk size. The last partial chunk uses eager evaluation.
+
 ## Retry, resume and final evaluation
 
 With `on_failure="reference"`, a detected numerical failure before the optimizer update can trigger one coordinated retry. The state discards the failed estimates and stored chains, preserves advanced random streams, and reruns with reference arithmetic and the sampler's configured burn-in. Later steps retain reference arithmetic until `set_precision(...)` changes it. Independently supplied distributed components must keep rank-local work and collectives in matching order. Use fixed-configuration comparisons to detect finite rounding errors before long runs.

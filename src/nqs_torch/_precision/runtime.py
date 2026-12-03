@@ -74,6 +74,7 @@ class PrecisionExecution:
         self.generation = 0
         self._operands = {}
         self.sampler_graph = None
+        self.neighbor_graph = None
         self._regions = {}
         self._effective = {}
         self._reason = None
@@ -195,10 +196,10 @@ class PrecisionExecution:
 
     @contextmanager
     def capture_operands(self):
-        """Record casts from live master tensors without caching graph-owned copies."""
+        """Keep captured compute buffers separate from the eager operand cache."""
         operands, self._operands = self._operands, {}
         try:
-            yield
+            yield self._operands
         finally:
             self._operands = operands
 
