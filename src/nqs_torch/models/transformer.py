@@ -7,7 +7,12 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
-from nqs_torch._dispatch import prefix_projection_rows, use_triton_prefix_attention
+from nqs_torch._backend import is_volta
+from nqs_torch._dispatch import (
+    prefix_projection_rows,
+    use_nvidia_triton,
+    use_triton_prefix_attention,
+)
 from nqs_torch._precision.runtime import (
     compute_parameter,
     dense,
@@ -145,6 +150,16 @@ class _Decoder(nn.Module):
         mixed = not torch.compiler.is_compiling() and uses_precision(self)
         if mixed and project is None:
             project = _mixed_projection
+            model = precision_identity()[0].model
+            if (
+                type(model) is Transformer
+                and 16 <= self.width <= 128
+                and not torch.is_grad_enabled()
+                and not torch._C._are_functorch_transforms_active()
+                and is_volta(tokens.device)
+                and use_nvidia_triton(tokens.device, model.execution)
+            ):
+                project = partial(_mixed_projection, fuse_norm=True)
         t = tokens.shape[1]
         x = self.tokens(tokens) + self.position.weight[start : start + t]
         if mixed:
@@ -175,10 +190,22 @@ class _Decoder(nn.Module):
         return self.decode(tokens)[0]
 
 
-def _mixed_projection(x, norm, linear, *, gelu=False):
+def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
     weight = compute_parameter(norm.weight, x.dtype)
     bias = compute_parameter(norm.bias, x.dtype)
-    normalized = nn.functional.layer_norm(x, norm.normalized_shape, weight, bias, norm.eps)
+    if (
+        fuse_norm
+        and x.dtype == torch.float64
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and bias.is_contiguous()
+    ):
+        from nqs_torch._kernels.triton.models.normalization import normalize
+
+        dtype = torch.float32 if dense_dtype(linear) == torch.float32 else x.dtype
+        normalized = normalize(x, weight, bias, norm.eps, dtype)
+    else:
+        normalized = nn.functional.layer_norm(x, norm.normalized_shape, weight, bias, norm.eps)
     return dense(linear, normalized, activation=nn.functional.gelu if gelu else None)
 
 

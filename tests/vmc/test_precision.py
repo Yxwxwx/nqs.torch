@@ -165,6 +165,46 @@ def test_transformer_sampling_and_evaluation_share_mixed_values():
         assert space.contains(samples.configurations).all()
 
 
+@pytest.mark.gpu
+def test_volta_transformer_fp64_normalization_in_mixed_forward(monkeypatch):
+    from nqs_torch._backend import is_volta
+    from nqs_torch._dispatch import use_nvidia_triton
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not is_volta(device) or not use_nvidia_triton(device):
+        pytest.skip("fused FP64 normalization requires Volta and Triton")
+
+    from nqs_torch._kernels.triton.models import normalization
+
+    normalize = normalization.normalize
+    writes = set()
+
+    def record(x, weight, bias, eps, dtype):
+        assert x.dtype == weight.dtype == bias.dtype == torch.float64
+        writes.add(dtype)
+        return normalize(x, weight, bias, eps, dtype)
+
+    monkeypatch.setattr(normalization, "normalize", record)
+    torch.manual_seed(37)
+    space = Space([(Q(), Q())] * 8)
+    rows = space.index.unrank(torch.arange(256, device=device))
+    for width in (48, 80):
+        model = Transformer(
+            space, d_model=width, n_heads=4, n_layers=1, dim_feedforward=2 * width, device=device
+        )
+        policy = fp32_policy()
+        writes.clear()
+        found = evaluate(model, rows, precision=policy)
+        assert writes == {torch.float32, torch.float64}
+        writes.clear()
+        model.execution = "torch"
+        reference = evaluate(model, rows, precision=policy)
+        assert not writes
+        torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
+        torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
+        assert torch.equal(found.imag, reference.imag)
+
+
 def test_unconstrained_proposal_preserves_uniform_draw_order_and_log_probability():
     dims = (3, 1, 5, 2)
     space = Space([tuple(Q() for _ in range(d)) for d in dims])

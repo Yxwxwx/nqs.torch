@@ -30,6 +30,8 @@ The mixed policy selects lower precision by region and role. On NVIDIA SM70, FP1
 
 The same value policy serves sampling, center configurations, and connected configurations. Ordinary PyTorch modules qualify when they have a stateless real graph of supported operations. Automatically qualified modules use FP32 for both roles. Use an explicit module rule to select FP16 evaluation for a region whose accuracy you have verified. NNBF uses FP16 for the first hidden affine that reads occupations. Its later hidden layers and orbital displacement use FP32. The spin-adapted backbone also uses FP32 because it directly produces spatial orbitals. Transformer uses FP32 for feed-forward expansions and retains FP64 attention, residual updates, and logits. Eligible neural factors of `ProductWavefunction` use the rules for their own network. Other models and unqualified devices retain native arithmetic. `on_unsupported="error"` makes static ineligibility explicit.
 
+During eligible Volta Transformer inference, one kernel computes LayerNorm in FP64 and writes directly to the dtype of the next projection. The FP32 feed-forward expansion reads the FP32 output of that kernel. `execution="torch"` uses PyTorch LayerNorm with the same precision policy.
+
 ## Overrides and standalone evaluation
 
 ```python

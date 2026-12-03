@@ -30,6 +30,8 @@ Mixed policy 按区域和计算角色选择精度。在 NVIDIA SM70 上，FP16 �
 
 Sampler、中心组态及连接组态共享同一 value policy。符合条件的无状态实数 PyTorch 网络可以直接使用混合精度。自动识别的仿射层在两种角色下均使用 FP32。验证某一模块的数值精度后，可用显式模块规则将其 value 设为 FP16。NNBF 读取占据组态的第一层使用 FP16，后续隐藏层和生成轨道位移的 projection 使用 FP32。Spin-adapted backbone 直接生成空间轨道，也使用 FP32。Transformer 的 feed-forward expansion 使用 FP32，attention、residual update 和 logits 保持 FP64。`ProductWavefunction` 中符合条件的神经因子沿用各自网络的规则。其余模型和未验证设备使用原生精度。需要严格要求启用时，可设置 `on_unsupported="error"`。
 
+在符合条件的 Volta Transformer 推理中，一个 kernel 以 FP64 计算 LayerNorm，并直接写入下一次 projection 所需的 dtype。FP32 feed-forward expansion 直接读取 FP32 输出。`execution="torch"` 在相同精度策略下使用 PyTorch LayerNorm。
+
 ## 局部规则和独立求值
 
 ```python
