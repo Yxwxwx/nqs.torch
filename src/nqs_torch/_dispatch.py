@@ -101,6 +101,21 @@ def use_triton_slater_gather(projected, orbitals):
     )
 
 
+def use_triton_slater_logs(signs, logabs):
+    """Fuse the final signed pair reduction for real FP64 determinant factors."""
+    return (
+        signs.dtype == logabs.dtype == torch.float64
+        and signs.shape[1] in (1, 2)
+        and not signs.is_neg()
+        and not logabs.is_neg()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and is_volta(logabs.device)
+        and use_nvidia_triton(logabs.device)
+    )
+
+
 def use_triton_nnbf_occupations(x, width):
     """Use warp scans for narrow ordered occupations in eager Volta code."""
     return (

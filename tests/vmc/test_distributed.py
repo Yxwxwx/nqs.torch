@@ -281,6 +281,36 @@ def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
 
 
+def test_packed_minsr_views_preserve_uneven_rows_and_factor_columns(workers):
+    parallel, device = workers
+    counts = (0, 3, 1, 4)
+    components = 2
+    offset = sum(counts[: parallel.rank])
+    rows = torch.arange(offset, offset + counts[parallel.rank], device=device, dtype=torch.float64)
+    real_rows = (rows[:, None] * components + torch.arange(components, device=device)).flatten()
+    derivative_counts = tuple(n * components for n in counts)
+    widths = ((3, 8, 1), (0, 4, 1), (5, 12, 0))
+    factors = [
+        (
+            rows[:, None] * 16 + torch.arange(i, device=device),
+            real_rows[:, None] * 32 + torch.arange(o, device=device) + 1000 * k,
+            b,
+        )
+        for k, (i, o, b) in enumerate(widths)
+    ]
+    global_rows = torch.arange(sum(counts), device=device, dtype=torch.float64)
+    global_real = torch.arange(sum(derivative_counts), device=device, dtype=torch.float64)
+    views = _ntk._packed_factor_views(factors, counts, derivative_counts, parallel)
+    for k, ((a, d), (i, o, _)) in enumerate(zip(views, widths, strict=True)):
+        begin, size = parallel.partition(o)
+        expected_a = global_rows[:, None] * 16 + torch.arange(i, device=device)
+        expected_d = (
+            global_real[:, None] * 32 + torch.arange(begin, begin + size, device=device) + 1000 * k
+        )
+        torch.testing.assert_close(a, expected_a, atol=0, rtol=0)
+        torch.testing.assert_close(d, expected_d, atol=0, rtol=0)
+
+
 def test_gradient_reduction_packs_only_matching_dtypes(workers, monkeypatch):
     parallel, device = workers
 

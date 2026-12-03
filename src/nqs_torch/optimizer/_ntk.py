@@ -3,6 +3,7 @@
 import torch
 import torch.distributed as dist
 
+from nqs_torch._backend import is_volta
 from nqs_torch._dispatch import use_root_gram
 from nqs_torch._precision.failure import NumericalSolverError, before_collective
 from nqs_torch._precision.runtime import compute_operand_bytes
@@ -72,6 +73,23 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
     return packet[:-1]
 
 
+def _packed_factor_views(factors, counts, derivative_counts, parallel):
+    """Batch existing collectives while keeping each factor's rank-local column slice."""
+    size = parallel.size
+    widths = tuple(a.shape[1] for a, _, _ in factors)
+    shards = tuple(d.shape[1] // size for _, d, _ in factors)
+    total = sum(widths)
+    activations = torch.cat([a for a, _, _ in factors], dim=1)
+    across = parallel.gather_vector(activations.flatten(), tuple(n * total for n in counts))
+    across = across.view(sum(counts), total).split(widths, dim=1)
+    by_rank = torch.cat(
+        [d.reshape(len(d), size, width) for (_, d, _), width in zip(factors, shards, strict=True)],
+        dim=2,
+    )
+    columns = parallel.shard_columns(by_rank.flatten(1), derivative_counts).split(shards, dim=1)
+    return zip(across, columns, strict=True)
+
+
 def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budget, parallel):
     """Solve on global samples while communicating factor columns instead of Jacobian rows.
 
@@ -136,26 +154,47 @@ def factored_minsr(derivatives, layout, counts, estimate, gradient, shift, budge
     with torch.profiler.record_function("vmc::kernel_gram"):
         gram = torch.zeros((rows, rows), dtype=torch.float64, device=x.device)
         blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
+        packed = None
+        if (
+            parallel.size > 1
+            and parameter_layout is not None
+            and sum(i for i, _, _ in widths) > 0
+            and all(o % parallel.size == 0 for _, o, _ in widths)
+            and len(widths) > 1
+            and is_volta(x.device)
+            and dist.get_backend(parallel.group) == "nccl"
+        ):
+            # Both input packs, padded gathers, transpose send and receive may coexist.
+            longest = max(counts)
+            rows_per_rank = (rows + parallel.size - 1) // parallel.size
+            packed_bytes = 8 * sum(
+                ((parallel.size + 2) * longest + n) * i
+                + (2 * longest * components + rows_per_rank) * o
+                for i, o, _ in widths
+            )
+            if 48 * rows**2 + factor_work + packed_bytes <= budget:
+                packed = _packed_factor_views(factors, counts, derivative_counts, parallel)
         for activations, delta, bias_count in factors:
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.
-            across = None
-            if width:
+            if packed is not None:
+                across, columns = next(packed)
+            else:
                 across = (
-                    parallel.gather_vector(
-                        activations.flatten(), tuple(count * width for count in counts)
-                    )
+                    parallel.gather_vector(activations.flatten(), tuple(c * width for c in counts))
                     .view(n, width)
                     .to(torch.float64)
+                    if width
+                    else None
                 )
-            columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
+                columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
             for first in range(0, n, tile):
                 last = min(first + tile, n)
                 update = (columns[first * components : last * components] @ columns.T).view(
                     last - first, components, n, components
                 )
                 update = update.permute(1, 3, 0, 2)
-                if across is None:
+                if not width:
                     blocks[:, :, first:last].add_(update, alpha=bias_count)
                 else:
                     activation_gram = across[first:last] @ across.T

@@ -7,7 +7,11 @@ from torch import nn
 from torch.nn.modules import module as nn_module
 
 from nqs_torch._backend import is_volta
-from nqs_torch._dispatch import use_triton_nnbf_occupations, use_triton_slater_gather
+from nqs_torch._dispatch import (
+    use_triton_nnbf_occupations,
+    use_triton_slater_gather,
+    use_triton_slater_logs,
+)
 from nqs_torch._precision.runtime import dense, dense_dtype, dense_parameter, uses_precision
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
@@ -431,6 +435,15 @@ class NNBF(nn.Module):
         differentiable = torch.is_grad_enabled()
         terms = torch.linalg.slogdet(slaters.detach()) if differentiable else slogdet(slaters)
         signs, logabs = self._term_logs(*terms)
+        if (
+            not differentiable
+            and not self.spin_restricted
+            and angle is None
+            and use_triton_slater_logs(signs, logabs)
+        ):
+            from nqs_torch._kernels.triton.models.slater import signed_logsum
+
+            return signed_logsum(signs, logabs)
         scale = logabs.detach().amax(1, keepdim=True)
         scale = torch.where(scale == -torch.inf, 0.0, scale)
         if differentiable and self.n_electrons:
