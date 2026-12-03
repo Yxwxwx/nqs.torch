@@ -157,6 +157,8 @@ On stack, kernel or communication changes, record four distinct GPU UUIDs, verif
 
 ## MUSA development
 
+NVIDIA V100 is the primary GPU performance target. Preserve its measured warp LU, cuBLAS, Triton and NCCL paths when porting an operator. Keep vendor workarounds on the affected device. For changes to a shared hotspot, compare NVIDIA dispatch and generated code with the pre-port baseline and measure end-to-end performance on V100 before claiming parity. Qualify new tuning thresholds for A100 or later GPUs on the corresponding hardware.
+
 Develop in the local checkout and stage an explicit file list for remote MUSA compilation and tests. Keep the vendor PyTorch, torch_musa and Triton combination in an isolated environment inherited from the image. Check the actual compiler target, physical subgroup size, current stream, low FP64 bits, complex phases and bit 63. Validate each operator on the device, then gate it using its measured dtype, layout, shape and hardware. Exercise one process per card with MCCL and compare with the same global workload on one card. Check cumulative billing and copy evidence back before the rental deadline. See [the migration guide](docs/musa.md).
 
 ## Development inputs, outputs and node-local I/O
