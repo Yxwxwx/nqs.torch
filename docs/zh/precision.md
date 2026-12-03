@@ -15,12 +15,13 @@ print(state.precision_report())
 
 ## 计算边界
 
-在 NVIDIA SM70 上，符合条件的仿射层使用 FP16 value operands、FP32 GEMM 累加和输出。求导时用 FP32 operands 重放网络。这两条路径以不同的舍入近似同一数学 Ansatz，replay 导数对应 FP32 计算。
+Mixed policy 按区域和计算角色选择精度。在 NVIDIA SM70 上，FP16 仿射层 value 计算使用 FP32 GEMM 累加和输出。启用低精度求导的区域用 FP32 operands 重放 forward，replay 导数对应这次计算。
 
 | 区域 | 精度 |
 | --- | --- |
-| 符合条件的仿射层 | SM70 上 FP16 value operands，FP32 derivative replay |
-| 激活、网络归一化 | FP32 或模型原精度，mixed Transformer 的 attention 和 KV 使用 FP32 |
+| 符合条件的仿射层 | 降精度区域通常用 FP32，SM70 上启用 FP16 的区域以 FP16 做 value 计算 |
+| 激活、网络归一化 | FP32 或模型原精度 |
+| Transformer attention 和 KV cache | 默认 mixed policy 保留模型原精度 |
 | Phase | 模型原精度 |
 | Slater 矩阵、行列式和 spin-adapted 组装 | 模型原精度，projection 在轨道组装前提升精度 |
 | Autoregressive mask、归一化和 log probability 累积 | 整数或 Boolean mask，FP64 概率 |

@@ -328,7 +328,12 @@ def test_packed_minsr_views_preserve_uneven_rows_and_factor_columns(workers):
     ]
     global_rows = torch.arange(sum(counts), device=device, dtype=torch.float64)
     global_real = torch.arange(sum(derivative_counts), device=device, dtype=torch.float64)
-    views = _ntk._packed_factor_views(factors, counts, derivative_counts, parallel)
+    local_rows = torch.stack((rows + 1, -rows, rows * 2), dim=1)
+    data, views = _ntk._packed_factor_views(
+        factors, local_rows, counts, derivative_counts, parallel
+    )
+    expected_data = torch.stack((global_rows + 1, -global_rows, global_rows * 2), dim=1)
+    torch.testing.assert_close(data, expected_data, atol=0, rtol=0)
     for k, ((a, d), (i, o, _)) in enumerate(zip(views, widths, strict=True)):
         begin, size = parallel.partition(o)
         expected_a = global_rows[:, None] * 16 + torch.arange(i, device=device)
@@ -337,6 +342,12 @@ def test_packed_minsr_views_preserve_uneven_rows_and_factor_columns(workers):
         )
         torch.testing.assert_close(a, expected_a, atol=0, rtol=0)
         torch.testing.assert_close(d, expected_d, atol=0, rtol=0)
+    values = torch.complex(global_rows, -global_rows)
+    start, length = parallel.partition(len(values))
+    gathered = parallel.gather_vector(values[start : start + length], (length,) * parallel.size)
+    torch.testing.assert_close(gathered, values, atol=0, rtol=0)
+    empty = parallel.gather_vector(values[:0], (0,) * parallel.size)
+    torch.testing.assert_close(empty, values[:0], atol=0, rtol=0)
 
 
 def test_gradient_reduction_packs_only_matching_dtypes(workers, monkeypatch):

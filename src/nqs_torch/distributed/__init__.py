@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 
+_gather_tensor = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
+
 
 @dataclass(frozen=True)
 class SampleParallel:
@@ -70,11 +72,20 @@ class SampleParallel:
             across = self.gather_vector(parts, tuple(2 * count for count in counts))
             return torch.view_as_complex(across.view(-1, 2))
         width = max(counts)
-        padded = local.new_zeros(width)
-        padded[: len(local)].copy_(local)
-        gathered = padded.new_empty(self.size * width)
+        if width == 0:
+            return local
+        padded = local.contiguous()
+        if len(local) != width:
+            padded = local.new_zeros(width)
+            padded[: len(local)].copy_(local)
+        gathered = local.new_empty(len(counts) * width)
         with torch.profiler.record_function("vmc::communication"):
-            dist.all_gather(list(gathered.split(width)), padded, group=self.group)
+            if dist.get_backend(self.group) == "nccl":
+                _gather_tensor(gathered, padded, group=self.group)
+            else:
+                dist.all_gather(list(gathered.split(width)), padded, group=self.group)
+        if all(count == width for count in counts):
+            return gathered
         return torch.cat(
             [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
         )
@@ -86,7 +97,10 @@ class SampleParallel:
         q, r = divmod(rows.shape[1], self.size)
         widths = [q + (rank < r) for rank in range(self.size)]
         local_width = widths[self.rank]
-        send = torch.cat([columns.reshape(-1) for columns in rows.split(widths, dim=1)])
+        if r == 0:
+            send = rows.reshape(len(rows), len(widths), q).transpose(0, 1).reshape(-1)
+        else:
+            send = torch.cat([columns.reshape(-1) for columns in rows.split(widths, dim=1)])
         receive = rows.new_empty(sum(counts) * local_width)
         with torch.profiler.record_function("vmc::communication"):
             dist.all_to_all_single(

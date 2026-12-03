@@ -76,21 +76,21 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
     return packet[:-1]
 
 
-def _packed_factor_views(factors, counts, derivative_counts, parallel):
-    """Batch existing collectives while keeping each factor's rank-local column slice."""
+def _packed_factor_views(factors, local_rows, counts, derivative_counts, parallel):
+    """Gather weights, energy and activations together, then shard cotangent columns."""
     size = parallel.size
-    widths = tuple(a.shape[1] for a, _, _ in factors)
+    widths = (local_rows.shape[1], *(a.shape[1] for a, _, _ in factors))
     shards = tuple(d.shape[1] // size for _, d, _ in factors)
     total = sum(widths)
-    activations = torch.cat([a for a, _, _ in factors], dim=1)
+    activations = torch.cat((local_rows, *(a for a, _, _ in factors)), dim=1)
     across = parallel.gather_vector(activations.flatten(), tuple(n * total for n in counts))
-    across = across.view(sum(counts), total).split(widths, dim=1)
+    sample_data, *across = across.view(sum(counts), total).split(widths, dim=1)
     by_rank = torch.cat(
         [d.reshape(len(d), size, width) for (_, d, _), width in zip(factors, shards, strict=True)],
         dim=2,
     )
     columns = parallel.shard_columns(by_rank.flatten(1), derivative_counts).split(shards, dim=1)
-    return zip(across, columns, strict=True)
+    return sample_data, zip(across, columns, strict=True)
 
 
 def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, budget, parallel):
@@ -150,11 +150,6 @@ def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, bud
     root_mass = estimate.weights.sqrt()[:, None]
     rhs = 2 * root_mass * energy
     local_rows = torch.cat((estimate.weights[:, None], rhs), dim=1)
-    sample_data = parallel.gather_vector(
-        local_rows.flatten(), tuple(count * local_rows.shape[1] for count in counts)
-    ).view(n, local_rows.shape[1])
-    weights = sample_data[:, 0].contiguous()
-    epsilon = sample_data[:, 1:].flatten().contiguous()
     with torch.profiler.record_function("vmc::kernel_gram"):
         gram = torch.zeros((rows, rows), dtype=torch.float64, device=x.device)
         blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
@@ -171,13 +166,19 @@ def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, bud
             # Both input packs, padded gathers, transpose send and receive may coexist.
             longest = max(counts)
             rows_per_rank = (rows + parallel.size - 1) // parallel.size
-            packed_bytes = 8 * sum(
-                ((parallel.size + 2) * longest + n) * i
-                + (2 * longest * components + rows_per_rank) * o
-                for i, o, _ in widths
+            input_slots = ((parallel.size + 2) * longest + n) * (
+                local_rows.shape[1] + sum(i for i, _, _ in widths)
             )
+            output_slots = (2 * longest * components + rows_per_rank) * sum(o for _, o, _ in widths)
+            packed_bytes = 8 * (input_slots + output_slots)
             if 48 * rows**2 + factor_work + packed_bytes <= budget:
-                packed = _packed_factor_views(factors, counts, derivative_counts, parallel)
+                sample_data, packed = _packed_factor_views(
+                    factors, local_rows, counts, derivative_counts, parallel
+                )
+        if packed is None:
+            sample_data = parallel.gather_vector(
+                local_rows.flatten(), tuple(count * local_rows.shape[1] for count in counts)
+            ).view(n, local_rows.shape[1])
         for activations, delta, bias_count in factors:
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.
@@ -204,6 +205,8 @@ def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, bud
                     activation_gram = across[first:last] @ across.T
                     activation_gram.add_(bias_count)
                     blocks[:, :, first:last].addcmul_(activation_gram, update)
+    weights = sample_data[:, 0].contiguous()
+    epsilon = sample_data[:, 1:].flatten().contiguous()
     coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
     coef = coef.view(n, components) * weights.sqrt()[:, None]
     coef.sub_(weights[:, None] * coef.sum(0))

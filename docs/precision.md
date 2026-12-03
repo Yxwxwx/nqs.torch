@@ -15,12 +15,13 @@ See [the complete VMC example](../examples/mixed_precision_vmc.py) for an ordina
 
 ## Compute boundaries
 
-On NVIDIA SM70, the mixed policy selects FP16 affine operands and FP32 GEMM accumulation and output for eligible value regions. Its derivative role replays the network with FP32 operands. Those executions approximate the same mathematical ansatz with different rounding. Replay derivatives describe the FP32 computation.
+The mixed policy selects lower precision by region and role. On NVIDIA SM70, FP16 affine evaluation uses FP32 GEMM accumulation and output. Lower-precision derivative regions replay the forward computation with FP32 operands. Replay derivatives describe that computation.
 
 | Region | Arithmetic |
 | --- | --- |
-| Qualified affine layers | FP16 value operands on SM70, FP32 derivative replay |
-| Nonlinearities and network normalization | FP32 or model precision, with FP32 attention and KV storage in mixed Transformer execution |
+| Qualified affine layers | FP32 by default for reduced-precision regions, with FP16 value operands where enabled on SM70 |
+| Nonlinearities and network normalization | FP32 or model precision |
+| Transformer attention and KV cache | Model precision under the default mixed policy |
 | Phase | Model precision |
 | Slater matrices, determinant and spin-adapted assembly | Model precision, with the projection cast before orbital assembly |
 | Autoregressive mask, normalization and accumulated log probability | Integer or Boolean masks with FP64 probabilities |
