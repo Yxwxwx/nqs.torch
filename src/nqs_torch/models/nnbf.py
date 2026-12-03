@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn.modules import module as nn_module
 
 from nqs_torch._dispatch import use_triton_slater_gather
+from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
 
@@ -40,17 +41,8 @@ class NNBF(nn.Module):
         self.spin_resolved = bits == 2
         if spin_restricted and (not self.spin_resolved or ms2 != 0):
             raise ValueError("spin-restricted NNBF requires a fixed balanced SZ sector")
-        if spin_restricted and len(space.axes) > 2:
-            # With a fixed spin projection, a spin exchange must preserve every extra charge.
-            changes = [site[1] - site[2] for site in space.charges]
-            if any(
-                change.values[axis] != changes[0].values[axis]
-                for change in changes[1:]
-                for axis in space.axes[2:]
-            ):
-                raise ValueError(
-                    "spin-restricted NNBF requires a sector invariant under spin exchange"
-                )
+        if spin_restricted and not spin_exchange_invariant(space):
+            raise ValueError("spin-restricted NNBF requires a sector invariant under spin exchange")
         self.spin_restricted = spin_restricted
         modes = len(space.dims) * (1 if spin_restricted else bits)
         self.order = self.n_electrons // 2 if spin_restricted else self.n_electrons

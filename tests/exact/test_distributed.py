@@ -26,10 +26,31 @@ def binary_chain(n, complex_links):
     return driver.get_hamiltonian(expr.finalize())
 
 
+def axial_spinors():
+    d = HamiltonianDriver()
+    d.set_symmetry_groups("JZ", "U1Fermi")
+    mj = np.array([-3, -1, 1, 3, -1, 1])
+    d.initialize_system(len(mj), target=d.Q(0, 2))
+    h = np.diag(np.arange(6.0)).astype(complex)
+    h[1, 4], h[4, 1] = 0.4j, -0.4j
+    h[2, 5], h[5, 2] = 0.7j, -0.7j
+    return d.get_qc_hamiltonian(
+        h1e=h,
+        g2e=np.zeros((6,) * 4),
+        orbital_layout="spinor",
+        orbital_charges=[d.Q(q, 1) for q in mj],
+    )
+
+
 @pytest.mark.distributed
 def test_row_sharded_ed_and_global_residual(distributed_device):
     world = dist.get_world_size()
-    for h in (binary_chain(11, False), binary_chain(13, True), binary_chain(5, True)):
+    for h in (
+        binary_chain(11, False),
+        binary_chain(13, True),
+        binary_chain(5, True),
+        axial_spinors(),
+    ):
         dense = torch.from_numpy(h.to_scipy_csr().toarray())
         reference = torch.linalg.eigvalsh(dense)[:2]
         for representation in ("csr", "matrix_free"):

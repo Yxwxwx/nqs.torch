@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from nqs_torch._dispatch import use_warp_slogdet_shape, validate_execution
+from nqs_torch.hilbert._configuration import spin_exchange_invariant
 
 from ._ops._determinant import tile_capacity
 from ._ops._occupation import check_shape, hole_phase, occupied_rows
@@ -74,11 +75,8 @@ class SpinAdaptedNNBF(nn.Module):
         holes = 2 * sites - electrons
         if not abs(ms2) <= two_s <= min(electrons, holes) or (electrons - two_s) % 2:
             raise ValueError("two_s is incompatible with the electron count and projection")
-        reference = space.charges[0][1] - space.charges[0][2]
-        for site in space.charges[1:]:
-            difference = site[1] - site[2]
-            if any(difference.values[i] != reference.values[i] for i in space.axes if i > 1):
-                raise ValueError("the fixed charge sector must be invariant under spin exchange")
+        if not spin_exchange_invariant(space):
+            raise ValueError("the fixed charge sector must be invariant under spin exchange")
 
         if representation == "auto":
             representation = "hole" if holes < electrons else "electron"

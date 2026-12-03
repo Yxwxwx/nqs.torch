@@ -1,5 +1,6 @@
 """Extract PySCF active-space MO integrals in the chemist convention."""
 
+from itertools import product
 from numbers import Integral
 
 import numpy as np
@@ -29,7 +30,7 @@ def _coefficients(mf, shape, *, complex_ok=False):
         raise ValueError(
             "expected converged molecular orbitals in the requested SCF representation"
         )
-    return np.asarray(mo, dtype=np.complex128 if complex_ok else np.float64)
+    return np.asarray(mo, dtype=np.complex128 if np.iscomplexobj(mo) else np.float64)
 
 
 def _active_counts(total, ncore, ncas):
@@ -77,17 +78,58 @@ def _eri_source(mf):
 
 
 def _trace_energy(density, hcore, potential):
-    return float((density * (hcore + 0.5 * potential).swapaxes(-1, -2)).sum().real)
+    energy = (density * (hcore + 0.5 * potential).swapaxes(-1, -2)).sum()
+    if not np.isfinite(energy) or abs(energy.imag) > 1e-12:
+        raise ValueError(f"frozen-core energy must be finite and real to 1e-12 Eh, got {energy}")
+    return float(energy.real)
+
+
+def _spatial_eri(mf, a, b, layout):
+    """Transform (a* a | b* b) without assuming real-orbital pair symmetry."""
+    ao2mo, lib, _ = _pyscf()
+    n = a.shape[1]
+    coeff = (a, a, b, b)
+    if not (np.iscomplexobj(a) or np.iscomplexobj(b)):
+        eri = ao2mo.general(_eri_source(mf), coeff)
+        return ao2mo.restore(layout, eri, n)
+    cached = getattr(mf, "_eri", None)
+    nao = a.shape[0]
+    if cached is None:
+        # nrr_outcore splits GHF rows into two spins. Embed scalar MOs in one spin.
+        from pyscf.ao2mo import nrr_outcore
+
+        ca = np.vstack((a, np.zeros_like(a)))
+        cb = ca if a is b else np.vstack((b, np.zeros_like(b)))
+        with lib.H5TmpFile() as store:
+            nrr_outcore.general(
+                mf.mol, (ca, ca, cb, cb), store, intor="int2e", aosym="s1", max_memory=mf.max_memory
+            )
+            return np.asarray(store["eri_mo"]).reshape((n,) * 4)
+    if cached.size == nao**4 or 8 * nao**4 <= min(32 << 20, mf.max_memory * 1e6 / 4):
+        full = cached if cached.size == nao**4 else ao2mo.restore(1, cached, nao)
+        return ao2mo.incore.general(full, coeff).reshape((n,) * 4)
+    # Packed cached integrals may differ from mol.intor. Keep that exact source
+    # and transform one real quartet at a time using PySCF's packed algorithm.
+    result = np.zeros((n,) * 4, dtype=np.complex128)
+    for flags in product((0, 1), repeat=4):
+        real = tuple(c.imag if f else c.real for c, f in zip(coeff, flags, strict=True))
+        if all(part.any() for part in real):
+            factor = (-1j) ** (flags[0] + flags[2]) * 1j ** (flags[1] + flags[3])
+            part = ao2mo.incore.general(cached, real, compact=False).reshape(result.shape)
+            result += factor * part
+    return result
 
 
 def get_rhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
-    """Return (ncas, n_elec, spin, ecore, h1e, g2e, orb_sym) for real restricted MOs."""
-    ao2mo, _, symm = _pyscf()
+    """Return (ncas, n_elec, spin, ecore, h1e, g2e, orb_sym) for restricted MOs."""
+    _, _, symm = _pyscf()
     mol = mf.mol
-    mo = _coefficients(mf, (mol.nao,))
+    mo = _coefficients(mf, (mol.nao,), complex_ok=True)
     ncore, ncas = _active_counts(mo.shape[1], ncore, ncas)
     ne, spin = _electron_counts(mol, ncore, ncas, sz=True)
     layout = _layout(g2e_symm)
+    if np.iscomplexobj(mo) and layout != 1:
+        raise ValueError("complex spatial orbitals require g2e_symm=1")
     active = mo[:, ncore : ncore + ncas]
     labels = _labels(symm, mol, active, pg_symm)
 
@@ -97,24 +139,26 @@ def get_rhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
         if not np.equal(mf.mo_occ[:ncore], 2).all():
             raise ValueError("frozen core orbitals must all be doubly occupied")
         core = mo[:, :ncore]
-        density = 2 * (core @ core.T)
+        density = 2 * (core @ core.T.conj())
         j, k = mf.get_jk(mol, density)
         potential = j - 0.5 * k
         ecore += _trace_energy(density, hcore, potential)
         hcore = hcore + potential
-    h1e = active.T @ hcore @ active
-    g2e = ao2mo.restore(layout, ao2mo.full(_eri_source(mf), active), ncas)
+    h1e = active.T.conj() @ hcore @ active
+    g2e = _spatial_eri(mf, active, active, layout)
     return ncas, ne, spin, ecore, h1e, g2e, labels
 
 
 def get_uhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
-    """Return real SZ integrals as (hα, hβ) and (gαα, gαβ, gββ)."""
-    ao2mo, _, symm = _pyscf()
+    """Return spatial SZ integrals as (hα, hβ) and (gαα, gαβ, gββ)."""
+    _, _, symm = _pyscf()
     mol = mf.mol
-    mo = _coefficients(mf, (2, mol.nao))
+    mo = _coefficients(mf, (2, mol.nao), complex_ok=True)
     ncore, ncas = _active_counts(mo.shape[2], ncore, ncas)
     ne, spin = _electron_counts(mol, ncore, ncas, sz=True)
     layout = _layout(g2e_symm)
+    if np.iscomplexobj(mo) and layout != 1:
+        raise ValueError("complex spatial orbitals require g2e_symm=1")
     active = mo[:, :, ncore : ncore + ncas]
     a, b = active
     labels_a = _labels(symm, mol, a, pg_symm)
@@ -127,18 +171,17 @@ def get_uhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
         if not np.equal(np.asarray(mf.mo_occ)[:, :ncore], 1).all():
             raise ValueError("frozen UHF orbitals must be occupied in both spin channels")
         core = mo[:, :, :ncore]
-        density = core @ core.transpose(0, 2, 1)
+        density = core @ core.transpose(0, 2, 1).conj()
         j, k = mf.get_jk(mol, density)
         potential = j.sum(axis=0) - k
         ecore += _trace_energy(density, hcore, potential)
         hcore = hcore + potential
 
-    h1e = tuple(active.transpose(0, 2, 1) @ hcore @ active)
-    eri = _eri_source(mf)
+    h1e = tuple(active.transpose(0, 2, 1).conj() @ hcore @ active)
     g2e = (
-        ao2mo.restore(layout, ao2mo.full(eri, a), ncas),
-        ao2mo.restore(min(layout, 4), ao2mo.general(eri, (a, a, b, b)), ncas),
-        ao2mo.restore(layout, ao2mo.full(eri, b), ncas),
+        _spatial_eri(mf, a, a, layout),
+        _spatial_eri(mf, a, b, min(layout, 4)),
+        _spatial_eri(mf, b, b, layout),
     )
     return ncas, ne, spin, ecore, h1e, g2e, labels
 
@@ -201,7 +244,7 @@ def get_dhf_integrals(mf, ncore=0, ncas=None, pg_symm=False):
     if pg_symm and mol.symmetry and mol.groupname != "C1":
         raise ValueError("DHF spinors need double-group labels; use pg_symm=False")
     n2c = mol.nao_2c()
-    mo = _coefficients(mf, (2 * n2c,), complex_ok=True)
+    mo = _coefficients(mf, (2 * n2c,), complex_ok=True).astype(np.complex128, copy=False)
     if mo.shape[1] != 2 * n2c:
         raise ValueError("expected the complete negative- and positive-energy DHF spinor branches")
     level = mf._coulomb_level.upper()

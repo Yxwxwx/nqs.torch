@@ -130,7 +130,7 @@ def _single(
 def _double(
     words,
     orb,
-    irrep,
+    pair_ids,
     templates,
     v,
     keys,
@@ -142,7 +142,7 @@ def _double(
     n_slots: tl.constexpr,
     B: tl.constexpr,
     WRITE_KEYS: tl.constexpr,
-    HAS_PG: tl.constexpr,
+    FILTER_CHARGES: tl.constexpr,
     COMPLEX: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -156,8 +156,8 @@ def _double(
     j = tl.load(data + tl.load(templates + 4 * slot + 1, ok, 0))
     a = tl.load(data + tl.load(templates + 4 * slot + 2, ok, 0))
     b = tl.load(data + tl.load(templates + 4 * slot + 3, ok, 0))
-    if HAS_PG:
-        ok &= (tl.load(irrep + i) ^ tl.load(irrep + j)) == (tl.load(irrep + a) ^ tl.load(irrep + b))
+    if FILTER_CHARGES:
+        ok &= tl.load(pair_ids + i * modes + j) == tl.load(pair_ids + a * modes + b)
     hi, lo = tl.maximum(i, j), tl.minimum(i, j)
     ij = hi * (hi - 1) // 2 + lo
     hi, lo = tl.maximum(a, b), tl.minimum(a, b)
@@ -181,9 +181,9 @@ def _double(
     store_parts(values, idx, real * sign, imag * sign, slot < n_double, COMPLEX)
 
 
-def logical_rows(codes, tables, n, na, nb, bits, has_pg, *, values_only=False):
+def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=False):
     doubles_n = len(tables[1])
-    singles, doubles, h, f, v, irrep, d, jk, ecore = tables
+    singles, doubles, h, f, v, mode_ids, pair_ids, d, jk, ecore = tables
     batch, k = codes.shape[-1], len(singles)
     slots = k + doubles_n
     packed = codes if values_only else codes.new_empty((batch, slots))
@@ -193,7 +193,7 @@ def logical_rows(codes, tables, n, na, nb, bits, has_pg, *, values_only=False):
         fill_singles(
             codes,
             orb,
-            irrep,
+            mode_ids,
             singles,
             h,
             f,
@@ -209,7 +209,7 @@ def logical_rows(codes, tables, n, na, nb, bits, has_pg, *, values_only=False):
             _double[(batch, triton.cdiv(doubles_n, block))](
                 codes,
                 orb,
-                irrep,
+                pair_ids,
                 doubles,
                 torch.view_as_real(v) if v.is_complex() else v,
                 packed,
@@ -221,7 +221,7 @@ def logical_rows(codes, tables, n, na, nb, bits, has_pg, *, values_only=False):
                 slots,
                 block,
                 not values_only,
-                has_pg,
+                filter_charges,
                 values.is_complex(),
             )
     return diag, orb if values_only else packed, values

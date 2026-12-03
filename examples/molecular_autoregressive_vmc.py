@@ -75,7 +75,14 @@ def main():
         sampler = AutoregressiveSampler(H.space, method="tree")
         state = MCState(model, sampler, n_samples=args.samples, seed=73, parallel=parallel)
         vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.003))
-        signature = sha256(b"".join(np.asarray(v).tobytes() for v in data)).hexdigest()
+        modes = tuple(q.values for site in H.space.charges for q in site[1:3])
+        metadata = (driver.Q().types, "spatial", "chemist", modes, None)
+        digest = sha256(repr(metadata).encode())
+        for value in data:
+            array = np.ascontiguousarray(value)
+            digest.update(repr((array.shape, array.dtype.str)).encode())
+            digest.update(array)
+        signature = digest.hexdigest()
         if args.resume:
             load_checkpoint(vmc, args.checkpoint, fingerprint=signature)
         step = vmc.run(args.steps, log_every=max(1, args.steps))

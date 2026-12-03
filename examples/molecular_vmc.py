@@ -160,6 +160,11 @@ def main():
     try:
         if args.checkpoint is not None:
             config = (
+                groups,
+                "spatial" if sz else "spinor",
+                "chemist",
+                "normalized XOR" if "AbelianPG" in groups else None,
+                tuple(q.values for site in H.space.charges for q in site[1 : 1 + (2 if sz else 1)]),
                 args.scf,
                 n,
                 ne,

@@ -110,36 +110,51 @@ def unpack_configurations(space, words):
     return space.check(x)
 
 
+def fixed_spin_projection(charges, sector):
+    """Recognize selected copies of the spatial (0,+1,-1,0) spin projection."""
+    targets = {
+        target
+        for axis, target in sector.items()
+        if charges[0][0].types[axis] == "U1"
+        and all(tuple(q.values[axis] for q in site) == (0, 1, -1, 0) for site in charges)
+    }
+    if len(targets) > 1:
+        raise ValueError("conflicting targets for equivalent spin projection axes")
+    return next(iter(targets), None)
+
+
+def spin_exchange_invariant(space):
+    """Swapping α and β on two sites must cancel on every selected axis."""
+    reference = space.charges[0][1] - space.charges[0][2]
+    for site in space.charges[1:]:
+        difference = site[1] - site[2]
+        if any(difference.values[i] != reference.values[i] for i in space.axes):
+            return False
+    return True
+
+
 def fermion_layout(space):
-    """Return bit width, electron count and optional ms2 in the molecular basis."""
+    """Return bit width, fixed electron count and optional physical 2Sz."""
     dimensions = set(space.dims)
-    if dimensions not in ({2}, {4}) or 0 not in space.axes:
+    groups = space.charges[0][0].types
+    if dimensions not in ({2}, {4}) or groups.count("U1Fermi") != 1:
         raise ValueError("a fixed-electron SZ or SGF space is required")
     bits = 1 if dimensions == {2} else 2
+    axis = groups.index("U1Fermi")
     ordering = (0, 1) if bits == 1 else (0, 1, 1, 2)
-    if any(
-        not all(q.types[0] == "U1Fermi" for q in site)
-        or tuple(q.values[0] for q in site) != ordering
-        for site in space.charges
+    sector = dict(zip(space.axes, space.target, strict=True))
+    if axis not in sector or any(
+        tuple(q.values[axis] for q in site) != ordering for site in space.charges
     ):
-        raise ValueError("electron axis 0 and the standard molecular occupation order are required")
-    n_electrons = space.target[space.axes.index(0)]
+        raise ValueError(
+            "a fixed-electron axis and the standard molecular occupation order are required"
+        )
+    n_electrons = sector[axis]
     if not 0 <= n_electrons <= bits * len(space.dims):
         raise ValueError("electron count is outside the orbital space")
-    ms2 = None
-    if (
-        bits == 2
-        and 1 in space.axes
-        and all(
-            len(site[0].types) >= 2
-            and site[0].types[1] == "U1"
-            and tuple(q.values[1] for q in site) == (0, 1, -1, 0)
-            for site in space.charges
-        )
+    ms2 = fixed_spin_projection(space.charges, sector) if bits == 2 else None
+    if ms2 is not None and (
+        (n_electrons - ms2) % 2 or abs(ms2) > min(n_electrons, 2 * len(space.dims) - n_electrons)
     ):
-        ms2 = space.target[space.axes.index(1)]
-        if (n_electrons - ms2) % 2 or abs(ms2) > min(
-            n_electrons, 2 * len(space.dims) - n_electrons
-        ):
-            raise ValueError("spin projection is incompatible with the electron count")
+        raise ValueError("spin projection is incompatible with the electron count")
     return bits, n_electrons, ms2

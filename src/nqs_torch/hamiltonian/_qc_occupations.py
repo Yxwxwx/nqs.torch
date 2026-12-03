@@ -1,5 +1,6 @@
 """Occupied/virtual templates for packed SZ and SGF molecular rows."""
 
+from functools import cached_property
 from itertools import combinations, product
 
 import numpy as np
@@ -15,7 +16,7 @@ def _orbital_ranges(n, na, nb, bits):
     return occupied[:bits], vacant[:bits]
 
 
-def single_tables(n, na, nb, bits, h, direct, mode_pg, ecore):
+def single_tables(n, na, nb, bits, h, direct, mode_ids, ecore):
     occupied, vacant = _orbital_ranges(n, na, nb, bits)
     single = [pair for p, q in zip(occupied, vacant, strict=True) for pair in product(p, q)]
     singles = np.asarray(single, dtype=np.int32).reshape(-1, 2)
@@ -28,7 +29,7 @@ def single_tables(n, na, nb, bits, h, direct, mode_pg, ecore):
         singles,
         h.conj().astype(dtype, copy=False),
         f.astype(dtype, copy=False),
-        mode_pg,
+        mode_ids,
         h.diagonal().real.copy(),
         f[modes, modes, :].real.copy(),
         np.asarray(ecore, dtype=np.float64),
@@ -38,7 +39,7 @@ def single_tables(n, na, nb, bits, h, direct, mode_pg, ecore):
 class OccupationTemplates:
     """Templates index occupied and virtual lists, optionally partitioned by spin."""
 
-    def __init__(self, n, na, nb, bits, h, direct, mode_pg, ecore):
+    def __init__(self, n, na, nb, bits, h, direct, mode_ids, pair_ids, ecore):
         self.n, self.na, self.nb, self.bits = n, na, nb, bits
         occupied, vacant = _orbital_ranges(n, na, nb, bits)
         double = [
@@ -50,11 +51,11 @@ class OccupationTemplates:
         if bits == 2:
             double += [(i, j, a, b) for i, j in product(*occupied) for a, b in product(*vacant)]
         doubles = np.asarray(double, dtype=np.int32).reshape(-1, 4)
-        singles, h, f, mode_pg, d, jk, ecore = single_tables(
-            n, na, nb, bits, h, direct, mode_pg, ecore
+        singles, h, f, mode_ids, d, jk, ecore = single_tables(
+            n, na, nb, bits, h, direct, mode_ids, ecore
         )
         self.slots = len(singles) + len(doubles)
-        self.has_pg = len(set(mode_pg)) > 1
+        self.filter_charges = any(np.any(mode_ids[s::bits] != mode_ids[s]) for s in range(bits))
         # s8 of oriented spin-orbital pairs. The kernel supplies the two pair signs.
         hi, lo = np.tril_indices(bits * n, k=-1)
         pairs = len(lo)
@@ -73,12 +74,20 @@ class OccupationTemplates:
             h,
             f,
             v,
-            mode_pg,
+            mode_ids,
+            pair_ids,
             d,
             jk,
             ecore,
         )
         self.device_tables = {}
+
+    @cached_property
+    def _cpu_pair_slots(self):
+        # Many slots share a logical donor or acceptor pair. Look up each charge once per row.
+        doubles = self.host[1]
+        pairs, inverse = np.unique(doubles.reshape(-1, 2), axis=0, return_inverse=True)
+        return *pairs.T, *inverse.reshape(-1, 2).T
 
     def supports(self, device, nvidia):
         return nvidia or (
@@ -101,7 +110,7 @@ class OccupationTemplates:
             self.na,
             self.nb,
             self.bits,
-            self.has_pg,
+            self.filter_charges,
             values_only=values_only,
         )
         return codes, diag, data, values
@@ -144,12 +153,12 @@ class OccupationTemplates:
             ],
             axis=1,
         )
-        singles, doubles, h1, f, v, orb, d, jk, ecore = self.host
+        singles, doubles, h1, f, v, mode_ids, pair_ids, d, jk, ecore = self.host
         code = pack_cpu(x, bits)
         number = np.stack(occupation, axis=2).reshape(-1, bits * n).astype(np.float64)
         diag = number @ d + 0.5 * ((number @ jk) * number).sum(1) + ecore
         b = len(x)
-        values = (np.zeros if self.has_pg else np.empty)((b, self.slots), dtype=h1.dtype)
+        values = (np.zeros if self.filter_charges else np.empty)((b, self.slots), dtype=h1.dtype)
         word_dtype = code.dtype
         keys = np.empty((b, self.slots), dtype=word_dtype)
 
@@ -164,17 +173,20 @@ class OccupationTemplates:
             mask = np.bitwise_xor.reduce([bit(i) - 1 for i in indices], axis=0)
             return np.bitwise_count(w & mask) & 1
 
-        labels = orb[logical] if self.has_pg else None
-
         def select(template):
-            if not self.has_pg:
-                orbitals = logical[:, template]
-                return (slice(None), slice(None)), orbitals.transpose(2, 0, 1), code[:, None]
-            # Reject forbidden XOR excitations before fetching integrals or counting parity bits.
-            change = labels[:, template[:, 0]] ^ labels[:, template[:, 1]]
-            if template.shape[1] == 4:
-                change ^= labels[:, template[:, 2]] ^ labels[:, template[:, 3]]
-            bra, slot = np.nonzero(change == 0)
+            if not self.filter_charges:
+                return (
+                    (slice(None), slice(None)),
+                    logical[:, template].transpose(2, 0, 1),
+                    code[:, None],
+                )
+            if template.shape[1] == 2:
+                labels = mode_ids[logical]
+                source, target = template.T
+            else:
+                i, j, source, target = self._cpu_pair_slots
+                labels = pair_ids[logical[:, i], logical[:, j]]
+            bra, slot = np.nonzero(labels[:, source] == labels[:, target])
             return (bra, slot), logical[bra[:, None], template[slot]].T, code[bra]
 
         k = len(singles)
@@ -182,7 +194,7 @@ class OccupationTemplates:
         # Sum f on occupied modes only, without materializing a per-row rank-three ERI.
         contribution = h1[a, i].copy()
         for mode in np.concatenate((logical[:, : self.na], logical[:, n : n + self.nb]), axis=1).T:
-            spectator = mode[selection[0]] if self.has_pg else mode[:, None]
+            spectator = mode[selection[0]] if self.filter_charges else mode[:, None]
             contribution += f[a, i, spectator]
         values[:, :k][selection] = contribution * (
             1 - 2 * (parity(word, i, a) ^ (i < a)).astype(np.int8)

@@ -27,20 +27,20 @@ class MolecularProposal:
         self.threshold = threshold
         self.ne = plan.ne
         self.bits = plan.bits
-        h1, direct, mode_pg, spin, antisym = plan._integrals
+        h1, direct, mode_ids, pair_ids, antisym = plan._integrals
         self.diag, self.interaction = (t.to(device) for t in plan._diagonal)
-        singles, field, h = _single_templates(h1, spin, mode_pg, antisym)
+        singles, field, h = _single_templates(h1, mode_ids, antisym)
         self.singles = torch.as_tensor(singles, device=device)
         self.field, self.h = (
             torch.as_tensor(a, device=device, dtype=plan.dtype) for a in (field, h)
         )
-        n = len(spin)
+        n = len(h1)
         i, j = np.tril_indices(n, k=-1)
         bounds = np.zeros((len(i), 3), dtype=np.int64)
         log_mass = np.full(len(i), -np.inf, dtype=np.longdouble)
         value, target, cdf = [], [], []
         offset = 0
-        for i, j, a, b, h in _double_templates(spin, mode_pg, antisym):
+        for i, j, a, b, h in _double_templates(pair_ids, antisym):
             source = j * (j - 1) // 2 + i
             order = np.argsort(-np.abs(h), kind="stable")
             h = h[order]
@@ -95,7 +95,7 @@ class MolecularProposal:
             self._packed_tables = tuple(
                 torch.from_numpy(np.ascontiguousarray(a)).to(device)
                 for a in single_tables(
-                    self.n, self.na, self.nb, self.bits, h1, direct, mode_pg, self.constant
+                    self.n, self.na, self.nb, self.bits, h1, direct, mode_ids, self.constant
                 )
             )
             self.packed_slots = len(self._packed_tables[0]) + width

@@ -151,6 +151,11 @@ def main():
     try:
         if args.checkpoint is not None:
             settings = (
+                driver.Q().types,
+                "spatial",
+                "chemist",
+                None,
+                tuple(q.values for site in H.space.charges for q in site[1:3]),
                 args.samples,
                 args.chains,
                 args.chunk_size,

@@ -8,6 +8,8 @@
 
 `H.index` 按声明的局域态编号提供字典序 `dimension / rank / unrank / iter_chunks`。本征矢按列返回，可用相同索引恢复组态。`H.to_scipy_csr()` 分块装配，`H.as_linear_operator()` 提供 CPU 的 `matvec` 和 `matmat`。`H.diagonalize(...)` 委派给 `exact.diagonalize(H,...)`。
 
+角动量和双群使用相同的索引与求解器。`target` 固定所有轴，`sector={轴号: 值}` 只固定列出的轴，显式的 0 会选定该轴的零荷。合法但不可达的扇区维数是零，求谱时报 `no eigenpairs in an empty sector (D=0)`。比较不同软件的本征矢时，先按轨道顺序和费米相位对齐基组，简并根应比较整个子空间的投影。两个独立脚本展示如何构造 H、读取扇区维数、能量和真残差。[标量 Lz 示例](../examples/scalar_lz_ed.py) · [旋量 Jz 与 C2h* 示例](../examples/spinor_jz_ed.py)
+
 - `representation` 接受 `csr`、`matrix_free`、`auto`、`dense`。`auto` 同时预算存储和 Krylov 工作区，结果附选择原因。小空间全谱须显式请求 `dense`，默认上限 `dense_max_dimension=256`。
 - `which="SA"` 求最低代数根。`k`、`tol`、`maxiter`、`seed`、`device` 和 `memory_budget_bytes` 可配置。返回真残差、正交误差、求解器及可用计数。未收敛抛出带 `result` 的 `ConvergenceError`。
 - 单进程 CPU 稀疏求解用 SciPy ARPACK。加速卡和分布式求解使用重启的 block Rayleigh–Ritz，CSR 通过稀疏矩阵乘法应用，matrix-free 直接应用算符。稀疏路径的稠密分解限于投影空间。

@@ -125,11 +125,92 @@ class HamiltonianDriver:
         self._orb_sym = orb_sym
         self.ghamil = None
 
-    def get_qc_hamiltonian(self, *, h1e, g2e, ecore=0.0, iprint=0):
-        """Build SZ (RHF/UHF) or SGF (GHF/DHF) rows from numerical chemist integrals."""
+    def get_qc_hamiltonian(
+        self,
+        *,
+        h1e,
+        g2e,
+        ecore=0.0,
+        iprint=0,
+        orbital_layout=None,
+        orbital_charges=None,
+        integral_layout=None,
+    ):
+        """Build Slater–Condon bra rows from spatial or spinor chemist integrals.
+
+        Supply a layout and one complete Q per interleaved fermion mode for
+        general_s1. Omitting all three keywords preserves the legacy packed layouts.
+        """
         from ._qc import MolecularRows
 
         self._initialized()
+        if orbital_layout is None and orbital_charges is None and integral_layout is None:
+            charges, irreps, ne, ms2 = self._legacy_qc_basis(h1e)
+            bits = len(irreps)
+            modes = None
+        else:
+            from nqs_torch.hilbert._configuration import fixed_spin_projection
+
+            if orbital_layout not in ("spatial", "spinor") or orbital_charges is None:
+                raise ValueError(
+                    "supply orbital_layout ('spatial' or 'spinor') and orbital_charges"
+                )
+            if integral_layout not in (None, "general_s1"):
+                raise ValueError("explicit orbital charges require general_s1 integrals")
+            if self._orb_sym is not None:
+                raise ValueError("orbital_charges and orb_sym cannot be combined")
+            fermi = [i for i, axis in enumerate(self._charge_axes) if axis.fermionic]
+            if len(fermi) != 1 or self._charge_axes[fermi[0]].group != "U1Fermi":
+                raise ValueError("electronic mode charges require exactly one Fermi axis, U1Fermi")
+            bits = 2 if orbital_layout == "spatial" else 1
+            modes = tuple(orbital_charges)
+            if len(modes) != bits * self.n_sites:
+                raise ValueError("orbital_charges must contain one complete Q per fermion mode")
+            angular = [i for i, axis in enumerate(self._charge_axes) if axis.group == "JZ"]
+            for i, q in enumerate(modes):
+                if not isinstance(q, Q) or q._axes != self._charge_axes:
+                    raise ValueError(f"mode {i}: orbital Q must match the driver's ordered groups")
+                if q.values[fermi[0]] != 1 or any(q.values[j] % 2 == 0 for j in angular):
+                    raise ValueError(
+                        f"mode {i}: electron number must be 1 and each two_mj must be odd"
+                    )
+            zero = self.Q()
+            if bits == 2:
+                charges = tuple(
+                    (zero, a, b, a + b) for a, b in zip(modes[::2], modes[1::2], strict=True)
+                )
+            else:
+                charges = tuple((zero, q) for q in modes)
+            ne = self._sector.get(fermi[0])
+            ms2 = fixed_spin_projection(charges, self._sector) if bits == 2 else None
+            irreps = None
+        capacity = bits * self.n_sites
+        if ne is not None and not 0 <= ne <= capacity:
+            raise ValueError("electron number is outside the orbital space")
+        if ms2 is not None and (
+            abs(ms2) > self.n_sites
+            or ne is not None
+            and ((ne - ms2) % 2 or abs(ms2) > min(ne, capacity - ne))
+        ):
+            raise ValueError("spin projection is incompatible with the electron and orbital counts")
+        space = Space(charges, self._sector, self._charge_axes)
+        plan = MolecularRows(h1e, g2e, ecore, bits, ne, ms2, irreps=irreps, charges=modes)
+        if iprint:
+            print(
+                f"QC: {self.n_sites} orbitals, sector {self._sector}, "
+                f"{plan.n_singles} single and {plan.n_doubles} double templates, "
+                f"ecore={plan.constant:.16g} Eh, "
+                f"discarded {plan.forbidden_count} charge-forbidden integrals "
+                f"(max {plan.forbidden_max:.3g} Eh)"
+            )
+            if plan.permutation_roundoff is not None:
+                count, maximum = plan.permutation_roundoff
+                print(
+                    f"symmetrized {count} allowed integral entries (max correction {maximum:.3g} Eh)"
+                )
+        return Hamiltonian(None, None, space, plan=plan)
+
+    def _legacy_qc_basis(self, h1e):
         groups = tuple(a.group for a in self._charge_axes)
         pg = groups[-1:] == ("AbelianPG",)
         charges_only = groups[:-1] if pg else groups
@@ -141,13 +222,6 @@ class HamiltonianDriver:
             raise ValueError("the normalized target irrep must be in 0..7")
         sz = len(charges_only) == 2
         ne, ms2 = self._sector.get(0), self._sector.get(1) if sz else None
-        if ne is not None and not 0 <= ne <= (1 + sz) * self.n_sites:
-            raise ValueError("electron number is outside the orbital space")
-        if ms2 is not None and (
-            abs(ms2) > self.n_sites
-            or (ne is not None and ((ne - ms2) % 2 or abs(ms2) > min(ne, 2 * self.n_sites - ne)))
-        ):
-            raise ValueError("spin projection is incompatible with the electron and orbital counts")
         orbital_labels = self._orb_sym if self._orb_sym is not None else (0,) * self.n_sites
         split = isinstance(orbital_labels[0], tuple)
         if split and (not sz or np.ndim(h1e) != 3):
@@ -165,17 +239,7 @@ class HamiltonianDriver:
         else:
             irreps = (orbital_labels,)
             charges = tuple((q(0), q(1, irrep=g)) for g in orbital_labels)
-        space = Space(charges, self._sector, self._charge_axes)
-        plan = MolecularRows(h1e, g2e, ecore, irreps, ne, ms2)
-        if iprint:
-            print(
-                f"QC: {self.n_sites} orbitals, sector {self._sector}, "
-                f"{plan.n_singles} single and {plan.n_doubles} double templates, "
-                f"ecore={plan.constant:.16g} Eh, "
-                f"discarded {plan.forbidden_count} PG-forbidden integrals "
-                f"(max {plan.forbidden_max:.3g} Eh)"
-            )
-        return Hamiltonian(None, None, space, plan=plan)
+        return charges, irreps, ne, ms2
 
     def _initialized(self):
         if self.n_sites is None:

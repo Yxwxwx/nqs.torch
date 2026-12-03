@@ -108,6 +108,8 @@ python examples/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.c
 
 `--checkpoint-every 5` 在累计迭代号为 5 的倍数时更新文件，每次运行结束也会保存。作业中断后，`--resume` 从文件中最近一次完整写入的迭代继续。Slurm 续跑时让各 rank 使用同一个作业结束后仍可访问的路径。
 
+分子示例的输入指纹包括有序对称轴、轨道布局、各模式的荷、积分与 irrep 约定。恢复旧版示例生成的文件时应使用创建它的示例版本；这些字段改变了示例的指纹，HDF5 文件格式沿用原有定义。
+
 已有积分时可直接从第二条命令开始。生成积分所需的 PySCF 通过 `nqs-torch[pyscf]` 安装。
 
 [H₅₀ 四卡示例](../examples/hydrogen_chain_vmc.py) 也支持这三个选项。两次启动都使用相同的积分和轨道文件，以及相同的 rank 和训练配置。再次提交时追加 `--resume`，`--steps` 指定本次新增的更新次数。

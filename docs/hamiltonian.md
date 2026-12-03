@@ -47,7 +47,7 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 
 通过 `initialize_system` 选空间，再定义 `site_basis`、`site_ops`，用 `expr_builder` 录入有序乘积，最后将 `finalize` 的结果编译成独立的 H。局域矩阵使用 `[bra, ket]` 和声明的基序。空名矩阵必须是单位矩阵。算符也可写成 `(Q(*delta), matrix)` 以核对每个非零矩阵元的荷转移。
 
-- `driver.set_symmetry_groups(*groups)` 在初始化前按位置声明有序的阿贝尔直积，分量数没有固定上限，同一群可以出现多次。`U1`、`U1Fermi`、`LZ` 按整数加法组合，`Zk` 和 `ZkFermi` 按模 `k` 加法组合，`AbelianPG` 使用 XOR。[Block2 SAny 群定义](https://block2.readthedocs.io/en/latest/tutorial/custom-hamiltonians.html)
+- `driver.set_symmetry_groups(*groups)` 在初始化前按位置声明有序的阿贝尔直积，分量数没有固定上限，同一群可以出现多次。`U1`、`U1Fermi`、`LZ`、`JZ` 按整数加法组合，`Zk` 和 `ZkFermi` 按模 `k` 加法组合，`AbelianPG` 使用 XOR。[Block2 SAny 群定义](https://block2.readthedocs.io/en/latest/tutorial/custom-hamiltonians.html)
 - 用 `Q = driver.Q` 创建标签，按群顺序传入各分量。`Q()` 是单位元，`q.values[i]` 读取第 `i` 个分量。Hubbard 例子声明 `driver.set_symmetry_groups("U1Fermi", "U1")`，依次传入电子数和两倍自旋投影。
 - `target=Q(...)` 固定全部分量，`sector={0: N}` 仅固定第一个分量，省略两者取完整直积空间。沿用默认 driver 时，原有的 `Q(n, two_sz, pg)` 和 `sector={"n": N}` 仍可用。
 - 电子局域基依次为真空、α、β、αβ。模式按站点升序交错，站点内 α 在 β 之前。用 `fermionic_ops="cdCD"` 声明奇算符。显式声明群时，各站点的费米宇称由所有 `*Fermi` 分量的低位 XOR 得到，也适用于只有偶算符的电子旁观站点。可用 `site_parity` 覆盖每个局域态的宇称。沿用默认 driver 时，含奇算符的站点用 `n` 的低位，其他站点默认全偶。
@@ -58,6 +58,8 @@ print(A.shape, sol.eigenvalues, sol.residuals)
 `H.connections(x)` 接受形状 `[B,L]` 的整数张量，返回同设备的 `diagonal, row_offsets, states, values`，表示 `H[x,y] = ⟨x|H|y⟩`。非零非对角项对应 `[row_offsets[i], row_offsets[i+1])`。状态与偏移为 int64，数值为 FP64 或 complex128。非对角输出顺序随执行器而定，结果在下一次调用后依然有效。查询无需全局编号。自定义 H 的 CPU `H.reference_connections(x)` 按原算符顺序遍历。实数 Hubbard 模型支持 `H.padded_fermion_connections`，以交错 uint8 占据读写固定容量行，默认检查输入。
 
 ## 分子 Hamiltonian
+
+分子轨道具有已知的轴向角动量或双群标签时，可以给每个电子模式传一个完整的 `driver.Q`。用 `orbital_layout="spatial"` 表示四态空间轨道，用 `"spinor"` 表示二态旋量。驱动在构造阶段核对积分选择律，矩阵行、局域能和 ED 共用这份 H。[角动量、双群和积分约定](symmetry.md)
 
 `HamiltonianDriver.get_qc_hamiltonian` 从数值积分构造分子 H。可使用外部积分文件，或在可选环境中用 PySCF 提取冻结芯和活性空间数据。[分子 Hamiltonian 与局域能](molecular_local_energy.md)
 

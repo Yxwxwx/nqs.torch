@@ -5,6 +5,7 @@ nqs.torch 是一个面向神经量子态、格点模型和量子化学的 Python
 ## 文档
 
 - [自定义 Hamiltonian](docs/hamiltonian.md)
+- [分子角动量与阿贝尔双群](docs/symmetry.md)
 - [分子 Hamiltonian 与局域能](docs/molecular_local_energy.md)
 - [稀疏精确对角化](docs/exact.md)
 - [变分蒙特卡洛](docs/vmc.md)

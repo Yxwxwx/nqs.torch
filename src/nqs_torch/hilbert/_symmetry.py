@@ -9,7 +9,8 @@ _SUM = 0
 _GROUPS = {
     "U1": (_SUM, False),
     "U1Fermi": (_SUM, True),
-    "LZ": (_SUM, False),
+    "LZ": (_SUM, False),  # m_l in units of ℏ
+    "JZ": (_SUM, False),  # doubled m_j
     "AbelianPG": (_XOR, False),
 }
 
