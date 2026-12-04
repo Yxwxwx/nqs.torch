@@ -28,12 +28,15 @@ def _local(
     output,
     status,
     batch,
+    edge_count,
     padded: tl.constexpr,
     slots: tl.constexpr,
     complex_log: tl.constexpr,
     complex_value: tl.constexpr,
     mapped: tl.constexpr,
     weighted: tl.constexpr,
+    validate: tl.constexpr,
+    capacity: tl.constexpr,
     R: tl.constexpr,
     TILES: tl.constexpr,
 ):
@@ -44,6 +47,12 @@ def _local(
     else:
         start = tl.load(offsets + row)
         end = tl.load(offsets + row + 1)
+    valid = True
+    if validate:
+        valid = (start >= 0) & (end >= start) & (end <= edge_count) & (end - start <= capacity)
+        valid &= ((row != 0) | (start == 0)) & ((row + 1 != batch) | (end == edge_count))
+        start = tl.where(valid, start, 0)
+        end = tl.where(valid, end, 0)
     if TILES == 1:
         slot = row
     else:
@@ -65,7 +74,8 @@ def _local(
         center_phase = 0.0
         neighbor_phase = 0.0
     invalid = _invalid(x, center_phase) | (tl.sum(_invalid(y, neighbor_phase).to(tl.int32), 0) > 0)
-    tl.store(status + slot, tl.where(invalid, 2, tl.where(x == -float("inf"), 1, 0)))
+    code = tl.where(invalid, 2, tl.where(x == -float("inf"), 1, 0))
+    tl.store(status + slot, tl.where(valid, code, 3) if validate else code)
     # Diagnosed by the caller. Keep dummy rows finite until the error can be raised.
     x = tl.where(x == -float("inf"), 0.0, x)
     complex_out: tl.constexpr = complex_log or complex_value
@@ -181,7 +191,9 @@ def _merge(
     tl.store(status + row, tl.max(tl.load(tile_status + slot, tile < tiles, 0), axis=0))
 
 
-def reduce_rows(diagonal, offsets, values, logs, inverse, capacity, log_multiplier=None):
+def reduce_rows(
+    diagonal, offsets, values, logs, inverse, capacity, log_multiplier=None, *, validate=False
+):
     """Reduce contiguous rows with one or more blocks per row and no atomic accumulation."""
     b = len(diagonal)
     complex_value = values.is_complex()
@@ -213,12 +225,15 @@ def reduce_rows(diagonal, offsets, values, logs, inverse, capacity, log_multipli
         partial,
         tile_status,
         b,
+        values.numel() if validate else 0,
         offsets is None,
         slots,
         complex_log,
         complex_value,
         inverse is not None,
         log_multiplier is not None,
+        validate,
+        capacity if validate else 0,
         block,
         tiles,
         num_warps=4 if block <= 512 else 8,

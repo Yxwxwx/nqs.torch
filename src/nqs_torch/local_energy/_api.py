@@ -9,9 +9,8 @@ import numpy as np
 import torch
 
 from .._dispatch import (
-    TRITON_COMPACT_MAX_SLOTS,
+    TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY,
     TRITON_DIRECT_LATTICE_MAX_BATCH,
-    TRITON_PADDED_LATTICE_MIN_SITES,
     use_nvidia_triton,
     use_triton_reduction,
     validate_execution,
@@ -19,7 +18,13 @@ from .._dispatch import (
 from .._precision.failure import NumericalValueError
 from .._precision.runtime import uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
-from ..hamiltonian import Connections, Hamiltonian, _row_query, _uses_compiled_rows, _with_execution
+from ..hamiltonian import Connections, PackedRows
+from ..hamiltonian._local_rows import (
+    configurations_for_rows,
+    direct_plan,
+    exact_rows,
+    semistochastic_rows,
+)
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
 from ..wavefunction import prepare_neighbors
@@ -124,6 +129,13 @@ def _unique_codes(codes):
 
 def _unique_state_rows(states, dims, execution):
     if dims is None:
+        if execution == "auto" and states.device.type == "cpu" and states.dtype == torch.int64:
+            array = np.ascontiguousarray(states.numpy())
+            if array.shape[1]:
+                # Bytewise keys compare full rows without requiring local dimension metadata.
+                keys = array.view(np.dtype((np.void, array.shape[1] * array.itemsize))).ravel()
+                _, unique, inverse = np.unique(keys, return_index=True, return_inverse=True)
+                return states[torch.from_numpy(unique)], torch.from_numpy(inverse)
         return torch.unique(states, dim=0, return_inverse=True)
     bits = {2: 1, 4: 2}.get(dims[0]) if len(set(dims)) == 1 else None
     if bits is None or not 64 <= bits * len(dims) <= 128:
@@ -257,13 +269,22 @@ def _reduce(rows, centers, neighbors, *, bra=None, log_multiplier=None):
     return diagonal + total
 
 
-def _reduce_cpu(rows, centers, neighbors):
+def _reduce_cpu(rows, centers, neighbors, *, validate=False, capacity=None):
     """Reduce packed rows by their contiguous segments, skipping empty rows."""
     diagonal, offsets, _, values = rows
+    offsets, weights = offsets.numpy(force=True), values.numpy(force=True)
+    if validate and (
+        offsets.shape != (len(centers) + 1,)
+        or offsets[0] != 0
+        or offsets[-1] != len(weights)
+        or (offsets[1:] < offsets[:-1]).any()
+    ):
+        raise ValueError("invalid connection offsets")
     if not len(values):
         return diagonal.to(centers.dtype)
-    offsets, weights = offsets.numpy(), values.numpy()
     count = np.diff(offsets)
+    if validate and capacity is not None and (count > capacity).any():
+        raise ValueError("PreparedRows.capacity is too small")
     active = count != 0
     first = offsets[:-1][active]
     bra = np.repeat(np.arange(len(count)), count)
@@ -272,10 +293,11 @@ def _reduce_cpu(rows, centers, neighbors):
         complex_values = np.iscomplexobj(weights)
         if complex_values:
             largest = np.maximum(abs(weights.real), abs(weights.imag))
-            r, i = weights.real / largest, weights.imag / largest
+            safe = np.where(largest > 0, largest, 1)
+            r, i = weights.real / safe, weights.imag / safe
             norm = np.hypot(r, i)
-            direction = (r + 1j * i) / norm
-            log_weight = np.log(largest) + np.log(norm)
+            direction = (r + 1j * i) / np.where(largest > 0, norm, 1)
+            log_weight = np.log(safe) + np.log(norm)
         else:
             direction = np.sign(weights)
             log_weight = np.log(abs(weights))
@@ -291,10 +313,10 @@ def _reduce_cpu(rows, centers, neighbors):
             return np.copysign(np.exp(scale + np.log(abs(total))), total)
 
         if delta.dtype.kind != "c":
-            return torch.from_numpy(diagonal.numpy() + reduce(terms))
+            return torch.from_numpy(diagonal.numpy(force=True) + reduce(terms))
         phase = np.where(neighbors.numpy().real == -np.inf, 0, delta.imag)
         negative = abs(phase) == np.pi
-        data = diagonal.numpy().astype(np.complex128)
+        data = diagonal.numpy(force=True).astype(np.complex128)
         if complex_values:
             real = np.where(negative, -1, np.cos(phase))
             imag = np.where(negative, 0, np.sin(phase))
@@ -322,9 +344,59 @@ def _torch_rows(rows, n, logs, inverse, dtype, reduce=_reduce, **kwargs):
     return reduce(rows, centers, neighbors, **kwargs), code
 
 
+def _reduce_exact(rows, n, logs, inverse, dtype, query, nvidia, execution, packed):
+    if query.fused:
+        from .._kernels.triton.local_energy.reduce import reduce_rows
+
+        return reduce_rows(
+            rows.diagonal, rows.row_offsets, rows.values, logs, inverse, query.capacity
+        )
+
+    offsets = rows.row_offsets
+    compact = (
+        not query.compiled
+        and execution == "auto"
+        and offsets is not None
+        and offsets.shape == (n + 1,)
+        and offsets.dtype == torch.int64
+        and offsets.device == logs.device
+        and rows.diagonal.shape == (n,)
+        and rows.values.ndim == 1
+        and rows.diagonal.device == rows.values.device == logs.device
+        and rows.diagonal.dtype in (torch.float64, torch.complex128)
+        and rows.values.dtype == dtype
+        and dtype in (torch.float64, torch.complex128)
+    )
+    if compact and nvidia and rows.diagonal.dtype == torch.float64:
+        # The edge count bounds a row even without metadata. Keep this case to a small tile.
+        capacity = query.capacity if query.capacity is not None else len(rows.values)
+        if (
+            query.capacity is not None or capacity <= TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY
+        ) and use_triton_reduction(nvidia, dtype, capacity, False):
+            from .._kernels.triton.local_energy.reduce import reduce_rows
+
+            return reduce_rows(
+                rows.diagonal.contiguous(),
+                offsets.contiguous(),
+                rows.values.contiguous(),
+                logs,
+                inverse,
+                capacity,
+                validate=True,
+            )
+    if compact and logs.device.type == "cpu":
+        return _torch_rows(
+            rows, n, logs, inverse, dtype, _reduce_cpu, validate=True, capacity=query.capacity
+        )
+    reduce = _reduce_cpu if packed and logs.device.type == "cpu" else _reduce
+    return _torch_rows(rows, n, logs, inverse, dtype, reduce)
+
+
 def _checked_results(energies, statuses):
     codes = statuses[0] if len(statuses) == 1 else torch.cat(statuses)
     status = int(codes.max().item())
+    if status == 3:
+        raise ValueError("invalid connection offsets or PreparedRows.capacity is too small")
     if status == 2:
         raise NumericalValueError("model returned invalid logψ (NaN, +inf or nonfinite phase)")
     if status == 1:
@@ -400,16 +472,24 @@ def _packed_stochastic(
 
 
 def _tensor_estimate(
-    H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, builtin
+    H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, dims
 ):
-    if (
-        builtin
-        and method == "semistochastic"
-        and n_draws
-        and use_nvidia_triton(x.device, execution)
-    ):
-        logical = getattr(H._plan, "logical", None)
-        if logical is not None and logical.slots and n_draws <= 4096:
+    row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
+    plan = None
+    if method == "direct":
+        plan, packed_direct = direct_plan(
+            H, threshold=threshold, device=x.device, execution=execution
+        )
+        if packed_direct and 0 < n_draws <= 4096:
+            return _packed_stochastic(
+                plan, model, x, chunk_size, threshold, n_draws, generator, direct=True, cache=cache
+            )
+        row_chunk = min(row_chunk, getattr(plan, "row_chunk", 64))
+    else:
+        connections, capacity, logical = semistochastic_rows(
+            H, x, execution, n_draws > 0 and use_nvidia_triton(x.device, execution)
+        )
+        if logical is not None and logical.slots and 0 < n_draws <= 4096:
             return _packed_stochastic(
                 logical,
                 model,
@@ -421,100 +501,49 @@ def _tensor_estimate(
                 direct=False,
                 cache=cache,
             )
-    if builtin:
-        dims = H.space.dims
-        capacity = H._plan.row_capacity if method != "direct" else 0
-    else:
-        dims, capacity = None, 0
-    connections = (
-        _row_query(H, execution, validated=True, opaque_keyword=True)
-        if method != "direct"
-        else None
-    )
-    plan = None
-    if method == "direct":
-        prepare = getattr(H, "prepare_connections", None)
-        inherited = getattr(prepare, "__func__", None) is Hamiltonian.prepare_connections
-        if prepare is None or (
-            inherited and getattr(H.connections, "__func__", None) is not Hamiltonian.connections
-        ):
-            raise ValueError(
-                "direct connections are unavailable for this Hamiltonian; "
-                "use method='semistochastic' for exact-row sampling"
-            )
-        plan = (
-            prepare(threshold=threshold, device=x.device, execution=execution)
-            if inherited
-            else _with_execution(prepare, execution)(threshold=threshold, device=x.device)
-        )
-        if (
-            builtin
-            and inherited
-            and n_draws
-            and n_draws <= 4096
-            and getattr(plan, "packed_slots", 0)
-        ):
-            return _packed_stochastic(
-                plan, model, x, chunk_size, threshold, n_draws, generator, direct=True, cache=cache
-            )
-    row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
-    if plan is not None:
-        row_chunk = min(row_chunk, getattr(plan, "row_chunk", 64))
-    else:
         row_chunk = min(row_chunk, max(1, (1 << 20) // max(1, capacity)))
+
     energies, statuses = [], []
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
         with record("local_energy.connections"):
-            reduction = {}
-            if method == "exact":
-                rows = connections(batch)
+            if plan is None:
+                result = connections(batch)
+                packed = isinstance(result, PackedRows)
+                exact = result.connections if packed else result
+                diagonal, strong, weak = row_events(exact, threshold, n_draws, generator)
+                if packed:
+                    strong = strong._replace(states=unpack(strong.states, x.shape[1], result.bits))
+                    if weak is not None:
+                        weak = weak._replace(states=unpack(weak.states, x.shape[1], result.bits))
             else:
-                if plan is None:
-                    packed = H._packed_rows(batch, execution) if builtin else None
-                    if packed is not None:
-                        exact_rows = packed[1]
-                    else:
-                        exact_rows = H._plan.rows(batch) if builtin else connections(batch)
-                    diagonal, strong, weak = row_events(exact_rows, threshold, n_draws, generator)
-                    if packed is not None:
-                        strong = strong._replace(
-                            states=unpack(strong.states, x.shape[1], packed[2])
-                        )
-                        if weak is not None:
-                            weak = weak._replace(states=unpack(weak.states, x.shape[1], packed[2]))
-                else:
-                    diagonal, strong = plan.deterministic(batch)
-                    weak = plan.draw(batch, n_draws=n_draws, generator=generator)
-                if weak is None or not len(weak.values):
-                    rows = Connections(diagonal, None, strong.states, strong.values)
-                    reduction["bra"] = strong.rows
-                else:
-                    multiplier = -weak.log_probability.to(torch.float64) - log(n_draws)
-                    if weak.count is not None:
-                        multiplier += weak.count.to(torch.float64).log()
-                    rows = Connections(
-                        diagonal,
-                        None,
-                        torch.cat((strong.states, weak.states)),
-                        torch.cat((strong.values, weak.values)),
-                    )
-                    reduction["bra"] = torch.cat((strong.rows, weak.rows))
-                    reduction["log_multiplier"] = torch.cat(
+                diagonal, strong = plan.deterministic(batch)
+                weak = plan.draw(batch, n_draws=n_draws, generator=generator)
+            if weak is None or not len(weak.values):
+                rows = Connections(diagonal, None, strong.states, strong.values)
+                reduction = dict(bra=strong.rows)
+            else:
+                multiplier = -weak.log_probability.to(torch.float64) - log(n_draws)
+                if weak.count is not None:
+                    multiplier += weak.count.to(torch.float64).log()
+                rows = Connections(
+                    diagonal,
+                    None,
+                    torch.cat((strong.states, weak.states)),
+                    torch.cat((strong.values, weak.values)),
+                )
+                reduction = dict(
+                    bra=torch.cat((strong.rows, weak.rows)),
+                    log_multiplier=torch.cat(
                         (multiplier.new_zeros(len(strong.values)), multiplier)
-                    )
+                    ),
+                )
         with record("local_energy.wavefunction"):
             inverse = None
-            logs = (
-                _neighbor_logs(model, batch, rows, chunk_size)
-                if method == "exact" and execution == "auto"
-                else None
-            )
-            if logs is None:
-                states = torch.cat((batch, rows.states)) if len(rows.values) else batch
-                if len(rows.values):
-                    states, inverse = _unique_state_rows(states, dims, execution)
-                logs = _evaluate_states(model, states, chunk_size, cache, execution)
+            states = torch.cat((batch, rows.states)) if len(rows.values) else batch
+            if len(rows.values):
+                states, inverse = _unique_state_rows(states, dims, execution)
+            logs = _evaluate_states(model, states, chunk_size, cache, execution)
         with record("local_energy.reduction"):
             energy, codes = _torch_rows(rows, len(batch), logs, inverse, H.dtype, **reduction)
         energies.append(energy)
@@ -604,19 +633,7 @@ def _local_energy(
             raise ValueError("n_draws must be nonnegative")
         if threshold == 0:
             method = "exact"
-    builtin = _uses_compiled_rows(H)
-    if isinstance(H, Hamiltonian):
-        x = H.space.check(x, execution=execution)
-    else:
-        if (
-            not isinstance(x, torch.Tensor)
-            or x.ndim != 2
-            or x.is_floating_point()
-            or x.is_complex()
-            or x.dtype == torch.bool
-        ):
-            raise TypeError("configurations must be an integer torch tensor [B,L]")
-        x = x.to(torch.int64)
+    x, dims = configurations_for_rows(H, x, execution)
     if (
         method != "exact"
         and generator is not None
@@ -625,106 +642,62 @@ def _local_energy(
         raise ValueError("generator must be a torch.Generator on the input device")
     if not len(x):
         return x.new_empty(0, dtype=H.dtype)
-    if method != "exact" or not builtin:
+    if method != "exact":
         return _tensor_estimate(
-            H,
-            model,
-            x,
-            chunk_size,
-            execution,
-            method,
-            threshold,
-            n_draws,
-            generator,
-            cache,
-            builtin,
+            H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, dims
         )
 
     energies, statuses = [], []
-    # Bound both the padded excitation workspace and each call to the model.
     nvidia = use_nvidia_triton(x.device, execution)
-    logical = None
-    cpu_packed = x.device.type == "cpu" and x.shape[1] * getattr(H._plan, "bits", 2) <= 64
-    if execution == "auto" and (nvidia or cpu_packed):
-        logical = getattr(H._plan, "logical", None)
-    packed_molecule = logical is not None and logical.supports(x.device, nvidia)
-    if packed_molecule:
-        capacity = slots = logical.slots
-    else:
-        capacity = H._plan.row_capacity
-        slots = getattr(H._plan, "slot_count", capacity)
-    row_limit = max(1, (1 << 21) // max(1, slots))
-    row_chunk = min(chunk_size, row_limit)
-    stream_packed = (
-        packed_molecule
-        and nvidia
-        and (logical.bits * x.shape[1] > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
-    )
-    use_fused = use_triton_reduction(nvidia, H.dtype, capacity, packed_molecule)
-    if (
-        use_fused
-        and len(x) > row_chunk
-        and x.shape[1] >= TRITON_PADDED_LATTICE_MIN_SITES
-        and H._definition is not None
-        and H._exchange is not None
-    ):
-        # Reuse distinct neighbor evaluations across rows while keeping each model chunk bounded.
-        row_chunk = min(4 * chunk_size, row_limit)
-    padded_molecule = packed_molecule and not stream_packed
+    query = exact_rows(H, x, chunk_size, execution, nvidia)
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
-    for batch in x.split(row_chunk):
+    for batch in x.split(query.row_chunk):
         with record("local_energy.connections"):
-            padded_lattice = (
-                H._definition is not None and x.shape[1] >= TRITON_PADDED_LATTICE_MIN_SITES
-            )
-            padded = use_fused and (padded_molecule or padded_lattice)
-            packed = H._packed_rows(batch, execution, padded=padded)
-            rows = packed[1] if packed is not None else H._plan.rows(batch)
+            result = query.evaluate(batch)
+            packed = result if isinstance(result, PackedRows) else None
+            rows = packed.connections if packed is not None else result
 
         with record("local_energy.wavefunction"):
             inverse = None
             logs = (
-                _neighbor_logs(
-                    model, batch, rows, chunk_size, bits=packed[2] if packed is not None else None
-                )
+                _neighbor_logs(model, batch, rows, chunk_size, bits=packed.bits if packed else None)
                 if execution == "auto"
                 else None
             )
-            if logs is None and stream_packed:
-                codes, _, bits = packed
+            if logs is None and query.stream and packed is not None:
                 logs, inverse = _evaluate_packed(
-                    model, codes, rows.states, x.shape[1], bits, chunk_size, cache
+                    model, packed.centers, rows.states, x.shape[1], packed.bits, chunk_size, cache
                 )
             elif logs is None:
-                if (
-                    packed is not None
-                    and padded_lattice
-                    and len(batch) <= TRITON_DIRECT_LATTICE_MAX_BATCH
-                    and rows.row_offsets is None
-                    and rows.values.numel()
-                ):
-                    states = torch.cat((batch, unpack(rows.states, x.shape[1], packed[2])))
-                elif packed is not None and rows.values.numel():
-                    codes, _, bits = packed
-                    states, inverse = _distinct_packed_states(
-                        codes, rows.states, x.shape[1], bits, nvidia
-                    )
+                if packed is not None and rows.values.numel():
+                    if (
+                        query.padded_lattice
+                        and len(batch) <= TRITON_DIRECT_LATTICE_MAX_BATCH
+                        and rows.row_offsets is None
+                    ):
+                        states = torch.cat((batch, unpack(rows.states, x.shape[1], packed.bits)))
+                    else:
+                        states, inverse = _distinct_packed_states(
+                            packed.centers, rows.states, x.shape[1], packed.bits, nvidia
+                        )
                 else:
-                    states = torch.cat((batch, rows.states)) if rows.values.numel() else batch
-                    if execution == "auto" and len(rows.values):
-                        states, inverse = _unique_state_rows(states, H.space.dims, execution)
+                    states = torch.cat((batch, rows.states)) if len(rows.values) else batch
+                    if len(rows.values) and (execution == "auto" or not query.compiled):
+                        states, inverse = _unique_state_rows(states, dims, execution)
                 logs = _evaluate_states(model, states, chunk_size, cache, execution)
         with record("local_energy.reduction"):
-            if use_fused:
-                from .._kernels.triton.local_energy.reduce import reduce_rows
-
-                energy, code = reduce_rows(
-                    rows.diagonal, rows.row_offsets, rows.values, logs, inverse, capacity
-                )
-            else:
-                reduce = _reduce_cpu if packed is not None and x.device.type == "cpu" else _reduce
-                energy, code = _torch_rows(rows, len(batch), logs, inverse, H.dtype, reduce)
-            energies.append(energy)
-            statuses.append(code)
+            energy, code = _reduce_exact(
+                rows,
+                len(batch),
+                logs,
+                inverse,
+                H.dtype,
+                query,
+                nvidia,
+                execution,
+                packed is not None,
+            )
+        energies.append(energy)
+        statuses.append(code)
 
     return _checked_results(energies, statuses)

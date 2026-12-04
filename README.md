@@ -1,6 +1,6 @@
 # nqs.torch
 
-[简体中文](docs/zh/README.zh-CN.md) · [Documentation](docs/README.md) · [License](LICENSE)
+[简体中文](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.zh-CN.md) · [Documentation](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md) · [License](https://github.com/Yxwxwx/nqs.torch/blob/main/LICENSE)
 
 **nqs.torch** is a PyTorch library for neural quantum states (NQS), sparse exact diagonalization (ED), and variational Monte Carlo (VMC) across lattice models and *ab initio* quantum chemistry.
 
@@ -18,6 +18,8 @@ Install the base package from PyPI.
 ```bash
 pip install nqs-torch
 ```
+
+[PyPI](https://pypi.org/project/nqs-torch/) · [中文文档](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.md) · [Custom PyTorch wavefunction example](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_vmc.py)
 
 For NVIDIA GPUs with a compatible CUDA-enabled PyTorch build, install the `cuda` extra.
 
@@ -42,7 +44,7 @@ Choose any additional extras with pip, for example `pip install 'nqs-torch[pyscf
 
 From a repository checkout, use `pip install .` or replace `nqs-torch` with `.` in the extra commands. Run `python examples/hubbard_2d.py` from the checkout to verify the setup on CPU.
 
-For optional native CUDA operators (packed configuration hashing and batched `slogdet` kernels), see the [CUDA operators guide](docs/native_development.md).
+For optional native CUDA operators (packed configuration hashing and batched `slogdet` kernels), see the [CUDA operators guide](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/native_development.md).
 
 ## Capabilities
 
@@ -50,19 +52,19 @@ For optional native CUDA operators (packed configuration hashing and batched `sl
 
 All built-in and custom models share a single PyTorch contract: given an `int64[batch, sites]` configuration tensor, return $\log\psi(x)$ (real for positive amplitudes, or complex $\log|\psi(x)| + i\phi(x)$).
 
-- **Neural-network backflow (`NNBF`, `SpinAdaptedNNBF`).** Configuration-dependent Slater determinants for fixed-electron spaces, with optional continuous phase, spin-restricted orbitals, and exact or compact spin-adapted expansions for fixed total spin $S$. ([Molecular VMC](examples/molecular_vmc.py) · [Spin-adapted VMC](examples/spin_adapted_vmc.py))
-- **Autoregressive networks (`Transformer`, `Autoregressive`).** Causal factorizations of $|\psi(x)|^2$ with optional phase networks, exact Abelian symmetry masking, and direct IID or counted-tree sampling from the Born distribution. ([Autoregressive VMC](examples/autoregressive_vmc.py))
-- **Tensor networks and hybrid TN + NN (`TensorNetworkWavefunction`, `ProductWavefunction`).** Wrap `quimb` tensor networks as differentiable PyTorch modules, pair them with neural correlators (frozen or jointly trained), sample open-boundary MPS directly in a symmetry sector, and contract Abelian block-sparse `symmray` networks. ([Hybrid TN + NN VMC](examples/tensor_network_vmc.py) · [block2 MPS import](examples/block2_tensor_network_vmc.py))
-- **Reference ansätze (`Slater`, `MultiSlater`, `RBM`, `Jastrow`).** Standard variational building blocks with optional neighbor-update reuse. ([Built-in wavefunctions](examples/builtin_wavefunctions.py))
+- **Neural-network backflow (`NNBF`, `SpinAdaptedNNBF`).** Configuration-dependent Slater determinants for fixed-electron spaces, with optional continuous phase, spin-restricted orbitals, and exact or compact spin-adapted expansions for fixed total spin $S$. ([Molecular VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/molecular_vmc.py) · [Spin-adapted VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/spin_adapted_vmc.py))
+- **Autoregressive networks (`Transformer`, `Autoregressive`).** Causal factorizations of $|\psi(x)|^2$ with optional phase networks, exact Abelian symmetry masking, and direct IID or counted-tree sampling from the Born distribution. ([Autoregressive VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/autoregressive_vmc.py))
+- **Tensor networks and hybrid TN + NN (`TensorNetworkWavefunction`, `ProductWavefunction`).** Wrap `quimb` tensor networks as differentiable PyTorch modules, pair them with neural correlators (frozen or jointly trained), sample open-boundary MPS directly in a symmetry sector, and contract Abelian block-sparse `symmray` networks. ([Hybrid TN + NN VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tensor_network_vmc.py) · [block2 MPS import](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/block2_tensor_network_vmc.py))
+- **Reference ansätze (`Slater`, `MultiSlater`, `RBM`, `Jastrow`).** Standard variational building blocks with optional neighbor-update reuse. ([Built-in wavefunctions](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/builtin_wavefunctions.py))
 
 ### Hamiltonians, exact diagonalization, and VMC
 
-- **Custom lattice Hamiltonians.** Define arbitrary local Hilbert spaces, local operator matrices, and ordered fermionic/bosonic/spin operator strings under arbitrary products of Abelian symmetry groups (`U1`, `U1Fermi`, `Zk`, `ZkFermi`, `AbelianPG`, `LZ`, `JZ`). ([Heisenberg](examples/heisenberg.py) · [Hubbard–Holstein](examples/electron_boson.py))
-- **Molecular and relativistic Hamiltonians.** Construct Slater–Condon Hamiltonians directly from numerical integrals (or via PySCF) for RHF, UHF, GHF, and no-pair DHF references, supporting complex spinors, Abelian point and double groups, and conserved $L_z$ or $J_z$. ([Molecular ED](examples/molecular_ed.py) · [Relativistic local energy](examples/relativistic_local_energy.py))
-- **Sparse exact diagonalization.** Compute low-lying eigenpairs via SciPy ARPACK on CPU or restarted block Rayleigh–Ritz on GPUs, choosing between assembled CSR, matrix-free operators, and row-sharded multi-GPU solves. ([Multi-GPU ED](examples/distributed_ed.py))
-- **Batched local energy.** Evaluate $E_{\mathrm{loc}}(x)$ with `exact`, `semistochastic`, or `direct` importance-sampled estimators, with automatic packed-state deduplication and bounded memory streaming. ([Semistochastic & direct local energy](examples/semistochastic_local_energy.py))
-- **Composable VMC.** Combine Metropolis or autoregressive samplers, local-energy estimators, ordinary PyTorch optimizers, and natural-gradient preconditioners (`SR`, `MinSR`, `MatrixFreeSR`), with sample-parallel multi-GPU execution and atomic HDF5 checkpoints. ([Custom VMC](examples/custom_vmc.py) · [Multi-GPU molecular VMC](examples/hydrogen_chain_vmc.py))
+- **Custom lattice Hamiltonians.** Define arbitrary local Hilbert spaces, local operator matrices, and ordered fermionic/bosonic/spin operator strings under arbitrary products of Abelian symmetry groups (`U1`, `U1Fermi`, `Zk`, `ZkFermi`, `AbelianPG`, `LZ`, `JZ`). ([Heisenberg](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/heisenberg.py) · [Hubbard–Holstein](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/electron_boson.py))
+- **Molecular and relativistic Hamiltonians.** Construct Slater–Condon Hamiltonians directly from numerical integrals (or via PySCF) for RHF, UHF, GHF, and no-pair DHF references, supporting complex spinors, Abelian point and double groups, and conserved $L_z$ or $J_z$. ([Molecular ED](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/molecular_ed.py) · [Relativistic local energy](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/relativistic_local_energy.py))
+- **Sparse exact diagonalization.** Compute low-lying eigenpairs via SciPy ARPACK on CPU or restarted block Rayleigh–Ritz on GPUs, choosing between assembled CSR, matrix-free operators, and row-sharded multi-GPU solves. ([Multi-GPU ED](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/distributed_ed.py))
+- **Batched local energy.** Evaluate $E_{\mathrm{loc}}(x)$ with `exact`, `semistochastic`, or `direct` importance-sampled estimators, with automatic packed-state deduplication and bounded memory streaming. ([Semistochastic & direct local energy](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/semistochastic_local_energy.py))
+- **Composable VMC.** Combine Metropolis or autoregressive samplers, local-energy estimators, ordinary PyTorch optimizers, and natural-gradient preconditioners (`SR`, `MinSR`, `MatrixFreeSR`), with sample-parallel multi-GPU execution and atomic HDF5 checkpoints. ([Custom VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_vmc.py) · [Multi-GPU molecular VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/hydrogen_chain_vmc.py))
 
 ## Documentation
 
-Browse the full set of topic guides in [docs/README.md](docs/README.md) (English) or [docs/zh/README.md](docs/zh/README.md) (简体中文).
+Browse the full set of topic guides in [docs/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md) (English) or [docs/zh/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.md) (简体中文).

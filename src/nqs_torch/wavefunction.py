@@ -1,10 +1,11 @@
 """Batch-scoped optional operations on ordinary PyTorch wavefunctions."""
 
-from functools import partial, singledispatch, wraps
 from inspect import getattr_static
 from typing import Callable, NamedTuple
 
 from torch import Tensor
+
+from ._extensions import _operation
 
 
 class PreparedNeighbors(NamedTuple):
@@ -36,35 +37,6 @@ class FactorLayout(NamedTuple):
     parameters: tuple
     components: int
     evaluate: Callable
-
-
-def _operation(function):
-    """Resolve once, including before a caller allocates optional workspace."""
-    registry = singledispatch(function)
-
-    def resolve(model):
-        adapter = registry.dispatch(type(model))
-        if adapter is function:
-            method = getattr(model, function.__name__, None)
-            # A proxy may forward an inner method while transforming its own forward.
-            if (
-                getattr(method, "__self__", model) is not model
-                and getattr_static(model, function.__name__, None) is None
-            ):
-                return None
-        else:
-            method = partial(adapter, model)
-        return None if method is None else partial(function, method)
-
-    @wraps(function)
-    def call(model, *args, **kwargs):
-        method = resolve(model)
-        return None if method is None else method(*args, **kwargs)
-
-    call.implementation = registry.dispatch
-    call.register = registry.register
-    call.resolve = resolve
-    return call
 
 
 @_operation

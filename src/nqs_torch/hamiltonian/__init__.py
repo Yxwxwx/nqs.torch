@@ -4,19 +4,53 @@ from functools import cached_property, partial
 from inspect import Parameter, signature
 from math import isfinite
 from numbers import Integral
+from typing import Callable, NamedTuple
 
 import numpy as np
 import torch
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._extensions import _operation
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
+from ._packed import PackedConnections
 from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
 
-__all__ = ["Q", "ConnectionEvents", "Connections", "Hamiltonian", "HamiltonianDriver"]
+__all__ = [
+    "Q",
+    "ConnectionEvents",
+    "Connections",
+    "Hamiltonian",
+    "HamiltonianDriver",
+    "PackedConnections",
+    "PackedRows",
+    "PreparedRows",
+    "prepare_rows",
+]
+
+
+class PackedRows(NamedTuple):
+    """Center codes and compact off-diagonal target codes with low-site-first packing."""
+
+    centers: torch.Tensor
+    connections: PackedConnections
+    bits: int
+
+
+class PreparedRows(NamedTuple):
+    """Device-local evaluator and optional upper bound on off-diagonal entries per row."""
+
+    evaluate: Callable[[torch.Tensor], Connections | PackedRows]
+    capacity: int | None = None
+
+
+@_operation
+def prepare_rows(prepare, *, device, execution):
+    """Select an optional exact-row evaluator, or return None to use connections."""
+    return prepare(device=device, execution=execution)
 
 
 def _uses_compiled_rows(h):

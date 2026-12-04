@@ -8,6 +8,7 @@ import torch
 from ._backend import has_triton, is_nvidia, is_volta
 
 TRITON_COMPACT_MAX_SLOTS = 4096
+TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY = 512
 TRITON_PADDED_LATTICE_MIN_SITES = 10
 TRITON_DIRECT_LATTICE_MAX_BATCH = 128
 _GRAPH_KERNELS = ContextVar("nqs_torch_graph_kernels", default=False)

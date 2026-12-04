@@ -14,9 +14,7 @@ from nqs_torch import local_energy
 
 exact = local_energy(H, model, x, chunk_size=1024)
 rng = torch.Generator(device=x.device).manual_seed(42)
-sampled = local_energy(
-    H, model, x, method="direct", threshold=0.01, n_draws=100, generator=rng
-)
+sampled = local_energy(H, model, x, method="direct", threshold=0.01, n_draws=100, generator=rng)
 ```
 
 Output ordering and repeated rows in `x` are preserved exactly. Reductions accumulate in `float64` or `complex128` using log-sum-exp scaling, with the diagonal term included once. Neighbors at a wavefunction node ($\log|\psi(y)| = -\infty$) contribute zero, whereas a center configuration on a node raises a `ValueError` listing the offending row indices. Evaluation runs under `torch.no_grad()` and leaves the caller's train/eval mode untouched.
@@ -48,9 +46,10 @@ For multi-GPU runs, shard center configurations across ranks and pass a rank-spe
 
 ## Plugging in a custom row provider
 
-Any object can stand in for `H` in `local_energy`:
+For `exact` and `semistochastic`, a custom Hamiltonian needs a `dtype` attribute and `connections(x)` returning [`Connections`](hamiltonian.md#querying-hamiltonian-rows). The query may accept an `execution` keyword. The estimator deduplicates configurations and reuses the shared reduction for eligible compact exact rows. Supplying a compatible `Space` as `H.space` lets deduplication use its local dimensions.
 
-- For `exact` or `semistochastic`, expose a `dtype` attribute and `connections(x, *, execution="auto")` returning a [`Connections`](hamiltonian.md#querying-hamiltonian-rows) object with merged, nonzero off-diagonal entries.
-- To also support `direct`, implement `prepare_connections(*, threshold, device)` returning a plan with `deterministic(x)` and `draw(x, *, n_draws, generator)`. `draw` must return `ConnectionEvents` carrying the actual bra coefficient and the unconditional log probability of each attempt (accounting for null attempts).
+Provide a `prepare_rows(*, device, execution)` method, or register an adapter with `nqs_torch.hamiltonian.prepare_rows.register(YourType)`, to select a device-specific row generator once per call. Return `PreparedRows(evaluate, capacity=...)` with a batched evaluator that returns the same exact bra rows. `capacity` is an optional upper bound on the nonzero off-diagonal count of any row. It bounds scratch usage and lets eligible NVIDIA layouts use fused segmented reduction. Return `None` to use `connections`. Select `execution="torch"` to compare with the portable query.
 
-The exact `Connections` and `ConnectionEvents` definitions live in [src/nqs_torch/hamiltonian/__init__.py](../src/nqs_torch/hamiltonian/__init__.py).
+The evaluator can return `Connections` or `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`. Packed rows use one signed `int32` or `int64` word per configuration or target. The first site occupies the lowest bits, with one or two bits per site. Keep all tensors on the input device, and use CSR offsets from zero through the total number of off-diagonal coefficients. The estimator handles decoding, wavefunction evaluation, and reduction. [Runnable packed-row adapter](../examples/custom_hamiltonian_rows.py).
+
+For `direct`, implement `prepare_connections(*, threshold, device)` with `deterministic(x)` and `draw(x, *, n_draws, generator)`. `draw` returns `ConnectionEvents` with the actual bra coefficient and the unconditional log probability of each attempt, including null attempts in the probability law.

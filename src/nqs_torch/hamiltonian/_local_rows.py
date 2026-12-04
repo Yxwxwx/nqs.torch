@@ -1,0 +1,170 @@
+"""Resolve Hamiltonian row providers independently of the wavefunction consumer."""
+
+from functools import partial
+from operator import index
+from typing import Callable, NamedTuple
+
+import torch
+
+from .._dispatch import (
+    TRITON_COMPACT_MAX_SLOTS,
+    TRITON_PADDED_LATTICE_MIN_SITES,
+    use_triton_reduction,
+)
+from ..hilbert import Space
+from . import (
+    Connections,
+    Hamiltonian,
+    PackedConnections,
+    PackedRows,
+    PreparedRows,
+    _row_query,
+    _uses_compiled_rows,
+    _with_execution,
+    prepare_rows,
+)
+
+
+class ExactRows(NamedTuple):
+    evaluate: Callable
+    row_chunk: int
+    capacity: int | None = None
+    fused: bool = False
+    stream: bool = False
+    padded_lattice: bool = False
+    compiled: bool = False
+
+
+def configurations_for_rows(h, x, execution):
+    space = getattr(h, "space", None)
+    if isinstance(h, Hamiltonian):
+        x = space.check(x, execution=execution)
+    elif (
+        not isinstance(x, torch.Tensor)
+        or x.ndim != 2
+        or x.is_floating_point()
+        or x.is_complex()
+        or x.dtype == torch.bool
+    ):
+        raise TypeError("configurations must be an integer torch tensor [B,L]")
+    else:
+        x = x.to(torch.int64)
+    return x, space.dims if isinstance(space, Space) else None
+
+
+def _prepared(h, x, execution):
+    source = prepare_rows(h, device=x.device, execution=execution) if execution == "auto" else None
+    if source is None:
+        return None
+    if not isinstance(source, PreparedRows) or not callable(source.evaluate):
+        raise TypeError("prepare_rows must return PreparedRows with a callable evaluator")
+    capacity = None if source.capacity is None else index(source.capacity)
+    if capacity is not None and capacity < 0:
+        raise ValueError("PreparedRows.capacity must be nonnegative")
+    return PreparedRows(partial(_external_rows, source.evaluate), capacity)
+
+
+def _external_rows(evaluate, x):
+    result = evaluate(x)
+    packed = isinstance(result, PackedRows)
+    rows = result.connections if packed else result
+    if not isinstance(rows, (Connections, PackedConnections) if packed else Connections):
+        raise TypeError("row evaluator must return Connections or PackedRows")
+    diagonal, offsets, states, values = rows
+    if any(not isinstance(t, torch.Tensor) or t.device != x.device for t in rows):
+        raise ValueError("connection tensors must be on the configuration device")
+    if (
+        diagonal.shape != (len(x),)
+        or offsets.shape != (len(x) + 1,)
+        or offsets.dtype != torch.int64
+        or values.ndim != 1
+    ):
+        raise ValueError("expected one diagonal per row, int64 offsets, and flat coefficients")
+    if not packed:
+        if states.dtype != torch.int64 or states.shape != (len(values), x.shape[1]):
+            raise ValueError("expected int64 [connections, sites] targets")
+        return result
+    centers, _, bits = result
+    if (
+        not isinstance(centers, torch.Tensor)
+        or centers.device != x.device
+        or centers.dtype not in (torch.int32, torch.int64)
+        or centers.shape != (len(x),)
+        or states.dtype != centers.dtype
+        or states.shape != values.shape
+        or bits not in (1, 2)
+        or bits * x.shape[1] > 8 * centers.element_size()
+    ):
+        raise ValueError("packed rows require matching single-word center and target codes")
+    return result
+
+
+def _compiled_evaluator(h, execution, *, padded=False):
+    def evaluate(x):
+        packed = h._packed_rows(x, execution, padded=padded)
+        return h._plan.rows(x) if packed is None else PackedRows(*packed)
+
+    return evaluate
+
+
+def exact_rows(h, x, chunk_size, execution, nvidia):
+    prepared = _prepared(h, x, execution)
+    if prepared is not None:
+        limit = (1 << 21) // max(1, prepared.capacity or 0)
+        return ExactRows(prepared.evaluate, min(chunk_size, max(1, limit)), prepared.capacity)
+    if not _uses_compiled_rows(h):
+        return ExactRows(_row_query(h, execution, opaque_keyword=True), min(chunk_size, 64))
+
+    width = x.shape[1]
+    plan = h._plan
+    cpu_packed = x.device.type == "cpu" and width * getattr(plan, "bits", 2) <= 64
+    logical = (
+        getattr(plan, "logical", None) if execution == "auto" and (nvidia or cpu_packed) else None
+    )
+    molecule = logical is not None and logical.supports(x.device, nvidia)
+    capacity = logical.slots if molecule else plan.row_capacity
+    slots = capacity if molecule else getattr(plan, "slot_count", capacity)
+    limit = max(1, (1 << 21) // max(1, slots))
+    row_chunk = min(chunk_size, limit)
+    stream = molecule and nvidia and (logical.bits * width > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
+    fused = use_triton_reduction(nvidia, h.dtype, capacity, molecule)
+    padded_lattice = h._definition is not None and width >= TRITON_PADDED_LATTICE_MIN_SITES
+    if fused and len(x) > row_chunk and padded_lattice and h._exchange is not None:
+        # Reuse distinct neighbor evaluations across rows while bounding each model chunk.
+        row_chunk = min(4 * chunk_size, limit)
+    padded = fused and ((molecule and not stream) or padded_lattice)
+    return ExactRows(
+        _compiled_evaluator(h, execution, padded=padded),
+        row_chunk,
+        capacity,
+        fused,
+        stream,
+        padded_lattice,
+        compiled=True,
+    )
+
+
+def semistochastic_rows(h, x, execution, nvidia):
+    prepared = _prepared(h, x, execution)
+    if prepared is not None:
+        return prepared.evaluate, prepared.capacity or 0, None
+    if not _uses_compiled_rows(h):
+        return _row_query(h, execution, opaque_keyword=True), 0, None
+    logical = getattr(h._plan, "logical", None) if nvidia else None
+    return _compiled_evaluator(h, execution), h._plan.row_capacity, logical
+
+
+def direct_plan(h, *, threshold, device, execution):
+    prepare = getattr(h, "prepare_connections", None)
+    inherited = getattr(prepare, "__func__", None) is Hamiltonian.prepare_connections
+    if prepare is None or (
+        inherited and getattr(h.connections, "__func__", None) is not Hamiltonian.connections
+    ):
+        raise ValueError(
+            "direct connections are unavailable for this Hamiltonian; "
+            "use method='semistochastic' for exact-row sampling"
+        )
+    prepare = prepare if inherited else _with_execution(prepare, execution)
+    options = dict(threshold=threshold, device=device)
+    plan = prepare(**options, execution=execution) if inherited else prepare(**options)
+    return plan, inherited and _uses_compiled_rows(h) and getattr(plan, "packed_slots", 0) > 0

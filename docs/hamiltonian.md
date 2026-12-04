@@ -44,6 +44,8 @@ neighbors, coefficients = rows.states[start:end], rows.values[start:end]
 
 Each returned value is the bra-row matrix element $H_{xy} = \langle x | H | y \rangle$. Off-diagonal entries are merged and filtered to unique nonzero neighbors, though their ordering may vary across backends. All returned tensors remain on the device of `x`.
 
+An external Hamiltonian can supply the same rows to the local-energy estimator and register a device-specific row generator. [Custom row providers](local_energy.md#plugging-in-a-custom-row-provider).
+
 ## Automatic optimizations and reference checks
 
 Compilation factors out shared local operator products and tracks charge transfers directly. When a model is recognized from its local matrices and parity as a real, spin-conserving Hubbard-type hopping Hamiltonian, `H` automatically lowers to packed occupation words with fixed-width row generation while keeping the exact same `Connections` contract.

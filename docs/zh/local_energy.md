@@ -14,9 +14,7 @@ from nqs_torch import local_energy
 
 exact = local_energy(H, model, x, chunk_size=1024)
 rng = torch.Generator(device=x.device).manual_seed(42)
-sampled = local_energy(
-    H, model, x, method="direct", threshold=0.01, n_draws=100, generator=rng
-)
+sampled = local_energy(H, model, x, method="direct", threshold=0.01, n_draws=100, generator=rng)
 ```
 
 返回值严格保持输入 `x` 的顺序与重复行，在 `float64` 或 `complex128` 精度下以 log-sum-exp 缩放累加，且对角项只计入一次。邻居处于波函数节点（$\log|\psi(y)| = -\infty$）时贡献为零；中心组态落在节点上时会抛出 `ValueError` 并指出具体行号。计算在 `torch.no_grad()` 下执行，不改变模型当前的 train/eval 状态。
@@ -48,9 +46,10 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 ## 接入自定义矩阵行
 
-任意自定义对象都可以直接作为 `H` 传入 `local_energy`：
+`exact` 和 `semistochastic` 接受提供 `dtype` 和 `connections(x)` 的自定义 Hamiltonian。行查询返回 [`Connections`](hamiltonian.md#查询矩阵行)，也可接收 `execution` 参数。估计器会自动对组态去重，并在符合条件的 compact exact rows 上使用共享归约。若提供兼容的 `H.space`，去重可利用各站点的局域维数。
 
-- 若使用 `exact` 或 `semistochastic`，只需提供 `dtype` 属性与 `connections(x, *, execution="auto")`，返回已合并且不含零元的 [`Connections`](hamiltonian.md#查询矩阵行)。
-- 若还需支持 `direct`，则额外实现 `prepare_connections(*, threshold, device)`，返回包含 `deterministic(x)` 和 `draw(x, *, n_draws, generator)` 的计划对象；`draw` 返回 `ConnectionEvents`，其中提供实际 bra 系数以及单次尝试的无条件对数概率（计入空抽样）。
+自定义高性能行算子时，实现 `prepare_rows(*, device, execution)`，或通过 `nqs_torch.hamiltonian.prepare_rows.register(YourType)` 注册 adapter。每次调用按设备选择一次求值器。返回的 `PreparedRows(evaluate, capacity=...)` 中，`evaluate(x)` 生成同一批精确 bra rows，`capacity` 可声明任意一行的非零非对角项数上界，用于限制工作区和选择兼容 NVIDIA 布局的融合分段归约。返回 `None` 时使用 `connections`。用 `execution="torch"` 做 portable 对照。
 
-`Connections` 与 `ConnectionEvents` 的完整定义见 [src/nqs_torch/hamiltonian/__init__.py](../../src/nqs_torch/hamiltonian/__init__.py)。
+求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。 [可运行的 packed row adapter 示例](../../examples/custom_hamiltonian_rows.py)。
+
+`direct` 使用 `prepare_connections(*, threshold, device)` 返回带有 `deterministic(x)` 和 `draw(x, *, n_draws, generator)` 的 proposal。 `draw` 返回 `ConnectionEvents`，提供实际 bra 系数与每次尝试的无条件对数概率，概率分布包含空抽样。

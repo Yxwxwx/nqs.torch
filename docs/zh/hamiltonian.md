@@ -44,6 +44,8 @@ neighbors, coefficients = rows.states[start:end], rows.values[start:end]
 
 返回的系数均为 bra 行矩阵元 $H_{xy} = \langle x | H | y \rangle$。非对角项已经合并去重并剔除零元，但其排列顺序可能随执行后端不同而变化。所有输出张量保持在 `x` 所在的设备上。
 
+外部 Hamiltonian 可以向估计器提供同一行格式，也可以注册设备专用的行生成算子。 [自定义矩阵行接口](local_energy.md#接入自定义矩阵行)。
+
 ## 自动优化与数值对照
 
 编译阶段会自动合并局域算符乘积并利用量子数守恒信息。若系统根据局域矩阵和宇称识别出模型为实系数、自旋守恒的 Hubbard 型跃迁模型，会自动切换至位压缩占据态（packed occupations）与定宽行生成路径，同时保持完全一致的 `Connections` 输出接口。
