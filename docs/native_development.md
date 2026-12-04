@@ -19,7 +19,7 @@ python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtim
   'nqs-torch[sm89]==0.1.1.dev1'
 ```
 
-Use `sm70` for V100. These extras select dependencies and retain the default reference precision. The resolver checks the library and installed core against the artifact manifest on first eligible use. CUDA operators use the input tensor's device, including in a process with both wheel families installed. The A100 image is prepared for qualification. The automatic A100 path uses PyTorch.
+Use `sm70` for V100. These extras select dependencies and retain the default reference precision. The resolver checks the library and installed core against the artifact manifest on first eligible use. CUDA operators use the input tensor's device, including in a process with both wheel families installed. Automatic A100 dispatch uses PyTorch and supports opt-in mixed precision for qualified wavefunction regions. The SM80 image has passed explicit packed-key and complex128 determinant smoke tests.
 
 ## Building and loading the extension
 

@@ -15,7 +15,7 @@ See [the complete VMC example](../examples/mixed_precision_vmc.py) for an ordina
 
 ## Compute boundaries
 
-The mixed policy selects lower precision by region and role. On RTX 4090 D (SM89), qualified FP16 affine evaluation uses FP32 GEMM accumulation and output. Lower-precision derivative regions replay with FP32 operands. V100 (SM70) uses the model's reference arithmetic. A request for lower precision there follows the policy's `on_unsupported` behavior, including when loading a previous mixed checkpoint.
+The mixed policy selects lower precision by region and role. On A100 (SM80) and RTX 4090 D (SM89), qualified FP16 affine evaluation uses FP32 GEMM accumulation and output. Lower-precision derivative regions replay with FP32 operands. V100 (SM70) uses the model's reference arithmetic. A request for lower precision there follows the policy's `on_unsupported` behavior, including when loading a previous mixed checkpoint.
 
 | Region | Arithmetic |
 | --- | --- |

@@ -19,7 +19,7 @@ python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtim
   'nqs-torch[sm89]==0.1.1.dev1'
 ```
 
-V100 选择 `sm70`。Extra 只决定安装依赖，精度默认跟随模型。第一次使用符合条件的 CUDA 算子时，resolver 核对 manifest 和 core，再按输入 tensor 所在设备加载。两个 family 可装在同一个匹配的环境。A100 映像已为后续验证准备，当前自动分派走 PyTorch。
+V100 选择 `sm70`。Extra 只决定安装依赖，精度默认跟随模型。第一次使用符合条件的 CUDA 算子时，resolver 核对 manifest 和 core，再按输入 tensor 所在设备加载。两个 family 可装在同一个匹配的环境。A100 的自动分派走 PyTorch，符合条件的波函数可显式开启 mixed precision。SM80 映像已通过压缩键与 complex128 行列式的显式加载测试。
 
 ## 编译与加载扩展
 

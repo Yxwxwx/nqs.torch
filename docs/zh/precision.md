@@ -15,7 +15,7 @@ print(state.precision_report())
 
 ## 计算边界
 
-Mixed policy 按区域和计算角色选择精度。在 RTX 4090 D（SM89）上，符合条件的 FP16 仿射层 value 计算使用 FP32 GEMM 累加和输出，低精度求导区域用 FP32 operands 重放 forward。V100（SM70）使用模型的 reference 精度。请求降精度时遵循 `on_unsupported`，读取旧 mixed checkpoint 时也是如此。
+Mixed policy 按区域和计算角色选择精度。在 A100（SM80）和 RTX 4090 D（SM89）上，符合条件的 FP16 仿射层 value 计算使用 FP32 GEMM 累加和输出，低精度求导区域用 FP32 operands 重放 forward。V100（SM70）使用模型的 reference 精度。请求降精度时遵循 `on_unsupported`，读取旧 mixed checkpoint 时也是如此。
 
 | 区域 | 精度 |
 | --- | --- |

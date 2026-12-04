@@ -314,8 +314,8 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
 @pytest.mark.gpu
 def test_cuda_mixed_and_explicit_fp32_use_lower_precision():
     capability = torch.cuda.get_device_capability()
-    if capability not in {(7, 0), (8, 9)}:
-        pytest.skip("requires SM70 or SM89")
+    if capability not in {(7, 0), (8, 0), (8, 9)}:
+        pytest.skip("requires SM70, SM80 or SM89")
     torch.manual_seed(46)
     groups = ("U1Fermi",)
     space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})

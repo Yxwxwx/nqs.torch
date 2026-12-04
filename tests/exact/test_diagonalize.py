@@ -201,7 +201,8 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 0))
     assert not _dispatch.use_nvidia_triton(device)
     assert not _dispatch.use_native_unique(device)
-    assert not _dispatch.use_wavefunction_compute(device, torch.float32)
+    assert _dispatch.use_wavefunction_compute(device, torch.float32)
+    assert _dispatch.use_wavefunction_compute(device, torch.float16)
 
     monkeypatch.setattr(torch.version, "hip", "7.0")
     assert not _dispatch.use_nvidia_triton(device)
