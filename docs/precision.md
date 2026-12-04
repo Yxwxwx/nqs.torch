@@ -15,11 +15,11 @@ See [the complete VMC example](../examples/mixed_precision_vmc.py) for an ordina
 
 ## Compute boundaries
 
-The mixed policy selects lower precision by region and role. On NVIDIA SM70, FP16 affine evaluation uses FP32 GEMM accumulation and output. Lower-precision derivative regions replay the forward computation with FP32 operands. Replay derivatives describe that computation.
+The mixed policy selects lower precision by region and role. On RTX 4090 D (SM89), qualified FP16 affine evaluation uses FP32 GEMM accumulation and output. Lower-precision derivative regions replay with FP32 operands. V100 (SM70) uses the model's reference arithmetic. A request for lower precision there follows the policy's `on_unsupported` behavior, including when loading a previous mixed checkpoint.
 
 | Region | Arithmetic |
 | --- | --- |
-| Qualified affine layers | FP32 by default for reduced-precision regions, with FP16 value operands where enabled on SM70 |
+| Qualified affine layers | FP32 by default for reduced-precision regions, with FP16 value operands where enabled |
 | Nonlinearities and network normalization | FP32 or model precision |
 | Transformer attention and KV cache | Model precision under the default mixed policy |
 | Phase | Model precision |
@@ -57,13 +57,9 @@ The `backflow` override applies to `NNBF`. Rules name registered affine module p
 
 For complex custom models, register `precision_regions` for the model type or define a `precision_regions()` method. Return a mapping from affine module paths to booleans indicating which regions the mixed preset includes. Call `nqs_torch.precision.dense(layer, inputs)` within those regions and cast their outputs to the required sensitive dtype before phase or determinant algebra. Use `evaluate` or `precision_scope` to opt in outside `MCState`. Ordinary calls to a model's own `forward` retain its usual behavior outside the scope.
 
-No-gradient operand copies refresh after parameter changes. Use `state.invalidate_precision()` after out-of-band mutations that bypass PyTorch's version counters or changes to the model structure. The SM70 value scope temporarily sets process-wide CUDA matmul flags to enforce FP32 accumulation and restores them on exit. Keep concurrent changes to those flags outside mixed evaluation. A compiled reference autoregressive rollout keeps its existing path. Mixed autoregressive rollout uses the matching eager decode arithmetic.
+No-gradient operand copies refresh after parameter changes. Use `state.invalidate_precision()` after out-of-band mutations that bypass PyTorch's version counters or changes to the model structure. CUDA mixed scopes temporarily select IEEE FP32 matmul and enforce FP32 accumulation for FP16 value operations. They restore the process-wide flags on exit. Keep concurrent changes to these flags outside mixed evaluation. A compiled reference autoregressive rollout keeps its existing path. Mixed autoregressive rollout uses the matching eager decode arithmetic.
 
-On Volta with PyTorch 2.14, VMC can replay short fixed-shape Metropolis trajectories as CUDA Graphs for eligible mixed-precision NNBFs and qualified real networks. Capture has a one-time cost per shape and uses live master parameters and the sampler's RNG on replay. Checkpoint restore rebuilds the graph on demand.
-
-For packed molecular rows, eligible mixed-precision NNBFs can also replay full neighbor batches. Each block refreshes the compute operands from the current master parameters and preserves the configured wavefunction chunk size. The last partial chunk uses eager evaluation.
-
-Qualified external networks can replay complete neighbor batches and the local covariance VJP for bounded, fixed-size batches. The VJP retains each occurrence's normalized weight and reads live master parameters. The global gradient reduction uses the existing FP64 path.
+On RTX 4090 D with PyTorch 2.14, VMC can replay short fixed-shape Metropolis trajectories as CUDA Graphs for eligible mixed-precision NNBFs and qualified real networks. Capture has a one-time cost per shape and uses live master parameters and the sampler's RNG on replay. Checkpoint restore rebuilds the graph on demand. Neighbor wavefunction evaluation and local covariance VJP on this device use eager execution.
 
 ## Retry, resume and final evaluation
 

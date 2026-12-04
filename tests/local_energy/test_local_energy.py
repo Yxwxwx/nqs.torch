@@ -1,7 +1,5 @@
 """Local-energy regression tests independent of molecular conventions."""
 
-import os
-
 import numpy as np
 import pytest
 import torch
@@ -296,15 +294,12 @@ def test_padded_cuda_exchange_and_signed_model():
 
 
 @pytest.mark.gpu
-def test_cuda_packed_unique_on_current_stream():
+def test_cuda_packed_unique_on_current_stream(native_namespace):
     from nqs_torch._kernels.native.cuda.local_energy.unique import try_unique_codes
     from nqs_torch.hamiltonian._packed import unpack
     from nqs_torch.local_energy._api import _distinct_packed_states
 
     stream = torch.cuda.Stream()
-    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
-    if library:
-        torch.ops.load_library(library)
     with torch.cuda.stream(stream):
         for dtype in (torch.int32, torch.int64):
             info = torch.iinfo(dtype)
@@ -314,7 +309,7 @@ def test_cuda_packed_unique_on_current_stream():
             )
             words = words.repeat_interleave(2)[::2]
             result = try_unique_codes(words)
-            if library:
+            if native_namespace is not None:
                 assert result is not None
             unique, inverse = torch.unique(words, return_inverse=True) if result is None else result
             torch.testing.assert_close(unique[inverse], words, rtol=0, atol=0)
@@ -330,15 +325,13 @@ def test_cuda_packed_unique_on_current_stream():
 
 
 @pytest.mark.gpu
-def test_cuda_batched_lu_on_current_stream(monkeypatch):
+def test_cuda_batched_lu_on_current_stream(monkeypatch, native_namespace):
     from nqs_torch._dispatch import graph_kernels
     from nqs_torch.linalg import slogdet as auto_slogdet
 
-    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
-    if not library:
-        pytest.skip("set NQS_TEST_CUDA_SIMT_LIBRARY to the explicitly built CUDA library")
-    torch.ops.load_library(library)
-    factor = torch.ops.nqs_torch_simt.batched_lu_
+    if native_namespace is None:
+        pytest.skip("requires an installed native family or explicitly built CUDA library")
+    factor = native_namespace.batched_lu_
     generator = torch.Generator().manual_seed(11)
     a = torch.randn((4, 3, 48, 48), dtype=torch.float64, generator=generator)
     a[0, 0, :, -1] = 0
@@ -362,7 +355,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
             expected = torch.linalg.slogdet(small)
             small = small.cuda()
             graph = torch.cuda.CUDAGraph()
-            lu = torch.ops.nqs_torch_simt.cublas_lu
+            lu = native_namespace.cublas_lu
             calls = []
 
             def observe(matrix):
@@ -370,7 +363,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
                 return lu(matrix)
 
             with monkeypatch.context() as patch:
-                patch.setattr(torch.ops.nqs_torch_simt, "cublas_lu", observe)
+                patch.setattr(native_namespace, "cublas_lu", observe)
                 with graph_kernels():
                     auto_slogdet(small)
                     with torch.cuda.graph(graph, stream=stream):
@@ -381,7 +374,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
             assert calls == [stream, stream]
         empty_pivots, empty_info = factor(matrix[:0])
         assert empty_pivots.shape == (0, 3, 48) and empty_info.shape == (0, 3)
-        slogdet = torch.ops.nqs_torch_simt.warp_slogdet
+        slogdet = native_namespace.warp_slogdet
         for n in (33, 48, 50, 64):
             a = torch.randn((7, n, n), dtype=torch.float64, generator=generator)
             a[1, :, -1] = 0
@@ -428,7 +421,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
                 calls.append(matrix.data_ptr())
                 return slogdet(matrix)
 
-            monkeypatch.setattr(torch.ops.nqs_torch_simt, "warp_slogdet", invoke)
+            monkeypatch.setattr(native_namespace, "warp_slogdet", invoke)
             a = torch.randn((256, 33, 33), dtype=torch.float64, generator=generator).cuda()
             b = torch.randn((2049, 3, 3), dtype=torch.complex128, generator=generator).cuda()
             for matrix in (a[:31], a[:32], a, a.mT, a[:, 1:, 1:], b[:256], b, b[:256].conj()):
@@ -437,25 +430,53 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch):
                 torch.testing.assert_close(actual.sign, expected.sign, rtol=0, atol=1e-10)
                 torch.testing.assert_close(actual.logabsdet, expected.logabsdet, atol=1e-10, rtol=0)
             assert calls == [a.data_ptr()] * 4 + [b.data_ptr()] * 2
+        elif torch.cuda.get_device_capability() == (8, 9):
+            calls = []
+            lu = native_namespace.cublas_lu
+
+            def observe(matrix):
+                calls.append(torch.cuda.current_stream(matrix.device))
+                return lu(matrix)
+
+            monkeypatch.setattr(native_namespace, "cublas_lu", observe)
+            a = torch.randn(160, 16, 16, dtype=torch.float64, generator=generator)
+            a[0, :, 0] = 0
+            a[1] = torch.eye(16)
+            a[1, 0, 0], a[1, 1, 1] = -1e-310, 1e308
+            gpu = a.cuda()
+            for host, matrix in (
+                (a, gpu),
+                (a.mT, gpu.mT),
+                (a[:127], gpu[:127]),
+                (a[2:, ::2, ::2], gpu[2:, ::2, ::2]),
+            ):
+                expected = torch.linalg.slogdet(host[2:] if host.shape[-1] == 16 else host)
+                phase, logabs = auto_slogdet(matrix)
+                if host.shape[-1] == 16:
+                    assert phase[0].item() == 0 and logabs[0].item() == -np.inf
+                    if len(host) >= 128:
+                        assert phase[1].item() == -1
+                        assert logabs[1].item() == pytest.approx(np.log(1e-310) + np.log(1e308))
+                    phase, logabs = phase[2:], logabs[2:]
+                torch.testing.assert_close((phase.cpu(), logabs.cpu()), tuple(expected))
+            assert calls == [stream, stream]
     stream.synchronize()
 
 
 @pytest.mark.gpu
-def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch):
+def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch, native_namespace):
     from nqs_torch.linalg import slogdet
 
-    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
-    if not library or torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("requires the explicitly built Volta library")
-    torch.ops.load_library(library)
-    op = torch.ops.nqs_torch_simt.cublas_lu
+    if native_namespace is None or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires the Volta native operators")
+    op = native_namespace.cublas_lu
     calls = []
 
     def observe(matrix):
         calls.append(torch.cuda.current_stream())
         return op(matrix)
 
-    monkeypatch.setattr(torch.ops.nqs_torch_simt, "cublas_lu", observe)
+    monkeypatch.setattr(native_namespace, "cublas_lu", observe)
     stream = torch.cuda.Stream()
     preference = torch.backends.cuda.preferred_linalg_library()
     with torch.cuda.stream(stream):

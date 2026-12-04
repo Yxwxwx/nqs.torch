@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 from torch.nn.modules import module as nn_module
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_nvidia_triton, use_wavefunction_compute
 
 from .policy import as_policy
@@ -163,6 +164,7 @@ class PrecisionExecution:
 
     def report(self):
         """Describe requested and resolved policies before any compiler or device timing."""
+        mixed_cuda = self.lowered and self.device.type == "cuda"
         return {
             "requested": self.policy.to_dict(),
             "device": str(self.device),
@@ -170,9 +172,8 @@ class PrecisionExecution:
                 "torch": str(torch.__version__),
                 "cuda": torch.version.cuda if self.device.type == "cuda" else None,
                 "hip": torch.version.hip if self.device.type == "cuda" else None,
-                "compute_capability": list(torch.cuda.get_device_capability(self.device))
-                if self.device.type == "cuda" and self.lowered
-                else None,
+                "compute_capability": list(nvidia_arch(self.device)) if mixed_cuda else None,
+                **({"fp32_matmul": "ieee"} if mixed_cuda else {}),
             },
             "effective": {
                 name: [str(value), str(derivative)]
@@ -223,8 +224,8 @@ class PrecisionExecution:
             return
         token = _ACTIVE.set(assigned)
         try:
-            if self._half_value and role == "value":
-                with _fp32_cuda_accumulation():
+            if self.lowered and self.device.type == "cuda":
+                with _cuda_precision(self._half_value and role == "value"):
                     yield
             else:
                 yield
@@ -372,17 +373,25 @@ def _half_linear(inputs, weight):
 
 
 @contextmanager
-def _fp32_cuda_accumulation():
-    # The CUDA reduction flags are process-wide. Save both reduced-reduction fields.
+def _cuda_precision(half_value):
+    # These controls are process-wide, so apply them only within the active precision scope.
     matmul = torch.backends.cuda.matmul
     with _GEMM_LOCK:
-        reduced = matmul.allow_fp16_reduced_precision_reduction
-        split_k = getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", True)
-        accumulation = matmul.allow_fp16_accumulation
+        fp32 = matmul.fp32_precision
+        if half_value:
+            reduced = matmul.allow_fp16_reduced_precision_reduction
+            split_k = getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", True)
+            accumulation = matmul.allow_fp16_accumulation
         try:
-            matmul.allow_fp16_reduced_precision_reduction = False
-            matmul.allow_fp16_accumulation = False
+            if fp32 != "ieee":
+                matmul.fp32_precision = "ieee"
+            if half_value:
+                matmul.allow_fp16_reduced_precision_reduction = False
+                matmul.allow_fp16_accumulation = False
             yield
         finally:
-            matmul.allow_fp16_reduced_precision_reduction = (reduced, split_k)
-            matmul.allow_fp16_accumulation = accumulation
+            if half_value:
+                matmul.allow_fp16_reduced_precision_reduction = (reduced, split_k)
+                matmul.allow_fp16_accumulation = accumulation
+            if fp32 != "ieee":
+                matmul.fp32_precision = fp32

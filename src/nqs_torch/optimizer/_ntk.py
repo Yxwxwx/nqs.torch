@@ -3,8 +3,7 @@
 import torch
 import torch.distributed as dist
 
-from nqs_torch._backend import is_volta
-from nqs_torch._dispatch import use_root_gram
+from nqs_torch._dispatch import use_root_gram, use_sharded_ntk
 from nqs_torch._precision.failure import (
     NumericalSolverError,
     before_collective,
@@ -160,7 +159,7 @@ def factored_minsr(derivatives, layout, metadata, estimate, gradient, shift, bud
             and sum(i for i, _, _ in widths) > 0
             and all(o % parallel.size == 0 for _, o, _ in widths)
             and len(widths) > 1
-            and is_volta(x.device)
+            and use_sharded_ntk(x.device)
             and dist.get_backend(parallel.group) == "nccl"
         ):
             # Both input packs, padded gathers, transpose send and receive may coexist.

@@ -15,8 +15,8 @@ from nqs_torch.vqs import MCState
 
 @pytest.mark.gpu
 def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
-    if torch.cuda.get_device_capability() != (7, 0) or not "2.14" <= torch.__version__ < "2.15":
-        pytest.skip("CUDA Graph RNG qualification requires Volta and PyTorch 2.14")
+    if torch.cuda.get_device_capability() != (8, 9) or not "2.14" <= torch.__version__ < "2.15":
+        pytest.skip("CUDA Graph RNG qualification requires Ada and PyTorch 2.14")
 
     class Model(nn.Module):
         def __init__(self):

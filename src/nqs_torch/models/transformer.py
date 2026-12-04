@@ -7,11 +7,10 @@ from typing import NamedTuple
 import torch
 from torch import nn
 
-from nqs_torch._backend import is_volta
 from nqs_torch._dispatch import (
     prefix_projection_rows,
-    use_nvidia_triton,
     use_triton_prefix_attention,
+    use_triton_transformer_norm,
 )
 from nqs_torch._precision.runtime import (
     compute_parameter,
@@ -182,8 +181,7 @@ class _Decoder(nn.Module):
                 and tokens.shape[1] > 1
                 and not torch.is_grad_enabled()
                 and not torch._C._are_functorch_transforms_active()
-                and is_volta(tokens.device)
-                and use_nvidia_triton(tokens.device, model.execution)
+                and use_triton_transformer_norm(tokens.device, model.execution)
             ):
                 project = partial(_mixed_projection, fuse_norm=True)
         t = tokens.shape[1]
@@ -581,8 +579,7 @@ class Transformer(Autoregressive):
             and torch.autograd.forward_ad._current_level < 0
             and not torch._C._are_functorch_transforms_active()
             and precision_identity() is None
-            and is_volta(tokens.device)
-            and use_nvidia_triton(tokens.device, self.execution)
+            and use_triton_transformer_norm(tokens.device, self.execution)
             and decoder.can_fuse_projections()
         ):
             # The fused reduction and its output both stay in FP64.

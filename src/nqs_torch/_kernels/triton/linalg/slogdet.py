@@ -115,16 +115,18 @@ def slogdet(source, lu, pivots, info):
     logs = torch.empty_like(phase, dtype=lu.real.dtype)
     n = lu.shape[-1]
     complex_input = lu.is_complex()
-    _polar[(logs.numel(),)](
-        torch.view_as_real(source) if complex_input else source,
-        torch.view_as_real(lu) if complex_input else lu,
-        pivots,
-        info,
-        torch.view_as_real(phase) if complex_input else phase,
-        logs,
-        n,
-        triton.next_power_of_2(n),
-        complex_input,
-        num_warps=1,
-    )
+    # Triton launches on the current CUDA device, which may differ from the factors' device.
+    with torch.cuda.device(lu.device):
+        _polar[(logs.numel(),)](
+            torch.view_as_real(source) if complex_input else source,
+            torch.view_as_real(lu) if complex_input else lu,
+            pivots,
+            info,
+            torch.view_as_real(phase) if complex_input else phase,
+            logs,
+            n,
+            triton.next_power_of_2(n),
+            complex_input,
+            num_warps=1,
+        )
     return torch.return_types.linalg_slogdet((phase, logs))

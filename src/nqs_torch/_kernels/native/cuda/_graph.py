@@ -3,6 +3,7 @@
 import torch
 from torch import nn
 
+from nqs_torch._native import native_operator
 from nqs_torch.models import NNBF
 from nqs_torch.models._ops._neighbors import has_plain_forward
 
@@ -18,7 +19,7 @@ def model_graph_key(execution, model, x, proposals):
             or not 1 <= model.order <= 32
         ):
             return None
-        if model.order > 16 and not hasattr(torch.ops.nqs_torch_simt, "cublas_lu"):
+        if model.order > 16 and native_operator(x.device, "cublas_lu") is None:
             return None
         structure = (
             model.n_electrons,

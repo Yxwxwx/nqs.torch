@@ -1,8 +1,8 @@
-"""Capture bounded, rank-local Metropolis trajectories on Volta."""
+"""Capture bounded, rank-local Metropolis trajectories on qualified CUDA devices."""
 
 import torch
 
-from nqs_torch._dispatch import graph_kernels
+from nqs_torch._dispatch import graph_kernels, use_trajectory_graph
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch.hilbert import Space
 from nqs_torch.sampler.rules import (
@@ -35,7 +35,7 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
     proposals = steps * sampler.sweep_size
     # The tested runtime tracks explicit CUDA generators during capture automatically.
     if (
-        not "2.14" <= torch.__version__ < "2.15"
+        not use_trajectory_graph(x.device)
         or execution.model is not model
         or not uses_precision(model)
         or not 64 <= len(x) <= 256

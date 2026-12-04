@@ -287,8 +287,10 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
     from nqs_torch.distributed import SampleParallel
 
     parallel = SampleParallel(dist.group.WORLD)
-    if parallel.size != 4:
-        pytest.skip("run with four workers")
+    if parallel.size not in (2, 4):
+        pytest.skip("run with two or four workers")
+    if distributed_device.type == "cuda" and torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("CUDA mixed precision requires SM89")
     torch.manual_seed(81)
     vmc = _vmc(fp32_policy(), parallel=parallel, device=distributed_device)
     with pytest.raises(ValueError, match="same requested and effective precision"):
@@ -310,9 +312,41 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
 
 
 @pytest.mark.gpu
-def test_volta_fp16_value_fp32_replay_keep_master_parameters():
-    if torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("Volta mixed precision")
+def test_cuda_mixed_and_explicit_fp32_use_lower_precision():
+    capability = torch.cuda.get_device_capability()
+    if capability not in {(7, 0), (8, 9)}:
+        pytest.skip("requires SM70 or SM89")
+    torch.manual_seed(46)
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
+    model = NNBF(space, hidden_sizes=(8, 8), device="cuda")
+    x = space.index.unrank(torch.arange(6, device="cuda"))
+    reference = evaluate(model, x)
+    if capability == (7, 0):
+        with pytest.raises(ValueError, match="unavailable"):
+            evaluate(model, x, precision=fp32_policy())
+        with torch.no_grad(), precision_scope(model, "mixed") as report:
+            assert report["fallback"] and report["effective"] == {}
+            torch.testing.assert_close(wavefunction_values(model, x), reference)
+        fp32 = nn.Sequential(
+            nn.Embedding(4, 2), nn.Flatten(), nn.Linear(8, 1), nn.Flatten(0)
+        ).cuda()
+        assert evaluate(fp32, x, precision="reference").dtype == torch.float32
+        return
+    for policy, value_dtype in (("mixed", "torch.float16"), (fp32_policy(), "torch.float32")):
+        with torch.no_grad(), precision_scope(model, policy) as report:
+            assert report["fallback"] is None
+            assert report["backend"]["compute_capability"] == list(capability)
+            assert report["effective"]["features.0"] == [value_dtype, "torch.float32"]
+            found = wavefunction_values(model, x)
+        assert not torch.equal(found, reference)
+        torch.testing.assert_close(found, reference, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.gpu
+def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires SM89 mixed precision")
     torch.manual_seed(46)
     model = External().cuda()
     x = torch.randint(2, (257, 3), device="cuda")
@@ -338,18 +372,26 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     for path in ("layers.0", "layers.2"):
         policy = policy.with_module(path, forward_dtype=torch.float16)
     matmul = torch.backends.cuda.matmul
+    original_fp32 = matmul.fp32_precision
     previous = (matmul.allow_fp16_reduced_precision_reduction, matmul.allow_fp16_accumulation)
-    with torch.no_grad(), precision_scope(model, policy) as report:
-        assert report["effective"]["layers.0"] == ["torch.float16", "torch.float32"]
-        assert (
-            not matmul.allow_fp16_reduced_precision_reduction and not matmul.allow_fp16_accumulation
+    try:
+        matmul.fp32_precision = "tf32"
+        with torch.no_grad(), precision_scope(model, policy) as report:
+            assert report["effective"]["layers.0"] == ["torch.float16", "torch.float32"]
+            assert matmul.fp32_precision == "ieee"
+            assert (
+                not matmul.allow_fp16_reduced_precision_reduction
+                and not matmul.allow_fp16_accumulation
+            )
+            mixed = wavefunction_values(model, x)
+            chunked = torch.cat([wavefunction_values(model, chunk) for chunk in x.split(17)])
+        assert previous == (
+            matmul.allow_fp16_reduced_precision_reduction,
+            matmul.allow_fp16_accumulation,
         )
-        mixed = wavefunction_values(model, x)
-        chunked = torch.cat([wavefunction_values(model, chunk) for chunk in x.split(17)])
-    assert previous == (
-        matmul.allow_fp16_reduced_precision_reduction,
-        matmul.allow_fp16_accumulation,
-    )
+        assert matmul.fp32_precision == "tf32"
+    finally:
+        matmul.fp32_precision = original_fp32
     torch.testing.assert_close(chunked, mixed, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(mixed, model(x), atol=2e-4, rtol=2e-3)
     trainable = [p for p in master if p.requires_grad]
@@ -359,7 +401,13 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     torch.testing.assert_close(found, expected, atol=2e-5, rtol=5e-6)
     assert tuple(model.parameters()) == master
 
+    from nqs_torch._kernels.native.cuda import vjp_graph
+    from nqs_torch._kernels.native.cuda.local_energy import wavefunction_graph
     from nqs_torch._kernels.native.cuda.vjp_graph import replay_vjp
+
+    # Exercise live operands in the existing graph implementations on Ada.
+    monkeypatch.setattr(vjp_graph, "is_volta", lambda device: True)
+    monkeypatch.setattr(wavefunction_graph, "is_volta", lambda device: True)
 
     configs = x[:256]
     cotangent = torch.randn(len(configs), dtype=torch.complex128, device=x.device)
@@ -400,3 +448,28 @@ def test_volta_fp16_value_fp32_replay_keep_master_parameters():
     torch.testing.assert_close(
         default, evaluate(backflow, configs, precision=one_affine), atol=0, rtol=0
     )
+
+
+@pytest.mark.gpu
+def test_volta_mixed_checkpoint_invalidates_old_chains(tmp_path, monkeypatch):
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    from nqs_torch._precision import runtime
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "use_wavefunction_compute", lambda device, dtype: True)
+        old = _vmc("mixed", device="cuda")
+        assert old.state.precision_report()["effective"]
+        old.step(diagnostics=False)
+        assert old.state.sampler_state.sweeps > 0
+        path = tmp_path / "sm70-mixed.chk"
+        save_checkpoint(old, path, fingerprint="precision")
+    with h5py.File(path, "a") as file:
+        del file["ranks/0/precision/backend/fp32_matmul"]
+    restored = _vmc(device="cuda")
+    load_checkpoint(restored, path, fingerprint="precision")
+    report = restored.state.precision_report()
+    assert report["fallback"] and report["effective"] == {}
+    assert report["resume"]["changed_policy"] and restored.state.sampler_state is None
+    restored.step(diagnostics=False)
+    assert restored.state.sampler_state.sweeps > 0

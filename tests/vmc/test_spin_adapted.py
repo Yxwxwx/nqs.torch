@@ -1,7 +1,6 @@
 """Independent spin and Fock-space oracles for spin-adapted wavefunctions."""
 
 from itertools import combinations
-from os import getenv
 
 import numpy as np
 import pytest
@@ -348,16 +347,13 @@ def test_sa_rejects_incompatible_spin_charges_and_plans():
 
 
 @pytest.mark.gpu
-def test_cuda_spin_adapted_auto_matches_portable(monkeypatch):
+def test_cuda_spin_adapted_auto_matches_portable(monkeypatch, native_namespace):
     if not torch.cuda.is_available():
         pytest.skip("requires an allocated CUDA device")
     torch.manual_seed(40)
     space = _sz(6, 5, 1)
     all_x = _sector(space)
     x = all_x[:14]
-    library = getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
-    if library:
-        torch.ops.load_library(library)
     from nqs_torch import linalg
 
     selected = []
@@ -382,17 +378,15 @@ def test_cuda_spin_adapted_auto_matches_portable(monkeypatch):
         torch.testing.assert_close(value.cpu(), want, atol=1e-12, rtol=1e-12)
         actual = torch.autograd.grad(value.real.sum(), tuple(model.parameters()))
         torch.testing.assert_close(tuple(g.cpu() for g in actual), gradient, atol=1e-11, rtol=1e-11)
-    if library and torch.cuda.get_device_capability() == (7, 0):
+    if native_namespace and torch.cuda.get_device_capability() == (7, 0):
         assert selected and all(selected)
 
 
 @pytest.mark.gpu
 @torch.no_grad()
-def test_volta_spin_inference_uses_the_warp_workspace(monkeypatch):
-    library = getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
-    if not library or not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("requires the loaded Volta slogdet")
-    torch.ops.load_library(library)
+def test_volta_spin_inference_uses_the_warp_workspace(monkeypatch, native_namespace):
+    if native_namespace is None or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires the Volta native operators")
     space = _sz(20, 34, 0)
     plan = prepare_spin_expansion(2, two_s=0, two_sz=0, decomposition="projected_cp", spin_rank=2)
     x = space.random_states(40, generator=torch.Generator().manual_seed(831)).cuda()

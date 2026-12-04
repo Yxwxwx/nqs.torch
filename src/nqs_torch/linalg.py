@@ -17,9 +17,11 @@ def slogdet(matrix):
         and not torch._C._are_functorch_transforms_active()
         and torch.autograd.forward_ad._current_level < 0
     ):
+        from ._native import native_operator
+
         if (
             use_cublas_slogdet(matrix)
-            and (lu := getattr(torch.ops.nqs_torch_simt, "cublas_lu", None)) is not None
+            and (lu := native_operator(matrix.device, "cublas_lu")) is not None
         ):
             from ._kernels.triton.linalg.slogdet import slogdet as reduce_lu
 
@@ -28,7 +30,7 @@ def slogdet(matrix):
         if (
             (matrix.dtype != torch.float64 or (matrix.ndim >= 2 and matrix.shape[-1] > 16))
             and use_warp_slogdet(matrix)
-            and (warp := getattr(torch.ops.nqs_torch_simt, "warp_slogdet", None)) is not None
+            and (warp := native_operator(matrix.device, "warp_slogdet")) is not None
         ):
             # For contiguous row-major input, factor its transpose without a copy.
             column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT

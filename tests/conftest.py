@@ -8,6 +8,21 @@ import torch
 import torch.distributed as dist
 
 
+@pytest.fixture
+def native_namespace():
+    from nqs_torch._native import load_native_family, native_status
+
+    library = os.getenv("NQS_TEST_CUDA_SIMT_LIBRARY")
+    if library:
+        torch.ops.load_library(library)
+        return torch.ops.nqs_torch_simt
+    device = torch.device("cuda", torch.cuda.current_device())
+    family = {(7, 0): "legacy", (8, 9): "modern"}.get(torch.cuda.get_device_capability(device))
+    if family and native_status(device) == "loaded":
+        return load_native_family(family, device=device)
+    return None
+
+
 @pytest.fixture(scope="session")
 def distributed_device():
     if int(os.environ.get("WORLD_SIZE", "1")) < 2:

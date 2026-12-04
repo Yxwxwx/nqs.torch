@@ -293,6 +293,8 @@ class SpinAdaptedNNBF(nn.Module):
         return max(1, capacity // terms), terms
 
     def _inference_chunk(self, sample_chunk, term_chunk, factors, weights):
+        from nqs_torch._native import native_operator
+
         order = self.n_effective_electrons
         if (
             self.execution == "auto"
@@ -304,7 +306,7 @@ class SpinAdaptedNNBF(nn.Module):
             and use_warp_slogdet_shape(
                 factors.device, factors.dtype, order, sample_chunk * term_chunk
             )
-            and hasattr(torch.ops.nqs_torch_simt, "warp_slogdet")
+            and native_operator(factors.device, "warp_slogdet") is not None
         ):
             # One tile of real FP64 terms: the warp LU keeps its factors in
             # registers. Budget gathered rows, spin values, the matrix tile

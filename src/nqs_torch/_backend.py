@@ -16,9 +16,20 @@ def is_nvidia(device):
     return device.type == "cuda" and torch.version.cuda is not None and torch.version.hip is None
 
 
+@cache
+def _cuda_capability(index):
+    return torch.cuda.get_device_capability(index)
+
+
+def nvidia_arch(device):
+    """Return the actual NVIDIA compute capability for a tensor's device."""
+    if is_nvidia(device):
+        index = device.index if device.index is not None else torch.cuda.current_device()
+        return _cuda_capability(index)
+
+
 def is_volta(device):
-    """Identify the SM70 runtime used for wavefunction Tensor Core qualification."""
-    return is_nvidia(device) and torch.cuda.get_device_capability(device) == (7, 0)
+    return nvidia_arch(device) == (7, 0)
 
 
 def resolve_device(device, dtype):

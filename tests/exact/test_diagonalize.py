@@ -183,11 +183,12 @@ def test_boundaries_and_memory_budget():
 
 
 def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
-    from nqs_torch import _dispatch
+    from nqs_torch import _backend, _dispatch
 
     device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "12.6")
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 9))
     monkeypatch.setattr(_dispatch, "has_triton", lambda: False)
     assert not _dispatch.use_nvidia_triton(device)
     assert _dispatch.use_nvidia_csr(device, "auto")
@@ -196,6 +197,11 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
     assert not _dispatch.use_nvidia_triton(device, "torch")
     with pytest.raises(ValueError, match="execution"):
         _dispatch.use_nvidia_triton(device, "cuda")
+
+    monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 0))
+    assert not _dispatch.use_nvidia_triton(device)
+    assert not _dispatch.use_native_unique(device)
+    assert not _dispatch.use_wavefunction_compute(device, torch.float32)
 
     monkeypatch.setattr(torch.version, "hip", "7.0")
     assert not _dispatch.use_nvidia_triton(device)

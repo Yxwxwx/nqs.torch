@@ -15,11 +15,11 @@ print(state.precision_report())
 
 ## 计算边界
 
-Mixed policy 按区域和计算角色选择精度。在 NVIDIA SM70 上，FP16 仿射层 value 计算使用 FP32 GEMM 累加和输出。启用低精度求导的区域用 FP32 operands 重放 forward，replay 导数对应这次计算。
+Mixed policy 按区域和计算角色选择精度。在 RTX 4090 D（SM89）上，符合条件的 FP16 仿射层 value 计算使用 FP32 GEMM 累加和输出，低精度求导区域用 FP32 operands 重放 forward。V100（SM70）使用模型的 reference 精度。请求降精度时遵循 `on_unsupported`，读取旧 mixed checkpoint 时也是如此。
 
 | 区域 | 精度 |
 | --- | --- |
-| 符合条件的仿射层 | 降精度区域通常用 FP32，SM70 上启用 FP16 的区域以 FP16 做 value 计算 |
+| 符合条件的仿射层 | 降精度区域通常用 FP32，启用 FP16 的区域以 FP16 做 value 计算 |
 | 激活、网络归一化 | FP32 或模型原精度 |
 | Transformer attention 和 KV cache | 默认 mixed policy 保留模型原精度 |
 | Phase | 模型原精度 |
@@ -57,13 +57,9 @@ with precision_scope(model, policy), torch.no_grad():
 
 复杂用户模型可为对应类型注册 `precision_regions`，也可定义同名方法。返回仿射层路径与布尔值的映射，布尔值表示 mixed preset 是否默认启用该区域。在对应区域调用 `nqs_torch.precision.dense(layer, inputs)`。在相位或行列式计算前，将输出提升到所需的敏感区精度。独立场景可通过 `evaluate` 或 `precision_scope` 启用策略。作用域外直接调用模型时，使用其原生 `forward`。
 
-无梯度 operand copies 随参数更新失效。绕过 PyTorch 版本计数修改张量或更换模型结构后，调用 `state.invalidate_precision()`。SM70 value 作用域临时设置进程级 CUDA matmul flags 以保证 FP32 累加，退出时恢复。并发修改这些 flags 应安排在作用域外。已编译的 reference autoregressive rollout 保留原路径。Mixed rollout 使用与完整求值匹配的 eager decode。
+无梯度 operand copies 随参数更新失效。绕过 PyTorch 版本计数修改张量或更换模型结构后，调用 `state.invalidate_precision()`。CUDA mixed 作用域临时选择 IEEE FP32 matmul，并确保 FP16 value 算子用 FP32 累加，退出时恢复进程级设置。并发修改这些 flags 应安排在作用域外。已编译的 reference autoregressive rollout 保留原路径。Mixed rollout 使用与完整求值匹配的 eager decode。
 
-在 Volta 和 PyTorch 2.14 上，VMC 可将符合条件的混合精度 NNBF 与实数网络的短程固定形状 Metropolis 轨迹捕获为 CUDA Graph。每种形状首次捕获有额外开销，重放使用当前 master parameters 和 sampler 的 RNG。从 checkpoint 恢复后按需重建 graph。
-
-计算 packed 分子行时，符合条件的混合精度 NNBF 也可重放完整的邻居批次。每个 block 从当前 master parameters 刷新 compute operands，并沿用指定的波函数 chunk size。最后不足一块的组态走 eager 求值。
-
-符合条件的自定义网络可重放完整的邻居批次，也可对有界固定大小的批次重放局部协方差 VJP。VJP 保留每次采样的归一化权重，并读取当前 master parameters。全局梯度沿用 FP64 归约。
+在 RTX 4090 D 和 PyTorch 2.14 上，VMC 可将符合条件的混合精度 NNBF 与实数网络的短程固定形状 Metropolis 轨迹捕获为 CUDA Graph。每种形状首次捕获有额外开销，重放使用当前 master parameters 和 sampler 的 RNG。从 checkpoint 恢复后按需重建 graph。邻居波函数求值和局部协方差 VJP 在这张卡上走 eager 路径。
 
 ## 回退、续算和最终测量
 

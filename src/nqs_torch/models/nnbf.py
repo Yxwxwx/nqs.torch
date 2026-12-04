@@ -6,8 +6,8 @@ import torch
 from torch import nn
 from torch.nn.modules import module as nn_module
 
-from nqs_torch._backend import is_volta
 from nqs_torch._dispatch import (
+    use_slater_differentials,
     use_triton_nnbf_occupations,
     use_triton_slater_gather,
     use_triton_slater_logs,
@@ -230,7 +230,7 @@ class NNBF(nn.Module):
         if not self._standard_derivatives():
             return None
         slaters, _ = self._slaters(x)
-        if is_volta(x.device):
+        if use_slater_differentials(x.device):
             from ._slater_adjoint import slater_differentials
 
             columns = torch.arange(1, self.order + 1, device=x.device)

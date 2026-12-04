@@ -1,4 +1,4 @@
-"""Check Slurm GPU visibility, Triton, NCCL and optionally shard the GPU tests."""
+"""Check GPU visibility, Triton arithmetic, NCCL and optionally shard GPU tests."""
 
 import argparse
 import json
@@ -14,11 +14,11 @@ import triton.language as tl
 
 
 @triton.jit
-def _add_one(src, dst, n_elements, block_size: tl.constexpr):
+def _add(src, dst, n_elements, increment: tl.constexpr, block_size: tl.constexpr):
     idx = tl.program_id(0) * block_size + tl.arange(0, block_size)
     valid = idx < n_elements
     value = tl.load(src + idx, mask=valid, other=0.0)
-    tl.store(dst + idx, value + 1.0, mask=valid)
+    tl.store(dst + idx, value + increment, mask=valid)
 
 
 def check_visibility(expected: int) -> None:
@@ -75,12 +75,17 @@ def exercise(expected: int, run_tests: bool) -> None:
     device = torch.device("cuda", local_rank)
 
     # The tail deliberately straddles a tile. The expected answer comes from the CPU.
-    x_cpu = torch.arange(257, dtype=torch.float32)
-    x = x_cpu.to(device)
-    result = torch.empty_like(x)
     block_size = 128
-    _add_one[(triton.cdiv(x.numel(), block_size),)](x, result, x.numel(), block_size)
-    torch.testing.assert_close(result.cpu(), x_cpu + 1, rtol=0, atol=0)
+    for dtype, start, increment in (
+        (torch.float32, 0, 1.0),
+        (torch.float64, 0, 2.0**-40),
+        (torch.int64, 2**62, 1),
+    ):
+        x_cpu = torch.arange(257, dtype=dtype) + start
+        x = x_cpu.to(device)
+        result = torch.empty_like(x)
+        _add[(triton.cdiv(x.numel(), block_size),)](x, result, x.numel(), increment, block_size)
+        torch.testing.assert_close(result.cpu(), x_cpu + increment, rtol=0, atol=0)
 
     if world > 1:
         dist.init_process_group("nccl", timeout=timedelta(seconds=120))

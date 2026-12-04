@@ -5,7 +5,7 @@ from contextvars import ContextVar
 
 import torch
 
-from ._backend import has_triton, is_nvidia, is_volta
+from ._backend import has_triton, is_nvidia, is_volta, nvidia_arch
 
 TRITON_COMPACT_MAX_SLOTS = 4096
 TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY = 512
@@ -32,15 +32,22 @@ def validate_execution(execution):
 def use_nvidia_triton(device, execution="auto"):
     """The existing Triton launchers have been validated on NVIDIA only."""
     validate_execution(execution)
-    return execution == "auto" and is_nvidia(device) and has_triton()
+    if execution == "auto" and is_nvidia(device) and has_triton():
+        return nvidia_arch(device) != (8, 0)
+    return False
+
+
+def use_native_unique(device):
+    """Use the native hash on devices with numerical and timing evidence."""
+    return nvidia_arch(device) in {(7, 0), (8, 9)}
 
 
 def use_wavefunction_compute(device, dtype):
-    """Admit explicit CPU FP32 and the candidate Volta dense implementations."""
+    """Admit CPU FP32 and the qualified Ada mixed dense implementations."""
     return (
         dtype == "reference"
         or (device.type == "cpu" and dtype == torch.float32)
-        or is_volta(device)
+        or nvidia_arch(device) == (8, 9)
     )
 
 
@@ -93,7 +100,12 @@ def use_triton_fermion_moves(x, bits, ms2):
 
 def use_triton_metropolis(x):
     """Fuse the rank-local acceptance update for narrow configuration batches."""
-    return 0 < x.shape[1] <= 128 and use_nvidia_triton(x.device) and is_volta(x.device)
+    return 0 < x.shape[1] <= 128 and nvidia_arch(x.device) in {(7, 0), (8, 9)} and has_triton()
+
+
+def use_trajectory_graph(device):
+    """Only capture on the device and runtime qualified for generator replay."""
+    return nvidia_arch(device) == (8, 9) and "2.14" <= torch.__version__ < "2.15"
 
 
 def use_triton_slater_gather(projected, orbitals):
@@ -112,7 +124,7 @@ def use_triton_slater_gather(projected, orbitals):
         and projected.is_contiguous()
         and orbitals.is_contiguous()
         and use_nvidia_triton(projected.device)
-        and torch.cuda.get_device_capability(projected.device) == (7, 0)
+        and is_volta(projected.device)
     )
 
 
@@ -150,18 +162,28 @@ def use_triton_cofactors(spatial, factors, execution):
         and 8 <= spatial.shape[-1] <= 64
         and spatial.dtype == factors.dtype == torch.float64
         and use_nvidia_triton(spatial.device, execution)
-        and torch.cuda.get_device_capability(spatial.device) == (7, 0)
+        and is_volta(spatial.device)
     )
+
+
+def use_slater_differentials(device):
+    """Reuse LU and solve for the qualified standalone Volta derivative path."""
+    return is_volta(device)
+
+
+def use_sharded_ntk(device):
+    """Use the Volta-tuned NCCL packing for parameter-blockized kernel products."""
+    return is_volta(device)
+
+
+def use_triton_transformer_norm(device, execution):
+    """Fuse FP64 normalization in the qualified Volta range."""
+    return is_volta(device) and use_nvidia_triton(device, execution)
 
 
 def slater_adjoint_chunk(device, rows, max_rows):
     """Amortize Volta launches when the exact adjoint can fit a larger batch."""
-    if (
-        rows > 256
-        and min(rows, 1024) <= max_rows
-        and is_nvidia(device)
-        and torch.cuda.get_device_capability(device) == (7, 0)
-    ):
+    if rows > 256 and min(rows, 1024) <= max_rows and is_volta(device):
         return 1024
     return 256
 
@@ -178,7 +200,7 @@ def use_warp_slogdet_shape(device, dtype, width, count):
         ) or (1 <= width <= 64 and 256 <= count <= 2048)
     else:
         suitable = dtype == torch.float64 and 33 <= width <= 64 and 1 <= count <= (2**31 - 1) // 2
-    return suitable and is_nvidia(device) and torch.cuda.get_device_capability(device) == (7, 0)
+    return suitable and is_volta(device)
 
 
 def use_warp_slogdet(matrix):
@@ -198,7 +220,7 @@ def use_warp_slogdet(matrix):
 
 
 def use_cublas_slogdet(matrix):
-    """Volta shapes where a private batched LU and a fused reduction win."""
+    """Select the private batched LU and device reduction within measured ranges."""
     if matrix.ndim < 2 or matrix.shape[-2] != matrix.shape[-1] or matrix.layout != torch.strided:
         return False
     n = matrix.shape[-1]
@@ -215,15 +237,18 @@ def use_cublas_slogdet(matrix):
     suitable = (matrix.dtype == torch.complex128 and not _small_complex_warp(n, count)) or (
         matrix.dtype == torch.float64 and (16 < n <= 32 or n > 64 or captured_small)
     )
-    return (
-        suitable
-        and 1 <= count <= 2**31 - 1
-        and not matrix.requires_grad
-        and not matrix.is_conj()
-        and not matrix.is_neg()
-        and use_nvidia_triton(matrix.device)
-        and torch.cuda.get_device_capability(matrix.device) == (7, 0)
-    )
+    if matrix.requires_grad or matrix.is_conj() or matrix.is_neg():
+        return False
+    arch = nvidia_arch(matrix.device)
+    if arch == (8, 9):
+        return (
+            matrix.dtype == torch.float64
+            and 8 <= n <= 32
+            and 128 <= count <= 4096
+            and (matrix.is_contiguous() or matrix.mT.is_contiguous())
+            and has_triton()
+        )
+    return arch == (7, 0) and suitable and 1 <= count <= 2**31 - 1 and has_triton()
 
 
 def use_triton_prefix_attention(device, execution, head_width, length):
@@ -232,7 +257,7 @@ def use_triton_prefix_attention(device, execution, head_width, length):
         head_width <= 32
         and length <= 128
         and use_nvidia_triton(device, execution)
-        and torch.cuda.get_device_capability(device) == (7, 0)
+        and is_volta(device)
     )
 
 
@@ -243,7 +268,7 @@ def use_triton_count_tree(device, execution, dims):
         and max(dims) <= 8
         and len(dims) <= 256
         and use_nvidia_triton(device, execution)
-        and torch.cuda.get_device_capability(device) == (7, 0)
+        and is_volta(device)
     )
 
 

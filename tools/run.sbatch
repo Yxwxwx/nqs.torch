@@ -23,8 +23,8 @@ fi
 : "${SLURM_SUBMIT_DIR:?Missing Slurm submission directory}"
 cd -- "$SLURM_SUBMIT_DIR"
 source tools/scratch.sh
-python="$PWD/.venv/bin/python"
-[[ -x $python ]] || { echo "Create the locked .venv in the repository first." >&2; exit 1; }
+python="${NQS_PYTHON:-"$PWD/.venv/bin/python"}"
+[[ -x $python ]] || { echo "Set NQS_PYTHON to a prepared interpreter or create .venv." >&2; exit 1; }
 if [[ ${SLURM_JOB_NUM_NODES:-1} != 1 || ${SLURM_NTASKS:-1} != 1 ]]; then
     echo "Request --nodes=1 --ntasks=1; torchrun starts the local GPU ranks." >&2
     exit 1

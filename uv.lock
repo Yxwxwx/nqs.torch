@@ -8,6 +8,12 @@ supported-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 
+[manifest]
+excludes = [
+    "nqs-torch-kernels-legacy",
+    "nqs-torch-kernels-modern",
+]
+
 [[package]]
 name = "autoray"
 version = "0.11.0"
@@ -203,7 +209,7 @@ wheels = [
 
 [[package]]
 name = "nqs-torch"
-version = "0.1.0"
+version = "0.1.1.dev1"
 source = { editable = "." }
 dependencies = [
     { name = "h5py", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -239,12 +245,16 @@ dev = [
 ]
 native = [
     { name = "ninja", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "setuptools", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "cotengra", marker = "extra == 'tensor-network'", specifier = ">=0.8.4" },
     { name = "h5py", specifier = ">=3.12" },
+    { name = "nqs-torch-kernels-legacy", marker = "extra == 'sm70'", specifier = "==0.1.1.dev1" },
+    { name = "nqs-torch-kernels-modern", marker = "extra == 'sm80'", specifier = "==0.1.1.dev1" },
+    { name = "nqs-torch-kernels-modern", marker = "extra == 'sm89'", specifier = "==0.1.1.dev1" },
     { name = "numpy" },
     { name = "pyscf", marker = "extra == 'pyscf'", specifier = ">=2.15.1" },
     { name = "quimb", marker = "extra == 'tensor-network'", specifier = ">=1.16.0" },
@@ -256,14 +266,17 @@ requires-dist = [
     { name = "triton", marker = "extra == 'cuda'", specifier = ">=3.7.1" },
     { name = "triton", marker = "extra == 'nvidia'", specifier = ">=3.7.1" },
 ]
-provides-extras = ["cu126", "cuda", "nvidia", "pyscf", "tensor-network"]
+provides-extras = ["cu126", "cuda", "nvidia", "sm70", "sm80", "sm89", "pyscf", "tensor-network"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.12" },
 ]
-native = [{ name = "ninja", specifier = ">=1.11" }]
+native = [
+    { name = "ninja", specifier = ">=1.11" },
+    { name = "setuptools", specifier = ">=77" },
+]
 
 [[package]]
 name = "numba"
