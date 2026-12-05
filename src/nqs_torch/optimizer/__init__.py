@@ -105,7 +105,9 @@ class MinSR:
 
     def _solve_gram(self, layout, matrix, rhs, shift, lift, force):
         solver = "cg" if layout.sharded or self.solver == "cg" else "cholesky"
-        threshold = 0.9 * min(self.tolerance, 1e-6) * force.norm()
+        force_norm = force.norm()
+        scale = torch.where(force_norm == 0, 1, force_norm)
+        threshold = 0.9 * min(self.tolerance, 1e-6) * scale
 
         def accepted(sample_residual):
             # Jᵀ times the sample residual equals the parameter-space

@@ -190,16 +190,25 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
     device = torch.device("cuda:0")
     monkeypatch.setattr(torch.version, "cuda", "12.6")
     monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch, "__version__", "2.14.1+cu126")
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 9))
     monkeypatch.setattr(_dispatch, "has_triton", lambda: False)
     assert not _dispatch.use_nvidia_triton(device)
     assert not _dispatch.use_triton_molecular_direct(device, "auto")
+    assert not _dispatch.use_certified_projection_runtime(device)
     assert _dispatch.use_nvidia_csr(device, "auto")
     monkeypatch.setattr(_dispatch, "has_triton", lambda: True)
     assert _dispatch.use_nvidia_triton(device)
+    assert _dispatch.use_certified_projection_runtime(device)
     assert not _dispatch.use_nvidia_triton(device, "torch")
     with pytest.raises(ValueError, match="execution"):
         _dispatch.use_nvidia_triton(device, "cuda")
+    with monkeypatch.context() as stack:
+        stack.setattr(torch, "__version__", "2.15.0+cu126")
+        assert not _dispatch.use_certified_projection_runtime(device)
+    with monkeypatch.context() as stack:
+        stack.setattr(torch.version, "cuda", "13.2")
+        assert not _dispatch.use_certified_projection_runtime(device)
 
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 0))
     assert not _dispatch.use_nvidia_triton(device)
@@ -209,10 +218,18 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
     assert not _dispatch.use_native_unique(device)
     assert _dispatch.use_wavefunction_compute(device, torch.float32)
     assert _dispatch.use_wavefunction_compute(device, torch.float16)
+    assert not _dispatch.use_certified_projection_runtime(device)
 
+    monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (7, 0))
+    assert _dispatch.use_wavefunction_compute(device, "reference")
+    assert not _dispatch.use_wavefunction_compute(device, torch.float32)
+    assert not _dispatch.use_wavefunction_compute(device, torch.float16)
+
+    monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 9))
     monkeypatch.setattr(torch.version, "hip", "7.0")
     assert not _dispatch.use_nvidia_triton(device)
     assert not _dispatch.use_nvidia_triton(torch.device("xla:0"))
+    assert not _dispatch.use_certified_projection_runtime(device)
 
 
 def test_cholesky_qr2_preserves_rank_deficient_complex_block():

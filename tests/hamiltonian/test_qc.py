@@ -66,7 +66,10 @@ def test_qc_packing_point_group_and_constant():
         dimensions.append(h.index.dimension)
         np.testing.assert_allclose(h.to_scipy_csr().toarray(), reference, atol=1e-12, rtol=0)
         for packed in (full, s4):
-            shifted = driver.get_qc_hamiltonian(h1e=h1, g2e=packed, ecore=0)
+            supplied_h1, supplied_g2 = h1.copy(), packed.copy()
+            shifted = driver.get_qc_hamiltonian(h1e=supplied_h1, g2e=supplied_g2, ecore=0)
+            supplied_h1.fill(0)
+            supplied_g2.fill(0)
             np.testing.assert_allclose(
                 shifted.to_scipy_csr().toarray() + 0.25 * np.eye(h.index.dimension),
                 reference,

@@ -49,10 +49,18 @@ preconditioner = MinSR(
 )
 ```
 
-Both exact factorized and dense-derivative paths assemble each rank's Gram rows directly on the owning rank. During CG, the Gram matrix stays sharded and ranks exchange only vectors of length $O(N_s)$. Step diagnostics report both `solver_residual` (the parameter-space primal residual) and `solver_dual_residual` (the shifted sample-space residual), each independently recomputed from the returned direction.
+Both exact factorized and dense-derivative paths assemble each rank's Gram rows directly on the owning rank. During CG, the Gram matrix stays sharded and ranks exchange vectors of length $O(N_s)$. The Gram dimension is the total number of derivative rows after rank-local coalescing, doubled for a general complex log wavefunction with real parameters. This can differ from the global raw draw count in `MCState(n_samples=...)`. Step diagnostics provide the parameter-space `solver_residual` and the shifted sample-space `solver_dual_residual`, each recomputed from the corresponding linear system.
 
 In this release, a sharded Gram matrix always uses CG. Leaving `gram_storage="auto"` and `solver="auto"` allows `MinSR` to select replicated Cholesky when the estimated workspace fits the budget and switch to sharded CG when memory is tight; setting either option explicitly constrains the planner to your choice.
 
+Compare sharded CG with replicated Cholesky using the same global sample count and precision. Sharding reduces Gram storage per rank, while each CG iteration adds a vector exchange. Measure the full step after warm-up to choose between them when both fit.
+
+FP64 sharded CG on NVIDIA SM70 and SM89 with NCCL automatically reuses its matrix-vector and padded gather buffers during a solve.
+
 ---
 
-Example: [Standalone memory-budget VMC](../examples/memory_budget_vmc.py)
+Run the [standalone memory-budget VMC example](../examples/memory_budget_vmc.py) on CPU with `python examples/memory_budget_vmc.py` or in a two-GPU Slurm allocation with `bash tools/run.sbatch 2 examples/memory_budget_vmc.py --device cuda`.
+
+The first launcher argument selects the number of active ranks. Prefer a Slurm job step that exposes exactly that many allocated GPUs. When a four-GPU allocation keeps all four cards visible, `NQS_ALLOW_VISIBLE_SUBSET=1 bash tools/run.sbatch 3 examples/memory_budget_vmc.py --device cuda` uses three of them. The launcher reports allocated GPUs, visible GPUs and active ranks separately.
+
+For a four-card V100 reference check in the allocated job, run `bash tools/run.sbatch 4 tools/check_env.py --volta-reference --fp64-only`. The FP64-only smoke exercises double-precision, complex and integer arithmetic on the locked stack.

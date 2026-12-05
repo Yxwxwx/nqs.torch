@@ -198,16 +198,17 @@ def test_full_sum_custom_rows_empty_rank_and_restart(workers, tmp_path):
 
 
 def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkeypatch):
+    from nqs_torch.optimizer import _gram
     from nqs_torch.optimizer._gram import GramLayout
 
     parallel, device = SampleParallel(dist.group.WORLD), distributed_device
-    if parallel.size not in (2, 4):
-        pytest.skip("run with two or four Slurm workers")
+    if parallel.size not in (2, 3, 4):
+        pytest.skip("run with two, three or four Slurm workers")
     for rows, supported in ((2047, False), (2048, True), (4095, True), (4096, False)):
-        gram = torch.empty((rows, 0), device=device)
+        gram = torch.empty((rows, 0), dtype=torch.float64, device=device)
         expected_root = supported and device.type == "cuda" and torch.version.hip is None
         assert _ntk.use_root_gram(gram, parallel.group) is expected_root
-    counts = (0, 9) if parallel.size == 2 else (0, 2, 4, 3)
+    counts = {2: (0, 9), 3: (0, 4, 5), 4: (0, 2, 4, 3)}[parallel.size]
     off = sum(counts[: parallel.rank])
     end = off + counts[parallel.rank]
     rng = np.random.default_rng(496)
@@ -305,6 +306,20 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     torch.testing.assert_close(result.direction, expected.direction, atol=1e-12, rtol=1e-11)
     assert result.dual_residual is not None
     assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
+    with monkeypatch.context() as patch:
+        patch.setattr(_gram, "_reuse_cg_workspace", lambda *_: True)
+        result = sharded.solve(qgt, target[off:end])
+        torch.testing.assert_close(result.direction, expected.direction, atol=1e-12, rtol=1e-11)
+        assert result.dual_residual is not None
+        assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
+        # More ranks than real parameters leaves empty parameter-column shards.
+        thin = QGT(tensor[off:end, :1], weights, parallel=parallel)
+        full = QGT(tensor[:, :1], expected_weights)
+        result = sharded.solve(thin, target[off:end])
+        expected_thin = MinSR(0.1).solve(full, target)
+        torch.testing.assert_close(
+            result.direction, expected_thin.direction, atol=1e-12, rtol=1e-11
+        )
 
     torch.manual_seed(3)
     vacuum, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
@@ -322,19 +337,61 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
         jacobian - expected_weights.to(jacobian.dtype) @ jacobian
     ) * expected_weights.sqrt()[:, None]
     interleaved = torch.view_as_real(centered).transpose(1, 2).reshape(2 * len(x), -1)
-    checked_grams.append(interleaved @ interleaved.T)
-    with monkeypatch.context() as patch:
-        patch.setattr(GramLayout, "solve", verify_gram)
-        result_result = sharded._direction_with_force(
-            model, estimate, chunk_size=2, parallel=parallel
-        )
-        assert result_result is not None
-        result, actual_force = result_result
-    assert not checked_grams
-    torch.testing.assert_close(actual_force, flatten(force), atol=1e-10, rtol=1e-9)
-    torch.testing.assert_close(result.direction, expected.direction, atol=1e-10, rtol=1e-9)
-    assert result.dual_residual is not None
-    assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
+    reference_gram = interleaved @ interleaved.T
+    modes = [(1, False), (8, False)]
+    if device.type == "cuda":
+        modes.append((8, True))
+    for bundle, overlap in modes:
+        checked_grams.append(reference_gram)
+        with monkeypatch.context() as patch:
+            patch.setattr(GramLayout, "solve", verify_gram)
+            patch.setattr(_ntk, "_factor_bundle_limit", lambda _, limit=bundle: limit)
+            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _, enabled=overlap: enabled)
+            tiles = GramLayout.tiles
+            if overlap:
+                # Exercise slot reuse even when there are only two owners.
+                patch.setattr(GramLayout, "tiles", lambda layout, _: tiles(layout, 1))
+            combined = sharded._direction_with_force(
+                model, estimate, chunk_size=2, parallel=parallel
+            )
+            assert combined is not None
+            result, actual_force = combined
+        assert not checked_grams
+        torch.testing.assert_close(actual_force, flatten(force), atol=1e-10, rtol=1e-9)
+        torch.testing.assert_close(result.direction, expected.direction, atol=1e-10, rtol=1e-9)
+        assert result.dual_residual is not None
+        assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
+    if device.type == "cuda":
+        accumulate = _ntk._accumulate_factor_tile
+        produced = 0
+
+        def fail_with_payload_in_flight(*args):
+            nonlocal produced
+            produced += 1
+            if parallel.rank == 0 and produced == 2:
+                raise MemoryError("injected Gram tile failure")
+            return accumulate(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_ntk, "_factor_bundle_limit", lambda _: 8)
+            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
+            patch.setattr(_ntk, "_accumulate_factor_tile", fail_with_payload_in_flight)
+            with pytest.raises(MemoryError):
+                sharded._direction_with_force(model, estimate, chunk_size=2, parallel=parallel)
+        assert produced == 2
+        store = _gram._add_owner_rows
+
+        def fail_on_final_owner(*args):
+            if parallel.rank == parallel.size - 1:
+                raise MemoryError("injected final Gram write failure")
+            store(*args)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_ntk, "_factor_bundle_limit", lambda _: 8)
+            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
+            patch.setattr(_gram, "_add_owner_rows", fail_on_final_owner)
+            with pytest.raises(MemoryError):
+                sharded._direction_with_force(model, estimate, chunk_size=2, parallel=parallel)
     for use_root in (False, True):
         with monkeypatch.context() as patch:
             patch.setattr(_ntk, "use_root_gram", lambda *_: use_root)
@@ -345,6 +402,255 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
             fused, fused_force = fused_result
         torch.testing.assert_close(fused_force, flatten(force), atol=1e-10, rtol=1e-9)
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
+
+
+def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp_path):
+    from dataclasses import astuple
+
+    from nqs_torch.estimator import Observations
+    from nqs_torch.estimator._balance import evaluate_exact_balanced
+    from nqs_torch.hamiltonian import Connections
+    from nqs_torch.local_energy import local_energy
+    from nqs_torch.stats import energy_statistics
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    basis = torch.arange(16, device=device)
+    dense = (basis[:, None] + basis[None, :]).to(torch.float64)
+    dense = dense.masked_fill((basis[:, None] >= 8) | (basis[None, :] >= 8), 0) / 16
+    dense.diagonal().copy_(basis.to(torch.float64) / 32)
+
+    class Rows:
+        dtype = torch.float64
+
+        def connections(self, x):
+            index = x[:, 0]
+            values = dense[index].clone()
+            values[torch.arange(len(x), device=device), index] = 0
+            rows, cols = values.nonzero(as_tuple=True)
+            offsets = torch.cat((index.new_zeros(1), (values != 0).sum(1).cumsum(0)))
+            return Connections(dense[index, index], offsets, cols[:, None], values[rows, cols])
+
+    rank = parallel.rank
+    x = (basis[:8] if rank == 0 else basis[8 + rank - 1 : 9 + rank - 1])[:, None]
+    counts = torch.arange(1, len(x) + 1, device=device)
+    occurrence_weights = counts.to(torch.float64).sqrt()
+    samples = SampleBatch(x, counts=counts, weights=occurrence_weights)
+    model = TinyModel(device, True)
+    state = MCState(model, sampler=None, parallel=parallel)
+    rng = state.estimator_rng.get_state()
+    seen = []
+
+    class Routed:
+        def __call__(self, H, model, rows, *, generator=None):
+            def evaluate(rows):
+                seen.append(rows)
+                return local_energy(H, model, rows, execution="torch")
+
+            costs = [14.0] * 4 if rank == 0 else [0.0]
+            return evaluate_exact_balanced(
+                evaluate, rows, costs, parallel, block_rows=2, capacity=8
+            )
+
+        def estimate_batch(self, H, model, samples, **kwargs):
+            return Observations(self(H, model, samples.configurations))
+
+    estimator = Routed()
+
+    estimate = state.estimate(Rows(), samples=samples, estimator=estimator)
+    assert estimate.samples is samples
+    assert torch.equal(state.estimator_rng.get_state(), rng)
+    assert estimate.samples.counts is not None
+    assert torch.equal(estimate.samples.counts, counts)
+    assert parallel.sum_(torch.cat(seen)[:, 0].lt(8).sum() * (rank != 0)).item() > 0
+    psi = model(basis[:, None]).exp().detach()
+    expected = (dense.to(torch.complex128) @ psi / psi)[x[:, 0]]
+    torch.testing.assert_close(estimate.values, expected, atol=1e-11, rtol=1e-11)
+    mass = counts * occurrence_weights
+    expected_mean = parallel.sum_((mass * expected).sum()) / parallel.sum_(mass.sum())
+    torch.testing.assert_close(estimate.mean, expected_mean)
+
+    sampler = MetropolisSampler(
+        Space([[Q()] * len(basis)]), rule=LocalRule(), n_chains=1, n_discard=1, parallel=parallel
+    )
+    state = MCState(model, sampler, n_samples=8 * parallel.size, seed=211, parallel=parallel)
+    state.sample()
+    H = Rows()
+    vmc = VMC(H, state=state, optimizer=torch.optim.SGD(model.parameters(), lr=0.01))
+    checkpoint = tmp_path / "routing.chk"
+    save_checkpoint(vmc, checkpoint, fingerprint="exact-routing")
+
+    def ordered_batch():
+        batch = state.sample()
+        assert batch.chain_ids is not None and batch.time_ids is not None
+        return SampleBatch(
+            batch.configurations[: len(x)],
+            chain_ids=batch.chain_ids[: len(x)],
+            time_ids=batch.time_ids[: len(x)],
+        )
+
+    ordered = ordered_batch()
+    routed = state.estimate(H, samples=ordered, estimator=estimator)
+    replay_rng, replay_chains = state.sampler_rng.get_state(), state.sampler_state
+    estimator_rng = state.estimator_rng.get_state()
+    assert routed.samples is ordered
+
+    load_checkpoint(vmc, checkpoint, fingerprint="exact-routing")
+    replay = state.estimate(H, samples=ordered_batch())
+    torch.testing.assert_close(
+        replay.samples.configurations, ordered.configurations, rtol=0, atol=0
+    )
+    torch.testing.assert_close(replay.samples.chain_ids, ordered.chain_ids, rtol=0, atol=0)
+    torch.testing.assert_close(replay.samples.time_ids, ordered.time_ids, rtol=0, atol=0)
+    torch.testing.assert_close(replay.values, routed.values, rtol=1e-11, atol=1e-11)
+    torch.testing.assert_close(replay.weights, routed.weights, rtol=0, atol=0)
+    assert torch.equal(state.sampler_rng.get_state(), replay_rng)
+    assert torch.equal(state.estimator_rng.get_state(), estimator_rng)
+    chains = state.sampler_state
+    assert isinstance(chains, SamplerState) and isinstance(replay_chains, SamplerState)
+    assert torch.equal(chains.configurations, replay_chains.configurations)
+    assert (chains.sweeps, chains.accepted, chains.attempts) == (
+        replay_chains.sweeps,
+        replay_chains.accepted,
+        replay_chains.attempts,
+    )
+    routed_stats, replay_stats = (
+        energy_statistics(run.samples, run.values, run.weights, run.mean, parallel=parallel)
+        for run in (routed, replay)
+    )
+    np.testing.assert_allclose(astuple(routed_stats), astuple(replay_stats), rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.gpu
+def test_factored_gram_honors_packet_and_packing_budgets(distributed_device, monkeypatch):
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    if device.type != "cuda" or torch.version.hip or parallel.size not in (2, 3, 4):
+        pytest.skip("requires two, three or four NVIDIA NCCL workers")
+
+    counts, budgets = {
+        # Fixed 9-row fixture with two factors of widths 4×20 and 5×4.
+        # Each case is (bytes, packed, bundles, simultaneous payload buffers).
+        2: (
+            (0, 9),
+            (
+                (18648, False, 0, 0),
+                (20087, False, 0, 0),
+                (20088, False, 1, 1),
+                (20447, False, 1, 1),
+                (20448, False, 1, 2),
+                (27023, False, 1, 2),
+                (27024, True, 0, 0),
+                (27383, True, 0, 0),
+                (27384, True, 1, 1),
+                (27743, True, 1, 1),
+                (27744, True, 1, 2),
+            ),
+        ),
+        3: (
+            (0, 4, 5),
+            (
+                (12240, False, 0, 0),
+                (13319, False, 0, 0),
+                (13320, False, 1, 1),
+                (13535, False, 1, 1),
+                (13536, False, 1, 2),
+                (1 << 20, False, 1, 2),
+            ),
+        ),
+        4: (
+            (0, 2, 4, 3),
+            (
+                (10816, False, 0, 0),
+                (11751, False, 0, 0),
+                (11752, False, 1, 1),
+                (11967, False, 1, 1),
+                (11968, False, 1, 2),
+                (15831, False, 1, 2),
+                (15832, True, 0, 0),
+                (16047, True, 0, 0),
+                (16048, True, 1, 1),
+                (16263, True, 1, 1),
+                (16264, True, 1, 2),
+            ),
+        ),
+    }[parallel.size]
+    torch.manual_seed(43)
+    basis = [(Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",)))] * 5
+    space = Space(basis, sector={0: 2})
+    model = NNBF(space, hidden_sizes=(4,)).to(device)
+    assert model.ntk_factor_widths() == ((4, 20, 2), (5, 4, 1))
+    assert sum(p.numel() for p in model.parameters()) == 144
+    x = space.index.unrank(torch.arange(9, device=device))
+    weights = torch.arange(1, 10, dtype=torch.float64, device=device) / 45
+    energies = torch.linspace(-0.8, 0.7, 9, dtype=torch.float64, device=device).cos()
+    sl = slice(sum(counts[: parallel.rank]), sum(counts[: parallel.rank + 1]))
+    estimate = MonteCarloEstimate(SampleBatch(x[sl]), energies[sl], weights[sl], weights @ energies)
+    jacobian = LogDerivatives(model, x, chunk_size=2).jacobian().real
+    design = (jacobian - weights @ jacobian) * weights.sqrt()[:, None]
+    force = design.T @ (2 * weights.sqrt() * (energies - weights @ energies))
+    metric = design.T @ design
+    metric.diagonal().add_(0.1)
+    direction = torch.linalg.solve(metric, force)
+    packed, payloads = [], []
+    build_packed, build_bundle = _ntk._packed_factor_views, _ntk._bundled_gram
+    new_empty = torch.Tensor.new_empty
+
+    def record_packed(*args):
+        packed.append(True)
+        return build_packed(*args)
+
+    def record_bundle(
+        gram, layout, factors, packed_factors, counts, rows, size, tile, components, *, overlap
+    ):
+        sizes = []
+
+        def record_workspace(tensor, shape, *args, **kwargs):
+            if tensor is gram:
+                sizes.append(shape)
+            return new_empty(tensor, shape, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(torch.Tensor, "new_empty", record_workspace)
+            build_bundle(
+                gram,
+                layout,
+                factors,
+                packed_factors,
+                counts,
+                rows,
+                size,
+                tile,
+                components,
+                overlap=overlap,
+            )
+        # The last two allocations are the separate delta and activation products.
+        assert sizes[-2:] == [(tile, 9), (tile, 9)]
+        payloads.append(len(sizes) - 2)
+
+    if not _ntk.use_sharded_ntk(device):
+        # Exercise the candidate on Ada alongside the native Volta path.
+        monkeypatch.setattr(_ntk, "use_sharded_ntk", lambda _: True)
+    monkeypatch.setattr(_ntk, "_factor_bundle_limit", lambda _: 2)
+    monkeypatch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
+    monkeypatch.setattr(_ntk, "_packed_factor_views", record_packed)
+    monkeypatch.setattr(_ntk, "_bundled_gram", record_bundle)
+    for budget, expect_packed, bundles, buffers in budgets:
+        policy = MinSR(
+            0.1, memory_budget_bytes=budget, gram_storage="sharded", solver="cg", tolerance=1e-12
+        )
+        result, actual_force = policy._direction_with_force(
+            model, estimate, chunk_size=2, parallel=parallel
+        )
+        assert packed == [True] * expect_packed, budget
+        assert payloads == [buffers] * bundles, budget
+        packed.clear()
+        payloads.clear()
+        torch.testing.assert_close(actual_force, force, atol=1e-11, rtol=1e-9)
+        torch.testing.assert_close(result.direction, direction, atol=1e-11, rtol=1e-9)
+        assert result.dual_residual is not None and result.dual_residual <= 1e-12
+        assert result.residual <= 1e-12
+        torch.testing.assert_close(estimate.samples.configurations, x[sl], atol=0, rtol=0)
 
 
 def test_root_gram_subgroup_failure(workers, monkeypatch):

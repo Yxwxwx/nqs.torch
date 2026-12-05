@@ -12,9 +12,108 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
-from ._gram import GramLayout
+from ._gram import GramLayout, _GramOverlap
 from ._qgt import diagonal_shift
 from .solver import SolveResult, positive_definite, relative_residual
+
+
+def _factor_bundle_limit(device):
+    # Keep the reference dispatch until the complete step is qualified on this device.
+    return 1
+
+
+def _factor_overlap_enabled(device):
+    return False
+
+
+def _exchange_factor(factor, counts, derivative_counts, parallel):
+    activations, delta, bias = factor
+    width = activations.shape[1]
+    with torch.profiler.record_function("vmc::factor_exchange"):
+        across = (
+            parallel.gather_vector(activations.flatten(), tuple(c * width for c in counts))
+            .view(sum(counts), width)
+            .to(torch.float64)
+            if width
+            else None
+        )
+        columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
+    return across, columns, bias
+
+
+@torch.no_grad()
+def _accumulate_factor_tile(update, product, activation, factors, first, last, components):
+    """Accumulate [stripe * components, samples * components] in interleaved order."""
+    stripe, samples = last - first, update.shape[1] // components
+    product = product[: stripe * components]
+    activation = activation[:stripe]
+    for i, (across, columns, bias) in enumerate(factors):
+        # The first product writes directly into the payload. Later products reuse scratch.
+        target = product if i else update
+        torch.mm(columns[first * components : last * components], columns.T, out=target)
+        if across is None or across.shape[1] == 0:
+            target.mul_(bias)
+        else:
+            torch.mm(across[first:last], across.T, out=activation)
+            activation.add_(bias)
+            target.view(stripe, components, samples, components).mul_(activation[:, None, :, None])
+        if i:
+            update.add_(target)
+    return update
+
+
+def _bundled_gram(
+    gram, layout, factors, packed, counts, derivative_counts, size, tile, components, *, overlap
+):
+    """Reduce fully accumulated stripes, retaining only the current factor bundle."""
+    n = sum(counts)
+    shape = (tile * components, n * components)
+
+    def workspace():
+        payloads = tuple(gram.new_empty(shape) for _ in range(2 if overlap else 1))
+        product = gram.new_empty(shape)
+        activation = gram.new_empty((tile, n))
+        pipeline = _GramOverlap(gram, layout.parallel) if overlap else None
+        return payloads, product, activation, pipeline
+
+    payloads, product, activation, pipeline = before_collective(workspace)
+    sequence = 0
+    try:
+        for start in range(0, len(factors), size):
+            batch = factors[start : start + size]
+            if packed is None:
+                bundle = [
+                    _exchange_factor(factor, counts, derivative_counts, layout.parallel)
+                    for factor in batch
+                ]
+            else:
+                bundle = [(*next(packed), bias) for _, _, bias in batch]
+            for owner, offset, first, last in layout.tiles(tile):
+                slot = sequence % len(payloads)
+                payload = payloads[slot][: (last - first) * components]
+
+                def produce(bundle=bundle):
+                    if pipeline is not None:
+                        pipeline.acquire(slot)
+                    return _accumulate_factor_tile(
+                        payload, product, activation, bundle, first, last, components
+                    )
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    update = before_collective(produce)
+                del produce
+                if pipeline is None:
+                    layout.add(gram, update, owner, offset * components)
+                else:
+                    assert owner is not None
+                    pipeline.submit(slot, gram, update, owner, offset * components)
+                sequence += 1
+            if pipeline is not None:
+                before_collective(pipeline.raise_pending)
+            del bundle
+    finally:
+        if pipeline is not None:
+            pipeline.drain()
 
 
 def _factor_project(blocks, vector):
@@ -170,6 +269,7 @@ def factored_minsr(
         )
         blocks = gram.view(local_n, components, n, components).permute(1, 3, 0, 2)
         packed = None
+        packed_bytes = 0
         sample_data = None
         if (
             parallel.size > 1
@@ -187,34 +287,67 @@ def factored_minsr(
                 local_rows.shape[1] + sum(i for i, _, _ in widths)
             )
             output_slots = (2 * longest * components + rows_per_rank) * sum(o for _, o, _ in widths)
-            packed_bytes = 8 * (input_slots + output_slots)
+            packing = 8 * (input_slots + output_slots)
             peak_gram = (
                 min_gram + 8 * tile * n * (1 + components**2)
                 if gram_layout.sharded
                 else 48 * rows**2
             )
-            if peak_gram + factor_work + packed_bytes <= budget:
+            if peak_gram + factor_work + packing <= budget:
                 sample_data, packed = _packed_factor_views(
                     factors, local_rows, counts, derivative_counts, parallel
                 )
+                packed_bytes = packing
         if packed is None:
             sample_data = parallel.gather_vector(
                 local_rows.flatten(), tuple(count * local_rows.shape[1] for count in counts)
             ).view(n, local_rows.shape[1])
-        for activations, delta, bias_count in factors:
+        bundle_size = 1
+        overlap = False
+        if gram_layout.sharded and (limit := _factor_bundle_limit(x.device)) > 1:
+            item = torch.float64.itemsize
+            # Baseline already budgets one factor and two tile products. Fusing adds
+            # an independent delta product while retaining the accumulated payload.
+            free = (
+                budget
+                - min_gram
+                - factor_work
+                - packed_bytes
+                - item * tile * n * (1 + 2 * components**2)
+            )
+            if free >= 0:
+                retained = item * (n * input_max + rows * (width + bool(extra)))
+                capacity = len(factors) if packed is not None else 1 + free // max(retained, 1)
+                bundle_size = min(limit, capacity, len(factors))
+                resident = 0 if packed is not None else (bundle_size - 1) * retained
+                overlap = (
+                    _factor_overlap_enabled(x.device)
+                    and x.device.type == "cuda"
+                    and dist.get_backend(parallel.group) == "nccl"
+                    and free - resident >= item * tile * n * components**2
+                )
+        if bundle_size > 1:
+            _bundled_gram(
+                gram,
+                gram_layout,
+                factors,
+                packed,
+                counts,
+                derivative_counts,
+                bundle_size,
+                tile,
+                components,
+                overlap=overlap,
+            )
+        for activations, delta, bias_count in factors if bundle_size == 1 else ():
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.
             if packed is not None:
                 across, columns = next(packed)
             else:
-                across = (
-                    parallel.gather_vector(activations.flatten(), tuple(c * width for c in counts))
-                    .view(n, width)
-                    .to(torch.float64)
-                    if width
-                    else None
+                across, columns, _ = _exchange_factor(
+                    (activations, delta, bias_count), counts, derivative_counts, parallel
                 )
-                columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
             if gram_layout.sharded:
                 for owner, offset, first, last in gram_layout.tiles(tile):
 

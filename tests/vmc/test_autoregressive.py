@@ -601,6 +601,20 @@ def test_prefix_neighbors_packed_cache_and_stale_sample_logs():
     )
     st.estimate(h, estimator=est, samples=st.sample())
     assert seen == [True, False, False]
+
+    samples = st._sample_for_estimate(est)
+    samples.configurations[:, 0].bitwise_xor_(1)
+    changed_rows = st.estimate(h, estimator=est, samples=samples)
+    assert not seen[-1]
+    torch.testing.assert_close(changed_rows.values, local_energy(h, m, samples.configurations))
+
+    samples = st._sample_for_estimate(est)
+    assert samples.log_psi is not None
+    samples.log_psi.add_(0.7j)
+    changed_logs = st.estimate(h, estimator=est, samples=samples)
+    assert not seen[-1]
+    torch.testing.assert_close(changed_logs.values, local_energy(h, m, samples.configurations))
+
     cache = AmplitudeCache(spin_space(195), 128)
     ids = torch.zeros((4, 195), dtype=torch.long)
     ids[1, 63] = 1

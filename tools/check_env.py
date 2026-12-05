@@ -45,22 +45,44 @@ def _require_volta_reference(settings, lock):
         raise RuntimeError("Volta qualification requires four SM70 GPUs on one node")
 
 
+def _gpu_ids(value: str) -> set[int]:
+    """Expand the global GPU IDs Slurm reports for a job or step."""
+    ids = set()
+    for field in filter(None, value.split(",")):
+        first, _, last = field.partition("-")
+        start = int(first)
+        ids.update(range(start, int(last or first) + 1))
+    return ids
+
+
 def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
     """Check the job step's GPU grant and visible devices, then report local ordinals."""
     if not os.environ.get("SLURM_JOB_ID"):
         raise RuntimeError("Run this check inside a Slurm GPU allocation.")
-    count_from_slurm = os.environ.get("SLURM_GPUS_ON_NODE", "")
+    job_gpus = _gpu_ids(os.environ.get("SLURM_JOB_GPUS", ""))
+    step_gpus = _gpu_ids(os.environ.get("SLURM_STEP_GPUS", ""))
+    allocation = os.environ.get("NQS_JOB_GPU_COUNT", "")
+    allocated = len(job_gpus) or (int(allocation) if allocation.isdecimal() else None)
+    step_count = os.environ.get("SLURM_GPUS_ON_NODE", "")
+    granted = len(step_gpus) or (int(step_count) if step_count.isdecimal() else None)
     visibility = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if count_from_slurm.isdecimal() and int(count_from_slurm) != expected:
-        raise RuntimeError(f"Requested {expected} workers; Slurm reports {count_from_slurm} GPUs.")
-    if not (count_from_slurm or visibility or os.environ.get("SLURM_STEP_GPUS")):
+    if not (granted or job_gpus or visibility):
         raise RuntimeError("No GPU allocation evidence in Slurm job-step environment.")
+    if job_gpus and not step_gpus.issubset(job_gpus):
+        raise RuntimeError("Slurm step GPUs must belong to the job allocation.")
     actual = torch.cuda.device_count()
-    if actual != expected or not torch.cuda.is_available():
+    allow_subset = os.environ.get("NQS_ALLOW_VISIBLE_SUBSET") == "1"
+    if (
+        actual < expected
+        or (actual != expected and not allow_subset)
+        or (granted is not None and granted != actual)
+        or (allocated is not None and allocated < actual)
+        or not torch.cuda.is_available()
+    ):
         raise RuntimeError(f"Expected {expected} visible CUDA GPUs, found {actual}.")
     devices = [torch.cuda.get_device_properties(i) for i in range(actual)]
-    if len({str(device.uuid) for device in devices}) != expected:
-        raise RuntimeError("Expected a distinct GPU UUID for every worker.")
+    if len({str(device.uuid) for device in devices}) != actual:
+        raise RuntimeError("Expected a distinct UUID for every visible GPU.")
     settings = {
         "job": os.environ["SLURM_JOB_ID"],
         "node": socket.gethostname(),
@@ -71,6 +93,10 @@ def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
         "nccl": nccl.version(),
         "triton": triton.__version__,
         "CUDA_VISIBLE_DEVICES": visibility,
+        "allocated_gpus": allocated,
+        "visible_gpus": actual,
+        "active_ranks": expected,
+        "step_gpu_ids": sorted(step_gpus),
         "devices": [
             {
                 "local_ordinal": i,
@@ -83,12 +109,14 @@ def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
         ],
     }
     if volta_reference:
+        if expected != 4 or (allocated is not None and allocated != 4):
+            raise RuntimeError("Volta qualification requires a four-GPU allocation and four ranks.")
         lock = Path(__file__).resolve().parents[1] / "uv.lock"
         _require_volta_reference(settings, tomllib.loads(lock.read_text()))
     print(json.dumps(settings), flush=True)
 
 
-def exercise(expected: int, run_tests: bool) -> None:
+def exercise(expected: int, run_tests: bool, *, fp64_only: bool = False) -> None:
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -99,11 +127,13 @@ def exercise(expected: int, run_tests: bool) -> None:
 
     # The tail deliberately straddles a tile. The expected answer comes from the CPU.
     block_size = 128
-    for dtype, start, increment in (
-        (torch.float32, 0, 1.0),
+    cases = (
         (torch.float64, 0, 2.0**-40),
         (torch.int64, 2**62, 1),
-    ):
+    )
+    if not fp64_only:
+        cases = ((torch.float32, 0, 1.0), *cases)
+    for dtype, start, increment in cases:
         x_cpu = torch.arange(257, dtype=dtype) + start
         x = x_cpu.to(device)
         result = torch.empty_like(x)
@@ -121,7 +151,10 @@ def exercise(expected: int, run_tests: bool) -> None:
         finally:
             dist.destroy_process_group()
     print(
-        f"PASS rank={rank} device={device} triton=ok nccl={'ok' if world > 1 else 'unused'}",
+        f"PASS rank={rank} device={device} "
+        f"uuid={torch.cuda.get_device_properties(device).uuid} "
+        f"cpus={sorted(os.sched_getaffinity(0))} fp64_only={fp64_only} "
+        f"triton=ok nccl={'ok' if world > 1 else 'unused'}",
         flush=True,
     )
     if run_tests:
@@ -152,14 +185,21 @@ def main() -> None:
     parser.add_argument(
         "--volta-reference", action="store_true", help="require the locked SM70 stack"
     )
+    parser.add_argument(
+        "--fp64-only",
+        action="store_true",
+        help="limit smoke arithmetic to FP64/complex128 and integers",
+    )
     args = parser.parse_args()
+    if args.fp64_only and args.pytest:
+        parser.error("--fp64-only is a smoke option; the GPU test suite includes other dtypes")
     expected = int(os.environ["NQS_EXPECTED_RANKS"])
     if args.visibility_only:
         check_visibility(expected, volta_reference=args.volta_reference)
     else:
         if args.volta_reference and int(os.environ.get("LOCAL_RANK", "0")) == 0:
             check_visibility(expected, volta_reference=True)
-        exercise(expected, args.pytest)
+        exercise(expected, args.pytest, fp64_only=args.fp64_only)
 
 
 if __name__ == "__main__":

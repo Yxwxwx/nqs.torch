@@ -73,8 +73,23 @@ def test_import_boundaries():
                 reason = "reference engines belong in the optional integration or reference process"
             elif target == "_pyscf" and layer != "_pyscf":
                 reason = "core cannot depend on its PySCF integration"
+            elif library in {"quimb", "symmray", "cotengra", "autoray"} and (
+                not deferred
+                or (layer != "_quimb" and relative.as_posix() != "models/tensor_network.py")
+            ):
+                reason = "tensor-network extras load lazily at the integration boundary"
             elif name.startswith("torch.utils.cpp_extension") and layer != "_native":
                 reason = "native build entry points belong in _native"
+            elif layer == "hilbert" and target in DOMAINS:
+                reason = "Hilbert spaces are independent of their algorithm consumers"
+            elif layer == "models" and target in {"hamiltonian", "driver"}:
+                reason = "wavefunctions are independent of Hamiltonians and VMC drivers"
+            elif layer == "gradient" and target in {"driver", "optimizer"}:
+                reason = "derivative computation does not select a training update"
+            elif layer in {"sampler", "estimator"} and target in {"driver", "optimizer"}:
+                reason = "sampling and estimation do not select or apply training updates"
+            elif layer == "optimizer" and target in {"driver", "hamiltonian", "models"}:
+                reason = "natural-gradient solvers consume numerical data and model capabilities"
             elif layer == "hamiltonian" and target in {
                 "models",
                 "sampler",
@@ -154,6 +169,10 @@ def test_native_layout_and_source_budget():
     )
     assert not misplaced, misplaced
     config = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    project = config["project"]
+    for extra, family in {"sm70": "legacy", "sm80": "modern", "sm89": "modern"}.items():
+        expected = f"nqs-torch-kernels-{family}=={project['version']}"
+        assert project["optional-dependencies"][extra] == [expected], f"{extra} must pin {expected}"
     entries = config["tool"]["setuptools"]["data-files"]
     packaged = {
         source: destination
@@ -170,6 +189,29 @@ def test_native_layout_and_source_budget():
     assert 5 * cpp <= cpp + python, f"native production source: {cpp}/{cpp + python} lines"
 
 
+def markdown_anchors(path):
+    """Index GitHub-style slugs for the headings used by the project guides."""
+    anchors = set()
+    fence = None
+    for line in path.read_text().splitlines():
+        stripped = line.lstrip()
+        marker = re.match(r"(`{3,}|~{3,})", stripped)
+        if marker:
+            start = marker[1]
+            if fence is None:
+                fence = start
+            elif start.startswith(fence) and not stripped[len(start) :].strip():
+                fence = None
+        elif fence is None and (heading := re.match(r"^ {0,3}#{1,6}[ \t]+(.+)", line)):
+            slug = re.sub(r"[^\w -]", "", heading[1].lower().rstrip(" #")).replace(" ", "-")
+            candidate, index = slug, 1
+            while candidate in anchors:
+                candidate = f"{slug}-{index}"
+                index += 1
+            anchors.add(candidate)
+    return anchors
+
+
 def test_public_documentation_targets():
     docs = ROOT / "docs"
     english = {path.name for path in docs.glob("*.md")}
@@ -178,15 +220,25 @@ def test_public_documentation_targets():
 
     failures = []
     project_url = "https://github.com/Yxwxwx/nqs.torch/blob/main/"
-    for doc in [ROOT / "README.md", *sorted(docs.rglob("*.md"))]:
+    readme = ROOT / "README.md"
+    for doc in [readme, *sorted(docs.rglob("*.md"))]:
         for destination in re.findall(r"\]\(([^)\s]+)\)", doc.read_text()):
             if destination.startswith(project_url):
                 base, destination = ROOT, destination.removeprefix(project_url)
             else:
                 base = doc.parent
+                link = urlsplit(destination)
+                if doc == readme and link.path and not link.scheme and not link.netloc:
+                    failures.append(f"README.md: PyPI requires an absolute URL for {destination}")
             url = urlsplit(destination)
-            if not url.scheme and not url.netloc and url.path:
-                target = base / unquote(url.path)
+            if not url.scheme and not url.netloc:
+                target = base / unquote(url.path) if url.path else doc
                 if not target.is_file():
                     failures.append(f"{doc.relative_to(ROOT)}: {destination}")
+                elif (
+                    url.fragment
+                    and target.suffix == ".md"
+                    and unquote(url.fragment) not in markdown_anchors(target)
+                ):
+                    failures.append(f"{doc.relative_to(ROOT)}: missing heading in {destination}")
     assert not failures, "\n".join(failures)

@@ -1,6 +1,7 @@
 """Linear solvers with explicit true residual checks."""
 
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 
@@ -19,7 +20,7 @@ class SolveResult:
 
 def relative_residual(apply, x, rhs):
     norm = rhs.norm()
-    return ((apply(x) - rhs).norm() / norm).item() if norm else 0.0
+    return ((apply(x) - rhs).norm() / torch.where(norm == 0, 1, norm)).item()
 
 
 def positive_definite(matrix, rhs):
@@ -31,7 +32,14 @@ def positive_definite(matrix, rhs):
 
 
 def conjugate_gradient(
-    apply, rhs, *, tolerance=1e-6, max_steps=100, precondition=None, accept_residual=None
+    apply,
+    rhs,
+    *,
+    tolerance=1e-6,
+    max_steps=100,
+    precondition=None,
+    accept_residual=None,
+    reuse_workspace=False,
 ):
     """Solve a real SPD operator using linear storage in the parameter count."""
     if not 0 < tolerance < 1 or max_steps < 1:
@@ -44,15 +52,22 @@ def conjugate_gradient(
     norm = square.sqrt()
     limit = square * tolerance**2
     search = residual.clone() if precondition is None else precondition(residual)
+    if reuse_workspace and precondition is not None:
+        search = search.clone()
     product = square if precondition is None else residual.dot(search)
     for i in range(1, max_steps + 1):
         value = apply(search)
         curvature = search.dot(value)
-        if not torch.isfinite(curvature) or curvature <= 0:
+        curvature_value = curvature.item()
+        if not isfinite(curvature_value) or curvature_value <= 0:
             raise NumericalSolverError("QGT is non-finite or not positive definite")
         step = product / curvature
-        x.add_(step * search)
-        residual.sub_(step * value)
+        if reuse_workspace:
+            x.addcmul_(search, step)
+            residual.addcmul_(value, -step)
+        else:
+            x.add_(step * search)
+            residual.sub_(step * value)
         updated = residual.dot(residual)
         if updated <= limit:
             actual = rhs - apply(x)
@@ -63,11 +78,16 @@ def conjugate_gradient(
             else:
                 residual = actual
                 search = residual.clone() if precondition is None else precondition(residual)
+                if reuse_workspace and precondition is not None:
+                    search = search.clone()
                 product = residual.dot(search)
                 continue
         preconditioned = residual if precondition is None else precondition(residual)
         next_product = updated if precondition is None else residual.dot(preconditioned)
-        search = preconditioned + (next_product / product) * search
+        if reuse_workspace:
+            search.mul_(next_product / product).add_(preconditioned)
+        else:
+            search = preconditioned + (next_product / product) * search
         product = next_product
     actual = rhs - apply(x)
     true = (actual.norm() / norm).item()

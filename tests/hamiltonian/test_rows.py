@@ -178,10 +178,19 @@ def test_heterogeneous_spin_boson():
     )
     b = d.expr_builder().add_term("EF", [1, 1], 0.7)
     b.add_term("NE", [0, 1], 0.25).add_term("NF", [0, 1], 0.25)
-    h = d.get_hamiltonian(b.finalize(fermionic_ops=""))
+    expr = b.finalize(fermionic_ops="")
     expected = np.diag([0, 0.7, 1.4]) + (e + e.T) / 4
+    e.fill(0)
+    b.add_const(1.0)
+    h = d.get_hamiltonian(expr)
+    d.initialize_system(1)
     np.testing.assert_allclose(h.to_scipy_csr().toarray(), expected, atol=1e-12)
     np.testing.assert_allclose(h.as_linear_operator().matmat(np.eye(3)), expected, atol=1e-12)
+    x = torch.tensor([[1, 0], [1, 2]])
+    retained = h.connections(x[:1])
+    h.connections(x[1:])
+    for current, oracle in zip(retained, h.reference_connections(x[:1]), strict=True):
+        torch.testing.assert_close(current, oracle)
 
 
 def test_batch_tensor_and_odd_subscripts():

@@ -40,7 +40,8 @@ class SampleParallel:
     def max_(self, value):
         """Reduce a real diagnostics tensor to the maximum across ranks."""
         if self.group is not None:
-            dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self.group)
+            with torch.profiler.record_function("vmc::communication_max"):
+                dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self.group)
         return value
 
     def broadcast_object(self, value):

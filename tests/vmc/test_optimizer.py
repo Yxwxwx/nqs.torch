@@ -18,6 +18,17 @@ from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
 
 def test_dense_solvers_against_complex_numpy_covariance():
+    from nqs_torch.optimizer.solver import relative_residual
+
+    x = torch.ones(3, dtype=torch.float64)
+    assert relative_residual(lambda v: v, x, torch.zeros_like(x)) == x.norm().item()
+    # The nonzero dual RHS is orthogonal to the Jacobian, so the primal force is zero.
+    jacobian = torch.tensor([[1.0], [-1.0], [1.0], [-1.0]], dtype=torch.float64)
+    weight = torch.full((4,), 0.25, dtype=torch.float64)
+    energy = torch.tensor([0.5, 0.5, -0.5, -0.5], dtype=torch.float64)
+    zero_force = MinSR(0.05, solver="cg", tolerance=1e-12).solve(QGT(jacobian, weight), energy)
+    torch.testing.assert_close(zero_force.direction, torch.zeros(1, dtype=torch.float64))
+    assert zero_force.dual_residual is not None and zero_force.dual_residual <= 1e-12
     rng = np.random.default_rng(861)
     derivatives = rng.normal(size=(9, 7)) + 1j * rng.normal(size=(9, 7))
     weights = rng.uniform(size=9)
@@ -191,14 +202,17 @@ def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, 
 def test_cuda_minsr_tiles_factor_products_under_a_tight_workspace():
     for complex_phase, budget_mib in ((False, 23), (True, 75)):
         _check_tiled_factor_minsr("cuda", complex_phase, budget_mib)
+    _check_tiled_factor_minsr("cuda", False, 16, rows=479, hidden=9, seed=5260)
 
 
-def _check_tiled_factor_minsr(device, complex_phase, budget_mib):
-    torch.manual_seed(4388)
+def _check_tiled_factor_minsr(device, complex_phase, budget_mib, *, rows=687, hidden=4, seed=4388):
+    torch.manual_seed(seed)
     empty, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
     space = Space([(empty, occupied)] * 12, sector={0: 4})
-    x = space.index.unrank(torch.arange(495)).repeat((2, 1))[:687].to(device)
-    model = NNBF(space, hidden_sizes=(4,), complex_phase=complex_phase, n_determinants=2).to(device)
+    x = space.index.unrank(torch.arange(495)).repeat((2, 1))[:rows].to(device)
+    model = NNBF(space, hidden_sizes=(hidden,), complex_phase=complex_phase, n_determinants=2).to(
+        device
+    )
     weights = torch.linspace(0.6, 2.1, len(x), dtype=torch.float64, device=device)
     weights /= weights.sum().item()
     values = torch.linspace(-0.6, 0.8, len(x), dtype=torch.float64, device=device)
@@ -210,8 +224,17 @@ def _check_tiled_factor_minsr(device, complex_phase, budget_mib):
     dense_result = MinSR(0.06)._direction_with_force(model, estimate, **options)
     assert dense_result is not None
     dense, dense_force = dense_result
-    limited = MinSR(0.06, memory_budget_bytes=budget_mib << 20)
+    budget = budget_mib << 20
+    if device == "cuda":
+        torch.cuda.synchronize()
+        resident = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+    limited = MinSR(0.06, memory_budget_bytes=budget)
     tiled_result = limited._direction_with_force(model, estimate, **options)
+    if device == "cuda":
+        torch.cuda.synchronize()
+        workspace = torch.cuda.max_memory_allocated() - resident
+        assert workspace <= budget, f"{workspace} workspace bytes exceed the {budget}-byte cap"
     assert tiled_result is not None
     tiled, tiled_force = tiled_result
     torch.testing.assert_close(tiled_force, dense_force, atol=2e-11, rtol=2e-10)

@@ -49,10 +49,18 @@ preconditioner = MinSR(
 )
 ```
 
-精确因子路径与稠密导数路径均可直接在各 rank 上就地组装所属的 Gram 行分片；CG 迭代期间 Gram 矩阵始终保持分片，rank 间仅通信 $O(N_s)$ 长度的向量，无需复制完整 $N_s \times N_s$ 矩阵。诊断信息同时给出 `solver_residual`（参数空间原始残差）与 `solver_dual_residual`（加 shift 后的样本空间残差），两者均基于求得的更新方向独立重算。
+精确因子路径与稠密导数路径均可直接在各 rank 上组装所属的 Gram 行分片。CG 迭代期间，Gram 矩阵保持分片，rank 间交换 $O(N_s)$ 长度的向量。Gram 的维数取决于各 rank 合并重复组态后剩余的导数行。实参数的复数 log wavefunction 将每个保留组态展开成实部和虚部两行，因此 Gram 维数可能不同于 `MCState(n_samples=...)` 中的全局原始抽样次数。诊断信息给出参数空间的 `solver_residual` 和加 shift 后样本空间的 `solver_dual_residual`，分别用对应线性系统重新计算。
 
 当前版本中，行分片 Gram 仅配合 CG 使用。将 `gram_storage` 与 `solver` 均设为 `"auto"` 时，预算充足会优先选用复制 Gram 的 Cholesky 分解，预算紧张时则可自动切换为分片 CG；显式指定存储或求解器会将规划限制在指定方案内。
 
+比较分片 CG 和复制式 Cholesky 时，使用相同的全局样本数和精度。分片降低每 rank 的 Gram 存储，但每次 CG 迭代需要交换向量。两种方案均满足预算时，可以用预热后的完整 step 时间选择。
+
+在使用 NCCL 的 NVIDIA SM70 和 SM89 上，FP64 分片 CG 会在一次求解中自动复用矩阵向量乘法和带 padding 的 gather 缓冲区。
+
 ---
 
-示例：[单文件显存预算 VMC 示例](../../examples/memory_budget_vmc.py)
+在 CPU 上运行[单文件显存预算 VMC 示例](../../examples/memory_budget_vmc.py)可用 `python examples/memory_budget_vmc.py`。在已分配两张 GPU 的 Slurm 作业中可用 `bash tools/run.sbatch 2 examples/memory_budget_vmc.py --device cuda`。
+
+启动脚本的第一个参数指定活跃 rank 数。优先让 Slurm job step 只暴露对应数量的已分配 GPU。若一个四卡 allocation 始终暴露四张卡，`NQS_ALLOW_VISIBLE_SUBSET=1 bash tools/run.sbatch 3 examples/memory_budget_vmc.py --device cuda` 可使用其中三张。启动脚本会分别报告已分配 GPU 数、可见 GPU 数和活跃 rank 数。
+
+在已分配的四卡 V100 作业内，用 `bash tools/run.sbatch 4 tools/check_env.py --volta-reference --fp64-only` 检查锁定环境和 FP64、复数及整数运算。

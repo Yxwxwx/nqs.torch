@@ -9,13 +9,13 @@ set -euo pipefail
 # Run from the repository root via sbatch or as the single task of an srun step.
 # Example payload: 4 tools/check_env.py --pytest
 usage() {
-    echo "usage: bash tools/run.sbatch {1|2|4} {script.py|-m module} [args...] (inside Slurm)" >&2
+    echo "usage: bash tools/run.sbatch {1|2|3|4} {script.py|-m module} [args...] (inside Slurm)" >&2
     exit 2
 }
 [[ $# -ge 2 ]] || usage
 ranks=$1
 shift
-[[ $ranks == 1 || $ranks == 2 || $ranks == 4 ]] || usage
+[[ $ranks =~ ^[1-4]$ ]] || usage
 if [[ $1 == -m ]]; then
     [[ $# -ge 2 && -n $2 ]] || usage
 fi
@@ -34,9 +34,17 @@ if [[ ! $cpus =~ ^[1-9][0-9]*$ ]] || (( cpus < ranks )); then
     echo "The Slurm allocation must provide at least one CPU per GPU worker." >&2
     exit 1
 fi
-export OMP_NUM_THREADS=$(( cpus / ranks ))
+threads=${NQS_THREADS_PER_WORKER:-$(( cpus / ranks ))}
+if [[ ! $threads =~ ^[1-9][0-9]*$ ]] || (( threads > cpus / ranks )); then
+    echo "NQS_THREADS_PER_WORKER must fit the CPU allocation divided among workers." >&2
+    exit 1
+fi
+export OMP_NUM_THREADS=$threads
 export MKL_NUM_THREADS=$OMP_NUM_THREADS OPENBLAS_NUM_THREADS=$OMP_NUM_THREADS
 export NQS_EXPECTED_RANKS=$ranks PYTHONUNBUFFERED=1
+if [[ ${SLURM_STEP_ID:-batch} == batch ]]; then
+    export NQS_JOB_GPU_COUNT="${SLURM_GPUS_ON_NODE:-}"
+fi
 
 source_rev=unrecorded
 source_state=unknown

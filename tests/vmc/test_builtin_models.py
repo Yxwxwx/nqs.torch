@@ -93,7 +93,10 @@ def test_slater_and_multislater_against_independent_determinants():
             for row in x.tolist()
         ]
         det = np.stack([np.linalg.det(orbitals[:, rows, :]) for rows in occupied])
-        for model, expected in ((single, det[:, 0]), (one, det[:, 0]), (double, det @ weights)):
+        expected_sum = det @ weights
+        orbitals.fill(0)
+        weights.fill(0)
+        for model, expected in ((single, det[:, 0]), (one, det[:, 0]), (double, expected_sum)):
             assert all(not p.is_complex() for p in model.parameters())
             assert model(x[:0]).shape == (0,)
             np.testing.assert_allclose(model(x).detach().exp(), expected, rtol=1e-12, atol=1e-12)

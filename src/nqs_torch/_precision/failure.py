@@ -50,7 +50,8 @@ def before_collective[**P, T](operation: Callable[P, T], *args: P.args, **kwargs
         return operation(*args, **kwargs)
     parallel, flag = context
     result, error, code = _call_local(operation, args, kwargs)
-    status = int(parallel.max_(flag.fill_(code)).item())
+    with torch.profiler.record_function("vmc::status_rendezvous"):
+        status = int(parallel.max_(flag.fill_(code)).item())
     _raise_collective_failure(operation, error, status)
     return cast(T, result)
 

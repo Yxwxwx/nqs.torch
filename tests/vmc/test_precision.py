@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch._precision import runtime
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
@@ -73,7 +74,7 @@ class Contextual(External):
         return values if enabled else 2 * values
 
 
-def test_policy_rules_fallback_and_serialization():
+def test_policy_rules_fallback_and_serialization(monkeypatch):
     model = External()
     x = torch.tensor([[0, 1, 0]])
     policy = fp32_policy().with_module("layers.4", forward_dtype="reference")
@@ -93,6 +94,23 @@ def test_policy_rules_fallback_and_serialization():
         torch.testing.assert_close(model(x), evaluate(model, x), atol=0, rtol=0)
     with pytest.raises(ValueError, match="certified Slater projection is unavailable"):
         evaluate(model, x, precision=PrecisionPolicy.certified_projection(on_unsupported="error"))
+
+    monkeypatch.setattr(runtime, "use_certified_projection_runtime", lambda device: True)
+    groups = ("U1Fermi",)
+    basis = [(Q(0, groups=groups), Q(1, groups=groups))] * 100
+    for order, dtype, eligible in (
+        (48, torch.float64, True),
+        (47, torch.float64, False),
+        (65, torch.float64, False),
+        (48, torch.float32, False),
+    ):
+        space = Space(basis, sector={0: order})
+        nnbf = NNBF(space, hidden_sizes=(128,), dtype=dtype)
+        with precision_scope(nnbf, certified) as report:
+            if eligible:
+                assert report["effective"]["backflow"] == ["certified_projection", "reference"]
+            else:
+                assert report["effective"] == {} and report["fallback"]
 
 
 def test_external_network_master_identity_and_functional_replay():
