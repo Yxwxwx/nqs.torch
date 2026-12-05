@@ -38,7 +38,7 @@ class FullSumState:
         self.execution = execution
         self.parallel = parallel
         self._automatic_chunk = chunk_size is None
-        self.chunk_size = 256 if self._automatic_chunk else index(chunk_size)
+        self.chunk_size = 256 if chunk_size is None else index(chunk_size)
         self.memory_budget_bytes = index(memory_budget_bytes)
         if self.chunk_size < 1:
             raise ValueError("chunk_size must be positive")
@@ -105,7 +105,7 @@ class FullSumState:
 
     def _matrix(self, H, device):
         other = getattr(H, "space", self.space)
-        if (other.charges, other.axes, other.target) != (
+        if other is None or (other.charges, other.axes, other.target) != (
             self.space.charges,
             self.space.axes,
             self.space.target,
@@ -212,6 +212,7 @@ class FullSumState:
             H, *self._amplitudes(x, logs, scale)
         )
         cotangent = (2 / norm) * (applied - energy.real * amplitude) * amplitude.conj()
+        assert adjoint is not None
         gradient = self.parallel.sum_(adjoint(cotangent))
         return energy, unflatten(gradient, trainable_parameters(self.model))
 

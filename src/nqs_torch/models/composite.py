@@ -1,5 +1,7 @@
 """Compose ordinary log wavefunctions while preserving derivatives at genuine nodes."""
 
+from typing import cast
+
 import torch
 from torch import nn
 
@@ -33,7 +35,8 @@ class ProductWavefunction(nn.Module):
 
     @staticmethod
     def _combine(values):
-        logs = sum(values)
+        # Each product has at least one tensor-valued factor.
+        logs = cast(torch.Tensor, sum(values))
         if logs.is_complex():
             return torch.complex(logs.real, torch.where(logs.real.isneginf(), 0.0, logs.imag))
         return logs

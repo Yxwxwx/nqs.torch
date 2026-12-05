@@ -42,7 +42,7 @@ Fixed-electron RHF, UHF, GHF, and DHF Hamiltonians support molecular direct prop
 - **Windowed deduplication.** Packed events stream in bounded memory windows; shared target configurations within each window are evaluated by `model` only once, while each event retains its own matrix element, probability, and parent row index for the final reduction.
 - **Batching and caching.** `chunk_size` caps the batch size passed to each model forward call. Setting `amplitude_cache_bytes > 0` optionally caches exact configuration amplitudes across windows within a single `local_energy` call; pass `cache_info={}` to inspect hit counts and forward evaluations. Static Hamiltonian tables persist across calls, whereas cached amplitudes are scoped strictly to the current call.
 
-For multi-GPU runs, shard center configurations across ranks and pass a rank-specific `torch.Generator`. The [VMC driver](vmc.md) manages this partitioning and the subsequent weighted reductions automatically.
+For multi-GPU runs, shard center configurations across ranks and pass a rank-specific `torch.Generator`. The [VMC driver](vmc.md) manages this partitioning and the subsequent weighted reductions automatically. For memory-constrained evaluations, pass a [`MemoryPolicy`](memory.md) to bound row windows and forward chunks independently.
 
 ## Plugging in a custom row provider
 
@@ -53,5 +53,3 @@ Provide a `prepare_rows(*, device, execution)` method, or register an adapter wi
 The evaluator can return `Connections` or `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`. Packed rows use one signed `int32` or `int64` word per configuration or target. The first site occupies the lowest bits, with one or two bits per site. Keep all tensors on the input device, and use CSR offsets from zero through the total number of off-diagonal coefficients. The estimator handles decoding, wavefunction evaluation, and reduction. [Runnable packed-row adapter](../examples/custom_hamiltonian_rows.py).
 
 For `direct`, implement `prepare_connections(*, threshold, device)` with `deterministic(x)` and `draw(x, *, n_draws, generator)`. `draw` returns `ConnectionEvents` with the actual bra coefficient and the unconditional log probability of each attempt, including null attempts in the probability law.
-
-For memory-constrained evaluations, see [memory budgets](memory.md) for bounded row windows and independent forward limits.

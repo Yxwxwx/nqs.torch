@@ -11,7 +11,7 @@ from ._mps import site_matrices
 
 class MPSSession:
     def __init__(self, model, device, cache, budget):
-        from quimb.tensor.decomp import qr_stabilized
+        from quimb.tensor.decomp import qr_stabilized  # pyright: ignore[reportMissingImports]
 
         if cache not in ("none", "auto"):
             raise ValueError("OBC MPS supports cache='auto' or 'none'")
@@ -48,7 +48,7 @@ class MPSSession:
         self.fixed_bytes = fixed
         self.peak_bytes = fixed + scratch
         self.materialized_bytes = 0
-        self.tables = constraint.tables(device)
+        self.tables: tuple[torch.Tensor, ...] = constraint.tables(device)
         self.blocks = []
         self.matrices = []
         for a in site_matrices(model._arrays(), model._mps_axes):
@@ -77,7 +77,7 @@ class MPSSession:
             )
             # L L† equals the exact suffix Gram matrix. quimb performs untruncated
             # batched LQ; forming L keeps subsequent conditional weights nonnegative.
-            left = qr_stabilized(joined, absorb="lfactor", stabilized=False)[0]
+            left = qr_stabilized(joined, absorb="lfactor", stabilized=False)[0]  # pyright: ignore[reportArgumentType]
             suffix, extra = rescale(left)
             suffix_scale = shift + extra
         self.blocks.reverse()

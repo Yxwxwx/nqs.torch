@@ -38,9 +38,11 @@ def test_rbm_and_jastrow_formulas_and_encodings():
             for p in (*rbm.parameters(), *jastrow.parameters()):
                 p.normal_(std=0.2)
             field = v @ rbm.hidden.weight.numpy().T
+            assert rbm.visible_bias is not None
             want_rbm = np.log(2 * np.cosh(field)).sum(1) + v @ rbm.visible_bias.numpy()
             pairs = np.triu_indices(v.shape[1], k=1)
             want_j = (v[:, pairs[0]] * v[:, pairs[1]]) @ jastrow.couplings.numpy()
+            assert jastrow.visible_bias is not None
             want_j += v @ jastrow.visible_bias.numpy()
         for model, expected in ((rbm, want_rbm), (jastrow, want_j)):
             np.testing.assert_allclose(model(x).detach(), expected, atol=2e-14)
@@ -113,7 +115,8 @@ def test_single_complex_slater_log_differential(device):
     x = torch.ones(1, 3, dtype=torch.int64, device=device)
     params = dict(model.named_parameters())
     delta = {k: torch.ones_like(p) for k, p in params.items()}
-    value, tangent = jvp(lambda p: functional_call(model, p, (x,)), (params,), (delta,))
+    result = jvp(lambda p: functional_call(model, p, (x,)), (params,), (delta,))
+    value, tangent = result[0], result[1]
     expected = ((1 + 1j) / diagonal).sum()
     torch.testing.assert_close(tangent[0], expected, rtol=1e-12, atol=1e-12)
     target = torch.full_like(value, 0.4 - 0.7j)
@@ -132,26 +135,32 @@ def test_builtin_neighbor_values_with_wide_changes_and_slater_nodes():
     torch.manual_seed(91)
     jastrow = Jastrow(space, encoding="occupation", use_visible_bias=True)
     jastrow.couplings.normal_(std=0.1)
+    assert jastrow.visible_bias is not None
     jastrow.visible_bias.normal_(std=0.1)
     orbitals = torch.randn((8, 4), dtype=torch.complex128)
     slater = Slater(space, orbitals=orbitals, complex_orbitals=True)
     assert jastrow.prepare_neighbors(x, n_neighbors=len(y)) is None
     # The Jastrow evaluator can be used in chunks of a larger connection batch.
     for model, n_neighbors in ((jastrow, 4096), (slater, len(y))):
-        logs, evaluate = model.prepare_neighbors(x, n_neighbors=n_neighbors)
+        logs_result = model.prepare_neighbors(x, n_neighbors=n_neighbors)
+        assert logs_result is not None
+        logs, evaluate = logs_result
         torch.testing.assert_close(logs.exp(), model(x).exp(), rtol=1e-12, atol=1e-12)
         torch.testing.assert_close(
             evaluate(parent, y).exp(), model(y).exp(), rtol=1e-12, atol=1e-12
         )
-    with jastrow.register_forward_hook(lambda _m, _x, result: result + 0.1):
+    with jastrow.register_forward_hook(lambda _m, _x, result: result + 0.1):  # pyright: ignore[reportOperatorIssue]
         assert jastrow.prepare_neighbors(x, n_neighbors=4096) is None
 
     # A center with an identity block has one-electron neighbors at exact nodes.
     center = configurations[(configurations == torch.tensor([3, 3, 0, 0])).all(1)]
     slater.orbitals[:4] = torch.eye(4, dtype=torch.float64)
     slater.orbitals[4:].zero_()
+    assert slater.orbitals_imag is not None
     slater.orbitals_imag.zero_()
-    _, evaluate = slater.prepare_neighbors(center, n_neighbors=len(configurations))
+    evaluate_result = slater.prepare_neighbors(center, n_neighbors=len(configurations))
+    assert evaluate_result is not None
+    _, evaluate = evaluate_result
     logpsi = evaluate(torch.zeros(len(configurations), dtype=torch.int64), configurations)
     torch.testing.assert_close(logpsi, slater(configurations))
 
@@ -187,7 +196,7 @@ def test_singular_complex_term_and_zero_coefficient_under_transforms():
         return torch.view_as_real(functional_call(model, parameters, (row[None],))[0])
 
     want = torch.tensor([-11.0, 6.0], dtype=torch.float64)
-    _, deriv = jvp(lambda p: call(p, x[0]), (params,), (direction,))
+    deriv = jvp(lambda p: call(p, x[0]), (params,), (direction,))[1]
     torch.testing.assert_close(deriv, want)
     jacobian = vmap(jacrev(call), in_dims=(None, 0))(params, x.repeat(2, 1))
     torch.testing.assert_close(

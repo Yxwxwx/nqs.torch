@@ -34,11 +34,15 @@ def _coefficients(mf, shape, *, complex_ok=False):
 
 
 def _active_counts(total, ncore, ncas):
-    if not isinstance(ncore, Integral) or isinstance(ncore, bool) or not 0 <= ncore < total:
+    if not isinstance(ncore, Integral) or isinstance(ncore, bool) or not 0 <= int(ncore) < total:
         raise ValueError("ncore must leave at least one active orbital")
     if ncas is None:
-        ncas = total - ncore
-    if not isinstance(ncas, Integral) or isinstance(ncas, bool) or not 1 <= ncas <= total - ncore:
+        ncas = total - int(ncore)
+    if (
+        not isinstance(ncas, Integral)
+        or isinstance(ncas, bool)
+        or not 1 <= int(ncas) <= total - int(ncore)
+    ):
         raise ValueError("ncas must fit after the frozen core")
     return int(ncore), int(ncas)
 

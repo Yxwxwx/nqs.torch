@@ -18,6 +18,7 @@ def _gather(orbitals, rows):
     return orbitals[:, rows, :].transpose(0, 1)
 
 
+# PyTorch supplies one tangent or gradient per actual forward argument at runtime.
 class _TiledSum(torch.autograd.Function):
     """Save the orbital tables and row indices; reconstruct tiles for first derivatives."""
 
@@ -42,7 +43,7 @@ class _TiledSum(torch.autograd.Function):
         ctx.chunk = chunk
 
     @staticmethod
-    def backward(ctx, grad, _grad_peak):
+    def backward(ctx, grad, _grad_peak):  # pyright: ignore[reportIncompatibleMethodOverride]
         orbitals, weights, rows, scale = ctx.saved_tensors
         d_orbitals, d_weights = [], []
         for group, coeff in zip(orbitals.split(ctx.chunk), weights.split(ctx.chunk), strict=True):
@@ -70,7 +71,7 @@ class _TiledSum(torch.autograd.Function):
         )
 
     @staticmethod
-    def jvp(ctx, d_orbitals, d_weights, *_):
+    def jvp(ctx, d_orbitals, d_weights, *_):  # pyright: ignore[reportIncompatibleMethodOverride]
         orbitals, weights, rows, scale = ctx.saved_tensors
         total = weights.new_zeros(len(rows))
         for group, coeff, d_group, d_coeff in zip(

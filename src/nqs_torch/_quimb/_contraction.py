@@ -1,6 +1,7 @@
 """Batch physical selections using the exact binary contractions planned by cotengra."""
 
 from math import prod
+from typing import cast
 
 import torch
 
@@ -21,8 +22,8 @@ def polar(value, scale):
 
 class DenseContraction:
     def __init__(self, tensors, site_inds, optimize, element_bytes):
-        import cotengra as ctg
-        from cotengra.contract import extract_contractions
+        import cotengra as ctg  # pyright: ignore[reportMissingImports]
+        from cotengra.contract import extract_contractions  # pyright: ignore[reportMissingImports]
 
         sites = {ind: i for i, ind in enumerate(site_inds)}
         inputs, shapes, selections = [], [], []
@@ -33,7 +34,10 @@ class DenseContraction:
             shapes.append(tuple(tensor.shape[i] for i in bonds))
             selections.append((physical + bonds, tuple(sites[tensor.inds[i]] for i in physical)))
         self.selections = tuple(selections)
-        tree = ctg.array_contract_tree(inputs, (), shapes=shapes, optimize=optimize)
+        tree = cast(
+            ctg.ContractionTree,
+            ctg.array_contract_tree(inputs, (), shapes=shapes, optimize=optimize),
+        )
         if tree.sliced_inds:
             raise ValueError("sliced contraction plans need a separate workspace policy")
         self.steps = []

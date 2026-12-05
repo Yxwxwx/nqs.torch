@@ -121,8 +121,10 @@ def test_molecular_direct_preserves_bra_coefficients_and_phase(family, monkeypat
     torch.testing.assert_close(diagonal, exact.diagonal.real, atol=1e-12, rtol=0)
     expected = dict(zip(map(tuple, exact.states.tolist()), exact.values.tolist(), strict=True))
     assert len(strong.values) == sum(abs(value) >= 0.075 for value in expected.values())
+    assert weak is not None and weak.log_probability is not None
     assert len(weak.values) and (weak.log_probability < 0).all()
     for event in (strong, weak):
+        assert event is not None
         reference = event.values.new_tensor([expected[tuple(y)] for y in event.states.tolist()])
         torch.testing.assert_close(event.values, reference, atol=1e-12, rtol=0)
     ref = local_energy(hamiltonian, model, x, execution="torch")[0]
@@ -207,7 +209,12 @@ def test_ghf_real_spinor_integrals():
         assert h.connections(occupations).diagonal.item() == pytest.approx(mf.e_tot, abs=1e-10)
         if symmetry == 1:
             e, _ = fci_dhf_slow.kernel(
-                h1.astype(complex), g2.astype(complex), n, ne, ecore=c, verbose=0
+                h1.astype(complex),
+                g2.astype(complex),
+                n,
+                ne,
+                ecore=c,  # pyright: ignore[reportArgumentType]
+                verbose=0,
             )
             assert h.diagonalize().eigenvalues.item() == pytest.approx(e, abs=1e-9)
             assert len(pg) == n
@@ -236,7 +243,8 @@ def test_dhf_no_pair_gaunt_breit_against_pyscf_jk_and_fci():
         np.testing.assert_allclose(
             h.connections(torch.tensor([[1, 1, 0, 0]])).diagonal.item(), mf.e_tot, atol=1e-10
         )
-        ref, _ = fci_dhf_slow.kernel(h1, g, n, ne, ecore=c, verbose=0)
+        # PySCF uses an integer default for the floating-point energy offset.
+        ref, _ = fci_dhf_slow.kernel(h1, g, n, ne, ecore=c, verbose=0)  # pyright: ignore[reportArgumentType]
         assert h.diagonalize().eigenvalues.item() == pytest.approx(ref, abs=1e-9)
         matrices.append(g)
     assert np.max(abs(matrices[1] - matrices[2])) > 1e-7
@@ -360,7 +368,7 @@ def test_packed_spinor_connections_across_word_boundary():
 
         return logs, evaluate
 
-    model.prepare_neighbors = prepare_neighbors
+    setattr(model, "prepare_neighbors", prepare_neighbors)
     for mode in ("exact", "semistochastic", "direct"):
         got = local_energy(
             hamiltonian, model, x, method=mode, threshold=0.1, n_draws=12, chunk_size=2

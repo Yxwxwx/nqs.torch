@@ -53,7 +53,7 @@ class ImportEdges(ast.NodeVisitor):
             (node.lineno, f"{module}.{alias.name}", self.deferred) for alias in node.names
         )
 
-    def visit_FunctionDef(self, node):
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         previous, self.deferred = self.deferred, True
         self.generic_visit(node)
         self.deferred = previous

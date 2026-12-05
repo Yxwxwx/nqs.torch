@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
+from typing import Callable
 
 import numpy as np
 import torch
@@ -64,10 +65,11 @@ class _ArpackOperator(LinearOperator):
         super().__init__(dtype, (dimension, dimension))
         self._apply = apply
 
-    def _matvec(self, v):
-        return self._apply(v)
+    def _matvec(self, x):
+        return self._apply(x)
 
-    matvec = _matvec
+    def matvec(self, x):
+        return self._apply(x)
 
 
 def _arpack(apply, d, k, dtype, tol, maxiter, seed, ncv):
@@ -85,10 +87,17 @@ def _arpack(apply, d, k, dtype, tol, maxiter, seed, ncv):
         v0 = rng.normal(size=d)
         if dtype.kind == "c":
             v0 = v0 + 1j * rng.normal(size=d)
+        # SciPy's runtime accepts a float tolerance.
         options = dict(k=nroots, which="SA", tol=tol * 0.05, maxiter=maxiter, v0=v0, ncv=ncv)
+
+        def run(op):
+            result = eigsh(op, **options)  # pyright: ignore[reportArgumentType]
+            assert isinstance(result, tuple)
+            return result
+
         op = _ArpackOperator(d, dtype, matvec)
         try:
-            return eigsh(op, **options)
+            return run(op)
         except ArpackError as error:
             if "ARPACK error -9:" not in str(error):
                 raise
@@ -96,7 +105,7 @@ def _arpack(apply, d, k, dtype, tol, maxiter, seed, ncv):
             # whose zero is only exposed after different symbolic terms cancel.
             shifted = _ArpackOperator(d, dtype, lambda x: matvec(x) + x)
             try:
-                e, u = eigsh(shifted, **options)
+                e, u = run(shifted)
             except ArpackNoConvergence as partial:
                 partial.eigenvalues -= 1
                 raise
@@ -306,12 +315,14 @@ def diagonalize(
         if shard is not None:
             u = u[shard.rows]
 
-        def apply(v):
+        def apply_scalar(v):
             return diagonal[:, None] * v
 
+        apply: Callable = apply_scalar
         solver, hermiticity = "analytic D=1", "scalar check"
         representation, reason = "analytic", "one-dimensional sector"
     else:
+        dense = None
         if has_csr:
             if shard is None:
                 matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian, execution)
@@ -333,25 +344,28 @@ def diagonalize(
                     check_invariants=False,
                 )
 
-                def apply(v):
+                def apply_csr(v):
                     if shard is not None:
                         v = shard.gather(v)
                     if not sparse.shape[0]:
                         return v[:0]
                     return _device_csr_mm(sparse, v, tune=nvidia_tuning)
 
+                apply = apply_csr
             elif representation == "dense":
                 dense = torch.from_numpy(matrix.toarray()).to(device)
 
-                def apply(v):
+                def apply_dense(v):
                     return dense @ v
 
+                apply = apply_dense
             else:
                 cpu_matmul = matrix.__matmul__
 
-                def apply(v):
+                def apply_cpu(v):
                     return torch.from_numpy(cpu_matmul(v.numpy()))
 
+                apply = apply_cpu
         else:
             hermiticity = _check_matrix_free(h, assume_hermitian, execution)
             chunk = _budgeted_chunk(h, budget, vector_bytes, chunk, min(d, k + 2))
@@ -379,10 +393,11 @@ def diagonalize(
                 u[columns - start, columns] = 1
             solver = "analytic scalar operator"
         elif representation == "dense":
+            assert dense is not None
             e, u = torch.linalg.eigh(dense)
             e, u, solver = e[:k], u[:, :k], "torch.linalg.eigh"
         elif not on_cpu:
-            e, u, iterations, matvecs, restarts = solve_block(
+            solution = solve_block(
                 apply,
                 d,
                 k,
@@ -395,6 +410,8 @@ def diagonalize(
                 cholesky=(nvidia_tuning or shard is not None) and d >= 512,
                 shard=shard,
             )
+            assert solution is not None
+            e, u, iterations, matvecs, restarts = solution
             solver = "PyTorch restarted block Rayleigh–Ritz"
         else:
 

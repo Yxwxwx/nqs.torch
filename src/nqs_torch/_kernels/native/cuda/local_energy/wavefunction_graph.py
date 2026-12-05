@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 
@@ -83,11 +84,13 @@ def replay_neighbors(model, states, chunk_size, *, external=False, workspace=Non
     if workspace is None:
         if identity is None or identity[2] or not uses_precision(model):
             return None
-        execution = workspace = identity[0]
+        execution = identity[0]
     elif identity is not None and (identity[2] or uses_precision(model)):
         # Memory-managed capture currently supports the native value path.
         return None
-    managed = isinstance(workspace, NeighborGraph)
+    if execution is None and not isinstance(workspace, NeighborGraph):
+        return None
+    workspace = cast(NeighborGraph, workspace)
     if external:
         if execution is None or id(model) not in execution._graphs:
             return None
@@ -103,16 +106,16 @@ def replay_neighbors(model, states, chunk_size, *, external=False, workspace=Non
     batch = states[:chunk_size]
     structure = model_graph_key(execution, model, batch, 0)
     if structure is None:
-        if managed:
+        if execution is None:
             workspace.clear()
         else:
             execution.neighbor_graph = None
         return None
     stream = torch.cuda.current_stream(states.device)
     key = (stream, batch.shape, batch.stride(), structure)
-    capture = workspace.capture if managed else execution.neighbor_graph
+    capture = workspace.capture if execution is None else execution.neighbor_graph
     if capture is None or capture[0] != key:
-        if managed:
+        if execution is None:
             # Bound the fixed input/output, warmup and live graph-private pool.
             requested = (32 << 20) + 4 * len(batch) * _forward_row_bytes(model, states.shape[1])
             if requested + workspace.charged_bytes > workspace.budget:

@@ -118,7 +118,7 @@ def test_charge_schema_validation():
     with pytest.raises(ValueError, match="unsupported Abelian.*SU2"):
         driver.set_symmetry_groups("SU2")
     with pytest.raises(TypeError, match="names"):
-        driver.set_symmetry_groups("U1", names=("charge",))
+        driver.set_symmetry_groups("U1", names=("charge",))  # pyright: ignore[reportCallIssue]
     with pytest.raises(ValueError, match="unsupported Abelian.*n_fermi"):
         driver.set_symmetry_groups("n_fermi")
     driver.set_symmetry_groups("U1", "U1", "AbelianPG")
@@ -144,4 +144,4 @@ def test_charge_schema_validation():
     with pytest.raises(ValueError, match="incompatible charge delta"):
         driver.get_custom_hamiltonian([[(q(), 1)]], [{"": (Q(0, 0, 0), np.eye(1))}])
     with pytest.raises(ValueError, match="different symmetry groups"):
-        q() + Q(0, 0, 0)
+        _ = q() + Q(0, 0, 0)

@@ -33,9 +33,12 @@ def input_data(kind, path):
         from nqs_torch._pyscf.ao2mo import integrals
 
         mol = gto.M(atom="N 0 0 0; N 0 0 1.1", basis="sto-3g", symmetry="D2h", verbose=0)
-        mf = dict(zip(METHODS, (scf.RHF, scf.UHF, scf.GHF, scf.DHF), strict=True))[kind](mol)
         if kind == "dhf":
-            mf.with_gaunt = mf.with_breit = True
+            dhf = scf.DHF(mol)
+            dhf.with_gaunt = dhf.with_breit = True
+            mf = dhf
+        else:
+            mf = {"rhf": scf.RHF, "uhf": scf.UHF, "ghf": scf.GHF}[kind](mol)
         mf.run(conv_tol=1e-12)
         if not mf.converged:
             raise RuntimeError("mean-field calculation did not converge")
@@ -157,6 +160,7 @@ def main():
             f"Im E = {stats.imag:.2g} Eh  acceptance = {step.acceptance_rate:.1%}"
         )
 
+    fingerprint = ""
     try:
         if args.checkpoint is not None:
             config = (

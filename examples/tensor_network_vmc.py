@@ -1,7 +1,7 @@
 """Train a finite neural correlator on a fixed quimb MPS for a transverse-field chain."""
 
 import numpy as np
-import quimb.tensor as qtn
+import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 import torch
 from torch import nn
 
@@ -15,9 +15,11 @@ from nqs_torch.vqs import MCState
 class Correlator(nn.Module):
     def __init__(self, length):
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(length, 16), nn.Tanh(), nn.Linear(16, 2)).double()
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
+        output = nn.Linear(16, 2)
+        self.net = nn.Sequential(nn.Linear(length, 16), nn.Tanh(), output).double()
+        nn.init.zeros_(output.weight)
+        assert output.bias is not None
+        nn.init.zeros_(output.bias)
 
     def forward(self, x):
         modulus, phase = self.net(2 * x.double() - 1).unbind(1)
@@ -44,6 +46,7 @@ def main():
     state = MCState(model, sampler, n_samples=256, seed=42)
     vmc = VMC(h, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
     step = vmc.run(10)
+    assert step is not None and step.statistics is not None
     print(
         f"Step {step.iteration}, energy {step.energy.real:.8f} ± {step.statistics.standard_error:.3g}"
     )

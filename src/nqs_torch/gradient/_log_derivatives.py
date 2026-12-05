@@ -137,6 +137,7 @@ class LogDerivatives:
         for start in range(0, len(self.x), self.chunk_size):
             states = self.x[start : start + self.chunk_size]
             rows = jacobian[start : start + len(states)]
+            components = None
             if differentials is not None:
                 try:
                     components = differentials(self.parameters, states)
@@ -144,7 +145,7 @@ class LogDerivatives:
                     raise
                 except RuntimeError:
                     differentials = None
-            if differentials is None:
+            if components is None:
                 self._jacobian_autograd(states, rows)
                 continue
             offset = 0
@@ -168,7 +169,7 @@ class LogDerivatives:
             else:
                 if direction is None:
                     direction = unflatten(vector, self.parameters)
-                _, deriv = jvp(lambda p: self._call(p, states), (self.parameters,), (direction,))
+                deriv = jvp(lambda p: self._call(p, states), (self.parameters,), (direction,))[1]
             output[start : start + len(states)] = deriv
         return output
 

@@ -49,7 +49,7 @@ def test_ed_uses_public_rows_and_checks_their_hermiticity():
         offsets = torch.nn.functional.pad(torch.bincount(bra, minlength=len(x)).cumsum(0), (1, 0))
         return Connections(diag, offsets, ket[:, None], elements[bra, ket])
 
-    h.connections = query
+    setattr(h, "connections", query)
     np.testing.assert_array_equal(h.to_scipy_csr(chunk_size=2).toarray(), matrix)
     np.testing.assert_array_equal(h.as_linear_operator() @ np.eye(4), matrix)
     lowest = torch.linalg.eigvalsh(matrix)[0]
@@ -90,7 +90,9 @@ def test_cpu_sparse_hermitian(complex_case, monkeypatch):
     _verify(h.diagonalize(k=2, representation="matrix_free"), matrix, spec, q, 2)
     _verify(h.diagonalize(k=1, representation="matrix_free"), matrix, spec, q, 1)
     v = np.arange(32).reshape(16, 2) + 0.25j
-    np.testing.assert_allclose(h.as_linear_operator(chunk_size=3) @ v, matrix @ v, atol=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(h.as_linear_operator(chunk_size=3) @ v), matrix @ v, atol=1e-12
+    )
 
 
 @pytest.mark.gpu

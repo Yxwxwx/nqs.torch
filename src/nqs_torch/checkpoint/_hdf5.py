@@ -2,6 +2,7 @@
 
 import json
 from collections import OrderedDict
+from typing import Any
 from urllib.parse import quote, unquote
 
 import numpy as np
@@ -46,7 +47,7 @@ def write(parent, name, value):
         for key, item in value.items():
             write(node, _key(key), item)
         if hasattr(value, "_metadata"):
-            write(node, "@metadata", value._metadata)
+            write(node, "@metadata", getattr(value, "_metadata"))
     elif isinstance(value, (list, tuple)):
         node.attrs["kind"] = type(value).__name__
         for index, item in enumerate(value):
@@ -58,7 +59,7 @@ def write(parent, name, value):
         raise TypeError(f"unsupported checkpoint value: {type(value).__name__}")
 
 
-def read(node):
+def read(node) -> Any:
     """Decode CPU tensors and ordinary Python containers from the file."""
     if hasattr(node, "dtype"):
         tensor = torch.from_numpy(np.asarray(node[()]))
@@ -81,5 +82,5 @@ def read(node):
         return dict(values)
     result = OrderedDict(values)
     if "@metadata" in node:
-        result._metadata = read(node["@metadata"])
+        setattr(result, "_metadata", read(node["@metadata"]))
     return result

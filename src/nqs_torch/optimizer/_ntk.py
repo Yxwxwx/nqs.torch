@@ -170,6 +170,7 @@ def factored_minsr(
         )
         blocks = gram.view(local_n, components, n, components).permute(1, 3, 0, 2)
         packed = None
+        sample_data = None
         if (
             parallel.size > 1
             and parameter_layout is not None
@@ -217,11 +218,13 @@ def factored_minsr(
             if gram_layout.sharded:
                 for owner, offset, first, last in gram_layout.tiles(tile):
 
-                    def product():
+                    def product(columns: torch.Tensor = columns):
+                        gathered = across
                         update = columns[first * components : last * components] @ columns.T
                         if not width:
                             return update.mul_(bias_count)
-                        activation_gram = across[first:last] @ across.T
+                        assert gathered is not None
+                        activation_gram = gathered[first:last] @ gathered.T
                         activation_gram.add_(bias_count)
                         update.view(last - first, components, n, components).mul_(
                             activation_gram[:, None, :, None]
@@ -241,6 +244,7 @@ def factored_minsr(
                     if not width:
                         blocks[:, :, first:last].add_(update, alpha=bias_count)
                     else:
+                        assert across is not None
                         activation_gram = across[first:last] @ across.T
                         activation_gram.add_(bias_count)
                         blocks[:, :, first:last].addcmul_(activation_gram, update)
@@ -248,8 +252,10 @@ def factored_minsr(
                     del update
             across = columns = None
         del packed
+    assert sample_data is not None
     weights = sample_data[:, 0].contiguous()
     epsilon = sample_data[:, 1:].flatten().contiguous()
+    mass = None
     if parameter_layout is None:
 
         def adjoint(local):
@@ -293,6 +299,7 @@ def factored_minsr(
     def energy_force():
         if gradient is not None:
             return flatten(gradient)
+        assert mass is not None
         with torch.profiler.record_function("vmc::force_from_factors"):
             return adjoint(2 * mass * energy)
 

@@ -1,6 +1,7 @@
 """Neural backflow determinants in the interleaved SZ or spin-orbital SGF basis."""
 
 from math import prod
+from typing import cast
 
 import torch
 from torch import nn
@@ -45,6 +46,7 @@ class NNBF(nn.Module):
 
     spin_restricted = False
     modes: torch.Tensor
+    features: nn.Sequential
 
     def __init__(
         self,
@@ -81,7 +83,7 @@ class NNBF(nn.Module):
         layers = []
         for fan_in, fan_out in zip(widths, widths[1:]):
             layers.extend((nn.Linear(fan_in, fan_out, dtype=dtype, device=device), nn.GELU()))
-        self.features: nn.Sequential = nn.Sequential(*layers)
+        self.features = nn.Sequential(*layers)
         self.backflow = (
             nn.Linear(widths[-1], prod(self.orbitals.shape), dtype=dtype, device=device)
             if self.n_electrons
@@ -414,17 +416,21 @@ class NNBF(nn.Module):
             for layer, activation in zip(layers[::2], layers[1::2], strict=True)
         ):
             return None
+        blocks = self.ntk_parameter_blocks()
         return tuple(
             (0, biases[0].numel(), len(biases))
             if weight is None
             else (weight.shape[1], weight.shape[0], len(biases))
-            for weight, biases in self.ntk_parameter_blocks()
+            for weight, biases in blocks
         )
 
-    def ntk_parameter_blocks(self):
+    def ntk_parameter_blocks(
+        self,
+    ) -> tuple[tuple[torch.Tensor | None, tuple[torch.Tensor, ...]], ...]:
         """Map each factor block to its weight and any shared additive parameters."""
+        assert self.backflow is not None
         heads = (self.backflow,) if self.phase is None else (self.backflow, self.phase)
-        linears = (*heads, *reversed(self.features[::2]))
+        linears = (*heads, *reversed(cast(tuple[nn.Linear, ...], tuple(self.features)[::2])))
         split_orbitals = dense_dtype(self.backflow) != "reference"
         blocks = tuple(
             (
@@ -449,10 +455,12 @@ class NNBF(nn.Module):
     @torch.no_grad()
     def ntk_factors(self, x, coefficients):
         """Each weight gradient is a row-wise outer product of activation and cotangent."""
+        assert self.backflow is not None
         mixed = uses_precision(self)
         features, rows = self._features_and_rows(x, mixed)
         layers, activations = [], []
-        for layer, gelu in zip(self.features[::2], self.features[1::2], strict=True):
+        network = tuple(self.features)
+        for layer, gelu in zip(network[::2], network[1::2], strict=True):
             before = dense(layer, features) if mixed else layer(features)
             layers.append((layer, before))
             activations.append(features.to(before.dtype) if mixed else features)

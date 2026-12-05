@@ -15,7 +15,7 @@ def _require(condition, message):
             if not condition:
                 raise ValueError(message)
         else:
-            torch._assert_async(condition, message)
+            torch._assert_async(condition, message)  # pyright: ignore[reportPrivateImportUsage]
 
 
 def scale_amplitude(value, log_multiplier):

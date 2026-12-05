@@ -17,9 +17,10 @@ from nqs_torch.vqs import MCState
 class Wavefunction(nn.Module):
     def __init__(self, sites, device):
         super().__init__()
-        factory = dict(dtype=torch.float64, device=device)
         self.network = nn.Sequential(
-            nn.Linear(sites, 64, **factory), nn.GELU(), nn.Linear(64, 1, **factory)
+            nn.Linear(sites, 64, dtype=torch.float64, device=device),
+            nn.GELU(),
+            nn.Linear(64, 1, dtype=torch.float64, device=device),
         )
 
     def forward(self, x):

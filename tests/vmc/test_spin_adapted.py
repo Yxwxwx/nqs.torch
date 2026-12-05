@@ -146,9 +146,10 @@ def test_projected_cp_rechecks_objective_for_a_nondefault_tree():
     # A minimal-spin pair of unequal blocks, largest on the right, also has
     # a beta-integral product expansion. Compare it with the independent DFT.
     two_blocks = Couple(Spin(2), Spin(3), 1)
-    kw = dict(two_s=1, two_sz=-1, spin_tree=two_blocks)
-    reference = _spin_tensor(prepare_spin_expansion(5, **kw))
-    quadrature = prepare_spin_expansion(5, **kw, decomposition="projected_cp", spin_rank=2)
+    reference = _spin_tensor(prepare_spin_expansion(5, two_s=1, two_sz=-1, spin_tree=two_blocks))
+    quadrature = prepare_spin_expansion(
+        5, two_s=1, two_sz=-1, spin_tree=two_blocks, decomposition="projected_cp", spin_rank=2
+    )
     np.testing.assert_allclose(
         list(_spin_tensor(quadrature).values()), list(reference.values()), atol=1e-14, rtol=0
     )
@@ -197,7 +198,9 @@ def test_hole_phase_and_spin_in_original_fock_basis():
         filled, sign = (1 << (2 * sites)) - 1, 1
         for p in reversed(range(2 * sites)):
             if holes[p // 2] & (1 << (p % 2)):
-                filled, parity = _fermionic_step(filled, p, False)
+                filled_result = _fermionic_step(filled, p, False)
+                assert filled_result is not None
+                filled, parity = filled_result
                 sign *= parity
         signs.append(sign)
     expect = torch.as_tensor(signs) * complement.amplitude(3 - x)
@@ -227,7 +230,7 @@ def test_sa_transforms_and_adjoint_match_finite_differences():
         return torch.view_as_real(functional_call(model, p, (row[None],))[0])
 
     jacobian = vmap(jacrev(call), in_dims=(None, 0))(params, x)
-    compiled = sum((jacobian[k] * direction[k]).flatten(2).sum(2) for k in params)
+    compiled = torch.stack([(jacobian[k] * direction[k]).flatten(2).sum(2) for k in params]).sum(0)
     torch.testing.assert_close(differential, torch.view_as_complex(compiled.contiguous()))
     eps = 1e-6
     hi = functional_call(model, {k: p + eps * direction[k] for k, p in params.items()}, (x,))
@@ -303,7 +306,8 @@ def test_sa_minsr_and_hdf5_restart_without_fitting(tmp_path, monkeypatch):
         )
 
     original = vmc(plan)
-    assert original.step().solver_residual < 1e-8
+    residual = original.step().solver_residual
+    assert residual is not None and residual < 1e-8
     path = tmp_path / "sa.chk"
     save_checkpoint(original, path, fingerprint=plan.fingerprint)
     monkeypatch.setattr(

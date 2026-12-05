@@ -62,6 +62,7 @@ def main():
     parallel = SampleParallel(dist.group.WORLD if dist.is_initialized() else None)
     try:
         data = parallel.broadcast_object(integrals(args) if parallel.rank == 0 else None)
+        assert data is not None
         h1, g2, c, a, b = data
         driver = HamiltonianDriver()
         driver.set_symmetry_groups("U1Fermi", "U1")

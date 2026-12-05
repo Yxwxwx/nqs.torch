@@ -63,7 +63,7 @@ class SampleParallel:
             dist.all_gather(list(gathered.split(1)), tensor, group=self.group)
         return tuple(gathered.tolist())
 
-    def gather_vector(self, local, counts):
+    def gather_vector(self, local: torch.Tensor, counts) -> torch.Tensor:
         """Gather small uneven scalar rows in rank order."""
         if self.group is None:
             return local
@@ -90,7 +90,7 @@ class SampleParallel:
             [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
         )
 
-    def shard_columns(self, rows, counts):
+    def shard_columns(self, rows: torch.Tensor, counts) -> torch.Tensor:
         """Transpose distributed row ownership into parameter-column ownership."""
         if self.group is None:
             return rows

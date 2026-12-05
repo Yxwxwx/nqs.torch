@@ -45,7 +45,8 @@ def _operator_sources(directory, names):
         None,
     )
     if record is not None:
-        files = tuple(record.locate().parent / name for name in names)
+        folder = Path(str(record.locate())).parent
+        files = tuple(folder / name for name in names)
         if all(path.is_file() for path in files):
             return files
     raise FileNotFoundError(f"CUDA sources for {directory} are missing from this installation")
@@ -69,6 +70,7 @@ def build_cuda_library(output, *, extra_sources=()):
             build_directory=build,
             is_python_module=False,
         )
+        assert isinstance(library, str)
         shutil.copyfile(library, output)
 
 
@@ -81,6 +83,9 @@ def _build_setup(config):
     from setuptools import setup
     from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 
+    if CUDA_HOME is None:
+        raise RuntimeError("Building native wheels requires a CUDA toolkit")
+    cuda_home = Path(CUDA_HOME)
     family = config["family"]
     arches = _FAMILIES[family]
     package = f"nqs_torch_kernels_{family}"
@@ -98,7 +103,7 @@ def _build_setup(config):
         def run(self):
             super().run()
             library = Path(self.get_ext_fullpath(f"{package}._operators"))
-            cuobjdump = str(Path(CUDA_HOME) / "bin/cuobjdump")
+            cuobjdump = str(cuda_home / "bin/cuobjdump")
             images = _output(cuobjdump, "--list-elf", str(library))
             cubins = sorted(set(re.findall(r"\.sm_(\d+)\.cubin", images)))
             ptx = subprocess.run(
@@ -113,6 +118,9 @@ def _build_setup(config):
             elf = _output("readelf", "-hWdV", str(library))
             if re.search(r"\b(?:RPATH|RUNPATH)\b", elf):
                 raise RuntimeError("Native wheel must resolve libraries from the installed runtime")
+            machine = re.search(r"Machine:\s*(.+)", elf)
+            if machine is None:
+                raise RuntimeError(f"Cannot identify ELF architecture in {library}")
             manifest = {
                 "schema": _SCHEMA,
                 "operator_abi": _OPERATOR_ABI,
@@ -123,14 +131,14 @@ def _build_setup(config):
                 "sources": config["sources"],
                 "abi": _abi(),
                 "compiler": {
-                    "nvcc": _output(str(Path(CUDA_HOME) / "bin/nvcc"), "--version"),
+                    "nvcc": _output(str(cuda_home / "bin/nvcc"), "--version"),
                     "cxx": _output(*shlex.split(os.getenv("CXX") or "c++"), "--version"),
                 },
                 "flags": {**flags, "gencode": targets, "libraries": ["cublas"]},
                 "cubins": cubins,
                 "ptx": [],
                 "elf": {
-                    "machine": re.search(r"Machine:\s*(.+)", elf)[1],
+                    "machine": machine[1],
                     "needed": re.findall(r"\(NEEDED\).*?\[(.*?)\]", elf),
                     "symbol_versions": sorted(
                         set(re.findall(r"\b(?:GLIBCXX|GLIBC|CXXABI)_[\d.]+\b", elf))
@@ -180,7 +188,7 @@ def build_native_wheel(output, family):
     else:
         dist = distribution("nqs-torch")
         core = dist.version
-        license_path = next(path.locate() for path in dist.files if path.name == "LICENSE")
+        license_path = next(path.locate() for path in dist.files or () if path.name == "LICENSE")
     revision = os.getenv("NQS_SOURCE_REVISION")
     if revision is None and (_CHECKOUT / ".git").exists():
         revision = _output("git", "-C", str(_CHECKOUT), "rev-parse", "HEAD")

@@ -5,6 +5,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial, wraps
 from operator import index
+from typing import Any, Callable, Concatenate, Literal, cast
 
 import torch
 
@@ -41,9 +42,11 @@ from nqs_torch.wavefunction import _sampling_signature
 
 
 def _precision_role(role):
-    def decorate(operation):
+    def decorate[**P, T](
+        operation: Callable[Concatenate["MCState", P], T],
+    ) -> Callable[Concatenate["MCState", P], T]:
         @wraps(operation)
-        def call(self, *args, **kwargs):
+        def call(self: "MCState", /, *args: P.args, **kwargs: P.kwargs) -> T:
             return self._precision_call(role, operation, self, *args, **kwargs)
 
         return call
@@ -108,7 +111,7 @@ class MCState:
         sampler,
         *,
         n_samples=8192,
-        chunk_size=4096,
+        chunk_size: int | Literal["auto"] = 4096,
         seed=0,
         parallel=SampleParallel(),
         device=None,
@@ -124,7 +127,7 @@ class MCState:
         self.n_samples = index(n_samples)
         if self.n_samples < 1:
             raise ValueError("sample count must be positive")
-        self._memory_plan = None
+        self._memory_plan: dict[str, Any] | None = None
         self._memory_h_id = None
         self._neighbor_graph = None
         self._value_tuning = None
@@ -221,6 +224,7 @@ class MCState:
     def _estimator_with_memory(self, estimator, center_index):
         if self.memory is None or type(estimator) is not LocalEnergyEstimator:
             return estimator
+        assert self._memory_plan is not None
         budget = self._memory_plan["estimator_budget_bytes"]
         tuning = None
         if self.memory.tune and estimator.chunk_size == "auto":
@@ -244,6 +248,7 @@ class MCState:
     def _solver_with_memory(self, solver, estimate):
         if self.memory is None:
             return solver
+        assert self._memory_plan is not None
         actual_rows = len(estimate.samples.configurations)
         self.chunk_size = min(self.chunk_size, max(actual_rows, 1))
         self._memory_plan.update(derivative_chunk=self.chunk_size, observed_rows=actual_rows)
@@ -276,6 +281,7 @@ class MCState:
             return sampler
         if getattr(sampler.sample, "__func__", None) is not AutoregressiveSampler.sample:
             return sampler
+        assert self._memory_plan is not None
         # Keep the user's sampler and its explicit limits intact. The normal
         # decode session owns and releases KV storage within the sample call.
         resolved = copy(sampler)
@@ -430,12 +436,12 @@ class MCState:
         self.sampler_state = state
         return samples
 
-    def _local_call(self, fn, *args, **kwargs):
+    def _local_call[**P, T](self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         if self.parallel.group is None or not getattr(self.sampler, "rank_local", False):
             return fn(*args, **kwargs)
         if coordinated():
             return before_collective(fn, *args, **kwargs)
-        error = None
+        result = error = None
         try:
             result = fn(*args, **kwargs)
         except Exception as exc:
@@ -443,7 +449,7 @@ class MCState:
         failed = torch.tensor(error is not None, device=self.sampler_rng.device, dtype=torch.int32)
         if self.parallel.max_(failed).item():
             raise RuntimeError("rank-local sample or estimate failed") from error
-        return result
+        return cast(T, result)
 
     @_precision_role("value")
     def _sample_for_estimate(self, estimator):
@@ -463,7 +469,7 @@ class MCState:
 
     @torch.no_grad()
     @_precision_role("value")
-    def estimate(self, H, *, estimator=None, samples=None):
+    def estimate(self, H, *, estimator=None, samples=None) -> MonteCarloEstimate:
         """Evaluate one observable with globally normalized sample weights."""
         if estimator is None:
             estimator = LocalEnergyEstimator(chunk_size=self.chunk_size)
@@ -560,6 +566,7 @@ class MCState:
         )
         invalid = ~torch.isfinite(values).all()
         if obs.m2_real is not None:
+            assert obs.m2_abs is not None
             invalid |= ~(
                 torch.isfinite(obs.m2_real)
                 & torch.isfinite(obs.m2_abs)
@@ -595,7 +602,9 @@ class MCState:
         return self.expectation_gradient(self.estimate(H, estimator=estimator))
 
     @_precision_role("derivative")
-    def expectation_gradient(self, estimate):
+    def expectation_gradient(
+        self, estimate: MonteCarloEstimate
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Transform a frozen local-energy estimate into the global covariance gradient."""
         estimate = self._gradient_rows(estimate)
         derivatives = energy_gradient(

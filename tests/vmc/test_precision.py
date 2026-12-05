@@ -54,8 +54,8 @@ class Contextual(External):
         self.condition = condition
         self.autocast_device = autocast_device
 
-    def forward(self, states):
-        values = super().forward(states)
+    def forward(self, x):
+        values = super().forward(x)
         if self.condition == "mode":
             enabled = self.training
         elif self.condition == "child":
@@ -121,7 +121,9 @@ def test_external_network_master_identity_and_functional_replay():
         )
     with torch.no_grad(), precision_scope(model, policy):
         before = wavefunction_values(model, x)
-        model.layers[-1].bias.add_(1)
+        output = model.layers[-1]
+        assert isinstance(output, nn.Linear) and output.bias is not None
+        output.bias.add_(1)
         torch.testing.assert_close(wavefunction_values(model, x), before + 1, atol=1e-7, rtol=1e-6)
         model.load_state_dict(original)
         torch.testing.assert_close(wavefunction_values(model, x), before)
@@ -167,6 +169,7 @@ def test_complex_nnbf_replay_keeps_slater_precision_and_factored_adjoint():
     with precision_scope(model, policy, role="derivative") as report:
         assert report["effective"]["phase"] == ["reference", "reference"]
         slaters, angle = model._slaters(x)
+        assert angle is not None
         assert slaters.dtype == angle.dtype == torch.float64
         log = model(x)
         assert log.dtype == torch.complex128
@@ -174,8 +177,10 @@ def test_complex_nnbf_replay_keeps_slater_precision_and_factored_adjoint():
             torch.autograd.grad((log * u.conj()).real.sum(), tuple(model.parameters()))
         )
         layout = log_derivative_factors(model)
+        assert layout is not None
         factors, products = layout.evaluate(x, retain_products=True)
         offsets = _parameter_layout(model.parameters(), layout.parameters, layout.widths)
+        assert offsets is not None
         assert offsets[-1][0] is None
         blocks = [(a, d, w, b) for (a, d), (w, b) in zip(factors, offsets, strict=True)]
         found = _factor_adjoint(blocks, torch.view_as_real(u), len(expected))
@@ -212,6 +217,7 @@ def test_transformer_sampling_and_evaluation_share_mixed_values():
         assert effective["amplitude_model.head.1"] == ["reference", "reference"]
         assert model.amplitude_model.activation_dtype() == torch.float64
         plan = model.prepare_neighbors(rows[:1], n_neighbors=9)
+        assert plan is not None
         neighbors = plan.evaluate(torch.zeros(9, dtype=torch.int64), rows[1:])
         torch.testing.assert_close(neighbors, logs[1:], atol=2e-6, rtol=2e-6)
     for method in ("tree", "iid"):
@@ -260,6 +266,7 @@ def test_failed_mixed_step_resamples_and_commits_once():
     vmc.optimizer.register_step_post_hook(lambda *_: calls.append(1))
     result = vmc.step(diagnostics=False)
     assert result.iteration == 1 and calls == [1]
+    assert result.precision_fallback is not None
     assert result.precision_fallback["retries"] == 1
     assert vmc.state.precision_report()["effective"] == {}
     assert _chains(vmc).sweeps == sweep
@@ -378,6 +385,7 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
 
     monkeypatch.setattr(gradient, "vjp", injected)
     results = vmc.step(diagnostics=False)
+    assert results.precision_fallback is not None
     assert results.iteration == 1 and results.precision_fallback["retries"] == 1
     values = flatten(tuple(vmc.state.model.parameters())).detach().clone()
     expected = values.clone()
@@ -433,7 +441,9 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
     with torch.no_grad(), precision_scope(model, "mixed") as protected:
         assert protected["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
     untied = deepcopy(model)
-    untied.layers[2].weight = nn.Parameter(untied.layers[2].weight.detach().clone())
+    layer = untied.layers[2]
+    assert isinstance(layer, nn.Linear)
+    layer.weight = nn.Parameter(layer.weight.detach().clone())
     with torch.no_grad(), precision_scope(untied, "mixed") as protected:
         assert protected["effective"]["layers.0"] == ["torch.float32", "torch.float32"]
         default_untied = wavefunction_values(untied, x)
@@ -500,7 +510,9 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
         saved = replayed.clone()
         torch.testing.assert_close(replayed, covector(configs, cotangent), atol=2e-12, rtol=0)
         with torch.no_grad():
-            model.layers[4].bias.add_(0.01)
+            output = model.layers[4]
+            assert isinstance(output, nn.Linear) and output.bias is not None
+            output.bias.add_(0.01)
         changed = replay_vjp(model, configs, cotangent * 0.5, 256, covector)
         torch.testing.assert_close(changed, covector(configs, cotangent * 0.5), atol=2e-12, rtol=0)
         assert torch.equal(saved, replayed)
@@ -508,7 +520,8 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
     states = x.repeat((3, 1))
     with torch.no_grad(), precision_scope(model, "mixed"):
         logs = _api._evaluate_states(model, states, 256, None, "auto")
-        assert precision_identity()[0].neighbor_graph is not None
+        identity = precision_identity()
+        assert identity is not None and identity[0].neighbor_graph is not None
         expected_logs = _api._evaluate_states(model, states, 256, None, "torch")
         torch.testing.assert_close(logs, expected_logs, atol=2e-12, rtol=0)
 

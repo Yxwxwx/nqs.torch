@@ -49,7 +49,7 @@ class AmplitudeCache:
         missing = torch.arange(len(keys), device=keys.device)
         output = None
         for table, logs in ((self.seed_keys, self.seed_logs), (self.keys, self.logs)):
-            if table is None or not len(table) or not len(missing):
+            if table is None or logs is None or not len(table) or not len(missing):
                 continue
             index = self._lookup(keys[missing], table)
             active = index >= 0
@@ -78,6 +78,7 @@ class AmplitudeCache:
                 key = keys[missing[-added:]]
                 log = values[-added:].clone()
                 if keep:
+                    assert self.keys is not None and self.logs is not None
                     key = torch.cat((self.keys[-keep:], key))
                     log = torch.cat((self.logs[-keep:], log))
                 self.evicted += old - keep
@@ -85,7 +86,9 @@ class AmplitudeCache:
                 self.peak = max(self.peak, self.keys.nbytes + self.logs.nbytes)
         if self.info is not None:
             seed_bytes = (
-                0 if self.seed_keys is None else self.seed_keys.nbytes + self.seed_logs.nbytes
+                0
+                if self.seed_keys is None or self.seed_logs is None
+                else self.seed_keys.nbytes + self.seed_logs.nbytes
             )
             self.info.update(
                 hits=self.hits,

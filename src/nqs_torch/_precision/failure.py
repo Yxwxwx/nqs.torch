@@ -2,11 +2,16 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Callable, cast
 
 import torch
 import torch.distributed as dist
 
-_COORDINATE = ContextVar("nqs_torch_precision_coordinate", default=None)
+from nqs_torch.distributed import SampleParallel
+
+_COORDINATE: ContextVar[tuple[SampleParallel, torch.Tensor] | None] = ContextVar(
+    "nqs_torch_precision_coordinate", default=None
+)
 
 
 class NumericalFailure(Exception):
@@ -38,7 +43,7 @@ def coordinated():
     return _COORDINATE.get() is not None
 
 
-def before_collective(operation, *args, **kwargs):
+def before_collective[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
     """Rendezvous after rank-local work and before its callers communicate."""
     context = _COORDINATE.get()
     if context is None:
@@ -47,10 +52,12 @@ def before_collective(operation, *args, **kwargs):
     result, error, code = _call_local(operation, args, kwargs)
     status = int(parallel.max_(flag.fill_(code)).item())
     _raise_collective_failure(operation, error, status)
-    return result
+    return cast(T, result)
 
 
-def optional_collective(operation, parallel, device, *args, metadata=(), **kwargs):
+def optional_collective[T](
+    operation: Callable[..., T], parallel, device, *args, metadata=(), **kwargs
+) -> tuple[T | None, tuple]:
     """Agree on an optional rank-local result, optionally gathering integer metadata."""
     if parallel.group is None:
         return operation(*args, **kwargs), (metadata,) if metadata else ()
@@ -72,7 +79,9 @@ def optional_collective(operation, parallel, device, *args, metadata=(), **kwarg
     return (None if status else result), collected
 
 
-def _call_local(operation, args, kwargs):
+def _call_local[T](
+    operation: Callable[..., T], args, kwargs
+) -> tuple[T | None, Exception | None, int]:
     try:
         return operation(*args, **kwargs), None, 0
     except Exception as error:

@@ -1,5 +1,6 @@
 """Independent small-space oracles for constrained autoregressive wavefunctions."""
 
+from functools import partial
 from itertools import product
 
 import numpy as np
@@ -106,10 +107,11 @@ def test_iid_conditionals_normalization_phase_and_registered_model():
     model = Autoregressive(space, Table(3), Phase())
     x = space.index.unrank(torch.arange(space.index.dimension))
     logs = model(x)
-    chosen = [
-        conditional_log_probs(model, x[:, :i], site=i).gather(1, x[:, i : i + 1])[:, 0]
-        for i in range(3)
-    ]
+    chosen = []
+    for i in range(3):
+        conditionals = conditional_log_probs(model, x[:, :i], site=i)
+        assert conditionals is not None
+        chosen.append(conditionals.gather(1, x[:, i : i + 1])[:, 0])
     torch.testing.assert_close(torch.stack(chosen).sum(0), 2 * logs.real)
     torch.testing.assert_close((2 * logs.real).exp().sum(), logs.real.new_ones(()))
 
@@ -294,6 +296,7 @@ def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
         expanded = torch.cat(
             [est(h, model, part, generator=rng) for part in flat.configurations.split(3)]
         )
+        assert out.m2_real is not None and out.m2_abs is not None
         for i, observations in enumerate(expanded.split(counts[:3].tolist())):
             delta = observations - observations.mean()
             torch.testing.assert_close(out.values[i], observations.mean())
@@ -326,6 +329,7 @@ def transformer_oracle(device):
             model, space=h.space, device=rows.device, cache=mode, memory_budget_bytes=2**22
         )
         prefix = rows[:1, :0]
+        assert session is not None
         cache = session.initial(1)
         for site in range(4):
             logp, updated = session.step(prefix, site=site, cache=cache)
@@ -364,6 +368,7 @@ def transformer_oracle(device):
     for value in directions[1:]:
         torch.testing.assert_close(value, directions[0], atol=2e-8, rtol=1e-7)
     step = VMC(h, state=state, optimizer=torch.optim.Adam(model.parameters())).step()
+    assert step.statistics is not None
     assert step.statistics.effective_samples == pytest.approx(23) and step.acceptance_rate is None
 
 
@@ -385,6 +390,7 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
     estimator = LocalEnergyEstimator()
     estimate = state.estimate(h, estimator=estimator, samples=state._sample_for_estimate(estimator))
     rows = estimate.samples.configurations
+    assert estimate._center_index is not None
     assert len(rows) > 1 and estimate._center_index[1:] == (rows._version, None, None)
     rows[1].copy_(rows[0])
     assert len(estimate.for_derivatives.samples.configurations) == len(rows) - 1
@@ -491,6 +497,7 @@ def _check_mixed_transformer(device, monkeypatch):
             session = model.prepare_autoregressive(
                 space=space, device=device, cache="auto", memory_budget_bytes=64 << 20
             )
+            assert session is not None
             try:
                 assert session.project_rows >= len(prefix)
                 incremental, _ = session.step(prefix, site=0, cache=session.initial(len(prefix)))
@@ -547,34 +554,47 @@ def test_prefix_neighbors_packed_cache_and_stale_sample_logs():
         y = x[parent].clone()
         for j in range(1, 6):
             y[j, 6 - j] ^= 1
+        assert prepared is not None
         torch.testing.assert_close(prepared.evaluate(parent, y), m(y), atol=1e-11, rtol=1e-10)
         torch.testing.assert_close(local_energy(h, m, x), local_energy(h, m, x, execution="torch"))
     m.neighbor_cache_bytes = 0
     centers = x.repeat(4, 1)
     for method, threshold in [("exact", 0.0), ("semistochastic", 2.0), ("direct", 2.0)]:
         g = torch.Generator().manual_seed(738)
-        opts = dict(method=method, threshold=threshold, n_draws=17, generator=g, chunk_size=2)
-        ref = local_energy(h, m, centers, **opts)
+        evaluate = partial(
+            local_energy,
+            h,
+            m,
+            centers,
+            method=method,
+            threshold=threshold,
+            n_draws=17,
+            generator=g,
+            chunk_size=2,
+        )
+        ref = evaluate()
         end = g.get_state()
         g.manual_seed(738)
         info = {}
-        got = local_energy(h, m, centers, amplitude_cache_bytes=2**15, cache_info=info, **opts)
+        got = evaluate(amplitude_cache_bytes=2**15, cache_info=info)
         torch.testing.assert_close(ref, got)
         assert torch.equal(end, g.get_state()) and info["hits"] > 0
         assert info["cache_bytes"] <= 2**15
     st = MCState(m, AutoregressiveSampler(h.space, method="tree"), n_samples=25)
 
     class Inspect(LocalEnergyEstimator):
-        def estimate_batch(self, h, model, samples, *, known_logs=None, **kw):
+        def estimate_batch(self, H, model, samples, *, known_logs=None, **kw):
             seen.append(known_logs is not None)
-            return super().estimate_batch(h, model, samples, known_logs=known_logs, **kw)
+            return super().estimate_batch(H, model, samples, known_logs=known_logs, **kw)
 
     est = Inspect()
     seen = []
     st.estimate(h, estimator=est)
     samples = st._sample_for_estimate(est)
     with torch.no_grad():
-        m.amplitude_model.head[-1].bias[0] += 0.6
+        logits = m.amplitude_model.head[-1]
+        assert isinstance(logits, nn.Linear) and logits.bias is not None
+        logits.bias[0] += 0.6
     stale = st.estimate(h, estimator=est, samples=samples)
     torch.testing.assert_close(
         stale.values, local_energy(h, m, samples.configurations).to(torch.complex128)
@@ -645,14 +665,15 @@ def test_shared_kv_branches_and_singleton_suffix_on_a_cuda_stream():
                 )
                 for _ in range(2)
             ]
+            assert first is not None and second is not None
             prefix = trials.new_empty((1, 0))
             with pytest.raises(ValueError, match="same decode session"):
                 second.step(prefix, site=0, cache=first.initial(1))
             # A hook that changes the MLP must affect both full and incremental forward.
-            hook = (
-                model.amplitude_model.blocks[0]
-                .mlp[2]
-                .register_forward_hook(lambda _, args, value: value + 0.5)
+            mlp = model.amplitude_model.blocks[0].mlp
+            assert isinstance(mlp, nn.Sequential)
+            hook = mlp[2].register_forward_hook(
+                lambda _, args, value: value + 0.5  # pyright: ignore[reportOperatorIssue]
             )
             try:
                 sample, _ = sampler.sample(model, n_samples=31, generator=generator)
@@ -661,6 +682,8 @@ def test_shared_kv_branches_and_singleton_suffix_on_a_cuda_stream():
                 )
             finally:
                 hook.remove()
+            assert first is not None
             first.close()
+            assert second is not None
             second.close()
     torch.cuda.current_stream(device).wait_stream(stream)

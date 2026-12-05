@@ -1,6 +1,7 @@
 """Metropolis correctness, estimator substitution and exact resume."""
 
 import json
+from functools import partial
 from hashlib import file_digest
 from math import log
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.local_energy import _api
 from nqs_torch.models import NNBF
-from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch
+from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch, SamplerState
 from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
@@ -49,18 +50,19 @@ def test_cpu_direct_estimator_tiles_nnbf(monkeypatch, sites, restricted, cap):
         return evaluate(model, states, chunk_size)
 
     monkeypatch.setattr(_api, "_evaluate", observe)
-    options = dict(method="direct", threshold=0.01, n_draws=3)
-    auto = LocalEnergyEstimator(**options)
-    reference = LocalEnergyEstimator(**options, execution="torch")
+    estimator = partial(LocalEnergyEstimator, method="direct", threshold=0.01, n_draws=3)
+    auto = estimator()
+    reference = estimator(execution="torch")
     a, b = [torch.Generator().manual_seed(5) for _ in range(2)]
     ab = auto(H, model, x, generator=a)
     bb = reference(H, model, x, generator=b)
     torch.testing.assert_close(ab, bb, atol=2e-12, rtol=0)
     assert seen == [cap, 4096] and torch.equal(a.get_state(), b.get_state())
-    LocalEnergyEstimator(**options, chunk_size=128)(H, model, x, generator=a)
+    estimator(chunk_size=128)(H, model, x, generator=a)
     assert seen[-1] == 128
     with pytest.raises(TypeError, match="integer"):
-        LocalEnergyEstimator(**options, chunk_size=2048.0)(H, model, x)
+        # Deliberately exercise the public runtime validation with a float.
+        estimator(chunk_size=2048.0)(H, model, x)  # pyright: ignore[reportArgumentType]
 
 
 def test_energy_statistics_pairs_autocovariances_from_lag_zero():
@@ -271,8 +273,11 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
     save_checkpoint(vmc, tmp_path, fingerprint="two-level-model")
     with h5py.File(tmp_path / "checkpoint.chk", "r") as saved:
         assert saved.attrs["complete"] and saved.attrs["iteration"] == 3
-        assert saved["model/theta"].dtype.name == "float64"
-        assert saved["ranks/0/chains/configurations"].shape == (17, 1)
+        theta = saved["model/theta"]
+        configs = saved["ranks/0/chains/configurations"]
+        assert isinstance(theta, h5py.Dataset) and isinstance(configs, h5py.Dataset)
+        assert theta.dtype.name == "float64"
+        assert configs.shape == (17, 1)
     rng = torch.get_rng_state()
     expected = vmc.step()
     resumed = make()
@@ -283,13 +288,17 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
     assert observed.statistics == expected.statistics
     assert observed.acceptance_rate == expected.acceptance_rate
     torch.testing.assert_close(resumed.state.model.theta, vmc.state.model.theta, atol=0, rtol=0)
+    assert isinstance(resumed.state.sampler_state, SamplerState)
+    assert isinstance(vmc.state.sampler_state, SamplerState)
     assert torch.equal(
         resumed.state.sampler_state.configurations, vmc.state.sampler_state.configurations
     )
     with pytest.raises(ValueError, match="fingerprint"):
         load_checkpoint(resumed, tmp_path, fingerprint="other")
     with h5py.File(tmp_path / "checkpoint.chk", "r+") as saved:
-        saved["ranks/0"].create_dataset("device_rng", shape=(16,), dtype="u1")
+        rank = saved["ranks/0"]
+        assert isinstance(rank, h5py.Group)
+        rank.create_dataset("device_rng", shape=(16,), dtype="u1")
     before = torch.get_rng_state()
     sampler_rng = resumed.state.sampler_rng.get_state()
     estimator_rng = resumed.state.estimator_rng.get_state()
@@ -319,7 +328,7 @@ def test_checkpoint_replaces_only_after_a_complete_write(tmp_path, monkeypatch):
     assert set(tmp_path.iterdir()) == {path}
     assert h5py.is_hdf5(path)
     state = load_model_state(path)
-    assert state._metadata == model.state_dict()._metadata
+    assert getattr(state, "_metadata") == getattr(model.state_dict(), "_metadata")
     for key, value in model.state_dict().items():
         torch.testing.assert_close(state[key], value, atol=0, rtol=0)
     original = path.read_bytes()

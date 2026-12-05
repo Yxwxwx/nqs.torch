@@ -35,5 +35,6 @@ def slogdet(matrix):
             # For contiguous row-major input, factor its transpose without a copy.
             column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT
             logabsdet, sign = warp(column_major).unbind(-1)
-            return torch.return_types.linalg_slogdet((sign, logabsdet.real))
+            # PyTorch generates this named return type at runtime.
+            return torch.return_types.linalg_slogdet((sign, logabsdet.real))  # pyright: ignore[reportAttributeAccessIssue]
     return torch.linalg.slogdet(matrix)

@@ -263,7 +263,7 @@ class RowPlan:
             diagonal += torch.where(changed, 0, weight).sum(dim=1)
             row, term = torch.where(changed & (weight != 0))
             weights.append(weight[row, term])
-            if packed:
+            if packed and strides is not None:
                 diffs = ((ket[row, term] - bra[row, term]) * strides[sites[term]]).sum(-1)
                 targets.append(row * self._total + (x[row] * strides).sum(-1) + diffs)
             else:

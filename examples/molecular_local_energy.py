@@ -13,6 +13,12 @@ from nqs_torch.linalg import slogdet
 class NeuralBackflow(nn.Module):
     """Sum two determinants of occupied rows in neural-backflow orbitals."""
 
+    M: torch.Tensor
+    W1: torch.Tensor
+    b1: torch.Tensor
+    W2: torch.Tensor
+    orbitals: torch.Tensor
+
     def __init__(self, weights, *, spin=False):
         super().__init__()
         self.spin = spin

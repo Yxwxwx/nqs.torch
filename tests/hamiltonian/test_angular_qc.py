@@ -1,5 +1,6 @@
 """Small complete Fock matrices and characters independent of the QC and sector implementations."""
 
+from functools import partial
 from itertools import product
 
 import numpy as np
@@ -126,11 +127,13 @@ def verify_rows(h, states, matrix, device, execution, *, estimators=False):
     np.testing.assert_allclose(result, matrix[order], atol=2e-12, rtol=1e-13)
     psi = logpsi(x).exp().cpu().numpy()
     expected = ((matrix @ psi) / psi)[order]
+    e = None
     for method in ("exact", "semistochastic", "direct") if estimators else ("exact",):
         e = local_energy(
             h, logpsi, batch, execution=execution, method=method, threshold=1e-14, n_draws=4
         )
         np.testing.assert_allclose(e.cpu(), expected, atol=3e-11, rtol=1e-13)
+    assert e is not None
     return np.max(abs(result - matrix[order])), np.max(abs(e.cpu().numpy() - expected))
 
 
@@ -173,7 +176,9 @@ def verify_blocks(groups, labels, bits, n, one, two, totals, *, sparse=True):
             )
         leakage = np.max(abs(full @ V - V @ block))
         rel = row / max(1, np.linalg.norm(block))
-        errors = np.maximum(errors, [row, rel, leakage, residual, gram, projector, energy])
+        errors = np.maximum(
+            errors, np.array([row, rel, leakage, residual, gram, projector, energy])
+        )
         if sparse and len(sel) > 3:
             for rep in ("csr", "matrix_free"):
                 pair = h.diagonalize(k=1, representation=rep)
@@ -219,12 +224,13 @@ def soc_data():
 
 def test_scalar_lz_blocks_and_unrestricted_ab_ba():
     m, labels = scalar_data()
+    axial_labels: list[tuple[int, ...]] = list(labels)
 
     def total(w):
         return (
             w.bit_count(),
             sum(row[1] for i, row in enumerate(labels) if w >> i & 1),
-            sum(row[2] for i, row in enumerate(labels) if w >> i & 1),
+            sum(row[2] for i, row in enumerate(axial_labels) if w >> i & 1),
         )
 
     for real in (True, False):
@@ -446,7 +452,7 @@ def test_directed_conservation_and_validation(capsys):
     d.set_symmetry_groups("JZ", "U1Fermi")
     charges = [d.Q(q, 1) for q in (-3, -1, 1, 3)]
     d.initialize_system(4, sector={1: 2})
-    opts = dict(orbital_layout="spinor", orbital_charges=charges)
+    build_qc = partial(d.get_qc_hamiltonian, orbital_layout="spinor", orbital_charges=charges)
     h = np.eye(4)
     g = np.zeros((4,) * 4)
     # The two real chemist pairs carry equal +2 transfers; their sum is nonzero.
@@ -456,19 +462,22 @@ def test_directed_conservation_and_validation(capsys):
     _, _, full = fock_matrix(h, bad, 1, 2)
     assert np.max(abs(full - np.diag(np.diag(full)))) == 0.125
     with pytest.raises(ValueError, match="g2e.*modes.*JZ"):
-        d.get_qc_hamiltonian(h1e=h, g2e=bad, **opts)
+        build_qc(h1e=h, g2e=bad)
     for value in (0.25, 1.2e-12):
         changed = h.copy()
         changed[0, 1] = value
         changed[1, 0] = value if value > 1e-10 else 0.4e-12
         with pytest.raises(ValueError, match="h1e.*modes.*JZ"):
-            d.get_qc_hamiltonian(h1e=changed, g2e=g, **opts)
-    cleaned = d.get_qc_hamiltonian(h1e=h, g2e=bad * 4e-12, iprint=1, **opts)
-    assert "discarded 4" in capsys.readouterr().out and cleaned._plan.forbidden_max == 5e-13
+            build_qc(h1e=changed, g2e=g)
+    cleaned = build_qc(h1e=h, g2e=bad * 4e-12, iprint=1)
+    assert (
+        "discarded 4" in capsys.readouterr().out
+        and getattr(cleaned._plan, "forbidden_max") == 5e-13
+    )
     np.testing.assert_array_equal(cleaned.to_scipy_csr().toarray(), 2 * np.eye(6))
     perturbed = h.astype(np.complex128)
     perturbed[0, 0] += 2e-13j
-    cleaned = d.get_qc_hamiltonian(h1e=perturbed, g2e=g, iprint=1, **opts)
+    cleaned = build_qc(h1e=perturbed, g2e=g, iprint=1)
     assert "symmetrized 1 allowed integral entries" in capsys.readouterr().out
     assert perturbed[0, 0].imag == 2e-13
     np.testing.assert_array_equal(cleaned.to_scipy_csr().toarray(), 2 * np.eye(6))
@@ -481,24 +490,30 @@ def test_directed_conservation_and_validation(capsys):
         {"orbital_charges": None},
     ):
         with pytest.raises(ValueError):
-            d.get_qc_hamiltonian(h1e=h, g2e=g, **(opts | altered))
+            build_qc(
+                h1e=h,
+                g2e=g,
+                orbital_layout=altered.get("orbital_layout", "spinor"),
+                orbital_charges=altered.get("orbital_charges", charges),
+                integral_layout=altered.get("integral_layout"),
+            )
     wrong = g.copy()
     wrong[1, 0, 2, 3] = 0.5
     with pytest.raises(ValueError, match="permutation"):
-        d.get_qc_hamiltonian(h1e=h, g2e=wrong, **opts)
+        build_qc(h1e=h, g2e=wrong)
     with pytest.raises(TypeError, match="float64"):
-        d.get_qc_hamiltonian(h1e=h.astype(np.float32), g2e=g, **opts)
+        build_qc(h1e=h.astype(np.float32), g2e=g)
     d.initialize_system(4, orb_sym=[0] * 4)
     with pytest.raises(ValueError, match="orb_sym"):
-        d.get_qc_hamiltonian(h1e=h, g2e=g, **opts)
+        build_qc(h1e=h, g2e=g)
     d.set_symmetry_groups("U1Fermi", "Z4Fermi")
     d.initialize_system(4)
     with pytest.raises(ValueError, match="Fermi"):
-        d.get_qc_hamiltonian(h1e=h, g2e=g, **opts)
+        build_qc(h1e=h, g2e=g)
     d.set_symmetry_groups("U1Fermi", "LZ")
     d.initialize_system(4)
     with pytest.raises(ValueError, match="ordered groups"):
-        d.get_qc_hamiltonian(h1e=h, g2e=g, **opts)
+        build_qc(h1e=h, g2e=g)
 
 
 def test_complex_spatial_extraction_against_ao_contractions():
@@ -635,17 +650,20 @@ def verify_weak_proposals(device):
     diagonal, strong = proposal.deterministic(x)
     np.testing.assert_allclose(diagonal.cpu(), matrix.diagonal(), atol=1e-12)
     weak = proposal.draw(x, n_draws=256, generator=torch.Generator(device=x.device).manual_seed(55))
+    assert weak is not None
     assert len(weak.values) > 0 and len(strong.values) > 0
     magnitudes = abs(matrix)
     masses = np.where((magnitudes < threshold) & ~np.eye(len(x), dtype=bool), magnitudes, 0).sum(
         axis=1
     )
     for events in (strong, weak):
+        assert events is not None
         cols = [ranks[tuple(row)] for row in events.states.tolist()]
         bra = events.rows.cpu().numpy()
         values = matrix[bra, cols]
         np.testing.assert_allclose(events.values.cpu(), values, atol=2e-12, rtol=0)
         if events is weak:
+            assert events.log_probability is not None
             np.testing.assert_allclose(
                 events.log_probability.exp().cpu(), abs(values) / masses[bra], atol=1e-12
             )

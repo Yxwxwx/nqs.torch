@@ -1,5 +1,7 @@
 """Numerical checks of coalesced and path-based local-energy sampling."""
 
+from typing import TypedDict
+
 import numpy as np
 import pytest
 import torch
@@ -12,11 +14,19 @@ from nqs_torch.hamiltonian._proposal import RNG_STEPS, categorical, quantile_lev
 from nqs_torch.local_energy._sampling import row_events
 
 
+class _Options(TypedDict, total=False):
+    method: str
+    n_draws: int
+    execution: str
+    threshold: float
+    chunk_size: int
+
+
 def constant_log(x):
     return torch.zeros(len(x), device=x.device, dtype=torch.float64)
 
 
-def rng(seed=17, device="cpu"):
+def rng(seed=17, device: str | torch.device = "cpu"):
     return torch.Generator(device=device).manual_seed(seed)
 
 
@@ -42,7 +52,7 @@ def test_external_exact_rows_threshold_and_sampling_moments():
     external = Rows()
     psi = torch.tensor([1, 1 + 0.3j, -0.3 + 1.7j], dtype=torch.complex128)
     x = torch.tensor([[0], [1], [2], [0]], dtype=torch.int32)
-    options = dict(method="semistochastic", n_draws=17, execution="torch")
+    options: _Options = _Options(method="semistochastic", n_draws=17, execution="torch")
 
     def model(configurations):
         return psi[configurations[:, 0]].log()
@@ -65,6 +75,7 @@ def test_external_exact_rows_threshold_and_sampling_moments():
 
     _, strong, weak = row_events(h.connections(x[:1]), 0.2, 3, rng())
     assert strong.states[:, 0].tolist() == [1]
+    assert weak is not None and weak.log_probability is not None
     assert weak.states[:, 0].tolist() == [2, 2, 2]
     torch.testing.assert_close(weak.log_probability, torch.zeros_like(weak.log_probability))
 
@@ -120,7 +131,7 @@ def test_direct_external_probabilities_counts_and_large_effective_weight(monkeyp
         assert device.type == "cpu" and chunk_size == 4096
         return 1
 
-    model.inference_chunk_size = inference_chunk_size
+    setattr(model, "inference_chunk_size", inference_chunk_size)
     # A native prepare callback can accept only its two documented keywords.
     monkeypatch.setattr(Direct.prepare_connections, "__signature__", object(), raising=False)
     x = torch.tensor([[0], [0]])
@@ -160,7 +171,7 @@ def test_custom_direct_paths_replay_and_nulls():
     diagonal, strong = plan.deterministic(x[:1])
     assert diagonal.item() == 1.5
     assert not len(strong.values)  # The strong mixed slot is diagonal for this center.
-    options = dict(method="direct", threshold=0.5, n_draws=2)
+    options: _Options = _Options(method="direct", threshold=0.5, n_draws=2)
     z = local_energy(h, model, x, **options, generator=rng(19))
     torch.testing.assert_close(z, local_energy(h, model, x, **options, generator=rng(19)))
     expected = local_energy(h, model, x[:1])[0]
@@ -202,10 +213,11 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
         h = one_site(np.array([[1, 0.2, -0.3], [0.2, 2, 0], [-0.3, 0, 3]]))
         x = torch.zeros((256, 1), device="cuda", dtype=torch.int64)
         for method in ("semistochastic", "direct"):
-            options = dict(method=method, threshold=0.6, n_draws=4, generator=rng(device=x.device))
-            a = local_energy(h, constant_log, x, **options)
-            options["generator"].manual_seed(17)
-            b = local_energy(h, constant_log, x, **options)
+            generator = rng(device=x.device)
+            options: _Options = _Options(method=method, threshold=0.6, n_draws=4)
+            a = local_energy(h, constant_log, x, **options, generator=generator)
+            generator.manual_seed(17)
+            b = local_energy(h, constant_log, x, **options, generator=generator)
             torch.testing.assert_close(a, b)
             assert (a.mean() - 0.9).abs() <= 5 * a.std() / len(a) ** 0.5 + 1e-13
         rng_host = np.random.default_rng(43)
@@ -218,7 +230,7 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
             proposal = qc.prepare_connections(threshold=0.4, device=x.device)
             assert isinstance(proposal, MolecularProposal) and proposal.packed_slots > 0
         for method in ("direct", "semistochastic"):
-            options = dict(method=method, threshold=0.4, n_draws=17, chunk_size=257)
+            options: _Options = _Options(method=method, threshold=0.4, n_draws=17, chunk_size=257)
             generator = rng(29, x.device)
             with monkeypatch.context() as patch:
                 patch.setattr(_api, "packed_direct_value_budget", lambda device: 1 << 12)
@@ -282,7 +294,10 @@ def test_rhf_probability_sum_sign_and_point_group(monkeypatch):
     g = (scales + scales.T) * same_pg
     h = rhf(n, np.diag(np.arange(n) * 0.12), g, labels=labels)
     x = torch.tensor([[3, 0, 3, 0, 3, 0]])
+    from nqs_torch.hamiltonian._qc_proposal import MolecularProposal
+
     plan = h.prepare_connections(threshold=0.2, device=x.device)
+    assert isinstance(plan, MolecularProposal)
     phase = torch.tensor([0.08, -0.21, 0.38, 0.7, -0.17, 0.4], dtype=torch.float64)
 
     def model(y):
@@ -349,10 +364,11 @@ def test_rhf_probability_sum_sign_and_point_group(monkeypatch):
     deterministic = diagonal.sum() + (strong.values * (model(strong.states) - model(x)).exp()).sum()
     expected = local_energy(h, model, x)[0]
     torch.testing.assert_close(deterministic + raw.sum(), expected, atol=1e-12, rtol=1e-12)
-    options = dict(method="direct", threshold=0.2, n_draws=3, generator=rng())
-    y = local_energy(h, model, x.repeat(4096, 1), **options)
-    for samples, contribution in ((y.real, raw.real), (y.imag, raw.imag)):
-        variance = ((contribution.square() / probability).sum() - contribution.sum() ** 2) / 3
+    y = local_energy(
+        h, model, x.repeat(4096, 1), method="direct", threshold=0.2, n_draws=3, generator=rng()
+    )
+    for samples, component in ((y.real, raw.real), (y.imag, raw.imag)):
+        variance = ((component.square() / probability).sum() - component.sum() ** 2) / 3
         torch.testing.assert_close(samples.var(), variance, atol=1e-14, rtol=0.12)
     assert (y.mean() - expected).abs() < 5 * y.std() / len(y) ** 0.5
 
@@ -407,7 +423,7 @@ def test_zero_axis_mixed_parity_direct_and_concurrent_generators():
     builder.add_term("cd", [0, 2], 0.08).add_term("cd", [2, 0], 0.08)
     h = d.get_hamiltonian(builder.finalize(fermionic_ops="cd"))
     x = torch.tensor([[1, 1, 0], [1, 2, 0]]).repeat_interleave(1024, dim=0)
-    options = dict(method="direct", threshold=0.1, n_draws=2)
+    options: _Options = _Options(method="direct", threshold=0.1, n_draws=2)
 
     def run(seed):
         return local_energy(h, constant_log, x, **options, generator=rng(seed))

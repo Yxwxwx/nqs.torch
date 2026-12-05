@@ -24,6 +24,9 @@ def test_complex_rows_repeats_chunks_and_updated_model():
     h = one_site(matrix)
 
     class Model(torch.nn.Module):
+        psi: torch.Tensor
+        output: torch.Tensor
+
         def __init__(self):
             super().__init__()
             self.register_buffer("psi", torch.tensor([0.4j, -0.2 + 0.6j, 1 - 0.1j]))
@@ -46,7 +49,7 @@ def test_complex_rows_repeats_chunks_and_updated_model():
         np.testing.assert_allclose(
             local_energy(h, model, x, execution=execution, chunk_size=2), oracle, atol=1e-12
         )
-        model.psi[1] = 0.75 - 0.19j
+        model.psi[1] = model.psi.new_tensor(0.75 - 0.19j)
     assert model.training
     assert local_energy(h, model, x[:0]).shape == (0,)
 
@@ -142,7 +145,8 @@ def test_overridden_matrix_rows_reach_sampled_and_full_sum_estimators(device, mo
     calls = []
 
     class Shifted(Hamiltonian):
-        def connections(self, x, *, execution):
+        # Require execution to verify provider dispatch supplies it.
+        def connections(self, x, *, execution):  # pyright: ignore[reportIncompatibleMethodOverride]
             calls.append(execution)
             rows = super().connections(x, execution=execution)
             return rows._replace(diagonal=rows.diagonal + 4)
@@ -154,10 +158,12 @@ def test_overridden_matrix_rows_reach_sampled_and_full_sum_estimators(device, mo
         rows = original(x)
         return rows._replace(diagonal=rows.diagonal + 4)
 
-    base.connections = rows_only
+    setattr(base, "connections", rows_only)
     x = torch.tensor([[1], [0], [1]], device=device)
 
     class Uniform(torch.nn.Module):
+        log_amplitude: torch.Tensor
+
         def forward(self, y):
             return self.log_amplitude.expand(len(y))
 
@@ -337,7 +343,8 @@ def test_padded_cuda_exchange_and_signed_model():
     h = d.get_hamiltonian(builder.finalize())
     x = (torch.arange(16, device="cuda")[:, None] >> torch.arange(32, device="cuda")) & 1
     x[1::2, -1] = 1
-    assert h._packed_rows(x, "auto", padded=True)[1].row_offsets is None
+    packed = h._packed_rows(x, "auto", padded=True)
+    assert packed is not None and packed[1].row_offsets is None
     assert h._packed_rows(x, "auto") is None
     old_rows = h.connections(x, execution="torch")
     for value, expected in zip(h.connections(x), old_rows, strict=True):
@@ -461,7 +468,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch, native_namespace):
             a[0, :, 0] = 0
             a[1, 0, 0] = torch.nan
             a[2] = torch.eye(n, dtype=a.dtype)
-            a[2, 0, 0] = complex(1e-312, -1e-311)
+            a[2, 0, 0] = a.new_tensor(complex(1e-312, -1e-311))
             matrices = a.mT.contiguous().cuda().mT
             magnitude, phase = slogdet(matrices).unbind(-1)
             expected_phase, expected_log = torch.linalg.slogdet(a[3:])
@@ -622,7 +629,7 @@ def test_cuda_long_rows_with_empty_tiles_and_nodes():
     logs = torch.zeros(5 + n + 3, device=device, dtype=torch.complex128)
     logs[2:4] = -torch.inf
     logs[5 : 5 + n] = -750
-    logs[-3] = 0.4 + 0.25j
+    logs[-3] = logs.new_tensor(0.4 + 0.25j)
     logs[-2] = -torch.inf
     logs[-1] = torch.inf
 

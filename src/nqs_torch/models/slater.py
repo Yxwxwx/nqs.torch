@@ -55,6 +55,8 @@ def _orthogonal(orbitals):
 class Slater(nn.Module):
     """A trainable determinant with [spin orbitals, electrons] orbital columns."""
 
+    _modes: torch.Tensor
+
     def __init__(
         self,
         space,

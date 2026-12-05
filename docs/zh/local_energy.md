@@ -42,7 +42,7 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 - **分窗流式去重。** 压缩事件在有界显存窗口内流式处理；同一窗口内重复出现的目标组态只送入 `model` 求值一次，同时每条事件保留各自的矩阵元、抽样概率与所属行号用于最终归约。
 - **前向分块与缓存。** `chunk_size` 限制每次模型前向的批大小。设置 `amplitude_cache_bytes > 0` 可在单次 `local_energy` 调用内跨窗口复用精确组态振幅，传入 `cache_info={}` 可查看命中与求值统计。Hamiltonian 的静态查找表会跨调用复用，而振幅缓存严格限定在当前调用生命周期内。
 
-多 GPU 场景下，将中心组态切分到各 rank 并各自传入独立的 `torch.Generator` 即可；[VMC 驱动](vmc.md)会自动完成样本划分与带权归约。
+多 GPU 场景下，将中心组态切分到各 rank 并各自传入独立的 `torch.Generator` 即可；[VMC 驱动](vmc.md)会自动完成样本划分与带权归约。显存受限时，可传入 [`MemoryPolicy`](memory.md) 分别约束行去重窗口与前向分块上限。
 
 ## 接入自定义矩阵行
 
@@ -53,5 +53,3 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。 [可运行的 packed row adapter 示例](../../examples/custom_hamiltonian_rows.py)。
 
 `direct` 使用 `prepare_connections(*, threshold, device)` 返回带有 `deterministic(x)` 和 `draw(x, *, n_draws, generator)` 的 proposal。 `draw` 返回 `ConnectionEvents`，提供实际 bra 系数与每次尝试的无条件对数概率，概率分布包含空抽样。
-
-显存受限时，可用[显存预算](memory.md)分别设置行窗口和 forward 分块上限。

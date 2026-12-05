@@ -51,14 +51,14 @@ def _cofactors(matrix, weight, scale, *, accelerator=None):
     if accelerator is not None and not matrix.requires_grad:
         if not torch._C._are_functorch_transforms_active():
             return accelerator(matrix, weight, scale)
-        if torch._C._functorch.is_batchedtensor(matrix):
+        if torch._C._functorch.is_batchedtensor(matrix):  # pyright: ignore[reportAttributeAccessIssue]
             return _VmapCofactors.apply(matrix, weight, scale.expand_as(weight), accelerator)
     if order >= 8 and matrix.device.type == "cpu" and not torch.compiler.is_compiling():
         if not torch._C._are_functorch_transforms_active():
             return _cpu_cofactors(matrix, weight, scale)
         # Preserve the SVD rounding path for transformed complex sums, where
         # cancellation between terms can amplify even small cofactor changes.
-        if not matrix.is_complex() and torch._C._functorch.is_batchedtensor(matrix):
+        if not matrix.is_complex() and torch._C._functorch.is_batchedtensor(matrix):  # pyright: ignore[reportAttributeAccessIssue]
             return _VmapCofactors.apply(matrix, weight, scale.expand_as(weight), _cpu_cofactors)
     return _svd_cofactors(matrix, weight, scale)
 
@@ -113,6 +113,7 @@ def _cpu_cofactors(matrix, weight, scale):
     return result
 
 
+# PyTorch supplies one tangent or gradient per actual forward argument at runtime.
 class _VmapCofactors(torch.autograd.Function):
     """Expose the mapped dimension to a cofactor implementation on physical tensors."""
 
@@ -125,7 +126,7 @@ class _VmapCofactors(torch.autograd.Function):
         pass
 
     @staticmethod
-    def vmap(info, in_dims, matrix, weight, scale, operation):
+    def vmap(info, in_dims, matrix, weight, scale, operation):  # pyright: ignore[reportIncompatibleMethodOverride]
         def batch_first(tensor, dim):
             if dim is None:
                 return tensor.expand(info.batch_size, *tensor.shape)
@@ -137,7 +138,7 @@ class _VmapCofactors(torch.autograd.Function):
         )
         # Outer transforms must see a differentiable, shape-preserving implementation.
         if any(
-            torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+            torch._C._functorch.is_functorch_wrapped_tensor(tensor)  # pyright: ignore[reportAttributeAccessIssue]
             for tensor in (matrix, weight, scale)
         ):
             return _svd_cofactors(matrix, weight, scale), 0
@@ -162,7 +163,7 @@ class _ScaledTerms(torch.autograd.Function):
         ctx.save_for_forward(matrix, weight, scale, signs, logs)
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx, grad):  # pyright: ignore[reportIncompatibleMethodOverride]
         matrix, weight, scale, signs, logs = ctx.saved_tensors
         grad_matrix = grad_weight = None
         if ctx.needs_input_grad[0]:
@@ -173,7 +174,7 @@ class _ScaledTerms(torch.autograd.Function):
         return grad_matrix, grad_weight, None, None, None, None
 
     @staticmethod
-    def jvp(ctx, d_matrix, d_weight, _d_scale, _d_signs, _d_logs, _d_weighted_logs):
+    def jvp(ctx, d_matrix, d_weight, _d_scale, _d_signs, _d_logs, _d_weighted_logs):  # pyright: ignore[reportIncompatibleMethodOverride]
         matrix, weight, scale, signs, logs = ctx.saved_tensors
         cofactor = _cofactors(matrix, weight, scale)
         d_weight_term = weight_derivative(signs, logs, scale, d_weight)

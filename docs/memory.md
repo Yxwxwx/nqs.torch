@@ -1,6 +1,8 @@
 # Memory budgets
 
-Set a per-rank planning budget on `MCState` for sampled VMC. For independent energy evaluation, pass the same policy to `local_energy`.
+[简体中文](zh/memory.md) · [Documentation](README.md)
+
+Attach a per-rank `MemoryPolicy` to `MCState` to bound workspace memory across sampled VMC stages. For standalone local-energy evaluation, pass the same policy directly to `local_energy`.
 
 ```python
 from nqs_torch.estimator import LocalEnergyEstimator
@@ -15,21 +17,26 @@ estimator = LocalEnergyEstimator(chunk_size="auto", amplitude_cache_bytes="auto"
 preconditioner = MinSR(memory_budget_bytes="auto")
 ```
 
-Pass these three objects and your PyTorch optimizer to `VMC`. Inspect the most recent limits with `state.memory_report()`. For standalone `local_energy`, supply a dictionary as `cache_info` to observe the row, window and forward limits and cache activity.
+Pass `state`, `estimator`, `preconditioner`, and your PyTorch optimizer to `VMC`. Call `state.memory_report()` to inspect the most recent planned limits. For standalone `local_energy`, pass a dictionary as `cache_info` to record row, window, and forward-chunk limits along with amplitude-cache statistics.
 
-A numeric budget is an upper limit on the workspaces covered by the plan. It does not reserve GPU memory. `budget_bytes="auto"` uses current CUDA availability with headroom for other allocations. On other devices it starts from a 2 GiB planning limit. The plan counts backing tensor storage and estimates new optimizer state, so slices sharing storage do not each consume the size of their backing tensor. A custom forward, provider, or optimizer can allocate substantial workspace outside the plan. Treat device and allocator peaks as measurements in addition to the plan's estimates.
+## How planning works
 
-If a step runs out of workspace after drawing samples, the sampler and RNG may already have advanced. Resume from a checkpoint to replay the original sample stream.
+A numeric `budget_bytes` caps the live workspaces covered by the planner—it does not pre-reserve GPU memory. Setting `budget_bytes="auto"` derives the ceiling from currently available CUDA memory while leaving headroom for other allocations; on non-CUDA devices, `"auto"` starts from a 2 GiB planning limit.
 
-Numeric chunk and cache arguments remain upper limits. `amplitude_cache_bytes=0` disables the optional table of neighbor amplitudes. The exact evaluator can hold several bounded row blocks together for deduplication. Stochastic proposal blocks keep their random-draw layout and only adjust the subsequent deterministic evaluation. These choices preserve the selected precision and do not change the Hamiltonian, sample counts or local-energy method. `memory=None` uses the existing unmanaged path. `tune=False` uses single-block exact windows and skips the optional managed neighbor CUDA Graph.
+The planner deduplicates tensors by underlying storage so slices sharing one backing buffer are counted once, and estimates lazy optimizer states that will be allocated on the first optimizer step. Because custom `forward` passes, row providers, or third-party optimizers can allocate outside the planner's visibility, always monitor actual device and caching-allocator peak memory alongside `memory_report()`.
 
-For eligible packed evaluations, MCState can time two bounded forward tiles on deduplicated configurations from the current estimate. It reuses the selected tile and reports the one-time calibration cost. Calibration leaves the sampler and optimizer state untouched.
+If a step exhausts workspace after drawing configurations, the sampler and RNG streams may already have advanced; resume from an HDF5 checkpoint if you need to replay the exact sample stream.
 
-The built-in Transformer accounts for sequence length and attention buffers when sizing forward tiles. Its autoregressive decode session releases the key/value cache after sampling, so the next stage can use that space. On supported NVIDIA devices, large native FP64 Transformer forwards use fused LayerNorm during inference.
+## Chunking, caching, and tile calibration
 
-## Distributed MinSR
+- **Explicit caps and defaults.** Numeric `chunk_size` and `amplitude_cache_bytes` values remain hard upper bounds (`amplitude_cache_bytes=0` disables the optional neighbor amplitude table). Passing `memory=None` keeps the existing unmanaged execution path. Setting `tune=False` restricts exact local energy to single-block windows and disables the budget-managed neighbor CUDA Graph.
+- **Exact vs. stochastic local energy.** Exact evaluation can group several bounded row blocks into one shared deduplication window. Stochastic estimators keep their original random-draw block layout and adjust only the subsequent deterministic evaluation. Planning never alters your chosen precision, Hamiltonian, sample count, or local-energy method.
+- **Forward-tile calibration.** On eligible packed evaluations, `MCState` can benchmark two bounded forward tile sizes on deduplicated configurations from the current estimate, verify numerical agreement, reuse the faster tile, and report the one-time calibration time—without mutating sampler or optimizer state.
+- **Built-in `Transformer` accounting.** Forward-tile sizing accounts for sequence length and attention buffers. Autoregressive decode sessions release their KV cache as soon as sampling completes so later stages can reuse that memory. On supported NVIDIA GPUs, large native `float64` Transformer inference runs with fused LayerNorm.
 
-With two or more ranks, request row-sharded Gram storage and a sharded matrix-vector solve:
+## Row-sharded distributed MinSR
+
+With two or more ranks, `MinSR` can distribute the sample-space Gram matrix by rows and solve it with matrix-free distributed conjugate gradients:
 
 ```python
 preconditioner = MinSR(
@@ -42,6 +49,10 @@ preconditioner = MinSR(
 )
 ```
 
-Both exact factor and dense-derivative routes can form Gram blocks directly on their owners. CG keeps the Gram distributed and exchanges linear-size vectors. The reported `solver_residual` is the parameter-space primal residual, and `solver_dual_residual` is the residual of the shifted sample-space system. Both are recomputed from the solution. A sharded Gram requires CG in this release. You can also set each selector to `"auto"` to allow alternatives along that axis. With both set to `"auto"`, MinSR uses replicated Cholesky when the estimated work fits and can select sharded CG when it does not. Explicit storage and solver choices constrain that decision.
+Both exact factorized and dense-derivative paths assemble each rank's Gram rows directly on the owning rank. During CG, the Gram matrix stays sharded and ranks exchange only vectors of length $O(N_s)$. Step diagnostics report both `solver_residual` (the parameter-space primal residual) and `solver_dual_residual` (the shifted sample-space residual), each independently recomputed from the returned direction.
 
-See [the standalone VMC example](../examples/memory_budget_vmc.py) and [the Chinese guide](zh/memory.md).
+In this release, a sharded Gram matrix always uses CG. Leaving `gram_storage="auto"` and `solver="auto"` allows `MinSR` to select replicated Cholesky when the estimated workspace fits the budget and switch to sharded CG when memory is tight; setting either option explicitly constrains the planner to your choice.
+
+---
+
+Example: [Standalone memory-budget VMC](../examples/memory_budget_vmc.py)

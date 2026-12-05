@@ -138,7 +138,15 @@ def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto")
     return matrix
 
 
-def _matrix_free(h, chunk_size, *, device="cpu", index_budget=0, execution="auto", shard=None):
+def _matrix_free(
+    h,
+    chunk_size,
+    *,
+    device: str | torch.device = "cpu",
+    index_budget=0,
+    execution="auto",
+    shard=None,
+):
     basis = h.index
     device = torch.device(device)
     nvidia = use_nvidia_triton(device, execution)
@@ -232,6 +240,10 @@ def as_linear_operator(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET
             return binary.matmat(v, valid_chunk)
         return _matrix_free(h, valid_chunk)(torch.from_numpy(v)).numpy()
 
-    return LinearOperator(
-        (d, d), dtype=dtype, matvec=lambda v: matmat(v.reshape(-1, 1))[:, 0], matmat=matmat
+    # SciPy accepts callback keywords through LinearOperator.__new__.
+    return LinearOperator(  # pyright: ignore[reportCallIssue]
+        (d, d),
+        dtype=dtype,  # pyright: ignore[reportCallIssue]
+        matvec=lambda v: matmat(v.reshape(-1, 1))[:, 0],  # pyright: ignore[reportCallIssue]
+        matmat=matmat,  # pyright: ignore[reportCallIssue]
     )

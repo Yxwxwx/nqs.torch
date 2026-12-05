@@ -155,12 +155,13 @@ def test_selected_dense_graphs_and_scaling():
     y[5, 3] ^= 1
     with torch.no_grad():
         prepared = prepare_neighbors(m, centers, n_neighbors=len(centers) * 20)
+        assert prepared is not None
         torch.testing.assert_close(prepared.logpsi.exp(), m(centers).exp())
         torch.testing.assert_close(
             prepared.evaluate(parent, y).exp(), m(y).exp(), rtol=1e-10, atol=1e-12
         )
         assert prepared.evaluate(parent[:0], y[:0]).numel() == 0
-        with m.register_forward_hook(lambda module, args, value: value + 0.5):
+        with m.register_forward_hook(lambda module, args, value: value + 0.5):  # pyright: ignore[reportOperatorIssue]
             assert prepare_neighbors(m, centers, n_neighbors=len(centers) * 20) is None
 
 
@@ -226,7 +227,7 @@ def test_product_nodes_law_and_capability_isolation():
         next(m.parameters())[0] = 0.3
     assert not torch.allclose(product(x).real.softmax(0), m(x).real.softmax(0))
     phase = Field()
-    phase.register_forward_hook(lambda m, args, v: 1j * v)
+    phase.register_forward_hook(lambda m, args, v: 1j * v)  # pyright: ignore[reportOperatorIssue]
     torch.testing.assert_close(ProductWavefunction(m, phase)(x).real, m(x).real)
 
 
@@ -247,7 +248,9 @@ def test_sparse_charge_blocks_and_graded_exchange():
     values = model.amplitude(x, log_scale=0)
     torch.testing.assert_close(values.real, torch.tensor([-2.0, -2.0], dtype=torch.float64))
     values.real.sum().backward()
-    assert next(model.parameters()).grad.item() == pytest.approx(-2.0)
+    grad = next(model.parameters()).grad
+    assert grad is not None
+    assert grad.item() == pytest.approx(-2.0)
     wrong = Space([site, site], target=Q(1, groups=groups))
     with pytest.raises(ValueError, match="charge"):
         TensorNetworkWavefunction(wrong, graph, site_inds=("a", "b"), site_basis=basis)
@@ -276,7 +279,9 @@ def test_sparse_charge_blocks_and_graded_exchange():
     with pytest.raises(NotImplementedError, match="configuration vmap"):
         torch.vmap(lambda row: m(row[None])[0])(x)
     m.amplitude(x, log_scale=0).real.sum().backward()
-    assert sorted(p.grad.item() for name, p in m.named_parameters() if name.endswith("real")) == [
+    gradients = [p.grad for name, p in m.named_parameters() if name.endswith("real")]
+    assert all(grad is not None for grad in gradients)
+    assert sorted(grad.item() for grad in gradients if grad is not None) == [
         1.0,
         2.0,
     ]
@@ -287,7 +292,7 @@ def test_sparse_charge_blocks_and_graded_exchange():
     )
 
 
-def projected_mps(scale=1):
+def projected_mps(scale: int | complex = 1):
     qtn = pytest.importorskip("quimb.tensor")
     weights = np.sqrt(np.array([[0.45, 0.05], [0.40, 0.10]]))
     left = scale * np.diag([1.0, -1.0])
@@ -307,11 +312,16 @@ def test_projected_born_law_and_raw_sample_logs():
     root = x[:1, :0]
     for model, scale in ((m, 1), (phase, -3j)):
         z = log_born_normalizer(model, space=model.space, device=x.device)
+        assert z is not None
         assert z.item() == pytest.approx(np.log(0.45 * abs(scale) ** 2))
-        prob = conditional_log_probs(model, root, site=0).exp()
+        root_logp = conditional_log_probs(model, root, site=0)
+        assert root_logp is not None
+        prob = root_logp.exp()
         torch.testing.assert_close(prob, torch.tensor([[1 / 9, 8 / 9]], dtype=torch.float64))
+        next_logp = conditional_log_probs(model, x[:, :1], site=1)
+        assert next_logp is not None
         torch.testing.assert_close(
-            conditional_log_probs(model, x[:, :1], site=1).exp(),
+            next_logp.exp(),
             torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64),
         )
         expected = torch.tensor([np.sqrt(0.05), -np.sqrt(0.40)], dtype=torch.complex128) * scale
@@ -333,7 +343,12 @@ def test_projected_born_law_and_raw_sample_logs():
     for seed in range(4):
         row, omega = tn.sample_configuration(seed=seed)
         prefix = torch.tensor([row])
-        lp = sum(conditional_log_probs(free, prefix[:, :j], site=j)[0, row[j]] for j in range(2))
+        selected = []
+        for j in range(2):
+            logp = conditional_log_probs(free, prefix[:, :j], site=j)
+            assert logp is not None
+            selected.append(logp[0, row[j]])
+        lp = torch.stack(selected).sum()
         assert lp.exp().item() == pytest.approx(omega)
 
     # A compressed TN tree must preserve independent stochastic observations on repeats.
@@ -350,6 +365,7 @@ def test_projected_born_law_and_raw_sample_logs():
     rng = torch.Generator().set_state(state.estimator_rng.get_state())
     obs = state.estimate(h, samples=counted, estimator=est)
     expanded = est(h, m, counted.configurations.repeat_interleave(counted.counts, 0), generator=rng)
+    assert obs.m2_abs is not None
     for i, draws in enumerate(expanded.split(counted.counts.tolist())):
         torch.testing.assert_close(obs.values[i], draws.mean())
         torch.testing.assert_close(obs.m2_abs[i], (draws - draws.mean()).abs().square().sum())
@@ -376,6 +392,7 @@ def test_mps_session_lifetime_and_workspace():
     config = dict(space=model.space, device=torch.device("cpu"))
     session = prepare_autoregressive(model, **config, cache="auto", memory_budget_bytes=1 << 20)
     root = torch.empty((1, 0), dtype=torch.long)
+    assert session is not None
     _, anchor = session.step(root, site=0, cache=session.initial(1))
     copies = session.branch(anchor, torch.tensor([0, 0]))
     child = torch.tensor([[0], [1]])
@@ -389,7 +406,9 @@ def test_mps_session_lifetime_and_workspace():
         next(model.parameters())[0].zero_()
     with pytest.raises(ValueError, match="zero Born"):
         conditional_log_probs(model, child[:1], site=1)
-    assert log_born_normalizer(model, **config).exp().item() == pytest.approx(0.40)
+    normalizer = log_born_normalizer(model, **config)
+    assert normalizer is not None
+    assert normalizer.exp().item() == pytest.approx(0.40)
     only = sample(2**36, method="tree")
     assert only.configurations.tolist() == [[1, 0]] and only.counts.tolist() == [2**36]
     with torch.no_grad():

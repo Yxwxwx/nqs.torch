@@ -3,6 +3,7 @@
 from collections import defaultdict
 from math import prod
 from operator import index
+from typing import Any, cast
 
 import torch
 
@@ -25,8 +26,8 @@ def _charge(values, groups, symmetry):
 
 class SparseContraction:
     def __init__(self, tn, skeleton, space, site_inds, site_basis, optimize):
-        import cotengra as ctg
-        import symmray as sr
+        import cotengra as ctg  # pyright: ignore[reportMissingImports]
+        import symmray as sr  # pyright: ignore[reportMissingImports]
 
         self.skeleton = skeleton
         self.inds = site_inds
@@ -75,7 +76,7 @@ class SparseContraction:
                     symmetry=symmetry,
                     fermionic=fermionic,
                     charge=a.charge,
-                    indices=[(ix.dual, ix.linearmap) for ix in a.indices],
+                    indices=[(ix.dual, getattr(ix, "linearmap")) for ix in a.indices],
                     sectors=sorted(a.blocks),
                     label=a.label,
                     phases=sorted(getattr(a, "phases", {}).items()),
@@ -100,7 +101,7 @@ class SparseContraction:
             ):
                 raise ValueError("each site_basis must be a signed permutation of local IDs")
             for (k, _), q in zip(row, local, strict=True):
-                external = ix.linearmap[k][0]
+                external = getattr(ix, "linearmap")[k][0]
                 if external != _charge(q.values, groups, symmetry) or (
                     fermionic and first.symmetry.parity(external) != q.is_fermion
                 ):
@@ -113,7 +114,10 @@ class SparseContraction:
             next((tid, t.inds.index(ind)) for tid, t in tn.tensor_map.items() if ind in t.inds)
             for ind in site_inds
         )
-        tree = ctg.array_contract_tree(inputs, (), shapes=shapes, optimize=optimize)
+        tree = cast(
+            ctg.ContractionTree,
+            ctg.array_contract_tree(inputs, (), shapes=shapes, optimize=optimize),
+        )
         self.path = tree.get_path()
         self.row_bytes = 128 * (len(site_inds) + len(tensors)) + 64 * (
             sum(prod(s) for s in shapes) + int(tree.total_write()) + 1
@@ -126,7 +130,7 @@ class SparseContraction:
 
     @torch.compiler.disable(reason="symmray uses configuration-dependent sparse block layouts")
     def __call__(self, arrays, x, exponent):
-        import quimb.tensor as qtn
+        import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 
         blocks = {}
         scale = exponent
@@ -136,7 +140,7 @@ class SparseContraction:
                 factor = torch.where(magnitude == 0, 1.0, magnitude)
             blocks[tid] = {k: v / factor for k, v in params.items()}
             scale = scale + factor.log()
-        network = qtn.unpack(blocks, self.skeleton)
+        network = cast(qtn.TensorNetwork, qtn.unpack(blocks, self.skeleton))
         # The adapter applies the decimal network exponent once in the returned scale.
         network.exponent = 0.0
         zero = next(iter(arrays[0].values())).reshape(-1)[0] * 0
@@ -158,9 +162,17 @@ class SparseContraction:
             if any(t.data.num_blocks == 0 for t in selected):
                 value = zero
             else:
-                data = selected.contract(
-                    all, output_inds=self.inds, optimize=self.path, preserve_tensor=True
-                ).data
+                # With preserve_tensor=True quimb returns a Tensor containing symmray blocks.
+                tensor = cast(
+                    qtn.Tensor,
+                    selected.contract(
+                        all,  # pyright: ignore[reportArgumentType]
+                        output_inds=self.inds,
+                        optimize=self.path,
+                        preserve_tensor=True,
+                    ),
+                )
+                data = cast(Any, tensor.data)
                 if data.fermionic:
                     data = data.phase_sync()
                 value = next(iter(data.blocks.values())).reshape(()) if data.num_blocks else zero

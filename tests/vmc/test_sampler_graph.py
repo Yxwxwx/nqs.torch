@@ -42,10 +42,13 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
     for step in range(5):
         if step:
             with torch.no_grad():
-                model.layers[0].weight.add_(0.01)
+                layer = model.layers[0]
+                assert isinstance(layer, nn.Linear)
+                layer.weight.add_(0.01)
                 if step == 3:
-                    model.layers[0].weight.data = model.layers[0].weight.detach().clone()
+                    layer.weight.data = layer.weight.detach().clone()
             eager.model.load_state_dict(model.state_dict())
+        assert execution is not None
         old_graph = execution.sampler_graph
         got = draw(captured)
         with patch.object(sampler_graph, "replay_trajectory", return_value=None):
@@ -63,6 +66,7 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
         assert actual_chains.accepted == eager_chains.accepted
         assert torch.equal(captured.sampler_rng.get_state(), eager.sampler_rng.get_state())
         if step:
+            assert execution is not None
             assert execution.sampler_graph is not None
         if step in (2, 4):
             assert execution.sampler_graph is old_graph

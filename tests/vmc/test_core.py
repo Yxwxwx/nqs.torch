@@ -178,8 +178,10 @@ def test_nnbf_matches_native_determinants_forward_and_backward():
     hidden = model.features(2 * x.double() - 1)
     expected = []
     for bits, features in zip(x, hidden, strict=True):
+        assert model.backflow is not None
         orbitals = model.orbitals + model.backflow(features).view(model.orbitals.shape)
         amplitude = orbitals[:, bits != 0].det().sum()
+        assert model.phase is not None
         angle = model.phase(features).squeeze()
         expected.append(amplitude * torch.exp(1j * angle))
     amplitudes = torch.stack(expected)
@@ -211,6 +213,7 @@ def test_spin_restricted_nnbf_matches_dense_fock_determinants_and_gradient(devic
     )
     masks = torch.stack(((x & 1) != 0, (x & 2) != 0), dim=-1).flatten(1)
     h = model.features((masks.reshape(-1, 4, 2).sum(-1) - 1).to(torch.float64))
+    assert model.backflow is not None
     spatial = model.orbitals + model.backflow(h).reshape(len(x), *model.orbitals.shape)
     spin_orbitals = spatial.new_zeros((len(x), 2, 8, 4))
     spin_orbitals[:, :, ::2, :2] = spatial
@@ -218,6 +221,7 @@ def test_spin_restricted_nnbf_matches_dense_fock_determinants_and_gradient(devic
     reference = torch.stack(
         [orbitals[:, mask].det().sum() for orbitals, mask in zip(spin_orbitals, masks, strict=True)]
     )
+    assert model.phase is not None
     reference = reference * torch.exp(1j * model.phase(h).squeeze(1))
     with torch.no_grad():
         torch.testing.assert_close(model(x).exp(), reference)
@@ -361,7 +365,8 @@ def test_full_sum_complex_rayleigh_and_gradient():
     torch.testing.assert_close(state.expect(second_H).real, torch.tensor(2.0, dtype=torch.float64))
     first = energy.real.item()
     vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.05))
-    assert vmc.run(6).energy.real < first
+    last = vmc.run(6)
+    assert last is not None and last.energy.real < first
 
 
 def test_full_sum_amplitude_vjp_includes_moving_nodes():
@@ -373,7 +378,10 @@ def test_full_sum_amplitude_vjp_includes_moving_nodes():
             self.theta = nn.Parameter(torch.zeros((), dtype=torch.float64))
 
         def amplitude(self, x, *, log_scale=0.0):
-            return torch.where(x[:, 0] == 0, 1.0, self.theta) * torch.exp(-log_scale)
+            return (
+                torch.where(x[:, 0] == 0, 1.0, self.theta)
+                * torch.as_tensor(log_scale, device=x.device, dtype=self.theta.dtype).neg().exp()
+            )
 
         def forward(self, x):
             x = self.amplitude(x, log_scale=x.new_zeros((), dtype=torch.float64))
@@ -409,6 +417,7 @@ def _check_shared_slater_lu(device, monkeypatch):
             model.orbitals.fill_(1)
             model.orbitals[0, :, 1] = torch.arange(3, device=device)
             model.orbitals[1, :, 1] = 3 * torch.arange(3, device=device)
+            assert model.backflow is not None
             model.backflow.weight.zero_()
             model.backflow.bias.zero_()
         auto = FullSumState(H.space, model, chunk_size=3)

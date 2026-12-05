@@ -30,7 +30,13 @@ def numeric(value):
 
 
 def _cutoff(cutoff):
-    if not np.isscalar(cutoff) or np.iscomplexobj(cutoff) or not np.isfinite(cutoff) or cutoff < 0:
+    value = np.asarray(cutoff)
+    if (
+        not np.isscalar(cutoff)
+        or value.dtype.kind not in "biuf"
+        or not np.isfinite(value)
+        or value < 0
+    ):
         raise ValueError("cutoff must be finite and nonnegative")
     return cutoff
 

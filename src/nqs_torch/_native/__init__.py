@@ -16,7 +16,7 @@ from nqs_torch._backend import nvidia_arch
 _SCHEMA = 1
 _OPERATOR_ABI = 1
 _FAMILIES = {"legacy": ("70",), "modern": ("80", "89")}
-_FAMILY_BY_ARCH = {
+_FAMILY_BY_ARCH: dict[tuple[int, int] | None, str] = {
     (int(arch[0]), int(arch[1])): family for family, arches in _FAMILIES.items() for arch in arches
 }
 _LOCK = Lock()
@@ -41,7 +41,7 @@ def _abi():
 def _manifest_path(family):
     package = f"nqs_torch_kernels_{family}"
     dist = distribution(package.replace("_", "-"))
-    return Path(dist.locate_file(f"{package}/manifest.json"))
+    return Path(str(dist.locate_file(f"{package}/manifest.json")))
 
 
 def _compatible(family, manifest):

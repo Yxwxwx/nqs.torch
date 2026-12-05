@@ -18,6 +18,7 @@ def _tiles(spatial, spins, factors, weights, chunk):
         yield spatial[:, None] * spin_values, spin_values, coefficients
 
 
+# PyTorch supplies one tangent or gradient per actual forward argument at runtime.
 class _SpinSum(torch.autograd.Function):
     """Retain shared operands, recomputing one term tile at a time for VJP/JVP."""
 
@@ -52,7 +53,7 @@ class _SpinSum(torch.autograd.Function):
         )
 
     @staticmethod
-    def backward(ctx, grad, _grad_peak):
+    def backward(ctx, grad, _grad_peak):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
         result = torch.zeros_like(spatial)
         for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):
@@ -62,7 +63,7 @@ class _SpinSum(torch.autograd.Function):
         return result, None, None, None, None, None, None, None, None
 
     @staticmethod
-    def jvp(ctx, tangent, *_):
+    def jvp(ctx, tangent, *_):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
         result = spatial.new_zeros(len(spatial))
         for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):

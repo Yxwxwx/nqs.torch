@@ -76,6 +76,7 @@ def test_nnbf_batch_products_and_factors_against_autograd():
     u = torch.randn(len(x), dtype=torch.complex128)
     direction = torch.randn_like(flatten(params))
     layout = log_derivative_factors(model)
+    assert layout is not None
     factors, _ = layout.evaluate(x, retain_products=False)
     gradients = {}
     for (weight, biases), (activation, delta) in zip(layout.parameters, factors, strict=True):
@@ -92,14 +93,18 @@ def test_nnbf_batch_products_and_factors_against_autograd():
     direction = direction[: derivatives.n_parameters]
     assert log_derivative_factors(model) is None
     assert linearize_log_wavefunction(model, x, memory_budget_bytes=1) is None
-    products, size = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    products_result = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    assert products_result is not None
+    products, size = products_result
     assert 0 < size <= 1 << 20
     torch.testing.assert_close(products.jvp(direction), jac @ direction.to(jac.dtype))
     torch.testing.assert_close(products.vjp(u), (jac.mH @ u).real)
     model.requires_grad_(False)
     assert linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20) is None
     model.extra.requires_grad_(True)
-    products, _ = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    products_result = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
+    assert products_result is not None
+    products, _ = products_result
     torch.testing.assert_close(products.vjp(u), torch.zeros_like(model.extra))
 
 

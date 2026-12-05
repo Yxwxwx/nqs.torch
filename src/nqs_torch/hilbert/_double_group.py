@@ -31,6 +31,7 @@ class AbelianDoubleGroup:
         """Return canonical charges. A single spinor must change sign under 2π."""
         if not isinstance(irrep, Integral) or isinstance(irrep, bool):
             raise TypeError("irrep must be an integer")
+        irrep = int(irrep)
         if not 0 <= irrep < len(self._labels):
             raise ValueError(f"invalid {self.group} irrep {irrep}")
         charges = self._labels[irrep]

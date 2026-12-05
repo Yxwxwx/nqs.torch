@@ -125,7 +125,7 @@ class MolecularRows:
         def antisym(a, b, i, j):
             return direct(a, i, b, j) - direct(a, j, b, i)
 
-        diagonal = h.diagonal().real
+        diagonal = np.real(h.diagonal())
         interaction = antisym(modes[:, None], modes, modes[:, None], modes)
         np_dtype = np.result_type(h, interaction)
         self.dtype = torch.complex128 if np_dtype.kind == "c" else torch.float64
@@ -138,7 +138,7 @@ class MolecularRows:
             else None
         )
         self._integrals = h, direct, mode_ids, pair_ids, antisym
-        self._diagonal = self._as_tensors(diagonal.real, interaction.real)
+        self._diagonal = self._as_tensors(diagonal, np.real(interaction))
         self._devices = {}
 
     @cached_property
@@ -208,7 +208,9 @@ class MolecularRows:
         from ._qc_occupations import OccupationTemplates
 
         h, direct, mode_ids, pair_ids, _ = self._integrals
-        na, nb = self.fixed_sz if self.bits == 2 else (self.fixed_spinors, 0)
+        populations = self.fixed_sz if self.bits == 2 else (self.fixed_spinors, 0)
+        assert populations is not None
+        na, nb = populations
         return OccupationTemplates(
             len(h) // self.bits, na, nb, self.bits, h, direct, mode_ids, pair_ids, self.constant
         )

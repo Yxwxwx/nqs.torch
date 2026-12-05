@@ -8,6 +8,7 @@ import torch
 def suffix_counts(space, budget=None):
     """Count reachable tails with Python integers, optionally bounding DP construction."""
     suffix = [{(0,) * len(space.axes): 1}]
+    entry = used = 0
     if budget is not None:
         # Conservative dict/set entry, tuple, integer charges and arbitrary-precision count.
         entry = 256 + 48 * len(space.axes) + sum(d.bit_length() for d in space.dims) // 8

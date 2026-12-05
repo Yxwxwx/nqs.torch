@@ -190,7 +190,6 @@ class AutoregressiveSampler:
                 raise ValueError("conditional probabilities or phases disagree with model forward")
             return logs
 
-        sample = self._tree if self.method == "tree" else self._iid
         session = prepare_autoregressive(
             model,
             space=self.space,
@@ -233,18 +232,24 @@ class AutoregressiveSampler:
             with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
                 args = (condition, finish, n_samples, generator, session, budget)
                 result = (
-                    sample(*args) if self.method == "tree" else sample(*args, compiled=compiled)
+                    self._tree(*args)
+                    if self.method == "tree"
+                    else self._iid(*args, compiled=compiled)
                 )
             # Check completed amplitudes before handing the batch to the estimator.
-            if mixed and not self.validate and not torch.isfinite(result.log_psi).all():
-                raise NumericalValueError("autoregressive sampling produced invalid log amplitudes")
+            if mixed and not self.validate:
+                logs = result.log_psi
+                if logs is None or not torch.isfinite(logs).all():
+                    raise NumericalValueError(
+                        "autoregressive sampling produced invalid log amplitudes"
+                    )
             if session is not None:
                 self.diagnostics.update(
                     cache_bytes=session.peak_bytes,
                     cache_materialization_bytes=session.materialized_bytes,
                     kv_materialization_bytes=session.materialized_bytes,
                 )
-            if self.method == "tree" and shared:
+            if self.method == "tree" and shared and session is not None:
                 self.diagnostics["tree_peak_bytes"] = max(
                     self.diagnostics["tree_peak_bytes"] + shared, session.peak_bytes
                 )
@@ -298,6 +303,7 @@ class AutoregressiveSampler:
                         condition, batch[:, :site], site, session, cache
                     )
                     if draw is not None:
+                        assert uniforms is not None
                         draw(values, uniforms[site], batch[:, site], logp)
                         continue
                     if uniforms is None:
@@ -353,7 +359,9 @@ class AutoregressiveSampler:
             # Slices and sibling subtrees may keep the same page alive many times.
             storage = {}
             for x, c, lp, kv in entries:
-                history = shared_tensors(kv) if kv is not None else ()
+                history = (
+                    shared_tensors(kv) if kv is not None and shared_tensors is not None else ()
+                )
                 for tensor in (x, c, lp, *history):
                     buf = tensor.untyped_storage()
                     storage[buf.data_ptr()] = buf.nbytes()
@@ -366,7 +374,7 @@ class AutoregressiveSampler:
         diagnostics = self.diagnostics
         bfs = self.traversal == "bfs"
         split_counts = _multinomial_counts
-        gather_children = None
+        gather_children = record_singletons = None
         if use_triton_count_tree(root.device, self.execution, self.space.dims):
             from nqs_torch._kernels.triton.sampler.tree import (
                 children,
@@ -396,6 +404,7 @@ class AutoregressiveSampler:
             # can produce at most dim children; budget before drawing or gathering them.
             per_row = dim * (8 * (site + 1) + 128) + 64
             if session is not None:
+                assert reserve_branch is not None
                 per_row += session.workspace(site) + dim * reserve_branch(site + 1)
             if site + 1 == length:
                 per_row += dim * forward_bytes
@@ -449,6 +458,7 @@ class AutoregressiveSampler:
             diagnostics["conditional_batches"] += depth
             child_cache = None
             if singletons:
+                assert record_singletons is not None
                 child = prefix.new_empty((len(prefix), length))
                 child[:, :site] = prefix
                 child_logp = logp.clone(memory_format=torch.contiguous_format)
@@ -457,7 +467,7 @@ class AutoregressiveSampler:
                     draws = split_counts(logs, count, generator)
                     record_singletons(draws, logs, child[:, j], child_logp)
                 child_count = torch.ones_like(count)
-                del draws, logs
+                draws = logs = None
             else:
                 logs, updated = self._conditional(condition, prefix, site, session, cache)
                 counts = split_counts(logs, count, generator)

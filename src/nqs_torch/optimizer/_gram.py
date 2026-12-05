@@ -37,6 +37,7 @@ class GramLayout:
     def add(self, matrix, update, owner, offset):
         if owner is not None:
             group = self.parallel.group
+            assert group is not None
             root = dist.get_global_rank(group, owner)
             with torch.profiler.record_function("vmc::communication"):
                 dist.reduce(update, dst=root, group=group)

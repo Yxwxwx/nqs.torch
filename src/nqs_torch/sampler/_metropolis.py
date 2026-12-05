@@ -82,6 +82,7 @@ class MetropolisSampler:
 
     def _born_weights(self, logabs, invalid):
         temper = self.sampling_power < 2.0
+        peak = None
         if temper:
             local_peak = logabs.max() if len(logabs) else logabs.new_full((), -torch.inf)
             peak, invalid = self.parallel.max_(torch.stack((local_peak, invalid)))
@@ -89,7 +90,7 @@ class MetropolisSampler:
             raise NumericalValueError(
                 "Metropolis encountered an invalid wavefunction, proposal ratio, or sampled node"
             )
-        return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if temper else None
+        return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if peak is not None else None
 
     def _proposal(self, model, x, logs, generator):
         proposed, correction = self.rule(self.space, x, generator=generator)

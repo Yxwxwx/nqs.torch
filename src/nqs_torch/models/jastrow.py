@@ -12,6 +12,8 @@ from ._ops._occupation import visible_bits, visible_features
 class Jastrow(nn.Module):
     """Each trainable coupling multiplies one unordered off-diagonal pair."""
 
+    _pairs: torch.Tensor
+
     def __init__(
         self,
         space,

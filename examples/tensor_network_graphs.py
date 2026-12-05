@@ -1,7 +1,7 @@
 """Compute exact amplitudes and Rayleigh quotients for three different quimb graphs."""
 
 import numpy as np
-import quimb.tensor as qtn
+import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 import torch
 
 from nqs_torch import HamiltonianDriver
@@ -22,9 +22,10 @@ def main():
     rng = np.random.default_rng(29)
     tree = qtn.TensorNetwork(
         [
-            qtn.Tensor(rng.normal(size=(2,) * 4), inds=("a", "b", "c", "d")),
+            # quimb Tensor accepts arrays as well as the scalar in its inferred signature.
+            qtn.Tensor(rng.normal(size=(2,) * 4), inds=("a", "b", "c", "d")),  # pyright: ignore[reportArgumentType]
             *(
-                qtn.Tensor(rng.normal(size=(2, 2)), inds=(bond, f"s{i}"))
+                qtn.Tensor(rng.normal(size=(2, 2)), inds=(bond, f"s{i}"))  # pyright: ignore[reportArgumentType]
                 for i, bond in enumerate("abcd")
             ),
         ]

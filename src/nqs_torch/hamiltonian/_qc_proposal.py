@@ -301,7 +301,7 @@ class MolecularProposal:
             torch.cat((singles.rows, doubles.rows)),
             torch.cat((singles.states, doubles.states)),
             torch.cat((singles.values, doubles.values)),
-            torch.cat((singles.log_probability, doubles.log_probability)),
+            torch.cat((singles.log_probability, doubles.log_probability)),  # pyright: ignore[reportArgumentType]
         )
 
     def _weak_targets(self, begin, end, target):

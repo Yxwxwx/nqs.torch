@@ -20,7 +20,8 @@ class ConnectionEvents(NamedTuple):
     states: torch.Tensor
     values: torch.Tensor
     log_probability: torch.Tensor | None = None
-    count: torch.Tensor | None = None
+    # NamedTuple field shadows tuple.count to preserve the public count payload.
+    count: torch.Tensor | None = None  # pyright: ignore[reportIncompatibleMethodOverride]
 
 
 def log_magnitude(values):

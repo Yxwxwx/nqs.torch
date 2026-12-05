@@ -4,7 +4,7 @@ from functools import cached_property, partial
 from inspect import Parameter, signature
 from math import isfinite
 from numbers import Integral
-from typing import Callable, NamedTuple
+from typing import TYPE_CHECKING, Callable, NamedTuple, cast
 
 import numpy as np
 import torch
@@ -15,9 +15,12 @@ from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
-from ._packed import PackedConnections
+from ._packed import PackedConnections, PaddedConnections
 from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
+
+if TYPE_CHECKING:
+    from ._qc import MolecularRows
 
 __all__ = [
     "Q",
@@ -36,7 +39,7 @@ class PackedRows(NamedTuple):
     """Center codes and compact off-diagonal target codes with low-site-first packing."""
 
     centers: torch.Tensor
-    connections: PackedConnections
+    connections: PackedConnections | PaddedConnections
     bits: int
 
 
@@ -124,7 +127,7 @@ class HamiltonianDriver:
                 if (
                     not isinstance(axis, Integral)
                     or isinstance(axis, bool)
-                    or not 0 <= axis < len(self._charge_axes)
+                    or not 0 <= int(axis) < len(self._charge_axes)
                 ):
                     raise ValueError(f"unknown conserved charge position {key!r}")
                 if axis in selected:
@@ -144,7 +147,7 @@ class HamiltonianDriver:
                 or any(
                     not isinstance(g, Integral)
                     or isinstance(g, (bool, np.bool_))
-                    or not 0 <= g <= 7
+                    or not 0 <= int(g) <= 7
                     for g in row
                 )
                 for row in labels
@@ -177,7 +180,7 @@ class HamiltonianDriver:
         """
         from ._qc import MolecularRows
 
-        self._initialized()
+        n_sites = self._initialized()
         if orbital_layout is None and orbital_charges is None and integral_layout is None:
             charges, irreps, ne, ms2 = self._legacy_qc_basis(h1e)
             bits = len(irreps)
@@ -198,7 +201,7 @@ class HamiltonianDriver:
                 raise ValueError("electronic mode charges require exactly one Fermi axis, U1Fermi")
             bits = 2 if orbital_layout == "spatial" else 1
             modes = tuple(orbital_charges)
-            if len(modes) != bits * self.n_sites:
+            if len(modes) != bits * n_sites:
                 raise ValueError("orbital_charges must contain one complete Q per fermion mode")
             angular = [i for i, axis in enumerate(self._charge_axes) if axis.group == "JZ"]
             for i, q in enumerate(modes):
@@ -218,11 +221,11 @@ class HamiltonianDriver:
             ne = self._sector.get(fermi[0])
             ms2 = fixed_spin_projection(charges, self._sector) if bits == 2 else None
             irreps = None
-        capacity = bits * self.n_sites
+        capacity = bits * n_sites
         if ne is not None and not 0 <= ne <= capacity:
             raise ValueError("electron number is outside the orbital space")
         if ms2 is not None and (
-            abs(ms2) > self.n_sites
+            abs(ms2) > n_sites
             or ne is not None
             and ((ne - ms2) % 2 or abs(ms2) > min(ne, capacity - ne))
         ):
@@ -256,7 +259,7 @@ class HamiltonianDriver:
             raise ValueError("the normalized target irrep must be in 0..7")
         sz = len(charges_only) == 2
         ne, ms2 = self._sector.get(0), self._sector.get(1) if sz else None
-        orbital_labels = self._orb_sym if self._orb_sym is not None else (0,) * self.n_sites
+        orbital_labels = self._orb_sym if self._orb_sym is not None else (0,) * self._initialized()
         split = isinstance(orbital_labels[0], tuple)
         if split and (not sz or np.ndim(h1e) != 3):
             raise ValueError("separate alpha/beta irreps require unrestricted SZ integrals")
@@ -272,12 +275,13 @@ class HamiltonianDriver:
             )
         else:
             irreps = (orbital_labels,)
-            charges = tuple((q(0), q(1, irrep=g)) for g in orbital_labels)
+            charges = tuple((q(0), q(1, irrep=g)) for g in cast(tuple[int, ...], orbital_labels))
         return charges, irreps, ne, ms2
 
     def _initialized(self):
         if self.n_sites is None:
             raise RuntimeError("call initialize_system first")
+        return self.n_sites
 
     def get_custom_hamiltonian(self, site_basis, site_ops, *, site_parity=None):
         """Copy bra-ket matrices in declared order and validate optional Abelian delta labels.
@@ -285,12 +289,12 @@ class HamiltonianDriver:
         Explicit symmetry groups derive site parity from all Fermi-labelled
         charges, including spectator sites. site_parity overrides the default.
         """
-        self._initialized()
-        if len(site_basis) != self.n_sites or len(site_ops) != self.n_sites:
+        n_sites = self._initialized()
+        if len(site_basis) != n_sites or len(site_ops) != n_sites:
             raise ValueError("site_basis and site_ops must contain one entry per site")
         if site_parity is None:
-            site_parity = (None,) * self.n_sites
-        if len(site_parity) != self.n_sites:
+            site_parity = (None,) * n_sites
+        if len(site_parity) != n_sites:
             raise ValueError("site_parity must contain one entry per site")
         charges, operators, parities = [], [], []
         matrix_tables = {}
@@ -338,7 +342,8 @@ class HamiltonianDriver:
                     if matrix.shape != (d, d):
                         raise ValueError(f"site {site}, operator {name!r}: expected shape {(d, d)}")
                     if delta is not None and any(
-                        local[i] - local[j] != delta for i, j in zip(*np.nonzero(matrix))
+                        local[i] - local[j] != delta
+                        for i, j in zip(*np.where(matrix != 0), strict=True)
                     ):
                         raise ValueError(
                             f"site {site}, operator {name!r}: invalid charge delta {delta}"
@@ -354,8 +359,7 @@ class HamiltonianDriver:
         return LocalDefinition(tuple(charges), tuple(operators), tuple(parities))
 
     def expr_builder(self):
-        self._initialized()
-        return ExprBuilder(self.n_sites)
+        return ExprBuilder(self._initialized())
 
     def get_hamiltonian(self, expression):
         """Compile a finalized expression independently of later driver/builder mutations."""
@@ -430,6 +434,7 @@ class Hamiltonian:
         if packed is None:
             return self._plan.rows(x)
         _, rows, bits = packed
+        assert isinstance(rows, PackedConnections)
         unpacked = rows.unpack(x.shape[1], bits)
         return unpacked._replace(diagonal=unpacked.diagonal.to(self.dtype))
 
@@ -467,20 +472,23 @@ class Hamiltonian:
         self._direct_proposal = key, proposal
         return proposal
 
-    def _packed_rows(self, x, execution, *, padded=False):
+    def _packed_rows(
+        self, x, execution, *, padded=False
+    ) -> tuple[torch.Tensor, PackedConnections | PaddedConnections, int] | None:
         nvidia = use_nvidia_triton(x.device, execution)
         if execution != "auto" or (not nvidia and x.device.type != "cpu"):
             return None
         if self._definition is None:
-            result = self._plan.packed(x, nvidia, padded=padded)
-            bits = self._plan.bits
+            plan = cast("MolecularRows", self._plan)
+            result = plan.packed(x, nvidia, padded=padded)
+            bits = plan.bits
         elif self._hubbard is not None:
             result, bits = self._hubbard.packed(x, nvidia, padded=padded), 2
         elif self._exchange is not None:
             result, bits = self._exchange.packed(x, nvidia, padded=padded), 1
         else:
             return None
-        return (*result, bits) if result is not None else None
+        return (result[0], result[1], bits) if result is not None else None
 
     @cached_property
     def _hubbard(self):

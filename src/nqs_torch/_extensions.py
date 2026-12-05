@@ -2,11 +2,24 @@
 
 from functools import partial, singledispatch, wraps
 from inspect import getattr_static
+from typing import Callable, Protocol, cast
 
 
-def _operation(function):
+class _Operation[**P, T](Protocol):
+    """Callable with the registered adapter operations attached by the decorator."""
+
+    __name__: str
+    register: Callable
+    implementation: Callable[[type], Callable]
+    resolve: Callable[[object], Callable[..., T] | None]
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T | None: ...
+
+
+def _operation[**P, T](function: Callable[P, T]) -> _Operation[P, T]:
     """Resolve once, including before a caller allocates optional workspace."""
     registry = singledispatch(function)
+    bind = cast(Callable[..., T], function)
 
     def resolve(model):
         adapter = registry.dispatch(type(model))
@@ -20,14 +33,15 @@ def _operation(function):
                 return None
         else:
             method = partial(adapter, model)
-        return None if method is None else partial(function, method)
+        return None if method is None else partial(bind, method)
 
     @wraps(function)
     def call(model, *args, **kwargs):
         method = resolve(model)
         return None if method is None else method(*args, **kwargs)
 
-    call.implementation = registry.dispatch
-    call.register = registry.register
-    call.resolve = resolve
-    return call
+    operation = cast(_Operation[P, T], call)
+    operation.implementation = registry.dispatch
+    operation.register = registry.register
+    operation.resolve = resolve
+    return operation

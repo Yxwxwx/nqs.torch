@@ -36,6 +36,16 @@ class SpinAdaptedNNBF(nn.Module):
     complex spatial orbitals [B,K,columns]. Alpha and beta share the same basis.
     """
 
+    _spin_factors: torch.Tensor
+    _spin_weights: torch.Tensor
+    _spin_factors_imag: torch.Tensor | None
+    _spin_weights_imag: torch.Tensor | None
+    _modes: torch.Tensor
+    _columns: torch.Tensor
+    _core_spin: torch.Tensor
+    _representatives: torch.Tensor | None
+    _multiplicities: torch.Tensor | None
+
     def __init__(
         self,
         space,
@@ -260,7 +270,7 @@ class SpinAdaptedNNBF(nn.Module):
             raise ValueError("checkpoint spin model metadata does not match the requested model")
         self._spin_loss = state["spin_loss"]
 
-    def _load_from_state_dict(self, state_dict, prefix, *args):
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         extra = state_dict.get(prefix + "_extra_state")
         if extra is not None:
             if extra["identity"] != self._identity:
@@ -268,11 +278,12 @@ class SpinAdaptedNNBF(nn.Module):
                     "checkpoint spin model metadata does not match the requested model"
                 )
             SpinExpansion.from_state_dict(state_dict, prefix=prefix)
-        super()._load_from_state_dict(state_dict, prefix, *args)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _expansion_tensors(self):
         factors, weights = self._spin_factors, self._spin_weights
         if self._spin_factors_imag is not None:
+            assert self._spin_weights_imag is not None
             factors = torch.complex(factors, self._spin_factors_imag)
             weights = torch.complex(weights, self._spin_weights_imag)
         return factors, weights
@@ -344,6 +355,7 @@ class SpinAdaptedNNBF(nn.Module):
             )
             term_factors, term_weights = factors, weights
             if real_projection and self._representatives is not None:
+                assert self._multiplicities is not None
                 term_factors = factors.index_select(0, self._representatives)
                 term_weights = weights.index_select(0, self._representatives) * self._multiplicities
             # A user backbone may produce complex orbitals with a real spin

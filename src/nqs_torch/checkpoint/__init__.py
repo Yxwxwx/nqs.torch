@@ -6,6 +6,7 @@ from dataclasses import fields
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any, SupportsInt, cast
 from uuid import uuid4
 
 import h5py
@@ -53,7 +54,7 @@ def _identity(vmc, fingerprint):
 
 
 def _local_state(vmc, device):
-    result = {"cpu_rng": torch.get_rng_state()}
+    result: dict[str, Any] = {"cpu_rng": torch.get_rng_state()}
     if device.type == "cuda":
         result["device_rng"] = torch.cuda.get_rng_state(device)
     state = vmc.state
@@ -96,6 +97,7 @@ def save_checkpoint(vmc, path, *, fingerprint):
     parallel = getattr(vmc.state, "parallel", SampleParallel())
     device = model_device(vmc.state.model)
     work = None
+    target = None
     error = None
     try:
         if parallel.rank == 0:
@@ -106,8 +108,11 @@ def save_checkpoint(vmc, path, *, fingerprint):
         error = exc
     try:
         _check_collective(error, parallel, device)
-        directory = Path(parallel.broadcast_object(work.name if work is not None else None))
+        directory_name = parallel.broadcast_object(work.name if work is not None else None)
+        assert directory_name is not None
+        directory = Path(directory_name)
         output = directory / "checkpoint.chk"
+        identity = local = None
         try:
             identity = _identity(vmc, fingerprint)
             local = _local_state(vmc, device)
@@ -122,6 +127,7 @@ def save_checkpoint(vmc, path, *, fingerprint):
         _check_collective(error, parallel, device)
         if parallel.rank == 0:
             try:
+                assert target is not None and identity is not None and local is not None
                 with h5py.File(output, "w") as file:
                     file.attrs.update(
                         format=_FORMAT,
@@ -211,7 +217,11 @@ def load_checkpoint(vmc, path, *, fingerprint):
         except Exception as exc:
             error = exc
     _check_collective(error, parallel, device)
-    target, expected = parallel.broadcast_object(metadata)
+    published = parallel.broadcast_object(metadata)
+    assert published is not None
+    target, expected = published
+    shared = local = precision = None
+    changed_device = False
     try:
         if expected["world_size"] != parallel.size or expected["identity"] != _identity(
             vmc, fingerprint
@@ -227,9 +237,14 @@ def load_checkpoint(vmc, path, *, fingerprint):
                 shared = {
                     "model": _hdf5.read(file["model"]),
                     "optimizer": _hdf5.read(file["optimizer"]),
-                    "iteration": int(file.attrs["iteration"]),
+                    "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
                 }
-                local = _hdf5.read(file["ranks"][str(parallel.rank)])
+                ranks = file["ranks"]
+                if not isinstance(ranks, h5py.Group):
+                    raise ValueError("checkpoint ranks must be an HDF5 group")
+                local = _hdf5.read(ranks[str(parallel.rank)])
+        if not isinstance(local, dict):
+            raise ValueError("checkpoint rank state must be a mapping")
         saved_precision = local.get("precision")
         has_device_rng = "device_rng" in local
         if saved_precision is None:
@@ -252,6 +267,7 @@ def load_checkpoint(vmc, path, *, fingerprint):
     except Exception as exc:
         error = exc
     _check_collective(error, parallel, device)
+    assert shared is not None and isinstance(local, dict)
     if precision is not None:
         vmc.state._check_precision_ranks(*precision[:2])
     vmc.state.model.load_state_dict(shared["model"])

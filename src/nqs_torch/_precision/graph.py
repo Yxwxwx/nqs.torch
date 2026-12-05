@@ -6,6 +6,7 @@ from itertools import product
 
 import torch
 from torch import fx, nn
+from torch.fx.proxy import TraceError
 from torch.nn import functional as F
 from torch.nn.modules import module as nn_module
 
@@ -131,7 +132,7 @@ def real_network(model):
         graph = _trace_stateless(model)
     except torch.OutOfMemoryError:
         raise
-    except (TypeError, ValueError, AttributeError, RuntimeError, fx.proxy.TraceError):
+    except (TypeError, ValueError, AttributeError, RuntimeError, TraceError):
         return None, ()
     if graph is None or [(k, id(p)) for k, p in graph.named_parameters()] != [
         (k, id(p)) for k, p in model.named_parameters()
@@ -143,6 +144,8 @@ def real_network(model):
         if not _real_arguments(node.args, node.kwargs):
             return None, ()
         if node.op == "call_module":
+            if not isinstance(node.target, str):
+                return None, ()
             layer = graph.get_submodule(node.target)
             if type(layer) is nn.Linear:
                 paths.append(node.target)

@@ -38,7 +38,7 @@ class ExactRows(NamedTuple):
 def configurations_for_rows(h, x, execution):
     space = getattr(h, "space", None)
     if isinstance(h, Hamiltonian):
-        x = space.check(x, execution=execution)
+        x = h.space.check(x, execution=execution)
     elif (
         not isinstance(x, torch.Tensor)
         or x.ndim != 2
@@ -122,11 +122,16 @@ def exact_rows(h, x, chunk_size, execution, nvidia):
         getattr(plan, "logical", None) if execution == "auto" and (nvidia or cpu_packed) else None
     )
     molecule = logical is not None and logical.supports(x.device, nvidia)
-    capacity = logical.slots if molecule else plan.row_capacity
+    capacity = logical.slots if molecule and logical is not None else plan.row_capacity
     slots = capacity if molecule else getattr(plan, "slot_count", capacity)
     limit = max(1, (1 << 21) // max(1, slots))
     row_chunk = min(chunk_size, limit)
-    stream = molecule and nvidia and (logical.bits * width > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
+    stream = (
+        molecule
+        and logical is not None
+        and nvidia
+        and (logical.bits * width > 64 or slots > TRITON_COMPACT_MAX_SLOTS)
+    )
     fused = use_triton_reduction(nvidia, h.dtype, capacity, molecule)
     padded_lattice = h._definition is not None and width >= TRITON_PADDED_LATTICE_MIN_SITES
     if fused and len(x) > row_chunk and padded_lattice and h._exchange is not None:

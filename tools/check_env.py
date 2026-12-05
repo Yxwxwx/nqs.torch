@@ -13,6 +13,7 @@ import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
+from torch.cuda import nccl
 
 
 @triton.jit
@@ -67,7 +68,7 @@ def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
         "torch": torch.__version__,
         "cuda_build": torch.version.cuda,
         "cuda_architectures": torch.cuda.get_arch_list(),
-        "nccl": torch.cuda.nccl.version(),
+        "nccl": nccl.version(),
         "triton": triton.__version__,
         "CUDA_VISIBLE_DEVICES": visibility,
         "devices": [
@@ -106,7 +107,7 @@ def exercise(expected: int, run_tests: bool) -> None:
         x_cpu = torch.arange(257, dtype=dtype) + start
         x = x_cpu.to(device)
         result = torch.empty_like(x)
-        _add[(triton.cdiv(x.numel(), block_size),)](x, result, x.numel(), increment, block_size)
+        _add[(triton.cdiv(x.numel(), block_size),)](x, result, x.numel(), increment, block_size)  # pyright: ignore[reportArgumentType]
         torch.testing.assert_close(result.cpu(), x_cpu + increment, rtol=0, atol=0)
 
     if world > 1:

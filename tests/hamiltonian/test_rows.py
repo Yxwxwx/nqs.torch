@@ -43,7 +43,9 @@ def test_packed_hopping_uses_local_matrices(device):
     torch.testing.assert_close(dense(actual), dense(reference), rtol=0, atol=0)
     if device == "cuda":
         bits = torch.stack((x & 1, x >> 1), dim=-1).flatten(1).byte()
-        y, values, offsets = h.padded_fermion_connections(bits)
+        result = h.padded_fermion_connections(bits)
+        assert len(result) == 3
+        y, values, offsets = result
         target = (y[:, ::2] + 2 * y[:, 1::2]).cpu()
         bra = torch.arange(len(x)).repeat_interleave(offsets.cpu().diff())
         rebuilt = torch.zeros_like(dense(reference))

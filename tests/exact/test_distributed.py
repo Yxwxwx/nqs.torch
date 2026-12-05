@@ -65,13 +65,15 @@ def test_row_sharded_ed_and_global_residual(distributed_device):
             assert len(result.eigenvectors) == result.basis_slice.stop - result.basis_slice.start
             torch.testing.assert_close(result.eigenvalues.cpu(), reference, atol=3e-10, rtol=0)
             payload = (result.basis_slice, result.eigenvectors.cpu())
-            blocks = [None] * world
+            blocks: list[tuple[slice | None, torch.Tensor] | None] = [None] * world
             dist.all_gather_object(blocks, payload)
             cursor = 0
-            for basis_slice, block in blocks:
+            gathered = [entry for entry in blocks if entry is not None]
+            assert len(gathered) == world
+            for basis_slice, block in gathered:
                 assert basis_slice == slice(cursor, cursor + len(block))
                 cursor += len(block)
-            vectors = torch.cat([block for _, block in blocks])
+            vectors = torch.cat([block for _, block in gathered])
             residual = (dense @ vectors - vectors * result.eigenvalues.cpu()).norm(dim=0)
             gram = vectors.mH @ vectors
             torch.testing.assert_close(

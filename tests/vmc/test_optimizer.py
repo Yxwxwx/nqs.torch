@@ -73,14 +73,17 @@ def test_nn_derivatives_and_streamed_sr_agree():
         MinSR(memory_budget_bytes=8).direction(model, estimate, gradient, **options)
 
     # Hooks can change the differentiated function even on a built-in NNBF.
-    with model.register_forward_hook(lambda _module, _args, logs: 0.5 * logs):
+    # This forward returns a Tensor, while the hook overload also allows dictionary outputs.
+    with model.register_forward_hook(lambda _module, _args, logs: 0.5 * logs):  # pyright: ignore[reportOperatorIssue]
         hooked = LogDerivatives(model, x, chunk_size=2)
         hooked.prepare(1 << 20)
         torch.testing.assert_close(hooked.jvp(vector), 0.5 * (matrix @ vector.to(matrix.dtype)))
         metric = QGT(0.5 * matrix, weights)
         expected = MinSR(0.1).solve(metric, values - mean)
         actual = MinSR(0.1).direction(model, estimate, tuple(g * 0.5 for g in gradient), **options)
-        fused, force = MinSR(0.1)._direction_with_force(model, estimate, **options)
+        fused_result = MinSR(0.1)._direction_with_force(model, estimate, **options)
+        assert fused_result is not None
+        fused, force = fused_result
         torch.testing.assert_close(actual.direction, expected.direction)
         torch.testing.assert_close(fused.direction, expected.direction)
         torch.testing.assert_close(force, 0.5 * target)
@@ -168,9 +171,11 @@ def test_factored_minsr_matches_the_materialized_nnbf_jacobian(complex_phase, mo
     monkeypatch.setattr(LogDerivatives, "jvp", recompute_derivatives)
     monkeypatch.setattr(LogDerivatives, "adjoint", recompute_derivatives)
     actual = solver.direction(model, estimate, gradient, chunk_size=4, parallel=SampleParallel())
-    fused, actual_force = solver._direction_with_force(
+    fused_result = solver._direction_with_force(
         model, estimate, chunk_size=4, parallel=SampleParallel()
     )
+    assert fused_result is not None
+    fused, actual_force = fused_result
     torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
     torch.testing.assert_close(actual.direction, expected.direction, atol=1e-10, rtol=1e-9)
     torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
@@ -202,9 +207,13 @@ def _check_tiled_factor_minsr(device, complex_phase, budget_mib):
     mean = (weights * values).sum()
     estimate = MonteCarloEstimate(SampleBatch(x), values, weights, mean)
     options = dict(chunk_size=64, parallel=SampleParallel())
-    dense, dense_force = MinSR(0.06)._direction_with_force(model, estimate, **options)
+    dense_result = MinSR(0.06)._direction_with_force(model, estimate, **options)
+    assert dense_result is not None
+    dense, dense_force = dense_result
     limited = MinSR(0.06, memory_budget_bytes=budget_mib << 20)
-    tiled, tiled_force = limited._direction_with_force(model, estimate, **options)
+    tiled_result = limited._direction_with_force(model, estimate, **options)
+    assert tiled_result is not None
+    tiled, tiled_force = tiled_result
     torch.testing.assert_close(tiled_force, dense_force, atol=2e-11, rtol=2e-10)
     torch.testing.assert_close(tiled.direction, dense.direction, atol=5e-10, rtol=3e-9)
     assert tiled.residual < 1e-8
@@ -252,6 +261,7 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     original, managed = build(None), build(MemoryPolicy(4 << 20))
     a, b = original.step(), managed.step()
     assert b.energy == pytest.approx(a.energy, abs=1e-12)
+    assert b.solver_residual is not None
     assert b.solver_residual < 1e-12
     torch.testing.assert_close(original.state.model.theta, managed.state.model.theta)
     assert torch.equal(
@@ -260,13 +270,18 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     assert torch.equal(
         original.state.estimator_rng.get_state(), managed.state.estimator_rng.get_state()
     )
+    assert managed.estimator is not None
     assert managed.estimator.chunk_size == "auto"
-    plan = managed.state.memory_report()["plan"]
+    report = managed.state.memory_report()
+    assert report is not None
+    plan = report["plan"]
+    assert isinstance(plan, dict)
     assert 0 < plan["estimator_budget_bytes"] < 4 << 20
     assert plan["optimizer_bytes"] > 0
     batch = SampleBatch(torch.tensor([[1], [0], [0]]))
     before = original.state.estimate(H, estimator=original.estimator, samples=batch)
     after = managed.state.estimate(H, estimator=managed.estimator, samples=batch)
+    assert after._center_index is not None
     assert after._center_index[2].shape == (2, 1)
     torch.testing.assert_close(after.values, before.values)
     torch.testing.assert_close(after.for_derivatives.weights, before.for_derivatives.weights)
@@ -369,5 +384,6 @@ def test_vmc_reuses_dense_log_derivatives_without_bypassing_custom_force(monkeyp
     actual = after.step()
     assert actual.energy == expected.energy
     assert actual.gradient_norm == pytest.approx(expected.gradient_norm, abs=1e-11)
+    assert actual.solver_residual is not None
     assert actual.solver_residual < 1e-10
     torch.testing.assert_close(after.state.model.theta, before.state.model.theta)

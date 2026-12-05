@@ -2,7 +2,7 @@
 
 from functools import partial
 from operator import index
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 import torch
 from torch import nn
@@ -28,7 +28,8 @@ _MAX_LOOKUP_ELEMENTS = 1 << 20
 
 
 class _TokenEmbedding(nn.Embedding):
-    def forward(self, tokens):
+    def forward(self, input):
+        tokens = input
         if (
             tokens.is_cuda
             and torch.is_grad_enabled()
@@ -47,6 +48,9 @@ class _TokenEmbedding(nn.Embedding):
 
 
 class _Block(nn.Module):
+    norm: nn.LayerNorm
+    qkv: nn.Linear
+
     def __init__(self, width, heads, hidden, factory):
         super().__init__()
         self.heads = heads
@@ -104,10 +108,11 @@ class _Block(nn.Module):
             attended = prefix_attention(qkv, layer)
         attended = attended.transpose(1, 2).reshape(b, t, w)
         if project is _mixed_decode_projection:
-            x = project(attended, None, self.output, residual=x)
-            hidden = project(x, self.mlp[0], self.mlp[1], gelu=True)
-            return project(hidden, None, self.mlp[3], residual=x), history
+            x = _mixed_decode_projection(attended, None, self.output, residual=x)
+            hidden = _mixed_decode_projection(x, self.mlp[0], self.mlp[1], gelu=True)
+            return _mixed_decode_projection(hidden, None, self.mlp[3], residual=x), history
         if mixed:
+            assert project is not None
             x = x + dense(self.output, attended).to(x.dtype)
             mlp = dense(self.mlp[3], project(x, self.mlp[0], self.mlp[1], gelu=True))
         else:
@@ -145,6 +150,7 @@ class _Decoder(nn.Module):
             return False
         pairs = [tuple(self.head)]
         for block in self.blocks:
+            block = cast(_Block, block)
             mlp = block.mlp
             if (
                 type(mlp) is not nn.Sequential
@@ -189,7 +195,9 @@ class _Decoder(nn.Module):
         mixed = not torch.compiler.is_compiling() and uses_precision(self)
         if mixed and project is None:
             project = _mixed_projection
-            model = precision_identity()[0].model
+            identity = precision_identity()
+            assert identity is not None
+            model = identity[0].model
             if (
                 type(model) is Transformer
                 and 16 <= self.width <= 128
@@ -366,6 +374,7 @@ class _DecodeSession:
         if self.uncached:
             return 0
         decoder = self.decoder
+        assert decoder is not None
         return (
             8 * (1 + site * int(self.shared))
             + 2 * len(decoder.blocks) * site * decoder.width * decoder.tokens.weight.element_size()
@@ -394,6 +403,7 @@ class _DecodeSession:
 
     def workspace(self, site):
         dec = self.decoder
+        assert dec is not None and self.model is not None
         if self.uncached:
             return dec.full_sequence_workspace(site + 1)
         if self.paged:
@@ -420,15 +430,19 @@ class _DecodeSession:
     def step(self, prefix, *, site, cache):
         if self.model is None:
             raise RuntimeError("decode session is closed")
+        decoder = self.decoder
+        assert decoder is not None
+        paged = self.paged
         if self.precision != precision_identity():
             raise RuntimeError("decode session precision changed during sampling")
-        if self.paged:
+        if paged:
             if (
                 not isinstance(cache, _Cache)
                 or cache.owner is not self.owner
                 or prefix.device != self.device
                 or prefix.dtype != torch.int64
                 or prefix.shape != (len(cache.node), site)
+                or cache.paths is None
                 or cache.paths.shape != prefix.shape
                 or not 0 <= site < len(self.tables)
             ):
@@ -449,11 +463,11 @@ class _DecodeSession:
         else:
             token = node.new_full((len(prefix), 1), self.model.bos)
         history = cache.layers
-        prefix_attention = None
-        if self.paged:
+        prefix_attention = page = paths = None
+        if paged:
             from nqs_torch._kernels.triton.models.prefix_attention import attend, extend_paths
 
-            dec = self.decoder
+            dec = decoder
             page = dec.tokens.weight.new_empty(
                 (len(node), len(dec.blocks), 2, dec.heads, dec.width // dec.heads),
                 dtype=dec.activation_dtype() if self.mixed else dec.tokens.weight.dtype,
@@ -462,6 +476,7 @@ class _DecodeSession:
             prefix_attention = partial(attend, page=page, paths=paths)
             history = None
         elif self.shared and site:
+            assert cache.paths is not None
             history = tuple(
                 tuple(
                     torch.stack(
@@ -470,21 +485,23 @@ class _DecodeSession:
                     )
                     for kv in range(2)
                 )
-                for layer in range(len(self.decoder.blocks))
+                for layer in range(len(decoder.blocks))
             )
             self.materialized_bytes += len(prefix) * (self.row_bytes(site) - 8 * (1 + site))
-        logits, updated = self.decoder.decode(
+        logits, updated = decoder.decode(
             token,
             start=site,
             history=history if site else None,
             prefix_attention=prefix_attention,
             project=self.project if len(node) <= self.project_rows else None,
         )
-        if self.paged:
+        if paged:
+            assert page is not None and paths is not None
             out = _Cache(
                 node, (*cache.layers, page), paths, cache.history_bytes + page.nbytes, self.owner
             )
         elif self.shared:
+            assert cache.paths is not None
             # Own only the new token; a view into concatenated history would retain it.
             page = tuple(
                 tuple(t[:, :, -1].clone(memory_format=torch.contiguous_format) for t in pair)
@@ -532,6 +549,8 @@ class _DecodeSession:
 class Transformer(Autoregressive):
     """Normalized decoder-only model on the declared sites, with optional learned phase."""
 
+    amplitude_model: _Decoder
+
     def __init__(
         self,
         space,
@@ -568,10 +587,11 @@ class Transformer(Autoregressive):
         if self.neighbor_cache_bytes < 0:
             raise ValueError("neighbor cache bytes must be nonnegative")
 
-    def _logits(self, tokens):
+    def _logits(self, tokens, **kwargs):
         decoder = self.amplitude_model
         if (
             type(self) is Transformer
+            and not kwargs
             and type(decoder) is _Decoder
             and not torch.compiler.is_compiling()
             and not torch.is_grad_enabled()
@@ -587,7 +607,7 @@ class Transformer(Autoregressive):
         ):
             # The fused reduction and its output both stay in FP64.
             return super()._logits(tokens, project=_reference_projection)
-        return super()._logits(tokens)
+        return super()._logits(tokens, **kwargs)
 
     def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
@@ -619,7 +639,7 @@ class Transformer(Autoregressive):
             )
         ):
             return None
-        expansions = {block.mlp[1] for block in decoder.blocks}
+        expansions = {cast(_Block, block).mlp[1] for block in decoder.blocks}
         return {
             f"amplitude_model.{path}": torch.float32 if layer in expansions else False
             for path, layer in decoder.named_modules()

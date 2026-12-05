@@ -20,7 +20,7 @@ from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import NNBF, SpinAdaptedNNBF
 from nqs_torch.models._slater_adjoint import SlaterAdjoint
 from nqs_torch.optimizer import QGT, MinSR, _ntk
-from nqs_torch.sampler import MetropolisSampler, SampleBatch
+from nqs_torch.sampler import MetropolisSampler, SampleBatch, SamplerState
 from nqs_torch.sampler.rules import LocalRule
 from nqs_torch.vqs import FullSumState, MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
@@ -94,8 +94,10 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
         model.orbitals.fill_(1)
         model.orbitals[0, :, 1] = torch.arange(5, device=device)
         model.orbitals[1, :, 1] = 3 * torch.arange(5, device=device)
+        assert model.backflow is not None
         model.backflow.weight.zero_()
         model.backflow.bias.zero_()
+        assert model.phase is not None
         model.phase.weight.fill_(0.05)
     offset, count = parallel.partition(len(x))
     state = FullSumState(H.space, model, parallel=parallel, chunk_size=2)
@@ -106,7 +108,9 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
     torch.testing.assert_close(across, weights / weights.sum())
     matrix = torch.as_tensor(H.to_scipy_csr().toarray(), dtype=torch.complex128, device=device)
     expected = _check_dense_full_sum(state, H, matrix, x)
+    assert state._csr is not None
     cached = state._csr[2][0]
+    assert cached is not None
     assert cached.shape == (count, len(x))
     torch.testing.assert_close(state.expect(H), expected)
     assert state._csr[2][0] is cached
@@ -130,6 +134,7 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
     complex_H = driver.get_qc_hamiltonian(h1e=h1e + 1j * (w - w.T), g2e=g2e)
     complex_matrix = torch.as_tensor(complex_H.to_scipy_csr().toarray(), device=device)
     _check_dense_full_sum(state, complex_H, complex_matrix, x)
+    assert state._csr is not None
     assert state._csr[2][0] is not cached
     reference = FullSumState(H.space, model, parallel=parallel, execution="torch")
     _check_dense_full_sum(reference, complex_H, complex_matrix, x)
@@ -138,6 +143,7 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
     minimum = len(x) * (8 * len(H.space.dims) + 128) + 2 * 16 + row_bytes
     bounded = FullSumState(H.space, model, parallel=parallel, memory_budget_bytes=minimum)
     _check_dense_full_sum(bounded, complex_H, complex_matrix, x)
+    assert bounded._csr is not None
     assert bounded._csr[2][0] is None
 
 
@@ -245,9 +251,11 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     torch.testing.assert_close(grad, reference)
     direct = LogDerivatives(model, x, chunk_size=2).jacobian()
     expected_dense = MinSR(0.1).solve(QGT(direct, expected_weights), values - exact_mean)
-    fused_dense, fused_force = MinSR(0.1)._direction_with_force(
+    fused_dense_result = MinSR(0.1)._direction_with_force(
         model, estimate.for_derivatives, chunk_size=2, parallel=parallel
     )
+    assert fused_dense_result is not None
+    fused_dense, fused_force = fused_dense_result
     torch.testing.assert_close(fused_force, flatten(reference), atol=1e-12, rtol=1e-11)
     torch.testing.assert_close(
         fused_dense.direction, expected_dense.direction, atol=1e-12, rtol=1e-11
@@ -295,6 +303,7 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
         result = sharded.solve(qgt, target[off:end])
     assert not checked_grams
     torch.testing.assert_close(result.direction, expected.direction, atol=1e-12, rtol=1e-11)
+    assert result.dual_residual is not None
     assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
 
     torch.manual_seed(3)
@@ -316,19 +325,24 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     checked_grams.append(interleaved @ interleaved.T)
     with monkeypatch.context() as patch:
         patch.setattr(GramLayout, "solve", verify_gram)
-        result, actual_force = sharded._direction_with_force(
+        result_result = sharded._direction_with_force(
             model, estimate, chunk_size=2, parallel=parallel
         )
+        assert result_result is not None
+        result, actual_force = result_result
     assert not checked_grams
     torch.testing.assert_close(actual_force, flatten(force), atol=1e-10, rtol=1e-9)
     torch.testing.assert_close(result.direction, expected.direction, atol=1e-10, rtol=1e-9)
+    assert result.dual_residual is not None
     assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
     for use_root in (False, True):
         with monkeypatch.context() as patch:
             patch.setattr(_ntk, "use_root_gram", lambda *_: use_root)
-            fused, fused_force = MinSR(0.1)._direction_with_force(
+            fused_result = MinSR(0.1)._direction_with_force(
                 model, estimate, chunk_size=2, parallel=parallel
             )
+            assert fused_result is not None
+            fused, fused_force = fused_result
         torch.testing.assert_close(fused_force, flatten(force), atol=1e-10, rtol=1e-9)
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
 
@@ -339,6 +353,7 @@ def test_root_gram_subgroup_failure(workers, monkeypatch):
     parallel, device = workers
     group = dist.new_group([1, 2, 3])
     if parallel.rank != 0:
+        assert isinstance(group, dist.ProcessGroup)
         try:
             monkeypatch.setattr(_ntk, "use_root_gram", lambda *_: True)
             gram = -torch.eye(2, device=device, dtype=torch.float64)
@@ -359,6 +374,7 @@ def test_root_gram_subgroup_failure(workers, monkeypatch):
             qgt = QGT(jac[sample], mass[sample], parallel=subgroup)
             result = sharded.solve(qgt, energy[sample])
             torch.testing.assert_close(result.direction, serial.direction, atol=1e-12, rtol=1e-11)
+            assert result.dual_residual is not None
             assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
 
             def allocate():
@@ -402,7 +418,9 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
     save_checkpoint(vmc, path, fingerprint=str(complex_phase))
     if parallel.rank == 0:
         with h5py.File(os.path.join(path, "checkpoint.chk"), "r") as saved:
-            assert saved.attrs["complete"] and sorted(saved["ranks"]) == ["0", "1", "2", "3"]
+            ranks = saved["ranks"]
+            assert isinstance(ranks, h5py.Group)
+            assert saved.attrs["complete"] and sorted(ranks) == ["0", "1", "2", "3"]
     rng = torch.get_rng_state()
     device_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     expected = vmc.step()
@@ -426,12 +444,16 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
         assert torch.equal(torch.cuda.get_rng_state(device), device_rng)
     continued = result.step()
     assert continued.iteration == expected.iteration
+    assert continued.solver_residual is not None
     assert abs(continued.energy - expected.energy) < 1e-12 and continued.solver_residual < 1e-10
+    assert continued.statistics is not None and expected.statistics is not None
     assert continued.statistics.standard_error == pytest.approx(expected.statistics.standard_error)
     assert continued.statistics.effective_samples == pytest.approx(
         expected.statistics.effective_samples
     )
     torch.testing.assert_close(result.state.model.theta, vmc.state.model.theta, atol=1e-12, rtol=0)
+    assert isinstance(result.state.sampler_state, SamplerState)
+    assert isinstance(vmc.state.sampler_state, SamplerState)
     chain = result.state.sampler_state.configurations
     assert torch.equal(chain, vmc.state.sampler_state.configurations)
     copies = parallel.gather_vector(result.state.model.theta.detach(), [6] * parallel.size)
@@ -469,12 +491,15 @@ def test_spin_restricted_minsr_checkpoint_continues_on_four_ranks(workers, tmp_p
     load_checkpoint(resumed, path, fingerprint="singlet-restart")
     actual = resumed.step()
     assert actual.iteration == expected.iteration and abs(actual.energy - expected.energy) < 1e-12
+    assert actual.solver_residual is not None
     assert actual.solver_iterations == 1 and actual.solver_residual < 1e-10
     torch.testing.assert_close(resumed.state.model.state_dict(), original.state.model.state_dict())
     for key in ("sampler_rng", "estimator_rng"):
         assert torch.equal(
             getattr(resumed.state, key).get_state(), getattr(original.state, key).get_state()
         )
+    assert isinstance(resumed.state.sampler_state, SamplerState)
+    assert isinstance(original.state.sampler_state, SamplerState)
     assert torch.equal(
         resumed.state.sampler_state.configurations, original.state.sampler_state.configurations
     )
@@ -503,7 +528,9 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
 
     vmc = build()
     step = vmc.step()
+    assert step.sampling is not None
     assert step.sampling["n_unique_local_sum"] == 2
+    assert step.statistics is not None
     assert step.statistics.effective_samples == pytest.approx(2)
     path = parallel.broadcast_object(str(tmp_path / "ar.chk") if parallel.rank == 0 else None)
     save_checkpoint(vmc, path, fingerprint="ar-test")
@@ -515,9 +542,12 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
     actual = replay.step()
     for a, b in zip(vmc.state.model.parameters(), replay.state.model.parameters(), strict=True):
         torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert actual.sampling is not None
     assert actual.energy == expected.energy and actual.sampling["n_samples_global"] == 11
+    assert actual.statistics is not None
     assert actual.statistics.effective_samples == pytest.approx(11)
-    assert replay.state.sampler_state is None
+    sampler_state = replay.state.sampler_state
+    assert sampler_state is None
     for name in ("sampler_rng", "estimator_rng"):
         assert torch.equal(
             getattr(vmc.state, name).get_state(), getattr(replay.state, name).get_state()
@@ -569,7 +599,9 @@ def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
         state.estimate(h, samples=SampleBatch(x[offset : offset + count]))
     )
     torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-12)
-    assert vmc.step().statistics.effective_samples == pytest.approx(2)
+    stats = vmc.step().statistics
+    assert stats is not None
+    assert stats.effective_samples == pytest.approx(2)
     path = parallel.broadcast_object(str(tmp_path / "mps.chk") if parallel.rank == 0 else None)
     save_checkpoint(vmc, path, fingerprint="distributed-mps")
     state.n_samples = 23
@@ -578,6 +610,7 @@ def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
     load_checkpoint(resumed, path, fingerprint="distributed-mps")
     resumed.state.n_samples = 23
     actual = resumed.step()
+    assert actual.sampling is not None
     assert actual.energy == expected.energy and actual.sampling["n_samples_global"] == 23
     assert torch.equal(state.sampler_rng.get_state(), resumed.state.sampler_rng.get_state())
     for p, q in zip(state.model.parameters(), resumed.state.model.parameters(), strict=True):

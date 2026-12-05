@@ -1,5 +1,7 @@
 """Real-parameter derivatives of real or complex PyTorch wavefunctions."""
 
+from typing import cast
+
 import torch
 
 from nqs_torch._precision.failure import before_collective
@@ -17,7 +19,7 @@ def trainable_parameters(model):
 
 
 @torch.enable_grad()
-def vjp(call, params, x, cotangent, *, chunk_size=4096):
+def vjp(call, params, x, cotangent, *, chunk_size=4096) -> tuple[torch.Tensor, ...]:
     """Compute Re(Jᴴ cotangent) in real parameter coordinates by chunked VJPs."""
     result = tuple(torch.zeros_like(p) for p in params)
     if not params:
@@ -39,7 +41,7 @@ def vjp(call, params, x, cotangent, *, chunk_size=4096):
 
 def energy_gradient(
     model, x, weights, centered_energy, *, chunk_size=4096, parallel=SampleParallel()
-):
+) -> tuple[torch.Tensor, ...]:
     """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
     params = trainable_parameters(model)
     packed = (
@@ -49,7 +51,7 @@ def energy_gradient(
     )
     target = 2 * weights * centered_energy
 
-    def local_gradient():
+    def local_gradient() -> torch.Tensor | tuple[torch.Tensor, ...]:
         if packed:
             from ._log_derivatives import flatten
 
@@ -69,7 +71,8 @@ def energy_gradient(
     if packed:
         from ._log_derivatives import unflatten
 
-        return unflatten(parallel.sum_(gradient), params)
+        return unflatten(parallel.sum_(cast(torch.Tensor, gradient)), params)
+    gradient = cast(tuple[torch.Tensor, ...], gradient)
     for component in gradient:
         parallel.sum_(component)
     return gradient

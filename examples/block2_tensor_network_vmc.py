@@ -3,11 +3,13 @@
 from tempfile import TemporaryDirectory
 
 import numpy as np
-import quimb.tensor as qtn
-import symmray as sr
+import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
+import symmray as sr  # pyright: ignore[reportMissingImports]
 import torch
-from pyblock2.algebra.io import MPSTools
-from pyblock2.driver.core import DMRGDriver, SymmetryTypes
+
+# This example requires the separately installed block2 distribution.
+from pyblock2.algebra.io import MPSTools  # pyright: ignore[reportMissingImports]
+from pyblock2.driver.core import DMRGDriver, SymmetryTypes  # pyright: ignore[reportMissingImports]
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
@@ -96,7 +98,9 @@ def main():
         state=FullSumState(h.space, hybrid),
         optimizer=torch.optim.Adam(hybrid.parameters(), lr=0.001),
     )
-    print(f"Hybrid VMC energy = {vmc.run(2).energy.real:.10f}")
+    step = vmc.run(2)
+    assert step is not None
+    print(f"Hybrid VMC energy = {step.energy.real:.10f}")
 
 
 if __name__ == "__main__":

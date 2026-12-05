@@ -95,9 +95,12 @@ def test_registered_packed_rows_and_portable_fallback(device):
 
     expected = local_energy(h, model, x, execution="torch", chunk_size=2)
     assert h.calls == ["connections"] * 3
-    for options in ({}, dict(method="semistochastic", threshold=0.7, n_draws=8)):
+    for method in ("exact", "semistochastic"):
         h.calls.clear()
-        torch.testing.assert_close(local_energy(h, model, x, chunk_size=2, **options), expected)
+        torch.testing.assert_close(
+            local_energy(h, model, x, chunk_size=2, method=method, threshold=0.7, n_draws=8),
+            expected,
+        )
         assert h.calls == ["prepare", "packed", "packed", "packed"]
 
 

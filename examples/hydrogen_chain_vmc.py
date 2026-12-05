@@ -40,6 +40,7 @@ def integrals_and_orbitals(integral_file, orbital_file):
     mf = scf.RHF(mol).run(conv_tol=1e-12)
     if not mf.converged:
         raise RuntimeError("H50 RHF did not converge")
+    assert mf.mo_coeff is not None
     overlap = mf.get_ovlp()
     values, vectors = np.linalg.eigh(overlap)
     lowdin = (vectors * values**-0.5) @ vectors.T
@@ -148,6 +149,7 @@ def main():
                 f"{step.seconds:.3f} s"
             )
 
+    fingerprint = ""
     try:
         if args.checkpoint is not None:
             settings = (

@@ -1,6 +1,6 @@
 """Draw compressed independent Born samples from an MPS projected onto fixed magnetization."""
 
-import quimb.tensor as qtn
+import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 import torch
 
 from nqs_torch.hilbert import Q, Space

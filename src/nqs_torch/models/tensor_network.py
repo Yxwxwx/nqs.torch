@@ -6,6 +6,7 @@ from collections import Counter
 from copy import deepcopy
 from importlib.metadata import version
 from operator import index
+from typing import cast
 
 import numpy as np
 import torch
@@ -36,7 +37,7 @@ class TensorNetworkWavefunction(nn.Module):
         memory_budget_bytes=2 << 30,
     ):
         super().__init__()
-        import quimb.tensor as qtn
+        import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 
         if not isinstance(tn, qtn.TensorNetwork) or dtype != torch.float64:
             raise TypeError("expected a quimb TensorNetwork and real FP64 parameter coordinates")
@@ -62,13 +63,17 @@ class TensorNetworkWavefunction(nn.Module):
         if tuple(sizes[i] for i in inds) != space.dims:
             raise ValueError("physical dimensions do not match Space in the supplied order")
         packed, skeleton = qtn.pack(tn)
-        sparse = any(isinstance(p, dict) for p in packed.values())
+        # quimb returns a tensor-ID mapping here, despite its generic pack annotation.
+        arrays = cast(dict, packed)
+        sparse = any(isinstance(p, dict) for p in arrays.values())
+        sparse_plan = None
         if sparse:
             from nqs_torch._quimb._symmetry import SparseContraction
 
-            self._plan = SparseContraction(
+            sparse_plan = SparseContraction(
                 tn, deepcopy(skeleton), space, inds, site_basis, optimize
             )
+            self._plan = sparse_plan
         elif site_basis is not None:
             raise ValueError("site_basis specifies external symmray charge blocks")
         self._sparse = sparse
@@ -120,7 +125,7 @@ class TensorNetworkWavefunction(nn.Module):
             self._leaves.append(tuple(names))
             return lid
 
-        for params in packed.values():
+        for params in arrays.values():
             if sparse:
                 keys = sorted(params)
                 if not keys:
@@ -166,6 +171,7 @@ class TensorNetworkWavefunction(nn.Module):
         ) + getattr(self._plan, "fixed_bytes", 0)
         # Internal bond names can be random. Their incidence and dimensions identify the graph.
         labels = {ind: i for i, ind in enumerate(dict.fromkeys((*inds, *sizes)))}
+        versions = {k: version(k) for k in ("quimb", "cotengra", "autoray")}
         description = dict(
             format=1,
             site_inds=inds,
@@ -180,11 +186,11 @@ class TensorNetworkWavefunction(nn.Module):
             trainable=bool(trainable),
             optimize=optimize,
             exponent=self._exponent,
-            versions={k: version(k) for k in ("quimb", "cotengra", "autoray")},
+            versions=versions,
         )
-        if sparse:
-            description.update(sparse=self._plan.metadata, site_basis=self._plan.basis)
-            description["versions"]["symmray"] = version("symmray")
+        if sparse_plan is not None:
+            description.update(sparse=sparse_plan.metadata, site_basis=sparse_plan.basis)
+            versions["symmray"] = version("symmray")
         self._description = json.dumps(description, sort_keys=True, allow_nan=False)
 
     @property
@@ -200,10 +206,10 @@ class TensorNetworkWavefunction(nn.Module):
                 "checkpoint tensor-network topology, basis or parameter layout differs"
             )
 
-    def _load_from_state_dict(self, state_dict, prefix, *args):
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         if (key := prefix + "_extra_state") in state_dict:
             self.set_extra_state(state_dict[key])
-        super()._load_from_state_dict(state_dict, prefix, *args)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _arrays(self):
         values = []
@@ -231,7 +237,7 @@ class TensorNetworkWavefunction(nn.Module):
         if (
             self._sparse
             and not torch.compiler.is_compiling()
-            and torch._C._functorch.is_batchedtensor(x)
+            and torch._C._functorch.is_batchedtensor(x)  # pyright: ignore[reportAttributeAccessIssue]
         ):
             raise NotImplementedError(
                 "configuration vmap cannot batch symmray block selections; pass [B,L] directly"
@@ -266,7 +272,7 @@ class TensorNetworkWavefunction(nn.Module):
             value, scale = self._plan(arrays, states, self._exponent)
             output.append(
                 polar(value, scale)
-                if log_scale is None
+                if shift is None
                 else scale_amplitude(value, scale - shift).to(torch.complex128)
             )
         return output[0] if len(output) == 1 else torch.cat(output)

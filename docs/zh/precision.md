@@ -42,9 +42,7 @@ print(state.precision_report())
 from nqs_torch.precision import PrecisionPolicy
 from nqs_torch.vqs import MCState
 
-state = MCState(
-    model, sampler, chunk_size=1024, precision=PrecisionPolicy.certified_projection()
-)
+state = MCState(model, sampler, chunk_size=1024, precision=PrecisionPolicy.certified_projection())
 print(state.precision_report())
 ```
 

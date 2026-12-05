@@ -4,10 +4,13 @@ from contextlib import nullcontext
 from itertools import accumulate
 from math import isfinite, log, prod
 from operator import index
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import numpy as np
 import torch
+
+# The profiler exposes its hot-path flag through a private PyTorch API.
+from torch.autograd import _profiler_enabled  # pyright: ignore[reportPrivateImportUsage]
 
 from .._dispatch import (
     TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY,
@@ -53,7 +56,7 @@ class _Values(NamedTuple):
     tuning: _ValueTuning | None
 
 
-def _evaluate(model, states, chunk_size, *, parents=None):
+def _evaluate(model, states: torch.Tensor, chunk_size, *, parents=None) -> torch.Tensor:
     size = len(states)
     output = None
     start = 0
@@ -77,6 +80,7 @@ def _evaluate(model, states, chunk_size, *, parents=None):
         # A later forward may overwrite the model's returned storage.
         output[start:end].copy_(logs)
         start = end
+    assert output is not None
     return output
 
 
@@ -122,9 +126,10 @@ def _neighbor_logs(model, centers, rows, chunk_size, *, bits=None):
             return evaluate(parent, config)
     else:
 
-        def evaluate_batch(config, parent):
-            return evaluate(parent, config)
+        def evaluate_unpacked(keys, parent):
+            return evaluate(parent, keys)
 
+        evaluate_batch = evaluate_unpacked
     neighbor_logs = _evaluate(evaluate_batch, states, chunk_size, parents=parents)
     return torch.cat((center_logs, neighbor_logs)).resolve_conj().resolve_neg()
 
@@ -453,7 +458,7 @@ def _reduce_exact(rows, n, logs, inverse, dtype, query, nvidia, execution, packe
 
             return reduce_rows(
                 rows.diagonal.contiguous(),
-                offsets.contiguous(),
+                offsets.contiguous(),  # pyright: ignore[reportOptionalMemberAccess]
                 rows.values.contiguous(),
                 logs,
                 inverse,
@@ -584,7 +589,7 @@ def _packed_stochastic(
         if peak_block > workspace:
             raise MemoryError("local energy budget cannot hold the stochastic proposal block")
         event_limit = min(event_limit, (workspace - peak_block) // event_bytes)
-    record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
+    record = torch.profiler.record_function if _profiler_enabled() else nullcontext
     blocks, retained = [], 0
     for start in range(0, len(x), row_chunk):
         with record("local_energy.connections"):
@@ -644,7 +649,7 @@ def _tensor_estimate(
     evaluation,
 ):
     row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
-    plan = None
+    plan = connections = None
     if method == "direct":
         plan, packed_direct = direct_plan(
             H, threshold=threshold, device=x.device, execution=execution
@@ -683,10 +688,11 @@ def _tensor_estimate(
         row_chunk = min(row_chunk, max(1, (1 << 20) // max(1, capacity)))
 
     energies, statuses = [], []
-    record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
+    record = torch.profiler.record_function if _profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
         with record("local_energy.connections"):
             if plan is None:
+                assert connections is not None
                 result = connections(batch)
                 packed = isinstance(result, PackedRows)
                 exact = result.connections if packed else result
@@ -699,15 +705,17 @@ def _tensor_estimate(
                 diagonal, strong = plan.deterministic(batch)
                 weak = plan.draw(batch, n_draws=n_draws, generator=generator)
             if weak is None or not len(weak.values):
-                rows = Connections(diagonal, None, strong.states, strong.values)
+                # The explicit bra indices below replace offsets for this reduction.
+                rows = Connections(diagonal, None, strong.states, strong.values)  # pyright: ignore[reportArgumentType]
                 reduction = dict(bra=strong.rows)
             else:
+                assert weak.log_probability is not None
                 multiplier = -weak.log_probability.to(torch.float64) - log(n_draws)
                 if weak.count is not None:
                     multiplier += weak.count.to(torch.float64).log()
                 rows = Connections(
                     diagonal,
-                    None,
+                    None,  # pyright: ignore[reportArgumentType]
                     torch.cat((strong.states, weak.states)),
                     torch.cat((strong.values, weak.values)),
                 )
@@ -744,13 +752,13 @@ def local_energy(
     model,
     x,
     *,
-    chunk_size=4096,
+    chunk_size: int | Literal["auto"] = 4096,
     execution="auto",
     method="exact",
     threshold=0.0,
     n_draws=100,
     generator=None,
-    amplitude_cache_bytes=0,
+    amplitude_cache_bytes: int | Literal["auto"] = 0,
     cache_info=None,
     memory: MemoryPolicy | None = None,
 ):
@@ -829,7 +837,7 @@ def _local_energy(
     threshold,
     n_draws,
     generator,
-    amplitude_cache_bytes=0,
+    amplitude_cache_bytes: int | Literal["auto"] = 0,
     cache_info=None,
     known=None,
     memory: MemoryPolicy | None = None,
@@ -900,10 +908,9 @@ def _local_energy(
     nvidia = use_nvidia_triton(x.device, execution)
     query = exact_rows(H, x, chunk_size, execution, nvidia)
     window_blocks = 1
-    if workspace is not None:
-        # Bound row work using a worst-case unpacked int64 target and the
-        # coefficient plus its reduction and unique/sort intermediates.
-        event_bytes = 4 * (8 * x.shape[1] + H.dtype.itemsize + 24)
+    # Bound row work using a worst-case unpacked int64 target and its intermediates.
+    event_bytes = 4 * (8 * x.shape[1] + H.dtype.itemsize + 24)
+    if workspace is not None and memory is not None:
         if query.capacity is not None:
             rows = workspace // (event_bytes * max(1, query.capacity))
             if rows < 1:
@@ -937,7 +944,7 @@ def _local_energy(
         if budget or known is not None or cache_info is not None
         else None
     )
-    record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
+    record = torch.profiler.record_function if _profiler_enabled() else nullcontext
     windows = _exact_windows(query, x, window_blocks)
     while True:
         with record("local_energy.connections"):
@@ -947,7 +954,7 @@ def _local_energy(
             batch, result = event
             del event
             packed = result if isinstance(result, PackedRows) else None
-            rows = packed.connections if packed is not None else result
+            rows = result.connections if isinstance(result, PackedRows) else result
             if workspace is not None and rows.values.numel() * event_bytes > workspace:
                 raise MemoryError("local energy connections exceeded the planned row workspace")
 

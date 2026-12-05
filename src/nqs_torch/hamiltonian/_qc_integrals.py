@@ -124,8 +124,10 @@ def _legacy_integrals(h1e, g2e, irreps, restricted_spin):
         g_stats = (sa, sx, sb)
         blocks = np.stack((np.stack((aa, ab)), np.stack((ab.T, bb))))
 
-        def coulomb(a, i, b, j):
+        def unrestricted_coulomb(a, i, b, j):
             return blocks[a & 1, b & 1, _pair(a >> 1, i >> 1), _pair(b >> 1, j >> 1)]
+
+        coulomb = unrestricted_coulomb
 
     else:
         g = _numeric_array(g2e, "g2e", complex_ok=not restricted_spin)
@@ -143,16 +145,20 @@ def _legacy_integrals(h1e, g2e, irreps, restricted_spin):
             g = g + 0.5 * (g.transpose(adjoint).conj() - g)
             g[forbidden] = 0
 
-            def coulomb(a, i, b, j):
+            def complex_coulomb(a, i, b, j):
                 return g[a, i, b, j]
+
+            coulomb = complex_coulomb
 
         else:
             g, stats = _eri_pairs(g, n, p, q, alpha)
             g_stats = (stats,)
             shift = int(restricted_spin)
 
-            def coulomb(a, i, b, j):
+            def packed_coulomb(a, i, b, j):
                 return g[_pair(a >> shift, i >> shift), _pair(b >> shift, j >> shift)]
+
+            coulomb = packed_coulomb
 
     stats = (h_stats, *g_stats)
     maximum = max(value for _, value in stats)
@@ -175,9 +181,8 @@ def _general_block(
     if data.dtype not in (np.float64, np.complex128):
         raise TypeError(f"{name} general_s1 requires float64 or complex128")
     partner = data.T if one_body else data.transpose(1, 0, 3, 2)
-    if exchange:
-        swapped = data.transpose(2, 3, 0, 1)
-        swapped_partner = data.transpose(3, 2, 1, 0)
+    swapped = data.transpose(2, 3, 0, 1) if exchange else None
+    swapped_partner = data.transpose(3, 2, 1, 0) if exchange else None
     result = np.empty_like(data, order="C")
     count, maximum = 0, 0.0
     rounded, correction = 0, 0.0
@@ -193,7 +198,7 @@ def _general_block(
                 raise ValueError(f"{name} must be finite")
             adjoint = partner[p, q].conj()
             _check_symmetry(raw, adjoint, name, slab=(p, start))
-            if exchange:
+            if swapped is not None:
                 _check_symmetry(raw, swapped[p, q], name, slab=(p, start))
             forbidden = np.zeros(raw.shape, dtype=bool)
             for s, t, keys in channels:
@@ -225,7 +230,7 @@ def _general_block(
                         )
                     maximum = max(maximum, peak)
             count += int(np.count_nonzero(raw[forbidden]))
-            if exchange:
+            if swapped is not None and swapped_partner is not None:
                 cleaned = raw + 0.25 * (adjoint - raw)
                 cleaned += 0.25 * (swapped[p, q] - raw)
                 cleaned += 0.25 * (swapped_partner[p, q].conj() - raw)
@@ -284,7 +289,7 @@ def _general_integrals(h1e, g2e, bits, charges, mode_ids, pair_ids):
             for data, (s, t) in zip(g2e, ((0, 0), (0, 1), (1, 1)), strict=True)
         )
 
-        def coulomb(a, i, b, j):
+        def unrestricted_coulomb(a, i, b, j):
             a, i, b, j = np.broadcast_arrays(a, i, b, j)
             result = np.empty(a.shape, dtype=np.result_type(*blocks))
             for s, t in ((0, 0), (0, 1), (1, 0), (1, 1)):
@@ -294,17 +299,23 @@ def _general_integrals(h1e, g2e, bits, charges, mode_ids, pair_ids):
                     g = g.transpose(2, 3, 0, 1)
                 result[use] = g[a[use] >> 1, i[use] >> 1, b[use] >> 1, j[use] >> 1]
             return result
+
+        coulomb = unrestricted_coulomb
     else:
         h = block(h1e, "h1e", [(s, s) for s in range(bits)], one_body=True)
         g = block(g2e, "g2e", [(s, t) for s in range(bits) for t in range(bits)], exchange=True)
         if bits == 2:
             h = np.kron(h, np.eye(2))
 
-            def coulomb(a, i, b, j):
+            def spatial_coulomb(a, i, b, j):
                 return g[a >> 1, i >> 1, b >> 1, j >> 1]
+
+            coulomb = spatial_coulomb
         else:
 
-            def coulomb(a, i, b, j):
+            def spinor_coulomb(a, i, b, j):
                 return g[a, i, b, j]
+
+            coulomb = spinor_coulomb
 
     return h, coulomb, count, maximum, (rounded, correction)

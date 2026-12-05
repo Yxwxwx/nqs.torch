@@ -109,7 +109,9 @@ class HubbardRows:
 
     def packed(self, x, nvidia, *, padded=False):
         if nvidia:
-            keys, v, _, codes = self.padded(x, dense=False, with_codes=True)
+            result = self.padded(x, dense=False, with_codes=True)
+            assert len(result) == 4
+            keys, v, _, codes = result
             keys, v = keys.reshape(len(x), self.slots), v.reshape(len(x), self.slots)
             if padded:
                 return codes, PaddedConnections(

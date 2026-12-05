@@ -218,9 +218,11 @@ def test_qc_wide_word(device, sites):
 
     packed = h._packed_rows(x, "auto")
     if sites == 32 and (device == "cuda" or hasattr(np, "bitwise_count")):
+        assert packed is not None
         codes, _, _ = packed
         assert codes.dtype == torch.int64 and torch.equal(codes < 0, x[:, -1] == 2)
     elif device == "cuda":
+        assert packed is not None
         codes, _, _ = packed
         torch.testing.assert_close(codes[1], x[:, -1])
     else:
