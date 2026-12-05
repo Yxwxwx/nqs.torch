@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import singledispatch
 from threading import RLock
+from typing import overload
 
 import torch
 from torch import nn
@@ -11,11 +12,17 @@ from torch.nn import functional as F
 from torch.nn.modules import module as nn_module
 
 from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_nvidia_triton, use_wavefunction_compute
+from nqs_torch._dispatch import (
+    use_certified_projection_runtime,
+    use_nvidia_triton,
+    use_wavefunction_compute,
+)
 
 from .policy import as_policy
 
-_ACTIVE = ContextVar("nqs_torch_precision", default=None)
+_ACTIVE: ContextVar[tuple["PrecisionExecution", bool] | None] = ContextVar(
+    "nqs_torch_precision", default=None
+)
 _GEMM_LOCK = RLock()
 
 
@@ -67,14 +74,15 @@ class PrecisionExecution:
         self.device = torch.device(device)
         self.generation = 0
         self._operands = {}
-        self.sampler_graph = None
-        self.neighbor_graph = None
-        self.vjp_graph = None
+        self.sampler_graph: tuple | None = None
+        self.neighbor_graph: tuple | None = None
+        self.vjp_graph: tuple | None = None
         self._regions = {}
         self._effective = {}
         self._reason = None
         self._graphs = {}
         self._owners = (set(), set())
+        self._certified_projection = False
         self._resolve(model)
         self.lowered = any(
             modes != ("reference", "reference") for modes in self._effective.values()
@@ -90,7 +98,7 @@ class PrecisionExecution:
                     ):
                         if tensor is not None and tensor.dtype != operand_dtype:
                             copies.add((tensor, operand_dtype))
-        if self.lowered and isinstance(model, nn.Module):
+        if self.lowered and not self._certified_projection and isinstance(model, nn.Module):
             for layer in model.modules():
                 if type(layer) is nn.LayerNorm:
                     copies.update(
@@ -102,6 +110,20 @@ class PrecisionExecution:
 
     def _resolve(self, model):
         policy = self.policy
+        if policy._certified_projection:
+            supported = getattr(model, "_supports_certified_projection", None)
+            if (
+                not use_certified_projection_runtime(self.device)
+                or not callable(supported)
+                or not supported()
+            ):
+                self._unsupported(
+                    "certified Slater projection is unavailable for this model and device"
+                )
+                return
+            self._certified_projection = True
+            self._effective["backflow"] = ("certified_projection", "reference")
+            return
         if not policy._rules and policy.forward_dtype == policy.derivative_dtype == "reference":
             return
 
@@ -165,6 +187,7 @@ class PrecisionExecution:
     def report(self):
         """Describe requested and resolved policies before any compiler or device timing."""
         mixed_cuda = self.lowered and self.device.type == "cuda"
+        capability = nvidia_arch(self.device) if mixed_cuda else None
         return {
             "requested": self.policy.to_dict(),
             "device": str(self.device),
@@ -172,7 +195,7 @@ class PrecisionExecution:
                 "torch": str(torch.__version__),
                 "cuda": torch.version.cuda if self.device.type == "cuda" else None,
                 "hip": torch.version.hip if self.device.type == "cuda" else None,
-                "compute_capability": list(nvidia_arch(self.device)) if mixed_cuda else None,
+                "compute_capability": None if capability is None else list(capability),
                 **({"fp32_matmul": "ieee"} if mixed_cuda else {}),
             },
             "effective": {
@@ -182,7 +205,13 @@ class PrecisionExecution:
             "fallback": self._reason,
             "generation": self.generation,
             "compute_operand_bytes_max": self.compute_bytes,
-            "value_gemm": "cuda_mm_fp16_fp32" if self._half_value else None,
+            "value_gemm": (
+                "int8_certified_projection"
+                if self._certified_projection
+                else "cuda_mm_fp16_fp32"
+                if self._half_value
+                else None
+            ),
         }
 
     def invalidate(self):
@@ -197,6 +226,12 @@ class PrecisionExecution:
             yield self._operands
         finally:
             self._operands = operands
+
+    @overload
+    def operand(self, tensor: torch.Tensor, dtype) -> torch.Tensor: ...
+
+    @overload
+    def operand(self, tensor: None, dtype) -> None: ...
 
     def operand(self, tensor, dtype):
         if tensor is None or tensor.dtype == dtype:
@@ -224,7 +259,7 @@ class PrecisionExecution:
             return
         token = _ACTIVE.set(assigned)
         try:
-            if self.lowered and self.device.type == "cuda":
+            if self.lowered and not self._certified_projection and self.device.type == "cuda":
                 with _cuda_precision(self._half_value and role == "value"):
                     yield
             else:
@@ -286,6 +321,18 @@ def uses_precision(model):
     return active is not None and id(model) in active[0]._owners[active[1]]
 
 
+def uses_certified_projection(model, device):
+    """Select the opted-in value path without altering affine or derivative dtypes."""
+    active = _ACTIVE.get()
+    return (
+        active is not None
+        and not active[1]
+        and active[0]._certified_projection
+        and active[0].model is model
+        and active[0].device == device
+    )
+
+
 def forward(model, inputs, parameters=None):
     """Use a qualified graph when present, including with functional AD parameters."""
     active = _ACTIVE.get()
@@ -312,17 +359,29 @@ def dense_dtype(layer):
     return execution._regions.get(layer, ("reference", "reference"))[derivative]
 
 
+@overload
+def dense_parameter(layer, tensor: torch.Tensor, *, dtype=None) -> torch.Tensor: ...
+
+
+@overload
+def dense_parameter(layer, tensor: None, *, dtype=None) -> None: ...
+
+
 def dense_parameter(layer, tensor, *, dtype=None):
     """Return the operand used by an affine replay, including for analytic products."""
     requested = dense_dtype(layer)
-    return (
-        tensor if requested == "reference" else _ACTIVE.get()[0].operand(tensor, dtype or requested)
-    )
+    if requested == "reference":
+        return tensor
+    active = _ACTIVE.get()
+    assert active is not None
+    return active[0].operand(tensor, dtype or requested)
 
 
 def compute_parameter(tensor, dtype):
     """Obtain an operand for an adapted non-affine computation region."""
-    return _ACTIVE.get()[0].operand(tensor, dtype)
+    active = _ACTIVE.get()
+    assert active is not None
+    return active[0].operand(tensor, dtype)
 
 
 def dense(layer, inputs, *, activation=None, next_layer=None):
@@ -331,7 +390,9 @@ def dense(layer, inputs, *, activation=None, next_layer=None):
     if dtype == "reference":
         values = layer(inputs.to(layer.weight.dtype))
         return values if activation is None else activation(values)
-    execution, _ = _ACTIVE.get()
+    active = _ACTIVE.get()
+    assert active is not None
+    execution, _ = active
     if dtype == torch.float16 and torch.is_grad_enabled():
         raise RuntimeError("FP16 value evaluation requires no_grad; use the derivative role for AD")
     weight = execution.operand(layer.weight, dtype)
@@ -378,10 +439,15 @@ def _cuda_precision(half_value):
     matmul = torch.backends.cuda.matmul
     with _GEMM_LOCK:
         fp32 = matmul.fp32_precision
+        fp16 = None
         if half_value:
-            reduced = matmul.allow_fp16_reduced_precision_reduction
-            split_k = getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", True)
-            accumulation = matmul.allow_fp16_accumulation
+            fp16 = (
+                (
+                    matmul.allow_fp16_reduced_precision_reduction,
+                    getattr(matmul, "allow_fp16_reduced_precision_reduction_split_k", True),
+                ),
+                matmul.allow_fp16_accumulation,
+            )
         try:
             if fp32 != "ieee":
                 matmul.fp32_precision = "ieee"
@@ -390,8 +456,7 @@ def _cuda_precision(half_value):
                 matmul.allow_fp16_accumulation = False
             yield
         finally:
-            if half_value:
-                matmul.allow_fp16_reduced_precision_reduction = (reduced, split_k)
-                matmul.allow_fp16_accumulation = accumulation
+            if fp16 is not None:
+                matmul.allow_fp16_reduced_precision_reduction, matmul.allow_fp16_accumulation = fp16
             if fp32 != "ieee":
                 matmul.fp32_precision = fp32

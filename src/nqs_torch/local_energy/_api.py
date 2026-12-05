@@ -11,6 +11,7 @@ import torch
 from .._dispatch import (
     TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY,
     TRITON_DIRECT_LATTICE_MAX_BATCH,
+    packed_direct_value_budget,
     use_nvidia_triton,
     use_triton_reduction,
     validate_execution,
@@ -433,7 +434,8 @@ def _packed_stochastic(
     energies, statuses = [], []
     slots = provider.packed_slots if direct else provider.slots
     source_count = len(provider.occupied_pairs) if direct else 0
-    row_chunk = min(chunk_size, max(1, (1 << 24) // max(slots, n_draws)))
+    value_budget = packed_direct_value_budget(x.device) if direct else 1 << 24
+    row_chunk = min(chunk_size, max(1, value_budget // max(slots, n_draws)))
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     blocks, retained = [], 0
     for start in range(0, len(x), row_chunk):

@@ -71,7 +71,7 @@ printf '\n'
 # sbatch starts in the batch step. A payload launched by srun is already in its step.
 step=()
 if [[ ${SLURM_STEP_ID:-batch} == batch ]]; then
-    step=(srun --nodes=1 --ntasks=1)
+    step=(srun --nodes=1 --ntasks=1 --cpus-per-task="$cpus" --cpu-bind=cores)
 fi
 exec "${step[@]}" bash -c 'set -eu; "$1" tools/check_env.py --visibility-only; shift; exec "$@"' \
     nqs-step "$python" "${command[@]}"

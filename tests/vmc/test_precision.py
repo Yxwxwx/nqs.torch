@@ -22,7 +22,7 @@ from nqs_torch.hilbert import Q, Space
 from nqs_torch.local_energy import _api
 from nqs_torch.models import NNBF, Transformer
 from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
-from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler
+from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SamplerState
 from nqs_torch.vqs import MCState
 from nqs_torch.wavefunction import log_derivative_factors
 
@@ -85,6 +85,14 @@ def test_policy_rules_fallback_and_serialization():
         evaluate(model, x, precision=policy.with_module("layers.2", forward_dtype="reference"))
     with pytest.raises(ValueError, match="derivative_dtype"):
         PrecisionPolicy.mixed(derivative_dtype=torch.float16)
+
+    certified = PrecisionPolicy.certified_projection()
+    assert PrecisionPolicy.from_dict(certified.to_dict()) == certified
+    with precision_scope(model, certified) as report:
+        assert report["effective"] == {} and report["fallback"]
+        torch.testing.assert_close(model(x), evaluate(model, x), atol=0, rtol=0)
+    with pytest.raises(ValueError, match="certified Slater projection is unavailable"):
+        evaluate(model, x, precision=PrecisionPolicy.certified_projection(on_unsupported="error"))
 
 
 def test_external_network_master_identity_and_functional_replay():
@@ -231,6 +239,12 @@ def _vmc(precision=None, *, estimator=None, parallel=None, device="cpu"):
     )
 
 
+def _chains(vmc):
+    chains = vmc.state.sampler_state
+    assert isinstance(chains, SamplerState)
+    return chains
+
+
 def test_failed_mixed_step_resamples_and_commits_once():
     class SometimesInvalid(LocalEnergyEstimator):
         def __call__(self, h, model, x, *, generator=None):
@@ -240,7 +254,7 @@ def test_failed_mixed_step_resamples_and_commits_once():
 
     vmc = _vmc(fp32_policy(), estimator=SometimesInvalid())
     vmc.state.sample()
-    sweep = vmc.state.sampler_state.sweeps
+    sweep = _chains(vmc).sweeps
     original = vmc.state.sampler_rng.get_state()
     calls = []
     vmc.optimizer.register_step_post_hook(lambda *_: calls.append(1))
@@ -248,10 +262,67 @@ def test_failed_mixed_step_resamples_and_commits_once():
     assert result.iteration == 1 and calls == [1]
     assert result.precision_fallback["retries"] == 1
     assert vmc.state.precision_report()["effective"] == {}
-    assert vmc.state.sampler_state.sweeps == sweep
+    assert _chains(vmc).sweeps == sweep
     assert not torch.equal(original, vmc.state.sampler_rng.get_state())
     vmc.step(diagnostics=False)
-    assert vmc.state.sampler_state.sweeps > sweep and calls == [1, 1]
+    assert _chains(vmc).sweeps > sweep and calls == [1, 1]
+
+
+def test_pretraining_switch_preserves_masters_optimizer_and_rng(tmp_path):
+    vmc = _vmc(fp32_policy())
+    parameters = tuple(vmc.state.model.parameters())
+    vmc.optimizer = torch.optim.Adam(parameters, lr=0.01)
+    for _ in range(2):
+        vmc.step(diagnostics=False)
+    old_sweeps = _chains(vmc).sweeps
+    masters = [p.detach().clone() for p in parameters]
+    moments = deepcopy(vmc.optimizer.state_dict())
+    assert len(moments["state"]) == sum(p.requires_grad for p in parameters)
+    sampler_rng = vmc.state.sampler_rng.get_state()
+    estimator_rng = vmc.state.estimator_rng.get_state()
+    checkpoint = tmp_path / "pretraining.chk"
+    save_checkpoint(vmc, checkpoint, fingerprint="pretraining")
+
+    vmc.state.set_precision("reference")
+
+    assert vmc.iteration == 2 and vmc.state.sampler_state is None
+    assert vmc.state.precision_report()["effective"] == {}
+    assert torch.equal(vmc.state.sampler_rng.get_state(), sampler_rng)
+    assert torch.equal(vmc.state.estimator_rng.get_state(), estimator_rng)
+    for p, master in zip(parameters, masters, strict=True):
+        assert p.dtype == torch.float64 and torch.equal(p, master)
+    current = vmc.optimizer.state_dict()
+    for key, tensors in moments["state"].items():
+        for name, expected in tensors.items():
+            assert torch.equal(current["state"][key][name], expected)
+
+    continued = vmc.step(diagnostics=False)
+    assert vmc.iteration == 3 and _chains(vmc).sweeps < old_sweeps
+    assert all(vmc.optimizer.state[p]["step"] == 3 for p in parameters if p.requires_grad)
+
+    restored = _vmc("reference")
+    restored.optimizer = torch.optim.Adam(restored.state.model.parameters(), lr=0.01)
+    load_checkpoint(restored, checkpoint, fingerprint="pretraining")
+    assert restored.iteration == 2 and restored.state.sampler_state is None
+    assert restored.state.precision_report()["resume"] == {
+        "changed_policy": True,
+        "rng_reinitialized": False,
+    }
+    assert restored.step(diagnostics=False).energy == continued.energy
+    assert torch.equal(_chains(restored).configurations, _chains(vmc).configurations)
+    assert torch.equal(
+        restored.state.estimator_rng.get_state(), vmc.state.estimator_rng.get_state()
+    )
+    assert torch.equal(restored.state.sampler_rng.get_state(), vmc.state.sampler_rng.get_state())
+    torch.testing.assert_close(
+        restored.state.model.state_dict(), vmc.state.model.state_dict(), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        restored.optimizer.state_dict()["state"],
+        vmc.optimizer.state_dict()["state"],
+        rtol=0,
+        atol=0,
+    )
 
 
 def test_hdf5_policy_continuation_override_and_legacy_metadata(tmp_path):
@@ -263,7 +334,7 @@ def test_hdf5_policy_continuation_override_and_legacy_metadata(tmp_path):
     load_checkpoint(restored, path, fingerprint="precision")
     assert restored.state.precision == original.state.precision
     assert restored.state.precision_report()["resume"]["changed_policy"] is False
-    assert restored.state.sampler_state.sweeps == original.state.sampler_state.sweeps
+    assert _chains(restored).sweeps == _chains(original).sweeps
     torch.testing.assert_close(
         restored.state.sample().configurations, original.state.sample().configurations
     )
@@ -289,8 +360,11 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
     parallel = SampleParallel(dist.group.WORLD)
     if parallel.size not in (2, 4):
         pytest.skip("run with two or four workers")
-    if distributed_device.type == "cuda" and torch.cuda.get_device_capability() != (8, 9):
-        pytest.skip("CUDA mixed precision requires SM89")
+    if distributed_device.type == "cuda" and torch.cuda.get_device_capability() not in (
+        (8, 0),
+        (8, 9),
+    ):
+        pytest.skip("CUDA mixed precision requires SM80 or SM89")
     torch.manual_seed(81)
     vmc = _vmc(fp32_policy(), parallel=parallel, device=distributed_device)
     with pytest.raises(ValueError, match="same requested and effective precision"):
@@ -333,7 +407,8 @@ def test_cuda_mixed_and_explicit_fp32_use_lower_precision():
         ).cuda()
         assert evaluate(fp32, x, precision="reference").dtype == torch.float32
         return
-    for policy, value_dtype in (("mixed", "torch.float16"), (fp32_policy(), "torch.float32")):
+    fp16_affine = fp32_policy().with_module("features.0", forward_dtype=torch.float16)
+    for policy, value_dtype in (("mixed", "torch.float32"), (fp16_affine, "torch.float16")):
         with torch.no_grad(), precision_scope(model, policy) as report:
             assert report["fallback"] is None
             assert report["backend"]["compute_capability"] == list(capability)
@@ -341,6 +416,10 @@ def test_cuda_mixed_and_explicit_fp32_use_lower_precision():
             found = wavefunction_values(model, x)
         assert not torch.equal(found, reference)
         torch.testing.assert_close(found, reference, atol=2e-3, rtol=2e-3)
+        if policy == "mixed":
+            with torch.no_grad():
+                explicit = evaluate(model, x, precision=fp32_policy())
+            torch.testing.assert_close(found, explicit, atol=0, rtol=0)
 
 
 @pytest.mark.gpu
@@ -437,17 +516,273 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
     space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 4, sector={0: 2})
     backflow = NNBF(space, hidden_sizes=(8, 8), device="cuda")
     configs = space.index.unrank(torch.arange(6, device="cuda"))
-    one_affine = fp32_policy().with_module("features.0", forward_dtype=torch.float16)
     with torch.no_grad(), precision_scope(backflow, "mixed") as report:
         assert report["effective"] == {
-            "features.0": ["torch.float16", "torch.float32"],
+            "features.0": ["torch.float32", "torch.float32"],
             "features.2": ["torch.float32", "torch.float32"],
             "backflow": ["torch.float32", "torch.float32"],
         }
         default = wavefunction_values(backflow, configs)
-    torch.testing.assert_close(
-        default, evaluate(backflow, configs, precision=one_affine), atol=0, rtol=0
+    with torch.no_grad():
+        explicit = evaluate(backflow, configs, precision=fp32_policy())
+    torch.testing.assert_close(default, explicit, atol=0, rtol=0)
+
+
+@pytest.mark.gpu
+def test_modern_mixed_nnbf_neighbor_graph_reads_live_orbitals(native_namespace, monkeypatch):
+    from nqs_torch._dispatch import use_modern_inference_graph
+    from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
+    from nqs_torch.models import nnbf
+
+    device = torch.device("cuda")
+    if native_namespace is None or not use_modern_inference_graph(device):
+        pytest.skip("requires the qualified modern CUDA Graph runtime and native LU")
+    basis = [Q(*v, groups=("U1Fermi", "U1")) for v in ((0, 0), (1, 1), (1, -1), (2, 0))]
+    space = Space([basis] * 12, sector={0: 16, 1: 0})
+    x = space.random_states(793, generator=torch.Generator().manual_seed(624)).to(device)
+    model = NNBF(space, hidden_sizes=(24, 32), device=device)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.no_grad(), torch.cuda.stream(stream), precision_scope(model, "mixed"):
+        before = replay_neighbors(model, x, 256)
+        assert before is not None
+        saved = before.clone()
+        expected = torch.cat([model(chunk) for chunk in x.split(256)])
+        torch.testing.assert_close(before, expected, atol=2e-11, rtol=0)
+        model.orbitals.mul_(1.02)
+        after = replay_neighbors(model, x.flip(0), 256)
+        assert after is not None and not torch.equal(before, after)
+        expected = torch.cat([model(chunk) for chunk in x.flip(0).split(256)])
+        torch.testing.assert_close(after, expected, atol=2e-11, rtol=0)
+        torch.testing.assert_close(before, saved, atol=0, rtol=0)
+        with monkeypatch.context() as patch:
+            patch.setattr(nnbf, "use_triton_nnbf_occupations", lambda *_: False)
+            patch.setattr(nnbf, "use_triton_slater_gather", lambda *_: False)
+            eager = torch.cat([model(chunk) for chunk in x.flip(0).split(256)])
+        torch.testing.assert_close(after, eager, atol=2e-11, rtol=0)
+    stream.synchronize()
+
+
+@pytest.mark.gpu
+def test_fp64_feature_fusion_preserves_values_and_module_hooks(monkeypatch):
+    from nqs_torch._kernels.triton.models import affine
+    from nqs_torch.models import nnbf
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("the fused FP64 affine tile requires Ada")
+
+    groups = ("U1Fermi",)
+    space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * 97, sector={0: 48})
+    model = NNBF(space, hidden_sizes=(128, 128), device="cuda")
+    x = space.random_states(257, generator=torch.Generator().manual_seed(6197)).cuda()
+    fused = affine.fp64_linear_gelu
+    calls = []
+
+    def counted(inputs, weight, bias):
+        calls.append(inputs.shape)
+        return fused(inputs, weight, bias)
+
+    monkeypatch.setattr(affine, "fp64_linear_gelu", counted)
+    with torch.no_grad():
+        actual = model(x)
+        assert calls == [(257, 97), (257, 128)]
+        with monkeypatch.context() as control:
+            control.setattr(nnbf, "use_triton_fp64_features", lambda _: False)
+            expected = model(x)
+        torch.testing.assert_close(actual, expected, atol=1e-11, rtol=0)
+        assert torch.equal(actual.imag, expected.imag)
+
+        observed = []
+
+        def hook(_layer, _arguments, output):
+            observed.append(output.shape)
+            return output + 0.01
+
+        with model.features[0].register_forward_hook(hook):
+            modified = model(x)
+            assert observed == [(257, 128)] and len(calls) == 2
+            with monkeypatch.context() as control:
+                control.setattr(nnbf, "use_triton_fp64_features", lambda _: False)
+                expected = model(x)
+            torch.testing.assert_close(modified, expected, atol=0, rtol=0)
+
+    model(x[:128]).real.sum().backward()
+    assert len(calls) == 2 and model.features[0].weight.grad is not None
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("modes", "order", "batch", "width"),
+    ((50, 23, 145, 97), (83, 48, 257, 129), (128, 64, 512, 256)),
+)
+def test_fp64_occupied_projection_matches_dense_head(monkeypatch, modes, order, batch, width):
+    from nqs_torch._kernels.triton.models import slater
+    from nqs_torch.models import nnbf
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("occupied FP64 projection is qualified on Ada")
+
+    device = torch.device("cuda")
+    space = Space(
+        [(Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",)))] * modes, sector={0: order}
     )
+    x = space.random_states(batch, generator=torch.Generator().manual_seed(92)).to(device)
+    model = NNBF(space, hidden_sizes=(width,), complex_phase=True, device=device)
+    original = slater.project_occupied
+    calls = []
+
+    def capture(*args):
+        calls.append(args[-1])
+        return original(*args)
+
+    monkeypatch.setattr(slater, "project_occupied", capture)
+    with torch.no_grad():
+        assert model.backflow is not None and model.backflow.bias is not None
+        model.backflow.bias.copy_(
+            torch.linspace(-0.02, 0.02, model.orbitals.numel(), device=device)
+        )
+        actual, phase = model._slaters(x)
+        assert len(calls) == 1
+        with monkeypatch.context() as patch:
+            patch.setattr(nnbf, "use_triton_occupied_slater", lambda *_: False)
+            expected, phase_expected = model._slaters(x)
+        assert actual.dtype == torch.float64
+        torch.testing.assert_close(actual, expected, atol=1e-14, rtol=1e-14)
+        assert phase is not None and phase_expected is not None
+        assert torch.equal(phase, phase_expected)
+
+        with torch.nn.modules.module.register_module_forward_hook(lambda *_: None):
+            hooked, _ = model._slaters(x)
+        assert len(calls) == 1 and torch.equal(hooked, expected)
+
+        linear_forward = nn.Linear.forward
+
+        def modified_forward(layer, inputs):
+            output = linear_forward(layer, inputs)
+            return output + 0.01 if layer is model.backflow else output
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nn.Linear, "forward", modified_forward)
+            modified, _ = model._slaters(x)
+        assert len(calls) == 1
+        torch.testing.assert_close(modified, expected + 0.01, atol=1e-14, rtol=0)
+
+        invalid = x.clone()
+        invalid[0].zero_()
+        slaters, _ = model._slaters(invalid)
+        assert torch.isnan(slaters[0]).all()
+        torch.testing.assert_close(slaters[1:], expected[1:], atol=1e-14, rtol=1e-14)
+
+
+@pytest.mark.gpu
+def test_certified_projection_matches_reference_values(monkeypatch):
+    from nqs_torch._dispatch import use_certified_projection_runtime
+    from nqs_torch._kernels.triton.models import slater
+
+    device = torch.device("cuda")
+    if not use_certified_projection_runtime(device):
+        pytest.skip("requires the qualified Ada runtime")
+
+    torch.manual_seed(93)
+    calls = []
+    original = slater.certified_projection_log
+
+    def capture(hidden, *args):
+        calls.append(len(hidden))
+        return original(hidden, *args)
+
+    monkeypatch.setattr(slater, "certified_projection_log", capture)
+    policy = PrecisionPolicy.certified_projection(on_unsupported="error")
+    groups = ("U1Fermi",)
+    for modes, order, determinants, width in [(100, 50, 2, 128), (128, 64, 1, 129)]:
+        space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * modes, sector={0: order})
+        x = space.random_states(1025, generator=torch.Generator().manual_seed(93)).to(device)
+        model = NNBF(space, hidden_sizes=(width,), n_determinants=determinants, device=device)
+        expected = evaluate(model, x)
+        with precision_scope(model, policy) as report:
+            assert report["effective"]["backflow"] == ["certified_projection", "reference"]
+        actual = evaluate(model, x.flip(0), precision=policy).flip(0)
+        matched = torch.cat([evaluate(model, batch, precision=policy) for batch in x.split(513)])
+        derivative = evaluate(model, x, precision=policy, role="derivative")
+        reference_split = torch.cat([evaluate(model, batch) for batch in x.split(513)])
+        torch.testing.assert_close(actual, expected, atol=1e-9, rtol=0)
+        torch.testing.assert_close(matched, reference_split, atol=0, rtol=0)
+        torch.testing.assert_close(actual, matched, atol=1e-9, rtol=0)
+        torch.testing.assert_close(
+            derivative, evaluate(model, x, role="derivative"), atol=0, rtol=0
+        )
+        assert torch.equal(actual.imag, expected.imag)
+    invalid = x.clone()
+    invalid[0].zero_()
+    with torch.no_grad(), precision_scope(model, policy):
+        observed = model(invalid)
+    assert not torch.isfinite(observed[0])
+    torch.testing.assert_close(observed[1:], expected[1:], atol=1e-9, rtol=0)
+    assert calls == [1025, 1025, 1025]
+
+    delta = torch.tensor([2.0**-32, 0, -(2.0**-32)], dtype=torch.float64, device=device)
+    signs = torch.tensor([[1.0, -1.0]], dtype=delta.dtype, device=device).expand(len(delta), -1)
+    logs = torch.stack((torch.zeros_like(delta), torch.log1p(-delta)), dim=1)
+    cancellation = slater.signed_logsum(signs, logs, stable_subtraction=True)
+    torch.testing.assert_close(cancellation.real, delta.abs().log(), atol=1e-12, rtol=0)
+    assert torch.equal(cancellation.imag, (delta < 0).to(delta.dtype) * torch.pi)
+
+
+@pytest.mark.gpu
+def test_nnbf_checkpoint_rethermalizes_when_the_mixed_preset_changes(tmp_path, monkeypatch):
+    if torch.cuda.get_device_capability() not in {(8, 0), (8, 9)}:
+        pytest.skip("requires SM80 or SM89")
+    torch.manual_seed(46)
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi")
+    driver.initialize_system(4, target=driver.Q(2))
+    basis = [(driver.Q(0), 1), (driver.Q(1), 1)]
+    operators = {"": np.eye(2), "n": np.diag([0.0, 1.0])}
+    driver.ghamil = driver.get_custom_hamiltonian([basis] * 4, [operators] * 4)
+    H = driver.get_hamiltonian(driver.expr_builder().add_term("n", [0], -0.2).finalize())
+
+    def vmc(precision=None):
+        model = NNBF(H.space, hidden_sizes=(8, 8), device="cuda")
+        sampler = MetropolisSampler(H.space, n_chains=4, n_discard=3)
+        state = MCState(model, sampler, n_samples=24, precision=precision)
+        return VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
+
+    default_regions = NNBF.precision_regions
+
+    def previous_regions(model):
+        regions = default_regions(model)
+        assert regions is not None
+        return regions | {"features.0": True}
+
+    path = tmp_path / "legacy-nnbf-mixed.chk"
+    with monkeypatch.context() as patch:
+        patch.setattr(NNBF, "precision_regions", previous_regions)
+        old = vmc("mixed")
+        old.step(diagnostics=False)
+        assert _chains(old).sweeps > 0
+        assert old.state.precision_report()["effective"]["features.0"][0] == "torch.float16"
+        save_checkpoint(old, path, fingerprint="precision")
+
+    restored = vmc()
+    load_checkpoint(restored, path, fingerprint="precision")
+    assert restored.iteration == old.iteration == 1
+    assert restored.state.precision == old.state.precision
+    report = restored.state.precision_report()
+    assert report["effective"]["features.0"] == ["torch.float32", "torch.float32"]
+    assert report["resume"] == {"changed_policy": True, "rng_reinitialized": False}
+    assert restored.state.sampler_state is None
+    for name in ("sampler_rng", "estimator_rng"):
+        assert torch.equal(
+            getattr(old.state, name).get_state(), getattr(restored.state, name).get_state()
+        )
+    torch.testing.assert_close(
+        restored.state.model.state_dict(), old.state.model.state_dict(), atol=0, rtol=0
+    )
+    torch.testing.assert_close(
+        restored.optimizer.state_dict(), old.optimizer.state_dict(), atol=0, rtol=0
+    )
+    restored.step(diagnostics=False)
+    assert _chains(restored).sweeps > restored.state.sampler.n_discard
 
 
 @pytest.mark.gpu
@@ -461,7 +796,7 @@ def test_volta_mixed_checkpoint_invalidates_old_chains(tmp_path, monkeypatch):
         old = _vmc("mixed", device="cuda")
         assert old.state.precision_report()["effective"]
         old.step(diagnostics=False)
-        assert old.state.sampler_state.sweeps > 0
+        assert _chains(old).sweeps > 0
         path = tmp_path / "sm70-mixed.chk"
         save_checkpoint(old, path, fingerprint="precision")
     with h5py.File(path, "a") as file:
@@ -472,4 +807,4 @@ def test_volta_mixed_checkpoint_invalidates_old_chains(tmp_path, monkeypatch):
     assert report["fallback"] and report["effective"] == {}
     assert report["resume"]["changed_policy"] and restored.state.sampler_state is None
     restored.step(diagnostics=False)
-    assert restored.state.sampler_state.sweeps > 0
+    assert _chains(restored).sweeps > 0

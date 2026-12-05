@@ -12,7 +12,9 @@ __all__ = ["PrecisionPolicy", "dense", "evaluate", "precision_regions", "precisi
 
 
 @contextmanager
-def precision_scope(model, precision="reference", *, role="value", device=None):
+def precision_scope(
+    model, precision: PrecisionPolicy | str | None = "reference", *, role="value", device=None
+):
     """Apply one resolved strategy to wavefunction operations in this scope."""
     execution = PrecisionExecution(
         model, model_device(model) if device is None else device, precision
@@ -21,7 +23,7 @@ def precision_scope(model, precision="reference", *, role="value", device=None):
         yield execution.report()
 
 
-def evaluate(model, x, *, precision="reference", role="value"):
+def evaluate(model, x, *, precision: PrecisionPolicy | str | None = "reference", role="value"):
     """Evaluate logψ on x. The derivative role retains the active autograd graph."""
     with precision_scope(model, precision, role=role, device=x.device):
         if role == "value":

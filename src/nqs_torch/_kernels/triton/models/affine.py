@@ -1,4 +1,4 @@
-"""Elementwise FP32 bias and GELU epilogue for Tensor Core projections."""
+"""Fused feature projections and GELU epilogues."""
 
 import torch
 import triton
@@ -33,4 +33,31 @@ def gelu(value, bias, *, dtype):
                 bias is not None,
                 256,
             )
+    return output
+
+
+@triton.jit(do_not_specialize=["M"])
+def _fp64_linear_gelu(X, W, Bias, Out, M, K: tl.constexpr, TILE: tl.constexpr):
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    lane = tl.arange(0, TILE)
+    value = tl.zeros((TILE, TILE), tl.float64)
+    for part in range(tl.cdiv(K, TILE)):
+        k = part * TILE + lane
+        left = tl.load(X + row[:, None] * K + k[None, :], (row[:, None] < M) & (k[None, :] < K), 0)
+        right = tl.load(W + col[None, :] * K + k[:, None], k[:, None] < K, 0)
+        value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
+    z = value + tl.load(Bias + col)[None, :]
+    out = (0.5 * z) * (1.0 + libdevice.erf(z * 0.7071067811865476))
+    tl.store(Out + row[:, None] * 128 + col[None, :], out, row[:, None] < M)
+
+
+def fp64_linear_gelu(inputs, weight, bias):
+    """Compute an FP64 affine map to width 128 followed by exact-erf GELU."""
+    rows, width = inputs.shape
+    output = inputs.new_empty((rows, 128))
+    with torch.cuda.device(inputs.device):
+        _fp64_linear_gelu[(triton.cdiv(rows, 16), 8)](
+            inputs, weight, bias, output, rows, width, 16, num_warps=4
+        )
     return output

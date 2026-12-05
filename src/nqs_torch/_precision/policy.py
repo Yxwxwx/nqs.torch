@@ -28,6 +28,7 @@ class PrecisionPolicy:
     on_unsupported: str = "fallback"
     on_failure: str = "error"
     _rules: tuple = ()
+    _certified_projection: bool = False
 
     def __post_init__(self):
         _validate_dtypes(self.forward_dtype, self.derivative_dtype)
@@ -37,6 +38,14 @@ class PrecisionPolicy:
             raise ValueError("on_failure must be 'reference' or 'error'")
         if not isinstance(self._rules, tuple):
             raise TypeError("precision rules must be immutable")
+        if not isinstance(self._certified_projection, bool):
+            raise TypeError("certified projection requires a boolean request")
+        if self._certified_projection and (
+            self.forward_dtype != "reference" or self.derivative_dtype != "reference" or self._rules
+        ):
+            raise ValueError(
+                "certified projection requires reference network and derivative precision"
+            )
         paths = set()
         for rule in self._rules:
             if not isinstance(rule, tuple) or len(rule) != 3:
@@ -51,13 +60,18 @@ class PrecisionPolicy:
     def mixed(
         cls,
         *,
-        forward_dtype=torch.float16,
-        derivative_dtype=torch.float32,
+        forward_dtype: torch.dtype | str = torch.float16,
+        derivative_dtype: torch.dtype | str = torch.float32,
         on_unsupported="fallback",
         on_failure="reference",
     ):
         """Request FP16 dense value evaluation and FP32 network derivative replay."""
         return cls(forward_dtype, derivative_dtype, on_unsupported, on_failure)
+
+    @classmethod
+    def certified_projection(cls, *, on_unsupported="fallback", on_failure="reference"):
+        """Opt in to bounded Slater projection on qualified FP64 NNBF layouts."""
+        return cls(on_unsupported=on_unsupported, on_failure=on_failure, _certified_projection=True)
 
     def with_module(self, path, *, forward_dtype=None, derivative_dtype=None):
         """Return a copy with explicit dtypes for one named module boundary."""
@@ -72,20 +86,24 @@ class PrecisionPolicy:
     def to_dict(self):
         """Return versioned, JSON-compatible numerical intent."""
         return {
-            "version": 1,
+            "version": 2 if self._certified_projection else 1,
             "forward_dtype": _NAMES[self.forward_dtype],
             "derivative_dtype": _NAMES[self.derivative_dtype],
             "on_unsupported": self.on_unsupported,
             "on_failure": self.on_failure,
             "modules": {path: [_NAMES[v], _NAMES[d]] for path, v, d in self._rules},
+            **({"certified_projection": True} if self._certified_projection else {}),
         }
 
     @classmethod
     def from_dict(cls, data):
         """Restore numerical intent from its serialized form."""
         try:
-            if data["version"] != 1:
+            if data["version"] not in (1, 2):
                 raise ValueError("unsupported precision policy version")
+            certified = data["version"] == 2
+            if certified and data["certified_projection"] is not True:
+                raise ValueError("invalid certified projection request")
             return cls(
                 _DTYPES[data["forward_dtype"]],
                 _DTYPES[data["derivative_dtype"]],
@@ -95,6 +113,7 @@ class PrecisionPolicy:
                     (path, _DTYPES[v], _DTYPES[d])
                     for path, (v, d) in sorted(data["modules"].items())
                 ),
+                certified,
             )
         except (AttributeError, KeyError, TypeError) as error:
             raise ValueError("invalid serialized precision policy") from error

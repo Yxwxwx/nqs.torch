@@ -1,4 +1,4 @@
-"""Train an ordinary PyTorch wavefunction with an opt-in numerical policy."""
+"""Pretrain an ordinary PyTorch wavefunction, then refine it in FP64."""
 
 import argparse
 
@@ -8,6 +8,7 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
+from nqs_torch.precision import PrecisionPolicy
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.stats import energy_statistics
 from nqs_torch.vqs import MCState
@@ -45,14 +46,16 @@ def main():
 
     model = Wavefunction(sites, args.device)
     sampler = MetropolisSampler(H.space, n_chains=64, n_discard=16, sweep_size=sites)
-    state = MCState(model, sampler, n_samples=512, precision="mixed")
+    pretrain = PrecisionPolicy.mixed(forward_dtype=torch.float32, derivative_dtype=torch.float32)
+    state = MCState(model, sampler, n_samples=512, precision=pretrain)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.02)
     vmc = VMC(H, state=state, optimizer=optimizer)
-    step = vmc.run(10, log_every=10)
-    print("Precision", state.precision_report())
-    print(f"Pre-update training energy {step.energy.real:.8f}")
+    vmc.run(5, log_every=5)
+    print("Pretraining precision", state.precision_report()["effective"])
 
-    sampler = MetropolisSampler(H.space, n_chains=64, n_discard=16, sweep_size=sites)
+    state.set_precision("reference")
+    vmc.run(5, log_every=5)
+
     reference = MCState(model, sampler, n_samples=4096, seed=123, precision="reference")
     estimate = reference.estimate(H)
     stats = energy_statistics(estimate.samples, estimate.values, estimate.weights, estimate.mean)

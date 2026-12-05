@@ -47,7 +47,7 @@ class VMC:
     def __init__(self, H, *, state, optimizer, estimator=None, preconditioner=None):
         self.H = H
         self.state = state
-        self.optimizer = optimizer
+        self.optimizer: torch.optim.Optimizer = optimizer
         self.estimator = estimator
         self.preconditioner = preconditioner
         self.iteration = 0

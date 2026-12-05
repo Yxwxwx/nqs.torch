@@ -107,7 +107,7 @@ class MCState:
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng = torch.Generator(device=device).manual_seed(seed_rank)
         self.estimator_rng = torch.Generator(device=device).manual_seed((seed_rank + 1) % (1 << 64))
-        self.sampler_state = None
+        self.sampler_state: object = None
         self._precision_explicit = precision is not None
         self._precision_resume = None
         self._set_precision(precision)

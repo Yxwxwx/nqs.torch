@@ -177,11 +177,16 @@ class MetropolisSampler:
         discard = self.n_discard if sweep == 0 else 0
         fused = type(self) is MetropolisSampler and use_triton_metropolis(x)
         result = None
-        identity = precision_identity() if fused and sweep and self.sampling_power == 2 else None
-        if identity is not None and not identity[2]:
-            from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
+        if fused and self.sampling_power == 2 and (sweep or discard >= 256):
+            identity = precision_identity()
+            if sweep and identity is not None and not identity[2]:
+                from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
 
-            result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
+                result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
+            elif discard and identity is None:
+                from nqs_torch._kernels.native.cuda.sampler_graph import replay_burn_in
+
+                result = replay_burn_in(self, model, x, logs, n_samples, steps, discard, generator)
         if result is None:
             result = self._trajectory(model, x, logs, n_samples, steps, discard, generator, fused)
         batch, logs, x, count, invalid, counters = result

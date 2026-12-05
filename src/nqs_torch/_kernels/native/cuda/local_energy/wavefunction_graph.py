@@ -3,7 +3,8 @@
 import torch
 
 from nqs_torch._backend import is_volta
-from nqs_torch._dispatch import graph_kernels
+from nqs_torch._dispatch import graph_kernels, use_modern_inference_graph
+from nqs_torch._native import native_operator
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.models import NNBF
@@ -38,7 +39,6 @@ def replay_neighbors(model, states, chunk_size, *, external=False):
         or torch.is_inference_mode_enabled()
         or torch.is_autocast_enabled()
         or torch.compiler.is_compiling()
-        or not is_volta(states.device)
     ):
         return None
     identity = precision_identity()
@@ -49,6 +49,13 @@ def replay_neighbors(model, states, chunk_size, *, external=False):
         if id(model) not in execution._graphs:
             return None
     elif type(model) is not NNBF or model.phase is not None or model.spin_restricted:
+        return None
+    if not is_volta(states.device) and (
+        external
+        or not use_modern_inference_graph(states.device)
+        or not 8 <= model.order <= 32
+        or native_operator(states.device, "cublas_lu") is None
+    ):
         return None
     batch = states[:chunk_size]
     structure = model_graph_key(execution, model, batch, 0)

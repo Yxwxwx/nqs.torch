@@ -35,7 +35,10 @@ def _factor_adjoint(blocks, target, n_parameters):
     """Apply the transpose for [sample, amplitude/phase] position weights."""
     vector = target.new_empty(n_parameters)
     for activations, delta, weight, biases in blocks:
-        weighted = (delta * target[:, :, None]).sum(dim=1)
+        if target.shape[1] == 1:
+            weighted = delta[:, 0, :] * target[:, 0, None]
+        else:
+            weighted = (delta * target[:, :, None]).sum(dim=1)
         if weight is not None:
             vector[weight].copy_((weighted.T @ activations.to(weighted.dtype)).flatten())
         if biases:

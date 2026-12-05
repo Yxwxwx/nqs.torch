@@ -1,10 +1,20 @@
 """Capture bounded, rank-local Metropolis trajectories on qualified CUDA devices."""
 
+from contextlib import nullcontext
+
 import torch
 
-from nqs_torch._dispatch import graph_kernels, use_trajectory_graph
+from nqs_torch._dispatch import (
+    graph_kernels,
+    modern_fp64_lu_shape,
+    use_modern_inference_graph,
+    use_trajectory_graph,
+)
+from nqs_torch._native import native_operator
 from nqs_torch._precision.runtime import uses_precision
+from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.hilbert import Space
+from nqs_torch.models import NNBF
 from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
@@ -14,6 +24,29 @@ from nqs_torch.sampler.rules import (
 )
 
 from ._graph import model_graph_key
+
+
+def _capture(draw, device, generator, operands=nullcontext):
+    """Warm and capture a device operation without advancing the caller's RNG."""
+    current = torch.cuda.current_stream(device)
+    side = torch.cuda.Stream(device=device)
+    graph = torch.cuda.CUDAGraph()
+    rng = generator.get_state()
+    try:
+        side.wait_stream(current)
+        with graph_kernels(), operands(), torch.cuda.stream(side):
+            draw()
+        current.wait_stream(side)
+        with (
+            torch.cuda.device(device),
+            graph_kernels(),
+            operands(),
+            torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"),
+        ):
+            output = draw()
+    finally:
+        generator.set_state(rng)
+    return graph, output
 
 
 def _rule_key(rule, space):
@@ -30,21 +63,27 @@ def _rule_key(rule, space):
     return None
 
 
+def _sampler_graph_eligible(sampler, x):
+    return (
+        64 <= len(x) <= 256
+        and x.is_contiguous()
+        and type(sampler.space) is Space
+        and not torch.is_autocast_enabled()
+        and not torch.is_inference_mode_enabled()
+        and not torch.compiler.is_compiling()
+    )
+
+
 def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator):
     """Replay with live masters and the caller's generator, or use the eager path."""
     proposals = steps * sampler.sweep_size
     # The tested runtime tracks explicit CUDA generators during capture automatically.
     if (
         not use_trajectory_graph(x.device)
+        or not _sampler_graph_eligible(sampler, x)
         or execution.model is not model
         or not uses_precision(model)
-        or not 64 <= len(x) <= 256
         or not 2 <= proposals <= 8
-        or not x.is_contiguous()
-        or type(sampler.space) is not Space
-        or torch.is_autocast_enabled()
-        or torch.is_inference_mode_enabled()
-        or torch.compiler.is_compiling()
     ):
         return None
     rule = _rule_key(sampler.rule, sampler.space)
@@ -71,25 +110,11 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
     if cached is None or cached[0] != key:
         static = torch.empty_like(x)
         static.copy_(x)
-        graph = torch.cuda.CUDAGraph()
-        side = torch.cuda.Stream(device=x.device)
-        rng = generator.get_state()
-        try:
-            side.wait_stream(current)
-            with graph_kernels(), execution.capture_operands(), torch.cuda.stream(side):
-                sampler._trajectory(model, static, None, n_samples, steps, 0, generator, True)
-            current.wait_stream(side)
-            with (
-                torch.cuda.device(x.device),
-                graph_kernels(),
-                execution.capture_operands(),
-                torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"),
-            ):
-                output = sampler._trajectory(
-                    model, static, None, n_samples, steps, 0, generator, True
-                )
-        finally:
-            generator.set_state(rng)
+
+        def draw():
+            return sampler._trajectory(model, static, None, n_samples, steps, 0, generator, True)
+
+        graph, output = _capture(draw, x.device, generator, execution.capture_operands)
         cached = execution.sampler_graph = (key, static, graph, output)
     _, static, graph, output = cached
     static.copy_(x)
@@ -97,3 +122,46 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
     batch, logs, chains, *diagnostics = output
     # A subsequent draw may overwrite the pool. Publish independent outputs.
     return batch.clone(), logs.clone(), chains.clone(), *diagnostics
+
+
+def replay_burn_in(sampler, model, x, logs, n_samples, steps, discard, generator):
+    """Carry rank-local FP64 chains through capture-sized burn-in blocks."""
+    block = 4
+    if (
+        not use_modern_inference_graph(x.device)
+        or not _sampler_graph_eligible(sampler, x)
+        or sampler.sweep_size != 1
+        or type(model) is not NNBF
+        or model.phase is not None
+        or model.spin_restricted
+        or not modern_fp64_lu_shape(model.order, len(x) * len(model.orbitals))
+        or _rule_key(sampler.rule, sampler.space) is None
+        or model_graph_key(None, model, x, block) is None
+        or native_operator(x.device, "cublas_lu") is None
+    ):
+        return None
+
+    if logs is None:
+        logs = wavefunction_values(model, x)
+    static_x, static_logs = x.clone(), logs.clone()
+
+    def warm_chain():
+        _, next_logs, next_x, _, failed, _ = sampler._trajectory(
+            model, static_x, static_logs, len(x), 1, block - 1, generator, True
+        )
+        static_x.copy_(next_x)
+        static_logs.copy_(next_logs)
+        return failed
+
+    graph, failed = _capture(warm_chain, x.device, generator)
+    static_x.copy_(x)
+    static_logs.copy_(logs)
+    invalid = failed.new_zeros(())
+    for _ in range(discard // block):
+        graph.replay()
+        invalid |= failed
+    result = sampler._trajectory(
+        model, static_x, static_logs, n_samples, steps, discard % block, generator, True
+    )
+    result[-1][1].bitwise_or_(invalid)
+    return result

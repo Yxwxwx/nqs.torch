@@ -1,4 +1,4 @@
-"""Run on four actual Slurm workers with either Gloo or NCCL."""
+"""Exercise distributed scientific operations with Gloo or NCCL."""
 
 import os
 
@@ -191,13 +191,15 @@ def test_full_sum_custom_rows_empty_rank_and_restart(workers, tmp_path):
     torch.testing.assert_close(resumed.state.model.theta, vmc.state.model.theta, atol=0, rtol=0)
 
 
-def test_nonuniform_weights_global_gradient_and_minsr(workers, monkeypatch):
-    parallel, device = workers
+def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkeypatch):
+    parallel, device = SampleParallel(dist.group.WORLD), distributed_device
+    if parallel.size not in (2, 4):
+        pytest.skip("run with two or four Slurm workers")
     for rows, supported in ((2047, False), (2048, True), (4095, True), (4096, False)):
         gram = torch.empty((rows, 0), device=device)
         expected_root = supported and device.type == "cuda" and torch.version.hip is None
         assert _ntk.use_root_gram(gram, parallel.group) is expected_root
-    counts = (0, 2, 4, 3)
+    counts = (0, 9) if parallel.size == 2 else (0, 2, 4, 3)
     off = sum(counts[: parallel.rank])
     end = off + counts[parallel.rank]
     rng = np.random.default_rng(496)

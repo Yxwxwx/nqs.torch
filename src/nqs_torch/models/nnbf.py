@@ -7,17 +7,29 @@ from torch import nn
 from torch.nn.modules import module as nn_module
 
 from nqs_torch._dispatch import (
+    certified_projection_layout,
     use_slater_differentials,
+    use_triton_fp64_features,
     use_triton_nnbf_occupations,
+    use_triton_occupied_slater,
     use_triton_slater_gather,
     use_triton_slater_logs,
 )
-from nqs_torch._precision.runtime import dense, dense_dtype, dense_parameter, uses_precision
+from nqs_torch._precision.runtime import (
+    dense,
+    dense_dtype,
+    dense_parameter,
+    uses_certified_projection,
+    uses_precision,
+)
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
 
+from ._ops._neighbors import has_plain_forward
 from ._slater_linearization import slater_products
+
+_FEATURE_FORWARDS = (nn.Sequential.forward, nn.Linear.forward, nn.GELU.forward)
 
 
 class NNBF(nn.Module):
@@ -30,6 +42,7 @@ class NNBF(nn.Module):
     """
 
     spin_restricted = False
+    modes: torch.Tensor
 
     def __init__(
         self,
@@ -66,7 +79,7 @@ class NNBF(nn.Module):
         layers = []
         for fan_in, fan_out in zip(widths, widths[1:]):
             layers.extend((nn.Linear(fan_in, fan_out, dtype=dtype, device=device), nn.GELU()))
-        self.features = nn.Sequential(*layers)
+        self.features: nn.Sequential = nn.Sequential(*layers)
         self.backflow = (
             nn.Linear(widths[-1], prod(self.orbitals.shape), dtype=dtype, device=device)
             if self.n_electrons
@@ -82,6 +95,46 @@ class NNBF(nn.Module):
             else None
         )
 
+    def _hidden_features(self, hidden):
+        if (
+            type(self) is not NNBF
+            or not use_triton_fp64_features(hidden)
+            or type(self.features) is not nn.Sequential
+            or not len(self.features)
+            or len(self.features) % 2
+            or not has_plain_forward(self.features)
+            or (nn.Sequential.forward, nn.Linear.forward, nn.GELU.forward) != _FEATURE_FORWARDS
+        ):
+            return self.features(hidden)
+        layers = tuple(self.features)
+        pairs = tuple(zip(layers[::2], layers[1::2], strict=True))
+        for index, (layer, activation) in enumerate(pairs):
+            width = hidden.shape[1] if index == 0 else 128
+            if (
+                type(layer) is not nn.Linear
+                or type(activation) is not nn.GELU
+                or activation.approximate != "none"
+                or not has_plain_forward(layer)
+                or not has_plain_forward(activation)
+                or layer.weight.shape != (128, width)
+                or layer.bias is None
+                or layer.bias.shape != (128,)
+                or not all(
+                    t.device == hidden.device
+                    and t.dtype == hidden.dtype
+                    and t.is_contiguous()
+                    and not t.is_neg()
+                    for t in (layer.weight, layer.bias)
+                )
+            ):
+                return self.features(hidden)
+
+        from nqs_torch._kernels.triton.models.affine import fp64_linear_gelu
+
+        for layer, _ in pairs:
+            hidden = fp64_linear_gelu(hidden, layer.weight, layer.bias)
+        return hidden
+
     def _slaters(self, x):
         # Restricted batches have an additional spin axis before the determinant axis.
         mixed = uses_precision(self)
@@ -93,16 +146,32 @@ class NNBF(nn.Module):
                 hidden = dense(layers[i], hidden, activation=layers[i + 1], next_layer=following)
             angle = None if self.phase is None else dense(self.phase, hidden).squeeze(-1)
         else:
-            hidden = self.features(hidden)
+            hidden = self._hidden_features(hidden)
             angle = None if self.phase is None else self.phase(hidden).squeeze(-1)
         if mixed and angle is not None:
             angle = angle.to(self.orbitals.dtype)
         if self.backflow is None:
             spin_axis = (2,) if self.spin_restricted else ()
             return self.orbitals[:, :0, :].expand(len(x), *spin_axis, -1, -1, -1), angle
+        differentiable = torch.is_grad_enabled()
+        if (
+            not mixed
+            and not differentiable
+            and not self.spin_restricted
+            and type(self.backflow) is nn.Linear
+            and nn.Linear.forward is _FEATURE_FORWARDS[1]
+            and has_plain_forward(self.backflow)
+            and use_triton_occupied_slater(
+                hidden, self.backflow.weight, self.backflow.bias, self.orbitals
+            )
+        ):
+            from nqs_torch._kernels.triton.models.slater import project_occupied
+
+            return project_occupied(
+                hidden, self.backflow.weight, self.backflow.bias, self.orbitals, rows[:, 0, :, 0]
+            ), angle
         projected = dense(self.backflow, hidden) if mixed else self.backflow(hidden)
         projected = projected.reshape(len(x), *self.orbitals.shape)
-        differentiable = torch.is_grad_enabled()
         if (
             not self.spin_restricted
             and not differentiable
@@ -120,7 +189,7 @@ class NNBF(nn.Module):
         return slaters.gather(-2, rows), angle
 
     def _features_and_rows(self, x, mixed):
-        if self.order and use_triton_nnbf_occupations(x, self.modes.numel()):
+        if self.order and use_triton_nnbf_occupations(x, self.modes.numel(), mixed):
             from nqs_torch._kernels.triton.models.occupations import encode
 
             first = self.features[0] if len(self.features) else self.backflow
@@ -259,6 +328,7 @@ class NNBF(nn.Module):
             )
             and type(self.backflow) is nn.Linear
             and type(self.features) is nn.Sequential
+            and (nn.Sequential.forward, nn.Linear.forward, nn.GELU.forward) == _FEATURE_FORWARDS
             and not any(
                 module._forward_hooks
                 or module._forward_pre_hooks
@@ -282,8 +352,9 @@ class NNBF(nn.Module):
             or (self.phase is not None and type(self.phase) is not nn.Linear)
         ):
             return None
-        regions = {
-            f"features.{i}": True if i == 0 else torch.float32
+        # FP16 occupation embeddings can amplify error in near-singular Slaters.
+        regions: dict[str, torch.dtype | bool] = {
+            f"features.{i}": torch.float32
             for i, layer in enumerate(self.features)
             if type(layer) is nn.Linear
         }
@@ -429,8 +500,54 @@ class NNBF(nn.Module):
             widths, self.ntk_parameter_blocks(), self.ntk_factor_components(), evaluate
         )
 
+    def _supports_certified_projection(self):
+        backflow = self.backflow
+        return (
+            self.phase is None
+            and not self.spin_restricted
+            and backflow is not None
+            and self._standard_derivatives()
+            and certified_projection_layout(backflow.weight, backflow.bias, self.orbitals)
+        )
+
+    def _certified_log(self, x):
+        backflow = self.backflow
+        if (
+            backflow is None
+            or not 1024 <= len(x) <= 2048
+            or x.device != self.orbitals.device
+            or torch.is_grad_enabled()
+            or torch.is_inference_mode_enabled()
+            or torch.is_autocast_enabled()
+            or torch.compiler.is_compiling()
+            or torch._C._are_functorch_transforms_active()
+            or torch.autograd.forward_ad._current_level >= 0
+            or not self._supports_certified_projection()
+        ):
+            return None
+        with torch.cuda.device(x.device):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            from nqs_torch._kernels.triton.models.slater import certified_projection_log
+
+            features, rows = self._features_and_rows(x, False)
+            hidden = self._hidden_features(features)
+            if hidden.dtype != torch.float64 or hidden.shape != (len(x), backflow.in_features):
+                return None
+            return certified_projection_log(
+                hidden.contiguous(),
+                backflow.weight,
+                backflow.bias,
+                self.orbitals,
+                rows[:, 0, :, 0].contiguous(),
+            )
+
     def forward(self, x):
         """Return log magnitude plus the determinant sign and learned phase."""
+        if uses_certified_projection(self, x.device):
+            values = self._certified_log(x)
+            if values is not None:
+                return values
         slaters, angle = self._slaters(x)
         differentiable = torch.is_grad_enabled()
         terms = torch.linalg.slogdet(slaters.detach()) if differentiable else slogdet(slaters)

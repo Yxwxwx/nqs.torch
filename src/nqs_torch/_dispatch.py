@@ -29,12 +29,24 @@ def validate_execution(execution):
         raise ValueError("execution must be 'auto' or 'torch'")
 
 
-def use_nvidia_triton(device, execution="auto"):
-    """The existing Triton launchers have been validated on NVIDIA only."""
+def _nvidia_triton_available(device, execution):
     validate_execution(execution)
-    if execution == "auto" and is_nvidia(device) and has_triton():
-        return nvidia_arch(device) != (8, 0)
-    return False
+    return execution == "auto" and is_nvidia(device) and has_triton()
+
+
+def use_nvidia_triton(device, execution="auto"):
+    """Select the existing NVIDIA Triton paths outside dedicated dispatch rules."""
+    return _nvidia_triton_available(device, execution) and nvidia_arch(device) != (8, 0)
+
+
+def use_triton_molecular_direct(device, execution):
+    """Select Triton for the built-in packed molecular direct pipeline."""
+    return _nvidia_triton_available(device, execution)
+
+
+def packed_direct_value_budget(device):
+    """Limit dense candidate tiles while keeping grouped neighbor evaluation."""
+    return 1 << (22 if nvidia_arch(device) in {(8, 0), (8, 9)} else 24)
 
 
 def use_native_unique(device):
@@ -48,6 +60,37 @@ def use_wavefunction_compute(device, dtype):
         dtype == "reference"
         or (device.type == "cpu" and dtype == torch.float32)
         or nvidia_arch(device) in {(8, 0), (8, 9)}
+    )
+
+
+def use_certified_projection_runtime(device):
+    """Admit the Ada runtime used to qualify the bounded projection kernels."""
+    return (
+        nvidia_arch(device) == (8, 9)
+        and "2.14" <= torch.__version__ < "2.15"
+        and torch.version.cuda == "12.6"
+        and has_triton()
+    )
+
+
+def certified_projection_layout(weight, bias, orbitals):
+    """Qualify real dense heads for the bounded large-Slater route."""
+    determinants, modes, order = orbitals.shape
+    return (
+        bias is not None
+        and 48 <= order <= 64
+        and 3 * order <= 2 * modes <= 256
+        and 1 <= determinants <= 2
+        and 128 <= weight.shape[1] <= 256
+        and weight.shape[0] == orbitals.numel()
+        and bias.shape == weight.shape[:1]
+        and all(
+            t.device == orbitals.device
+            and t.dtype == torch.float64
+            and t.is_contiguous()
+            and not t.is_neg()
+            for t in (weight, bias, orbitals)
+        )
     )
 
 
@@ -94,13 +137,15 @@ def use_triton_fermion_moves(x, bits, ms2):
         and x.dtype == torch.int64
         and x.shape[1] <= 128
         and (bits == 1 or ms2 is not None)
-        and use_nvidia_triton(x.device)
+        and _nvidia_triton_available(x.device, "auto")
     )
 
 
 def use_triton_metropolis(x):
     """Fuse the rank-local acceptance update for narrow configuration batches."""
-    return 0 < x.shape[1] <= 128 and nvidia_arch(x.device) in {(7, 0), (8, 9)} and has_triton()
+    return (
+        0 < x.shape[1] <= 128 and nvidia_arch(x.device) in {(7, 0), (8, 0), (8, 9)} and has_triton()
+    )
 
 
 def use_trajectory_graph(device):
@@ -108,23 +153,94 @@ def use_trajectory_graph(device):
     return nvidia_arch(device) == (8, 9) and "2.14" <= torch.__version__ < "2.15"
 
 
+def use_modern_inference_graph(device):
+    """Capture qualified wavefunction evaluation on SM80 and SM89."""
+    return nvidia_arch(device) in {(8, 0), (8, 9)} and "2.14" <= torch.__version__ < "2.15"
+
+
+def modern_fp64_lu_shape(order, count):
+    """Check the qualified modern NVIDIA FP64 batched LU size range."""
+    return 8 <= order <= 32 and 128 <= count <= 4096
+
+
+def use_triton_fp64_features(hidden):
+    """Select the Ada FP64 feature tile for measured inference shapes."""
+    return (
+        hidden.ndim == 2
+        and 128 <= hidden.shape[0] <= 1024
+        and 64 <= hidden.shape[1] <= 128
+        and hidden.dtype == torch.float64
+        and hidden.is_contiguous()
+        and not hidden.is_neg()
+        and not torch.is_grad_enabled()
+        and not torch.is_autocast_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and nvidia_arch(hidden.device) == (8, 9)
+        and has_triton()
+    )
+
+
+def use_triton_occupied_slater(hidden, weight, bias, orbitals):
+    """Use the FP64 occupied-row projection for large, sparsely occupied Ada heads."""
+    if hidden.ndim != 2:
+        return False
+    batch, features = hidden.shape
+    determinants, modes, order = orbitals.shape
+    return (
+        128 <= batch <= 2048
+        and 64 <= features <= 256
+        and (16 <= order <= 32 or (40 <= order <= 64 and batch <= 512 and determinants == 2))
+        and 3 * order <= 2 * modes <= 256
+        and 1 <= determinants <= 2
+        and orbitals.numel() >= 2048
+        and weight.shape == (orbitals.numel(), features)
+        and bias is not None
+        and bias.shape == weight.shape[:1]
+        and nvidia_arch(hidden.device) == (8, 9)
+        and all(
+            t.device == hidden.device
+            and t.dtype == torch.float64
+            and t.is_contiguous()
+            and not t.is_neg()
+            for t in (hidden, weight, bias, orbitals)
+        )
+        and not torch.is_autocast_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and has_triton()
+    )
+
+
 def use_triton_slater_gather(projected, orbitals):
-    """Use the measured Volta range for large FP64 inference projections."""
+    """Gather occupied rows while keeping the base-orbital precision."""
+    arch = nvidia_arch(projected.device)
     return (
         orbitals.dtype == torch.float64
         and (
-            (projected.dtype == torch.float32 and projected.shape[0] >= 128)
+            (
+                projected.dtype == torch.float32
+                and projected.shape[0] >= 128
+                and arch in {(7, 0), (8, 0), (8, 9)}
+            )
             or (
                 projected.dtype == torch.float64
-                and projected.shape[0] >= 512
-                and projected.shape[-1] >= 28
-                and projected.numel() >= 5 << 19
+                and (
+                    (
+                        arch == (7, 0)
+                        and projected.shape[0] >= 512
+                        and projected.shape[-1] >= 28
+                        and projected.numel() >= 5 << 19
+                    )
+                    or (arch == (8, 9) and _GRAPH_KERNELS.get() and projected.numel() >= 1 << 18)
+                )
             )
         )
         and projected.is_contiguous()
         and orbitals.is_contiguous()
-        and use_nvidia_triton(projected.device)
-        and is_volta(projected.device)
+        and has_triton()
     )
 
 
@@ -143,15 +259,19 @@ def use_triton_slater_logs(signs, logabs):
     )
 
 
-def use_triton_nnbf_occupations(x, width):
-    """Use warp scans for narrow ordered occupations in eager Volta code."""
+def use_triton_nnbf_occupations(x, width, mixed):
+    """Encode narrow ordered occupations with one warp scan."""
     return (
         x.dtype == torch.int64
         and 0 < width <= 128
         and not torch.compiler.is_compiling()
         and not torch._C._are_functorch_transforms_active()
-        and use_nvidia_triton(x.device)
-        and is_volta(x.device)
+        and (
+            (arch := nvidia_arch(x.device)) == (7, 0)
+            or (mixed and arch in {(8, 0), (8, 9)})
+            or (arch == (8, 9) and _GRAPH_KERNELS.get())
+        )
+        and has_triton()
     )
 
 
@@ -240,11 +360,10 @@ def use_cublas_slogdet(matrix):
     if matrix.requires_grad or matrix.is_conj() or matrix.is_neg():
         return False
     arch = nvidia_arch(matrix.device)
-    if arch == (8, 9):
+    if arch in {(8, 0), (8, 9)}:
         return (
             matrix.dtype == torch.float64
-            and 8 <= n <= 32
-            and 128 <= count <= 4096
+            and modern_fp64_lu_shape(n, count)
             and (matrix.is_contiguous() or matrix.mT.is_contiguous())
             and has_triton()
         )

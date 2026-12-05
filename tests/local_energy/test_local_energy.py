@@ -295,6 +295,7 @@ def test_padded_cuda_exchange_and_signed_model():
 
 @pytest.mark.gpu
 def test_cuda_packed_unique_on_current_stream(native_namespace):
+    from nqs_torch._dispatch import use_native_unique
     from nqs_torch._kernels.native.cuda.local_energy.unique import try_unique_codes
     from nqs_torch.hamiltonian._packed import unpack
     from nqs_torch.local_energy._api import _distinct_packed_states
@@ -310,7 +311,13 @@ def test_cuda_packed_unique_on_current_stream(native_namespace):
             words = words.repeat_interleave(2)[::2]
             result = try_unique_codes(words)
             if native_namespace is not None:
-                assert result is not None
+                if use_native_unique(words.device):
+                    assert result is not None
+                else:
+                    assert result is None
+                    distinct, mapping = native_namespace.packed_unique(words)
+                    torch.testing.assert_close(distinct[mapping], words, rtol=0, atol=0)
+                    torch.testing.assert_close(distinct.sort().values, torch.unique(words))
             unique, inverse = torch.unique(words, return_inverse=True) if result is None else result
             torch.testing.assert_close(unique[inverse], words, rtol=0, atol=0)
             torch.testing.assert_close(unique.sort().values, torch.unique(words), rtol=0, atol=0)
@@ -430,7 +437,7 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch, native_namespace):
                 torch.testing.assert_close(actual.sign, expected.sign, rtol=0, atol=1e-10)
                 torch.testing.assert_close(actual.logabsdet, expected.logabsdet, atol=1e-10, rtol=0)
             assert calls == [a.data_ptr()] * 4 + [b.data_ptr()] * 2
-        elif torch.cuda.get_device_capability() == (8, 9):
+        elif torch.cuda.get_device_capability() in {(8, 0), (8, 9)}:
             calls = []
             lu = native_namespace.cublas_lu
 

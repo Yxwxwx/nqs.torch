@@ -11,7 +11,7 @@ from nqs_torch.models._ops._neighbors import has_plain_forward
 def model_graph_key(execution, model, x, proposals):
     """Describe the static forward and storage bound for a graph-owned batch."""
     # The checked FX graph and the built-in determinant forward have no Python side effects.
-    graph = execution._graphs.get(id(model))
+    graph = None if execution is None else execution._graphs.get(id(model))
     if graph is None:
         if (
             type(model) is not NNBF

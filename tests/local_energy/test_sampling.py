@@ -193,6 +193,8 @@ def test_sampling_nodes_and_reused_conjugate_view():
 
 @pytest.mark.gpu
 def test_sampling_replay_on_nondefault_stream(monkeypatch):
+    from nqs_torch._backend import has_triton, nvidia_arch
+    from nqs_torch.hamiltonian._qc_proposal import MolecularProposal
     from nqs_torch.local_energy import _api
 
     stream = torch.cuda.Stream()
@@ -212,13 +214,17 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
         x = torch.tensor([[3, 0, 1, 2], [3, 3, 0, 0], [1, 2, 2, 1]], device="cuda")
         exact = local_energy(qc, constant_log, x, execution="torch")
         x = x.repeat(512, 1)
+        if nvidia_arch(x.device) in ((7, 0), (8, 0), (8, 9)) and has_triton():
+            proposal = qc.prepare_connections(threshold=0.4, device=x.device)
+            assert isinstance(proposal, MolecularProposal) and proposal.packed_slots > 0
         for method in ("direct", "semistochastic"):
             options = dict(method=method, threshold=0.4, n_draws=17, chunk_size=257)
             generator = rng(29, x.device)
-            a = local_energy(qc, constant_log, x, **options, generator=generator)
-            state = generator.get_state()
-            generator.manual_seed(29)
             with monkeypatch.context() as patch:
+                patch.setattr(_api, "packed_direct_value_budget", lambda device: 1 << 12)
+                a = local_energy(qc, constant_log, x, **options, generator=generator)
+                state = generator.get_state()
+                generator.manual_seed(29)
                 patch.setattr(_api, "_PACKED_STOCHASTIC_EVENTS", 1)
                 b = local_energy(qc, constant_log, x, **options, generator=generator)
             assert torch.equal(generator.get_state(), state)

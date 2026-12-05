@@ -28,7 +28,7 @@ class MetropolisRule(Protocol):
     A custom rule supplies the unconditional log ratio for every possible move.
     """
 
-    def __call__(self, space, x, *, generator): ...
+    def __call__(self, space, x, *, generator) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
 
 class LocalRule:

@@ -8,8 +8,11 @@ import torch
 from torch import nn
 
 from nqs_torch._kernels.native.cuda import sampler_graph
+from nqs_torch._native import native_operator
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.sampler import MetropolisSampler
+from nqs_torch.models import NNBF
+from nqs_torch.sampler import MetropolisSampler, SamplerState
+from nqs_torch.sampler.rules import CompositeRule, DoubleExcitationRule, FermionHopRule
 from nqs_torch.vqs import MCState
 
 
@@ -49,13 +52,15 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
             expected = draw(eager)
         torch.testing.assert_close(got.configurations, expected.configurations, rtol=0, atol=0)
         torch.testing.assert_close(got.log_psi, expected.log_psi, rtol=0, atol=0)
+        actual_chains, eager_chains = captured.sampler_state, eager.sampler_state
+        assert isinstance(actual_chains, SamplerState) and isinstance(eager_chains, SamplerState)
         torch.testing.assert_close(
-            captured.sampler_state.configurations,
-            eager.sampler_state.configurations,
+            actual_chains.configurations,
+            eager_chains.configurations,
             rtol=0,
             atol=0,
         )
-        assert captured.sampler_state.accepted == eager.sampler_state.accepted
+        assert actual_chains.accepted == eager_chains.accepted
         assert torch.equal(captured.sampler_rng.get_state(), eager.sampler_rng.get_state())
         if step:
             assert execution.sampler_graph is not None
@@ -69,3 +74,45 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
             batch, configurations, logs = held
             assert torch.equal(batch.configurations, configurations)
             assert torch.equal(batch.log_psi, logs)
+
+
+@pytest.mark.gpu
+def test_fp64_burn_in_graph_preserves_rng_samples_and_counters():
+    device = torch.device("cuda", torch.cuda.current_device())
+    if (
+        not sampler_graph.use_modern_inference_graph(device)
+        or native_operator(device, "cublas_lu") is None
+    ):
+        pytest.skip("FP64 burn-in graphs require the qualified Ampere or Ada runtime and native LU")
+
+    torch.manual_seed(92)
+    empty, occupied = (Q(n, groups=("U1Fermi",)) for n in (0, 1))
+    space = Space([(empty, occupied)] * 16, sector={0: 8})
+    model = NNBF(space, hidden_sizes=(16,), device=device)
+    rule = CompositeRule((FermionHopRule(), DoubleExcitationRule()), (0.75, 0.25))
+    sampler = MetropolisSampler(space, rule=rule, n_chains=64, n_discard=259)
+    captured = MCState(model, sampler, n_samples=151, seed=71)
+    eager = MCState(deepcopy(model), sampler, n_samples=151, seed=71)
+
+    for supplied_state in (False, True):
+        if supplied_state:
+            rows = space.random_states(64, generator=torch.Generator().manual_seed(918)).to(device)
+            captured.sampler_state = eager.sampler_state = SamplerState(rows)
+        with patch.object(sampler_graph, "_capture", wraps=sampler_graph._capture) as capture:
+            got = captured.sample()
+            assert capture.call_count == 1
+        with patch.object(sampler_graph, "replay_burn_in", return_value=None):
+            expected = eager.sample()
+        assert torch.equal(got.configurations, expected.configurations)
+        assert torch.equal(got.chain_ids, expected.chain_ids)
+        assert torch.equal(got.time_ids, expected.time_ids)
+        torch.testing.assert_close(got.log_psi, expected.log_psi, rtol=0, atol=1e-13)
+        actual_state, expected_state = captured.sampler_state, eager.sampler_state
+        assert isinstance(actual_state, SamplerState) and isinstance(expected_state, SamplerState)
+        assert torch.equal(actual_state.configurations, expected_state.configurations)
+        assert (actual_state.sweeps, actual_state.accepted, actual_state.attempts) == (
+            expected_state.sweeps,
+            expected_state.accepted,
+            expected_state.attempts,
+        )
+        assert torch.equal(captured.sampler_rng.get_state(), eager.sampler_rng.get_state())

@@ -2,16 +2,16 @@
 
 [English](../native_development.md) · [技术文档](README.md)
 
-基础包可直接使用标准 PyTorch 在 CPU 上运行。在受支持的 NVIDIA GPU 上，安装 `nqs-torch[cuda]` 即可启用 Triton 核函数，V100 使用 `cu126` extra；进一步编译并加载可选的原生 CUDA 扩展后，符合条件的批次还可启用压缩组态哈希去重以及专用的批量行列式核函数（`slogdet`）。
+基础包可直接使用标准 PyTorch 在 CPU 上运行。在受支持的 NVIDIA GPU 上，安装 `nqs-torch[cuda]`（V100 使用 `nqs-torch[cu126]`）即可启用 Triton 核函数；进一步安装匹配的原生 wheel 或从源码编译 CUDA 扩展后，符合条件的批次还可启用位压缩组态哈希去重以及专用的批量 `slogdet` 行列式核函数。
 
-## 安装原生 wheel
+## 安装预编译原生 wheel
 
-`nqs-torch` 提供 Python API、Triton kernels 和原生源码。安装 `0.1.1.dev1` 的 wheelhouse 时，使用 Linux x86-64 上的 CPython 3.12，并先从 CUDA 12.6 index 或已核验的 runtime wheelhouse 安装 PyTorch `2.14.1+cu126`。
+`nqs-torch` 包含 Python API、Triton 核函数与 C++/CUDA 源码。安装 `0.1.1.dev1` wheelhouse 时，请使用 Linux x86-64 下的 CPython 3.12，并先从 CUDA 12.6 索引或已验证的运行时 wheelhouse 安装 `torch==2.14.1+cu126`。
 
-| Extra | 原生 distribution | 编译映像 |
+| Extra | 原生包名 | 目标架构 |
 | --- | --- | --- |
 | `sm70` | `nqs-torch-kernels-legacy` | V100（SM70） |
-| `sm80` 或 `sm89` | `nqs-torch-kernels-modern` | A100（SM80）和 RTX 4090 D（SM89） |
+| `sm80` 或 `sm89` | `nqs-torch-kernels-modern` | A100（SM80）与 RTX 4090 D（SM89） |
 
 ```bash
 python -m pip install "torch==2.14.1+cu126" --index-url https://download.pytorch.org/whl/cu126
@@ -19,11 +19,13 @@ python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtim
   'nqs-torch[sm89]==0.1.1.dev1'
 ```
 
-V100 选择 `sm70`。Extra 只决定安装依赖，精度默认跟随模型。第一次使用符合条件的 CUDA 算子时，resolver 核对 manifest 和 core，再按输入 tensor 所在设备加载。两个 family 可装在同一个匹配的环境。A100 的自动分派走 PyTorch，符合条件的波函数可显式开启 mixed precision。SM80 映像已通过压缩键与 complex128 行列式的显式加载测试。
+V100 请选用 `sm70`，A100 与 RTX 4090 D 选用 `sm80` 或 `sm89`。这些 extra 仅决定安装的依赖，不会改变默认的 reference 计算精度。首次调用符合条件的 CUDA 算子时，加载器会按 wheel manifest 核对核函数库、核心包版本及 glibc 兼容性，并按输入张量所在设备自动绑定算子；两套架构的原生 wheel 可以在同一匹配环境中共存。
 
-## 编译与加载扩展
+## 从源码编译
 
-先完成 [GPU 安装](README.zh-CN.md#安装)。编译需要与当前 PyTorch 构建版本兼容的 CUDA Toolkit、C++ 编译器以及 Ninja。若 Toolkit 不在默认搜索路径中，请设置 `CUDA_HOME`；同时根据目标 GPU 架构设置 `TORCH_CUDA_ARCH_LIST`（例如 V100 对应 `7.0`）。wheel 与源码分发包中均包含完整的原生源码。
+请先完成 [GPU 安装](README.zh-CN.md#安装)。编译需要与当前 PyTorch 构建版本兼容的 CUDA Toolkit、C++ 编译器及 Ninja；若 `nvcc` 不在默认 `PATH` 中，请设置 `CUDA_HOME`。wheel 与源码分发包中均包含完整的原生源码。
+
+### 构建架构专用 wheel
 
 ```bash
 uv sync --locked --extra cu126 --group native
@@ -32,9 +34,11 @@ uv run --no-sync python -m nqs_torch._native.build --wheel legacy ./wheelhouse
 uv run --no-sync python -m nqs_torch._native.build --wheel modern ./wheelhouse
 ```
 
-构建需要 `nvcc`、`cuobjdump`、`readelf` 和兼容的 C++ 编译器，可以在 CPU 节点执行。构建器核对 SM70 或 SM80 与 SM89 的 cubin，并将编译器、Torch/CUDA ABI、ELF 依赖和校验和写入 manifest。本地 wheel 使用 `linux_x86_64` 标签，加载前会检查 manifest 所需的 glibc 版本。安装环境应匹配构建时的 Torch/CUDA build。源码仓库的 lock 单独记录运行依赖。
+构建器需要 `nvcc`、`cuobjdump`、`readelf` 与兼容的宿主机编译器，可在纯 CPU 编译节点上执行。它会为 legacy 与 modern 使用独立构建目录，校验内嵌的 SM70 或 SM80/SM89 cubin，并将编译器版本、精确 Torch/CUDA ABI、ELF 依赖与校验和写入 manifest。生成的 wheel 带有 `linux_x86_64` 标签，安装环境须与构建时的 Torch/CUDA 版本一致；仓库 lock 文件将运行时依赖与本地构建的核函数 wheel 分开管理。
 
-如需针对其他 PyTorch build 使用源码，可手动生成并加载共享库。
+### 手动编译共享库
+
+若需适配其他 PyTorch 版本，可直接编译并显式加载共享库（请将 `TORCH_CUDA_ARCH_LIST` 设为目标 GPU 架构，例如 V100 为 `7.0`）：
 
 ```bash
 pip install ninja
@@ -42,7 +46,7 @@ MAX_JOBS=2 TORCH_CUDA_ARCH_LIST=7.0 \
   python -m nqs_torch._native.build "$PWD/nqs_cuda.so"
 ```
 
-在每个进程运行模型前加载一次编译好的共享库：
+在每个进程运行模型前加载一次共享库：
 
 ```python
 import torch
@@ -57,8 +61,9 @@ sign_or_phase, logabsdet = slogdet(matrices)
 ## 算子分发与数值行为
 
 - **压缩组态哈希去重。** 符合条件的位压缩占据态批次会使用比较完整键值的精确 GPU 哈希表，`local_energy` 仅解码唯一组态，再将结果还原回原始样本顺序。超出哈希表容量或不适用当前布局的输入会自动回退到排序去重。
+- **A100 与 RTX 4090 D 上的分子 direct 估计器。** 在 A100 上，符合条件的分子 direct 估计器自动启用位压缩 Triton 连接生成与抽样；在 A100 与 RTX 4090 D 上，direct 估计器会限制稠密候选连接分块（tile）的大小，并在波函数求值前跨分块合并抽样得到的邻居组态。
 - **V100 批量 `slogdet` 分发。** 加载扩展后，符合条件的实数 `float64` 推理批次按阶数自动分发：1–16 阶使用 PyTorch，33–64 阶连续布局使用 warp 并行主元 LU，17–32 与 65–128 阶使用 cuBLAS 批量 LU 搭配 Triton 归约。`complex128` 批次则根据阶数、批大小和内存布局在 warp LU 与 cuBLAS 之间选择。`torch.compile` 与需要求导（`requires_grad`）的调用一律走 PyTorch 路径。
-- **RTX 4090 D 批量 `slogdet`。** 安装原生 wheel 后，连续布局的实数 FP64 推理批次在阶数 8–32、矩阵数 128–4096 时使用 cuBLAS 批量 LU 和 Triton 归约。求导和其他 Ada 尺寸沿用 PyTorch。
+- **A100 与 RTX 4090 D 批量 `slogdet` 分发。** 安装匹配的原生 wheel 后，阶数为 8–32、矩阵数为 128–4096 的连续实数 `float64` 推理批次会自动使用 cuBLAS 批量 LU 与 Triton 归约——该分发独立于当前波函数的精度策略。求导及其他形状沿用 PyTorch。
 - **主元奇偶性与奇异矩阵。** 归约阶段根据主元置换还原符号奇偶性并累加对数模长与相位，过程中不会改写输入矩阵。奇异或数值异常矩阵会在私有工作区复核；对于奇异矩阵，行列式符号（或相位）返回 `0`，`logabsdet` 返回 $-\infty$。
 
 ## 参与 C++/CUDA 源码开发

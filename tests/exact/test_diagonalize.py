@@ -191,6 +191,7 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 9))
     monkeypatch.setattr(_dispatch, "has_triton", lambda: False)
     assert not _dispatch.use_nvidia_triton(device)
+    assert not _dispatch.use_triton_molecular_direct(device, "auto")
     assert _dispatch.use_nvidia_csr(device, "auto")
     monkeypatch.setattr(_dispatch, "has_triton", lambda: True)
     assert _dispatch.use_nvidia_triton(device)
@@ -200,6 +201,9 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
 
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (8, 0))
     assert not _dispatch.use_nvidia_triton(device)
+    assert _dispatch.use_triton_molecular_direct(device, "auto")
+    assert not _dispatch.use_triton_molecular_direct(device, "torch")
+    assert _dispatch.packed_direct_value_budget(device) == 1 << 22
     assert not _dispatch.use_native_unique(device)
     assert _dispatch.use_wavefunction_compute(device, torch.float32)
     assert _dispatch.use_wavefunction_compute(device, torch.float16)
