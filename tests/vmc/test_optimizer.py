@@ -179,14 +179,24 @@ def test_factored_minsr_matches_the_materialized_nnbf_jacobian(complex_phase, mo
 
 @pytest.mark.parametrize("complex_phase,budget_mib", [(False, 23), (True, 75)])
 def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, budget_mib):
+    _check_tiled_factor_minsr("cpu", complex_phase, budget_mib)
+
+
+@pytest.mark.gpu
+def test_cuda_minsr_tiles_factor_products_under_a_tight_workspace():
+    for complex_phase, budget_mib in ((False, 23), (True, 75)):
+        _check_tiled_factor_minsr("cuda", complex_phase, budget_mib)
+
+
+def _check_tiled_factor_minsr(device, complex_phase, budget_mib):
     torch.manual_seed(4388)
     empty, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
     space = Space([(empty, occupied)] * 12, sector={0: 4})
-    x = space.index.unrank(torch.arange(495)).repeat((2, 1))[:687]
-    model = NNBF(space, hidden_sizes=(4,), complex_phase=complex_phase, n_determinants=2)
-    weights = torch.linspace(0.6, 2.1, len(x), dtype=torch.float64)
+    x = space.index.unrank(torch.arange(495)).repeat((2, 1))[:687].to(device)
+    model = NNBF(space, hidden_sizes=(4,), complex_phase=complex_phase, n_determinants=2).to(device)
+    weights = torch.linspace(0.6, 2.1, len(x), dtype=torch.float64, device=device)
     weights /= weights.sum().item()
-    values = torch.linspace(-0.6, 0.8, len(x), dtype=torch.float64)
+    values = torch.linspace(-0.6, 0.8, len(x), dtype=torch.float64, device=device)
     if complex_phase:
         values = torch.complex(values, (3 * values).cos())
     mean = (weights * values).sum()
@@ -198,6 +208,71 @@ def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, 
     torch.testing.assert_close(tiled_force, dense_force, atol=2e-11, rtol=2e-10)
     torch.testing.assert_close(tiled.direction, dense.direction, atol=5e-10, rtol=3e-9)
     assert tiled.residual < 1e-8
+
+
+def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
+    from nqs_torch import HamiltonianDriver
+    from nqs_torch.estimator import LocalEnergyEstimator
+    from nqs_torch.memory import MemoryPolicy
+
+    d = HamiltonianDriver()
+    d.set_symmetry_groups()
+    d.initialize_system(1)
+    d.ghamil = d.get_custom_hamiltonian(
+        [[(d.Q(), 2)]], [{"": np.eye(2), "X": [[0, 1j], [-1j, -1]]}]
+    )
+    H = d.get_hamiltonian(d.expr_builder().add_term("X", [0], 1).finalize())
+
+    class UserModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.tensor([0.125, -0.25], dtype=torch.float64))
+
+        def forward(self, x):
+            return torch.complex(*self.theta) * x[:, 0]
+
+    def build(memory):
+        model = UserModel()
+        state = MCState(
+            model,
+            ExactSampler(H.space),
+            n_samples=40,
+            seed=209,
+            memory=memory,
+            chunk_size="auto" if memory else 32,
+        )
+        return VMC(
+            H,
+            state=state,
+            estimator=LocalEnergyEstimator(chunk_size="auto" if memory else 32),
+            optimizer=torch.optim.Adam(model.parameters(), lr=0.01),
+            preconditioner=MinSR(0.1, memory_budget_bytes="auto" if memory else 1 << 28),
+        )
+
+    original, managed = build(None), build(MemoryPolicy(4 << 20))
+    a, b = original.step(), managed.step()
+    assert b.energy == pytest.approx(a.energy, abs=1e-12)
+    assert b.solver_residual < 1e-12
+    torch.testing.assert_close(original.state.model.theta, managed.state.model.theta)
+    assert torch.equal(
+        original.state.sampler_rng.get_state(), managed.state.sampler_rng.get_state()
+    )
+    assert torch.equal(
+        original.state.estimator_rng.get_state(), managed.state.estimator_rng.get_state()
+    )
+    assert managed.estimator.chunk_size == "auto"
+    plan = managed.state.memory_report()["plan"]
+    assert 0 < plan["estimator_budget_bytes"] < 4 << 20
+    assert plan["optimizer_bytes"] > 0
+    batch = SampleBatch(torch.tensor([[1], [0], [0]]))
+    before = original.state.estimate(H, estimator=original.estimator, samples=batch)
+    after = managed.state.estimate(H, estimator=managed.estimator, samples=batch)
+    assert after._center_index[2].shape == (2, 1)
+    torch.testing.assert_close(after.values, before.values)
+    torch.testing.assert_close(after.for_derivatives.weights, before.for_derivatives.weights)
+    torch.testing.assert_close(
+        after.for_derivatives.centered_values, before.for_derivatives.centered_values
+    )
 
 
 def test_vmc_reuses_nnbf_factors_without_bypassing_a_custom_solver(monkeypatch):
@@ -212,6 +287,13 @@ def test_vmc_reuses_nnbf_factors_without_bypassing_a_custom_solver(monkeypatch):
             return super().direction(
                 model, estimate, gradient, chunk_size=chunk_size, parallel=parallel
             )
+
+    calls = []
+
+    class SeparateSolve(MinSR):
+        def solve(self, qgt, centered_energy, *, counts=None):
+            calls.append(qgt.n_parameters)
+            return super().solve(qgt, centered_energy, counts=counts)
 
     def diagonal(_H, _model, x, *, generator):
         del generator
@@ -230,6 +312,13 @@ def test_vmc_reuses_nnbf_factors_without_bypassing_a_custom_solver(monkeypatch):
 
     before, after = make(SeparateGradient(0.15)), make(MinSR(0.15))
     expected = before.step()
+    overridden = make(SeparateSolve(0.15))
+    result = overridden.step()
+    assert calls and len(calls) == 1
+    assert result.energy == pytest.approx(expected.energy, abs=1e-12)
+    torch.testing.assert_close(
+        overridden.state.model.state_dict(), before.state.model.state_dict(), atol=1e-10, rtol=1e-9
+    )
 
     def redundant_gradient(*_args, **_kwargs):
         pytest.fail("the force should come from the already constructed MinSR factors")

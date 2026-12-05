@@ -116,3 +116,40 @@ def test_fp64_burn_in_graph_preserves_rng_samples_and_counters():
             expected_state.attempts,
         )
         assert torch.equal(captured.sampler_rng.get_state(), eager.sampler_rng.get_state())
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_native_precision_neighbor_graph_replays_live_parameters_on_caller_stream():
+    from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import (
+        neighbor_graph_workspace,
+        replay_neighbors,
+    )
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(762)
+    empty, occupied = (Q(n, groups=("U1Fermi",)) for n in (0, 1))
+    space = Space([(empty, occupied)] * 16, sector={0: 8})
+    model = NNBF(space, hidden_sizes=(32,), device=device)
+    workspace = neighbor_graph_workspace(None, model, device, 128 << 20)
+    if workspace is None or native_operator(device, "cublas_lu") is None:
+        pytest.skip("requires the qualified CUDA native inference graph backend")
+    x = space.index.unrank(torch.arange(557)).to(device)
+    stream = torch.cuda.Stream(device=device)
+    caller = torch.cuda.current_stream(device)
+    stream.wait_stream(caller)
+    with torch.cuda.stream(stream):
+        held = replay_neighbors(model, x, 256, workspace=workspace)
+        assert held is not None and workspace.capture is not None
+        original = workspace.capture
+        before = held.clone()
+        torch.testing.assert_close(held, model(x), atol=2e-11, rtol=1e-10)
+        model.orbitals.add_(0.01)
+        after = replay_neighbors(model, x, 256, workspace=workspace)
+        torch.testing.assert_close(after, model(x), atol=2e-11, rtol=1e-10)
+        torch.testing.assert_close(held, before, atol=0, rtol=0)
+        assert workspace.capture is original and workspace.charged_bytes > 0
+        with model.register_forward_hook(lambda _model, _args, out: out):
+            assert replay_neighbors(model, x, 256, workspace=workspace) is None
+        assert workspace.capture is None and workspace.charged_bytes == 0
+    caller.wait_stream(stream)

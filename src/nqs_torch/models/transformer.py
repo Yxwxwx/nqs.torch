@@ -170,6 +170,21 @@ class _Decoder(nn.Module):
             return torch.float32
         return self.tokens.weight.dtype
 
+    def full_sequence_workspace(self, length):
+        """Estimate one FP64 sequence's activations, projections and attention."""
+        return (
+            8
+            * length
+            * (
+                12 * self.width
+                + 2 * len(self.blocks) * self.width
+                + 3 * self.hidden
+                + 3 * self.heads * length
+                + 4 * self.tokens.num_embeddings
+                + 10
+            )
+        )
+
     def decode(self, tokens, start=0, history=None, prefix_attention=None, project=None):
         mixed = not torch.compiler.is_compiling() and uses_precision(self)
         if mixed and project is None:
@@ -380,19 +395,7 @@ class _DecodeSession:
     def workspace(self, site):
         dec = self.decoder
         if self.uncached:
-            t = site + 1
-            return (
-                8
-                * t
-                * (
-                    12 * dec.width
-                    + 2 * len(dec.blocks) * dec.width
-                    + 3 * dec.hidden
-                    + 3 * dec.heads * t
-                    + 4 * self.model.bos
-                    + 10
-                )
-            )
+            return dec.full_sequence_workspace(site + 1)
         if self.paged:
             # Two path tables, one new KV page, embeddings, projections and legal logits.
             return 8 * (
@@ -579,7 +582,7 @@ class Transformer(Autoregressive):
             and torch.autograd.forward_ad._current_level < 0
             and not torch._C._are_functorch_transforms_active()
             and precision_identity() is None
-            and use_triton_transformer_norm(tokens.device, self.execution)
+            and use_triton_transformer_norm(tokens.device, self.execution, reference=True)
             and decoder.can_fuse_projections()
         ):
             # The fused reduction and its output both stay in FP64.
@@ -592,6 +595,11 @@ class Transformer(Autoregressive):
         if cache not in ("contiguous", "shared_prefix", "auto", "none"):
             return None
         return _DecodeSession(self, device, cache, memory_budget_bytes)
+
+    def _memory_forward_workspace(self, sites):
+        if type(self) is Transformer and type(self.amplitude_model) is _Decoder:
+            return self.amplitude_model.full_sequence_workspace(sites)
+        return 0
 
     def precision_regions(self):
         """Lower feed-forward expansion to FP32 while protecting attention and logits."""

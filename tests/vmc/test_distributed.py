@@ -192,6 +192,8 @@ def test_full_sum_custom_rows_empty_rank_and_restart(workers, tmp_path):
 
 
 def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkeypatch):
+    from nqs_torch.optimizer._gram import GramLayout
+
     parallel, device = SampleParallel(dist.group.WORLD), distributed_device
     if parallel.size not in (2, 4):
         pytest.skip("run with two or four Slurm workers")
@@ -272,6 +274,28 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     expected = MinSR(0.1).solve(serial, target)
     result = MinSR(0.1).solve(qgt, target[off:end])
     torch.testing.assert_close(result.direction, expected.direction, atol=1e-12, rtol=1e-11)
+    sharded = MinSR(0.1, gram_storage="sharded", solver="cg", tolerance=1e-12)
+    checked_grams = []
+    solve = GramLayout.solve
+
+    def verify_gram(layout, matrix, rhs, *args, **kwargs):
+        expected_gram = checked_grams.pop()
+        assert layout.sharded and 0 < matrix.shape[0] < matrix.shape[1]
+        expected_rows = expected_gram[layout.offset : layout.offset + len(matrix)]
+        torch.testing.assert_close(matrix, expected_rows, atol=1e-12, rtol=1e-11)
+        return solve(layout, matrix, rhs, *args, **kwargs)
+
+    centered = (tensor - expected_weights.to(tensor.dtype) @ tensor) * expected_weights.sqrt()[
+        :, None
+    ]
+    rank_ordered = torch.cat([torch.cat((part.real, part.imag)) for part in centered.split(counts)])
+    checked_grams.append(rank_ordered @ rank_ordered.T)
+    with monkeypatch.context() as patch:
+        patch.setattr(GramLayout, "solve", verify_gram)
+        result = sharded.solve(qgt, target[off:end])
+    assert not checked_grams
+    torch.testing.assert_close(result.direction, expected.direction, atol=1e-12, rtol=1e-11)
+    assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
 
     torch.manual_seed(3)
     vacuum, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
@@ -285,6 +309,20 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     actual = MinSR(0.1).direction(model, estimate, force, chunk_size=2, parallel=parallel)
     expected = MinSR(0.1).solve(QGT(jacobian, reference.weights), reference.values - reference.mean)
     torch.testing.assert_close(actual.direction, expected.direction, atol=1e-10, rtol=1e-9)
+    centered = (
+        jacobian - expected_weights.to(jacobian.dtype) @ jacobian
+    ) * expected_weights.sqrt()[:, None]
+    interleaved = torch.view_as_real(centered).transpose(1, 2).reshape(2 * len(x), -1)
+    checked_grams.append(interleaved @ interleaved.T)
+    with monkeypatch.context() as patch:
+        patch.setattr(GramLayout, "solve", verify_gram)
+        result, actual_force = sharded._direction_with_force(
+            model, estimate, chunk_size=2, parallel=parallel
+        )
+    assert not checked_grams
+    torch.testing.assert_close(actual_force, flatten(force), atol=1e-10, rtol=1e-9)
+    torch.testing.assert_close(result.direction, expected.direction, atol=1e-10, rtol=1e-9)
+    assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
     for use_root in (False, True):
         with monkeypatch.context() as patch:
             patch.setattr(_ntk, "use_root_gram", lambda *_: use_root)
@@ -296,6 +334,8 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
 
 
 def test_root_gram_subgroup_failure(workers, monkeypatch):
+    from nqs_torch._precision.failure import before_collective, coordination_scope
+
     parallel, device = workers
     group = dist.new_group([1, 2, 3])
     if parallel.rank != 0:
@@ -306,6 +346,27 @@ def test_root_gram_subgroup_failure(workers, monkeypatch):
             rhs = gram.new_tensor([1.0, -1.0])
             with pytest.raises(RuntimeError, match="Gram factorization failed on group rank zero"):
                 _ntk._sample_coefficients(gram, weights, rhs, 0.1, 1, SampleParallel(group))
+            subgroup = SampleParallel(group)
+            sizes = (0, 2, 3)
+            jac = torch.linspace(-1, 1, 15, dtype=torch.float64, device=device).view(5, 3)
+            jac = torch.complex(jac.cos(), jac.square())
+            mass = torch.arange(1, 6, dtype=torch.float64, device=device) / 15
+            energy = torch.complex(mass.sin(), mass.cos())
+            energy = energy - (mass * energy).sum()
+            sample = slice(sum(sizes[: subgroup.rank]), sum(sizes[: subgroup.rank + 1]))
+            serial = MinSR(0.1).solve(QGT(jac, mass), energy)
+            sharded = MinSR(0.1, gram_storage="sharded", solver="cg", tolerance=1e-12)
+            qgt = QGT(jac[sample], mass[sample], parallel=subgroup)
+            result = sharded.solve(qgt, energy[sample])
+            torch.testing.assert_close(result.direction, serial.direction, atol=1e-12, rtol=1e-11)
+            assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
+
+            def allocate():
+                if subgroup.rank == 1:
+                    raise MemoryError("test allocation failure")
+
+            with coordination_scope(subgroup, device), pytest.raises(MemoryError):
+                before_collective(allocate)
         finally:
             dist.destroy_process_group(group)
     dist.barrier(group=parallel.group)

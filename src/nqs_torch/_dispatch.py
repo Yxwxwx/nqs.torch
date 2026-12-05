@@ -182,6 +182,15 @@ def use_triton_fp64_features(hidden):
     )
 
 
+def occupied_slater_batch_limit(features, determinants, modes, order):
+    """The largest eligible batch for the existing Ada FP64 projection shapes."""
+    if not (64 <= features <= 256 and 3 * order <= 2 * modes <= 256 and 1 <= determinants <= 2):
+        return 0
+    if 16 <= order <= 32:
+        return 2048
+    return 512 if 40 <= order <= 64 and determinants == 2 else 0
+
+
 def use_triton_occupied_slater(hidden, weight, bias, orbitals):
     """Use the FP64 occupied-row projection for large, sparsely occupied Ada heads."""
     if hidden.ndim != 2:
@@ -189,11 +198,7 @@ def use_triton_occupied_slater(hidden, weight, bias, orbitals):
     batch, features = hidden.shape
     determinants, modes, order = orbitals.shape
     return (
-        128 <= batch <= 2048
-        and 64 <= features <= 256
-        and (16 <= order <= 32 or (40 <= order <= 64 and batch <= 512 and determinants == 2))
-        and 3 * order <= 2 * modes <= 256
-        and 1 <= determinants <= 2
+        128 <= batch <= occupied_slater_batch_limit(features, determinants, modes, order)
         and orbitals.numel() >= 2048
         and weight.shape == (orbitals.numel(), features)
         and bias is not None
@@ -296,9 +301,12 @@ def use_sharded_ntk(device):
     return is_volta(device)
 
 
-def use_triton_transformer_norm(device, execution):
-    """Fuse FP64 normalization in the qualified Volta range."""
-    return is_volta(device) and use_nvidia_triton(device, execution)
+def use_triton_transformer_norm(device, execution, *, reference=False):
+    """Use fused normalization on Volta and for native FP64 inference on Ada."""
+    arch = nvidia_arch(device)
+    return (arch == (7, 0) or (reference and arch == (8, 9))) and use_nvidia_triton(
+        device, execution
+    )
 
 
 def slater_adjoint_chunk(device, rows, max_rows):

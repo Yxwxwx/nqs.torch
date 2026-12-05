@@ -369,6 +369,25 @@ def transformer_oracle(device):
 
 def test_transformer_decode_branches_and_differentiable_full_sequence():
     transformer_oracle("cpu")
+    from nqs_torch.estimator import LocalEnergyEstimator
+    from nqs_torch.memory import MemoryPolicy
+    from nqs_torch.models import Transformer
+    from nqs_torch.vqs import MCState
+
+    h = transverse_field(6)
+    model = Transformer(h.space, d_model=8, n_heads=2, n_layers=1, dim_feedforward=16)
+    state = MCState(
+        model,
+        AutoregressiveSampler(h.space, method="tree"),
+        n_samples=32,
+        memory=MemoryPolicy(64 << 20),
+    )
+    estimator = LocalEnergyEstimator()
+    estimate = state.estimate(h, estimator=estimator, samples=state._sample_for_estimate(estimator))
+    rows = estimate.samples.configurations
+    assert len(rows) > 1 and estimate._center_index[1:] == (rows._version, None, None)
+    rows[1].copy_(rows[0])
+    assert len(estimate.for_derivatives.samples.configurations) == len(rows) - 1
 
 
 @pytest.mark.gpu
@@ -385,7 +404,47 @@ def test_transformer_fp64_on_accelerator(monkeypatch):
         expected = ar._masks(y, last=last)
         ar.execution = "auto"
         torch.testing.assert_close(ar._masks(y, last=last), expected)
+    _check_reference_transformer_norm(device, monkeypatch)
     _check_mixed_transformer(device, monkeypatch)
+
+
+def _check_reference_transformer_norm(device, monkeypatch):
+    from nqs_torch._dispatch import use_triton_transformer_norm
+    from nqs_torch.models import Transformer
+    from nqs_torch.precision import evaluate
+
+    if not use_triton_transformer_norm(device, "auto", reference=True):
+        return
+    from nqs_torch._kernels.triton.models import normalization
+
+    space = spin_space(8)
+    model = Transformer(space, d_model=48, n_heads=4, n_layers=1, dim_feedforward=96, device=device)
+    rows = space.index.unrank(torch.arange(256, device=device))
+    reference_rows = rows.repeat((8, 1))
+    norm = normalization.normalize
+    writes = set()
+
+    def record(x, weight, bias, eps, dtype):
+        assert x.dtype == weight.dtype == bias.dtype == torch.float64
+        writes.add(dtype)
+        return norm(x, weight, bias, eps, dtype)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(normalization, "normalize", record)
+        patch.setattr(model, "execution", "torch")
+        reference = evaluate(model, reference_rows, precision="reference")
+        patch.setattr(model, "execution", "auto")
+        evaluate(model, rows, precision="reference")
+        assert not writes
+        fused = evaluate(model, reference_rows, precision="reference")
+        assert writes == {torch.float64}
+        torch.testing.assert_close(fused, reference, atol=1e-12, rtol=1e-12)
+        writes.clear()
+        calls = []
+        with model.amplitude_model.head[0].register_forward_hook(lambda *_: calls.append(True)):
+            hooked = evaluate(model, reference_rows, precision="reference")
+        assert calls == [True] and not writes
+        torch.testing.assert_close(hooked, reference, atol=0, rtol=0)
 
 
 def _check_mixed_transformer(device, monkeypatch):
@@ -423,23 +482,6 @@ def _check_mixed_transformer(device, monkeypatch):
             patch.setattr(model, "execution", "torch")
             reference = evaluate(model, rows, precision=policy)
             assert not writes
-            reference_rows = rows.repeat((8, 1))
-            fp64_reference = evaluate(model, reference_rows, precision="reference")
-            assert not writes
-            patch.setattr(model, "execution", "auto")
-            evaluate(model, rows, precision="reference")
-            assert not writes
-            fp64_fused = evaluate(model, reference_rows, precision="reference")
-            assert writes == {torch.float64}
-            torch.testing.assert_close(fp64_fused, fp64_reference, atol=1e-12, rtol=1e-12)
-            writes.clear()
-            norm = model.amplitude_model.head[0]
-            calls = []
-            with norm.register_forward_hook(lambda *_: calls.append(True)):
-                hooked = evaluate(model, reference_rows, precision="reference")
-            assert calls == [True]
-            assert not writes
-            torch.testing.assert_close(hooked, fp64_reference, atol=0, rtol=0)
         torch.testing.assert_close(found, reference, atol=2e-7, rtol=2e-7)
         torch.testing.assert_close((2 * found.real).exp().sum(), found.real.new_tensor(1.0))
         assert torch.equal(found.imag, reference.imag)

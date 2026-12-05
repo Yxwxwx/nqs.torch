@@ -53,3 +53,5 @@ Provide a `prepare_rows(*, device, execution)` method, or register an adapter wi
 The evaluator can return `Connections` or `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`. Packed rows use one signed `int32` or `int64` word per configuration or target. The first site occupies the lowest bits, with one or two bits per site. Keep all tensors on the input device, and use CSR offsets from zero through the total number of off-diagonal coefficients. The estimator handles decoding, wavefunction evaluation, and reduction. [Runnable packed-row adapter](../examples/custom_hamiltonian_rows.py).
 
 For `direct`, implement `prepare_connections(*, threshold, device)` with `deterministic(x)` and `draw(x, *, n_draws, generator)`. `draw` returns `ConnectionEvents` with the actual bra coefficient and the unconditional log probability of each attempt, including null attempts in the probability law.
+
+For memory-constrained evaluations, see [memory budgets](memory.md) for bounded row windows and independent forward limits.

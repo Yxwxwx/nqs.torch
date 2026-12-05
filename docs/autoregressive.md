@@ -55,3 +55,5 @@ If you already have a model that produces normalized conditionals directly, impl
 ---
 
 Examples and related guides: [Custom conditional model](../examples/custom_autoregressive.py) · [Molecular autoregressive VMC and restart](../examples/molecular_autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Distributed VMC](vmc.md)
+
+In sampled VMC, a [per-rank memory budget](memory.md) can further limit the built-in sampler's decode workspace.

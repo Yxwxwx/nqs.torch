@@ -1,0 +1,151 @@
+"""Opt-in limits for memory used by VMC and independent estimators."""
+
+from dataclasses import dataclass
+from operator import index
+from time import perf_counter
+from typing import Literal
+
+import torch
+
+from ._backend import available_memory
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    """Plan within a positive byte budget or the device's current capacity.
+
+    An execution budget bounds planned live storage. It does not reserve GPU
+    memory or constrain the allocator, other processes, or opaque user code.
+    ``tune`` permits calibration of deterministic, isolated work.
+    """
+
+    budget_bytes: int | Literal["auto"] = "auto"
+    tune: bool = True
+
+    def __post_init__(self):
+        if self.budget_bytes != "auto":
+            limit = index(self.budget_bytes)
+            if limit <= 0 or isinstance(self.budget_bytes, bool):
+                raise ValueError("memory budget must be positive or 'auto'")
+            object.__setattr__(self, "budget_bytes", limit)
+        if not isinstance(self.tune, bool):
+            raise TypeError("tune must be a bool")
+
+    def _limit(self, device, resident):
+        # The driver reports free memory, excluding the allocator's reserved
+        # pools. Do not assume unallocated pool bytes can all be reused.
+        ceiling = resident + available_memory(device, 1 << 62)
+        if self.budget_bytes == "auto":
+            if device.type != "cuda":
+                return 2 << 30
+            return ceiling - (ceiling - resident) // 10
+        return min(self.budget_bytes, ceiling)
+
+
+@dataclass
+class _ValueTuning:
+    """One stable forward tile selected from frozen, deduplicated inputs."""
+
+    key: tuple | None = None
+    chunk: int | None = None
+    seconds: float = 0.0
+
+    def select(self, model, inputs, chunk, workspace, sites, bits, evaluate):
+        candidate = chunk // 2
+        if candidate < 256 or len(inputs) < 2 * chunk or 128 * chunk > workspace:
+            return chunk
+        capability = getattr(model, "_memory_calibration_identity", None)
+        identity = None if capability is None else capability()
+        if identity is None:
+            return chunk
+        key = (identity, inputs.device, inputs.dtype, sites, bits, chunk)
+        if self.key == key and self.chunk is not None:
+            return self.chunk
+        # Both candidates have already passed the capacity plan. Only their
+        # bounded value work is warmed and timed, with no live cache or RNG.
+        sample = inputs[: 2 * chunk]
+        torch.cuda.synchronize(inputs.device)
+        start = perf_counter()
+        times = {}
+        outputs = []
+        for option in (chunk, candidate):
+            evaluate(sample, option)
+            torch.cuda.synchronize(inputs.device)
+            before = perf_counter()
+            outputs.append(evaluate(sample, option))
+            torch.cuda.synchronize(inputs.device)
+            times[option] = perf_counter() - before
+        equivalent = torch.allclose(*outputs, atol=1e-10, rtol=1e-9)
+        chosen = candidate if equivalent and times[candidate] <= 0.97 * times[chunk] else chunk
+        self.key, self.chunk, self.seconds = key, chosen, perf_counter() - start
+        return chosen
+
+
+def _resource_limit(value, default, *, name, memory, allow_zero=False):
+    if value == "auto":
+        if memory is None:
+            raise ValueError(f"{name}='auto' requires a MemoryPolicy")
+        return default
+    bound = index(value)
+    if bound < (0 if allow_zero else 1):
+        raise ValueError(f"{name} must be {'nonnegative' if allow_zero else 'positive'}")
+    return bound
+
+
+def _storage_bytes(device, tensors):
+    """Count backing storages once, including memory retained by a view."""
+    storages = {}
+    for tensor in tensors:
+        if tensor is not None and tensor.device == device:
+            storage = tensor.untyped_storage()
+            storages[storage.data_ptr()] = storage.nbytes()
+    return sum(storages.values())
+
+
+def _model_tensors(model):
+    return (*model.parameters(), *model.buffers()) if isinstance(model, torch.nn.Module) else ()
+
+
+def _optimizer_storage(optimizer, parameters, device):
+    """Estimate lazy optimizer state without taking an optimization step."""
+    if optimizer is None:
+        return 0, False
+    tensor_states = (
+        t
+        for state in optimizer.state.values()
+        if isinstance(state, dict)
+        for t in state.values()
+        if isinstance(t, torch.Tensor)
+    )
+    resident = _storage_bytes(device, tensor_states)
+    lazy = 0
+    kind = type(optimizer)
+    known = kind in (torch.optim.SGD, torch.optim.Adam, torch.optim.AdamW)
+    if known:
+        for group in optimizer.param_groups:
+            copies = (
+                int(bool(group["momentum"]))
+                if kind is torch.optim.SGD
+                else 2 + int(group["amsgrad"])
+            )
+            lazy += copies * sum(
+                p.numel() * p.element_size()
+                for p in group["params"]
+                if p.requires_grad and p.device == device and not optimizer.state.get(p)
+            )
+    else:
+        lazy = 3 * _storage_bytes(device, parameters)
+    return resident + lazy, not known
+
+
+def _forward_row_bytes(model, sites):
+    """Budget tensors visible at the forward boundary and standard dense layers."""
+    width = 8 * sites + 16  # int64 inputs and up to two normalized log-amplitude components
+    if isinstance(model, torch.nn.Module):
+        workspace = getattr(model, "_memory_forward_workspace", None)
+        if workspace is not None and (known := workspace(sites)) > 0:
+            return width + known
+        for layer in model.modules():
+            if type(layer) is torch.nn.Linear:
+                width += 3 * layer.out_features * layer.weight.element_size()
+    return width

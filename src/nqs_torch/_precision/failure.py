@@ -24,7 +24,10 @@ class NumericalSolverError(RuntimeError, NumericalFailure):
 @contextmanager
 def coordination_scope(parallel, device):
     """Keep cooperating ranks on the same collective schedule during an attempt."""
-    token = _COORDINATE.set((parallel, device) if parallel.group is not None else None)
+    context = None
+    if parallel.group is not None:
+        context = parallel, torch.empty((), dtype=torch.int32, device=device)
+    token = _COORDINATE.set(context)
     try:
         yield
     finally:
@@ -40,9 +43,9 @@ def before_collective(operation, *args, **kwargs):
     context = _COORDINATE.get()
     if context is None:
         return operation(*args, **kwargs)
-    parallel, device = context
+    parallel, flag = context
     result, error, code = _call_local(operation, args, kwargs)
-    status = int(parallel.max_(torch.tensor(code, dtype=torch.int32, device=device)).item())
+    status = int(parallel.max_(flag.fill_(code)).item())
     _raise_collective_failure(operation, error, status)
     return result
 
@@ -73,15 +76,21 @@ def _call_local(operation, args, kwargs):
     try:
         return operation(*args, **kwargs), None, 0
     except Exception as error:
+        if isinstance(error, (MemoryError, torch.OutOfMemoryError)):
+            return None, error, 3
         return None, error, 1 if isinstance(error, NumericalFailure) else 2
 
 
 def _raise_collective_failure(operation, error, status):
+    name = getattr(operation, "__qualname__", type(operation).__qualname__)
+    if status == 3:
+        if isinstance(error, (MemoryError, torch.OutOfMemoryError)):
+            raise error
+        raise MemoryError(f"rank-local {name} exceeded memory on another rank") from error
     if status == 2:
         if error is not None and not isinstance(error, NumericalFailure):
             raise error
-        raise RuntimeError(f"rank-local {operation.__qualname__} failed on another rank") from error
+        raise RuntimeError(f"rank-local {name} failed on another rank") from error
     if status == 1:
-        name = operation.__qualname__
         detail = str(error) if error is not None else "numerical failure on another rank"
         raise NumericalFailure(f"{name}: {detail}") from error

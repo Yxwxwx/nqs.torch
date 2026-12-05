@@ -55,3 +55,5 @@ VMC(H, state=state, optimizer=optimizer).run(n_steps=10)
 ---
 
 相关示例与文档：[自定义条件模型](../../examples/custom_autoregressive.py) · [分子 autoregressive VMC 与续算](../../examples/molecular_autoregressive_vmc.py) · [开边界 MPS 精确抽样](tensor_network.md#开边界-mps-精确抽样) · [分布式 VMC](vmc.md)
+
+在采样 VMC 中，[每个 rank 的显存预算](memory.md)还可约束内置 sampler 的解码工作区。

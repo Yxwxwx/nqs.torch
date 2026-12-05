@@ -53,3 +53,5 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。 [可运行的 packed row adapter 示例](../../examples/custom_hamiltonian_rows.py)。
 
 `direct` 使用 `prepare_connections(*, threshold, device)` 返回带有 `deterministic(x)` 和 `draw(x, *, n_draws, generator)` 的 proposal。 `draw` 返回 `ConnectionEvents`，提供实际 bra 系数与每次尝试的无条件对数概率，概率分布包含空抽样。
+
+显存受限时，可用[显存预算](memory.md)分别设置行窗口和 forward 分块上限。

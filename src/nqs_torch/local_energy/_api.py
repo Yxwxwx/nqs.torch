@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from itertools import accumulate
 from math import isfinite, log, prod
 from operator import index
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -19,7 +20,7 @@ from .._dispatch import (
 from .._precision.failure import NumericalValueError
 from .._precision.runtime import uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
-from ..hamiltonian import Connections, PackedRows
+from ..hamiltonian import Connections, Hamiltonian, PackedRows
 from ..hamiltonian._local_rows import (
     configurations_for_rows,
     direct_plan,
@@ -28,11 +29,28 @@ from ..hamiltonian._local_rows import (
 )
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
+from ..memory import (
+    MemoryPolicy,
+    _forward_row_bytes,
+    _model_tensors,
+    _resource_limit,
+    _storage_bytes,
+    _ValueTuning,
+)
 from ..wavefunction import prepare_neighbors
 from ._amplitudes import AmplitudeCache
 from ._sampling import row_events
 
 _PACKED_STOCHASTIC_EVENTS = 1 << 20
+
+
+class _Values(NamedTuple):
+    chunk: int
+    cache: AmplitudeCache | None
+    workspace: int | None
+    decode_limit: int | None
+    graph: object
+    tuning: _ValueTuning | None
 
 
 def _evaluate(model, states, chunk_size, *, parents=None):
@@ -62,12 +80,18 @@ def _evaluate(model, states, chunk_size, *, parents=None):
     return output
 
 
-def _evaluate_states(model, states, chunk_size, cache, execution):
+def _evaluate_states(model, states, chunk_size, cache, execution, *, allow_graph=True, graph=None):
     if cache is None:
-        if execution == "auto" and states.device.type == "cuda" and uses_precision(model):
+        if (
+            execution == "auto"
+            and states.device.type == "cuda"
+            and (graph is not None or (allow_graph and uses_precision(model)))
+        ):
             from .._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
 
-            logs = replay_neighbors(model, states, chunk_size, external=True)
+            logs = replay_neighbors(
+                model, states, chunk_size, external=graph is None, workspace=graph
+            )
             if logs is not None:
                 return logs
         return _evaluate(model, states, chunk_size)
@@ -126,6 +150,26 @@ def _unique_codes(codes):
         codes, inverse = np.unique(codes.numpy(), return_inverse=True)
         return torch.from_numpy(codes), torch.from_numpy(inverse)
     return torch.unique(codes, return_inverse=True)
+
+
+def _unique_centers(H, x, execution):
+    """Validate configurations before using fixed-width keys for exact centers."""
+    if (
+        not isinstance(H, Hamiltonian)
+        or not isinstance(x, torch.Tensor)
+        or not use_nvidia_triton(x.device, execution)
+    ):
+        return (*torch.unique(x, dim=0, return_inverse=True), None)
+    dims = H.space.dims
+    bits = {2: 1, 4: 2}.get(dims[0]) if len(set(dims)) == 1 else None
+    if bits is None or bits * len(dims) > 64:
+        return (*torch.unique(x, dim=0, return_inverse=True), None)
+
+    from .._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
+
+    x = H.space.check(x, execution=execution)
+    codes, inverse = _unique_codes(pack_cuda(x, bits))
+    return unpack_cuda(codes, x.shape[1], bits), inverse, dims
 
 
 def _unique_state_rows(states, dims, execution):
@@ -202,28 +246,59 @@ def _distinct_packed_codes(centers, neighbors, triton):
     return _unique_codes(codes)
 
 
-def _evaluate_packed(model, centers, keys, sites, bits, chunk_size, cache=None):
+def _evaluate_packed(
+    model,
+    centers,
+    keys,
+    sites,
+    bits,
+    chunk_size,
+    cache=None,
+    *,
+    decode_limit=None,
+    graph=None,
+    tuning=None,
+):
     from .._kernels.triton.hamiltonian.packed import unpack_cuda
 
     codes, inverse = _distinct_packed_codes(centers, keys, True)
-    # Amortize decoding launches across forwards without expanding every unique
-    # configuration at once. Keep the user's forward batch boundaries intact.
-    decode_chunk = max(1, (1 << 19) // (sites * chunk_size)) * chunk_size
-
-    def decode_and_evaluate(batch):
-        states = unpack_cuda(batch.mT if batch.ndim == 2 else batch, sites, bits)
-        if len(states) >= 2 * chunk_size and uses_precision(model):
-            from .._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
-
-            logs = replay_neighbors(model, states, chunk_size)
-            if logs is not None:
-                return logs
-        return _evaluate(model, states, chunk_size)
-
     inputs = codes.mT if codes.ndim == 2 else codes
 
-    def run(batch):
+    def evaluate(batch, chunk, *, capture):
+        # Amortize decoding launches without expanding every unique state at once.
+        decode_chunk = max(1, (1 << 19) // (sites * chunk)) * chunk
+        if decode_limit is not None:
+            decode_chunk = min(decode_chunk, decode_limit)
+
+        def decode_and_evaluate(packed):
+            states = unpack_cuda(packed.mT if packed.ndim == 2 else packed, sites, bits)
+            if (
+                capture
+                and len(states) >= 2 * chunk
+                and (graph is not None or (decode_limit is None and uses_precision(model)))
+            ):
+                from .._kernels.native.cuda.local_energy.wavefunction_graph import replay_neighbors
+
+                logs = replay_neighbors(model, states, chunk, workspace=graph)
+                if logs is not None:
+                    return logs
+            return _evaluate(model, states, chunk)
+
         return _evaluate(decode_and_evaluate, batch, decode_chunk)
+
+    if tuning is not None and decode_limit is not None:
+        chunk_size = tuning.select(
+            model,
+            inputs,
+            chunk_size,
+            8 * sites * decode_limit,
+            sites,
+            bits,
+            lambda batch, option: evaluate(batch, option, capture=False),
+        )
+
+    def run(batch):
+        return evaluate(batch, chunk_size, capture=True)
 
     if cache is None:
         return run(inputs), inverse
@@ -408,16 +483,19 @@ def _checked_results(energies, statuses):
     return energies[0] if len(energies) == 1 else torch.cat(energies)
 
 
+def _join_offsets(offsets, values):
+    shifts = accumulate(len(v) for v in values[:-1])
+    return torch.cat([offsets[0], *(o[1:] + base for o, base in zip(offsets[1:], shifts))])
+
+
 def _join_sampled_rows(blocks):
     if len(blocks) == 1:
         return blocks[0]
     centers, diagonal, offsets, keys, values, reweight, capacities = zip(*blocks)
-    shifts = accumulate(len(v) for v in values[:-1])
-    starts = [offsets[0]] + [o[1:] + base for o, base in zip(offsets[1:], shifts)]
     return (
         torch.cat(centers, dim=-1),
         torch.cat(diagonal),
-        torch.cat(starts),
+        _join_offsets(offsets, values),
         torch.cat(keys, dim=-1),
         torch.cat(values),
         torch.cat(reweight),
@@ -425,8 +503,64 @@ def _join_sampled_rows(blocks):
     )
 
 
+def _exact_windows(query, x, blocks_per_window):
+    """Combine bounded provider blocks before the deterministic value pass."""
+    if blocks_per_window == 1:
+        for batch in x.split(query.row_chunk):
+            yield batch, query.evaluate(batch)
+        return
+    for window in x.split(query.row_chunk * blocks_per_window):
+        parts = tuple((batch, query.evaluate(batch)) for batch in window.split(query.row_chunk))
+        results = [result for _, result in parts]
+        if len(results) <= 1:
+            yield from parts
+            continue
+        packed = isinstance(results[0], PackedRows)
+        if packed:
+            if any(
+                not isinstance(result, PackedRows) or result.bits != results[0].bits
+                for result in results
+            ):
+                yield from parts
+                continue
+            blocks = [result.connections for result in results]
+        else:
+            if any(isinstance(result, PackedRows) for result in results):
+                yield from parts
+                continue
+            blocks = results
+        if any((b.row_offsets is None) != (blocks[0].row_offsets is None) for b in blocks):
+            yield from parts
+            continue
+        diagonal, offsets, states, values = zip(*blocks, strict=True)
+        joined = type(blocks[0])(
+            torch.cat(diagonal),
+            None if offsets[0] is None else _join_offsets(offsets, values),
+            torch.cat(states, dim=-1 if packed else 0),
+            torch.cat(values),
+        )
+        result = (
+            PackedRows(torch.cat([r.centers for r in results], dim=-1), joined, results[0].bits)
+            if packed
+            else joined
+        )
+        del parts, results, blocks, diagonal, offsets, states, values
+        yield window, result
+        del result, joined
+
+
 def _packed_stochastic(
-    provider, model, x, chunk_size, threshold, n_draws, generator, *, direct, cache=None
+    provider,
+    model,
+    x,
+    chunk_size,
+    threshold,
+    n_draws,
+    generator,
+    *,
+    direct,
+    evaluation,
+    coefficient_size,
 ):
     from .._kernels.triton.local_energy.reduce import reduce_rows
     from .._kernels.triton.local_energy.sample import sample_rows
@@ -436,6 +570,20 @@ def _packed_stochastic(
     source_count = len(provider.occupied_pairs) if direct else 0
     value_budget = packed_direct_value_budget(x.device) if direct else 1 << 24
     row_chunk = min(chunk_size, max(1, value_budget // max(slots, n_draws)))
+    event_limit = _PACKED_STOCHASTIC_EVENTS
+    workspace = evaluation.workspace
+    if workspace is not None:
+        # Account for the producer, selected paths, and old/new event tables.
+        code_size = 8 * ((provider.bits * x.shape[1] + 63) // 64)
+        event_bytes = 5 * (code_size + coefficient_size + 24)
+        batch_size = min(len(x), row_chunk)
+        strong_slots = min(slots, getattr(provider, "strong_slots", slots))
+        peak_block = batch_size * (
+            slots * (coefficient_size + 8) + n_draws * 16 + (strong_slots + n_draws) * event_bytes
+        )
+        if peak_block > workspace:
+            raise MemoryError("local energy budget cannot hold the stochastic proposal block")
+        event_limit = min(event_limit, (workspace - peak_block) // event_bytes)
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
     blocks, retained = [], 0
     for start in range(0, len(x), row_chunk):
@@ -455,7 +603,7 @@ def _packed_stochastic(
             blocks.append((centers, diagonal, offsets, keys, values, reweight, capacity))
             retained += len(values)
             # Neighbor amplitudes can be reused across row blocks without sharing draws.
-            if start + row_chunk < len(x) and retained < _PACKED_STOCHASTIC_EVENTS:
+            if start + row_chunk < len(x) and retained < event_limit:
                 continue
             centers, diagonal, offsets, keys, values, reweight, capacity = _join_sampled_rows(
                 blocks
@@ -464,7 +612,16 @@ def _packed_stochastic(
             retained = 0
         with record("local_energy.wavefunction"):
             logs, inverse = _evaluate_packed(
-                model, centers, keys, x.shape[1], provider.bits, chunk_size, cache
+                model,
+                centers,
+                keys,
+                x.shape[1],
+                provider.bits,
+                evaluation.chunk,
+                evaluation.cache,
+                decode_limit=evaluation.decode_limit,
+                graph=evaluation.graph,
+                tuning=evaluation.tuning,
             )
         with record("local_energy.reduction"):
             energy, code = reduce_rows(diagonal, offsets, values, logs, inverse, capacity, reweight)
@@ -474,7 +631,17 @@ def _packed_stochastic(
 
 
 def _tensor_estimate(
-    H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, dims
+    H,
+    model,
+    x,
+    chunk_size,
+    execution,
+    method,
+    threshold,
+    n_draws,
+    generator,
+    dims,
+    evaluation,
 ):
     row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
     plan = None
@@ -484,7 +651,16 @@ def _tensor_estimate(
         )
         if packed_direct and 0 < n_draws <= 4096:
             return _packed_stochastic(
-                plan, model, x, chunk_size, threshold, n_draws, generator, direct=True, cache=cache
+                plan,
+                model,
+                x,
+                chunk_size,
+                threshold,
+                n_draws,
+                generator,
+                direct=True,
+                evaluation=evaluation,
+                coefficient_size=H.dtype.itemsize,
             )
         row_chunk = min(row_chunk, getattr(plan, "row_chunk", 64))
     else:
@@ -501,7 +677,8 @@ def _tensor_estimate(
                 n_draws,
                 generator,
                 direct=False,
-                cache=cache,
+                evaluation=evaluation,
+                coefficient_size=H.dtype.itemsize,
             )
         row_chunk = min(row_chunk, max(1, (1 << 20) // max(1, capacity)))
 
@@ -545,7 +722,15 @@ def _tensor_estimate(
             states = torch.cat((batch, rows.states)) if len(rows.values) else batch
             if len(rows.values):
                 states, inverse = _unique_state_rows(states, dims, execution)
-            logs = _evaluate_states(model, states, chunk_size, cache, execution)
+            logs = _evaluate_states(
+                model,
+                states,
+                evaluation.chunk,
+                evaluation.cache,
+                execution,
+                allow_graph=evaluation.workspace is None,
+                graph=evaluation.graph,
+            )
         with record("local_energy.reduction"):
             energy, codes = _torch_rows(rows, len(batch), logs, inverse, H.dtype, **reduction)
         energies.append(energy)
@@ -567,6 +752,7 @@ def local_energy(
     generator=None,
     amplitude_cache_bytes=0,
     cache_info=None,
+    memory: MemoryPolicy | None = None,
 ):
     """Evaluate per-sample Hψ/ψ from integer site IDs [B,L] and a logψ callable.
 
@@ -580,6 +766,8 @@ def local_energy(
     threshold selects exact evaluation without consuming the caller's generator.
     Compact exact rows in automatic execution can use a model's optional
     ``prepare_neighbors`` method; other paths use its ordinary forward.
+    With a MemoryPolicy, the exact evaluator bounds its declared workspaces.
+    Set chunk_size or amplitude_cache_bytes to "auto" to let the policy choose.
     """
     return _local_energy(
         H,
@@ -593,7 +781,40 @@ def local_energy(
         generator=generator,
         amplitude_cache_bytes=amplitude_cache_bytes,
         cache_info=cache_info,
+        memory=memory,
     )
+
+
+def _energy_workspace(memory, H, model, x, known, chunk_cap, cache_cap, cache_info):
+    model_storage = _model_tensors(model)
+    resident = _storage_bytes(x.device, (x, *model_storage, *(known or ())))
+    limit = memory._limit(x.device, resident)
+    # Output, row status, and final concatenation coexist. Center logs may be
+    # copied and ordered into full int64 keys even when the optional cache is off.
+    retained = len(x) * 2 * (H.dtype.itemsize + 4)
+    if known is not None:
+        retained += len(known[0]) * 2 * (8 * x.shape[1] + known[1].element_size())
+    workspace = limit - resident - retained
+    row_bytes = _forward_row_bytes(model, x.shape[1])
+    forward = min(chunk_cap, workspace // (4 * row_bytes))
+    if memory.tune and (tuned_chunk := getattr(model, "_memory_forward_chunk", None)) is not None:
+        forward = min(forward, tuned_chunk(x.device, forward))
+    if forward < 1:
+        raise MemoryError(
+            f"local energy needs at least {resident + retained + 4 * row_bytes} bytes"
+        )
+    # The table, lookup and replacement tables may overlap. Leave the other
+    # workspace for provider output and deterministic deduplication/decoding.
+    cache = min(cache_cap, workspace // 16)
+    if cache_info is not None:
+        cache_info.update(
+            requested_budget_bytes=memory.budget_bytes,
+            effective_budget_bytes=limit,
+            accounted_resident_bytes=resident,
+            forward_chunk=forward,
+            cache_capacity_bytes=cache,
+        )
+    return forward, cache, workspace // 4
 
 
 @torch.no_grad()
@@ -611,18 +832,15 @@ def _local_energy(
     amplitude_cache_bytes=0,
     cache_info=None,
     known=None,
+    memory: MemoryPolicy | None = None,
+    graph=None,
+    validated_dims=None,
+    tuning=None,
 ):
-    budget = index(amplitude_cache_bytes)
-    if budget < 0:
-        raise ValueError("amplitude cache budget must be nonnegative")
-    cache = (
-        AmplitudeCache(getattr(H, "space", None), budget, known, cache_info)
-        if budget or known is not None or cache_info is not None
-        else None
+    budget = _resource_limit(
+        amplitude_cache_bytes, 1 << 62, name="amplitude_cache_bytes", memory=memory, allow_zero=True
     )
-    chunk_size = index(chunk_size)
-    if chunk_size < 1:
-        raise ValueError("chunk_size must be positive")
+    chunk_size = _resource_limit(chunk_size, 4096, name="chunk_size", memory=memory)
     validate_execution(execution)
     if method != "exact":
         if method not in ("semistochastic", "direct"):
@@ -635,7 +853,10 @@ def _local_energy(
             raise ValueError("n_draws must be nonnegative")
         if threshold == 0:
             method = "exact"
-    x, dims = configurations_for_rows(H, x, execution)
+    if validated_dims is None:
+        x, dims = configurations_for_rows(H, x, execution)
+    else:
+        dims = validated_dims
     if (
         method != "exact"
         and generator is not None
@@ -644,31 +865,112 @@ def _local_energy(
         raise ValueError("generator must be a torch.Generator on the input device")
     if not len(x):
         return x.new_empty(0, dtype=H.dtype)
+    workspace, decode_limit, forward = None, None, chunk_size
+    if memory is not None:
+        if method != "exact" and amplitude_cache_bytes == "auto":
+            budget = 0
+        # Proposal layout governs the explicit generator. A deterministic
+        # forward budget may not change that layout.
+        forward, budget, workspace = _energy_workspace(
+            memory, H, model, x, known, chunk_size, budget, cache_info
+        )
+        decode_limit = max(1, workspace // (8 * max(1, x.shape[1])))
     if method != "exact":
+        cache = (
+            AmplitudeCache(getattr(H, "space", None), budget, known, cache_info)
+            if budget or known is not None or cache_info is not None
+            else None
+        )
         return _tensor_estimate(
-            H, model, x, chunk_size, execution, method, threshold, n_draws, generator, cache, dims
+            H,
+            model,
+            x,
+            chunk_size,
+            execution,
+            method,
+            threshold,
+            n_draws,
+            generator,
+            dims,
+            _Values(forward, cache, workspace, decode_limit, graph, tuning),
         )
 
+    chunk_size = forward
     energies, statuses = [], []
     nvidia = use_nvidia_triton(x.device, execution)
     query = exact_rows(H, x, chunk_size, execution, nvidia)
+    window_blocks = 1
+    if workspace is not None:
+        # Bound row work using a worst-case unpacked int64 target and the
+        # coefficient plus its reduction and unique/sort intermediates.
+        event_bytes = 4 * (8 * x.shape[1] + H.dtype.itemsize + 24)
+        if query.capacity is not None:
+            rows = workspace // (event_bytes * max(1, query.capacity))
+            if rows < 1:
+                raise MemoryError("local energy budget cannot hold one connection row")
+            query = query._replace(row_chunk=min(query.row_chunk, rows))
+            if memory.tune:
+                window_blocks = min(4, rows // query.row_chunk)
+        if cache_info is not None:
+            cache_info.update(
+                row_chunk=query.row_chunk,
+                decode_chunk_bound=decode_limit,
+                window_rows=query.row_chunk * window_blocks,
+            )
+    neighbor_limit = getattr(model, "neighbor_cache_bytes", 0)
+    allow_neighbors = memory is None or (
+        workspace is not None
+        and type(neighbor_limit) is int
+        and 0 < neighbor_limit <= workspace
+        and amplitude_cache_bytes in (0, "auto")
+    )
+    if amplitude_cache_bytes == "auto" and (
+        allow_neighbors or len(x) <= query.row_chunk * window_blocks
+    ):
+        # A single window already coalesces target states before the forward.
+        # There is no subsequent window that could reuse its amplitude table.
+        budget = 0
+        if cache_info is not None:
+            cache_info["cache_capacity_bytes"] = 0
+    cache = (
+        AmplitudeCache(getattr(H, "space", None), budget, known, cache_info)
+        if budget or known is not None or cache_info is not None
+        else None
+    )
     record = torch.profiler.record_function if torch.autograd._profiler_enabled() else nullcontext
-    for batch in x.split(query.row_chunk):
+    windows = _exact_windows(query, x, window_blocks)
+    while True:
         with record("local_energy.connections"):
-            result = query.evaluate(batch)
+            event = next(windows, None)
+            if event is None:
+                break
+            batch, result = event
+            del event
             packed = result if isinstance(result, PackedRows) else None
             rows = packed.connections if packed is not None else result
+            if workspace is not None and rows.values.numel() * event_bytes > workspace:
+                raise MemoryError("local energy connections exceeded the planned row workspace")
 
         with record("local_energy.wavefunction"):
             inverse = None
+            states = None
             logs = (
                 _neighbor_logs(model, batch, rows, chunk_size, bits=packed.bits if packed else None)
-                if execution == "auto"
+                if execution == "auto" and allow_neighbors
                 else None
             )
             if logs is None and query.stream and packed is not None:
                 logs, inverse = _evaluate_packed(
-                    model, packed.centers, rows.states, x.shape[1], packed.bits, chunk_size, cache
+                    model,
+                    packed.centers,
+                    rows.states,
+                    x.shape[1],
+                    packed.bits,
+                    chunk_size,
+                    cache,
+                    decode_limit=decode_limit,
+                    graph=graph,
+                    tuning=tuning,
                 )
             elif logs is None:
                 if packed is not None and rows.values.numel():
@@ -686,7 +988,15 @@ def _local_energy(
                     states = torch.cat((batch, rows.states)) if len(rows.values) else batch
                     if len(rows.values) and (execution == "auto" or not query.compiled):
                         states, inverse = _unique_state_rows(states, dims, execution)
-                logs = _evaluate_states(model, states, chunk_size, cache, execution)
+                logs = _evaluate_states(
+                    model,
+                    states,
+                    chunk_size,
+                    cache,
+                    execution,
+                    allow_graph=workspace is None,
+                    graph=graph,
+                )
         with record("local_energy.reduction"):
             energy, code = _reduce_exact(
                 rows,
@@ -701,5 +1011,6 @@ def _local_energy(
             )
         energies.append(energy)
         statuses.append(code)
+        del result, rows, logs, inverse, packed, states
 
     return _checked_results(energies, statuses)

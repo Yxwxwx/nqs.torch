@@ -14,6 +14,7 @@ class SolveResult:
     direction: torch.Tensor
     residual: float
     iterations: int
+    dual_residual: float | None = None
 
 
 def relative_residual(apply, x, rhs):
@@ -29,38 +30,48 @@ def positive_definite(matrix, rhs):
     return torch.cholesky_solve(rhs[:, None], factor)[:, 0]
 
 
-def conjugate_gradient(apply, rhs, *, tolerance=1e-6, max_steps=100):
+def conjugate_gradient(
+    apply, rhs, *, tolerance=1e-6, max_steps=100, precondition=None, accept_residual=None
+):
     """Solve a real SPD operator using linear storage in the parameter count."""
     if not 0 < tolerance < 1 or max_steps < 1:
         raise ValueError("CG tolerance must be in (0,1) and max_steps positive")
     x = torch.zeros_like(rhs)
     residual = rhs.clone()
-    search = residual.clone()
     square = residual.dot(residual)
     if square == 0:
         return SolveResult(x, 0.0, 0)
+    norm = square.sqrt()
     limit = square * tolerance**2
+    search = residual.clone() if precondition is None else precondition(residual)
+    product = square if precondition is None else residual.dot(search)
     for i in range(1, max_steps + 1):
         value = apply(search)
         curvature = search.dot(value)
         if not torch.isfinite(curvature) or curvature <= 0:
             raise NumericalSolverError("QGT is non-finite or not positive definite")
-        step = square / curvature
+        step = product / curvature
         x.add_(step * search)
         residual.sub_(step * value)
         updated = residual.dot(residual)
         if updated <= limit:
-            true = relative_residual(apply, x, rhs)
+            actual = rhs - apply(x)
+            true = (actual.norm() / norm).item()
             if true <= tolerance:
-                return SolveResult(x, true, i)
-            residual = rhs - apply(x)
-            search = residual.clone()
-            square = residual.dot(residual)
-        else:
-            search = residual + (updated / square) * search
-            square = updated
-    true = relative_residual(apply, x, rhs)
-    if true <= tolerance:
+                if accept_residual is None or accept_residual(actual):
+                    return SolveResult(x, true, i)
+            else:
+                residual = actual
+                search = residual.clone() if precondition is None else precondition(residual)
+                product = residual.dot(search)
+                continue
+        preconditioned = residual if precondition is None else precondition(residual)
+        next_product = updated if precondition is None else residual.dot(preconditioned)
+        search = preconditioned + (next_product / product) * search
+        product = next_product
+    actual = rhs - apply(x)
+    true = (actual.norm() / norm).item()
+    if true <= tolerance and (accept_residual is None or accept_residual(actual)):
         return SolveResult(x, true, max_steps)
     raise NumericalSolverError(
         f"CG did not converge after {max_steps} iterations (residual {true:.3e})"

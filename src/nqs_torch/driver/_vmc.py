@@ -39,6 +39,7 @@ class VMCStep:
     sampling: dict | None = None
     peak_gpu_reserved_bytes: int | None = None
     precision_fallback: dict | None = None
+    solver_dual_residual: float | None = None
 
 
 class VMC:
@@ -75,6 +76,8 @@ class VMC:
 
         if diagnostics:
             sync()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
         start = perf_counter()
         parameters = trainable_parameters(self.state.model)
         if not parameters:
@@ -131,12 +134,16 @@ class VMC:
             sampling,
             reserved,
             getattr(self.state, "_precision_fallback", None),
+            getattr(solver, "dual_residual", None),
         )
 
     def _prepare_step(self, stage, parameters, parallel, device, diagnostics, timings):
         statistics, acceptance_rate, solver = None, None, None
         sampling = None
         if hasattr(self.state, "estimate"):
+            preconditioner = self.preconditioner
+            if getattr(self.state, "memory", None) is not None:
+                before_collective(self.state._plan_memory, self.H, optimizer=self.optimizer)
             draw = getattr(self.state, "_sample_for_estimate", None)
             samples = (
                 stage("sample", self.state.sample)
@@ -150,10 +157,12 @@ class VMC:
                 estimator=self.estimator,
                 samples=samples,
             )
+            if getattr(self.state, "memory", None) is not None:
+                preconditioner = self.state._solver_with_memory(preconditioner, estimate)
             fused_direction = getattr(self.state, "_fused_direction", None)
             joint = (
-                fused_direction(self.preconditioner)
-                if fused_direction is not None and self.preconditioner is not None
+                fused_direction(preconditioner)
+                if fused_direction is not None and preconditioner is not None
                 else None
             )
             combined = None
@@ -166,8 +175,8 @@ class VMC:
                     timings["gradient"] = 0.0  # The force is included in natural_gradient.
             else:
                 energy, gradient = stage("gradient", self.state.expectation_gradient, estimate)
-                if self.preconditioner is not None:
-                    solve = self.preconditioner.direction
+                if preconditioner is not None:
+                    solve = preconditioner.direction
                     execute = getattr(self.state, "_precision_call", None)
                     if execute is not None:
                         solve = partial(execute, "derivative", solve)

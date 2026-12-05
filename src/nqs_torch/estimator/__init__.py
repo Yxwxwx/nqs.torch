@@ -1,12 +1,14 @@
 """Independent observable estimators for variational states."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from operator import index
+from typing import Literal
 
 import torch
 
-from nqs_torch.local_energy._api import _local_energy
+from nqs_torch.local_energy._api import _local_energy, _unique_centers
+from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
 from nqs_torch.wavefunction import inference_chunk_size
 
 from ._observations import Observations, observe_counts
@@ -19,17 +21,26 @@ class LocalEnergyEstimator:
     method: str = "exact"
     threshold: float = 0.0
     n_draws: int = 100
-    chunk_size: int = 4096
+    chunk_size: int | Literal["auto"] = 4096
     execution: str = "auto"
 
-    amplitude_cache_bytes: int = 0
+    amplitude_cache_bytes: int | Literal["auto"] = 0
     reuse_sample_logs: bool = True
+    _memory: MemoryPolicy | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _neighbor_graph: object = field(default=None, kw_only=True, repr=False, compare=False)
+    _centers_unique: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    _center_index: list | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _value_tuning: _ValueTuning | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
 
     def __call__(self, H, model, x, *, generator=None):
         return self._evaluate(H, model, x, generator=generator)
 
     def _evaluate(self, H, model, x, *, generator=None, known=None):
-        chunk_size = self.chunk_size
+        chunk_size = _resource_limit(
+            self.chunk_size, 4096, name="estimator chunk_size", memory=self._memory
+        )
         if (
             self.method == "direct"
             and self.threshold != 0
@@ -40,8 +51,20 @@ class LocalEnergyEstimator:
             if suggestion is not None:
                 chunk_size = min(index(chunk_size), index(suggestion))
         inverse = None
-        if len(x) > 1 and (self.method == "exact" or self.threshold == 0):
-            x, inverse = torch.unique(x, dim=0, return_inverse=True)
+        dims = None
+        if (
+            not self._centers_unique
+            and len(x) > 1
+            and (self.method == "exact" or self.threshold == 0)
+        ):
+            original = x
+            if self._memory is None:
+                x, inverse = torch.unique(x, dim=0, return_inverse=True)
+            else:
+                x, inverse, dims = _unique_centers(H, x, self.execution)
+            if self._center_index is not None and not original.is_inference():
+                coalesced = (x, inverse) if len(x) < len(original) else (None, None)
+                self._center_index.append((original, original._version, *coalesced))
         result = _local_energy(
             H,
             model,
@@ -54,6 +77,10 @@ class LocalEnergyEstimator:
             generator=generator,
             amplitude_cache_bytes=self.amplitude_cache_bytes,
             known=known,
+            memory=self._memory,
+            graph=self._neighbor_graph,
+            validated_dims=dims,
+            tuning=self._value_tuning,
         )
         return result if inverse is None else result[inverse]
 
@@ -64,6 +91,7 @@ class LocalEnergyEstimator:
             evaluate = partial(self._evaluate, known=(samples.configurations, known_logs))
         if samples.counts is None or self.method == "exact" or self.threshold == 0:
             return Observations(evaluate(H, model, samples.configurations, generator=generator))
-        return observe_counts(
-            evaluate, H, model, samples, generator, min(chunk_size, self.chunk_size)
+        limit = _resource_limit(
+            self.chunk_size, chunk_size, name="estimator chunk_size", memory=self._memory
         )
+        return observe_counts(evaluate, H, model, samples, generator, min(chunk_size, limit))

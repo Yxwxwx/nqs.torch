@@ -80,3 +80,5 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
 ---
 
 相关示例：[多 GPU 分子 VMC](../../examples/hydrogen_chain_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py)
+
+使用[显存预算](memory.md)可规划每个 rank 的工作区，或选择按行分片的 MinSR。

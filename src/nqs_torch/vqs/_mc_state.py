@@ -1,12 +1,14 @@
 """Monte Carlo state with rank-local chains and globally weighted observables."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, replace
 from functools import cached_property, partial, wraps
 from operator import index
 
 import torch
 
+from nqs_torch._backend import is_nvidia
 from nqs_torch._precision.failure import (
     NumericalValueError,
     before_collective,
@@ -25,7 +27,16 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.estimator._observations import Observations, observe_counts
 from nqs_torch.gradient import energy_gradient
-from nqs_torch.sampler import SampleBatch
+from nqs_torch.memory import (
+    MemoryPolicy,
+    _forward_row_bytes,
+    _model_tensors,
+    _optimizer_storage,
+    _resource_limit,
+    _storage_bytes,
+    _ValueTuning,
+)
+from nqs_torch.sampler import AutoregressiveSampler, SampleBatch
 from nqs_torch.wavefunction import _sampling_signature
 
 
@@ -52,6 +63,7 @@ class MonteCarloEstimate:
 
     m2_real: torch.Tensor | None = None
     m2_abs: torch.Tensor | None = None
+    _center_index: tuple | None = None
 
     @property
     def centered_values(self):
@@ -64,7 +76,13 @@ class MonteCarloEstimate:
         states = self.samples.configurations
         if len(states) <= 1:
             return self
-        x, inverse = torch.unique(states, dim=0, return_inverse=True)
+        index = self._center_index
+        if index is not None and index[0] is states and index[1] == states._version:
+            _, _, x, inverse = index
+            if x is None:
+                return self
+        else:
+            x, inverse = torch.unique(states, dim=0, return_inverse=True)
         if len(x) == len(states):
             return self
         mass = self.weights.new_zeros(len(x)).index_add_(0, inverse, self.weights)
@@ -95,13 +113,21 @@ class MCState:
         parallel=SampleParallel(),
         device=None,
         precision=None,
+        memory: MemoryPolicy | None = None,
     ):
         self.model = model
         self.sampler = sampler
         self.parallel = parallel
-        self.n_samples, self.chunk_size = map(index, (n_samples, chunk_size))
-        if min(self.n_samples, self.chunk_size) < 1:
-            raise ValueError("sample count and chunk size must be positive")
+        self.memory = memory
+        self.requested_chunk_size = chunk_size
+        self.chunk_size = _resource_limit(chunk_size, 4096, name="chunk_size", memory=memory)
+        self.n_samples = index(n_samples)
+        if self.n_samples < 1:
+            raise ValueError("sample count must be positive")
+        self._memory_plan = None
+        self._memory_h_id = None
+        self._neighbor_graph = None
+        self._value_tuning = None
         device = model_device(model) if device is None else torch.device(device)
         self.seed = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
@@ -111,6 +137,156 @@ class MCState:
         self._precision_explicit = precision is not None
         self._precision_resume = None
         self._set_precision(precision)
+
+    def memory_report(self):
+        """Return the request and the latest resolved stage limits."""
+        if self.memory is None:
+            return None
+        return dict(
+            requested_budget_bytes=self.memory.budget_bytes,
+            requested_chunk_size=self.requested_chunk_size,
+            plan=None if self._memory_plan is None else self._memory_plan.copy(),
+            graph=None
+            if self._neighbor_graph is None
+            else {
+                "planned_bytes": self._neighbor_graph.charged_bytes,
+                "reserved_growth_bytes": self._neighbor_graph.reserved_growth,
+            },
+            calibration=None
+            if self._value_tuning is None
+            else {
+                "forward_chunk": self._value_tuning.chunk,
+                "seconds": self._value_tuning.seconds,
+            },
+        )
+
+    def _plan_memory(self, H, *, optimizer=None):
+        if self.memory is None:
+            return
+        device = self.sampler_rng.device
+        tensors = _model_tensors(self.model)
+        parameters = [p for p in tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
+        prior = getattr(self.sampler_state, "configurations", None)
+        resident = _storage_bytes(device, (*tensors, prior))
+        optimizer_bytes, unknown = _optimizer_storage(optimizer, parameters, device)
+        # The update direction and lazy optimizer state can overlap derivatives.
+        update = 2 * _storage_bytes(device, parameters) + optimizer_bytes
+        _, rows = self.parallel.partition(self.n_samples)
+        space = getattr(H, "space", None) or getattr(self.sampler, "space", None)
+        sites = (
+            len(space.dims) if space is not None else (prior.shape[1] if prior is not None else 1)
+        )
+        sample_bytes = 2 * rows * (8 * sites + 56)
+        precision_bytes = (
+            self._precision_execution.compute_bytes if self._precision_execution is not None else 0
+        )
+        persistent = resident + update + precision_bytes
+        limit = self.memory._limit(device, resident)
+        workspace = limit - persistent - sample_bytes
+        graph = None
+        if self.memory.tune and is_nvidia(device) and not precision_bytes:
+            from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import (
+                neighbor_graph_workspace,
+            )
+
+            graph = neighbor_graph_workspace(
+                self._neighbor_graph, self.model, device, min(128 << 20, workspace // 4)
+            )
+        self._neighbor_graph = graph
+        graph_bytes = graph.budget if graph is not None else 0
+        workspace -= graph_bytes
+        cap = _resource_limit(
+            self.requested_chunk_size, 4096, name="chunk_size", memory=self.memory
+        )
+        chunk = min(cap, workspace // (4 * _forward_row_bytes(self.model, sites)))
+        if chunk < 1:
+            raise MemoryError(
+                f"VMC budget {limit} bytes cannot hold model, optimizer and "
+                f"sample storage ({persistent + sample_bytes} bytes) plus one work row"
+            )
+        self.chunk_size = chunk
+        self._memory_h_id = id(H)
+        self._memory_plan = dict(
+            effective_budget_bytes=limit,
+            accounted_resident_bytes=persistent,
+            derivative_chunk=chunk,
+            sample_bytes=sample_bytes,
+            optimizer_bytes=optimizer_bytes,
+            optimizer_workspace_unknown=unknown,
+            estimator_budget_bytes=limit - (persistent - resident) - sample_bytes - graph_bytes,
+            derivative_budget_bytes=workspace,
+            graph_budget_bytes=graph_bytes,
+        )
+
+    def _estimator_with_memory(self, estimator, center_index):
+        if self.memory is None or type(estimator) is not LocalEnergyEstimator:
+            return estimator
+        budget = self._memory_plan["estimator_budget_bytes"]
+        tuning = None
+        if self.memory.tune and estimator.chunk_size == "auto":
+            if self._value_tuning is None:
+                self._value_tuning = _ValueTuning()
+            tuning = self._value_tuning
+        return replace(
+            estimator,
+            chunk_size=_resource_limit(
+                estimator.chunk_size,
+                self.chunk_size,
+                name="estimator chunk_size",
+                memory=self.memory,
+            ),
+            _memory=MemoryPolicy(budget, self.memory.tune),
+            _neighbor_graph=self._neighbor_graph,
+            _value_tuning=tuning,
+            _center_index=center_index,
+        )
+
+    def _solver_with_memory(self, solver, estimate):
+        if self.memory is None:
+            return solver
+        actual_rows = len(estimate.samples.configurations)
+        self.chunk_size = min(self.chunk_size, max(actual_rows, 1))
+        self._memory_plan.update(derivative_chunk=self.chunk_size, observed_rows=actual_rows)
+        from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
+
+        solver_type = type(solver)
+        if solver_type not in (SR, MatrixFreeSR, MinSR):
+            return solver
+        budget = self._memory_plan["derivative_budget_bytes"]
+        graph = self._neighbor_graph
+        if graph is not None:
+            # Keep the live graph pool charged and release the unused part of
+            # its preflight reserve once the value phase completes.
+            live = max(graph.charged_bytes, graph.reserved_growth)
+            budget += self._memory_plan["graph_budget_bytes"] - live
+        name = (
+            "linearization_budget_bytes" if solver_type is MatrixFreeSR else "memory_budget_bytes"
+        )
+        cap = getattr(solver, name)
+        local = min(cap, budget) if cap != "auto" else budget
+        if self.parallel.group is not None:
+            value = torch.tensor(-local, dtype=torch.int64, device=self.sampler_rng.device)
+            local = -self.parallel.max_(value).item()
+        self._memory_plan["solver_budget_bytes"] = local
+        return replace(solver, **{name: local})
+
+    def _sampler_with_memory(self):
+        sampler = self.sampler
+        if self.memory is None or type(sampler) is not AutoregressiveSampler:
+            return sampler
+        if getattr(sampler.sample, "__func__", None) is not AutoregressiveSampler.sample:
+            return sampler
+        # Keep the user's sampler and its explicit limits intact. The normal
+        # decode session owns and releases KV storage within the sample call.
+        resolved = copy(sampler)
+        resolved.memory_budget_bytes = min(
+            sampler.memory_budget_bytes, self._memory_plan["derivative_budget_bytes"]
+        )
+        resolved.chunk_size = min(sampler.chunk_size, self.chunk_size)
+        self._memory_plan.update(
+            sampler_budget_bytes=resolved.memory_budget_bytes, sampler_chunk=resolved.chunk_size
+        )
+        return resolved
 
     def _set_precision(self, precision):
         with coordination_scope(self.parallel, self.sampler_rng.device):
@@ -196,10 +372,11 @@ class MCState:
     def _precision_call(self, role, operation, *args, **kwargs):
         execution = self._precision_execution
         if execution is None and self._precision_fallback is None:
-            if precision_identity() is not None:
-                with reference_scope():
-                    return operation(*args, **kwargs)
-            return operation(*args, **kwargs)
+            with self._precision_attempt():
+                if precision_identity() is not None:
+                    with reference_scope():
+                        return operation(*args, **kwargs)
+                return operation(*args, **kwargs)
         if execution is None or not execution.lowered:
             with self._precision_attempt(), reference_scope():
                 return operation(*args, **kwargs)
@@ -211,7 +388,8 @@ class MCState:
         if (
             self.parallel.group is not None
             and (
-                self._precision_fallback is not None
+                self.memory is not None
+                or self._precision_fallback is not None
                 or (execution is not None and execution.lowered)
             )
             and not coordinated()
@@ -237,13 +415,18 @@ class MCState:
     def sample(self):
         """Return this rank's share of the global batch at the current parameters."""
         _, n_local = self.parallel.partition(self.n_samples)
+        if self.memory is not None and self._memory_plan is None:
+            before_collective(self._plan_memory, None)
+        sampler = self._sampler_with_memory()
         samples, state = self._local_call(
-            self.sampler.sample,
+            sampler.sample,
             self.model,
             state=self.sampler_state,
             n_samples=n_local,
             generator=self.sampler_rng,
         )
+        if sampler is not self.sampler:
+            self.sampler.diagnostics = sampler.diagnostics
         self.sampler_state = state
         return samples
 
@@ -284,11 +467,17 @@ class MCState:
         """Evaluate one observable with globally normalized sample weights."""
         if estimator is None:
             estimator = LocalEnergyEstimator(chunk_size=self.chunk_size)
+        center_index = []
+        if self.memory is not None:
+            if self._memory_plan is None or self._memory_h_id != id(H):
+                before_collective(self._plan_memory, H)
+            estimator = before_collective(self._estimator_with_memory, estimator, center_index)
         if samples is None:
             samples = self._sample_for_estimate(estimator)
         fresh = getattr(self, "_fresh", None)
         self._fresh = None
         known = None
+        unique = False
         if (
             fresh is not None
             and fresh[0] is samples
@@ -297,6 +486,19 @@ class MCState:
             and getattr(H, "space", None) is getattr(self.sampler, "space", None)
         ):
             known = samples.log_psi
+            sampler = self.sampler
+            # The built-in tree visits each leaf once. Reuse this for the derivative pass.
+            unique = (
+                self.memory is not None
+                and type(estimator) is LocalEnergyEstimator
+                and type(sampler) is AutoregressiveSampler
+                and sampler.method == "tree"
+                and getattr(sampler.sample, "__func__", None) is AutoregressiveSampler.sample
+                and getattr(sampler._tree, "__func__", None) is AutoregressiveSampler._tree
+                and getattr(self.sample, "__func__", None) is MCState.sample
+            )
+            if unique:
+                estimator = replace(estimator, _centers_unique=True)
         weights = samples.normalized_weights(self.parallel)
         if samples.counts is not None:
             positive = weights > 0
@@ -371,8 +573,17 @@ class MCState:
         anchor = torch.complex(checks[0], checks[1])
         offsets = values - anchor
         shift = self.parallel.sum_((weights * offsets).sum())
+        rows = samples.configurations
+        index = (rows, rows._version, None, None) if unique else next(iter(center_index), None)
         return MonteCarloEstimate(
-            samples, values, weights, anchor + shift, offsets - shift, obs.m2_real, obs.m2_abs
+            samples,
+            values,
+            weights,
+            anchor + shift,
+            offsets - shift,
+            obs.m2_real,
+            obs.m2_abs,
+            _center_index=index,
         )
 
     def expect(self, H, *, estimator=None):

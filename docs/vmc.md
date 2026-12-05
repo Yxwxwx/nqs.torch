@@ -80,3 +80,5 @@ Pass a `JSONLLogger` via `vmc.run(..., callback=logger, log_every=k)` to record 
 ---
 
 Examples: [Multi-GPU molecular VMC](../examples/hydrogen_chain_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py)
+
+Use a [memory budget](memory.md) to plan per-rank workspaces or opt into row-sharded MinSR.

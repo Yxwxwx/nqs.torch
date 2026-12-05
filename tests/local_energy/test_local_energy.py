@@ -87,6 +87,52 @@ def test_pure_diagonal_with_complex_model():
     )
 
 
+def test_memory_policy_keeps_explicit_caps_with_custom_complex_rows():
+    from nqs_torch.memory import MemoryPolicy
+
+    matrix = np.array([[1.5, 1j, -0.3], [-1j, -0.8, 0.2j], [-0.3, -0.2j, 0.4]])
+    compiled = one_site(matrix)
+    psi = torch.tensor([0.5 + 0.3j, 2j, -0.2 - 0.4j], dtype=torch.complex128)
+    x = torch.tensor([[2], [0], [2], [1]])
+
+    class Rows:
+        dtype = compiled.dtype
+        connections = staticmethod(compiled.connections)
+
+    def model(x):
+        assert len(x) <= 2
+        return psi[x[:, 0]].log()
+
+    with pytest.raises(ValueError, match="requires a MemoryPolicy"):
+        local_energy(Rows(), model, x, chunk_size="auto")
+    with pytest.raises(MemoryError):
+        local_energy(Rows(), model, x, memory=MemoryPolicy(1))
+    info = {}
+    result = local_energy(
+        Rows(),
+        model,
+        x,
+        memory=MemoryPolicy(1 << 20),
+        chunk_size=2,
+        amplitude_cache_bytes=0,
+        cache_info=info,
+    )
+    expected = (torch.from_numpy(matrix) @ psi / psi)[x[:, 0]]
+    torch.testing.assert_close(result, expected, atol=1e-12, rtol=0)
+    assert info["forward_chunk"] == 2 and info["cache_capacity_bytes"] == 0
+    result = local_energy(
+        compiled,
+        model,
+        x,
+        memory=MemoryPolicy(1 << 20),
+        chunk_size=2,
+        amplitude_cache_bytes="auto",
+        cache_info=info,
+    )
+    torch.testing.assert_close(result, expected, atol=1e-12, rtol=0)
+    assert info["window_rows"] > info["row_chunk"]
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_overridden_matrix_rows_reach_sampled_and_full_sum_estimators(device, monkeypatch):
     from nqs_torch.hamiltonian import Hamiltonian
@@ -214,6 +260,11 @@ def test_user_nnbf_partial_cancellation_and_node():
 
 @pytest.mark.gpu
 def test_padded_cuda_exchange_and_signed_model():
+    from nqs_torch.estimator import LocalEnergyEstimator
+    from nqs_torch.memory import MemoryPolicy
+    from nqs_torch.sampler import SampleBatch
+    from nqs_torch.vqs import MCState
+
     d = HamiltonianDriver()
     d.set_symmetry_groups("U1")
     d.initialize_system(12, target=d.Q(0))
@@ -251,6 +302,10 @@ def test_padded_cuda_exchange_and_signed_model():
         rtol=1e-12,
         atol=1e-12,
     )
+    state = MCState(model, None, device=x.device, memory=MemoryPolicy(64 << 20))
+    estimator = LocalEnergyEstimator(chunk_size=8, amplitude_cache_bytes="auto")
+    got = state.estimate(h, samples=SampleBatch(x.repeat((27, 1))), estimator=estimator)
+    torch.testing.assert_close(got.values, expected.repeat(27), rtol=1e-12, atol=1e-12)
 
     def chunked_model(states):
         assert len(states) <= 64

@@ -6,8 +6,10 @@ import torch
 from torch import nn
 from torch.nn.modules import module as nn_module
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import (
     certified_projection_layout,
+    occupied_slater_batch_limit,
     use_slater_differentials,
     use_triton_fp64_features,
     use_triton_nnbf_occupations,
@@ -264,6 +266,39 @@ class NNBF(nn.Module):
             if not self.spin_restricted and self.orbitals.numel() >= 4096:
                 return min(chunk_size, 512)
         return chunk_size
+
+    def _memory_forward_chunk(self, device, cap):
+        # A larger tile would miss the measured occupied-row projection on Ada.
+        head = self.backflow
+        if (
+            type(self) is NNBF
+            and not self.spin_restricted
+            and type(head) is nn.Linear
+            and head.bias is not None
+            and head.weight.dtype == torch.float64
+            and self.orbitals.numel() >= 2048
+            and nn.Linear.forward is _FEATURE_FORWARDS[1]
+            and has_plain_forward(head)
+            and not uses_precision(self)
+            and nvidia_arch(device) == (8, 9)
+        ):
+            limit = occupied_slater_batch_limit(head.in_features, *self.orbitals.shape)
+            if limit:
+                return min(cap, limit)
+        return cap
+
+    def _memory_calibration_identity(self):
+        if (
+            type(self) is not NNBF
+            or uses_precision(self)
+            or not self._standard_derivatives()
+            or not all(map(has_plain_forward, self.modules()))
+        ):
+            return None
+        return tuple(
+            (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype)
+            for tensor in (*self.parameters(), *self.buffers())
+        )
 
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""

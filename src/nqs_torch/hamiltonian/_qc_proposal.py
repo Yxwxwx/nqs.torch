@@ -101,6 +101,8 @@ class MolecularProposal:
             self.packed_slots = len(self._packed_tables[0]) + width
         # Upper bound on strong slots visited in one row, before rejecting occupied targets.
         max_heads = np.sort(bounds[:, 1] - bounds[:, 0])[-len(pairs) :].sum() if len(pairs) else 0
+        single_slots = len(self._packed_tables[0]) if self.packed_slots else len(self.singles)
+        self.strong_slots = single_slots + int(max_heads)
         self.row_chunk = max(
             1, (1 << 18) // max(1, len(self.singles) + int(max_heads) + self.screen * len(pairs))
         )
