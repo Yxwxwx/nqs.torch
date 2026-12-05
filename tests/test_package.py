@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from pathlib import Path
 
 
 def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
@@ -65,8 +66,36 @@ import sys
 from nqs_torch.local_energy import local_energy
 assert nqs_torch.local_energy is local_energy
 assert version("nqs-torch")
-assert not any(name.startswith(("nqs_torch._kernels", "nqs_torch._native")) for name in sys.modules)
+assert not any(
+    name.partition(".")[0] in {"pyscf", "block2", "pyblock2", "quimb", "symmray", "triton"}
+    or name.startswith(("nqs_torch._kernels", "nqs_torch._native"))
+    for name in sys.modules
+)
 torch = sys.modules.get("torch")
 assert torch is None or not torch.cuda.is_initialized()
 """
     subprocess.run([sys.executable, "-I", "-c", code], check=True)
+
+
+def test_collection_keeps_accelerator_idle():
+    code = """
+import pytest
+import torch
+from torch.utils import cpp_extension
+
+def unexpected(*args, **kwargs):
+    raise AssertionError("test collection must not initialize CUDA or compile a native extension")
+
+torch.cuda._lazy_init = cpp_extension.load = cpp_extension.load_inline = unexpected
+status = pytest.main(["--collect-only", "-q", "-p", "no:cacheprovider", "tests"])
+assert not torch.cuda.is_initialized()
+raise SystemExit(status)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
