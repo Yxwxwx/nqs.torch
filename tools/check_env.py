@@ -5,7 +5,9 @@ import json
 import os
 import platform
 import socket
+import tomllib
 from datetime import timedelta
+from pathlib import Path
 
 import torch
 import torch.distributed as dist
@@ -21,7 +23,28 @@ def _add(src, dst, n_elements, increment: tl.constexpr, block_size: tl.constexpr
     tl.store(dst + idx, value + increment, mask=valid)
 
 
-def check_visibility(expected: int) -> None:
+def _require_volta_reference(settings, lock):
+    versions = {package["name"]: package["version"] for package in lock["package"]}
+    required = {
+        "python": "3.12.16",
+        "torch": versions["torch"],
+        "triton": versions["triton"],
+        "nccl": tuple(map(int, versions["nvidia-nccl-cu12"].split("."))),
+    }
+    mismatches = {
+        key: (settings[key], version)
+        for key, version in required.items()
+        if settings[key] != version
+    }
+    if mismatches:
+        raise RuntimeError(f"Volta reference environment mismatch: {mismatches}")
+    if len(settings["devices"]) != 4 or any(
+        device["capability"] != (7, 0) for device in settings["devices"]
+    ):
+        raise RuntimeError("Volta qualification requires four SM70 GPUs on one node")
+
+
+def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
     """Check the job step's GPU grant and visible devices, then report local ordinals."""
     if not os.environ.get("SLURM_JOB_ID"):
         raise RuntimeError("Run this check inside a Slurm GPU allocation.")
@@ -37,32 +60,31 @@ def check_visibility(expected: int) -> None:
     devices = [torch.cuda.get_device_properties(i) for i in range(actual)]
     if len({str(device.uuid) for device in devices}) != expected:
         raise RuntimeError("Expected a distinct GPU UUID for every worker.")
-    print(
-        json.dumps(
+    settings = {
+        "job": os.environ["SLURM_JOB_ID"],
+        "node": socket.gethostname(),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda_build": torch.version.cuda,
+        "cuda_architectures": torch.cuda.get_arch_list(),
+        "nccl": torch.cuda.nccl.version(),
+        "triton": triton.__version__,
+        "CUDA_VISIBLE_DEVICES": visibility,
+        "devices": [
             {
-                "job": os.environ["SLURM_JOB_ID"],
-                "node": socket.gethostname(),
-                "python": platform.python_version(),
-                "torch": torch.__version__,
-                "cuda_build": torch.version.cuda,
-                "cuda_architectures": torch.cuda.get_arch_list(),
-                "nccl": torch.cuda.nccl.version(),
-                "triton": triton.__version__,
-                "CUDA_VISIBLE_DEVICES": visibility,
-                "devices": [
-                    {
-                        "local_ordinal": i,
-                        "name": device.name,
-                        "capability": (device.major, device.minor),
-                        "uuid": str(device.uuid),
-                        "memory_bytes": device.total_memory,
-                    }
-                    for i, device in enumerate(devices)
-                ],
+                "local_ordinal": i,
+                "name": device.name,
+                "capability": (device.major, device.minor),
+                "uuid": str(device.uuid),
+                "memory_bytes": device.total_memory,
             }
-        ),
-        flush=True,
-    )
+            for i, device in enumerate(devices)
+        ],
+    }
+    if volta_reference:
+        lock = Path(__file__).resolve().parents[1] / "uv.lock"
+        _require_volta_reference(settings, tomllib.loads(lock.read_text()))
+    print(json.dumps(settings), flush=True)
 
 
 def exercise(expected: int, run_tests: bool) -> None:
@@ -126,11 +148,16 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--visibility-only", action="store_true")
     mode.add_argument("--pytest", action="store_true", help="run one shard of the GPU suite")
+    parser.add_argument(
+        "--volta-reference", action="store_true", help="require the locked SM70 stack"
+    )
     args = parser.parse_args()
     expected = int(os.environ["NQS_EXPECTED_RANKS"])
     if args.visibility_only:
-        check_visibility(expected)
+        check_visibility(expected, volta_reference=args.volta_reference)
     else:
+        if args.volta_reference and int(os.environ.get("LOCAL_RANK", "0")) == 0:
+            check_visibility(expected, volta_reference=True)
         exercise(expected, args.pytest)
 
 
