@@ -328,6 +328,10 @@ def main():
             "evol_h": 0.5,
             "observable": "total sum_i sigma_x_i and energy H (endpoint at times)",
             "observable_time_definition": "endpoint",
+            "diagnostic_time_definitions": {
+                "endpoint_observables": "evaluated at committed endpoints times[k]",
+                "projection_residual": "evaluated at stage 0 (step start) of the committed step ending at times[k]",
+            },
         },
         "initial_state": {
             "prep": "3 steps SGD lr=0.01, no SR, 1024 samples, 16 chains, discard=16",

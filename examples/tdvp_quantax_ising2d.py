@@ -283,6 +283,10 @@ def main():
             "hilbert_dim": dim,
             "observable": "average Mx = (1/16) sum_i sigma_x_i (endpoint at times)",
             "observable_time_definition": "endpoint",
+            "diagnostic_time_definitions": {
+                "endpoint_observables": "evaluated at committed endpoints times[k]",
+                "projection_residual": "evaluated at stage 0 (step start) of the committed step ending at times[k]",
+            },
         },
         "initial_state": {
             "ideal_state": "|+>^16 uniform amplitude",

@@ -225,7 +225,8 @@ def main():
             "mc": tags,
         },
         "adaptations": [
-            "Same CpxRBM architecture (hidden=10, bias=True) expressed in paired Re/Im FP64 parameters; initial parameters saved and hashed rather than assuming cross-framework RNG seed identity.",
+            "Ansatz and initialization adaptation: CpxRBM here includes an extra complex visible bias (a_re, a_im) and Gaussian hidden-bias initialization (scale=0.2) in paired Re/Im FP64 coordinates, differing from upstream jVMC CpxRBM(numHidden=10, bias=True); initial parameters and normalized state z0 are saved and SHA-256 hashed for reproducibility.",
+            "FullSum solver/filter adaptation: upstream jVMC PinvSNR(pinv_tol=1e-8) uses an adaptive smooth truncation targeting a relative residual tolerance, which is not equivalent to solvers.Spectral(hard_cutoff=1e-8, smooth_cutoff=0.0) used here.",
             "MC tVMC extension uses fixed RK4 (dt=0.01) with ExactSampler and diag_shift=1e-4, hard_cutoff=1e-4.",
         ],
         "hamiltonian": {
@@ -235,6 +236,10 @@ def main():
             "edges_sha256": sha256(json.dumps(edges).encode()).hexdigest(),
             "observable": "average Mx = (1/L) sum_i sigma_x_i and energy H (endpoint at times)",
             "observable_time_definition": "endpoint",
+            "diagnostic_time_definitions": {
+                "endpoint_observables": "evaluated at committed endpoints times[k]",
+                "projection_residual": "evaluated at stage 0 (step start) of the committed step ending at times[k]",
+            },
         },
         "initial_state": {
             "prep": "random initialization (no pretraining, no quench)",

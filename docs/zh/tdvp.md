@@ -82,7 +82,7 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 | `MCState` + 固定步长 `Euler` / `Heun` / `RK4` | 支持 | 需使用 exact local energy（`method="exact"`, `threshold=0.0`） |
 | `MCState` + `adaptive=True` | 拒绝 | 普通嵌入式 RK 差分混入采样噪声，一期不对 MC 开放自适应步长 |
 | `solvers.Spectral`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 基于 `eigh` 的秩感知求解；支持 `cutoff_mode="eigenvalue"` 与 `"singular_value"` |
-| `solvers.SVD`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 受显存预算约束的直接切空间 SVD / 最小二乘参考，不构造 $X^T X$，不平方条件数 $\kappa(X)$ |
+| `solvers.SVD`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持（$R=0$ 或全 $r_i > 0$；混合零与正对角项显式拒绝） | 受显存预算约束的直接薄 SVD：当 $R=0$ 时作用于 $X=[\operatorname{Re}(A);\operatorname{Im}(A)]$，当全 $r_i>0$ 时作用于白化设计矩阵 $X_w=X R^{-1/2}$。截断、`effective_rank` 与 `condition_number`（$\sigma_{\max}/\sigma_{\min,\text{retained}}$）均针对该设计矩阵；启用滤波时，带正则的 `SVD` 与作用于 $G+R$ 的 `Spectral` 不因截断数值相同而自动等价。线性残差始终按原参数方程如实计算。 |
 | `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在 `MCState` 与 `FullSumState` 上均实际执行 `gram_storage`（`replicated`/`sharded`/`auto`）、`solver`（`cholesky`/`cg`/`auto`）、`tolerance` 及非均匀对角 $R$ 的精确白化 Woodbury 对偶求解 |
 | Real-force SNR（`Spectral(snr_tol > 0)`） | 支持（MC + dense + 每 stage 等权 Born 抽样） | 针对真实实坐标逐样本力 `Im(D* δE)` / `-Re(D* δE)`；IID `counts` 使用全局总抽样数 $N = \sum c_u$，MCMC 使用有序 chain/time 分块标准误 |
 | SNR + `FullSumState`、`ReweightWithinStep`、`MinSR`/`MatrixFree`、tempered/非等权批次、缺少 `chain_ids`/`time_ids` 的 MCMC | 拒绝 | 不静默退回 dense 或错误的 IID 标准误公式 |
@@ -93,13 +93,13 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 
 - **平滑 $H(t)$**：传入纯函数 `operator(t) -> Hamiltonian`（或 `operators.TimeDependentOperator`）。若在不同时刻返回同一可变对象且未递增 `.revision`，入口会拒绝，避免 `FullSumState` 误用过期 CSR 缓存。
 - **分段 quench**：使用 `operators.PiecewiseOperator([operators.QuenchSegment(t0, tq, H_pre), operators.QuenchSegment(tq, t1, H_post)])`。步长自动截断到断点：左段末 stage 使用 $H(t_q^-)$，跨断点清空算符缓存并保持波函数连续，右段首 stage 使用 $H(t_q^+)$。
-- **冻结参数传播**：构造 `TDVP` 前对需要冻结的参数设置 `p.requires_grad_(False)`。冻结参数继续参与前向传播且在演化中逐位不变，其完整 active 布局记录在 dynamics checkpoint 中；`NNBF` 的 factored 路径在子集冻结时自动切回通用 autograd。
+- **冻结参数传播**：构造 `TDVP` 前对需要冻结的参数设置 `p.requires_grad_(False)`。冻结参数继续参与前向传播且在演化中逐位不变，其完整 active 布局记录在 dynamics checkpoint 中。Stage 切空间快照活动参数与注册 buffer，并对不可变冻结主干采用共享权重加 identity/`_version` 校验（构造 stage 后修改冻结参数，或在导数前向中原地修改注册 buffer，均抛出 `TDVPContractError`）；`NNBF` 的 factored 路径在子集冻结时自动切回通用 autograd。
 
 ## 事务回滚、随机流隔离、显存预算与断点续算
 
-每个 `step()` 都是原子事务：参数通过 `torch.no_grad()` `copy_` 绑定（禁用 `.data`），任意 stage 报错、低 ESS 中止、自适应拒步或单 rank 异常都会在全部 rank 上一致回滚参数、buffer、物理时间、步数、随机流与采样链状态。
+每个 `step()` 都是原子事务：参数通过 `torch.no_grad()` `copy_` 绑定（禁用 `.data`），任意 stage 报错、低 ESS 中止、自适应拒步或单 rank 异常都会在全部 rank 上一致回滚参数、buffer、物理时间、步数、随机流与采样链状态。独立调用 `measure()` 同样在观测流上具备事务隔离：观测失败时在所有 rank 上一致回滚 `measurement_rng`、`measurement_estimator_rng` 与测量链，不撤销此前已接受的动力学步骤。观测采样与 shadow 采样复用 `MCState` 统一的 rank-local/collective 协调入口。
 
-生产采样（`MCState.sampler_rng`、`estimator_rng`）、accepted endpoint 观测（`TDVP.measurement_rng`）和独立 shadow 验证（`shadow_validation=True`、`TDVP.validation_rng` 及独立采样链）严格隔离，开启观测或 shadow 诊断不会扰动主轨迹与生产随机流。
+生产采样（`MCState.sampler_rng`、`estimator_rng`）、accepted endpoint 观测（`TDVP.measurement_rng`）和独立 shadow 验证（`shadow_validation=True`、`TDVP.validation_rng` 及独立采样链）严格隔离，开启观测或 shadow 诊断不会扰动主轨迹与生产随机流。步骤记录中的 `projection_residual` 在每步首 stage（步首）计算，而 `observables` 在提交后的步末（endpoint）计算；评估精度时应区分变分投影误差、时间积分误差、MC 统计误差与正则化/滤波误差。
 
 当 `MCState` 配置 `MemoryPolicy` 时，`TDVP` 会额外计入 accepted/trial 参数向量、RK slopes、事务快照与 anchor 样本占用，再分配估计器与求解器工作区。
 

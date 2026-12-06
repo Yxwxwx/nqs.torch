@@ -344,6 +344,9 @@ def main():
             "observable_time_definitions": {
                 "endpoint_densities": "evaluated at committed RK4 endpoints (endpoint_times)",
                 "stage_average_densities": "RK4 (1,2,2,1)/6 weighted stage average over each step interval (stage_average_intervals / stage_average_midpoints)",
+                "step_proj_res": "evaluated at stage 0 (step start) of each committed step ending at endpoint_times[k]",
+                "final_max_site_density_err_vs_ed": "max_i |<n_i>(t_end) - <n_i>_ED(t_end)| at the final aligned endpoint",
+                "trajectory_max_site_density_err_vs_ed": "max_{t in endpoint_times, i} |<n_i>(t) - <n_i>_ED(t)| across all aligned endpoints",
             },
         },
         "initial_state": {
@@ -374,9 +377,12 @@ def main():
             "total_particle_number_final": float(endpoint_arr[-1].sum()),
             "max_projection_residual": float(np.max(proj_res)),
             "ed_seconds": ed_seconds,
-            "max_density_err_vs_ed": None
+            "final_max_site_density_err_vs_ed": None
             if ed_densities is None
             else float(np.max(np.abs(endpoint_arr[-1] - ed_densities[-1]))),
+            "trajectory_max_site_density_err_vs_ed": None
+            if ed_densities is None
+            else float(np.max(np.abs(endpoint_arr - ed_densities))),
             "peak_gpu_bytes": int(torch.cuda.max_memory_allocated(device))
             if device.type == "cuda"
             else None,
