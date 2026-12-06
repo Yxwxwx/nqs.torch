@@ -132,21 +132,31 @@ class MinSR:
         """Solve the realified sample-space system and check the primal residual."""
         return self._solve_target_with_force(qgt, 2 * centered_energy, counts)[0]
 
-    def solve_target(self, qgt, target, *, diag_scale=0.0, diag_regularization=None, counts=None):
-        """Solve (G + diag(r)) v = Re(Dᴴ W target) via the exact (whitened) dual system."""
+    def solve_target(
+        self,
+        qgt,
+        target,
+        *,
+        diag_scale=0.0,
+        diag_regularization=None,
+        counts=None,
+        euclidean=False,
+    ):
+        """Solve (G + diag(r)) v = rhs via the exact (whitened) dual system."""
         return self._solve_target_with_force(
             qgt,
             target,
             counts,
             diag_scale=diag_scale,
             diag_regularization=diag_regularization,
+            euclidean=euclidean,
         )[0]
 
     def _solve_with_force(self, qgt, centered_energy, counts):
         return self._solve_target_with_force(qgt, 2 * centered_energy, counts)
 
     def _solve_target_with_force(
-        self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None
+        self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None, euclidean=False
     ):
         if not self._legacy_solver and qgt.parallel.group is not None and not coordinated():
             with coordination_scope(qgt.parallel, qgt.design.device):
@@ -156,6 +166,7 @@ class MinSR:
                     counts,
                     diag_scale=diag_scale,
                     diag_regularization=diag_regularization,
+                    euclidean=euclidean,
                 )
         general_diag = diag_scale != 0.0 or diag_regularization is not None
         if general_diag:
@@ -205,7 +216,7 @@ class MinSR:
             )
         else:
             _require_workspace(replicated, self.memory_budget_bytes, rows.device, parallel)
-        local_epsilon = qgt.realify(target)
+        local_epsilon = qgt.realify_euclidean(target) if euclidean else qgt.realify(target)
         epsilon = parallel.gather_vector(local_epsilon, counts)
         column_shard = parallel.shard_columns(whitened, counts)
         if layout.sharded:
@@ -247,7 +258,7 @@ class MinSR:
         self._check_primal(residual)
         return SolveResult(vector, residual, iterations, dual), rhs_force
 
-    def _factored(self, derivatives, estimate, gradient, parallel, *, target=None):
+    def _factored(self, derivatives, estimate, gradient, parallel, *, target=None, euclidean=False):
         if self.memory_budget_bytes == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         layout, metadata = optional_collective(
@@ -270,6 +281,7 @@ class MinSR:
             parallel,
             policy=self,
             target=target,
+            euclidean=euclidean,
         )
 
     def direction_target(
@@ -282,6 +294,7 @@ class MinSR:
         diag_regularization=None,
         chunk_size,
         parallel,
+        euclidean=False,
     ):
         """Solve the sample-space system for an explicit complex or real target."""
         if not self._legacy_solver and parallel.group is not None and not coordinated():
@@ -294,10 +307,13 @@ class MinSR:
                     diag_regularization=diag_regularization,
                     chunk_size=chunk_size,
                     parallel=parallel,
+                    euclidean=euclidean,
                 )
         derivatives = _derivatives(model, estimate, chunk_size)
         if diag_scale == 0.0 and diag_regularization is None:
-            result = self._factored(derivatives, estimate, None, parallel, target=target)
+            result = self._factored(
+                derivatives, estimate, None, parallel, target=target, euclidean=euclidean
+            )
             if result is not None:
                 return result
         qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
@@ -307,6 +323,7 @@ class MinSR:
             counts,
             diag_scale=diag_scale,
             diag_regularization=diag_regularization,
+            euclidean=euclidean,
         )
 
     def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
@@ -377,8 +394,9 @@ class MatrixFreeSR:
         diag_regularization=None,
         chunk_size,
         parallel,
+        euclidean=False,
     ):
-        """Solve (G + diag(r)) v = Re(Dᴴ W target) matrix-free via chunked JVP/VJP."""
+        """Solve (G + diag(r)) v = rhs matrix-free via chunked JVP/VJP."""
         derivatives = _derivatives(model, estimate, chunk_size)
         budget = self.linearization_budget_bytes - compute_operand_bytes()
         before_collective(derivatives.prepare, budget)
@@ -400,11 +418,14 @@ class MatrixFreeSR:
             shift = diagonal_shift(self.diag_shift)
             total_reg = None
         target = target.to(torch.complex128 if target.is_complex() else torch.float64)
-        mean_target = parallel.sum_((weights * target).sum())
-        centered_target = target - mean_target
-        rhs = parallel.sum_(
-            flatten(before_collective(derivatives.adjoint, weights * centered_target))
-        )
+        if euclidean:
+            root_w = weights.sqrt()
+            alpha = parallel.sum_((root_w * target).sum())
+            cotangent = root_w * target - weights * alpha
+        else:
+            mean_target = parallel.sum_((weights * target).sum())
+            cotangent = weights * (target - mean_target)
+        rhs = parallel.sum_(flatten(before_collective(derivatives.adjoint, cotangent)))
 
         def matvec(vector):
             projected = before_collective(derivatives.jvp, vector)

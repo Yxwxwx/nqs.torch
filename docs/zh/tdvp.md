@@ -82,7 +82,8 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 | `MCState` + 固定步长 `Euler` / `Heun` / `RK4` | 支持 | 需使用 exact local energy（`method="exact"`, `threshold=0.0`） |
 | `MCState` + `adaptive=True` | 拒绝 | 普通嵌入式 RK 差分混入采样噪声，一期不对 MC 开放自适应步长 |
 | `solvers.Spectral`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 基于 `eigh` 的秩感知求解；支持 `cutoff_mode="eigenvalue"` 与 `"singular_value"` |
-| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在非均匀正定对角 $R$ 下执行精确白化 Woodbury 对偶求解，标量 ridge 复用既有 factored / sharded Gram |
+| `solvers.SVD`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 受显存预算约束的直接切空间 SVD / 最小二乘参考，不构造 $X^T X$，不平方条件数 $\kappa(X)$ |
+| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在 `MCState` 与 `FullSumState` 上均实际执行 `gram_storage`（`replicated`/`sharded`/`auto`）、`solver`（`cholesky`/`cg`/`auto`）、`tolerance` 及非均匀对角 $R$ 的精确白化 Woodbury 对偶求解 |
 | Real-force SNR（`Spectral(snr_tol > 0)`） | 支持（MC + dense + 每 stage 等权 Born 抽样） | 针对真实实坐标逐样本力 `Im(D* δE)` / `-Re(D* δE)`；IID `counts` 使用全局总抽样数 $N = \sum c_u$，MCMC 使用有序 chain/time 分块标准误 |
 | SNR + `FullSumState`、`ReweightWithinStep`、`MinSR`/`MatrixFree`、tempered/非等权批次、缺少 `chain_ids`/`time_ids` 的 MCMC | 拒绝 | 不静默退回 dense 或错误的 IID 标准误公式 |
 | `sampling.ReweightWithinStep(min_ess_fraction=...)` | 支持（`MCState`） | 全局稳定对数重加权，保留基础 `weights` 与 `counts`，按 $(\sum c a)^2 / \sum c a^2$ 计算 ESS；低 ESS 默认回滚报错，可选整步重抽样重试 |
@@ -115,8 +116,8 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 
 开发新动力学变体时只需替换 `nqs_torch.dynamics` 中的单一层次，不必重写 `TDVP`、Hamiltonian 或波函数：
 
-- 自定义变分方程 / target：传入实现 `EvolutionRHS.evaluate(time, parameters, context) -> RHSResult` 的 `rhs=`。
-- 自定义线性求解器或谱滤波：传入实现 `TangentSolver.solve(problem) -> (SolveResult, rhs_raw)` 的 `solver=`。
+- 自定义变分方程 / target：传入实现 `EvolutionRHS.evaluate(time, parameters, context) -> RHSResult` 的 `rhs=`（允许返回空 `diagnostics={}`，未提供的物理诊断字段在 `TDVPStep` 中置为 `None`）。
+- 自定义线性求解器或谱滤波：传入实现 `TangentSolver.solve(problem) -> (SolveResult, rhs_raw)` 的 `solver=`；`FullSumState` 与 `MCState` 下的 `problem.tangent.jvp`、`adjoint` 与 `problem.target` 统一在欧氏残差空间中定义。
 - 自定义 RK 格式：构造 `integrators.ExplicitRK(tableau=integrators.RKTableau(...), ...)`。
 - 自定义 MC stage 采样策略：传入实现 `stage_samples(state, *, context, estimator)` 的 `sampling=`。
 

@@ -157,7 +157,11 @@ def main():
     for _ in range(args.prep_steps):
         prep_last = vmc.step(diagnostics=False)
 
-    # Measure exact NQS preparation quality in 65536-dim Hilbert space
+    # Measure exact NQS preparation quality in 65536-dim Hilbert space & snapshot initial params BEFORE evolution
+    init_param_names = [name for name, _ in model_init.named_parameters()]
+    init_params_np = torch.cat(
+        [p.detach().cpu().reshape(-1) for p in model_init.parameters()]
+    ).numpy()
     fs_eval = FullSumState(H.space, model_init, max_states=dim, chunk_size=4096)
     _, z_nqs0_t, _, _ = fs_eval.normalized_state()
     z_nqs0 = z_nqs0_t.detach().cpu().numpy()
@@ -249,8 +253,9 @@ def main():
     mc_end_fid_nqs = float(abs(np.vdot(ed_nqs_states[-1], z_mc_end.detach().cpu().numpy())) ** 2)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    param_vec = torch.cat([p.detach().cpu().reshape(-1) for p in model_init.parameters()]).numpy()
-    evidence_level = "short_prefix" if args.t_end < 1.0 - 1e-9 else "adapted_protocol"
+    is_short = args.t_end < 1.0 - 1e-9
+    evidence_level = "short_prefix" if is_short else "adapted_protocol"
+    evidence_tags = ["short_prefix", "adapted_protocol"] if is_short else ["adapted_protocol"]
     manifest = {
         "benchmark": "B-QTX",
         "source_repo": "ChenAo-Phys/quantax",
@@ -261,10 +266,14 @@ def main():
             "full_sum": evidence_level,
             "mc": evidence_level,
         },
+        "evidence_tags": {
+            "full_sum": evidence_tags,
+            "mc": evidence_tags,
+        },
         "adaptations": [
             "Precision adaptation: FP64/complex128 throughout vs Quantax's float32-internal ResConv.",
             "Ansatz adaptation: FP64 circular-padding 2D complex CNN (channels=4) vs Quantax's symmetric ResConv(2 blocks, 8 channels, kernel 3).",
-            f"Time horizon: T={args.t_end} ({'short prefix of original T=1.0' if args.t_end < 1.0 else 'full T=1.0'}).",
+            f"Time horizon: T={args.t_end} ({'short prefix of original T=1.0' if is_short else 'full T=1.0'}).",
             f"MC sampling: n_samples={args.mc_samples}, n_chains={args.n_chains}, sweep_size={args.sweep_size}, n_discard={args.n_discard}, reset_chains_every=50.",
         ],
         "hamiltonian": {
@@ -272,7 +281,8 @@ def main():
             "lattice": "4x4 square double PBC (32 undirected edges)",
             "edges_sha256": sha256(json.dumps(edges).encode()).hexdigest(),
             "hilbert_dim": dim,
-            "observable": "average Mx = (1/16) sum_i sigma_x_i (endpoint)",
+            "observable": "average Mx = (1/16) sum_i sigma_x_i (endpoint at times)",
+            "observable_time_definition": "endpoint",
         },
         "initial_state": {
             "ideal_state": "|+>^16 uniform amplitude",
@@ -282,7 +292,8 @@ def main():
             else float(np.real(prep_last.energy)),
             "exact_nqs0_Mx": mx_nqs0,
             "prep_fidelity_to_plus16": prep_fidelity,
-            "canonical_params_sha256": tensor_sha256(param_vec),
+            "canonical_param_names": init_param_names,
+            "canonical_params_sha256": tensor_sha256(init_params_np),
             "normalized_amplitudes_sha256": tensor_sha256(z_nqs0),
             "basis_order": "Space.index lexicographic (0=up, 1=down)",
         },
@@ -323,7 +334,9 @@ def main():
         "ed_ideal_Mx": ed_ideal_Mx,
         "ed_nqs_Mx": ed_nqs_Mx,
         "mc_Mx": mc_Mx,
-        "mc_proj": np.asarray(mc_proj),
+        "mc_step_proj": np.asarray(mc_proj),
+        "init_params": init_params_np,
+        "z_nqs0": z_nqs0,
     }
     if fs_Mx is not None:
         payload["full_sum_Mx"] = fs_Mx

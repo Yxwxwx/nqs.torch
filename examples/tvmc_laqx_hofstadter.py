@@ -182,17 +182,42 @@ def main():
         float(np.real(vmc.step(diagnostics=False).energy)) for _ in range(args.prep_steps)
     ]
 
-    # 2) Freeze backbone; evolve only complex output head (verify frozen params stay bit-identical!)
+    # 2) Freeze backbone; snapshot & hash TRUE initial state BEFORE evolution!
     model.freeze_backbone()
     frozen_before = {
         name: p.detach().clone() for name, p in model.named_parameters() if not p.requires_grad
     }
+    init_all_param_names = [name for name, _ in model.named_parameters()]
+    init_active_param_names = [name for name, p in model.named_parameters() if p.requires_grad]
+    init_all_params_np = torch.cat(
+        [p.detach().cpu().reshape(-1) for p in model.parameters()]
+    ).numpy()
+    init_active_params_np = torch.cat(
+        [p.detach().cpu().reshape(-1) for p in model.parameters() if p.requires_grad]
+    ).numpy()
+    init_all_params_sha256 = sha256(np.ascontiguousarray(init_all_params_np).tobytes()).hexdigest()
+    init_active_params_sha256 = sha256(
+        np.ascontiguousarray(init_active_params_np).tobytes()
+    ).hexdigest()
+
+    # Build step-aligned endpoint grid so interior steps keep exact args.dt and only
+    # the final step clips when t_end / dt is non-integer.
+    n_full_steps = int(np.floor(args.t_end / args.dt + 1e-12))
+    step_times = [k * args.dt for k in range(1, n_full_steps + 1)]
+    if not step_times or abs(step_times[-1] - args.t_end) > 1e-12:
+        step_times.append(args.t_end)
+    stride = max(1, len(step_times) // 10)
+    sampled_stops = step_times[stride - 1 :: stride]
+    if abs(sampled_stops[-1] - args.t_end) > 1e-12:
+        sampled_stops.append(args.t_end)
+    endpoint_target_times = np.asarray([0.0, *sampled_stops], dtype=np.float64)
 
     # Optional independent 194,580-dim sparse Krylov ED from the exact same initial NQS state
     # Note: FullSumState default max_states=100,000 is explicitly raised to dim=194,580 with budget check.
     ed_densities = None
     ed_seconds = None
     z0_hash = None
+    z0_np = None
     if args.with_sparse_ed:
         t0_ed = perf_counter()
         fs_init = FullSumState(
@@ -206,9 +231,13 @@ def main():
         z0_np = z0_t.detach().cpu().numpy()
         z0_hash = sha256(np.ascontiguousarray(z0_np).tobytes()).hexdigest()
         H_csr = H_evol.to_scipy_csr()
-        n_steps_total = int(round(args.t_end / args.dt))
-        ed_times = np.linspace(0.0, args.t_end, min(11, n_steps_total + 1))
-        ed_states = expm_multiply(-1j * H_csr, z0_np, start=0.0, stop=args.t_end, num=len(ed_times))
+        ed_states = [z0_np]
+        psi_cur = z0_np
+        for t_prev, t_next in zip(
+            endpoint_target_times[:-1], endpoint_target_times[1:], strict=True
+        ):
+            psi_cur = expm_multiply(-1j * (t_next - t_prev) * H_csr, psi_cur)
+            ed_states.append(psi_cur)
         occ_all = x_all.detach().cpu().numpy().astype(np.float64)
         ed_densities = np.stack([(np.abs(psi) ** 2) @ occ_all for psi in ed_states], axis=0)
         ed_seconds = perf_counter() - t0_ed
@@ -234,26 +263,34 @@ def main():
         sampling=sampling.ResampleEachStage(),
         stage_observables={"density": measure_densities_mc},
     )
-    n_steps = int(round(args.t_end / args.dt))
-    times = [0.0]
-    endpoint_densities = [tdvp.measure({"density": measure_densities_mc})["density"]]
-    stage_avg_densities = [endpoint_densities[0].copy()]
-    energies = [float(np.real(mc_state.expect(H_evol).item()))]
+    init_obs = tdvp.measure({"density": measure_densities_mc, "E": H_evol})
+    assert init_obs is not None
+    endpoint_times = [0.0]
+    endpoint_densities = [init_obs["density"]]
+    endpoint_energies = [float(np.real(init_obs["E"]))]
+    stage_avg_intervals = []
+    stage_avg_densities = []
     proj_res = [0.0]
     step_seconds = []
     t0_mc = perf_counter()
-    for step_idx in range(n_steps):
-        want_obs = (step_idx + 1) % max(1, n_steps // 10) == 0 or step_idx == n_steps - 1
-        rec = tdvp.step(observe={"density": measure_densities_mc} if want_obs else None)
-        step_seconds.append(rec.seconds)
-        if want_obs and rec.observables is not None:
-            times.append(rec.time)
-            endpoint_densities.append(rec.observables["density"])
-            assert rec.stage_average_observables is not None
-            stage_avg_densities.append(rec.stage_average_observables["density"])
-            energies.append(rec.energy)
-            proj_res.append(rec.projection_residual)
+    # tdvp.run clips the final step to hit args.t_end exactly even for non-integer t_end / dt.
+    history = tdvp.run(
+        t_end=args.t_end,
+        times=endpoint_target_times[1:],
+        observe={"density": measure_densities_mc, "E": H_evol},
+    )
     mc_seconds = perf_counter() - t0_mc
+    for rec in history:
+        step_seconds.append(rec.seconds)
+        if rec.stage_average_observables is not None:
+            stage_avg_intervals.append([rec.time - rec.dt, rec.time])
+            stage_avg_densities.append(rec.stage_average_observables["density"])
+        if rec.observables is not None:
+            endpoint_times.append(rec.time)
+            endpoint_densities.append(rec.observables["density"])
+            endpoint_energies.append(float(np.real(rec.observables["E"])))
+            proj_res.append(float(rec.projection_residual or 0.0))
+    n_steps = len(history)
 
     # Verify frozen parameters remained bit-for-bit identical
     frozen_intact = all(
@@ -264,11 +301,20 @@ def main():
     assert frozen_intact, "frozen backbone parameters were modified during propagation!"
 
     endpoint_arr = np.stack(endpoint_densities, axis=0)
-    stage_avg_arr = np.stack(stage_avg_densities, axis=0)
+    endpoint_times_arr = np.asarray(endpoint_times, dtype=np.float64)
+    stage_avg_intervals_arr = np.asarray(stage_avg_intervals, dtype=np.float64)
+    stage_avg_midpoints_arr = (
+        0.5 * (stage_avg_intervals_arr[:, 0] + stage_avg_intervals_arr[:, 1])
+        if len(stage_avg_intervals_arr)
+        else np.empty(0, dtype=np.float64)
+    )
+    stage_avg_arr = (
+        np.stack(stage_avg_densities, axis=0)
+        if stage_avg_densities
+        else np.empty((0, endpoint_arr.shape[1]), dtype=np.float64)
+    )
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    param_vec = torch.cat(
-        [p.detach().cpu().reshape(-1) for p in model.parameters() if p.requires_grad]
-    ).numpy()
+    is_short = args.t_end < 10.0 - 1e-9
     manifest = {
         "benchmark": "B-LAQX",
         "source_repo": "bytedance/laqx",
@@ -276,13 +322,16 @@ def main():
         "source_files": ["docs/examples/tvmc.md", "docs/examples/tvmc/hof_8x6_obc.sh"],
         "retrieved_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "evidence_levels": {
-            "mc": "short_prefix" if args.t_end < 10.0 else "adapted_protocol",
+            "mc": "short_prefix" if is_short else "adapted_protocol",
+        },
+        "evidence_tags": {
+            "mc": ["short_prefix", "adapted_protocol"] if is_short else ["adapted_protocol"],
         },
         "adaptations": [
             "Ansatz adaptation: FP64 NNBF backbone (frozen) + trainable complex output head (34 active params) vs LaQX's ACE/ace_peft.",
             "Precision adaptation: strict FP64/complex128 vs LaQX's use_x64 + tf32.",
-            f"Time horizon and batch adaptation: T={args.t_end} ({n_steps} RK4 steps), n_samples={args.n_samples} vs LaQX's T=10 (5000 steps), batch=40960.",
-            "Observable labeling: endpoint densities recorded at committed RK4 endpoints (distinct from LaQX's (1,2,2,1)/6 stage-averaged densities).",
+            f"Time horizon and batch adaptation: T={args.t_end} ({n_steps} RK4 steps, exact endpoint alignment), n_samples={args.n_samples} vs LaQX's T=10 (5000 steps), batch=40960.",
+            "Observable time definitions separated: endpoint_densities at endpoint_times [0..t_end]; stage_average_densities are RK4 (1,2,2,1)/6 stage averages over each committed interval stage_average_intervals [t_k, t_{k+1}].",
         ],
         "hamiltonian": {
             "convention": "spinless fermions, site = 6*x + y, t=1, alpha=1/4 y-hop Peierls exp(2 pi i alpha x), V=2, OBC",
@@ -291,14 +340,21 @@ def main():
             "edges_sha256": sha256(json.dumps(edges).encode()).hexdigest(),
             "prep_hv": -4.0,
             "evol_hv": 0.0,
-            "observable": "per-site density <n_i> (endpoint)",
+            "observable": "per-site density <n_i>",
+            "observable_time_definitions": {
+                "endpoint_densities": "evaluated at committed RK4 endpoints (endpoint_times)",
+                "stage_average_densities": "RK4 (1,2,2,1)/6 weighted stage average over each step interval (stage_average_intervals / stage_average_midpoints)",
+            },
         },
         "initial_state": {
             "prep": f"{args.prep_steps} MinSR VMC steps on hv=-4 pinning (samples={args.prep_samples})",
             "prep_energies_first_last": [prep_energies[0], prep_energies[-1]]
             if prep_energies
             else [],
-            "active_params_sha256": sha256(np.ascontiguousarray(param_vec).tobytes()).hexdigest(),
+            "all_param_names": init_all_param_names,
+            "active_param_names": init_active_param_names,
+            "all_params_sha256": init_all_params_sha256,
+            "active_params_sha256": init_active_params_sha256,
             "normalized_amplitudes_sha256": z0_hash,
             "frozen_backbone_verified_bit_exact": frozen_intact,
         },
@@ -306,6 +362,8 @@ def main():
         "summary": {
             "n_steps": n_steps,
             "t_end": tdvp.time,
+            "requested_t_end": args.t_end,
+            "endpoint_aligned": abs(tdvp.time - args.t_end) <= 1e-12,
             "mc_seconds": mc_seconds,
             "mean_step_seconds": float(np.mean(step_seconds)) if step_seconds else 0.0,
             "rhs_evals": tdvp.total_rhs_evals,
@@ -330,12 +388,18 @@ def main():
     }
     (args.output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     payload = {
-        "times": np.asarray(times),
+        "endpoint_times": endpoint_times_arr,
         "endpoint_densities": endpoint_arr,
+        "endpoint_energies": np.asarray(endpoint_energies, dtype=np.float64),
+        "stage_average_intervals": stage_avg_intervals_arr,
+        "stage_average_midpoints": stage_avg_midpoints_arr,
         "stage_average_densities": stage_avg_arr,
-        "energies": np.asarray(energies),
-        "proj_res": np.asarray(proj_res),
+        "step_proj_res": np.asarray(proj_res, dtype=np.float64),
+        "init_all_params": init_all_params_np,
+        "init_active_params": init_active_params_np,
     }
+    if z0_np is not None:
+        payload["z0"] = z0_np
     if ed_densities is not None:
         payload["ed_densities"] = ed_densities
     np.savez(args.output_dir / "trajectory.npz", **payload)

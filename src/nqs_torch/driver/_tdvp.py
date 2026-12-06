@@ -78,14 +78,24 @@ class _DriverSnapshot:
     step_index: int
     dt: float
     segment_index: int
+    total_rhs_evals: int
+    total_rejected_steps: int
     cpu_rng: torch.Tensor
     cuda_rng: torch.Tensor | None
     sampler_state: Any
     sampler_rng: torch.Tensor | None
     estimator_rng: torch.Tensor | None
     measurement_rng: torch.Tensor
+    measurement_estimator_rng: torch.Tensor
+    measurement_sampler_state: Any
     validation_rng: torch.Tensor
     validation_estimator_rng: torch.Tensor
+    validation_sampler_state: Any
+
+
+def _optional_float(mapping: dict[str, Any], key: str) -> float | None:
+    value = mapping.get(key)
+    return None if value is None else float(value)
 
 
 @dataclass(frozen=True)
@@ -95,11 +105,11 @@ class TDVPStep:
     step: int
     time: float
     dt: float
-    energy: float
-    energy_imag: float
-    variance: float
-    projection_residual: float
-    linear_residual: float
+    energy: float | None
+    energy_imag: float | None
+    variance: float | None
+    projection_residual: float | None
+    linear_residual: float | None
     rhs_evals: int
     rejected_steps: int
     resample_retries: int
@@ -274,7 +284,6 @@ class TDVP:
         """Estimate TDVP live buffers: RK slopes, accepted/trial params, snapshots, and anchor."""
         p_bytes = self.layout.n_parameters * 8
         buf_bytes = sum(b.numel() * b.element_size() for b in self.state.model.buffers())
-        # RK live vectors (accepted + trial + slopes + low-order) + transactional snapshot
         total = (self.integrator.live_parameter_vectors + 1) * p_bytes + buf_bytes
         if isinstance(self.state, MCState) and isinstance(self.sampling, ReweightWithinStep):
             _, rows = self.parallel.partition(self.state.n_samples)
@@ -297,14 +306,19 @@ class TDVP:
             step_index=self.step_index,
             dt=self.dt,
             segment_index=self.segment_index,
+            total_rhs_evals=self.total_rhs_evals,
+            total_rejected_steps=self.total_rejected_steps,
             cpu_rng=torch.get_rng_state(),
             cuda_rng=cuda_rng,
             sampler_state=s_state,
             sampler_rng=s_rng,
             estimator_rng=e_rng,
             measurement_rng=self.measurement_rng.get_state(),
+            measurement_estimator_rng=self.measurement_estimator_rng.get_state(),
+            measurement_sampler_state=_snapshot_sampler_state(self.measurement_sampler_state),
             validation_rng=self.validation_rng.get_state(),
             validation_estimator_rng=self.validation_estimator_rng.get_state(),
+            validation_sampler_state=_snapshot_sampler_state(self.validation_sampler_state),
         )
 
     def _restore(self, snap: _DriverSnapshot) -> None:
@@ -313,6 +327,8 @@ class TDVP:
         self.step_index = snap.step_index
         self.dt = snap.dt
         self.segment_index = snap.segment_index
+        self.total_rhs_evals = snap.total_rhs_evals
+        self.total_rejected_steps = snap.total_rejected_steps
         torch.set_rng_state(snap.cpu_rng)
         if self.device.type == "cuda" and snap.cuda_rng is not None:
             torch.cuda.set_rng_state(snap.cuda_rng, self.device)
@@ -327,8 +343,15 @@ class TDVP:
         else:
             self.state.reset(operator=False)
         self.measurement_rng.set_state(snap.measurement_rng)
+        self.measurement_estimator_rng.set_state(snap.measurement_estimator_rng)
+        self.measurement_sampler_state = _restore_sampler_state(
+            self.measurement_sampler_state, snap.measurement_sampler_state
+        )
         self.validation_rng.set_state(snap.validation_rng)
         self.validation_estimator_rng.set_state(snap.validation_estimator_rng)
+        self.validation_sampler_state = _restore_sampler_state(
+            self.validation_sampler_state, snap.validation_sampler_state
+        )
 
     @torch.no_grad()
     def measure(self, observe: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -339,12 +362,11 @@ class TDVP:
         if isinstance(self.state, FullSumState):
             for name, op in observe.items():
                 if callable(op) and not hasattr(op, "connections"):
-                    results[name] = op(self.state)
+                    results[name] = before_collective(op, self.state)
                 else:
                     results[name] = self.state.expect(op).item()
             return results
 
-        # MCState: draw an independent batch using measurement_rng + measurement_sampler_state
         assert isinstance(self.state, MCState)
         _, n_local = self.parallel.partition(self.state.n_samples)
         samples, new_m_state = self.state.sampler.sample(
@@ -359,13 +381,12 @@ class TDVP:
             if self.estimator is None
             else self.estimator
         )
-        # Temporarily swap estimator_rng so production estimator_rng is strictly untouched
         saved_est_rng = self.state.estimator_rng
         self.state.estimator_rng = self.measurement_estimator_rng
         try:
             for name, op in observe.items():
                 if callable(op) and not hasattr(op, "connections"):
-                    results[name] = op(self.state, samples)
+                    results[name] = before_collective(op, self.state, samples)
                 else:
                     est = self.state.estimate(op, estimator=est_obj, samples=samples)
                     results[name] = est.mean.item()
@@ -400,11 +421,14 @@ class TDVP:
         deriv_est = raw_est.for_derivatives
         tangent = MCTangentMap(self.state, raw_est, deriv_est, chunk_size=self.state.chunk_size)
         delta_e = deriv_est.centered_values
-        target = (-1j * delta_e) if self.propagation == "real" else (-delta_e)
+        sample_target = (-1j * delta_e) if self.propagation == "real" else (-delta_e)
+        target = deriv_est.weights.sqrt() * sample_target
         rhs_val = tangent.adjoint(target)
-        return projection_residual(var_val, velocity, rhs_val, tangent.metric_matvec)
+        res = projection_residual(var_val, velocity, rhs_val, tangent.metric_matvec)
+        tangent.release_caches()
+        return res
 
-    def _sync_outcome(self, code: int, error: Exception | None) -> int:
+    def _sync_outcome(self, code: int) -> int:
         """Synchronize integer status across ranks so all ranks take identical branches."""
         if self.parallel.group is None:
             return code
@@ -418,6 +442,7 @@ class TDVP:
         max_time: float | None = None,
         observe: dict[str, Any] | None = None,
         diagnostics: bool = True,
+        _observe_only_if_time: float | None = None,
     ) -> TDVPStep:
         """Perform one transactional accepted TDVP / tVMC step."""
         self.layout.verify(self.state.model)
@@ -426,7 +451,11 @@ class TDVP:
             self.state.model.eval()
         try:
             return self._step_body(
-                dt=dt, max_time=max_time, observe=observe, diagnostics=diagnostics
+                dt=dt,
+                max_time=max_time,
+                observe=observe,
+                diagnostics=diagnostics,
+                observe_only_if_time=_observe_only_if_time,
             )
         finally:
             if self.eval_mode and prev_training:
@@ -439,13 +468,13 @@ class TDVP:
         max_time: float | None,
         observe: dict[str, Any] | None,
         diagnostics: bool,
+        observe_only_if_time: float | None,
     ) -> TDVPStep:
         if diagnostics and self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
             torch.cuda.reset_peak_memory_stats(self.device)
         t_wall_start = perf_counter()
 
-        # Respect quench breakpoints and optional max_time ceiling
         seg_idx = self.operator_schedule.segment_for_time(self.time, side="right")
         self.segment_index = seg_idx
         ceiling = max_time
@@ -458,7 +487,6 @@ class TDVP:
         if not isfinite(base_dt) or base_dt <= 0.0:
             raise ValueError("step dt must be finite and positive")
 
-        # Plan MC memory with explicit TDVP live reservation
         if isinstance(self.state, MCState) and self.state.memory is not None:
             H_plan = self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
             extra_bytes = self._extra_memory_bytes(H_plan)
@@ -484,9 +512,9 @@ class TDVP:
                 step_dt = ceiling - self.time
                 clipped = True
             if step_dt <= 0.0:
+                self._restore(snap)
                 raise ValueError(f"nonpositive step size {step_dt} at t={self.time}")
 
-            # Temporarily switch to ResampleEachStage on whole-step low-ESS retry
             orig_policy = getattr(self.rhs, "sampling_policy", None)
             if force_resample_retry and hasattr(self.rhs, "sampling_policy"):
                 self.rhs.sampling_policy = ResampleEachStage()
@@ -518,7 +546,7 @@ class TDVP:
                 if force_resample_retry and hasattr(self.rhs, "sampling_policy"):
                     self.rhs.sampling_policy = orig_policy
 
-            global_code = self._sync_outcome(outcome_code, error)
+            global_code = self._sync_outcome(outcome_code)
 
             if global_code != 0:
                 self._restore(snap)
@@ -530,6 +558,7 @@ class TDVP:
                 ):
                     resample_retries += 1
                     force_resample_retry = True
+                    stage_timings.clear()
                     continue
                 if error is not None:
                     raise error
@@ -538,16 +567,14 @@ class TDVP:
             assert attempt is not None
             rhs_evals_step += attempt.rhs_evals
 
-            # Coordinate adaptive acceptance across ranks (all ranks agree on error_ratio)
             acc_flag = 0 if attempt.accepted else 1
-            global_rej = self._sync_outcome(acc_flag, None)
+            global_rej = self._sync_outcome(acc_flag)
             if global_rej == 0:
                 break
 
-            # Rejected adaptive step: rollback and shrink dt
+            # Rejected adaptive step: rollback to clean accepted state and shrink dt
             self._restore(snap)
             rejections += 1
-            self.total_rejected_steps += 1
             if rejections > self.integrator.max_rejections:
                 raise StepRejectedError(
                     f"adaptive integrator exceeded max_rejections={self.integrator.max_rejections} "
@@ -561,30 +588,151 @@ class TDVP:
                 )
             trial_dt = attempt.dt_next
 
-        # Optional shadow validation at pre-step accepted theta_n (where stage 0 velocity lives)
-        shadow_res = None
-        if self.shadow_validation and isinstance(self.state, MCState):
-            t_sh = perf_counter()
-            self.layout.bind(theta_n)
-            H_pre = self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
-            shadow_res = self._compute_shadow_residual(H_pre, attempt.stage_results[0].velocity)
-            stage_timings["validation"] = stage_timings.get("validation", 0.0) + (
-                perf_counter() - t_sh
-            )
+        # Commit phase: shadow validation, endpoint binding, segment transition, endpoint
+        # measurement, diagnostics sync, and TDVPStep construction ALL stay inside the
+        # transactional rollback boundary so any failure restores snap identically on all ranks.
+        post_error: Exception | None = None
+        post_code = 0
+        record: TDVPStep | None = None
+        try:
+            with coordination_scope(self.parallel, self.device):
+                shadow_res = None
+                if (
+                    self.shadow_validation
+                    and isinstance(self.state, MCState)
+                    and attempt.stage0_velocity is not None
+                ):
+                    t_sh = perf_counter()
+                    self.layout.bind(theta_n)
+                    H_pre = before_collective(
+                        self.operator_schedule.operator_at, self.time, segment_index=seg_idx
+                    )
+                    shadow_res = self._compute_shadow_residual(H_pre, attempt.stage0_velocity)
+                    stage_timings["validation"] = stage_timings.get("validation", 0.0) + (
+                        perf_counter() - t_sh
+                    )
 
-        # Commit accepted endpoint parameters
-        self.layout.bind(attempt.theta_next)
-        if isinstance(self.state, MCState):
-            self.state.reset(chains=False)
-        else:
-            self.state.reset(operator=False)
+                # Bind candidate endpoint parameters & flush caches before endpoint measurement
+                self.layout.bind(attempt.theta_next)
+                if isinstance(self.state, MCState):
+                    self.state.reset(chains=False)
+                else:
+                    self.state.reset(operator=False)
 
-        new_time = ceiling if (clipped and ceiling is not None) else (self.time + attempt.dt_used)
-        self.time = float(new_time)
-        self.step_index += 1
+                new_time = (
+                    ceiling if (clipped and ceiling is not None) else (self.time + attempt.dt_used)
+                )
+                new_seg = self.operator_schedule.segment_for_time(float(new_time), side="right")
+                if new_seg != seg_idx:
+                    if isinstance(self.state, FullSumState):
+                        self.state.reset(operator=True)
+                    else:
+                        self.state.reset(chains=False)
+
+                do_observe = observe is not None and (
+                    observe_only_if_time is None
+                    or abs(float(new_time) - observe_only_if_time) <= 1e-11
+                )
+                t_meas = perf_counter()
+                observables = self.measure(observe) if do_observe else None
+                if do_observe and observe:
+                    stage_timings["measurement"] = stage_timings.get("measurement", 0.0) + (
+                        perf_counter() - t_meas
+                    )
+
+                if diagnostics and self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                seconds = perf_counter() - t_wall_start
+
+                peak_cpu = peak_gpu = reserved_gpu = None
+                if diagnostics:
+                    if stage_timings:
+                        keys = list(stage_timings.keys())
+                        vals = torch.tensor(
+                            [stage_timings[k] for k in keys] + [seconds],
+                            device=self.device,
+                            dtype=torch.float64,
+                        )
+                        synced = self.parallel.max_(vals).tolist()
+                        stage_timings = dict(zip(keys, synced[:-1], strict=True))
+                        seconds = float(synced[-1])
+                    else:
+                        seconds = float(
+                            self.parallel.max_(
+                                torch.tensor(seconds, device=self.device, dtype=torch.float64)
+                            ).item()
+                        )
+                    peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
+                    if self.device.type == "cuda":
+                        peak_gpu = torch.cuda.max_memory_allocated(self.device)
+                        reserved_gpu = torch.cuda.max_memory_reserved(self.device)
+                    peaks = torch.tensor(
+                        [peak_cpu, peak_gpu or 0, reserved_gpu or 0],
+                        device=self.device,
+                        dtype=torch.int64,
+                    )
+                    peak_cpu, g_alloc, g_res = self.parallel.max_(peaks).tolist()
+                    peak_gpu = g_alloc if self.device.type == "cuda" else None
+                    reserved_gpu = g_res if self.device.type == "cuda" else None
+
+                d0 = attempt.stage_diagnostics[0] if attempt.stage_diagnostics else {}
+                ess_vals = [
+                    d["ess_fraction"]
+                    for d in attempt.stage_diagnostics
+                    if "ess_fraction" in d and d["ess_fraction"] is not None
+                ]
+                max_w_vals = [
+                    d["max_weight"]
+                    for d in attempt.stage_diagnostics
+                    if "max_weight" in d and d["max_weight"] is not None
+                ]
+                record = TDVPStep(
+                    step=self.step_index + 1,
+                    time=float(new_time),
+                    dt=attempt.dt_used,
+                    energy=_optional_float(d0, "energy"),
+                    energy_imag=_optional_float(d0, "energy_imag"),
+                    variance=_optional_float(d0, "variance"),
+                    projection_residual=_optional_float(d0, "projection_residual"),
+                    linear_residual=_optional_float(d0, "linear_residual"),
+                    rhs_evals=rhs_evals_step,
+                    rejected_steps=rejections,
+                    resample_retries=resample_retries,
+                    seconds=seconds,
+                    effective_rank=d0.get("effective_rank"),
+                    condition_number=d0.get("condition_number"),
+                    solver_iterations=d0.get("solver_iterations"),
+                    min_ess_fraction=min(ess_vals) if ess_vals else None,
+                    max_weight=max(max_w_vals) if max_w_vals else None,
+                    error_ratio=attempt.error_ratio,
+                    observables=observables,
+                    observable_kind="endpoint",
+                    stage_average_observables=attempt.stage_average_observables,
+                    shadow_residual=shadow_res,
+                    stage_seconds=stage_timings if diagnostics else None,
+                    peak_cpu_bytes=peak_cpu,
+                    peak_gpu_bytes=peak_gpu,
+                    peak_gpu_reserved_bytes=reserved_gpu,
+                    segment_index=new_seg,
+                    active_parameters=self.layout.n_parameters,
+                )
+        except Exception as exc:
+            post_error = exc
+            post_code = 1
+
+        if self._sync_outcome(post_code) != 0:
+            self._restore(snap)
+            if post_error is not None:
+                raise post_error
+            raise RuntimeError("TDVP commit/measurement phase failed on another rank")
+
+        assert record is not None
+        # Final atomic commit of scalar driver state only after everything succeeded on all ranks
+        self.time = record.time
+        self.step_index = record.step
+        self.segment_index = record.segment_index
         self.total_rhs_evals += rhs_evals_step
-
-        # Update controller dt without shrinking due to a clipped stop/breakpoint
+        self.total_rejected_steps += rejections
         if self.integrator.adaptive:
             if not clipped:
                 self.dt = float(attempt.dt_next)
@@ -592,101 +740,7 @@ class TDVP:
                 self.dt = float(min(self.integrator.max_dt, max(trial_dt, attempt.dt_next)))
         elif dt is None:
             self.dt = float(self.integrator.dt)
-
-        # Handle quench segment transition cleanly after commit
-        new_seg = self.operator_schedule.segment_for_time(self.time, side="right")
-        if new_seg != seg_idx:
-            self.segment_index = new_seg
-            if isinstance(self.state, FullSumState):
-                self.state.reset(operator=True)
-            else:
-                self.state.reset(chains=False)
-
-        # Evaluate endpoint observables on committed theta_{n+1}
-        t_meas = perf_counter()
-        observables = self.measure(observe)
-        if observe:
-            stage_timings["measurement"] = stage_timings.get("measurement", 0.0) + (
-                perf_counter() - t_meas
-            )
-
-        if diagnostics and self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
-        seconds = perf_counter() - t_wall_start
-
-        peak_cpu = peak_gpu = reserved_gpu = None
-        if diagnostics:
-            if stage_timings:
-                keys = list(stage_timings.keys())
-                vals = torch.tensor(
-                    [stage_timings[k] for k in keys] + [seconds],
-                    device=self.device,
-                    dtype=torch.float64,
-                )
-                synced = self.parallel.max_(vals).tolist()
-                stage_timings = dict(zip(keys, synced[:-1], strict=True))
-                seconds = float(synced[-1])
-            else:
-                seconds = float(
-                    self.parallel.max_(
-                        torch.tensor(seconds, device=self.device, dtype=torch.float64)
-                    ).item()
-                )
-            peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
-            if self.device.type == "cuda":
-                peak_gpu = torch.cuda.max_memory_allocated(self.device)
-                reserved_gpu = torch.cuda.max_memory_reserved(self.device)
-            peaks = torch.tensor(
-                [peak_cpu, peak_gpu or 0, reserved_gpu or 0],
-                device=self.device,
-                dtype=torch.int64,
-            )
-            peak_cpu, g_alloc, g_res = self.parallel.max_(peaks).tolist()
-            peak_gpu = g_alloc if self.device.type == "cuda" else None
-            reserved_gpu = g_res if self.device.type == "cuda" else None
-
-        # Summarize stage diagnostics (stage 0 is the accepted pre-step tangent; min ESS across all stages)
-        d0 = attempt.stage_results[0].diagnostics
-        ess_vals = [
-            r.diagnostics["ess_fraction"]
-            for r in attempt.stage_results
-            if "ess_fraction" in r.diagnostics
-        ]
-        max_w_vals = [
-            r.diagnostics["max_weight"]
-            for r in attempt.stage_results
-            if "max_weight" in r.diagnostics
-        ]
-        return TDVPStep(
-            step=self.step_index,
-            time=self.time,
-            dt=attempt.dt_used,
-            energy=float(d0["energy"]),
-            energy_imag=float(d0.get("energy_imag", 0.0)),
-            variance=float(d0["variance"]),
-            projection_residual=float(d0["projection_residual"]),
-            linear_residual=float(d0["linear_residual"]),
-            rhs_evals=rhs_evals_step,
-            rejected_steps=rejections,
-            resample_retries=resample_retries,
-            seconds=seconds,
-            effective_rank=d0.get("effective_rank"),
-            condition_number=d0.get("condition_number"),
-            solver_iterations=d0.get("solver_iterations"),
-            min_ess_fraction=min(ess_vals) if ess_vals else None,
-            max_weight=max(max_w_vals) if max_w_vals else None,
-            error_ratio=attempt.error_ratio,
-            observables=observables,
-            observable_kind="endpoint",
-            stage_average_observables=attempt.stage_average_observables,
-            shadow_residual=shadow_res,
-            stage_seconds=stage_timings if diagnostics else None,
-            peak_cpu_bytes=peak_cpu,
-            peak_gpu_bytes=peak_gpu,
-            peak_gpu_reserved_bytes=reserved_gpu,
-            segment_index=self.segment_index,
-            active_parameters=self.layout.n_parameters,
-        )
+        return record
 
     def run(
         self,
@@ -728,7 +782,6 @@ class TDVP:
         if abs(t_end - self.time) <= 1e-12:
             return history
 
-        # Build sorted list of explicit output/stop times in (self.time, t_end]
         stop_list: list[float] = []
         if times is not None:
             for t_req in times:
@@ -737,7 +790,6 @@ class TDVP:
                     stop_list.append(min(tf, t_end))
         stop_list.append(t_end)
         stops = sorted(set(round(v, 14) for v in stop_list))
-        # Map back to exact float values
         stop_queue = []
         for s in stops:
             if not stop_queue or s - stop_queue[-1] > 1e-12:
@@ -749,14 +801,14 @@ class TDVP:
                 stop_idx += 1
             next_stop = stop_queue[stop_idx] if stop_idx < len(stop_queue) else t_end
             if times is not None:
-                rec = self.step(max_time=next_stop, observe=None, diagnostics=True)
+                # Measurement happens inside step()'s transactional boundary only if next_stop is reached
+                rec = self.step(
+                    max_time=next_stop,
+                    observe=observe,
+                    diagnostics=True,
+                    _observe_only_if_time=next_stop,
+                )
                 reached = abs(rec.time - next_stop) <= 1e-11
-                if reached and observe:
-                    t_m = perf_counter()
-                    obs_val = self.measure(observe)
-                    st = dict(rec.stage_seconds) if rec.stage_seconds is not None else {}
-                    st["measurement"] = st.get("measurement", 0.0) + (perf_counter() - t_m)
-                    rec = TDVPStep(**{**rec.__dict__, "observables": obs_val, "stage_seconds": st})
                 history.append(rec)
                 if callback is not None and reached:
                     callback(rec)

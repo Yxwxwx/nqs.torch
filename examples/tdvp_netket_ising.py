@@ -228,6 +228,12 @@ def main():
     ed_X = np.array([np.vdot(psi, X_csr @ psi).real for psi in ed_states])
     ed_E = float(np.vdot(z0_np, H_evol_csr @ z0_np).real)
 
+    # Snapshot canonical initial parameters BEFORE any evolution
+    init_param_names = [name for name, _ in model_init.named_parameters()]
+    init_params_np = torch.cat(
+        [p.detach().cpu().reshape(-1) for p in model_init.parameters()]
+    ).numpy()
+
     # 3) FullSum TDVP with adaptive RK23 (dt=0.01, atol=rtol=1e-3, QGT norm, shift=1e-4)
     model_fs = deepcopy(model_init)
     fs_state = FullSumState(H_evol.space, model_fs)
@@ -242,14 +248,13 @@ def main():
     fs_E = [fs_state.expect(H_evol).real.item()]
     fs_proj = [0.0]
     t0_fs = perf_counter()
-    fs_hist = fs_drv.run(t_end=args.t_end, times=times[1:], observe={"X_total": X_tot})
+    fs_hist = fs_drv.run(t_end=args.t_end, times=times[1:], observe={"X_total": X_tot, "E": H_evol})
     fs_seconds = perf_counter() - t0_fs
-    # Extract values at requested times (exact matches)
     for rec in fs_hist:
         if rec.observables is not None:
             fs_X.append(float(np.real(rec.observables["X_total"])))
-            fs_E.append(rec.energy)
-            fs_proj.append(rec.projection_residual)
+            fs_E.append(float(np.real(rec.observables["E"])))
+            fs_proj.append(float(rec.projection_residual or 0.0))
     _, z_fs_end, _, _ = fs_state.normalized_state()
     fs_end_fidelity = float(abs(np.vdot(ed_states[-1], z_fs_end.detach().cpu().numpy())) ** 2)
     fs_X_arr = np.asarray(fs_X)
@@ -268,17 +273,19 @@ def main():
         integrator=integrators.RK4(dt=args.mc_dt),
         sampling=sampling.ResampleEachStage(),
     )
-    mc_X = [float(np.real(mc_drv.measure({"X_total": X_tot})["X_total"]))]
-    mc_E = [float(mc_state.expect(H_evol).real.item())]
+    mc_init_obs = mc_drv.measure({"X_total": X_tot, "E": H_evol})
+    assert mc_init_obs is not None
+    mc_X = [float(np.real(mc_init_obs["X_total"]))]
+    mc_E = [float(np.real(mc_init_obs["E"]))]
     mc_proj = [0.0]
     t0_mc = perf_counter()
-    mc_hist = mc_drv.run(t_end=args.t_end, times=times[1:], observe={"X_total": X_tot})
+    mc_hist = mc_drv.run(t_end=args.t_end, times=times[1:], observe={"X_total": X_tot, "E": H_evol})
     mc_seconds = perf_counter() - t0_mc
     for rec in mc_hist:
         if rec.observables is not None:
             mc_X.append(float(np.real(rec.observables["X_total"])))
-            mc_E.append(rec.energy)
-            mc_proj.append(rec.projection_residual)
+            mc_E.append(float(np.real(rec.observables["E"])))
+            mc_proj.append(float(rec.projection_residual or 0.0))
     mc_X_arr = np.asarray(mc_X)
     fs_eval_mc = FullSumState(H_evol.space, model_mc)
     _, z_mc_end, _, _ = fs_eval_mc.normalized_state()
@@ -287,7 +294,9 @@ def main():
     precession = run_two_spin_precession()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    param_vec = torch.cat([p.detach().cpu().reshape(-1) for p in model_init.parameters()]).numpy()
+    is_short = args.t_end < 1.0 - 1e-9
+    tags = ["short_prefix", "adapted_protocol"] if is_short else ["adapted_protocol"]
+    primary_level = "short_prefix" if is_short else "adapted_protocol"
     manifest = {
         "benchmark": "B-NK",
         "source_repo": "netket/netket",
@@ -295,12 +304,18 @@ def main():
         "source_files": ["Examples/Dynamics/ising1d.py", "test/dynamics/test_driver.py"],
         "retrieved_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "evidence_levels": {
-            "full_sum": "manual_protocol",
-            "mc": "adapted_protocol",
-            "two_spin_precession": "algorithm_parity",
+            "full_sum": primary_level,
+            "mc": primary_level,
+            "two_spin_precession": "adapted_protocol",
+        },
+        "evidence_tags": {
+            "full_sum": tags,
+            "mc": tags,
+            "two_spin_precession": ["adapted_protocol"],
         },
         "adaptations": [
             "Holomorphic complex RBM represented with paired real/imag FP64 parameters (mathematically equivalent to complex holomorphic TDVP).",
+            "FullSum RK23 is a deterministic backend adaptation of NetKet's MC ising1d.py script.",
             "MC tVMC uses fixed-step RK4 (dt=0.01) instead of noisy adaptive MC RK23 (rejected by Phase 1 contract).",
             "Initial state follows the actual 3-step SGD (lr=0.01, no SR) executed in ising1d.py, not the 300-step comment.",
         ],
@@ -311,7 +326,8 @@ def main():
             "edges_sha256": sha256(json.dumps(edges).encode()).hexdigest(),
             "prep_h": 1.0,
             "evol_h": 0.5,
-            "observable": "total sum_i sigma_x_i (endpoint)",
+            "observable": "total sum_i sigma_x_i and energy H (endpoint at times)",
+            "observable_time_definition": "endpoint",
         },
         "initial_state": {
             "prep": "3 steps SGD lr=0.01, no SR, 1024 samples, 16 chains, discard=16",
@@ -319,7 +335,8 @@ def main():
             "exact_prep_energy": e_prep_exact,
             "exact_h1_ground_energy": e_gs,
             "prep_fidelity_to_h1_gs": prep_fidelity,
-            "canonical_params_sha256": tensor_sha256(param_vec),
+            "canonical_param_names": init_param_names,
+            "canonical_params_sha256": tensor_sha256(init_params_np),
             "normalized_amplitudes_sha256": tensor_sha256(z0_np),
             "basis_order": "Space.index lexicographic (0=up, 1=down)",
         },
@@ -353,10 +370,11 @@ def main():
         ed_X=ed_X,
         full_sum_X=fs_X_arr,
         full_sum_E=np.asarray(fs_E),
-        full_sum_proj=np.asarray(fs_proj),
+        full_sum_step_proj=np.asarray(fs_proj),
         mc_X=mc_X_arr,
         mc_E=np.asarray(mc_E),
-        mc_proj=np.asarray(mc_proj),
+        mc_step_proj=np.asarray(mc_proj),
+        init_params=init_params_np,
         z0=z0_np,
     )
     print(json.dumps(manifest["summary"], indent=2))

@@ -50,6 +50,19 @@ class QGT:
             self.design = centered
             self.complex = False
 
+    @classmethod
+    def from_design(cls, design, *, parallel=SampleParallel(), complex_rows=True):
+        """Wrap an already-centered realified design matrix [R, P] for shared dual/dense solves."""
+        if design.ndim != 2 or design.dtype != torch.float64:
+            raise ValueError("QGT.from_design expects a 2D FP64 realified design matrix [R, P]")
+        obj = cls.__new__(cls)
+        obj.parallel = parallel
+        obj.weights = None
+        obj.n_parameters = design.shape[1]
+        obj.design = design
+        obj.complex = bool(complex_rows)
+        return obj
+
     def diagonal(self):
         """Return the global diagonal diag(G) without materializing P-by-P."""
         return self.parallel.sum_(self.design.square().sum(0))
@@ -152,13 +165,26 @@ class QGT:
             return_spectrum=return_spectrum,
         )
 
-    def realify(self, target):
-        """Realify a complex or real sample target weighted by sqrt(W), with no factor of 2."""
-        residual = self.weights.sqrt() * target
+    def realify_euclidean(self, residual):
+        """Realify a target already in the Euclidean residual space (no extra sqrt(W))."""
         if self.complex:
             imaginary = residual.imag if residual.is_complex() else torch.zeros_like(residual)
             return torch.cat((residual.real, imaginary))
         return residual.real
+
+    def realify(self, target):
+        """Realify a complex or real sample target weighted by sqrt(W), with no factor of 2."""
+        if self.weights is None:
+            raise ValueError(
+                "realify(sample_target) requires sample weights; use realify_euclidean"
+            )
+        residual = self.weights.sqrt() * target
+        return self.realify_euclidean(residual)
+
+    def rhs_euclidean(self, residual):
+        """Return Xᵀ q for a target already in the Euclidean residual space."""
+        epsilon = self.realify_euclidean(residual)
+        return self.parallel.sum_(self.design.T @ epsilon)
 
     def rhs(self, target):
         """Return Re(Dᴴ W target) for a frozen sample target, with no factor of 2."""

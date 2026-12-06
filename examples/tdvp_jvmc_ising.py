@@ -122,8 +122,12 @@ def main():
     H, Mx, edges = build_jvmc_ising(6)
     times = np.linspace(0.0, args.t_end, args.n_times)
 
-    # Random initialization (no pretraining, no quench)
+    # Random initialization (no pretraining, no quench) — snapshot canonical params BEFORE evolution
     model_init = CpxRBM(6, 10, seed=args.seed, device=device)
+    init_param_names = [name for name, _ in model_init.named_parameters()]
+    init_params_np = torch.cat(
+        [p.detach().cpu().reshape(-1) for p in model_init.parameters()]
+    ).numpy()
     fs_init = FullSumState(H.space, model_init)
     _, z0_t, _, _ = fs_init.normalized_state()
     z0_np = z0_t.detach().cpu().numpy()
@@ -185,23 +189,27 @@ def main():
         integrator=integrators.RK4(dt=args.mc_dt),
         sampling=sampling.ResampleEachStage(),
     )
-    mc_Mx = [float(np.real(mc_drv.measure({"Mx": Mx})["Mx"]))]
-    mc_E = [float(mc_state.expect(H).real.item())]
+    mc_init_obs = mc_drv.measure({"Mx": Mx, "E": H})
+    assert mc_init_obs is not None
+    mc_Mx = [float(np.real(mc_init_obs["Mx"]))]
+    mc_E = [float(np.real(mc_init_obs["E"]))]
     mc_proj = [0.0]
     t0_mc = perf_counter()
-    mc_hist = mc_drv.run(t_end=args.t_end, times=times[1:], observe={"Mx": Mx})
+    mc_hist = mc_drv.run(t_end=args.t_end, times=times[1:], observe={"Mx": Mx, "E": H})
     mc_seconds = perf_counter() - t0_mc
     for rec in mc_hist:
         if rec.observables is not None:
             mc_Mx.append(float(np.real(rec.observables["Mx"])))
-            mc_E.append(rec.energy)
-            mc_proj.append(rec.projection_residual)
+            mc_E.append(float(np.real(rec.observables["E"])))
+            mc_proj.append(float(rec.projection_residual or 0.0))
     _, z_mc_end, _, _ = FullSumState(H.space, model_mc).normalized_state()
     mc_end_fid = float(abs(np.vdot(ed_states[-1], z_mc_end.detach().cpu().numpy())) ** 2)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    param_vec = torch.cat([p.detach().cpu().reshape(-1) for p in model_init.parameters()]).numpy()
     fs_Mx_arr, mc_Mx_arr = np.asarray(fs_Mx), np.asarray(mc_Mx)
+    is_short = args.t_end < 2.0 - 1e-9
+    primary_level = "short_prefix" if is_short else "adapted_protocol"
+    tags = ["short_prefix", "adapted_protocol"] if is_short else ["adapted_protocol"]
     manifest = {
         "benchmark": "B-JVMC",
         "source_repo": "CoQuS/jvmc",
@@ -209,11 +217,15 @@ def main():
         "source_files": ["examples/unitary_time_evolution.ipynb"],
         "retrieved_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "evidence_levels": {
-            "full_sum": "manual_protocol",
-            "mc": "adapted_protocol",
+            "full_sum": primary_level,
+            "mc": primary_level,
+        },
+        "evidence_tags": {
+            "full_sum": tags,
+            "mc": tags,
         },
         "adaptations": [
-            "Same CpxRBM architecture (hidden=10, bias=True) expressed in paired Re/Im FP64 parameters; initial parameters exported by hash rather than assuming cross-framework RNG seed identity.",
+            "Same CpxRBM architecture (hidden=10, bias=True) expressed in paired Re/Im FP64 parameters; initial parameters saved and hashed rather than assuming cross-framework RNG seed identity.",
             "MC tVMC extension uses fixed RK4 (dt=0.01) with ExactSampler and diag_shift=1e-4, hard_cutoff=1e-4.",
         ],
         "hamiltonian": {
@@ -221,12 +233,14 @@ def main():
             "n_sites": 6,
             "boundary": "1D PBC",
             "edges_sha256": sha256(json.dumps(edges).encode()).hexdigest(),
-            "observable": "average Mx = (1/L) sum_i sigma_x_i (endpoint)",
+            "observable": "average Mx = (1/L) sum_i sigma_x_i and energy H (endpoint at times)",
+            "observable_time_definition": "endpoint",
         },
         "initial_state": {
             "prep": "random initialization (no pretraining, no quench)",
             "seed": args.seed,
-            "canonical_params_sha256": tensor_sha256(param_vec),
+            "canonical_param_names": init_param_names,
+            "canonical_params_sha256": tensor_sha256(init_params_np),
             "normalized_amplitudes_sha256": tensor_sha256(z0_np),
             "basis_order": "Space.index lexicographic (0=up, 1=down)",
         },
@@ -263,11 +277,12 @@ def main():
         full_sum_Mx=fs_Mx_arr,
         full_sum_E=np.asarray(fs_E),
         full_sum_Var=np.asarray(fs_Var),
-        full_sum_proj=np.asarray(fs_proj),
+        full_sum_step_proj=np.asarray(fs_proj),
         full_sum_fidelity=np.asarray(fs_fid),
         mc_Mx=mc_Mx_arr,
         mc_E=np.asarray(mc_E),
-        mc_proj=np.asarray(mc_proj),
+        mc_step_proj=np.asarray(mc_proj),
+        init_params=init_params_np,
         z0=z0_np,
     )
     print(json.dumps(manifest["summary"], indent=2))

@@ -82,7 +82,8 @@ Phase 1 enforces mathematical and statistical contracts upfront and rejects unsu
 | `MCState` + fixed `Euler` / `Heun` / `RK4` | Supported | Exact local-energy estimator (`method="exact"`, `threshold=0.0`) |
 | `MCState` + `adaptive=True` | Rejected | Ordinary embedded RK differences are corrupted by fresh-stage sampling noise |
 | `solvers.Spectral` ($\lambda \ge 0$, $\rho \ge 0$, hard & 6th-order smooth cutoffs) | Supported | Rank-aware `eigh`; supports `cutoff_mode="eigenvalue"` or `"singular_value"` |
-| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | Supported | Requires strictly positive regularization; `MinSR` uses exact whitened Woodbury dual solve for general positive diagonal $R$ and reuses factored/sharded Gram paths for scalar ridge |
+| `solvers.SVD` ($\lambda \ge 0$, $\rho \ge 0$, hard & 6th-order smooth cutoffs) | Supported | Budget-bounded direct tangent SVD / least-squares reference without forming $X^T X$ (does not square $\kappa(X)$) |
+| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | Supported | Requires strictly positive regularization; `MinSR` enforces `gram_storage` (`replicated`/`sharded`/`auto`), `solver` (`cholesky`/`cg`/`auto`), `tolerance`, and exact whitened Woodbury dual solve on both `MCState` and `FullSumState` |
 | Real-force SNR (`Spectral(snr_tol > 0)`) | Supported (MC + dense + fresh equal-weight Born draws) | Uses `Im(D* δE)` (real) / `-Re(D* δE)` (imag), true global $N = \sum c_u$ for IID counts, and ordered chain/time block-means for MCMC |
 | SNR + `FullSumState`, `ReweightWithinStep`, `MinSR`/`MatrixFree`, tempered/weighted batches, or MCMC without `chain_ids`/`time_ids` | Rejected | No silent dense fallback or invalid IID variance formula |
 | `sampling.ReweightWithinStep(min_ess_fraction=...)` | Supported (`MCState`) | Global stabilized log ratios preserving base `weights` and `counts`, count-compressed ESS $= (\sum c a)^2 / \sum c a^2$, rollback or bounded whole-step resample retry on low ESS |
@@ -115,8 +116,8 @@ Four standalone benchmark drivers reproduce the physical protocols of the refere
 
 To prototype new dynamics algorithms without rewriting `TDVP`, `Hamiltonian`, or ansätze, replace a single layer via the protocols in `nqs_torch.dynamics`:
 
-- Custom variational equation / target: pass `rhs=` implementing `EvolutionRHS.evaluate(time, parameters, context) -> RHSResult`.
-- Custom linear solver or filter: pass `solver=` implementing `TangentSolver.solve(problem) -> (SolveResult, rhs_raw)`.
+- Custom variational equation / target: pass `rhs=` implementing `EvolutionRHS.evaluate(time, parameters, context) -> RHSResult` (empty `diagnostics={}` is accepted; physical fields default to `None` on `TDVPStep`).
+- Custom linear solver or filter: pass `solver=` implementing `TangentSolver.solve(problem) -> (SolveResult, rhs_raw)`, where `problem.tangent.jvp`, `problem.tangent.adjoint`, and `problem.target` all share the same Euclidean residual space for both `FullSumState` and `MCState`.
 - Custom RK scheme: instantiate `integrators.ExplicitRK(tableau=integrators.RKTableau(...), ...)`.
 - Custom MC stage policy: pass `sampling=` implementing `stage_samples(state, *, context, estimator)`.
 

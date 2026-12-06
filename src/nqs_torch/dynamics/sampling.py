@@ -20,13 +20,23 @@ from ._protocols import LowESSError, TDVPContractError
 
 
 def _equilibrate_metropolis(state: MCState, sweeps: int) -> None:
-    """Advance existing Metropolis chains by `sweeps` sweeps at current parameters."""
+    """Advance existing Metropolis chains by `sweeps` sweeps at current parameters.
+
+    Coordinates participation across ranks so empty ranks (where ``sampler_state`` is
+    None) still enter any collective inside ``MetropolisSampler.sample`` (e.g. tempered
+    Born weight normalization) in lockstep with active ranks.
+    """
     sampler = state.sampler
-    if sweeps <= 0 or not isinstance(sampler, MetropolisSampler) or state.sampler_state is None:
+    if sweeps <= 0 or not isinstance(sampler, MetropolisSampler):
         return
-    # Draw `sweeps * n_chains` proposals using a temporary zero-discard call, advancing chain state.
-    # This preserves the caller's exact RNG stream and chain structure.
-    n_burn = sweeps * sampler.n_chains
+    device = state.sampler_rng.device
+    has_chains = state.sampler_state is not None
+    any_active = bool(
+        state.parallel.max_(torch.tensor(int(has_chains), dtype=torch.int32, device=device)).item()
+    )
+    if not any_active:
+        return
+    n_burn = sweeps * sampler.n_chains if has_chains else 0
     _, new_state = sampler.sample(
         state.model,
         n_samples=n_burn,
@@ -78,12 +88,18 @@ class ResampleEachStage:
         }
 
 
-def _validate_anchor_semantics(sampler, samples: SampleBatch) -> None:
+def _validate_anchor_semantics(sampler, samples: SampleBatch, parallel) -> None:
     """Reject custom batches whose per-occurrence weight / count semantics are undeclared."""
     known = isinstance(sampler, (ExactSampler, AutoregressiveSampler, MetropolisSampler)) or bool(
         getattr(sampler, "declares_raw_weight_semantics", False)
     )
-    if not known and samples.weights is not None:
+    local_bad = int((not known) and (samples.weights is not None))
+    global_bad = int(
+        parallel.max_(
+            torch.tensor(local_bad, dtype=torch.int32, device=samples.configurations.device)
+        ).item()
+    )
+    if global_bad:
         raise TDVPContractError(
             "ReweightWithinStep requires explicit per-occurrence base weight semantics; "
             "custom samplers returning weights must set declares_raw_weight_semantics=True"
@@ -135,7 +151,7 @@ class ReweightWithinStep:
 
         if stage_index == 0 or "anchor" not in store:
             anchor = state._sample_for_estimate(estimator)
-            _validate_anchor_semantics(state.sampler, anchor)
+            _validate_anchor_semantics(state.sampler, anchor, parallel)
             x0 = anchor.configurations
             if anchor.log_psi is not None:
                 log_psi0 = anchor.log_psi.detach().to(

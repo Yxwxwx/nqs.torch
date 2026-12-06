@@ -7,7 +7,7 @@ from typing import Any, Callable, Literal
 
 import torch
 
-from ._protocols import RHSResult, StepRejectedError
+from ._protocols import StepRejectedError
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,8 @@ class RKAttemptResult:
     dt_next: float
     error_ratio: float | None
     rhs_evals: int
-    stage_results: tuple[RHSResult, ...]
+    stage_diagnostics: tuple[dict[str, Any], ...]
+    stage0_velocity: torch.Tensor | None
     stage_average_observables: dict[str, Any] | None
 
 
@@ -193,7 +194,10 @@ class ExplicitRK:
         """Evaluate all tableau stages from accepted theta without mutating theta."""
         tab = self.tableau
         slopes: list[torch.Tensor] = []
-        results: list[RHSResult] = []
+        stage_diags: list[dict[str, Any]] = []
+        stage_obs_list: list[dict[str, Any] | None] = []
+        stage0_metric_matvec = None
+        need_stage0_metric = self.adaptive and (self.norm == "qgt" or callable(self.norm))
         trial = torch.empty_like(theta)
         attempt_state: dict[str, Any] = {}
 
@@ -209,6 +213,7 @@ class ExplicitRK:
             stage_ctx["stage_time"] = t_i
             stage_ctx["stage_dt"] = dt
             stage_ctx["attempt_state"] = attempt_state
+            stage_ctx["retain_stage0_metric"] = need_stage0_metric and i == 0
             res = rhs.evaluate(t_i, trial, stage_ctx)
             if not torch.isfinite(res.velocity).all():
                 if not self.adaptive:
@@ -222,18 +227,25 @@ class ExplicitRK:
                     dt_next=max(self.min_dt, dt * self.min_factor),
                     error_ratio=float("inf"),
                     rhs_evals=i + 1,
-                    stage_results=tuple(results),
+                    stage_diagnostics=tuple(stage_diags),
+                    stage0_velocity=slopes[0] if slopes else None,
                     stage_average_observables=None,
                 )
-            slopes.append(res.velocity)
-            results.append(res)
+            slopes.append(res.velocity.detach())
+            stage_diags.append(dict(res.diagnostics) if res.diagnostics is not None else {})
+            stage_obs_list.append(res.stage_observables)
+            if i == 0 and need_stage0_metric:
+                stage0_metric_matvec = res.raw_metric_matvec
+            # Drop res immediately so no stage tangent/state caches remain referenced.
+            del res
 
         theta_high = theta.clone()
         for b_i, k_i in zip(tab.b, slopes, strict=True):
             if b_i != 0.0:
                 theta_high.add_(k_i, alpha=dt * b_i)
 
-        stage_avg = _combine_stage_observables(results, tab.b)
+        stage_avg = _combine_stage_observables(stage_obs_list, tab.b)
+        stage0_vel = slopes[0] if slopes else None
 
         if not self.adaptive:
             return RKAttemptResult(
@@ -243,7 +255,8 @@ class ExplicitRK:
                 dt_next=dt,
                 error_ratio=None,
                 rhs_evals=tab.stages,
-                stage_results=tuple(results),
+                stage_diagnostics=tuple(stage_diags),
+                stage0_velocity=stage0_vel,
                 stage_average_observables=stage_avg,
             )
 
@@ -259,9 +272,11 @@ class ExplicitRK:
             theta=theta,
             theta_high=theta_high,
             theta_low=theta_low,
-            stage0=results[0],
+            raw_metric_matvec=stage0_metric_matvec,
             context=context,
         )
+        # Drop stage-0 metric reference after error evaluation
+        stage0_metric_matvec = None
         if not isfinite(error_ratio):
             return RKAttemptResult(
                 accepted=False,
@@ -270,7 +285,8 @@ class ExplicitRK:
                 dt_next=max(self.min_dt, dt * self.min_factor),
                 error_ratio=error_ratio,
                 rhs_evals=tab.stages,
-                stage_results=tuple(results),
+                stage_diagnostics=tuple(stage_diags),
+                stage0_velocity=stage0_vel,
                 stage_average_observables=None,
             )
         accepted = error_ratio <= 1.0
@@ -288,7 +304,8 @@ class ExplicitRK:
             dt_next=dt_next,
             error_ratio=error_ratio,
             rhs_evals=tab.stages,
-            stage_results=tuple(results),
+            stage_diagnostics=tuple(stage_diags),
+            stage0_velocity=stage0_vel,
             stage_average_observables=stage_avg if accepted else None,
         )
 
@@ -299,7 +316,7 @@ class ExplicitRK:
         theta: torch.Tensor,
         theta_high: torch.Tensor,
         theta_low: torch.Tensor,
-        stage0: RHSResult,
+        raw_metric_matvec,
         context: dict[str, Any],
     ) -> float:
         tol = self.atol + self.rtol
@@ -311,7 +328,7 @@ class ExplicitRK:
                         "theta": theta,
                         "theta_high": theta_high,
                         "theta_low": theta_low,
-                        "raw_metric_matvec": stage0.raw_metric_matvec,
+                        "raw_metric_matvec": raw_metric_matvec,
                         "state": context.get("state"),
                         "layout": context.get("layout"),
                         "atol": self.atol,
@@ -323,9 +340,9 @@ class ExplicitRK:
             scale = self.atol + self.rtol * torch.maximum(theta_high.abs(), theta_low.abs())
             return float((err_vec / scale).square().mean().sqrt().item())
         if self.norm == "qgt":
-            if stage0.raw_metric_matvec is None:
+            if raw_metric_matvec is None:
                 raise RuntimeError("QGT error norm requires raw_metric_matvec from stage 0")
-            qgt_sq = float(err_vec.dot(stage0.raw_metric_matvec(err_vec)).item())
+            qgt_sq = float(err_vec.dot(raw_metric_matvec(err_vec)).item())
             return float(max(qgt_sq, 0.0) ** 0.5) / tol
         if self.norm == "state":
             state = context["state"]
@@ -358,16 +375,18 @@ class ExplicitRK:
         }
 
 
-def _combine_stage_observables(results: list[RHSResult], weights: tuple[float, ...]):
-    if not results or results[0].stage_observables is None:
+def _combine_stage_observables(
+    stage_obs_list: list[dict[str, Any] | None], weights: tuple[float, ...]
+):
+    if not stage_obs_list or stage_obs_list[0] is None:
         return None
-    keys = results[0].stage_observables.keys()
+    keys = stage_obs_list[0].keys()
     combined = {}
     for key in keys:
         acc = 0.0
-        for res, b_i in zip(results, weights, strict=True):
-            if b_i != 0.0 and res.stage_observables is not None:
-                acc = acc + b_i * res.stage_observables[key]
+        for obs, b_i in zip(stage_obs_list, weights, strict=True):
+            if b_i != 0.0 and obs is not None:
+                acc = acc + b_i * obs[key]
         combined[key] = acc
     return combined
 

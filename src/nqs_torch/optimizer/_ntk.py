@@ -204,6 +204,7 @@ def factored_minsr(
     *,
     policy,
     target=None,
+    euclidean=False,
 ):
     """Solve on global samples while communicating factor columns instead of Jacobian rows.
 
@@ -263,19 +264,39 @@ def factored_minsr(
     if factors is None:
         return None
 
+    root_mass = estimate.weights.sqrt()[:, None]
     if target is None:
         centered = 2 * estimate.centered_values
+        energy = (
+            torch.view_as_real(centered.to(torch.complex128))
+            if components == 2
+            else centered.real[:, None]
+        )
+        rhs = root_mass * energy
+        force_cotangent = estimate.weights[:, None] * energy
+    elif euclidean:
+        residual = target.to(torch.complex128 if target.is_complex() else torch.float64)
+        root_w = estimate.weights.sqrt()
+        # Project out the constant-mode component <sqrt(w), r> without dividing by sqrt(w).
+        alpha = parallel.sum_((root_w * residual).sum())
+        r_perp = residual - root_w * alpha
+        rhs = (
+            torch.view_as_real(r_perp.to(torch.complex128))
+            if components == 2
+            else r_perp.real[:, None]
+        )
+        force_cotangent = root_mass * rhs
     else:
         target = target.to(torch.complex128 if target.is_complex() else torch.float64)
         mean_target = parallel.sum_((estimate.weights * target).sum())
         centered = target - mean_target
-    energy = (
-        torch.view_as_real(centered.to(torch.complex128))
-        if components == 2
-        else centered.real[:, None]
-    )
-    root_mass = estimate.weights.sqrt()[:, None]
-    rhs = root_mass * energy
+        energy = (
+            torch.view_as_real(centered.to(torch.complex128))
+            if components == 2
+            else centered.real[:, None]
+        )
+        rhs = root_mass * energy
+        force_cotangent = estimate.weights[:, None] * energy
     local_rows = torch.cat((estimate.weights[:, None], rhs), dim=1)
     with torch.profiler.record_function("vmc::kernel_gram"):
         local_n, _ = gram_layout.shape
@@ -449,7 +470,7 @@ def factored_minsr(
             return flatten(gradient)
         assert mass is not None
         with torch.profiler.record_function("vmc::force_from_factors"):
-            return adjoint(mass * energy)
+            return adjoint(force_cotangent)
 
     offset = sum(counts[: parallel.rank])
 

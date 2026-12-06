@@ -326,6 +326,99 @@ def test_u1_weighted_target_and_solvers():
     with pytest.raises(TDVPContractError):
         solvers.MatrixFree(diag_shift=0.0)
 
+    # Unified Euclidean TangentMap adjoint identity <v, adjoint(r)>_R == Re<jvp(v), r>_C
+    # including non-uniform weights, ZERO weights, and counts (no division by sqrt(w))
+    w_zero = torch.tensor([0.0, 0.25, 0.0, 0.35, 0.40, 0.0], dtype=torch.float64)
+    est_zero = MonteCarloEstimate(SampleBatch(x, weights=w_zero), e_t, w_zero, (w_zero * e_t).sum())
+    mc_state_u1 = MCState(model, ExactSampler(space), n_samples=6, seed=1)
+    t_mc_zero = MCTangentMap(mc_state_u1, est_zero, est_zero, chunk_size=3)
+    v_rand = torch.from_numpy(rng.normal(size=t_mc_zero.n_parameters))
+    r_rand = torch.from_numpy(rng.normal(size=len(x)) + 1j * rng.normal(size=len(x)))
+    lhs_mc = float(v_rand.dot(t_mc_zero.adjoint(r_rand)).item())
+    rhs_mc = float(torch.vdot(t_mc_zero.jvp(v_rand), r_rand).real.item())
+    np.testing.assert_allclose(lhs_mc, rhs_mc, atol=1e-12, rtol=1e-11)
+    # metric_matvec matches adjoint(jvp(v)) and exact NumPy G v even with zero weights
+    G_zero_np = ((O_np - (w_zero.numpy() @ O_np)[None, :]).conj().T * w_zero.numpy()) @ (
+        O_np - (w_zero.numpy() @ O_np)[None, :]
+    )
+    np.testing.assert_allclose(
+        t_mc_zero.metric_matvec(v_rand).numpy(), G_zero_np.real @ v_rand.numpy(), atol=1e-12
+    )
+    # Euclidean target solve through factored MinSR, dense QGT, MatrixFree, and direct SVD on zero-weight batch
+    target_euc_zero = w_zero.sqrt() * (-1j * est_zero.centered_values)
+    from nqs_torch.dynamics._protocols import TangentProblem
+
+    prob_zero = TangentProblem(
+        tangent=t_mc_zero,
+        target=target_euc_zero,
+        propagation="real",
+        energy=est_zero.mean,
+        variance=compute_mc_raw_variance(est_zero, SampleParallel()),
+        metadata={"backend": "mc"},
+    )
+    v_zero_ref = np.linalg.solve(
+        G_zero_np.real + lam * np.eye(G_zero_np.shape[0]),
+        (
+            (O_np - (w_zero.numpy() @ O_np)[None, :]).conj().T
+            * w_zero.numpy()
+            @ est_zero.centered_values.numpy()
+        ).imag,
+    )
+    for slv in (
+        solvers.Dense(diag_shift=lam),
+        solvers.Spectral(diag_shift=lam, hard_cutoff=1e-14),
+        solvers.SVD(diag_shift=lam, hard_cutoff=1e-14),
+        solvers.MinSR(diag_shift=lam),
+        solvers.MatrixFree(diag_shift=lam, tolerance=1e-10),
+    ):
+        sol_z, _ = slv.solve(prob_zero)
+        np.testing.assert_allclose(sol_z.direction.numpy(), v_zero_ref, atol=1e-8, rtol=1e-7)
+
+    # Direct tangent SVD preserves accuracy on ill-conditioned FullSum problem at lambda=0
+    # and enforces memory budget; FullSum MinSR enforces sharded/CG/budget options before Jacobian.
+    H_small = _build_ising(2, [(0, 1)], j_zz=-1.0, h_x=-0.7)
+    m_small = HolomorphicComplexRBM(2, 2, seed=105)
+    fs_small = FullSumState(H_small.space, m_small)
+    ev_small = fs_small.rayleigh_data(H_small)
+    t_fs_small = FullSumTangentMap(fs_small, ev_small)
+    u_small = -1j * (ev_small.applied - ev_small.energy * ev_small.state)
+    prob_fs = TangentProblem(
+        tangent=t_fs_small,
+        target=u_small,
+        propagation="real",
+        energy=ev_small.energy,
+        variance=ev_small.variance,
+        metadata={"backend": "full_sum"},
+    )
+    # FullSum adjoint identity
+    v_fs = torch.from_numpy(rng.normal(size=t_fs_small.n_parameters))
+    r_fs = torch.from_numpy(
+        rng.normal(size=len(ev_small.state)) + 1j * rng.normal(size=len(ev_small.state))
+    )
+    np.testing.assert_allclose(
+        v_fs.dot(t_fs_small.adjoint(r_fs)).item(),
+        torch.vdot(t_fs_small.jvp(v_fs), r_fs).real.item(),
+        atol=1e-12,
+    )
+    sol_svd, _ = solvers.SVD(hard_cutoff=1e-12).solve(prob_fs)
+    X_fs_np = t_fs_small.design().numpy()
+    q_fs_np = t_fs_small.realify(u_small).numpy()
+    v_lstsq, _, _, _ = np.linalg.lstsq(X_fs_np, q_fs_np, rcond=1e-12)
+    np.testing.assert_allclose(sol_svd.direction.numpy(), v_lstsq, atol=1e-11, rtol=1e-10)
+    with pytest.raises(MemoryError, match="SVD"):
+        solvers.SVD(memory_budget_bytes=64).solve(prob_fs)
+    # FullSum MinSR: sharded on 1 rank rejected before Jacobian; CG solver genuinely runs; budget enforced
+    with pytest.raises(ValueError, match="two ranks"):
+        solvers.MinSR(diag_shift=1e-2, gram_storage="sharded", solver="cg").solve(prob_fs)
+    with pytest.raises(MemoryError, match="FullSum MinSR"):
+        solvers.MinSR(diag_shift=1e-2, memory_budget_bytes=64).solve(prob_fs)
+    sol_fs_cg, _ = solvers.MinSR(diag_shift=1e-2, solver="cg", tolerance=1e-11).solve(prob_fs)
+    sol_fs_dense, _ = solvers.Dense(diag_shift=1e-2).solve(prob_fs)
+    np.testing.assert_allclose(
+        sol_fs_cg.direction.numpy(), sol_fs_dense.direction.numpy(), atol=1e-9
+    )
+    assert sol_fs_cg.dual_residual is not None and sol_fs_cg.dual_residual <= 1e-11
+
 
 # ---------------------------------------------------------------------------
 # U2: Node-safe amplitude tangent oracle & non-Kähler energy non-conservation
@@ -746,6 +839,37 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     assert err_rk45_qgt < 1e-7
     assert err_rk45_param < 1e-7
 
+    # Part 4: MatrixFree adaptive QGT norm uses TRUE frozen stage-0 metric G_raw(theta_0),
+    # matching Dense adaptive QGT norm to machine precision while releasing stage caches!
+    H2_qgt = _build_ising(2, [(0, 1)], j_zz=-1.0, h_x=-0.7)
+    m_dense_qgt = HolomorphicComplexRBM(2, 2, seed=409)
+    m_mf_qgt = deepcopy(m_dense_qgt)
+    fs_dense_qgt = FullSumState(H2_qgt.space, m_dense_qgt)
+    fs_mf_qgt = FullSumState(H2_qgt.space, m_mf_qgt)
+    d_dense_qgt = TDVP(
+        state=fs_dense_qgt,
+        operator=H2_qgt,
+        solver=solvers.Dense(diag_shift=1e-2),
+        integrator=integrators.RK23(dt=0.2, adaptive=True, atol=1e-2, rtol=0.0, norm="qgt"),
+    )
+    d_mf_qgt = TDVP(
+        state=fs_mf_qgt,
+        operator=H2_qgt,
+        solver=solvers.MatrixFree(diag_shift=1e-2, tolerance=1e-12, max_steps=200),
+        integrator=integrators.RK23(dt=0.2, adaptive=True, atol=1e-2, rtol=0.0, norm="qgt"),
+    )
+    rec_dense = d_dense_qgt.step()
+    rec_mf = d_mf_qgt.step()
+    assert rec_dense.error_ratio is not None and rec_mf.error_ratio is not None
+    np.testing.assert_allclose(rec_mf.error_ratio, rec_dense.error_ratio, atol=1e-9, rtol=1e-8)
+    # Verify per-stage cache release: McLachlanRHS releases Jacobian/design caches after evaluate()
+    ev_check = fs_dense_qgt.rayleigh_data(H2_qgt)
+    t_check = FullSumTangentMap(fs_dense_qgt, ev_check)
+    _ = t_check.dense_metric()
+    assert t_check._jacobian_cache is not None and t_check._design_cache is not None
+    t_check.release_caches()
+    assert t_check._jacobian_cache is None and t_check._design_cache is None
+
 
 # ---------------------------------------------------------------------------
 # U5: Regularization spectra, real-force SNR statistics, and unsupported combos
@@ -807,7 +931,10 @@ def test_u5_regularization_snr_and_unsupported_combinations():
     tangent = MCTangentMap(mc_counts, raw_est, deriv_est, chunk_size=16)
 
     for prop in ("real", "imag"):
-        target = -1j * deriv_est.centered_values if prop == "real" else -deriv_est.centered_values
+        sample_target = (
+            -1j * deriv_est.centered_values if prop == "real" else -deriv_est.centered_values
+        )
+        target = deriv_est.weights.sqrt() * sample_target
         from nqs_torch.dynamics._protocols import TangentProblem
 
         prob = TangentProblem(
@@ -870,7 +997,7 @@ def test_u5_regularization_snr_and_unsupported_combinations():
 
     prob_m = TangentProblem(
         tangent=t_m,
-        target=-1j * est_m.for_derivatives.centered_values,
+        target=est_m.for_derivatives.weights.sqrt() * (-1j * est_m.for_derivatives.centered_values),
         propagation="real",
         energy=est_m.mean,
         variance=compute_mc_raw_variance(est_m, SampleParallel()),
@@ -1151,6 +1278,60 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     assert torch.equal(st_rb.estimator_rng.get_state(), erng_before)
     assert drv_rb.time == t_before and drv_rb.step_index == step_before
 
+    # Part 1b: Closed transaction boundary on endpoint measurement AND shadow validation failures!
+    drv_rb.rhs.evaluate = orig_eval
+    mrng_before = drv_rb.measurement_rng.get_state().clone()
+    vrng_before = drv_rb.validation_rng.get_state().clone()
+    rhs_cnt_before = drv_rb.total_rhs_evals
+
+    def failing_obs(state_obj, batch):
+        raise RuntimeError("injected measurement failure")
+
+    with pytest.raises(RuntimeError, match="injected measurement failure"):
+        drv_rb.step(observe={"bad": failing_obs})
+    for p, b in zip(model_rb.parameters(), params_before, strict=True):
+        assert torch.equal(p, b)
+    assert drv_rb.time == t_before and drv_rb.step_index == step_before
+    assert drv_rb.total_rhs_evals == rhs_cnt_before
+    assert torch.equal(drv_rb.measurement_rng.get_state(), mrng_before)
+    assert torch.equal(st_rb.sampler_rng.get_state(), srng_before)
+
+    drv_rb.shadow_validation = True
+    orig_shadow = drv_rb._compute_shadow_residual
+
+    def failing_shadow(H_op, vel):
+        raise RuntimeError("injected shadow failure")
+
+    drv_rb._compute_shadow_residual = failing_shadow
+    with pytest.raises(RuntimeError, match="injected shadow failure"):
+        drv_rb.step()
+    drv_rb._compute_shadow_residual = orig_shadow
+    drv_rb.shadow_validation = False
+    for p, b in zip(model_rb.parameters(), params_before, strict=True):
+        assert torch.equal(p, b)
+    assert drv_rb.time == t_before and drv_rb.step_index == step_before
+    assert torch.equal(drv_rb.validation_rng.get_state(), vrng_before)
+
+    # Part 1c: Custom EvolutionRHS returning empty diagnostics={} succeeds cleanly
+    from nqs_torch.dynamics import RHSResult
+
+    class _MinimalCustomRHS:
+        def evaluate(self, time, parameters, context):
+            return RHSResult(velocity=torch.full_like(parameters, 0.5), diagnostics={})
+
+    m_cust = HolomorphicComplexRBM(2, 1, seed=709)
+    theta_c0 = torch.cat([p.detach().reshape(-1) for p in m_cust.parameters()])
+    drv_cust = TDVP(
+        state=FullSumState(H2.space, m_cust),
+        operator=H2,
+        rhs=_MinimalCustomRHS(),
+        integrator=integrators.Heun(dt=0.02),
+    )
+    rec_cust = drv_cust.step()
+    assert rec_cust.energy is None and rec_cust.variance is None
+    assert rec_cust.projection_residual is None and rec_cust.linear_residual is None
+    torch.testing.assert_close(drv_cust.layout.flatten(), theta_c0 + 0.01, atol=1e-13, rtol=1e-13)
+
     # Part 2: Independent measurement & shadow validation do NOT perturb production trajectory/RNG
     m_plain = HolomorphicComplexRBM(2, 2, seed=702)
     m_obs = deepcopy(m_plain)
@@ -1319,21 +1500,103 @@ def _u8_worker(rank: int, world_size: int, store_path: str, chk_path: str, ref_p
             actual = drv.layout.flatten().numpy()
             np.testing.assert_allclose(actual, ref_params[solver_name], atol=1e-8, rtol=1e-8)
 
-        # Distributed FullSum TDVP matches single-rank FullSum TDVP
+        # Distributed FullSum TDVP matches single-rank FullSum TDVP (Spectral, sharded CG MinSR, SVD)
+        for fs_key, fs_solver in (
+            ("full_sum", solvers.Spectral(diag_shift=0.05, hard_cutoff=1e-12)),
+            (
+                "full_sum_minsr",
+                solvers.MinSR(
+                    diag_shift=0.05, gram_storage="sharded", solver="cg", tolerance=1e-10
+                ),
+            ),
+            ("full_sum_svd", solvers.SVD(diag_shift=0.05, hard_cutoff=1e-12)),
+        ):
+            model_fs = HolomorphicComplexRBM(2, 2, seed=801)
+            st_fs = FullSumState(H2.space, model_fs, parallel=parallel)
+            drv_fs = TDVP(
+                state=st_fs,
+                operator=H2,
+                solver=fs_solver,
+                integrator=integrators.RK4(dt=0.02),
+            )
+            drv_fs.run(n_steps=2)
+            np.testing.assert_allclose(
+                drv_fs.layout.flatten().numpy(), ref_params[fs_key], atol=1e-9, rtol=1e-9
+            )
+
+        # Empty-rank MCMC SNR: rank-local disjoint chains (rank 0: chains 0..3, rank 1: chains 4..5, rank 2: EMPTY!)
+        rng_m = np.random.default_rng(808)
+        n_c, n_t = 6, 4
+        idx_m = torch.from_numpy(rng_m.integers(0, 4, size=n_c * n_t))
+        x_m = x_all[idx_m]
+        c_m = torch.arange(n_c * n_t) % n_c
+        t_m = 1 + torch.arange(n_c * n_t) // n_c
+        if rank == 0:
+            mask_r = c_m < 4
+        elif rank == 1:
+            mask_r = c_m >= 4
+        else:
+            mask_r = torch.zeros_like(c_m, dtype=torch.bool)
+
+        class _EmptyRankMCMCSampler:
+            def sample(self, model, *, n_samples, generator, state=None):
+                if not bool(mask_r.any()):
+                    return SampleBatch(x_m[mask_r]), None
+                return SampleBatch(x_m[mask_r], chain_ids=c_m[mask_r], time_ids=t_m[mask_r]), None
+
+        m_snr = HolomorphicComplexRBM(2, 2, seed=801)
+        reg_snr = torch.linspace(
+            0.02, 0.04, sum(p.numel() for p in m_snr.parameters()), dtype=torch.float64
+        )
+        drv_snr = TDVP(
+            state=MCState(
+                m_snr, _EmptyRankMCMCSampler(), n_samples=len(x_m), seed=5, parallel=parallel
+            ),
+            operator=H2,
+            solver=solvers.Spectral(
+                diag_shift=0.0,
+                diag_regularization=reg_snr,
+                hard_cutoff=1e-12,
+                snr_tol=1.5,
+                min_snr_blocks=4,
+            ),
+            integrator=integrators.Euler(dt=0.02),
+        )
+        drv_snr.step()
+        np.testing.assert_allclose(
+            drv_snr.layout.flatten().numpy(), ref_params["mcmc_snr"], atol=1e-9, rtol=1e-9
+        )
+
+        # Empty-rank stage_discard > 0 with tempered Metropolis (collective _born_weights) — NO hang!
+        m_temp = HolomorphicComplexRBM(2, 2, seed=801)
+        temp_sampler = MetropolisSampler(
+            H2.space,
+            rule=LocalRule(),
+            n_chains=2,
+            sweep_size=1,
+            n_discard=1,
+            sampling_power=1.5,
+            parallel=parallel,
+        )
+        # n_samples=2 across 3 ranks -> rank 0 gets 1, rank 1 gets 1, rank 2 gets 0 (empty!)
+        drv_temp = TDVP(
+            state=MCState(m_temp, temp_sampler, n_samples=2, seed=12, parallel=parallel),
+            operator=H2,
+            solver=solvers.Dense(diag_shift=0.1),
+            integrator=integrators.Heun(dt=0.01),
+            sampling=sampling.ResampleEachStage(stage_discard=2),
+        )
+        drv_temp.run(n_steps=2)
+
+        # Distributed checkpoint save + load matches continuous run across all ranks
         model_fs = HolomorphicComplexRBM(2, 2, seed=801)
-        st_fs = FullSumState(H2.space, model_fs, parallel=parallel)
         drv_fs = TDVP(
-            state=st_fs,
+            state=FullSumState(H2.space, model_fs, parallel=parallel),
             operator=H2,
             solver=solvers.Spectral(diag_shift=0.05, hard_cutoff=1e-12),
             integrator=integrators.RK4(dt=0.02),
         )
         drv_fs.run(n_steps=2)
-        np.testing.assert_allclose(
-            drv_fs.layout.flatten().numpy(), ref_params["full_sum"], atol=1e-11, rtol=1e-10
-        )
-
-        # Distributed checkpoint save + load matches continuous run across all ranks
         save_checkpoint(drv_fs, chk_path, fingerprint="u8-dist-chk")
         model_fs2 = HolomorphicComplexRBM(2, 2, seed=999)
         drv_fs2 = TDVP(
@@ -1346,6 +1609,24 @@ def _u8_worker(rank: int, world_size: int, store_path: str, chk_path: str, ref_p
         np.testing.assert_allclose(
             drv_fs2.layout.flatten().numpy(), ref_params["full_sum"], atol=1e-12
         )
+
+        # Rank-local failure on rank 1 inside commit/measurement phase -> coordinated rollback on ALL ranks
+        before_obs_fail = drv_fs.layout.flatten().clone()
+        t_obs_fail = drv_fs.time
+
+        def rank1_obs_fail(state_obj):
+            if rank == 1:
+                raise RuntimeError("rank-1 endpoint observe boom")
+            return 0.0
+
+        obs_raised = False
+        try:
+            drv_fs.step(observe={"boom": rank1_obs_fail})
+        except RuntimeError:
+            obs_raised = True
+        assert obs_raised
+        torch.testing.assert_close(drv_fs.layout.flatten(), before_obs_fail)
+        assert drv_fs.time == t_obs_fail
 
         # Rank-local failure on rank 1 only during stage 2 -> cleanly coordinated & rolled back on ALL ranks without hang
         before_fail = drv_fs.layout.flatten().clone()
@@ -1401,15 +1682,51 @@ def test_u8_distributed_global_weights_uneven_and_empty_ranks(tmp_path: Path):
         d.run(n_steps=2)
         ref[name] = d.layout.flatten().numpy()
 
-    m_fs = HolomorphicComplexRBM(2, 2, seed=801)
-    d_fs = TDVP(
-        state=FullSumState(H2.space, m_fs),
-        operator=H2,
-        solver=solvers.Spectral(diag_shift=0.05, hard_cutoff=1e-12),
-        integrator=integrators.RK4(dt=0.02),
+    for fs_key, fs_solver in (
+        ("full_sum", solvers.Spectral(diag_shift=0.05, hard_cutoff=1e-12)),
+        ("full_sum_minsr", solvers.MinSR(diag_shift=0.05, solver="cg", tolerance=1e-10)),
+        ("full_sum_svd", solvers.SVD(diag_shift=0.05, hard_cutoff=1e-12)),
+    ):
+        m_fs = HolomorphicComplexRBM(2, 2, seed=801)
+        d_fs = TDVP(
+            state=FullSumState(H2.space, m_fs),
+            operator=H2,
+            solver=fs_solver,
+            integrator=integrators.RK4(dt=0.02),
+        )
+        d_fs.run(n_steps=2)
+        ref[fs_key] = d_fs.layout.flatten().numpy()
+
+    # Single-rank MCMC SNR reference for empty-rank comparison
+    rng_m = np.random.default_rng(808)
+    n_c, n_t = 6, 4
+    idx_m = torch.from_numpy(rng_m.integers(0, 4, size=n_c * n_t))
+    x_m = x_all[idx_m]
+    c_m = torch.arange(n_c * n_t) % n_c
+    t_m = 1 + torch.arange(n_c * n_t) // n_c
+
+    class _AllMCMCSampler:
+        def sample(self, model, *, n_samples, generator, state=None):
+            return SampleBatch(x_m, chain_ids=c_m, time_ids=t_m), None
+
+    m_snr_ref = HolomorphicComplexRBM(2, 2, seed=801)
+    reg_snr = torch.linspace(
+        0.02, 0.04, sum(p.numel() for p in m_snr_ref.parameters()), dtype=torch.float64
     )
-    d_fs.run(n_steps=2)
-    ref["full_sum"] = d_fs.layout.flatten().numpy()
+    d_snr_ref = TDVP(
+        state=MCState(m_snr_ref, _AllMCMCSampler(), n_samples=len(x_m), seed=5),
+        operator=H2,
+        solver=solvers.Spectral(
+            diag_shift=0.0,
+            diag_regularization=reg_snr,
+            hard_cutoff=1e-12,
+            snr_tol=1.5,
+            min_snr_blocks=4,
+        ),
+        integrator=integrators.Euler(dt=0.02),
+    )
+    d_snr_ref.step()
+    ref["mcmc_snr"] = d_snr_ref.layout.flatten().numpy()
 
     store = str(tmp_path / "gloo_store")
     chk = str(tmp_path / "dist_tdvp.chk")
@@ -1533,3 +1850,21 @@ def test_u9_manual_hamiltonians_initial_states_and_manifests():
         "device",
     ):
         assert required_key in mf
+
+    # 6) Non-integer t_end / dt endpoint alignment and distinct endpoint vs stage-average times
+    drv_nonint = TDVP(
+        state=FullSumState(H_nk.space, HolomorphicComplexRBM(4, 1, seed=902)),
+        operator=H_nk,
+        propagation="real",
+        solver=solvers.Dense(diag_shift=1e-2),
+        integrator=integrators.RK4(dt=0.002),
+        stage_observables={"E": H_nk},
+    )
+    hist_nonint = drv_nonint.run(t_end=0.005, times=[0.005], observe={"E": H_nk})
+    assert len(hist_nonint) == 3
+    np.testing.assert_allclose([r.dt for r in hist_nonint], [0.002, 0.002, 0.001], atol=1e-14)
+    np.testing.assert_allclose(drv_nonint.time, 0.005, atol=1e-14)
+    assert (
+        hist_nonint[-1].observables is not None
+        and hist_nonint[-1].stage_average_observables is not None
+    )
