@@ -1,0 +1,125 @@
+# 含时变分原理（TDVP / tVMC）
+
+[English](../tdvp.md) · [技术文档](README.md)
+
+`TDVP` 在实参数坐标下，使用射影 McLachlan 变分原理（$\hbar = 1$）演化任意 PyTorch `nn.Module` 波函数，兼容静态、含时 $H(t)$ 及分段 quench `Hamiltonian`。同一个 driver 根据状态对象自动分派两条标准路线，共用时间积分与事务生命周期：
+
+- **FullSum TDVP**（`FullSumState`）：在有界 Hilbert 扇区内精确求和构造变分方程，消除抽样噪声，仅保留 ansatz 的变分投影误差。
+- **Monte Carlo tVMC**（`MCState`）：基于采样器与 exact local energy 估计同一个变分方程。
+
+## 数学约定与节点处理
+
+沿用 bra 行约定 $H_{xy} = \langle x|H|y\rangle$、全局归一化权重 $w_s \ge 0$（$\sum_s w_s = 1$）、实可训练参数 $\theta \in \mathbb{R}^P$、对数导数 $O_{s\mu} = \partial_{\theta_\mu}\log\psi(x_s)$、中心化导数 $D = O - \langle O\rangle_w$ 以及 $\delta E = E_{\mathrm{loc}} - \langle E_{\mathrm{loc}}\rangle_w$，令
+
+$$
+S = D^\dagger W D, \qquad F = D^\dagger W \delta E, \qquad G = \operatorname{Re} S.
+$$
+
+射影 McLachlan 方程在实坐标下为
+
+$$
+G\dot{\theta} = +\operatorname{Im} F \quad (\text{实时间}), \qquad
+G\dot{\theta} = -\operatorname{Re} F \quad (\text{虚时间}),
+$$
+
+由共享的实化最小二乘内核 $\min_v \|\sqrt{W}(Dv - y)\|^2 + v^T R v$ 求解：实时间传入 $y = -i\delta E$，虚时间传入 $y = -\delta E$；既有 `VMC` 则通过旧 wrapper 保持 $y = 2\delta E$ 的行为。
+
+在 `FullSumState` 上，若态存在节点（$\psi(x) = 0$ 且 $\partial_\theta \psi(x) \ne 0$），框架通过带固定缩放 $s$ 的 `model.amplitude(x, log_scale=s)` 构造节点安全的水平振幅切空间：
+
+$$
+a = e^{-s}\psi, \qquad z = \frac{a}{\sqrt{a^\dagger a}}, \qquad
+B = \frac{\partial_\theta a}{\sqrt{a^\dagger a}}, \qquad A = B - z(z^\dagger B),
+$$
+
+求解 $[\operatorname{Re}(A^\dagger A) + R]v = \operatorname{Re}(A^\dagger u)$，其中 $u = -i(Hz - Ez)$ 或 $u = -(Hz - Ez)$。检测到节点但模型未提供 `amplitude(x, log_scale=...)` 时直接抛出 `ValueError`，不会以截断、加 $\epsilon$ 或删零行掩盖节点导数。
+
+正则化后报告的投影残差始终使用完整未正则化公式
+
+$$
+r = \sqrt{\operatorname{Var}(H) + v^T G v - 2 v^T b},
+$$
+
+其中 $\operatorname{Var}(H)$ 来自未合并重复中心的原始样本统计。一般实参数复波函数流形不自动保持辛结构，静态能量并不普遍守恒；仅当切空间对乘以 $i$ 封闭（例如完整复态或按 Re/Im 成对参数化的全纯模型）时，实时间演化才具备相应的守恒性质。
+
+## 快速上手
+
+```python
+from nqs_torch.driver import TDVP
+from nqs_torch.dynamics import integrators, sampling, solvers
+from nqs_torch.vqs import FullSumState, MCState
+
+# FullSum TDVP：自适应 RK45 + 谱伪逆
+full = FullSumState(H.space, model_fs, max_states=4096)
+exact_driver = TDVP(
+    state=full,
+    operator=H,
+    propagation="real",
+    solver=solvers.Spectral(hard_cutoff=1e-8, smooth_cutoff=0.0),
+    integrator=integrators.RK45(dt=1e-3, atol=1e-6, rtol=0.0, norm="qgt"),
+)
+history = exact_driver.run(t_end=2.0, observe={"Mx": Mx})
+
+# Monte Carlo tVMC：固定步长 RK4 + 每 stage 重新抽样
+mc = MCState(model_mc, sampler, n_samples=4096, seed=123)
+mc_driver = TDVP(
+    state=mc,
+    operator=H,
+    propagation="real",
+    solver=solvers.MinSR(diag_shift=1e-4, gram_storage="auto", solver="auto"),
+    integrator=integrators.RK4(dt=1e-3),
+    sampling=sampling.ResampleEachStage(),
+)
+mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
+```
+
+## 组合支持矩阵与明确边界
+
+第一阶段在入口显式校验数学与统计合同，对不支持的组合直接抛出 `TDVPContractError`，不做静默回退：
+
+| 组合 | 状态 | 说明 |
+| --- | --- | --- |
+| `FullSumState` + `Euler` / `Heun` / `RK4` / 自适应 `RK23` / `RK45` | 支持 | 自适应误差范数支持 `"state"`（抗抵消相位对齐射线距离）、`"qgt"`（未正则化原始度规）、`"parameter"` 或自定义函数 |
+| `MCState` + 固定步长 `Euler` / `Heun` / `RK4` | 支持 | 需使用 exact local energy（`method="exact"`, `threshold=0.0`） |
+| `MCState` + `adaptive=True` | 拒绝 | 普通嵌入式 RK 差分混入采样噪声，一期不对 MC 开放自适应步长 |
+| `solvers.Spectral`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 基于 `eigh` 的秩感知求解；支持 `cutoff_mode="eigenvalue"` 与 `"singular_value"` |
+| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在非均匀正定对角 $R$ 下执行精确白化 Woodbury 对偶求解，标量 ridge 复用既有 factored / sharded Gram |
+| Real-force SNR（`Spectral(snr_tol > 0)`） | 支持（MC + dense + 每 stage 等权 Born 抽样） | 针对真实实坐标逐样本力 `Im(D* δE)` / `-Re(D* δE)`；IID `counts` 使用全局总抽样数 $N = \sum c_u$，MCMC 使用有序 chain/time 分块标准误 |
+| SNR + `FullSumState`、`ReweightWithinStep`、`MinSR`/`MatrixFree`、tempered/非等权批次、缺少 `chain_ids`/`time_ids` 的 MCMC | 拒绝 | 不静默退回 dense 或错误的 IID 标准误公式 |
+| `sampling.ReweightWithinStep(min_ess_fraction=...)` | 支持（`MCState`） | 全局稳定对数重加权，保留基础 `weights` 与 `counts`，按 $(\sum c a)^2 / \sum c a^2$ 计算 ESS；低 ESS 默认回滚报错，可选整步重抽样重试 |
+| `TDVP` 中使用 direct / semistochastic local energy | 拒绝 | `VMC` 既有功能不变；一期 tVMC 仅支持 exact local energy |
+
+## 含时 Hamiltonian、Quench 与冻结参数子空间
+
+- **平滑 $H(t)$**：传入纯函数 `operator(t) -> Hamiltonian`（或 `operators.TimeDependentOperator`）。若在不同时刻返回同一可变对象且未递增 `.revision`，入口会拒绝，避免 `FullSumState` 误用过期 CSR 缓存。
+- **分段 quench**：使用 `operators.PiecewiseOperator([operators.QuenchSegment(t0, tq, H_pre), operators.QuenchSegment(tq, t1, H_post)])`。步长自动截断到断点：左段末 stage 使用 $H(t_q^-)$，跨断点清空算符缓存并保持波函数连续，右段首 stage 使用 $H(t_q^+)$。
+- **冻结参数传播**：构造 `TDVP` 前对需要冻结的参数设置 `p.requires_grad_(False)`。冻结参数继续参与前向传播且在演化中逐位不变，其完整 active 布局记录在 dynamics checkpoint 中；`NNBF` 的 factored 路径在子集冻结时自动切回通用 autograd。
+
+## 事务回滚、随机流隔离、显存预算与断点续算
+
+每个 `step()` 都是原子事务：参数通过 `torch.no_grad()` `copy_` 绑定（禁用 `.data`），任意 stage 报错、低 ESS 中止、自适应拒步或单 rank 异常都会在全部 rank 上一致回滚参数、buffer、物理时间、步数、随机流与采样链状态。
+
+生产采样（`MCState.sampler_rng`、`estimator_rng`）、accepted endpoint 观测（`TDVP.measurement_rng`）和独立 shadow 验证（`shadow_validation=True`、`TDVP.validation_rng` 及独立采样链）严格隔离，开启观测或 shadow 诊断不会扰动主轨迹与生产随机流。
+
+当 `MCState` 配置 `MemoryPolicy` 时，`TDVP` 会额外计入 accepted/trial 参数向量、RK slopes、事务快照与 anchor 样本占用，再分配估计器与求解器工作区。
+
+`save_checkpoint(tdvp, path, fingerprint=...)` 与 `load_checkpoint(tdvp, path, fingerprint=...)` 原子发布独立的 HDF5 dynamics checkpoint（`format="nqs-torch-tdvp"`），保存完整模型权重、精确 active 参数布局、积分器/时间/分段状态及各 rank 的 CPU/CUDA/采样/观测/验证随机流与链状态，同时完全兼容既有 `VMC` v2 checkpoint。续算要求相同的 world size、设备类型、fingerprint 与 active 参数布局。
+
+## 四套参考手册脚本与扩展方式
+
+以下四个单文件脚本实现四套参考库手册的物理协议，并输出机器可读的 manifest 与轨迹数据：
+
+- [examples/tdvp_netket_ising.py](../../examples/tdvp_netket_ising.py) — 10 自旋 1D PBC Ising quench（NetKet 协议：FullSum RK23、固定步 MC RK4、独立 1024 维 ED 及 2 自旋进动回归）
+- [examples/tdvp_jvmc_ising.py](../../examples/tdvp_jvmc_ising.py) — 6 自旋 1D PBC Ising 幺正演化（jVMC 2.0 协议：FullSum RK45 + `Spectral`、独立 64 维 ED 与 MC 扩展）
+- [examples/tdvp_quantax_ising2d.py](../../examples/tdvp_quantax_ising2d.py) — $4 \times 4$ 2D PBC Ising quench（Quantax 协议：理想 $|+\rangle^{\otimes 16}$ 与制备 NQS 起态的稀疏 Krylov ED、FullSum 与定期重置链的 MC Heun）
+- [examples/tvmc_laqx_hofstadter.py](../../examples/tvmc_laqx_hofstadter.py) — $8 \times 6$ OBC 4 费米子 Hofstadter quench（LaQX 协议：冻结主干 NNBF + 复输出头、RK4 + 六次平滑谱伪逆、endpoint 与 RK4 stage 平均密度及可选稀疏 Krylov ED）
+
+开发新动力学变体时只需替换 `nqs_torch.dynamics` 中的单一层次，不必重写 `TDVP`、Hamiltonian 或波函数：
+
+- 自定义变分方程 / target：传入实现 `EvolutionRHS.evaluate(time, parameters, context) -> RHSResult` 的 `rhs=`。
+- 自定义线性求解器或谱滤波：传入实现 `TangentSolver.solve(problem) -> (SolveResult, rhs_raw)` 的 `solver=`。
+- 自定义 RK 格式：构造 `integrators.ExplicitRK(tableau=integrators.RKTableau(...), ...)`。
+- 自定义 MC stage 采样策略：传入实现 `stage_samples(state, *, context, estimator)` 的 `sampling=`。
+
+---
+
+[Variational Monte Carlo](vmc.md) · [显存预算](memory.md) · [技术文档](README.md)

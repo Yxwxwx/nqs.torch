@@ -1,0 +1,590 @@
+"""FullSum amplitude/log tangent maps, MC tangent maps, and McLachlan TDVP RHS."""
+
+from functools import partial
+from time import perf_counter
+from typing import Any, Literal
+
+import torch
+from torch.func import jacrev, jvp, vmap
+
+from nqs_torch._precision.failure import before_collective
+from nqs_torch._wavefunction import check_wavefunction_values
+from nqs_torch.distributed import SampleParallel
+from nqs_torch.gradient import trainable_parameters, vjp
+from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten, unflatten
+from nqs_torch.optimizer._qgt import QGT
+from nqs_torch.vqs._full_sum_state import FullSumEvaluation, FullSumState
+from nqs_torch.vqs._mc_state import MCState, MonteCarloEstimate
+
+from ._protocols import RHSResult, TangentProblem
+
+
+class FullSumTangentMap:
+    """Horizontal tangent operator A = B - z (zᴴ B) on a FullSumState.
+
+    Uses node-safe amplitude derivatives ``model.amplitude(x, log_scale=s)`` whenever
+    nodes exist (or when explicitly requested). When no nodes are present and
+    ``use_amplitude="auto"``, uses the algebraically identical log-derivative path
+    so ordinary PyTorch modules without ``amplitude`` work seamlessly.
+    """
+
+    def __init__(
+        self,
+        state: FullSumState,
+        evaluation: FullSumEvaluation,
+        *,
+        use_amplitude: Literal["auto", True, False] = "auto",
+    ):
+        self.state = state
+        self.evaluation = evaluation
+        self.model = state.model
+        self.x = evaluation.samples.configurations
+        self.z = evaluation.state.to(torch.complex128)
+        self.log_scale = evaluation.log_scale.detach()
+        self.inv_sqrt_norm = evaluation.norm_sq.rsqrt().detach()
+        self.parallel: SampleParallel = state.parallel
+        self.chunk_size = state.chunk_size
+        self.device = self.x.device
+        named = [(k, p.detach()) for k, p in self.model.named_parameters() if p.requires_grad]
+        self.names, self.parameters = map(tuple, zip(*named, strict=True))
+        self.n_parameters = sum(p.numel() for p in self.parameters)
+
+        amplitude_fn = getattr(self.model, "amplitude", None)
+        if evaluation.has_node:
+            if amplitude_fn is None:
+                raise ValueError("differentiation at a node requires model.amplitude")
+            self.mode = "amplitude"
+        elif use_amplitude is True:
+            if amplitude_fn is None:
+                raise ValueError("use_amplitude=True requires model.amplitude")
+            self.mode = "amplitude"
+        else:
+            self.mode = "log"
+        self._amplitude_fn = amplitude_fn
+        self._log_derivs: LogDerivatives | None = (
+            LogDerivatives(self.model, self.x, chunk_size=self.chunk_size)
+            if self.mode == "log"
+            else None
+        )
+        self._jacobian_cache: torch.Tensor | None = None
+        self._design_cache: torch.Tensor | None = None
+
+    def _amp_call(self, parameters, states):
+        # Functional call for model.amplitude(x, log_scale=s) with s fixed/detached.
+        state_dict = dict(zip(self.names, parameters, strict=True))
+        # torch.func.functional_call supports calling arbitrary methods via functional_call?
+        # No: functional_call invokes forward. To bind parameters safely for amplitude(),
+        # we temporarily use torch.func.functional_call on a lightweight adapter or autograd.
+        return _call_amplitude_functional(self.model, state_dict, states, self.log_scale)
+
+    def _single_amp(self, parameters, state):
+        val = self._amp_call(parameters, state[None])[0]
+        if val.is_complex():
+            return torch.stack((val.real, val.imag))
+        return torch.stack((val, torch.zeros_like(val)))
+
+    def _amp_jacobian_autograd(self, states, output):
+        params = trainable_parameters(self.model)
+        assert self._amplitude_fn is not None
+        values = check_wavefunction_values(
+            self._amplitude_fn(states, log_scale=self.log_scale), states
+        )
+        output.zero_()
+        if not values.requires_grad:
+            return
+        components = (values.real, values.imag) if values.is_complex() else (values,)
+        for part, target in zip(components, (output.real, output.imag)):
+            for value, row in zip(part, target, strict=True):
+                grads = torch.autograd.grad(value, params, retain_graph=True, allow_unused=True)
+                row.copy_(
+                    flatten(
+                        g if g is not None else torch.zeros_like(p)
+                        for g, p in zip(grads, params, strict=True)
+                    )
+                )
+
+    @torch.enable_grad()
+    def _amplitude_raw_jacobian(self):
+        """Compute B = (d a / d theta) / sqrt(N) as complex128 [D_local, P]."""
+        jac = torch.empty(
+            (len(self.x), self.n_parameters), device=self.device, dtype=torch.complex128
+        )
+        if not len(self.x):
+            return jac
+        differentials = vmap(jacrev(self._single_amp), in_dims=(None, 0))
+        for start in range(0, len(self.x), self.chunk_size):
+            states = self.x[start : start + self.chunk_size]
+            rows = jac[start : start + len(states)]
+            components = None
+            if differentials is not None:
+                try:
+                    components = differentials(self.parameters, states)
+                except torch.OutOfMemoryError:
+                    raise
+                except RuntimeError:
+                    differentials = None
+            if components is None:
+                self._amp_jacobian_autograd(states, rows)
+                continue
+            offset = 0
+            for result, p in zip(components, self.parameters, strict=True):
+                shaped = result.reshape(len(states), 2, p.numel())
+                rows[:, offset : offset + p.numel()] = torch.complex(shaped[:, 0], shaped[:, 1])
+                offset += p.numel()
+        jac.mul_(self.inv_sqrt_norm)
+        return jac
+
+    def jacobian(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
+        """Materialize horizontal complex128 tangent A [D_local, P] within budget."""
+        if self._jacobian_cache is not None:
+            return self._jacobian_cache
+        budget = (
+            self.state.memory_budget_bytes
+            if memory_budget_bytes is None
+            else min(memory_budget_bytes, self.state.memory_budget_bytes)
+        )
+        required = 16 * len(self.x) * self.n_parameters
+        max_req = int(
+            self.parallel.max_(torch.tensor(required, device=self.device, dtype=torch.int64)).item()
+        )
+        if max_req > budget:
+            raise MemoryError(
+                f"FullSum dense tangent Jacobian requires about {max_req} bytes; limit {budget}"
+            )
+        if self.mode == "amplitude":
+            B = before_collective(self._amplitude_raw_jacobian)
+            overlap = self.parallel.sum_(self.z.conj() @ B)
+            A = B - self.z[:, None] * overlap[None, :]
+        else:
+            assert self._log_derivs is not None
+            log_jac = before_collective(self._log_derivs.jacobian)
+            weights = self.z.abs().square()
+            mean = self.parallel.sum_((weights[:, None] * log_jac).sum(0))
+            A = (log_jac - mean[None, :]) * self.z[:, None]
+        self._jacobian_cache = A
+        return A
+
+    def design(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
+        """Realified [2*D_local, P] design matrix X = [Re(A); Im(A)]."""
+        if self._design_cache is None:
+            A = self.jacobian(memory_budget_bytes=memory_budget_bytes)
+            self._design_cache = torch.cat((A.real, A.imag), dim=0)
+        return self._design_cache
+
+    def realify(self, target: torch.Tensor) -> torch.Tensor:
+        """Realify complex horizontal target u [D_local] into [Re(u); Im(u)]."""
+        u = target.to(torch.complex128)
+        return torch.cat((u.real, u.imag), dim=0)
+
+    @torch.enable_grad()
+    def jvp(self, velocity: torch.Tensor) -> torch.Tensor:
+        """Apply horizontal tangent A v = B v - z (zᴴ B v) without allocating D x P."""
+        if self._jacobian_cache is not None:
+            return self._jacobian_cache @ velocity.to(torch.complex128)
+        if self.mode == "log":
+            assert self._log_derivs is not None
+            ov = before_collective(self._log_derivs.jvp, velocity)
+            weights = self.z.abs().square()
+            mean = self.parallel.sum_((weights * ov).sum())
+            return (ov - mean) * self.z
+        # Amplitude JVP
+        direction = unflatten(velocity, self.parameters)
+        bv = torch.empty(len(self.x), device=self.device, dtype=torch.complex128)
+        for start in range(0, len(self.x), self.chunk_size):
+            states = self.x[start : start + self.chunk_size]
+            try:
+                deriv = jvp(lambda p: self._amp_call(p, states), (self.parameters,), (direction,))[
+                    1
+                ]
+            except RuntimeError:
+                # Fallback via row-wise Jacobian chunk if module uses non-forward-AD op
+                chunk_jac = torch.empty(
+                    (len(states), self.n_parameters),
+                    device=self.device,
+                    dtype=torch.complex128,
+                )
+                self._amp_jacobian_autograd(states, chunk_jac)
+                deriv = chunk_jac @ velocity.to(torch.complex128)
+            bv[start : start + len(states)] = deriv
+        bv.mul_(self.inv_sqrt_norm)
+        overlap = self.parallel.sum_(torch.vdot(self.z, bv))
+        return bv - overlap * self.z
+
+    def adjoint(self, target: torch.Tensor) -> torch.Tensor:
+        """Compute Re(Aᴴ target) globally across ranks."""
+        u = target.to(torch.complex128)
+        if self._jacobian_cache is not None:
+            return self.parallel.sum_((self._jacobian_cache.conj().T @ u).real.contiguous())
+        overlap = self.parallel.sum_(torch.vdot(self.z, u))
+        u_perp = u - overlap * self.z
+        if self.mode == "log":
+            assert self._log_derivs is not None
+            cotangent = self.z.conj() * u_perp
+            grads = before_collective(self._log_derivs.adjoint, cotangent)
+            return self.parallel.sum_(flatten(grads))
+        assert self._amplitude_fn is not None
+        call = partial(self._amplitude_fn, log_scale=self.log_scale)
+        params = trainable_parameters(self.model)
+        grads = before_collective(
+            vjp, call, params, self.x, u_perp * self.inv_sqrt_norm, chunk_size=self.chunk_size
+        )
+        return self.parallel.sum_(flatten(grads))
+
+    def metric_matvec(self, velocity: torch.Tensor) -> torch.Tensor:
+        """Apply unregularized real metric G v = Re(Aᴴ A v)."""
+        if self._design_cache is not None:
+            X = self._design_cache
+            return self.parallel.sum_(X.T @ (X @ velocity))
+        return self.adjoint(self.jvp(velocity))
+
+    def dense_metric(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
+        """Materialize G = Re(Aᴴ A) within memory budget."""
+        budget = (
+            self.state.memory_budget_bytes
+            if memory_budget_bytes is None
+            else min(memory_budget_bytes, self.state.memory_budget_bytes)
+        )
+        if self.n_parameters**2 * 8 > budget:
+            raise MemoryError("dense FullSum metric exceeds the parameter-space memory budget")
+        X = self.design(memory_budget_bytes=budget - self.n_parameters**2 * 8)
+        return self.parallel.sum_(X.T @ X)
+
+    def diagonal(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
+        """Return diag(G) from the realified horizontal tangent."""
+        X = self.design(memory_budget_bytes=memory_budget_bytes)
+        return self.parallel.sum_(X.square().sum(0))
+
+
+def _call_amplitude_functional(model, param_dict, states, log_scale):
+    """Evaluate model.amplitude(states, log_scale=log_scale) with functional parameter binding."""
+
+    # PyTorch functional_call invokes forward(); wrap in a thin shim module when needed.
+    # For torch.func.jacrev/jvp, reparametrize via functional_call on a method wrapper.
+    class _AmplitudeWrapper(torch.nn.Module):
+        def __init__(self, inner):
+            super().__init__()
+            self.inner = inner
+
+        def forward(self, x):
+            return self.inner.amplitude(x, log_scale=log_scale)
+
+    from torch.func import functional_call
+
+    wrapper = _AmplitudeWrapper(model)
+    prefixed = {f"inner.{k}": v for k, v in param_dict.items()}
+    return functional_call(wrapper, prefixed, (states,))
+
+
+class MCTangentMap:
+    """Weighted centered log-derivative tangent map for MCState."""
+
+    def __init__(
+        self,
+        state: MCState,
+        raw_estimate: MonteCarloEstimate,
+        deriv_estimate: MonteCarloEstimate,
+        *,
+        chunk_size: int,
+    ):
+        self.state = state
+        self.model = state.model
+        self.raw_estimate = raw_estimate
+        self.deriv_estimate = deriv_estimate
+        self.parallel: SampleParallel = state.parallel
+        self.chunk_size = chunk_size
+        self.device = deriv_estimate.samples.configurations.device
+        self.derivatives = LogDerivatives(
+            self.model, deriv_estimate.samples.configurations, chunk_size=chunk_size
+        )
+        self.n_parameters = self.derivatives.n_parameters
+        self._qgt_cache: QGT | None = None
+        self._raw_jacobian_cache: torch.Tensor | None = None
+
+    def qgt(self, *, memory_budget_bytes: int = 1 << 28) -> QGT:
+        """Materialize centered realified QGT on deriv_estimate within budget."""
+        if self._qgt_cache is not None:
+            return self._qgt_cache
+        b, p = len(self.derivatives.x), self.n_parameters
+        req = 64 * b * p + 24 * p * p
+        max_req = int(
+            self.parallel.max_(torch.tensor(req, device=self.device, dtype=torch.int64)).item()
+        )
+        if max_req > memory_budget_bytes:
+            raise MemoryError(
+                f"dense MC log derivatives require about {max_req} bytes; limit {memory_budget_bytes}"
+            )
+        jac = before_collective(self.derivatives.jacobian)
+        self._qgt_cache = QGT(jac, self.deriv_estimate.weights, parallel=self.parallel)
+        return self._qgt_cache
+
+    def raw_jacobian(self, *, memory_budget_bytes: int = 1 << 28) -> torch.Tensor:
+        """Compute log-derivative Jacobian on the raw (unmerged) estimate rows for SNR."""
+        if self._raw_jacobian_cache is not None:
+            return self._raw_jacobian_cache
+        raw_x = self.raw_estimate.samples.configurations
+        deriv_x = self.deriv_estimate.samples.configurations
+        if raw_x is deriv_x and self._qgt_cache is not None:
+            # Re-derive O or cache directly
+            pass
+        b, p = len(raw_x), self.n_parameters
+        req = 64 * b * p
+        max_req = int(
+            self.parallel.max_(torch.tensor(req, device=self.device, dtype=torch.int64)).item()
+        )
+        if max_req > memory_budget_bytes:
+            raise MemoryError(
+                f"SNR raw Jacobian requires about {max_req} bytes; limit {memory_budget_bytes}"
+            )
+        raw_derivs = LogDerivatives(self.model, raw_x, chunk_size=self.chunk_size)
+        self._raw_jacobian_cache = before_collective(raw_derivs.jacobian)
+        return self._raw_jacobian_cache
+
+    def jvp(self, velocity: torch.Tensor) -> torch.Tensor:
+        """Apply sqrt(W) D v on deriv_estimate."""
+        projected = before_collective(self.derivatives.jvp, velocity)
+        w = self.deriv_estimate.weights
+        mean = self.parallel.sum_((w * projected).sum())
+        return w.sqrt() * (projected - mean)
+
+    def adjoint(self, target: torch.Tensor) -> torch.Tensor:
+        """Compute Re(Dᴴ W target) globally (target is un-sqrt-weighted per sample)."""
+        w = self.deriv_estimate.weights
+        target = target.to(torch.complex128 if target.is_complex() else torch.float64)
+        mean = self.parallel.sum_((w * target).sum())
+        centered = target - mean
+        grads = before_collective(self.derivatives.adjoint, w * centered)
+        return self.parallel.sum_(flatten(grads))
+
+    def metric_matvec(self, velocity: torch.Tensor) -> torch.Tensor:
+        """Apply unregularized real metric G v = Re(Dᴴ W D v)."""
+        if self._qgt_cache is not None:
+            return self._qgt_cache.matvec(velocity, diag_shift=0.0)
+        projected = before_collective(self.derivatives.jvp, velocity)
+        w = self.deriv_estimate.weights
+        mean = self.parallel.sum_((w * projected).sum())
+        grads = before_collective(self.derivatives.adjoint, w * (projected - mean))
+        return self.parallel.sum_(flatten(grads))
+
+
+def compute_mc_raw_variance(
+    raw_estimate: MonteCarloEstimate, parallel: SampleParallel
+) -> torch.Tensor:
+    """Compute exact unmerged sample variance Var(H) = sum w |delta E|^2 (+ m2_abs)."""
+    delta = raw_estimate.centered_values
+    w = raw_estimate.weights
+    var = (w * delta.abs().square()).sum()
+    if raw_estimate.m2_abs is not None:
+        count = raw_estimate.samples.counts
+        per_draw = w if count is None else w / count.clamp_min(1)
+        var = var + (per_draw * raw_estimate.m2_abs).sum()
+    return parallel.sum_(var).real
+
+
+def projection_residual(
+    variance: torch.Tensor,
+    velocity: torch.Tensor,
+    rhs_raw: torch.Tensor,
+    metric_matvec,
+) -> float:
+    """Compute physical projection residual r = sqrt(Var(H) + vᵀ G v - 2 vᵀ b).
+
+    Always uses the full formula with unregularized G and b, valid after regularization.
+    """
+    var_val = float(variance.real.item())
+    gv = metric_matvec(velocity)
+    quad = float(velocity.dot(gv).item())
+    lin = float(velocity.dot(rhs_raw).item())
+    r2 = var_val + quad - 2.0 * lin
+    if r2 < 0.0 and r2 > -1e-10 * max(1.0, abs(var_val), abs(quad)):
+        r2 = 0.0
+    return float(max(r2, 0.0) ** 0.5)
+
+
+class McLachlanRHS:
+    """Standard projective McLachlan TDVP RHS for FullSumState and MCState."""
+
+    def __init__(
+        self,
+        state: FullSumState | MCState,
+        operator_schedule,
+        *,
+        propagation: Literal["real", "imag"] = "real",
+        solver,
+        estimator=None,
+        sampling_policy=None,
+        stage_observables: dict[str, Any] | None = None,
+        use_amplitude: Literal["auto", True, False] = "auto",
+    ):
+        if propagation not in ("real", "imag"):
+            raise ValueError("propagation must be 'real' or 'imag'")
+        self.state = state
+        self.operator_schedule = operator_schedule
+        self.propagation: Literal["real", "imag"] = propagation
+        self.solver = solver
+        self.estimator = estimator
+        self.sampling_policy = sampling_policy
+        self.stage_observables = stage_observables or {}
+        self.use_amplitude: Literal["auto", True, False] = use_amplitude
+
+    def evaluate(
+        self,
+        time: float,
+        parameters: torch.Tensor,
+        context: dict[str, Any],
+    ) -> RHSResult:
+        layout = context["layout"]
+        layout.bind(parameters)
+        segment_index = context.get("segment_index")
+        H = before_collective(self.operator_schedule.operator_at, time, segment_index=segment_index)
+        timings = context.setdefault("stage_timings", {})
+
+        if isinstance(self.state, FullSumState):
+            return self._evaluate_full_sum(H, context, timings)
+        if isinstance(self.state, MCState):
+            return self._evaluate_mc(H, context, timings)
+        raise TypeError(f"unsupported variational state for TDVP: {type(self.state).__name__}")
+
+    def _evaluate_full_sum(self, H, context, timings) -> RHSResult:
+        state = self.state
+        assert isinstance(state, FullSumState)
+        t0 = perf_counter()
+        evaluation = state.rayleigh_data(H)
+        timings["local_energy"] = timings.get("local_energy", 0.0) + (perf_counter() - t0)
+
+        t1 = perf_counter()
+        tangent = FullSumTangentMap(state, evaluation, use_amplitude=self.use_amplitude)
+        delta_psi = evaluation.applied - evaluation.energy * evaluation.state
+        target = (-1j * delta_psi) if self.propagation == "real" else (-delta_psi)
+        timings["derivatives"] = timings.get("derivatives", 0.0) + (perf_counter() - t1)
+
+        problem = TangentProblem(
+            tangent=tangent,
+            target=target,
+            propagation=self.propagation,
+            energy=evaluation.energy,
+            variance=evaluation.variance,
+            metadata={
+                "backend": "full_sum",
+                "has_node": evaluation.has_node,
+                "tangent_mode": tangent.mode,
+                "n_parameters": tangent.n_parameters,
+            },
+        )
+        t2 = perf_counter()
+        solve_res, rhs_raw = self.solver.solve(problem)
+        timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t2)
+
+        proj_res = projection_residual(
+            evaluation.variance, solve_res.direction, rhs_raw, tangent.metric_matvec
+        )
+        stage_obs = {}
+        if self.stage_observables:
+            for name, op in self.stage_observables.items():
+                val = state.expect(op)
+                stage_obs[name] = val.item()
+
+        diagnostics = {
+            "energy": float(evaluation.energy.real.item()),
+            "energy_imag": float(evaluation.energy.imag.item())
+            if evaluation.energy.is_complex()
+            else 0.0,
+            "variance": float(evaluation.variance.real.item()),
+            "projection_residual": proj_res,
+            "linear_residual": float(solve_res.residual),
+            "solver_iterations": int(solve_res.iterations),
+            "effective_rank": solve_res.effective_rank,
+            "condition_number": solve_res.condition_number,
+            "has_node": evaluation.has_node,
+            "tangent_mode": tangent.mode,
+            "ess_fraction": 1.0,
+            "max_weight": float(evaluation.state.abs().square().max().item())
+            if len(evaluation.state)
+            else 0.0,
+        }
+        return RHSResult(
+            velocity=solve_res.direction.to(torch.float64),
+            diagnostics=diagnostics,
+            raw_metric_matvec=tangent.metric_matvec,
+            normalized_state=evaluation.state,
+            stage_observables=stage_obs if stage_obs else None,
+        )
+
+    def _evaluate_mc(self, H, context, timings) -> RHSResult:
+        state = self.state
+        assert isinstance(state, MCState)
+        state.reset(chains=False)
+        t0 = perf_counter()
+        samples, sample_meta = self.sampling_policy.stage_samples(
+            state, context=context, estimator=self.estimator
+        )
+        timings["sampling"] = timings.get("sampling", 0.0) + (perf_counter() - t0)
+
+        t1 = perf_counter()
+        raw_estimate = state.estimate(H, estimator=self.estimator, samples=samples)
+        timings["local_energy"] = timings.get("local_energy", 0.0) + (perf_counter() - t1)
+
+        raw_variance = compute_mc_raw_variance(raw_estimate, state.parallel)
+        deriv_estimate = raw_estimate.for_derivatives
+
+        t2 = perf_counter()
+        tangent = MCTangentMap(state, raw_estimate, deriv_estimate, chunk_size=state.chunk_size)
+        delta_e = deriv_estimate.centered_values
+        target = (-1j * delta_e) if self.propagation == "real" else (-delta_e)
+        timings["derivatives"] = timings.get("derivatives", 0.0) + (perf_counter() - t2)
+
+        problem = TangentProblem(
+            tangent=tangent,
+            target=target,
+            propagation=self.propagation,
+            energy=raw_estimate.mean,
+            variance=raw_variance,
+            metadata={
+                "backend": "mc",
+                "sample_meta": sample_meta,
+                "n_parameters": tangent.n_parameters,
+                "sampler": state.sampler,
+            },
+        )
+        t3 = perf_counter()
+        solve_res, rhs_raw = self.solver.solve(problem)
+        timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t3)
+
+        proj_res = projection_residual(
+            raw_variance, solve_res.direction, rhs_raw, tangent.metric_matvec
+        )
+        stage_obs = {}
+        if self.stage_observables:
+            for name, op in self.stage_observables.items():
+                if callable(op) and not hasattr(op, "connections"):
+                    stage_obs[name] = op(state, samples)
+                else:
+                    est = state.estimate(op, estimator=self.estimator, samples=samples)
+                    stage_obs[name] = est.mean.item()
+
+        local_max_w = (
+            raw_estimate.weights.max()
+            if len(raw_estimate.weights)
+            else raw_estimate.weights.new_zeros(())
+        )
+        global_max_w = float(state.parallel.max_(local_max_w.clone()).item())
+        diagnostics = {
+            "energy": float(raw_estimate.mean.real.item()),
+            "energy_imag": float(raw_estimate.mean.imag.item())
+            if raw_estimate.mean.is_complex()
+            else 0.0,
+            "variance": float(raw_variance.real.item()),
+            "projection_residual": proj_res,
+            "sampled_residual": proj_res,
+            "linear_residual": float(solve_res.residual),
+            "solver_iterations": int(solve_res.iterations),
+            "effective_rank": solve_res.effective_rank,
+            "condition_number": solve_res.condition_number,
+            "ess_fraction": sample_meta.get("ess_fraction", 1.0),
+            "max_weight": global_max_w,
+        }
+        return RHSResult(
+            velocity=solve_res.direction.to(torch.float64),
+            diagnostics=diagnostics,
+            raw_metric_matvec=tangent.metric_matvec,
+            stage_observables=stage_obs if stage_obs else None,
+        )

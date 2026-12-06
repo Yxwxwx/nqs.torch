@@ -130,19 +130,59 @@ class MinSR:
 
     def solve(self, qgt, centered_energy, *, counts=None):
         """Solve the realified sample-space system and check the primal residual."""
-        return self._solve_with_force(qgt, centered_energy, counts)[0]
+        return self._solve_target_with_force(qgt, 2 * centered_energy, counts)[0]
+
+    def solve_target(self, qgt, target, *, diag_scale=0.0, diag_regularization=None, counts=None):
+        """Solve (G + diag(r)) v = Re(Dᴴ W target) via the exact (whitened) dual system."""
+        return self._solve_target_with_force(
+            qgt,
+            target,
+            counts,
+            diag_scale=diag_scale,
+            diag_regularization=diag_regularization,
+        )[0]
 
     def _solve_with_force(self, qgt, centered_energy, counts):
+        return self._solve_target_with_force(qgt, 2 * centered_energy, counts)
+
+    def _solve_target_with_force(
+        self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None
+    ):
         if not self._legacy_solver and qgt.parallel.group is not None and not coordinated():
             with coordination_scope(qgt.parallel, qgt.design.device):
-                return self._solve_with_force(qgt, centered_energy, counts)
-        shift = diagonal_shift(self.diag_shift)
+                return self._solve_target_with_force(
+                    qgt,
+                    target,
+                    counts,
+                    diag_scale=diag_scale,
+                    diag_regularization=diag_regularization,
+                )
+        general_diag = diag_scale != 0.0 or diag_regularization is not None
+        if general_diag:
+            reg = qgt.regularization_diagonal(
+                diag_shift=self.diag_shift,
+                diag_scale=diag_scale,
+                diag_regularization=diag_regularization,
+            )
+            if not bool((reg > 0).all()):
+                raise ValueError(
+                    "whitened dual MinSR requires strictly positive diagonal regularization"
+                )
+            shift = 1.0
+            inv_sqrt = reg.rsqrt()
+        else:
+            reg = None
+            inv_sqrt = None
+            shift = diagonal_shift(self.diag_shift)
         rows, parallel = qgt.design, qgt.parallel
+        whitened = rows if inv_sqrt is None else rows * inv_sqrt[None, :]
         if counts is None:
             counts = parallel.row_counts(len(rows), rows.device)
         global_rows = sum(counts)
         width = parallel.partition(qgt.n_parameters)[1]
-        operand_bytes = rows.element_size() * (2 * rows.numel() + global_rows * width)
+        operand_bytes = rows.element_size() * (
+            (3 if general_diag else 2) * rows.numel() + global_rows * width
+        )
         replicated = operand_bytes + 24 * global_rows**2
         if self.memory_budget_bytes == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
@@ -165,9 +205,9 @@ class MinSR:
             )
         else:
             _require_workspace(replicated, self.memory_budget_bytes, rows.device, parallel)
-        local_epsilon = qgt._epsilon(centered_energy)
+        local_epsilon = qgt.realify(target)
         epsilon = parallel.gather_vector(local_epsilon, counts)
-        column_shard = parallel.shard_columns(rows, counts)
+        column_shard = parallel.shard_columns(whitened, counts)
         if layout.sharded:
             gram = before_collective(rows.new_zeros, layout.shape)
             for owner, offset, first, stop in layout.tiles(tile):
@@ -177,26 +217,37 @@ class MinSR:
             gram = parallel.sum_(before_collective(torch.mm, column_shard, column_shard.T))
         offset = sum(counts[: parallel.rank])
 
-        def lift(vector):
+        def lift_residual(vector):
             local = vector[offset : offset + len(rows)]
             return parallel.sum_(before_collective(torch.mv, rows.T, local))
 
-        target = parallel.sum_(rows.T @ local_epsilon)
+        rhs_force = parallel.sum_(rows.T @ local_epsilon)
         if self._legacy_solver:
             gram.diagonal().add_(shift)
             coefficients = before_collective(positive_definite, gram, epsilon)
             iterations, dual = 1, None
         else:
             coefficients, iterations, dual = self._solve_gram(
-                layout, gram, epsilon, shift, lift, target
+                layout, gram, epsilon, shift, lift_residual, rhs_force
             )
         del gram, column_shard
-        vector = parallel.sum_(rows.T @ coefficients[offset : offset + len(rows)])
-        residual = relative_residual(lambda p: qgt.matvec(p, diag_shift=shift), vector, target)
-        self._check_primal(residual)
-        return SolveResult(vector, residual, iterations, dual), target
+        local_coef = coefficients[offset : offset + len(rows)]
+        if inv_sqrt is None:
+            vector = parallel.sum_(rows.T @ local_coef)
 
-    def _factored(self, derivatives, estimate, gradient, parallel):
+            def matvec(p):
+                return qgt.matvec(p, diag_shift=shift)
+        else:
+            vector = parallel.sum_(whitened.T @ local_coef) * inv_sqrt
+
+            def matvec(p):
+                return qgt.matvec(p, diag_regularization=reg)
+
+        residual = relative_residual(matvec, vector, rhs_force)
+        self._check_primal(residual)
+        return SolveResult(vector, residual, iterations, dual), rhs_force
+
+    def _factored(self, derivatives, estimate, gradient, parallel, *, target=None):
         if self.memory_budget_bytes == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         layout, metadata = optional_collective(
@@ -218,6 +269,44 @@ class MinSR:
             self.memory_budget_bytes,
             parallel,
             policy=self,
+            target=target,
+        )
+
+    def direction_target(
+        self,
+        model,
+        estimate,
+        target,
+        *,
+        diag_scale=0.0,
+        diag_regularization=None,
+        chunk_size,
+        parallel,
+    ):
+        """Solve the sample-space system for an explicit complex or real target."""
+        if not self._legacy_solver and parallel.group is not None and not coordinated():
+            with coordination_scope(parallel, estimate.samples.configurations.device):
+                return self.direction_target(
+                    model,
+                    estimate,
+                    target,
+                    diag_scale=diag_scale,
+                    diag_regularization=diag_regularization,
+                    chunk_size=chunk_size,
+                    parallel=parallel,
+                )
+        derivatives = _derivatives(model, estimate, chunk_size)
+        if diag_scale == 0.0 and diag_regularization is None:
+            result = self._factored(derivatives, estimate, None, parallel, target=target)
+            if result is not None:
+                return result
+        qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
+        return self._solve_target_with_force(
+            qgt,
+            target,
+            counts,
+            diag_scale=diag_scale,
+            diag_regularization=diag_regularization,
         )
 
     def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
@@ -278,6 +367,57 @@ class MatrixFreeSR:
     tolerance: float = 1e-6
     max_steps: int = 100
     linearization_budget_bytes: int = 128 << 20
+
+    def direction_target(
+        self,
+        model,
+        estimate,
+        target,
+        *,
+        diag_regularization=None,
+        chunk_size,
+        parallel,
+    ):
+        """Solve (G + diag(r)) v = Re(Dᴴ W target) matrix-free via chunked JVP/VJP."""
+        derivatives = _derivatives(model, estimate, chunk_size)
+        budget = self.linearization_budget_bytes - compute_operand_bytes()
+        before_collective(derivatives.prepare, budget)
+        weights = estimate.weights
+        device = estimate.samples.configurations.device
+        if diag_regularization is not None:
+            shift = diagonal_shift(self.diag_shift, allow_zero=True)
+            reg = torch.as_tensor(diag_regularization, dtype=torch.float64, device=device)
+            if reg.shape != (derivatives.n_parameters,):
+                raise ValueError(
+                    f"diag_regularization must have shape ({derivatives.n_parameters},)"
+                )
+            if not torch.isfinite(reg).all() or (reg < 0).any():
+                raise ValueError("diag_regularization must be finite and nonnegative")
+            total_reg = reg + shift
+            if not bool((total_reg > 0).all()):
+                raise ValueError("MatrixFreeSR requires strictly positive diagonal regularization")
+        else:
+            shift = diagonal_shift(self.diag_shift)
+            total_reg = None
+        target = target.to(torch.complex128 if target.is_complex() else torch.float64)
+        mean_target = parallel.sum_((weights * target).sum())
+        centered_target = target - mean_target
+        rhs = parallel.sum_(
+            flatten(before_collective(derivatives.adjoint, weights * centered_target))
+        )
+
+        def matvec(vector):
+            projected = before_collective(derivatives.jvp, vector)
+            mean = parallel.sum_((weights * projected).sum())
+            centered = weights * (projected - mean)
+            result = before_collective(derivatives.adjoint, centered)
+            applied = parallel.sum_(flatten(result))
+            return applied + (shift * vector if total_reg is None else total_reg * vector)
+
+        return (
+            conjugate_gradient(matvec, rhs, tolerance=self.tolerance, max_steps=self.max_steps),
+            rhs,
+        )
 
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
         shift = diagonal_shift(self.diag_shift)

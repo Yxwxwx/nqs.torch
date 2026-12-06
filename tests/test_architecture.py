@@ -14,6 +14,7 @@ PACKAGE = SOURCE / "nqs_torch"
 DOMAINS = {
     "checkpoint",
     "driver",
+    "dynamics",
     "estimator",
     "exact",
     "gradient",
@@ -82,14 +83,20 @@ def test_import_boundaries():
                 reason = "native build entry points belong in _native"
             elif layer == "hilbert" and target in DOMAINS:
                 reason = "Hilbert spaces are independent of their algorithm consumers"
-            elif layer == "models" and target in {"hamiltonian", "driver"}:
-                reason = "wavefunctions are independent of Hamiltonians and VMC drivers"
-            elif layer == "gradient" and target in {"driver", "optimizer"}:
-                reason = "derivative computation does not select a training update"
-            elif layer in {"sampler", "estimator"} and target in {"driver", "optimizer"}:
-                reason = "sampling and estimation do not select or apply training updates"
-            elif layer == "optimizer" and target in {"driver", "hamiltonian", "models"}:
+            elif layer == "models" and target in {"hamiltonian", "driver", "dynamics"}:
+                reason = "wavefunctions are independent of Hamiltonians and VMC/TDVP drivers"
+            elif layer == "gradient" and target in {"driver", "dynamics", "optimizer"}:
+                reason = "derivative computation does not select a training or dynamics update"
+            elif layer in {"sampler", "estimator"} and target in {
+                "driver",
+                "dynamics",
+                "optimizer",
+            }:
+                reason = "sampling and estimation do not select or apply training/dynamics updates"
+            elif layer == "optimizer" and target in {"driver", "dynamics", "hamiltonian", "models"}:
                 reason = "natural-gradient solvers consume numerical data and model capabilities"
+            elif layer == "dynamics" and target in {"driver", "hamiltonian", "models"}:
+                reason = "dynamics layers remain independent of drivers, Hamiltonians, and specific models"
             elif layer == "hamiltonian" and target in {
                 "models",
                 "sampler",
@@ -98,8 +105,9 @@ def test_import_boundaries():
                 "estimator",
                 "vqs",
                 "driver",
+                "dynamics",
             }:
-                reason = "Hamiltonian construction is independent of the VMC workflow"
+                reason = "Hamiltonian construction is independent of the VMC/TDVP workflow"
             elif (
                 layer == "_kernels"
                 and target in DOMAINS

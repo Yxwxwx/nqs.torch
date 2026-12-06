@@ -1,0 +1,467 @@
+"""Unified explicit Runge-Kutta engine, tableaus, and adaptive step controllers."""
+
+from dataclasses import dataclass
+from math import isfinite
+from operator import index
+from typing import Any, Callable, Literal
+
+import torch
+
+from ._protocols import RHSResult, StepRejectedError
+
+
+@dataclass(frozen=True)
+class RKTableau:
+    """Explicit Runge-Kutta Butcher tableau with optional embedded error weights."""
+
+    name: str
+    c: tuple[float, ...]
+    a: tuple[tuple[float, ...], ...]
+    b: tuple[float, ...]
+    order: int
+    b_low: tuple[float, ...] | None = None
+    err_order: int | None = None
+
+    @property
+    def stages(self) -> int:
+        return len(self.c)
+
+    @property
+    def is_embedded(self) -> bool:
+        return self.b_low is not None and self.err_order is not None
+
+
+EULER_TABLEAU = RKTableau(
+    name="euler",
+    c=(0.0,),
+    a=((),),
+    b=(1.0,),
+    order=1,
+)
+
+HEUN_TABLEAU = RKTableau(
+    name="heun",
+    c=(0.0, 1.0),
+    a=((), (1.0,)),
+    b=(0.5, 0.5),
+    order=2,
+)
+
+RK4_TABLEAU = RKTableau(
+    name="rk4",
+    c=(0.0, 0.5, 0.5, 1.0),
+    a=(
+        (),
+        (0.5,),
+        (0.0, 0.5),
+        (0.0, 0.0, 1.0),
+    ),
+    b=(1.0 / 6.0, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 6.0),
+    order=4,
+)
+
+# Bogacki-Shampine 3(2) pair (matches SciPy RK23 / NetKet RK23)
+RK23_TABLEAU = RKTableau(
+    name="rk23_bogacki_shampine",
+    c=(0.0, 1.0 / 2.0, 3.0 / 4.0, 1.0),
+    a=(
+        (),
+        (1.0 / 2.0,),
+        (0.0, 3.0 / 4.0),
+        (2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0),
+    ),
+    b=(2.0 / 9.0, 1.0 / 3.0, 4.0 / 9.0, 0.0),
+    order=3,
+    b_low=(7.0 / 24.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 8.0),
+    err_order=3,
+)
+
+# Dormand-Prince 5(4) pair (matches SciPy RK45 / jVMC 2.0 RK45)
+RK45_TABLEAU = RKTableau(
+    name="rk45_dormand_prince",
+    c=(0.0, 1.0 / 5.0, 3.0 / 10.0, 4.0 / 5.0, 8.0 / 9.0, 1.0, 1.0),
+    a=(
+        (),
+        (1.0 / 5.0,),
+        (3.0 / 40.0, 9.0 / 40.0),
+        (44.0 / 45.0, -56.0 / 15.0, 32.0 / 9.0),
+        (19372.0 / 6561.0, -25360.0 / 2187.0, 64448.0 / 6561.0, -212.0 / 729.0),
+        (9017.0 / 3168.0, -355.0 / 33.0, 46732.0 / 5247.0, 49.0 / 176.0, -5103.0 / 18656.0),
+        (35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0),
+    ),
+    b=(35.0 / 384.0, 0.0, 500.0 / 1113.0, 125.0 / 192.0, -2187.0 / 6784.0, 11.0 / 84.0, 0.0),
+    order=5,
+    b_low=(
+        5179.0 / 57600.0,
+        0.0,
+        7571.0 / 16695.0,
+        393.0 / 640.0,
+        -92097.0 / 339200.0,
+        187.0 / 2100.0,
+        1.0 / 40.0,
+    ),
+    err_order=5,
+)
+
+
+def phase_aligned_ray_distance(z_a: torch.Tensor, z_b: torch.Tensor, parallel) -> float:
+    """Compute min_phi ||z_a - e^{i phi} z_b||_2 without catastrophic cancellation."""
+    za = z_a.to(torch.complex128)
+    zb = z_b.to(torch.complex128)
+    overlap = parallel.sum_(torch.vdot(za, zb))
+    mag = overlap.abs()
+    if float(mag.item()) > 0.0:
+        # vdot(za, phase * zb) = phase * overlap = |overlap| > 0 when phase = conj(overlap)/|overlap|
+        phase = overlap.conj() / mag
+        diff = za - phase * zb
+    else:
+        diff = za - zb
+    dist_sq = parallel.sum_(diff.abs().square().sum()).real
+    return float(dist_sq.clamp_min(0.0).sqrt().item())
+
+
+@dataclass(frozen=True)
+class RKAttemptResult:
+    """Outcome of a single RK step attempt before commit or rollback."""
+
+    accepted: bool
+    theta_next: torch.Tensor
+    dt_used: float
+    dt_next: float
+    error_ratio: float | None
+    rhs_evals: int
+    stage_results: tuple[RHSResult, ...]
+    stage_average_observables: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class ExplicitRK:
+    """Unified explicit Runge-Kutta stepper with optional deterministic adaptive control."""
+
+    tableau: RKTableau
+    dt: float = 1e-3
+    adaptive: bool = False
+    atol: float = 1e-6
+    rtol: float = 0.0
+    norm: Literal["state", "qgt", "parameter"] | Callable[..., float] = "state"
+    min_dt: float = 1e-8
+    max_dt: float = 1.0
+    max_rejections: int = 20
+    safety: float = 0.9
+    min_factor: float = 0.2
+    max_factor: float = 5.0
+
+    def __post_init__(self):
+        if not isfinite(self.dt) or self.dt <= 0:
+            raise ValueError("dt must be finite and positive")
+        if self.adaptive:
+            if not self.tableau.is_embedded:
+                raise ValueError(f"tableau {self.tableau.name!r} has no embedded error estimate")
+            if not (
+                isfinite(self.atol) and self.atol >= 0 and isfinite(self.rtol) and self.rtol >= 0
+            ):
+                raise ValueError("atol and rtol must be finite and nonnegative")
+            if self.atol == 0.0 and self.rtol == 0.0:
+                raise ValueError("at least one of atol or rtol must be positive when adaptive=True")
+            if not (isfinite(self.min_dt) and self.min_dt > 0):
+                raise ValueError("min_dt must be finite and positive")
+            if not (isfinite(self.max_dt) and self.max_dt >= self.min_dt):
+                raise ValueError("max_dt must be finite and >= min_dt")
+            if index(self.max_rejections) < 1:
+                raise ValueError("max_rejections must be positive")
+            if not (0 < self.safety < 1):
+                raise ValueError("safety must be in (0, 1)")
+            if not (0 < self.min_factor < 1 < self.max_factor):
+                raise ValueError("require 0 < min_factor < 1 < max_factor")
+            if not callable(self.norm) and self.norm not in ("state", "qgt", "parameter"):
+                raise ValueError("norm must be 'state', 'qgt', 'parameter', or a callable")
+
+    @property
+    def live_parameter_vectors(self) -> int:
+        """Number of flat parameter vectors held concurrently during one RK step."""
+        # accepted + trial + stage slopes + optional low-order estimate
+        return 2 + self.tableau.stages + (1 if self.adaptive else 0)
+
+    def attempt(
+        self,
+        rhs,
+        time: float,
+        theta: torch.Tensor,
+        dt: float,
+        context: dict[str, Any],
+    ) -> RKAttemptResult:
+        """Evaluate all tableau stages from accepted theta without mutating theta."""
+        tab = self.tableau
+        slopes: list[torch.Tensor] = []
+        results: list[RHSResult] = []
+        trial = torch.empty_like(theta)
+        attempt_state: dict[str, Any] = {}
+
+        for i in range(tab.stages):
+            t_i = time + tab.c[i] * dt
+            # Always construct stage parameters from accepted theta_n
+            trial.copy_(theta)
+            for j, a_ij in enumerate(tab.a[i]):
+                if a_ij != 0.0:
+                    trial.add_(slopes[j], alpha=dt * a_ij)
+            stage_ctx = dict(context)
+            stage_ctx["stage_index"] = i
+            stage_ctx["stage_time"] = t_i
+            stage_ctx["stage_dt"] = dt
+            stage_ctx["attempt_state"] = attempt_state
+            res = rhs.evaluate(t_i, trial, stage_ctx)
+            if not torch.isfinite(res.velocity).all():
+                if not self.adaptive:
+                    raise StepRejectedError(
+                        f"nonfinite RHS velocity at stage {i} (t={t_i:.6g}, dt={dt:.3e})"
+                    )
+                return RKAttemptResult(
+                    accepted=False,
+                    theta_next=theta,
+                    dt_used=dt,
+                    dt_next=max(self.min_dt, dt * self.min_factor),
+                    error_ratio=float("inf"),
+                    rhs_evals=i + 1,
+                    stage_results=tuple(results),
+                    stage_average_observables=None,
+                )
+            slopes.append(res.velocity)
+            results.append(res)
+
+        theta_high = theta.clone()
+        for b_i, k_i in zip(tab.b, slopes, strict=True):
+            if b_i != 0.0:
+                theta_high.add_(k_i, alpha=dt * b_i)
+
+        stage_avg = _combine_stage_observables(results, tab.b)
+
+        if not self.adaptive:
+            return RKAttemptResult(
+                accepted=True,
+                theta_next=theta_high,
+                dt_used=dt,
+                dt_next=dt,
+                error_ratio=None,
+                rhs_evals=tab.stages,
+                stage_results=tuple(results),
+                stage_average_observables=stage_avg,
+            )
+
+        assert tab.b_low is not None and tab.err_order is not None
+        theta_low = theta.clone()
+        for b_i, k_i in zip(tab.b_low, slopes, strict=True):
+            if b_i != 0.0:
+                theta_low.add_(k_i, alpha=dt * b_i)
+
+        err_vec = theta_high - theta_low
+        error_ratio = self._error_ratio(
+            err_vec,
+            theta=theta,
+            theta_high=theta_high,
+            theta_low=theta_low,
+            stage0=results[0],
+            context=context,
+        )
+        if not isfinite(error_ratio):
+            return RKAttemptResult(
+                accepted=False,
+                theta_next=theta,
+                dt_used=dt,
+                dt_next=max(self.min_dt, dt * self.min_factor),
+                error_ratio=error_ratio,
+                rhs_evals=tab.stages,
+                stage_results=tuple(results),
+                stage_average_observables=None,
+            )
+        accepted = error_ratio <= 1.0
+        if error_ratio == 0.0:
+            factor = self.max_factor
+        else:
+            raw_factor = self.safety * (error_ratio ** (-1.0 / tab.err_order))
+            upper = self.max_factor if accepted else min(0.9, self.max_factor)
+            factor = max(self.min_factor, min(upper, raw_factor))
+        dt_next = max(self.min_dt, min(self.max_dt, dt * factor))
+        return RKAttemptResult(
+            accepted=accepted,
+            theta_next=theta_high if accepted else theta,
+            dt_used=dt,
+            dt_next=dt_next,
+            error_ratio=error_ratio,
+            rhs_evals=tab.stages,
+            stage_results=tuple(results),
+            stage_average_observables=stage_avg if accepted else None,
+        )
+
+    def _error_ratio(
+        self,
+        err_vec: torch.Tensor,
+        *,
+        theta: torch.Tensor,
+        theta_high: torch.Tensor,
+        theta_low: torch.Tensor,
+        stage0: RHSResult,
+        context: dict[str, Any],
+    ) -> float:
+        tol = self.atol + self.rtol
+        if callable(self.norm):
+            return float(
+                self.norm(
+                    err_vec,
+                    {
+                        "theta": theta,
+                        "theta_high": theta_high,
+                        "theta_low": theta_low,
+                        "raw_metric_matvec": stage0.raw_metric_matvec,
+                        "state": context.get("state"),
+                        "layout": context.get("layout"),
+                        "atol": self.atol,
+                        "rtol": self.rtol,
+                    },
+                )
+            )
+        if self.norm == "parameter":
+            scale = self.atol + self.rtol * torch.maximum(theta_high.abs(), theta_low.abs())
+            return float((err_vec / scale).square().mean().sqrt().item())
+        if self.norm == "qgt":
+            if stage0.raw_metric_matvec is None:
+                raise RuntimeError("QGT error norm requires raw_metric_matvec from stage 0")
+            qgt_sq = float(err_vec.dot(stage0.raw_metric_matvec(err_vec)).item())
+            return float(max(qgt_sq, 0.0) ** 0.5) / tol
+        if self.norm == "state":
+            state = context["state"]
+            layout = context["layout"]
+            layout.bind(theta_high)
+            _, z_high, _, _ = state.normalized_state()
+            layout.bind(theta_low)
+            _, z_low, _, _ = state.normalized_state()
+            dist = phase_aligned_ray_distance(z_high, z_low, state.parallel)
+            return dist / tol
+        raise ValueError(f"unknown adaptive norm {self.norm!r}")
+
+    def manifest(self) -> dict[str, Any]:
+        return {
+            "tableau": self.tableau.name,
+            "order": self.tableau.order,
+            "stages": self.tableau.stages,
+            "dt": self.dt,
+            "adaptive": self.adaptive,
+            "atol": self.atol if self.adaptive else None,
+            "rtol": self.rtol if self.adaptive else None,
+            "norm": self.norm
+            if isinstance(self.norm, str)
+            else getattr(self.norm, "__name__", "custom"),
+            "min_dt": self.min_dt if self.adaptive else None,
+            "max_dt": self.max_dt if self.adaptive else None,
+            "max_rejections": self.max_rejections if self.adaptive else None,
+            "safety": self.safety if self.adaptive else None,
+            "fsal": False,
+        }
+
+
+def _combine_stage_observables(results: list[RHSResult], weights: tuple[float, ...]):
+    if not results or results[0].stage_observables is None:
+        return None
+    keys = results[0].stage_observables.keys()
+    combined = {}
+    for key in keys:
+        acc = 0.0
+        for res, b_i in zip(results, weights, strict=True):
+            if b_i != 0.0 and res.stage_observables is not None:
+                acc = acc + b_i * res.stage_observables[key]
+        combined[key] = acc
+    return combined
+
+
+def Euler(*, dt: float = 1e-3) -> ExplicitRK:
+    """First-order explicit Euler integrator."""
+    return ExplicitRK(tableau=EULER_TABLEAU, dt=dt, adaptive=False)
+
+
+def Heun(*, dt: float = 1e-3) -> ExplicitRK:
+    """Second-order explicit trapezoid (Heun) integrator."""
+    return ExplicitRK(tableau=HEUN_TABLEAU, dt=dt, adaptive=False)
+
+
+def RK4(*, dt: float = 1e-3) -> ExplicitRK:
+    """Classical fourth-order four-stage Runge-Kutta integrator."""
+    return ExplicitRK(tableau=RK4_TABLEAU, dt=dt, adaptive=False)
+
+
+def RK23(
+    *,
+    dt: float = 1e-2,
+    adaptive: bool = True,
+    atol: float = 1e-5,
+    rtol: float = 1e-3,
+    norm: Literal["state", "qgt", "parameter"] | Callable[..., float] = "state",
+    min_dt: float = 1e-8,
+    max_dt: float = 1.0,
+    max_rejections: int = 20,
+    safety: float = 0.9,
+    min_factor: float = 0.2,
+    max_factor: float = 5.0,
+) -> ExplicitRK:
+    """Bogacki-Shampine 3(2) explicit Runge-Kutta integrator."""
+    return ExplicitRK(
+        tableau=RK23_TABLEAU,
+        dt=dt,
+        adaptive=adaptive,
+        atol=atol,
+        rtol=rtol,
+        norm=norm,
+        min_dt=min_dt,
+        max_dt=max_dt,
+        max_rejections=max_rejections,
+        safety=safety,
+        min_factor=min_factor,
+        max_factor=max_factor,
+    )
+
+
+def RK45(
+    *,
+    dt: float = 1e-3,
+    adaptive: bool = True,
+    atol: float = 1e-6,
+    rtol: float = 0.0,
+    norm: Literal["state", "qgt", "parameter"] | Callable[..., float] = "state",
+    min_dt: float = 1e-8,
+    max_dt: float = 1.0,
+    max_rejections: int = 20,
+    safety: float = 0.9,
+    min_factor: float = 0.2,
+    max_factor: float = 5.0,
+) -> ExplicitRK:
+    """Dormand-Prince 5(4) explicit Runge-Kutta integrator."""
+    return ExplicitRK(
+        tableau=RK45_TABLEAU,
+        dt=dt,
+        adaptive=adaptive,
+        atol=atol,
+        rtol=rtol,
+        norm=norm,
+        min_dt=min_dt,
+        max_dt=max_dt,
+        max_rejections=max_rejections,
+        safety=safety,
+        min_factor=min_factor,
+        max_factor=max_factor,
+    )
+
+
+__all__ = [
+    "EULER_TABLEAU",
+    "HEUN_TABLEAU",
+    "RK23_TABLEAU",
+    "RK45_TABLEAU",
+    "RK4_TABLEAU",
+    "Euler",
+    "ExplicitRK",
+    "Heun",
+    "RK23",
+    "RK4",
+    "RK45",
+    "RKAttemptResult",
+    "RKTableau",
+    "phase_aligned_ray_distance",
+]

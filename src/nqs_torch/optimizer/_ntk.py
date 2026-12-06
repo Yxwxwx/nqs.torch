@@ -193,7 +193,17 @@ def _packed_factor_views(factors, local_rows, counts, derivative_counts, paralle
 
 
 def factored_minsr(
-    derivatives, layout, metadata, estimate, gradient, shift, budget, parallel, *, policy
+    derivatives,
+    layout,
+    metadata,
+    estimate,
+    gradient,
+    shift,
+    budget,
+    parallel,
+    *,
+    policy,
+    target=None,
 ):
     """Solve on global samples while communicating factor columns instead of Jacobian rows.
 
@@ -253,14 +263,19 @@ def factored_minsr(
     if factors is None:
         return None
 
-    centered = estimate.centered_values
+    if target is None:
+        centered = 2 * estimate.centered_values
+    else:
+        target = target.to(torch.complex128 if target.is_complex() else torch.float64)
+        mean_target = parallel.sum_((estimate.weights * target).sum())
+        centered = target - mean_target
     energy = (
         torch.view_as_real(centered.to(torch.complex128))
         if components == 2
         else centered.real[:, None]
     )
     root_mass = estimate.weights.sqrt()[:, None]
-    rhs = 2 * root_mass * energy
+    rhs = root_mass * energy
     local_rows = torch.cat((estimate.weights[:, None], rhs), dim=1)
     with torch.profiler.record_function("vmc::kernel_gram"):
         local_n, _ = gram_layout.shape
@@ -434,7 +449,7 @@ def factored_minsr(
             return flatten(gradient)
         assert mass is not None
         with torch.profiler.record_function("vmc::force_from_factors"):
-            return adjoint(2 * mass * energy)
+            return adjoint(mass * energy)
 
     offset = sum(counts[: parallel.rank])
 

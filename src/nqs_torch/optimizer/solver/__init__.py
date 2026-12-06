@@ -16,6 +16,11 @@ class SolveResult:
     residual: float
     iterations: int
     dual_residual: float | None = None
+    effective_rank: int | None = None
+    condition_number: float | None = None
+    eigenvalues: torch.Tensor | None = None
+    eigenvectors: torch.Tensor | None = None
+    retained_fraction: float | None = None
 
 
 def relative_residual(apply, x, rhs):
@@ -29,6 +34,90 @@ def positive_definite(matrix, rhs):
     if info != 0:
         raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()}")
     return torch.cholesky_solve(rhs[:, None], factor)[:, 0]
+
+
+def spectral_solve(
+    matrix,
+    rhs,
+    *,
+    hard_cutoff=0.0,
+    smooth_cutoff=0.0,
+    snr_filter=None,
+    psd_tolerance=1e-8,
+    return_spectrum=False,
+):
+    """Rank-aware symmetric eigensolve with hard/smooth 6th-order and optional SNR filtering.
+
+    ``hard_cutoff`` and ``smooth_cutoff`` act relative to the largest eigenvalue
+    ``mu_max`` of the symmetric positive semidefinite matrix:
+    ``f_k = 1 / (1 + (smooth_cutoff * mu_max / mu_k)**6)`` for ``mu_k > hard_cutoff * mu_max``.
+    """
+    if not (isfinite(hard_cutoff) and hard_cutoff >= 0):
+        raise ValueError("hard_cutoff must be finite and nonnegative")
+    if not (isfinite(smooth_cutoff) and smooth_cutoff >= 0):
+        raise ValueError("smooth_cutoff must be finite and nonnegative")
+    symmetric = 0.5 * (matrix + matrix.T)
+    if not torch.isfinite(symmetric).all() or not torch.isfinite(rhs).all():
+        raise NumericalSolverError("metric or RHS contains nonfinite values")
+    if len(rhs) == 0:
+        return SolveResult(rhs.clone(), 0.0, 1, effective_rank=0, condition_number=1.0)
+    eigenvalues, eigenvectors = torch.linalg.eigh(symmetric)
+    mu_max = float(eigenvalues[-1].item())
+    mu_min = float(eigenvalues[0].item())
+    scale = max(1.0, abs(mu_max))
+    if mu_min < -psd_tolerance * scale:
+        raise NumericalSolverError(
+            f"metric is significantly non-PSD (min eigenvalue {mu_min:.3e}, max {mu_max:.3e})"
+        )
+    if mu_max <= 0.0:
+        direction = torch.zeros_like(rhs)
+        res = relative_residual(symmetric.mv, direction, rhs)
+        return SolveResult(
+            direction,
+            res,
+            1,
+            effective_rank=0,
+            condition_number=float("inf"),
+            eigenvalues=eigenvalues if return_spectrum else None,
+            eigenvectors=eigenvectors if return_spectrum else None,
+            retained_fraction=0.0,
+        )
+    threshold = max(hard_cutoff * mu_max, 0.0)
+    active = eigenvalues > threshold
+    projected = eigenvectors.T @ rhs
+    weights = torch.zeros_like(eigenvalues)
+    if active.any():
+        mu_active = eigenvalues[active]
+        mode_filter = torch.ones_like(mu_active)
+        if smooth_cutoff > 0.0:
+            ratio = (smooth_cutoff * mu_max) / mu_active
+            mode_filter = 1.0 / (1.0 + ratio.pow(6))
+        if snr_filter is not None:
+            snr_weights = snr_filter(eigenvectors, eigenvalues, active)
+            mode_filter = mode_filter * snr_weights[active]
+        weights[active] = mode_filter / mu_active
+        effective_rank = int(active.sum().item())
+        retained_fraction = float(mode_filter.sum().item()) / float(len(eigenvalues))
+        mu_low = float(mu_active[0].item())
+        condition_number = mu_max / mu_low if mu_low > 0 else float("inf")
+    else:
+        effective_rank = 0
+        retained_fraction = 0.0
+        condition_number = float("inf")
+    direction = eigenvectors @ (weights * projected)
+    if not torch.isfinite(direction).all():
+        raise NumericalSolverError("spectral solve produced nonfinite direction")
+    res = relative_residual(symmetric.mv, direction, rhs)
+    return SolveResult(
+        direction,
+        res,
+        1,
+        effective_rank=effective_rank,
+        condition_number=condition_number,
+        eigenvalues=eigenvalues if return_spectrum else None,
+        eigenvectors=eigenvectors if return_spectrum else None,
+        retained_fraction=retained_fraction,
+    )
 
 
 def conjugate_gradient(

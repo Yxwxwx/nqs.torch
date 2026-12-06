@@ -39,17 +39,17 @@ def vjp(call, params, x, cotangent, *, chunk_size=4096) -> tuple[torch.Tensor, .
     return result
 
 
-def energy_gradient(
-    model, x, weights, centered_energy, *, chunk_size=4096, parallel=SampleParallel()
+def weighted_vjp(
+    model, x, weights, target, *, chunk_size=4096, parallel=SampleParallel()
 ) -> tuple[torch.Tensor, ...]:
-    """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
+    """Calculate Re(Jᴴ W target) from globally normalized weights and a frozen target."""
     params = trainable_parameters(model)
     packed = (
         parallel.group is not None
         and len(params) > 1
         and all(p.dtype == params[0].dtype and p.device == params[0].device for p in params[1:])
     )
-    target = 2 * weights * centered_energy
+    weighted = weights * target
 
     def local_gradient() -> torch.Tensor | tuple[torch.Tensor, ...]:
         if packed:
@@ -61,11 +61,11 @@ def energy_gradient(
             if x.device.type == "cuda" and uses_precision(model):
                 from nqs_torch._kernels.native.cuda.vjp_graph import replay_vjp
 
-                captured = replay_vjp(model, x, target, chunk_size, compute)
+                captured = replay_vjp(model, x, weighted, chunk_size, compute)
                 if captured is not None:
                     return captured
-            return compute(x, target)
-        return vjp(model, params, x, target, chunk_size=chunk_size)
+            return compute(x, weighted)
+        return vjp(model, params, x, weighted, chunk_size=chunk_size)
 
     gradient = before_collective(local_gradient)
     if packed:
@@ -76,3 +76,12 @@ def energy_gradient(
     for component in gradient:
         parallel.sum_(component)
     return gradient
+
+
+def energy_gradient(
+    model, x, weights, centered_energy, *, chunk_size=4096, parallel=SampleParallel()
+) -> tuple[torch.Tensor, ...]:
+    """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
+    return weighted_vjp(
+        model, x, weights, 2 * centered_energy, chunk_size=chunk_size, parallel=parallel
+    )

@@ -6,13 +6,23 @@ import torch
 
 from nqs_torch.distributed import SampleParallel
 
-from .solver import SolveResult, positive_definite, relative_residual
+from .solver import SolveResult, positive_definite, relative_residual, spectral_solve
 
 
-def diagonal_shift(value):
-    if not isfinite(value) or value <= 0:
-        raise ValueError("diag_shift must be finite and positive")
-    return value
+def diagonal_shift(value, *, allow_zero=False):
+    if not isfinite(value) or (value < 0 if allow_zero else value <= 0):
+        raise ValueError(
+            "diag_shift must be finite and nonnegative"
+            if allow_zero
+            else "diag_shift must be finite and positive"
+        )
+    return float(value)
+
+
+def diagonal_scale(value):
+    if not isfinite(value) or value < 0:
+        raise ValueError("diag_scale must be finite and nonnegative")
+    return float(value)
 
 
 class QGT:
@@ -40,10 +50,42 @@ class QGT:
             self.design = centered
             self.complex = False
 
-    def matvec(self, vector, *, diag_shift=0.0):
-        """Apply the global real covariance matrix and an optional diagonal shift."""
+    def diagonal(self):
+        """Return the global diagonal diag(G) without materializing P-by-P."""
+        return self.parallel.sum_(self.design.square().sum(0))
+
+    def regularization_diagonal(self, *, diag_shift=0.0, diag_scale=0.0, diag_regularization=None):
+        """Build the real diagonal regularization vector r = λ + ρ diag(G) + r_extra."""
+        shift = diagonal_shift(diag_shift, allow_zero=True)
+        scale = diagonal_scale(diag_scale)
+        reg = torch.full(
+            (self.n_parameters,), shift, dtype=self.design.dtype, device=self.design.device
+        )
+        if scale > 0.0:
+            reg.add_(self.diagonal(), alpha=scale)
+        if diag_regularization is not None:
+            extra = torch.as_tensor(
+                diag_regularization, dtype=self.design.dtype, device=self.design.device
+            )
+            if extra.shape != (self.n_parameters,):
+                raise ValueError(
+                    f"diag_regularization must have shape ({self.n_parameters},), got {tuple(extra.shape)}"
+                )
+            if not torch.isfinite(extra).all() or (extra < 0).any():
+                raise ValueError("diag_regularization must be finite and nonnegative")
+            reg.add_(extra)
+        return reg
+
+    def matvec(self, vector, *, diag_shift=0.0, diag_scale=0.0, diag_regularization=None):
+        """Apply the global real covariance matrix and optional diagonal regularization."""
         X = self.design
-        return self.parallel.sum_(X.T @ (X @ vector)) + diag_shift * vector
+        result = self.parallel.sum_(X.T @ (X @ vector))
+        if diag_scale == 0.0 and diag_regularization is None:
+            return result + diag_shift * vector
+        reg = self.regularization_diagonal(
+            diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
+        )
+        return result + reg * vector
 
     def dense(self, *, memory_budget_bytes=1 << 28):
         """Materialize the symmetric P-by-P matrix within the requested budget."""
@@ -59,14 +101,73 @@ class QGT:
         solution = positive_definite(matrix, gradient)
         return SolveResult(solution, relative_residual(lambda p: matrix @ p, solution, gradient), 1)
 
-    def force(self, centered_energy):
-        """Return the real parameter-space energy gradient for frozen local energies."""
-        epsilon = self._epsilon(centered_energy)
-        return self.parallel.sum_(self.design.T @ epsilon)
+    def solve_rhs(
+        self,
+        rhs,
+        *,
+        diag_shift=1e-3,
+        diag_scale=0.0,
+        diag_regularization=None,
+        memory_budget_bytes=1 << 28,
+    ):
+        """Solve (G + diag(r)) v = rhs with Cholesky, requiring strictly positive r."""
+        reg = self.regularization_diagonal(
+            diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
+        )
+        if not bool((reg > 0).all()):
+            raise ValueError(
+                "Cholesky solve requires strictly positive diagonal regularization; "
+                "use a rank-aware spectral solver for singular systems"
+            )
+        matrix = self.dense(memory_budget_bytes=memory_budget_bytes // 3)
+        matrix.diagonal().add_(reg)
+        solution = positive_definite(matrix, rhs)
+        return SolveResult(solution, relative_residual(lambda p: matrix @ p, solution, rhs), 1)
 
-    def _epsilon(self, centered_energy):
-        residual = 2 * self.weights.sqrt() * centered_energy
+    def solve_spectral(
+        self,
+        rhs,
+        *,
+        diag_shift=0.0,
+        diag_scale=0.0,
+        diag_regularization=None,
+        hard_cutoff=0.0,
+        smooth_cutoff=0.0,
+        snr_filter=None,
+        memory_budget_bytes=1 << 28,
+        return_spectrum=False,
+    ):
+        """Solve (G + diag(r)) v = rhs using rank-aware symmetric eigendecomposition."""
+        reg = self.regularization_diagonal(
+            diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
+        )
+        matrix = self.dense(memory_budget_bytes=memory_budget_bytes // 3)
+        matrix.diagonal().add_(reg)
+        return spectral_solve(
+            matrix,
+            rhs,
+            hard_cutoff=hard_cutoff,
+            smooth_cutoff=smooth_cutoff,
+            snr_filter=snr_filter,
+            return_spectrum=return_spectrum,
+        )
+
+    def realify(self, target):
+        """Realify a complex or real sample target weighted by sqrt(W), with no factor of 2."""
+        residual = self.weights.sqrt() * target
         if self.complex:
             imaginary = residual.imag if residual.is_complex() else torch.zeros_like(residual)
             return torch.cat((residual.real, imaginary))
         return residual.real
+
+    def rhs(self, target):
+        """Return Re(Dᴴ W target) for a frozen sample target, with no factor of 2."""
+        epsilon = self.realify(target)
+        return self.parallel.sum_(self.design.T @ epsilon)
+
+    def force(self, centered_energy):
+        """Return the real parameter-space energy gradient for frozen local energies."""
+        return self.rhs(2 * centered_energy)
+
+    def _epsilon(self, centered_energy):
+        return self.realify(2 * centered_energy)

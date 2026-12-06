@@ -163,7 +163,7 @@ class MCState:
             },
         )
 
-    def _plan_memory(self, H, *, optimizer=None):
+    def _plan_memory(self, H, *, optimizer=None, extra_resident_bytes=0):
         if self.memory is None:
             return
         device = self.sampler_rng.device
@@ -183,7 +183,7 @@ class MCState:
         precision_bytes = (
             self._precision_execution.compute_bytes if self._precision_execution is not None else 0
         )
-        persistent = resident + update + precision_bytes
+        persistent = resident + update + precision_bytes + extra_resident_bytes
         limit = self.memory._limit(device, resident)
         workspace = limit - persistent - sample_bytes
         graph = None
@@ -212,6 +212,7 @@ class MCState:
         self._memory_plan = dict(
             effective_budget_bytes=limit,
             accounted_resident_bytes=persistent,
+            extra_resident_bytes=extra_resident_bytes,
             derivative_chunk=chunk,
             sample_bytes=sample_bytes,
             optimizer_bytes=optimizer_bytes,

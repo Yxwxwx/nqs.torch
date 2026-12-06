@@ -23,6 +23,7 @@
 | CPU、单卡与多 GPU 稀疏低能本征求解 | [稀疏 exact diagonalization](exact.md) |
 | exact、semistochastic 与 direct local energy 估计器 | [批量 local energy](local_energy.md) |
 | 抽样、SR / MinSR / MatrixFreeSR、多 GPU 并行与续算 | [Variational Monte Carlo](vmc.md) |
+| 实/虚时间 FullSum TDVP、Monte Carlo tVMC 与续算 | [含时变分原理（TDVP / tVMC）](tdvp.md) |
 
 ### 波函数 ansatz
 
