@@ -1,5 +1,6 @@
 """Regularized, rank-aware, and direct-SVD tangent solvers for TDVP / tVMC."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from math import isfinite
 from operator import index
@@ -22,6 +23,11 @@ from nqs_torch.sampler import AutoregressiveSampler, ExactSampler, MetropolisSam
 
 from ._protocols import TangentProblem, TDVPContractError
 from ._tangent import FullSumTangentMap, MCTangentMap
+
+
+def _frozen_context(tangent):
+    ctx = getattr(tangent, "frozen_context", None)
+    return ctx() if callable(ctx) else nullcontext()
 
 
 def _validate_snr_eligibility(problem: TangentProblem) -> str:
@@ -269,71 +275,85 @@ class Spectral:
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
         tangent = problem.tangent
-        snr_cb = None
-        if self.snr_tol > 0.0:
-            _validate_snr_eligibility(problem)
+        with _frozen_context(tangent):
+            snr_cb = None
+            if self.snr_tol > 0.0:
+                _validate_snr_eligibility(problem)
 
-            def snr_cb(eigenvectors, _eigenvalues, _active):
-                return _compute_real_force_snr_weights(
-                    problem,
-                    eigenvectors,
-                    snr_tol=self.snr_tol,
-                    min_blocks=self.min_snr_blocks,
-                    memory_budget_bytes=self.memory_budget_bytes,
+                def snr_cb(eigenvectors, _eigenvalues, _active):
+                    return _compute_real_force_snr_weights(
+                        problem,
+                        eigenvectors,
+                        snr_tol=self.snr_tol,
+                        min_blocks=self.min_snr_blocks,
+                        memory_budget_bytes=self.memory_budget_bytes,
+                    )
+
+            if isinstance(tangent, FullSumTangentMap):
+                G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
+                rhs = tangent.adjoint(problem.target)
+                reg = _build_reg_vector(
+                    G.diagonal(),
+                    self.diag_shift,
+                    self.diag_scale,
+                    self.diag_regularization,
+                )
+                G_reg = G.clone()
+                G_reg.diagonal().add_(reg)
+            elif isinstance(tangent, MCTangentMap):
+                qgt = tangent.qgt(memory_budget_bytes=self.memory_budget_bytes)
+                rhs = qgt.rhs_euclidean(problem.target)
+                reg = qgt.regularization_diagonal(
+                    diag_shift=self.diag_shift,
+                    diag_scale=self.diag_scale,
+                    diag_regularization=self.diag_regularization,
+                )
+                G_reg = qgt.dense(memory_budget_bytes=self.memory_budget_bytes // 3)
+                G_reg.diagonal().add_(reg)
+            else:
+                raise TypeError(
+                    f"Spectral solver does not support tangent type {type(tangent).__name__}"
                 )
 
-        if isinstance(tangent, FullSumTangentMap):
-            G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
-            rhs = tangent.adjoint(problem.target)
-            reg = _build_reg_vector(
-                G.diagonal(),
-                self.diag_shift,
-                self.diag_scale,
-                self.diag_regularization,
-            )
-            G_reg = G.clone()
-            G_reg.diagonal().add_(reg)
-        elif isinstance(tangent, MCTangentMap):
-            qgt = tangent.qgt(memory_budget_bytes=self.memory_budget_bytes)
-            rhs = qgt.rhs_euclidean(problem.target)
-            reg = qgt.regularization_diagonal(
-                diag_shift=self.diag_shift,
-                diag_scale=self.diag_scale,
-                diag_regularization=self.diag_regularization,
-            )
-            G_reg = qgt.dense(memory_budget_bytes=self.memory_budget_bytes // 3)
-            G_reg.diagonal().add_(reg)
-        else:
-            raise TypeError(
-                f"Spectral solver does not support tangent type {type(tangent).__name__}"
-            )
-
-        if self.cutoff_mode == "eigenvalue":
-            res = spectral_solve(
-                G_reg,
-                rhs,
-                hard_cutoff=self.hard_cutoff,
-                smooth_cutoff=self.smooth_cutoff,
-                snr_filter=snr_cb,
-            )
-        else:
-            res = _spectral_solve_singular_cutoffs(
-                G_reg,
-                rhs,
-                hard_sv_cutoff=self.hard_cutoff,
-                smooth_sv_cutoff=self.smooth_cutoff,
-                snr_filter=snr_cb,
-            )
-        return res, rhs
+            if self.cutoff_mode == "eigenvalue":
+                res = spectral_solve(
+                    G_reg,
+                    rhs,
+                    hard_cutoff=self.hard_cutoff,
+                    smooth_cutoff=self.smooth_cutoff,
+                    snr_filter=snr_cb,
+                )
+            else:
+                res = _spectral_solve_singular_cutoffs(
+                    G_reg,
+                    rhs,
+                    hard_sv_cutoff=self.hard_cutoff,
+                    smooth_sv_cutoff=self.smooth_cutoff,
+                    snr_filter=snr_cb,
+                )
+            return res, rhs
 
 
 @dataclass(frozen=True)
 class SVD:
-    """Budget-bounded direct tangent SVD / least-squares reference solver (does not square κ(X)).
+    """Budget-bounded direct tangent SVD / least-squares reference solver.
 
-    Solves ``min_v ||X v - q||^2 + v^T R v`` directly on the realified tangent matrix ``X``
-    without forming the normal matrix ``G = X^T X``, preserving conditioning for small
-    reference systems at ``diag_shift=0`` or positive diagonal ``R``.
+    Solves ``min_v ||X v - q||^2 + v^T R v`` directly on the realified tangent design
+    matrix ``X = [Re(A); Im(A)]`` without forming ``G = X^T X``:
+
+    - ``R = 0``: thin SVD of ``X``; ``hard_cutoff`` and 6th-order ``smooth_cutoff`` act
+      on singular values of ``X``.
+    - Strictly positive diagonal ``R`` (all ``r_i > 0``): thin SVD of the whitened
+      design ``X_w = X R^{-1/2} = U diag(sigma) V^T`` with
+      ``v = R^{-1/2} V diag(f_k sigma_k / (sigma_k^2 + 1)) U^T q`` and
+      ``f_k = 1 / (1 + (smooth_cutoff * sigma_max / sigma_k)^6)``; cutoffs act on
+      singular values of ``X_w``, so filtered ``SVD`` is not automatically equivalent
+      to ``Spectral`` on ``G + R`` at the same cutoff value.
+    - Mixed zero and positive entries in ``R``: explicitly rejected with
+      ``TDVPContractError``.
+    - ``effective_rank`` reports retained singular modes of ``X`` (or ``X_w``), and
+      ``condition_number`` reports ``sigma_max / sigma_min_retained`` of that design.
+    - ``residual`` is always computed against the original parameter-space linear system.
     """
 
     hard_cutoff: float = 1e-12
@@ -357,114 +377,119 @@ class SVD:
         tangent = problem.tangent
         if not isinstance(tangent, (FullSumTangentMap, MCTangentMap)):
             raise TypeError(f"SVD solver does not support tangent type {type(tangent).__name__}")
-        parallel = tangent.parallel
-        device = tangent.device
-        p = tangent.n_parameters
-        local_rows = 2 * len(
-            tangent.x if isinstance(tangent, FullSumTangentMap) else tangent.derivatives.x
-        )
-        counts = parallel.row_counts(local_rows, device)
-        total_rows = sum(counts)
-        k = min(total_rows, p)
-        # Budget covers local Jacobian/design + gathered global X [M, P] + thin SVD U, S, Vh workspace
-        required = 8 * (local_rows * p + 3 * total_rows * p + 2 * k * p + k * k)
-        max_req = int(
-            parallel.max_(torch.tensor(required, device=device, dtype=torch.int64)).item()
-        )
-        if max_req > self.memory_budget_bytes:
-            raise MemoryError(
-                f"direct tangent SVD requires about {max_req} bytes; limit {self.memory_budget_bytes}"
+        with _frozen_context(tangent):
+            parallel = tangent.parallel
+            device = tangent.device
+            p = tangent.n_parameters
+            local_rows = 2 * len(
+                tangent.x if isinstance(tangent, FullSumTangentMap) else tangent.derivatives.x
             )
-
-        X_local = tangent.design(memory_budget_bytes=self.memory_budget_bytes)
-        q_local = tangent.realify(problem.target)
-        # Gather global X [M, P] and q [M] across ranks when distributed
-        if parallel.group is None:
-            X = X_local
-            q = q_local
-        else:
-            row_elem_counts = tuple(c * p for c in counts)
-            X = parallel.gather_vector(X_local.contiguous().reshape(-1), row_elem_counts).view(
-                total_rows, p
+            counts = parallel.row_counts(local_rows, device)
+            total_rows = sum(counts)
+            k = min(total_rows, p)
+            # Budget covers local Jacobian/design + gathered global X [M, P] + thin SVD U, S, Vh workspace
+            required = 8 * (local_rows * p + 3 * total_rows * p + 2 * k * p + k * k)
+            max_req = int(
+                parallel.max_(torch.tensor(required, device=device, dtype=torch.int64)).item()
             )
-            q = parallel.gather_vector(q_local.contiguous(), counts)
+            if max_req > self.memory_budget_bytes:
+                raise MemoryError(
+                    f"direct tangent SVD requires about {max_req} bytes; limit {self.memory_budget_bytes}"
+                )
 
-        rhs = X.T @ q
-        if p == 0 or total_rows == 0:
-            return SolveResult(
-                torch.zeros(p, dtype=torch.float64, device=device),
-                0.0,
-                1,
-                effective_rank=0,
-                condition_number=1.0,
-            ), rhs
+            X_local = tangent.design(memory_budget_bytes=self.memory_budget_bytes)
+            q_local = tangent.realify(problem.target)
+            # Gather global X [M, P] and q [M] across ranks when distributed
+            if parallel.group is None:
+                X = X_local
+                q = q_local
+            else:
+                row_elem_counts = tuple(c * p for c in counts)
+                X = parallel.gather_vector(X_local.contiguous().reshape(-1), row_elem_counts).view(
+                    total_rows, p
+                )
+                q = parallel.gather_vector(q_local.contiguous(), counts)
 
-        diag_g = X.square().sum(0)
-        reg = _build_reg_vector(diag_g, self.diag_shift, self.diag_scale, self.diag_regularization)
-        has_reg = bool((reg > 0).any())
-        if has_reg and not bool((reg > 0).all()):
-            raise TDVPContractError(
-                "SVD with diagonal regularization requires either all zero or strictly positive diagonal entries"
+            rhs = X.T @ q
+            if p == 0 or total_rows == 0:
+                return SolveResult(
+                    torch.zeros(p, dtype=torch.float64, device=device),
+                    0.0,
+                    1,
+                    effective_rank=0,
+                    condition_number=1.0,
+                ), rhs
+
+            diag_g = X.square().sum(0)
+            reg = _build_reg_vector(
+                diag_g, self.diag_shift, self.diag_scale, self.diag_regularization
             )
+            has_reg = bool((reg > 0).any())
+            if has_reg and not bool((reg > 0).all()):
+                raise TDVPContractError(
+                    "SVD with diagonal regularization requires either all zero or strictly positive diagonal entries"
+                )
 
-        if not torch.isfinite(X).all() or not torch.isfinite(q).all():
-            raise NumericalSolverError("tangent design or target contains nonfinite values")
+            if not torch.isfinite(X).all() or not torch.isfinite(q).all():
+                raise NumericalSolverError("tangent design or target contains nonfinite values")
 
-        if has_reg:
-            # Exact Tikhonov-whitened SVD: X_w = X R^{-1/2} = U S V^T, v = R^{-1/2} V (S/(S^2+1)) U^T q
-            inv_sqrt = reg.rsqrt()
-            Xw = X * inv_sqrt[None, :]
-            U, S, Vh = before_collective(torch.linalg.svd, Xw, full_matrices=False)
+            if has_reg:
+                # Exact Tikhonov-whitened SVD: X_w = X R^{-1/2} = U S V^T, v = R^{-1/2} V (f*S/(S^2+1)) U^T q
+                inv_sqrt = reg.rsqrt()
+                Xw = X * inv_sqrt[None, :]
+                U, S, Vh = before_collective(torch.linalg.svd, Xw, full_matrices=False)
+                s_max = float(S[0].item()) if len(S) else 0.0
+                if s_max <= 0.0:
+                    direction = torch.zeros(p, dtype=torch.float64, device=device)
+                    eff_rank, cond = 0, float("inf")
+                else:
+                    active = S > max(self.hard_cutoff * s_max, 0.0)
+                    weights = torch.zeros_like(S)
+                    if active.any():
+                        sa = S[active]
+                        filt = torch.ones_like(sa)
+                        if self.smooth_cutoff > 0.0:
+                            filt = 1.0 / (1.0 + ((self.smooth_cutoff * s_max) / sa).pow(6))
+                        weights[active] = filt * sa / (sa.square() + 1.0)
+                        eff_rank = int(active.sum().item())
+                        cond = float((s_max / sa[-1]).item())
+                    else:
+                        eff_rank, cond = 0, float("inf")
+                    direction = (Vh.T @ (weights * (U.T @ q))) * inv_sqrt
+                res = relative_residual(lambda v: X.T @ (X @ v) + reg * v, direction, rhs)
+                return SolveResult(
+                    direction, res, 1, effective_rank=eff_rank, condition_number=cond
+                ), rhs
+
+            # Unregularized direct thin SVD (never squares condition number)
+            U, S, Vh = before_collective(torch.linalg.svd, X, full_matrices=False)
             s_max = float(S[0].item()) if len(S) else 0.0
             if s_max <= 0.0:
                 direction = torch.zeros(p, dtype=torch.float64, device=device)
-                eff_rank, cond = 0, float("inf")
+                res = relative_residual(lambda v: X.T @ (X @ v), direction, rhs)
+                return SolveResult(
+                    direction, res, 1, effective_rank=0, condition_number=float("inf")
+                ), rhs
+            threshold = max(self.hard_cutoff * s_max, 0.0)
+            active = S > threshold
+            weights = torch.zeros_like(S)
+            if active.any():
+                sa = S[active]
+                filt = torch.ones_like(sa)
+                if self.smooth_cutoff > 0.0:
+                    filt = 1.0 / (1.0 + ((self.smooth_cutoff * s_max) / sa).pow(6))
+                weights[active] = filt / sa
+                eff_rank = int(active.sum().item())
+                cond = float((s_max / sa[-1]).item())
             else:
-                active = S > max(self.hard_cutoff * s_max, 0.0)
-                weights = torch.zeros_like(S)
-                if active.any():
-                    sa = S[active]
-                    filt = torch.ones_like(sa)
-                    if self.smooth_cutoff > 0.0:
-                        filt = 1.0 / (1.0 + ((self.smooth_cutoff * s_max) / sa).pow(6))
-                    weights[active] = filt * sa / (sa.square() + 1.0)
-                    eff_rank = int(active.sum().item())
-                    cond = float((s_max / sa[-1]).item())
-                else:
-                    eff_rank, cond = 0, float("inf")
-                direction = (Vh.T @ (weights * (U.T @ q))) * inv_sqrt
-            res = relative_residual(lambda v: X.T @ (X @ v) + reg * v, direction, rhs)
+                eff_rank, cond = 0, float("inf")
+            direction = Vh.T @ (weights * (U.T @ q))
+            if not torch.isfinite(direction).all():
+                raise NumericalSolverError("direct tangent SVD produced nonfinite direction")
+            res = relative_residual(lambda v: X.T @ (X @ v), direction, rhs)
             return SolveResult(
                 direction, res, 1, effective_rank=eff_rank, condition_number=cond
             ), rhs
-
-        # Unregularized direct thin SVD (never squares condition number)
-        U, S, Vh = before_collective(torch.linalg.svd, X, full_matrices=False)
-        s_max = float(S[0].item()) if len(S) else 0.0
-        if s_max <= 0.0:
-            direction = torch.zeros(p, dtype=torch.float64, device=device)
-            res = relative_residual(lambda v: X.T @ (X @ v), direction, rhs)
-            return SolveResult(
-                direction, res, 1, effective_rank=0, condition_number=float("inf")
-            ), rhs
-        threshold = max(self.hard_cutoff * s_max, 0.0)
-        active = S > threshold
-        weights = torch.zeros_like(S)
-        if active.any():
-            sa = S[active]
-            filt = torch.ones_like(sa)
-            if self.smooth_cutoff > 0.0:
-                filt = 1.0 / (1.0 + ((self.smooth_cutoff * s_max) / sa).pow(6))
-            weights[active] = filt / sa
-            eff_rank = int(active.sum().item())
-            cond = float((s_max / sa[-1]).item())
-        else:
-            eff_rank, cond = 0, float("inf")
-        direction = Vh.T @ (weights * (U.T @ q))
-        if not torch.isfinite(direction).all():
-            raise NumericalSolverError("direct tangent SVD produced nonfinite direction")
-        res = relative_residual(lambda v: X.T @ (X @ v), direction, rhs)
-        return SolveResult(direction, res, 1, effective_rank=eff_rank, condition_number=cond), rhs
 
 
 def _spectral_solve_singular_cutoffs(
@@ -541,33 +566,34 @@ class Dense:
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
         tangent = problem.tangent
-        if isinstance(tangent, FullSumTangentMap):
-            G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
-            rhs = tangent.adjoint(problem.target)
-            reg = _build_reg_vector(
-                G.diagonal(), self.diag_shift, self.diag_scale, self.diag_regularization
-            )
-            if not bool((reg > 0).all()):
-                raise TDVPContractError(
-                    "Dense Cholesky solver requires strictly positive diagonal regularization"
+        with _frozen_context(tangent):
+            if isinstance(tangent, FullSumTangentMap):
+                G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
+                rhs = tangent.adjoint(problem.target)
+                reg = _build_reg_vector(
+                    G.diagonal(), self.diag_shift, self.diag_scale, self.diag_regularization
                 )
-            G_reg = G.clone()
-            G_reg.diagonal().add_(reg)
-            sol = positive_definite(G_reg, rhs)
-            res = SolveResult(sol, relative_residual(G_reg.mv, sol, rhs), 1)
-            return res, rhs
-        if isinstance(tangent, MCTangentMap):
-            qgt = tangent.qgt(memory_budget_bytes=self.memory_budget_bytes)
-            rhs = qgt.rhs_euclidean(problem.target)
-            res = qgt.solve_rhs(
-                rhs,
-                diag_shift=self.diag_shift,
-                diag_scale=self.diag_scale,
-                diag_regularization=self.diag_regularization,
-                memory_budget_bytes=self.memory_budget_bytes,
-            )
-            return res, rhs
-        raise TypeError(f"Dense solver does not support tangent type {type(tangent).__name__}")
+                if not bool((reg > 0).all()):
+                    raise TDVPContractError(
+                        "Dense Cholesky solver requires strictly positive diagonal regularization"
+                    )
+                G_reg = G.clone()
+                G_reg.diagonal().add_(reg)
+                sol = positive_definite(G_reg, rhs)
+                res = SolveResult(sol, relative_residual(G_reg.mv, sol, rhs), 1)
+                return res, rhs
+            if isinstance(tangent, MCTangentMap):
+                qgt = tangent.qgt(memory_budget_bytes=self.memory_budget_bytes)
+                rhs = qgt.rhs_euclidean(problem.target)
+                res = qgt.solve_rhs(
+                    rhs,
+                    diag_shift=self.diag_shift,
+                    diag_scale=self.diag_scale,
+                    diag_regularization=self.diag_regularization,
+                    memory_budget_bytes=self.memory_budget_bytes,
+                )
+                return res, rhs
+            raise TypeError(f"Dense solver does not support tangent type {type(tangent).__name__}")
 
 
 @dataclass(frozen=True)
@@ -613,77 +639,82 @@ class MinSR:
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
         tangent = problem.tangent
-        if isinstance(tangent, FullSumTangentMap):
-            budget = (
-                tangent.state.memory_budget_bytes
-                if self.memory_budget_bytes == "auto"
-                else min(self.memory_budget_bytes, tangent.state.memory_budget_bytes)
-            )
-            parallel = tangent.parallel
-            # Validate sharded/world-size and workspace requirements BEFORE building the Jacobian.
-            if self.gram_storage == "sharded" and parallel.size == 1:
-                raise ValueError("a sharded MinSR Gram requires at least two ranks")
-            base = self._base(budget)
-            counts = parallel.row_counts(2 * len(tangent.x), tangent.device)
-            global_rows = sum(counts)
-            width = parallel.partition(tangent.n_parameters)[1]
-            operand_bytes = 8 * (
-                (3 if (self.diag_scale > 0 or self.diag_regularization is not None) else 2)
-                * (2 * len(tangent.x) * tangent.n_parameters)
-                + global_rows * width
-            )
-            replicated_bytes = operand_bytes + 24 * global_rows**2
-            if not base._legacy_solver and parallel.group is not None:
-                replicated_bytes = int(
+        with _frozen_context(tangent):
+            if isinstance(tangent, FullSumTangentMap):
+                budget = (
+                    tangent.state.memory_budget_bytes
+                    if self.memory_budget_bytes == "auto"
+                    else min(self.memory_budget_bytes, tangent.state.memory_budget_bytes)
+                )
+                parallel = tangent.parallel
+                # Validate sharded/world-size and workspace requirements BEFORE building the Jacobian.
+                if self.gram_storage == "sharded" and parallel.size == 1:
+                    raise ValueError("a sharded MinSR Gram requires at least two ranks")
+                base = self._base(budget)
+                counts = parallel.row_counts(2 * len(tangent.x), tangent.device)
+                global_rows = sum(counts)
+                width = parallel.partition(tangent.n_parameters)[1]
+                operand_bytes = 8 * (
+                    (3 if (self.diag_scale > 0 or self.diag_regularization is not None) else 2)
+                    * (2 * len(tangent.x) * tangent.n_parameters)
+                    + global_rows * width
+                )
+                replicated_bytes = operand_bytes + 24 * global_rows**2
+                if not base._legacy_solver and parallel.group is not None:
+                    replicated_bytes = int(
+                        parallel.max_(
+                            torch.tensor(replicated_bytes, device=tangent.device, dtype=torch.int64)
+                        ).item()
+                    )
+                layout = base._layout(counts, parallel, replicated_bytes, budget)
+                est_gram = (
+                    8 * global_rows * (max(layout.counts) + 11)
+                    if layout.sharded
+                    else 24 * global_rows**2
+                )
+                max_work = int(
                     parallel.max_(
-                        torch.tensor(replicated_bytes, device=tangent.device, dtype=torch.int64)
+                        torch.tensor(
+                            operand_bytes + est_gram, device=tangent.device, dtype=torch.int64
+                        )
                     ).item()
                 )
-            layout = base._layout(counts, parallel, replicated_bytes, budget)
-            est_gram = (
-                8 * global_rows * (max(layout.counts) + 11)
-                if layout.sharded
-                else 24 * global_rows**2
-            )
-            max_work = int(
-                parallel.max_(
-                    torch.tensor(operand_bytes + est_gram, device=tangent.device, dtype=torch.int64)
-                ).item()
-            )
-            if max_work > budget:
-                raise MemoryError(f"FullSum MinSR requires about {max_work} bytes; limit {budget}")
-            X = tangent.design(memory_budget_bytes=budget)
-            qgt_fs = QGT.from_design(X, parallel=parallel, complex_rows=True)
-            return base._solve_target_with_force(
-                qgt_fs,
-                problem.target,
-                counts,
-                diag_scale=self.diag_scale,
-                diag_regularization=self.diag_regularization,
-                euclidean=True,
-            )
-
-        if isinstance(tangent, MCTangentMap):
-            budget = self.memory_budget_bytes
-            if budget == "auto":
-                plan = getattr(tangent.state, "_memory_plan", None)
-                if plan is None:
-                    raise ValueError(
-                        "memory_budget_bytes='auto' requires a MemoryPolicy on MCState"
+                if max_work > budget:
+                    raise MemoryError(
+                        f"FullSum MinSR requires about {max_work} bytes; limit {budget}"
                     )
-                budget = plan["derivative_budget_bytes"]
-            base = self._base(budget)
-            return base.direction_target(
-                tangent.model,
-                tangent.deriv_estimate,
-                problem.target,
-                diag_scale=self.diag_scale,
-                diag_regularization=self.diag_regularization,
-                chunk_size=tangent.chunk_size,
-                parallel=tangent.parallel,
-                euclidean=True,
-            )
-        raise TypeError(f"MinSR does not support tangent type {type(tangent).__name__}")
+                X = tangent.design(memory_budget_bytes=budget)
+                qgt_fs = QGT.from_design(X, parallel=parallel, complex_rows=True)
+                return base._solve_target_with_force(
+                    qgt_fs,
+                    problem.target,
+                    counts,
+                    diag_scale=self.diag_scale,
+                    diag_regularization=self.diag_regularization,
+                    euclidean=True,
+                )
+
+            if isinstance(tangent, MCTangentMap):
+                budget = self.memory_budget_bytes
+                if budget == "auto":
+                    plan = getattr(tangent.state, "_memory_plan", None)
+                    if plan is None:
+                        raise ValueError(
+                            "memory_budget_bytes='auto' requires a MemoryPolicy on MCState"
+                        )
+                    budget = plan["derivative_budget_bytes"]
+                base = self._base(budget)
+                return base.direction_target(
+                    tangent.model,
+                    tangent.deriv_estimate,
+                    problem.target,
+                    diag_scale=self.diag_scale,
+                    diag_regularization=self.diag_regularization,
+                    chunk_size=tangent.chunk_size,
+                    parallel=tangent.parallel,
+                    euclidean=True,
+                )
+            raise TypeError(f"MinSR does not support tangent type {type(tangent).__name__}")
 
 
 @dataclass(frozen=True)
@@ -708,45 +739,48 @@ class MatrixFree:
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
         tangent = problem.tangent
-        if isinstance(tangent, FullSumTangentMap):
-            rhs = tangent.adjoint(problem.target)
-            if self.diag_regularization is not None:
-                reg = _build_reg_vector(
-                    torch.zeros_like(rhs), self.diag_shift, 0.0, self.diag_regularization
+        with _frozen_context(tangent):
+            if isinstance(tangent, FullSumTangentMap):
+                if tangent._log_derivs is not None:
+                    before_collective(tangent._log_derivs.prepare, self.linearization_budget_bytes)
+                rhs = tangent.adjoint(problem.target)
+                if self.diag_regularization is not None:
+                    reg = _build_reg_vector(
+                        torch.zeros_like(rhs), self.diag_shift, 0.0, self.diag_regularization
+                    )
+                    if not bool((reg > 0).all()):
+                        raise TDVPContractError("MatrixFree requires strictly positive diagonal")
+
+                    def matvec(v):
+                        return tangent.metric_matvec(v) + reg * v
+                else:
+                    shift = diagonal_shift(self.diag_shift)
+
+                    def matvec(v):
+                        return tangent.metric_matvec(v) + shift * v
+
+                res = conjugate_gradient(
+                    matvec, rhs, tolerance=self.tolerance, max_steps=self.max_steps
                 )
-                if not bool((reg > 0).all()):
-                    raise TDVPContractError("MatrixFree requires strictly positive diagonal")
+                return res, rhs
 
-                def matvec(v):
-                    return tangent.metric_matvec(v) + reg * v
-            else:
-                shift = diagonal_shift(self.diag_shift)
-
-                def matvec(v):
-                    return tangent.metric_matvec(v) + shift * v
-
-            res = conjugate_gradient(
-                matvec, rhs, tolerance=self.tolerance, max_steps=self.max_steps
-            )
-            return res, rhs
-
-        if isinstance(tangent, MCTangentMap):
-            base = _BaseMatrixFreeSR(
-                diag_shift=self.diag_shift,
-                tolerance=self.tolerance,
-                max_steps=self.max_steps,
-                linearization_budget_bytes=self.linearization_budget_bytes,
-            )
-            return base.direction_target(
-                tangent.model,
-                tangent.deriv_estimate,
-                problem.target,
-                diag_regularization=self.diag_regularization,
-                chunk_size=tangent.chunk_size,
-                parallel=tangent.parallel,
-                euclidean=True,
-            )
-        raise TypeError(f"MatrixFree does not support tangent type {type(tangent).__name__}")
+            if isinstance(tangent, MCTangentMap):
+                base = _BaseMatrixFreeSR(
+                    diag_shift=self.diag_shift,
+                    tolerance=self.tolerance,
+                    max_steps=self.max_steps,
+                    linearization_budget_bytes=self.linearization_budget_bytes,
+                )
+                return base.direction_target(
+                    tangent.model,
+                    tangent.deriv_estimate,
+                    problem.target,
+                    diag_regularization=self.diag_regularization,
+                    chunk_size=tangent.chunk_size,
+                    parallel=tangent.parallel,
+                    euclidean=True,
+                )
+            raise TypeError(f"MatrixFree does not support tangent type {type(tangent).__name__}")
 
 
 __all__ = ["SVD", "Dense", "MatrixFree", "MinSR", "Spectral"]

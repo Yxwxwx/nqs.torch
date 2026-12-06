@@ -14,6 +14,7 @@ class ExactSampler:
     """Draw exact IID samples from |ψ|² with explicit state and memory limits."""
 
     provides_sample_logs = True
+    rank_local = True
 
     def __init__(self, space, *, chunk_size=256, max_states=100_000, memory_budget_bytes=1 << 28):
         self.space = space

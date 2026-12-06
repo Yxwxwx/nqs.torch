@@ -120,6 +120,30 @@ def phase_aligned_ray_distance(z_a: torch.Tensor, z_b: torch.Tensor, parallel) -
     return float(dist_sq.clamp_min(0.0).sqrt().item())
 
 
+def _validate_velocity(velocity: Any, expected: torch.Tensor, stage: int) -> torch.Tensor:
+    """Validate RHS velocity shape, real floating dtype, and device before RK updates."""
+    if not isinstance(velocity, torch.Tensor):
+        raise TypeError(
+            f"RHS velocity at stage {stage} must be a torch.Tensor, got {type(velocity).__name__}"
+        )
+    if velocity.shape != expected.shape:
+        raise ValueError(
+            f"RHS velocity at stage {stage} has shape {tuple(velocity.shape)}; "
+            f"expected {tuple(expected.shape)}"
+        )
+    if velocity.device != expected.device:
+        raise ValueError(
+            f"RHS velocity at stage {stage} is on device {velocity.device}; "
+            f"expected {expected.device}"
+        )
+    if not velocity.is_floating_point() or velocity.dtype != expected.dtype:
+        raise TypeError(
+            f"RHS velocity at stage {stage} must have real dtype {expected.dtype}, "
+            f"got {velocity.dtype}"
+        )
+    return velocity
+
+
 @dataclass(frozen=True)
 class RKAttemptResult:
     """Outcome of a single RK step attempt before commit or rollback."""
@@ -193,7 +217,9 @@ class ExplicitRK:
     ) -> RKAttemptResult:
         """Evaluate all tableau stages from accepted theta without mutating theta."""
         tab = self.tableau
-        slopes: list[torch.Tensor] = []
+        # Pre-allocate owned O(stages * P) slope storage so aliasing or buffer reuse in RHS
+        # can never overwrite previously saved stage slopes.
+        slopes = torch.empty((tab.stages, *theta.shape), dtype=theta.dtype, device=theta.device)
         stage_diags: list[dict[str, Any]] = []
         stage_obs_list: list[dict[str, Any] | None] = []
         stage0_metric_matvec = None
@@ -215,7 +241,8 @@ class ExplicitRK:
             stage_ctx["attempt_state"] = attempt_state
             stage_ctx["retain_stage0_metric"] = need_stage0_metric and i == 0
             res = rhs.evaluate(t_i, trial, stage_ctx)
-            if not torch.isfinite(res.velocity).all():
+            vel = _validate_velocity(res.velocity, theta, i)
+            if not torch.isfinite(vel).all():
                 if not self.adaptive:
                     raise StepRejectedError(
                         f"nonfinite RHS velocity at stage {i} (t={t_i:.6g}, dt={dt:.3e})"
@@ -228,24 +255,25 @@ class ExplicitRK:
                     error_ratio=float("inf"),
                     rhs_evals=i + 1,
                     stage_diagnostics=tuple(stage_diags),
-                    stage0_velocity=slopes[0] if slopes else None,
+                    stage0_velocity=slopes[0].clone() if i > 0 else None,
                     stage_average_observables=None,
                 )
-            slopes.append(res.velocity.detach())
+            slopes[i].copy_(vel.detach())
             stage_diags.append(dict(res.diagnostics) if res.diagnostics is not None else {})
             stage_obs_list.append(res.stage_observables)
             if i == 0 and need_stage0_metric:
                 stage0_metric_matvec = res.raw_metric_matvec
             # Drop res immediately so no stage tangent/state caches remain referenced.
-            del res
+            del res, vel
 
         theta_high = theta.clone()
-        for b_i, k_i in zip(tab.b, slopes, strict=True):
+        for i, b_i in enumerate(tab.b):
             if b_i != 0.0:
-                theta_high.add_(k_i, alpha=dt * b_i)
+                theta_high.add_(slopes[i], alpha=dt * b_i)
 
         stage_avg = _combine_stage_observables(stage_obs_list, tab.b)
-        stage0_vel = slopes[0] if slopes else None
+        # Clone stage-0 slope independently so returning it does not pin the full (stages, P) buffer.
+        stage0_vel = slopes[0].clone() if tab.stages > 0 else None
 
         if not self.adaptive:
             return RKAttemptResult(
@@ -262,9 +290,9 @@ class ExplicitRK:
 
         assert tab.b_low is not None and tab.err_order is not None
         theta_low = theta.clone()
-        for b_i, k_i in zip(tab.b_low, slopes, strict=True):
+        for i, b_i in enumerate(tab.b_low):
             if b_i != 0.0:
-                theta_low.add_(k_i, alpha=dt * b_i)
+                theta_low.add_(slopes[i], alpha=dt * b_i)
 
         err_vec = theta_high - theta_low
         error_ratio = self._error_ratio(

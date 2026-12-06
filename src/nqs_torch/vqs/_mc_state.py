@@ -419,21 +419,40 @@ class MCState:
         return True
 
     @_precision_role("value")
-    def sample(self):
-        """Return this rank's share of the global batch at the current parameters."""
-        _, n_local = self.parallel.partition(self.n_samples)
+    def _sample_stream(
+        self,
+        *,
+        generator,
+        state,
+        n_samples: int | None = None,
+        update_diagnostics: bool = True,
+    ):
+        """Draw samples on an explicit RNG/chain stream with shared memory & rank coordination."""
+        n_local = (
+            self.parallel.partition(self.n_samples)[1] if n_samples is None else index(n_samples)
+        )
         if self.memory is not None and self._memory_plan is None:
             before_collective(self._plan_memory, None)
         sampler = self._sampler_with_memory()
-        samples, state = self._local_call(
+        samples, new_state = self._local_call(
             sampler.sample,
             self.model,
-            state=self.sampler_state,
+            state=state,
             n_samples=n_local,
-            generator=self.sampler_rng,
+            generator=generator,
         )
-        if sampler is not self.sampler:
+        if update_diagnostics and sampler is not self.sampler:
             self.sampler.diagnostics = sampler.diagnostics
+        return samples, new_state
+
+    @_precision_role("value")
+    def sample(self):
+        """Return this rank's share of the global batch at the current parameters."""
+        samples, state = self._sample_stream(
+            generator=self.sampler_rng,
+            state=self.sampler_state,
+            update_diagnostics=True,
+        )
         self.sampler_state = state
         return samples
 

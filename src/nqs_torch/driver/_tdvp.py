@@ -93,6 +93,16 @@ class _DriverSnapshot:
     validation_sampler_state: Any
 
 
+@dataclass(frozen=True)
+class _MeasurementSnapshot:
+    """Lightweight diagnostic-stream snapshot for standalone TDVP.measure() rollback."""
+
+    measurement_rng: torch.Tensor
+    measurement_estimator_rng: torch.Tensor
+    measurement_sampler_state: Any
+    fresh: Any
+
+
 def _optional_float(mapping: dict[str, Any], key: str) -> float | None:
     value = mapping.get(key)
     return None if value is None else float(value)
@@ -353,11 +363,26 @@ class TDVP:
             self.validation_sampler_state, snap.validation_sampler_state
         )
 
+    def _snapshot_measurement(self) -> _MeasurementSnapshot:
+        return _MeasurementSnapshot(
+            measurement_rng=self.measurement_rng.get_state(),
+            measurement_estimator_rng=self.measurement_estimator_rng.get_state(),
+            measurement_sampler_state=_snapshot_sampler_state(self.measurement_sampler_state),
+            fresh=getattr(self.state, "_fresh", None) if isinstance(self.state, MCState) else None,
+        )
+
+    def _restore_measurement(self, snap: _MeasurementSnapshot) -> None:
+        self.measurement_rng.set_state(snap.measurement_rng)
+        self.measurement_estimator_rng.set_state(snap.measurement_estimator_rng)
+        self.measurement_sampler_state = _restore_sampler_state(
+            self.measurement_sampler_state, snap.measurement_sampler_state
+        )
+        if isinstance(self.state, MCState):
+            self.state._fresh = snap.fresh
+
     @torch.no_grad()
-    def measure(self, observe: dict[str, Any] | None) -> dict[str, Any] | None:
-        """Evaluate endpoint observables without disturbing production RNG or sampler chains."""
-        if not observe:
-            return None
+    def _measure_body(self, observe: dict[str, Any]) -> dict[str, Any]:
+        """Evaluate endpoint observables inside an active coordination/transaction scope."""
         results: dict[str, Any] = {}
         if isinstance(self.state, FullSumState):
             for name, op in observe.items():
@@ -368,12 +393,12 @@ class TDVP:
             return results
 
         assert isinstance(self.state, MCState)
-        _, n_local = self.parallel.partition(self.state.n_samples)
-        samples, new_m_state = self.state.sampler.sample(
-            self.state.model,
-            n_samples=n_local,
+        saved_fresh = getattr(self.state, "_fresh", None)
+        saved_est_rng = self.state.estimator_rng
+        samples, new_m_state = self.state._sample_stream(
             generator=self.measurement_rng,
             state=self.measurement_sampler_state,
+            update_diagnostics=False,
         )
         self.measurement_sampler_state = new_m_state
         est_obj = (
@@ -381,7 +406,6 @@ class TDVP:
             if self.estimator is None
             else self.estimator
         )
-        saved_est_rng = self.state.estimator_rng
         self.state.estimator_rng = self.measurement_estimator_rng
         try:
             for name, op in observe.items():
@@ -392,18 +416,51 @@ class TDVP:
                     results[name] = est.mean.item()
         finally:
             self.state.estimator_rng = saved_est_rng
+            self.state._fresh = saved_fresh
+        return results
+
+    @torch.no_grad()
+    def measure(self, observe: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Transactionally evaluate observables without disturbing production state or RNG.
+
+        On failure, restores measurement RNG, measurement estimator RNG, and measurement
+        sampler chains identically across all ranks without rolling back accepted steps.
+        """
+        if not observe:
+            return None
+        prev_training = self.state.model.training
+        if self.eval_mode and prev_training:
+            self.state.model.eval()
+        snap = self._snapshot_measurement()
+        error: Exception | None = None
+        code = 0
+        results: dict[str, Any] | None = None
+        try:
+            with coordination_scope(self.parallel, self.device):
+                results = self._measure_body(observe)
+        except Exception as exc:
+            error = exc
+            code = 1
+        finally:
+            if self.eval_mode and prev_training:
+                self.state.model.train(prev_training)
+        if self._sync_outcome(code) != 0:
+            self._restore_measurement(snap)
+            if error is not None:
+                raise error
+            raise RuntimeError("TDVP measurement failed on another rank")
         return results
 
     def _compute_shadow_residual(self, H, velocity: torch.Tensor) -> float | None:
         """Evaluate projection residual on an independent shadow batch without touching production RNG."""
         if not self.shadow_validation or not isinstance(self.state, MCState):
             return None
-        _, n_local = self.parallel.partition(self.state.n_samples)
-        samples, new_v_state = self.state.sampler.sample(
-            self.state.model,
-            n_samples=n_local,
+        saved_fresh = getattr(self.state, "_fresh", None)
+        saved_est_rng = self.state.estimator_rng
+        samples, new_v_state = self.state._sample_stream(
             generator=self.validation_rng,
             state=self.validation_sampler_state,
+            update_diagnostics=False,
         )
         self.validation_sampler_state = new_v_state
         est_obj = (
@@ -411,12 +468,12 @@ class TDVP:
             if self.estimator is None
             else self.estimator
         )
-        saved_est_rng = self.state.estimator_rng
         self.state.estimator_rng = self.validation_estimator_rng
         try:
             raw_est = self.state.estimate(H, estimator=est_obj, samples=samples)
         finally:
             self.state.estimator_rng = saved_est_rng
+            self.state._fresh = saved_fresh
         var_val = compute_mc_raw_variance(raw_est, self.parallel)
         deriv_est = raw_est.for_derivatives
         tangent = MCTangentMap(self.state, raw_est, deriv_est, chunk_size=self.state.chunk_size)
@@ -634,7 +691,7 @@ class TDVP:
                     or abs(float(new_time) - observe_only_if_time) <= 1e-11
                 )
                 t_meas = perf_counter()
-                observables = self.measure(observe) if do_observe else None
+                observables = self._measure_body(observe) if (do_observe and observe) else None
                 if do_observe and observe:
                     stage_timings["measurement"] = stage_timings.get("measurement", 0.0) + (
                         perf_counter() - t_meas

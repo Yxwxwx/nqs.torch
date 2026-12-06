@@ -419,6 +419,144 @@ def test_u1_weighted_target_and_solvers():
     )
     assert sol_fs_cg.dual_residual is not None and sol_fs_cg.dual_residual <= 1e-11
 
+    # Delayed solve(problem) on frozen MC problem after mutating live parameters AND registered buffers:
+    # both MinSR (dense & factored) and MatrixFree must match the original stage's NumPy oracle
+    # and restore live state on exit with O(1) bind_count per solve!
+    class _BufferedMCModel(nn.Module):
+        def __init__(self, n_sites: int, seed: int = 119):
+            super().__init__()
+            g = torch.Generator().manual_seed(seed)
+            self.w_re = nn.Parameter(0.2 * torch.randn(n_sites, generator=g, dtype=torch.float64))
+            self.w_im = nn.Parameter(0.2 * torch.randn(n_sites, generator=g, dtype=torch.float64))
+            self.register_buffer("scale", torch.tensor(1.25, dtype=torch.float64))
+
+        def forward(self, x):
+            s = (1.0 - 2.0 * x.to(torch.float64)) * self.scale
+            return torch.complex(s @ self.w_re, s @ self.w_im)
+
+    m_buf = _BufferedMCModel(4, seed=119)
+    mc_buf = MCState(m_buf, ExactSampler(space), n_samples=6, seed=119)
+    est_buf = MonteCarloEstimate(SampleBatch(x), e_t, w_t, torch.tensor(mean_np))
+    O_buf0 = LogDerivatives(m_buf, x, chunk_size=3).jacobian().numpy()
+    D_buf0 = O_buf0 - (w_np @ O_buf0)[None, :]
+    G_buf0 = ((D_buf0.conj().T * w_np) @ D_buf0).real
+    F_buf0 = (D_buf0.conj().T * w_np) @ de_np
+    v_buf_oracle = np.linalg.solve(G_buf0 + lam * np.eye(G_buf0.shape[0]), F_buf0.imag)
+
+    t_buf = MCTangentMap(mc_buf, est_buf, est_buf, chunk_size=3)
+    prob_buf = TangentProblem(
+        tangent=t_buf,
+        target=w_t.sqrt() * (-1j * de_t),
+        propagation="real",
+        energy=est_buf.mean,
+        variance=compute_mc_raw_variance(est_buf, SampleParallel()),
+        metadata={"backend": "mc"},
+    )
+    # Mutate BOTH live parameters and live registered buffer AFTER constructing problem
+    with torch.no_grad():
+        m_buf.w_re.add_(3.5)
+        m_buf.w_im.sub_(2.0)
+        m_buf.scale.fill_(4.0)
+        live_w_re = m_buf.w_re.detach().clone()
+        live_w_im = m_buf.w_im.detach().clone()
+        live_scale = m_buf.scale.detach().clone()
+
+    for slv_delayed in (
+        solvers.MinSR(diag_shift=lam),
+        solvers.MatrixFree(diag_shift=lam, tolerance=1e-11, max_steps=200),
+    ):
+        binds_before = t_buf._frozen_state.bind_count
+        sol_d, _ = slv_delayed.solve(prob_buf)
+        assert t_buf._frozen_state.bind_count == binds_before + 1
+        np.testing.assert_allclose(sol_d.direction.numpy(), v_buf_oracle, atol=1e-9, rtol=1e-8)
+        assert torch.equal(m_buf.w_re, live_w_re)
+        assert torch.equal(m_buf.w_im, live_w_im)
+        assert torch.equal(m_buf.scale, live_scale)
+
+    # Also test delayed factored-NNBF MinSR & MatrixFree after mutating live NNBF parameters
+    nnbf_del = NNBF(space, hidden_sizes=(2,), n_determinants=2, complex_phase=True)
+    mc_nnbf_del = MCState(nnbf_del, ExactSampler(space), n_samples=6, seed=120)
+    est_nnbf_del = MonteCarloEstimate(SampleBatch(x), e_t, w_t, torch.tensor(mean_np))
+    O_nd0 = LogDerivatives(nnbf_del, x, chunk_size=3).jacobian().numpy()
+    D_nd0 = O_nd0 - (w_np @ O_nd0)[None, :]
+    G_nd0 = ((D_nd0.conj().T * w_np) @ D_nd0).real
+    F_nd0 = (D_nd0.conj().T * w_np) @ de_np
+    v_nd_oracle = np.linalg.solve(G_nd0 + lam * np.eye(G_nd0.shape[0]), F_nd0.imag)
+    t_nd = MCTangentMap(mc_nnbf_del, est_nnbf_del, est_nnbf_del, chunk_size=3)
+    prob_nd = TangentProblem(
+        tangent=t_nd,
+        target=w_t.sqrt() * (-1j * de_t),
+        propagation="real",
+        energy=est_nnbf_del.mean,
+        variance=compute_mc_raw_variance(est_nnbf_del, SampleParallel()),
+        metadata={"backend": "mc"},
+    )
+    with torch.no_grad():
+        for p in nnbf_del.parameters():
+            p.add_(0.75)
+        saved_nd = [p.detach().clone() for p in nnbf_del.parameters()]
+    for slv_nd in (
+        solvers.MinSR(diag_shift=lam),
+        solvers.MatrixFree(diag_shift=lam, tolerance=1e-10, max_steps=200),
+    ):
+        b0 = t_nd._frozen_state.bind_count
+        sol_nd, _ = slv_nd.solve(prob_nd)
+        assert t_nd._frozen_state.bind_count == b0 + 1
+        np.testing.assert_allclose(sol_nd.direction.numpy(), v_nd_oracle, atol=1e-8, rtol=1e-7)
+        for p, s in zip(nnbf_del.parameters(), saved_nd, strict=True):
+            assert torch.equal(p, s)
+
+    # Direct SVD diagonal whitened oracle: X = diag(a_i), R = diag(r_i) > 0
+    # sigma_i = |a_i| / sqrt(r_i), f_i = 1 / (1 + (eps_s * sigma_max / sigma_i)^6),
+    # v_i = f_i * a_i * q_i / (a_i^2 + r_i).
+    a_diag = np.array([2.0, 0.5, 0.04, 1e-4], dtype=np.float64)
+    r_diag = np.array([0.25, 1.0, 0.16, 0.04], dtype=np.float64)
+    q_diag = np.array([1.3, -0.7, 0.9, 0.5], dtype=np.float64)
+    eps_h, eps_s = 1e-2, 0.2
+    sigma = np.abs(a_diag) / np.sqrt(r_diag)
+    s_max = sigma.max()
+    active_d = sigma > eps_h * s_max
+    filt_d = np.where(active_d, 1.0 / (1.0 + (eps_s * s_max / np.maximum(sigma, 1e-300)) ** 6), 0.0)
+    v_svd_oracle = filt_d * a_diag * q_diag / (a_diag**2 + r_diag)
+
+    # Construct a tiny FullSumTangentMap whose cached realified design X is exactly [diag(a_i); 0]
+    m_diag = LogStateVector(
+        H_small.space, torch.tensor([0.5, 0.5, 0.5, 0.5], dtype=torch.complex128)
+    )
+    m_diag.phase.requires_grad_(False)  # 4 active parameters
+    fs_diag = FullSumState(H_small.space, m_diag)
+    ev_diag = fs_diag.rayleigh_data(H_small)
+    t_diag = FullSumTangentMap(fs_diag, ev_diag)
+    t_diag._design_cache = torch.cat(
+        (torch.diag(torch.from_numpy(a_diag)), torch.zeros((4, 4), dtype=torch.float64)), dim=0
+    )
+    prob_diag = TangentProblem(
+        tangent=t_diag,
+        target=torch.from_numpy(q_diag).to(torch.complex128),
+        propagation="real",
+        energy=ev_diag.energy,
+        variance=ev_diag.variance,
+        metadata={"backend": "full_sum"},
+    )
+    sol_diag, rhs_diag = solvers.SVD(
+        diag_shift=0.0,
+        diag_regularization=torch.from_numpy(r_diag),
+        hard_cutoff=eps_h,
+        smooth_cutoff=eps_s,
+    ).solve(prob_diag)
+    np.testing.assert_allclose(sol_diag.direction.numpy(), v_svd_oracle, atol=1e-12, rtol=1e-10)
+    assert sol_diag.effective_rank == int(active_d.sum())
+    expected_cond = float(s_max / sigma[active_d].min())
+    np.testing.assert_allclose(sol_diag.condition_number, expected_cond, atol=1e-12, rtol=1e-10)
+    # Filtering creates a genuine nonzero residual against original (G + R) v = rhs; must NOT be hidden!
+    assert sol_diag.residual > 1e-3
+    # Mixed zero and positive diagonal R MUST raise TDVPContractError
+    with pytest.raises(TDVPContractError):
+        solvers.SVD(
+            diag_shift=0.0,
+            diag_regularization=torch.tensor([0.0, 0.1, 0.2, 0.3], dtype=torch.float64),
+        ).solve(prob_diag)
+
 
 # ---------------------------------------------------------------------------
 # U2: Node-safe amplitude tangent oracle & non-Kähler energy non-conservation
@@ -729,6 +867,25 @@ def test_u3_exact_complex_state_holomorphic_and_frozen_layout():
     for p, before in zip(nnbf.features.parameters(), frozen_before, strict=True):
         assert torch.equal(p, before)
 
+    # Modifying a frozen parameter (requires_grad=False) AFTER constructing a stage tangent
+    # MUST raise TDVPContractError rather than silently evaluating at the modified weight.
+    fs_frz = FullSumState(H3.space, rbm)
+    ev_frz = fs_frz.rayleigh_data(H3)
+    t_fs_frz = FullSumTangentMap(fs_frz, ev_frz)
+    with torch.no_grad():
+        rbm.a_re.add_(1.0)
+    with pytest.raises(TDVPContractError, match="frozen parameter"):
+        t_fs_frz.metric_matvec(torch.ones(t_fs_frz.n_parameters, dtype=torch.float64))
+    with torch.no_grad():
+        rbm.a_re.copy_(a_re_before)
+
+    raw_frz = mc_nnbf.estimate(H_f)
+    t_mc_frz = MCTangentMap(mc_nnbf, raw_frz, raw_frz.for_derivatives, chunk_size=16)
+    with torch.no_grad():
+        next(nnbf.features.parameters()).add_(0.5)
+    with pytest.raises(TDVPContractError, match="frozen parameter"):
+        t_mc_frz.jvp(torch.ones(t_mc_frz.n_parameters, dtype=torch.float64))
+
 
 # ---------------------------------------------------------------------------
 # U4: ODE convergence order, smooth H(t), piecewise quench, cache revision, adaptive RK23/RK45
@@ -869,6 +1026,163 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     assert t_check._jacobian_cache is not None and t_check._design_cache is not None
     t_check.release_caches()
     assert t_check._jacobian_cache is None and t_check._design_cache is None
+
+    # Part 5: RK velocity storage ownership (input alias + reused output buffer, Heun & RK4)
+    # and strict velocity shape/dtype/device validation.
+    from nqs_torch.dynamics import RHSResult
+
+    theta0 = torch.tensor([1.0], dtype=torch.float64)
+    theta0_orig = theta0.clone()
+
+    class _AliasLinearRHS:
+        """Returns input parameter tensor directly (tests input aliasing)."""
+
+        def evaluate(self, time, parameters, context):
+            return RHSResult(velocity=parameters, diagnostics={})
+
+    class _ReusedBufferLinearRHS:
+        """Reuses one internal output buffer across stages and mutates it externally."""
+
+        def __init__(self):
+            self.buf = torch.zeros(1, dtype=torch.float64)
+
+        def evaluate(self, time, parameters, context):
+            self.buf.copy_(parameters)
+            return RHSResult(velocity=self.buf, diagnostics={})
+
+    # Minimal oracle: dtheta/dt = theta, theta0 = 1, h = 0.1
+    # Heun: 1 + 0.1*(1 + 1.1)/2 = 1.105 (aliasing bug gave 1.11)
+    # RK4:  1 + 0.1 + 0.1^2/2 + 0.1^3/6 + 0.1^4/24 = 1.1051708333333333
+    heun_exact = 1.105
+    rk4_exact = 1.0 + 0.1 + 0.01 / 2.0 + 0.001 / 6.0 + 0.0001 / 24.0
+    for integ_alias, exact_val in (
+        (integrators.Heun(dt=0.1), heun_exact),
+        (integrators.RK4(dt=0.1), rk4_exact),
+    ):
+        att_alias = integ_alias.attempt(_AliasLinearRHS(), 0.0, theta0, 0.1, {})
+        np.testing.assert_allclose(att_alias.theta_next.item(), exact_val, atol=1e-14, rtol=0.0)
+        np.testing.assert_allclose(att_alias.stage0_velocity.item(), 1.0, atol=1e-14, rtol=0.0)
+        assert torch.equal(theta0, theta0_orig)
+
+        rhs_buf = _ReusedBufferLinearRHS()
+        att_buf = integ_alias.attempt(rhs_buf, 0.0, theta0, 0.1, {})
+        rhs_buf.buf.fill_(999.0)  # overwriting buffer after return must not affect saved outputs
+        np.testing.assert_allclose(att_buf.theta_next.item(), exact_val, atol=1e-14, rtol=0.0)
+        np.testing.assert_allclose(att_buf.stage0_velocity.item(), 1.0, atol=1e-14, rtol=0.0)
+        assert torch.equal(theta0, theta0_orig)
+
+    # Reject wrong shape (preventing silent broadcast), complex dtype, and float32 mismatch
+    theta2 = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    for bad_vel, exc_type in (
+        (torch.tensor([1.0], dtype=torch.float64), ValueError),
+        (torch.tensor([[1.0, 2.0]], dtype=torch.float64), ValueError),
+        (torch.tensor([1.0 + 0j, 2.0 + 0j], dtype=torch.complex128), TypeError),
+        (torch.tensor([1.0, 2.0], dtype=torch.float32), TypeError),
+    ):
+
+        class _BadVelRHS:
+            def __init__(self, v):
+                self._v = v
+
+            def evaluate(self, time, parameters, context):
+                return RHSResult(velocity=self._v, diagnostics={})
+
+        with pytest.raises(exc_type):
+            integrators.Heun(dt=0.1).attempt(_BadVelRHS(bad_vel), 0.0, theta2, 0.1, {})
+
+    # Part 6: Minimal registered-buffer frozen-stage oracle, exception restoration,
+    # stateful forward buffer-mutation rejection, and O(1) bind_count across CG iterations.
+    class _BufferMetricModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = nn.Parameter(torch.tensor([0.0], dtype=torch.float64))
+            self.register_buffer("c", torch.tensor(1.0, dtype=torch.float64))
+            self.fail_on_call = False
+
+        def forward(self, x):
+            if self.fail_on_call:
+                raise RuntimeError("injected derivative failure")
+            spins = 1.0 - 2.0 * x[:, 0].to(torch.float64)
+            return self.theta[0] * self.c * spins
+
+    H_1spin = _build_single_spin_op(1.0, 0.0, 0.0)
+    m_bo = _BufferMetricModel()
+    fs_bo = FullSumState(H_1spin.space, m_bo)
+    ev_bo = fs_bo.rayleigh_data(H_1spin)
+    t_bo = FullSumTangentMap(fs_bo, ev_bo)
+    # At theta=0, c=1: G0 = 1.0
+    np.testing.assert_allclose(
+        t_bo.metric_matvec(torch.tensor([1.0], dtype=torch.float64)).item(), 1.0, atol=1e-13
+    )
+    # Mutate live theta AND registered buffer c
+    with torch.no_grad():
+        m_bo.theta.fill_(2.0)
+        m_bo.c.fill_(5.0)
+    # Frozen metric_matvec(1) must STILL be 1.0, and live theta=2, c=5 restored afterward
+    g_frozen = t_bo.metric_matvec(torch.tensor([1.0], dtype=torch.float64))
+    np.testing.assert_allclose(g_frozen.item(), 1.0, atol=1e-13)
+    assert t_bo._frozen_state.bind_count == 1
+    np.testing.assert_allclose(m_bo.theta.item(), 2.0, atol=1e-15)
+    np.testing.assert_allclose(m_bo.c.item(), 5.0, atol=1e-15)
+
+    # Inject exception inside derivative evaluation -> live theta=2, c=5 MUST still be restored
+    m_bo.fail_on_call = True
+    with pytest.raises(RuntimeError, match="injected derivative failure"):
+        t_bo.metric_matvec(torch.tensor([1.0], dtype=torch.float64))
+    m_bo.fail_on_call = False
+    np.testing.assert_allclose(m_bo.theta.item(), 2.0, atol=1e-15)
+    np.testing.assert_allclose(m_bo.c.item(), 5.0, atol=1e-15)
+
+    # Stateful model mutating a registered buffer in forward -> rejected with TDVPContractError & restored
+    class _StatefulBufferModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = nn.Parameter(torch.tensor([0.2], dtype=torch.float64))
+            self.register_buffer("counter", torch.tensor(1.0, dtype=torch.float64))
+
+        def forward(self, x):
+            with torch.no_grad():
+                self.counter.add_(1.0)
+            spins = 1.0 - 2.0 * x[:, 0].to(torch.float64)
+            return self.theta[0] * self.counter * spins
+
+    m_sf = _StatefulBufferModel()
+    fs_sf = FullSumState(H_1spin.space, m_sf)
+    ev_sf = fs_sf.rayleigh_data(H_1spin)
+    t_sf = FullSumTangentMap(fs_sf, ev_sf)
+    cnt_before = m_sf.counter.item()
+    with pytest.raises(TDVPContractError, match="mutated"):
+        t_sf.adjoint(torch.ones(2, dtype=torch.complex128))
+    np.testing.assert_allclose(m_sf.counter.item(), cnt_before, atol=1e-15)
+
+    # O(1) bind_count per solve independent of CG iteration count on FullSum MatrixFree
+    H4_cg = _build_ising(4, [(0, 1), (1, 2), (2, 3), (3, 0)], j_zz=-1.0, h_x=-0.7, h_z=0.1)
+    m_cg = HolomorphicComplexRBM(4, 3, seed=417)
+    fs_cg = FullSumState(H4_cg.space, m_cg)
+    ev_cg = fs_cg.rayleigh_data(H4_cg)
+    t_cg = FullSumTangentMap(fs_cg, ev_cg)
+    u_cg = -1j * (ev_cg.applied - ev_cg.energy * ev_cg.state)
+    from nqs_torch.dynamics._protocols import TangentProblem
+
+    prob_cg = TangentProblem(
+        tangent=t_cg,
+        target=u_cg,
+        propagation="real",
+        energy=ev_cg.energy,
+        variance=ev_cg.variance,
+        metadata={"backend": "full_sum"},
+    )
+    with torch.no_grad():
+        for p in m_cg.parameters():
+            p.add_(0.25)
+    sol_loose, _ = solvers.MatrixFree(diag_shift=1e-5, tolerance=1e-1, max_steps=200).solve(prob_cg)
+    binds_after_loose = t_cg._frozen_state.bind_count
+    sol_tight, _ = solvers.MatrixFree(diag_shift=1e-5, tolerance=1e-11, max_steps=200).solve(
+        prob_cg
+    )
+    binds_after_tight = t_cg._frozen_state.bind_count
+    assert sol_tight.iterations > sol_loose.iterations
+    assert binds_after_loose == 1 and binds_after_tight == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1312,6 +1626,98 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     assert drv_rb.time == t_before and drv_rb.step_index == step_before
     assert torch.equal(drv_rb.validation_rng.get_state(), vrng_before)
 
+    # Part 1b2: Standalone measure() transactional rollback & retry parity!
+    # Case 1: Sampling succeeds, observable callback fails -> accepted dynamics state untouched,
+    # measurement RNG/chains rolled back; retry after clearing fault matches clean twin bit-for-bit.
+    m_meas_a = HolomorphicComplexRBM(2, 2, seed=715)
+    m_meas_b = deepcopy(m_meas_a)
+    st_ma = MCState(
+        m_meas_a,
+        MetropolisSampler(H2.space, rule=LocalRule(), n_chains=8, n_discard=4),
+        n_samples=32,
+        seed=715,
+    )
+    st_mb = MCState(
+        m_meas_b,
+        MetropolisSampler(H2.space, rule=LocalRule(), n_chains=8, n_discard=4),
+        n_samples=32,
+        seed=715,
+    )
+    drv_ma = TDVP(
+        state=st_ma,
+        operator=H2,
+        solver=solvers.Dense(diag_shift=1e-2),
+        integrator=integrators.Heun(dt=0.01),
+    )
+    drv_mb = TDVP(
+        state=st_mb,
+        operator=H2,
+        solver=solvers.Dense(diag_shift=1e-2),
+        integrator=integrators.Heun(dt=0.01),
+    )
+    drv_ma.step()
+    drv_mb.step()
+    # Warm up measurement chains once identically on both twins
+    obs0_a = drv_ma.measure({"Mx": Mx})
+    obs0_b = drv_mb.measure({"Mx": Mx})
+    np.testing.assert_allclose(obs0_a["Mx"], obs0_b["Mx"], atol=1e-14)
+    prod_p_before = [p.detach().clone() for p in m_meas_a.parameters()]
+    prod_rng_before = st_ma.sampler_rng.get_state().clone()
+    prod_erng_before = st_ma.estimator_rng.get_state().clone()
+    prod_chains_before = st_ma.sampler_state.configurations.clone()
+    meas_rng_before = drv_ma.measurement_rng.get_state().clone()
+    meas_erng_before = drv_ma.measurement_estimator_rng.get_state().clone()
+    meas_chains_before = drv_ma.measurement_sampler_state.configurations.clone()
+    t_acc_before, step_acc_before = drv_ma.time, drv_ma.step_index
+
+    with pytest.raises(RuntimeError, match="standalone obs boom"):
+        drv_ma.measure(
+            {
+                "bad": lambda st_obj, batch: (_ for _ in ()).throw(
+                    RuntimeError("standalone obs boom")
+                )
+            }
+        )
+    # Accepted step & production state untouched; measurement stream rolled back!
+    assert drv_ma.time == t_acc_before and drv_ma.step_index == step_acc_before
+    for p, b in zip(m_meas_a.parameters(), prod_p_before, strict=True):
+        assert torch.equal(p, b)
+    assert torch.equal(st_ma.sampler_rng.get_state(), prod_rng_before)
+    assert torch.equal(st_ma.estimator_rng.get_state(), prod_erng_before)
+    assert torch.equal(st_ma.sampler_state.configurations, prod_chains_before)
+    assert torch.equal(drv_ma.measurement_rng.get_state(), meas_rng_before)
+    assert torch.equal(drv_ma.measurement_estimator_rng.get_state(), meas_erng_before)
+    assert torch.equal(drv_ma.measurement_sampler_state.configurations, meas_chains_before)
+
+    # Case 2: Estimator consumes measurement_estimator_rng then raises -> estimator_rng reference
+    # restored to production RNG and measurement_estimator_rng rolled back!
+    orig_prod_est_rng_obj = st_ma.estimator_rng
+
+    class _ConsumingFailingEstimator:
+        def __call__(self, H_op, model_obj, configs, *, generator):
+            _ = torch.rand(4, generator=generator, device=configs.device)
+            raise RuntimeError("estimator consumed rng then failed")
+
+    orig_drv_est = drv_ma.estimator
+    drv_ma.estimator = _ConsumingFailingEstimator()
+    with pytest.raises(RuntimeError, match="estimator consumed rng then failed"):
+        drv_ma.measure({"Mx": Mx})
+    drv_ma.estimator = orig_drv_est
+    assert st_ma.estimator_rng is orig_prod_est_rng_obj
+    assert torch.equal(drv_ma.measurement_rng.get_state(), meas_rng_before)
+    assert torch.equal(drv_ma.measurement_estimator_rng.get_state(), meas_erng_before)
+    assert torch.equal(drv_ma.measurement_sampler_state.configurations, meas_chains_before)
+    assert torch.equal(st_ma.estimator_rng.get_state(), prod_erng_before)
+
+    # Retry after clearing faults matches clean twin bit-for-bit!
+    obs1_a = drv_ma.measure({"Mx": Mx})
+    obs1_b = drv_mb.measure({"Mx": Mx})
+    np.testing.assert_allclose(obs1_a["Mx"], obs1_b["Mx"], atol=1e-14, rtol=0.0)
+    assert torch.equal(
+        drv_ma.measurement_sampler_state.configurations,
+        drv_mb.measurement_sampler_state.configurations,
+    )
+
     # Part 1c: Custom EvolutionRHS returning empty diagnostics={} succeeds cleanly
     from nqs_torch.dynamics import RHSResult
 
@@ -1647,6 +2053,80 @@ def _u8_worker(rank: int, world_size: int, store_path: str, chk_path: str, ref_p
             raised = True
         assert raised
         torch.testing.assert_close(drv_fs.layout.flatten(), before_fail)
+
+        # Rank-local failure on rank 1 inside diagnostic sampling (measurement & shadow) with
+        # rank_local ExactSampler -> ALL ranks coordinate exit before estimate() collectives & roll back!
+        m_diag = HolomorphicComplexRBM(2, 2, seed=801)
+        exact_s = ExactSampler(H2.space)
+        orig_exact_sample = exact_s.sample
+        fail_mode = {"which": None, "calls": 0}
+
+        def guarded_exact_sample(model_obj, *, n_samples, generator, state=None):
+            fail_mode["calls"] += 1
+            # During Euler step: call 1 = production stage 0, call 2 = shadow or measurement
+            if rank == 1 and fail_mode["which"] == "step_diag" and fail_mode["calls"] == 2:
+                raise RuntimeError("rank-1 diagnostic sampling boom")
+            if rank == 1 and fail_mode["which"] == "standalone_measure":
+                raise RuntimeError("rank-1 standalone measure sampling boom")
+            return orig_exact_sample(
+                model_obj, n_samples=n_samples, generator=generator, state=state
+            )
+
+        exact_s.sample = guarded_exact_sample
+        st_diag = MCState(m_diag, exact_s, n_samples=6, seed=88, parallel=parallel)
+        drv_diag = TDVP(
+            state=st_diag,
+            operator=H2,
+            solver=solvers.Dense(diag_shift=0.1),
+            integrator=integrators.Euler(dt=0.01),
+            shadow_validation=False,
+        )
+        # 1) Measurement sampling failure inside step(observe=...)
+        p_diag0 = drv_diag.layout.flatten().clone()
+        t_diag0 = drv_diag.time
+        mrng_diag0 = drv_diag.measurement_rng.get_state().clone()
+        fail_mode["which"], fail_mode["calls"] = "step_diag", 0
+        diag_meas_raised = False
+        try:
+            drv_diag.step(observe={"H": H2})
+        except RuntimeError:
+            diag_meas_raised = True
+        assert diag_meas_raised
+        torch.testing.assert_close(drv_diag.layout.flatten(), p_diag0)
+        assert drv_diag.time == t_diag0
+        assert torch.equal(drv_diag.measurement_rng.get_state(), mrng_diag0)
+
+        # 2) Shadow validation sampling failure inside step() with shadow_validation=True
+        drv_diag.shadow_validation = True
+        vrng_diag0 = drv_diag.validation_rng.get_state().clone()
+        fail_mode["which"], fail_mode["calls"] = "step_diag", 0
+        diag_sh_raised = False
+        try:
+            drv_diag.step()
+        except RuntimeError:
+            diag_sh_raised = True
+        drv_diag.shadow_validation = False
+        assert diag_sh_raised
+        torch.testing.assert_close(drv_diag.layout.flatten(), p_diag0)
+        assert drv_diag.time == t_diag0
+        assert torch.equal(drv_diag.validation_rng.get_state(), vrng_diag0)
+
+        # 3) Standalone measure() sampling failure on rank 1 -> coordinated rollback without touching accepted step
+        fail_mode["which"], fail_mode["calls"] = None, 0
+        drv_diag.step()
+        p_after_step = drv_diag.layout.flatten().clone()
+        t_after_step = drv_diag.time
+        mrng_after = drv_diag.measurement_rng.get_state().clone()
+        fail_mode["which"], fail_mode["calls"] = "standalone_measure", 0
+        standalone_raised = False
+        try:
+            drv_diag.measure({"H": H2})
+        except RuntimeError:
+            standalone_raised = True
+        assert standalone_raised
+        torch.testing.assert_close(drv_diag.layout.flatten(), p_after_step)
+        assert drv_diag.time == t_after_step
+        assert torch.equal(drv_diag.measurement_rng.get_state(), mrng_after)
     finally:
         dist.destroy_process_group()
 
@@ -1728,9 +2208,21 @@ def test_u8_distributed_global_weights_uneven_and_empty_ranks(tmp_path: Path):
     d_snr_ref.step()
     ref["mcmc_snr"] = d_snr_ref.layout.flatten().numpy()
 
+    from time import perf_counter
+
     store = str(tmp_path / "gloo_store")
     chk = str(tmp_path / "dist_tdvp.chk")
-    mp.spawn(_u8_worker, args=(3, store, chk, ref), nprocs=3, join=True)
+    ctx = mp.start_processes(_u8_worker, args=(3, store, chk, ref), nprocs=3, join=False)
+    try:
+        deadline = perf_counter() + 120.0
+        while not ctx.join(timeout=max(0.1, deadline - perf_counter())):
+            if perf_counter() >= deadline:
+                raise TimeoutError("U8 distributed worker timed out (possible collective hang)")
+    except BaseException:
+        for proc in ctx.processes:
+            if proc.is_alive():
+                proc.terminate()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1868,3 +2360,13 @@ def test_u9_manual_hamiltonians_initial_states_and_manifests():
         hist_nonint[-1].observables is not None
         and hist_nonint[-1].stage_average_observables is not None
     )
+
+    # 7) Verify example script declarations match actual adaptations & clear metric names
+    repo_root = Path(__file__).resolve().parents[2]
+    jvmc_src = (repo_root / "examples" / "tdvp_jvmc_ising.py").read_text()
+    assert "Same CpxRBM architecture" not in jvmc_src
+    assert "PinvSNR" in jvmc_src and "visible bias" in jvmc_src
+    laqx_src = (repo_root / "examples" / "tvmc_laqx_hofstadter.py").read_text()
+    assert "final_max_site_density_err_vs_ed" in laqx_src
+    assert "trajectory_max_site_density_err_vs_ed" in laqx_src
+    assert '"max_density_err_vs_ed"' not in laqx_src

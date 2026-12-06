@@ -37,11 +37,11 @@ def _equilibrate_metropolis(state: MCState, sweeps: int) -> None:
     if not any_active:
         return
     n_burn = sweeps * sampler.n_chains if has_chains else 0
-    _, new_state = sampler.sample(
-        state.model,
-        n_samples=n_burn,
+    _, new_state = state._sample_stream(
         generator=state.sampler_rng,
         state=state.sampler_state,
+        n_samples=n_burn,
+        update_diagnostics=False,
     )
     state.sampler_state = new_state
 
