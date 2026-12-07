@@ -949,9 +949,7 @@ class McLachlanRHS:
     def _evaluate_full_sum(self, H, context, timings) -> RHSResult:
         state = self.state
         assert isinstance(state, FullSumState)
-        keep_metric = (
-            bool(context.get("retain_stage0_metric", False)) and context.get("stage_index", 0) == 0
-        )
+        keep_metric = bool(context.get("retain_stage0_metric", False))
 
         # Optional bounded pure-tensor CUDA Graph fast path for single-rank Dense FullSum stages.
         if (

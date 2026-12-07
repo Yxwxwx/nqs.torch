@@ -21,6 +21,7 @@ class RKTableau:
     order: int
     b_low: tuple[float, ...] | None = None
     err_order: int | None = None
+    is_fsal: bool = False
 
     @property
     def stages(self) -> int:
@@ -74,6 +75,7 @@ RK23_TABLEAU = RKTableau(
     order=3,
     b_low=(7.0 / 24.0, 1.0 / 4.0, 1.0 / 3.0, 1.0 / 8.0),
     err_order=3,
+    is_fsal=True,
 )
 
 # Dormand-Prince 5(4) pair (matches SciPy RK45 / jVMC 2.0 RK45)
@@ -101,6 +103,7 @@ RK45_TABLEAU = RKTableau(
         1.0 / 40.0,
     ),
     err_order=5,
+    is_fsal=True,
 )
 
 
@@ -158,6 +161,8 @@ class RKAttemptResult:
     stage0_velocity: torch.Tensor | None
     stage_average_observables: dict[str, Any] | None
     last_velocity: torch.Tensor | None = None
+    fsal_next: tuple[Any, ...] | None = None
+    stage0_cache: tuple[Any, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -176,10 +181,13 @@ class ExplicitRK:
     safety: float = 0.9
     min_factor: float = 0.2
     max_factor: float = 5.0
+    fsal: bool = False
 
     def __post_init__(self):
         if not isfinite(self.dt) or self.dt <= 0:
             raise ValueError("dt must be finite and positive")
+        if self.fsal and not self.tableau.is_fsal:
+            raise ValueError(f"tableau {self.tableau.name!r} does not support FSAL")
         if self.adaptive:
             if not self.tableau.is_embedded:
                 raise ValueError(f"tableau {self.tableau.name!r} has no embedded error estimate")
@@ -225,10 +233,29 @@ class ExplicitRK:
         stage_obs_list: list[dict[str, Any] | None] = []
         stage0_metric_matvec = None
         need_stage0_metric = self.adaptive and (self.norm == "qgt" or callable(self.norm))
+        fsal_stage0 = context.get("fsal_stage0")
+        capture_fsal_next = (
+            bool(context.get("capture_fsal_next", False)) and self.fsal and tab.is_fsal
+        )
         trial = torch.empty_like(theta)
         attempt_state: dict[str, Any] = {}
+        eval_count = 0
+        stage0_payload = None
+        fsal_next_payload = None
 
         for i in range(tab.stages):
+            if i == 0 and fsal_stage0 is not None:
+                cached_vel, cached_diag, cached_metric, cached_obs = fsal_stage0
+                vel = _validate_velocity(cached_vel, theta, 0)
+                slopes[0].copy_(vel.detach())
+                stage_diags.append(dict(cached_diag) if cached_diag is not None else {})
+                stage_obs_list.append(cached_obs)
+                if need_stage0_metric:
+                    stage0_metric_matvec = cached_metric
+                stage0_payload = fsal_stage0
+                attempt_state["last_velocity"] = slopes[0].detach()
+                continue
+
             t_i = time + tab.c[i] * dt
             # Always construct stage parameters from accepted theta_n
             trial.copy_(theta)
@@ -240,8 +267,10 @@ class ExplicitRK:
             stage_ctx["stage_time"] = t_i
             stage_ctx["stage_dt"] = dt
             stage_ctx["attempt_state"] = attempt_state
-            stage_ctx["retain_stage0_metric"] = need_stage0_metric and i == 0
+            is_fsal_last = capture_fsal_next and i == tab.stages - 1
+            stage_ctx["retain_stage0_metric"] = need_stage0_metric and (i == 0 or is_fsal_last)
             res = rhs.evaluate(t_i, trial, stage_ctx)
+            eval_count += 1
             vel = _validate_velocity(res.velocity, theta, i)
             vel_finite = (
                 res.velocity_finite
@@ -259,16 +288,33 @@ class ExplicitRK:
                     dt_used=dt,
                     dt_next=max(self.min_dt, dt * self.min_factor),
                     error_ratio=float("inf"),
-                    rhs_evals=i + 1,
+                    rhs_evals=eval_count,
                     stage_diagnostics=tuple(stage_diags),
                     stage0_velocity=slopes[0].clone() if i > 0 else None,
                     stage_average_observables=None,
+                    stage0_cache=stage0_payload,
                 )
             slopes[i].copy_(vel.detach())
-            stage_diags.append(dict(res.diagnostics) if res.diagnostics is not None else {})
+            diag_copy = dict(res.diagnostics) if res.diagnostics is not None else {}
+            stage_diags.append(diag_copy)
             stage_obs_list.append(res.stage_observables)
-            if i == 0 and need_stage0_metric:
-                stage0_metric_matvec = res.raw_metric_matvec
+            if i == 0:
+                if need_stage0_metric:
+                    stage0_metric_matvec = res.raw_metric_matvec
+                if capture_fsal_next:
+                    stage0_payload = (
+                        slopes[0].clone(),
+                        diag_copy,
+                        stage0_metric_matvec,
+                        res.stage_observables,
+                    )
+            if is_fsal_last:
+                fsal_next_payload = (
+                    slopes[i].clone(),
+                    diag_copy,
+                    res.raw_metric_matvec if need_stage0_metric else None,
+                    res.stage_observables,
+                )
             # Drop res immediately so no stage tangent/state caches remain referenced.
             del res, vel
 
@@ -289,11 +335,13 @@ class ExplicitRK:
                 dt_used=dt,
                 dt_next=dt,
                 error_ratio=None,
-                rhs_evals=tab.stages,
+                rhs_evals=eval_count,
                 stage_diagnostics=tuple(stage_diags),
                 stage0_velocity=stage0_vel,
                 stage_average_observables=stage_avg,
                 last_velocity=last_vel,
+                fsal_next=fsal_next_payload,
+                stage0_cache=stage0_payload,
             )
 
         assert tab.b_low is not None and tab.err_order is not None
@@ -320,10 +368,11 @@ class ExplicitRK:
                 dt_used=dt,
                 dt_next=max(self.min_dt, dt * self.min_factor),
                 error_ratio=error_ratio,
-                rhs_evals=tab.stages,
+                rhs_evals=eval_count,
                 stage_diagnostics=tuple(stage_diags),
                 stage0_velocity=stage0_vel,
                 stage_average_observables=None,
+                stage0_cache=stage0_payload,
             )
         accepted = error_ratio <= 1.0
         if error_ratio == 0.0:
@@ -339,11 +388,13 @@ class ExplicitRK:
             dt_used=dt,
             dt_next=dt_next,
             error_ratio=error_ratio,
-            rhs_evals=tab.stages,
+            rhs_evals=eval_count,
             stage_diagnostics=tuple(stage_diags),
             stage0_velocity=stage0_vel,
             stage_average_observables=stage_avg if accepted else None,
             last_velocity=last_vel if accepted else None,
+            fsal_next=fsal_next_payload if accepted else None,
+            stage0_cache=stage0_payload if not accepted else None,
         )
 
     def _error_ratio(
@@ -408,7 +459,7 @@ class ExplicitRK:
             "max_dt": self.max_dt if self.adaptive else None,
             "max_rejections": self.max_rejections if self.adaptive else None,
             "safety": self.safety if self.adaptive else None,
-            "fsal": False,
+            "fsal": bool(self.fsal and self.tableau.is_fsal),
         }
 
 
@@ -456,6 +507,7 @@ def RK23(
     safety: float = 0.9,
     min_factor: float = 0.2,
     max_factor: float = 5.0,
+    fsal: bool = True,
 ) -> ExplicitRK:
     """Bogacki-Shampine 3(2) explicit Runge-Kutta integrator."""
     return ExplicitRK(
@@ -471,6 +523,7 @@ def RK23(
         safety=safety,
         min_factor=min_factor,
         max_factor=max_factor,
+        fsal=fsal,
     )
 
 
@@ -487,6 +540,7 @@ def RK45(
     safety: float = 0.9,
     min_factor: float = 0.2,
     max_factor: float = 5.0,
+    fsal: bool = True,
 ) -> ExplicitRK:
     """Dormand-Prince 5(4) explicit Runge-Kutta integrator."""
     return ExplicitRK(
@@ -502,6 +556,7 @@ def RK45(
         safety=safety,
         min_factor=min_factor,
         max_factor=max_factor,
+        fsal=fsal,
     )
 
 

@@ -1317,6 +1317,89 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     csr_h1, _ = fs_cg._matrix(H4_cg, orig_cfg.device)
     assert csr_h0 is csr_h1
 
+    # P2-B: Deterministic FullSum FSAL (RK23: 4->3, RK45: 7->6) + strict invalidation
+    with pytest.raises(ValueError, match="FSAL"):
+        integrators.ExplicitRK(tableau=integrators.RK4_TABLEAU, dt=1e-2, fsal=True)
+
+    for integ_name, mk_integ, steady_stages in (
+        (
+            "rk23_qgt",
+            lambda fsal: integrators.RK23(
+                dt=0.01, adaptive=True, atol=1e-4, rtol=0.0, norm="qgt", fsal=fsal
+            ),
+            3,
+        ),
+        (
+            "rk45_qgt",
+            lambda fsal: integrators.RK45(
+                dt=0.01, adaptive=True, atol=1e-5, rtol=0.0, norm="qgt", fsal=fsal
+            ),
+            6,
+        ),
+    ):
+        m_f = HolomorphicComplexRBM(4, 3, seed=511)
+        m_nf = deepcopy(m_f)
+        d_f = TDVP(
+            state=FullSumState(H4_cg.space, m_f),
+            operator=H4_cg,
+            solver=solvers.Dense(diag_shift=1e-4),
+            integrator=mk_integ(True),
+        )
+        d_nf = TDVP(
+            state=FullSumState(H4_cg.space, m_nf),
+            operator=H4_cg,
+            solver=solvers.Dense(diag_shift=1e-4),
+            integrator=mk_integ(False),
+        )
+        d_f.run(t_end=0.08)
+        d_nf.run(t_end=0.08)
+        torch.testing.assert_close(
+            d_f.layout.flatten(), d_nf.layout.flatten(), atol=1e-13, rtol=1e-12
+        )
+        assert d_f.step_index == d_nf.step_index >= 2
+        if d_f.total_rejected_steps == 0:
+            assert d_f.total_rhs_evals == 1 + steady_stages * d_f.step_index
+        assert d_f.total_rhs_evals < d_nf.total_rhs_evals
+        assert d_f.integrator.manifest()["fsal"] is True
+        assert d_nf.integrator.manifest()["fsal"] is False
+
+    # External parameter mutation & quench discontinuity invalidate FSAL cache cleanly
+    m_mut_f = HolomorphicComplexRBM(4, 3, seed=519)
+    m_mut_nf = deepcopy(m_mut_f)
+    H4_q2 = _build_ising(4, [(0, 1), (1, 2), (2, 3), (3, 0)], j_zz=-1.0, h_x=-1.4, h_z=0.1)
+    q_sched = operators.PiecewiseOperator(
+        [
+            operators.QuenchSegment(0.0, 0.02, H4_cg),
+            operators.QuenchSegment(0.02, 0.06, H4_q2),
+        ]
+    )
+    dq_f = TDVP(
+        state=FullSumState(H4_cg.space, m_mut_f),
+        operator=q_sched,
+        solver=solvers.Dense(diag_shift=1e-4),
+        integrator=integrators.RK23(dt=0.01, adaptive=True, atol=1e-4, norm="qgt", fsal=True),
+    )
+    dq_nf = TDVP(
+        state=FullSumState(H4_cg.space, m_mut_nf),
+        operator=q_sched,
+        solver=solvers.Dense(diag_shift=1e-4),
+        integrator=integrators.RK23(dt=0.01, adaptive=True, atol=1e-4, norm="qgt", fsal=False),
+    )
+    dq_f.step(dt=0.01)
+    dq_nf.step(dt=0.01)
+    assert dq_f._fsal_cache is not None
+    # Mutate parameter externally -> FSAL must invalidate and match non-FSAL exactly
+    with torch.no_grad():
+        for p in m_mut_f.parameters():
+            p.add_(0.05)
+        for p in m_mut_nf.parameters():
+            p.add_(0.05)
+    dq_f.run(t_end=0.06)
+    dq_nf.run(t_end=0.06)
+    torch.testing.assert_close(
+        dq_f.layout.flatten(), dq_nf.layout.flatten(), atol=1e-13, rtol=1e-12
+    )
+
 
 # ---------------------------------------------------------------------------
 # U5: Regularization spectra, real-force SNR statistics, and unsupported combos

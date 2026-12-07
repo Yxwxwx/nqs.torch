@@ -72,6 +72,19 @@ def _restore_sampler_state(target_holder, saved):
 
 
 @dataclass(frozen=True)
+class _FSALRecord:
+    """Validated deterministic FullSum FSAL endpoint cache for RK23/RK45."""
+
+    time: float
+    segment_index: int
+    operator_sig: tuple[int, Any]
+    active_versions: tuple[int, ...]
+    nonactive_sig: tuple[tuple[int, int], ...]
+    buffer_sig: tuple[tuple[int, int], ...]
+    payload: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
 class _DriverSnapshot:
     params: ParameterSnapshot
     time: float
@@ -92,6 +105,7 @@ class _DriverSnapshot:
     validation_estimator_rng: torch.Tensor
     validation_sampler_state: Any
     prev_velocity: torch.Tensor | None = None
+    fsal_cache: _FSALRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +241,7 @@ class TDVP:
         self.measurement_sampler_state: Any = None
         self.validation_sampler_state: Any = None
         self._prev_velocity: torch.Tensor | None = None
+        self._fsal_cache: _FSALRecord | None = None
 
         self.rhs = (
             McLachlanRHS(
@@ -246,6 +261,47 @@ class TDVP:
     def _invalidate_runtime_caches(self) -> None:
         """Clear non-checkpointed solver/integrator acceleration caches safely."""
         self._prev_velocity = None
+        self._fsal_cache = None
+
+    def _fsal_eligible(self) -> bool:
+        """FSAL applies strictly to deterministic FullSum McLachlanRHS on FSAL tableaus."""
+        return (
+            self.is_full_sum
+            and type(self.rhs) is McLachlanRHS
+            and self.integrator.fsal
+            and self.integrator.tableau.is_fsal
+        )
+
+    def _model_version_sigs(self):
+        model = self.state.model
+        active_v = tuple(p._version for p in self.layout.parameters)
+        nonactive_sig = tuple(
+            (id(p), p._version) for p in model.parameters() if not p.requires_grad
+        )
+        buffer_sig = tuple((id(b), b._version) for b in model.buffers())
+        return active_v, nonactive_sig, buffer_sig
+
+    def _valid_fsal_stage0(self, seg_idx: int):
+        cache = self._fsal_cache
+        if cache is None or not self._fsal_eligible():
+            return None
+        if cache.segment_index != seg_idx or abs(cache.time - self.time) > 1e-14:
+            self._fsal_cache = None
+            return None
+        active_v, nonactive_sig, buffer_sig = self._model_version_sigs()
+        if (
+            active_v != cache.active_versions
+            or nonactive_sig != cache.nonactive_sig
+            or buffer_sig != cache.buffer_sig
+        ):
+            self._fsal_cache = None
+            return None
+        H_now = self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
+        op_sig = (id(H_now), getattr(H_now, "revision", None))
+        if op_sig != cache.operator_sig:
+            self._fsal_cache = None
+            return None
+        return cache.payload
 
     def _validate_contracts(self) -> None:
         """Enforce Phase-1 explicit rejection boundaries with no silent fallbacks."""
@@ -336,6 +392,7 @@ class TDVP:
             validation_estimator_rng=self.validation_estimator_rng.get_state(),
             validation_sampler_state=_snapshot_sampler_state(self.validation_sampler_state),
             prev_velocity=None if self._prev_velocity is None else self._prev_velocity.clone(),
+            fsal_cache=self._fsal_cache,
         )
 
     def _restore(self, snap: _DriverSnapshot) -> None:
@@ -370,6 +427,7 @@ class TDVP:
             self.validation_sampler_state, snap.validation_sampler_state
         )
         self._prev_velocity = None if snap.prev_velocity is None else snap.prev_velocity.clone()
+        self._fsal_cache = snap.fsal_cache
 
     def _snapshot_measurement(self) -> _MeasurementSnapshot:
         return _MeasurementSnapshot(
@@ -569,6 +627,8 @@ class TDVP:
         stage_timings: dict[str, float] = {}
         attempt = None
         clipped = False
+        can_fsal = self._fsal_eligible()
+        stage0_reuse = self._valid_fsal_stage0(seg_idx) if can_fsal else None
 
         while True:
             step_dt = trial_dt
@@ -591,6 +651,8 @@ class TDVP:
                 "segment_index": seg_idx,
                 "stage_timings": stage_timings,
                 "prev_accepted_velocity": self._prev_velocity,
+                "fsal_stage0": stage0_reuse,
+                "capture_fsal_next": can_fsal,
             }
             error: Exception | None = None
             outcome_code = 0  # 0=ok, 1=LowESS, 2=NumericalFailure, 3=OtherError
@@ -639,7 +701,9 @@ class TDVP:
                 break
 
             # Rejected adaptive step: rollback to clean accepted state and shrink dt
+            retry_stage0 = attempt.stage0_cache if can_fsal else None
             self._restore(snap)
+            stage0_reuse = retry_stage0
             rejections += 1
             if rejections > self.integrator.max_rejections:
                 raise StepRejectedError(
@@ -802,6 +866,7 @@ class TDVP:
         self.total_rejected_steps += rejections
         if record.segment_index != seg_idx:
             self._prev_velocity = None
+            self._fsal_cache = None
         else:
             vel_hint = (
                 attempt.last_velocity
@@ -809,6 +874,22 @@ class TDVP:
                 else attempt.stage0_velocity
             )
             self._prev_velocity = None if vel_hint is None else vel_hint.detach().clone()
+            if can_fsal and attempt.fsal_next is not None:
+                H_end = self.operator_schedule.operator_at(
+                    record.time, segment_index=record.segment_index
+                )
+                active_v, nonactive_sig, buffer_sig = self._model_version_sigs()
+                self._fsal_cache = _FSALRecord(
+                    time=record.time,
+                    segment_index=record.segment_index,
+                    operator_sig=(id(H_end), getattr(H_end, "revision", None)),
+                    active_versions=active_v,
+                    nonactive_sig=nonactive_sig,
+                    buffer_sig=buffer_sig,
+                    payload=attempt.fsal_next,
+                )
+            else:
+                self._fsal_cache = None
         if self.integrator.adaptive:
             if not clipped:
                 self.dt = float(attempt.dt_next)
