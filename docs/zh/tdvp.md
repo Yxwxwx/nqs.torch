@@ -78,12 +78,12 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 
 | 组合 | 状态 | 说明 |
 | --- | --- | --- |
-| `FullSumState` + `Euler` / `Heun` / `RK4` / 自适应 `RK23` / `RK45` | 支持 | 自适应误差范数支持 `"state"`（抗抵消相位对齐射线距离）、`"qgt"`（未正则化原始度规）、`"parameter"` 或自定义函数 |
+| `FullSumState` + `Euler` / `Heun` / `RK4` / 自适应 `RK23` / `RK45` | 支持 | 自适应误差范数支持 `"state"`（抗抵消相位对齐射线距离）、`"qgt"`（未正则化原始度规，预算内保留原始 $G_0$ 并立即释放 $A$/$X$）、`"parameter"` 或自定义函数。确定性 `FullSumState` + `McLachlanRHS` 支持 FSAL（`RK23`/`RK45` 默认 `fsal=True`，稳态 RHS 次数分别由 $4\to 3$ 与 $7\to 6$）及拒步 stage-0 复用，并在 quench 断点、算符 revision 变化、外部参数/buffer 修改及 checkpoint 恢复时自动失效。 |
 | `MCState` + 固定步长 `Euler` / `Heun` / `RK4` | 支持 | 需使用 exact local energy（`method="exact"`, `threshold=0.0`） |
 | `MCState` + `adaptive=True` | 拒绝 | 普通嵌入式 RK 差分混入采样噪声，一期不对 MC 开放自适应步长 |
 | `solvers.Spectral`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持 | 基于 `eigh` 的秩感知求解；支持 `cutoff_mode="eigenvalue"` 与 `"singular_value"` |
 | `solvers.SVD`（$\lambda \ge 0$、$\rho \ge 0$、硬截断与六次平滑截断） | 支持（$R=0$ 或全 $r_i > 0$；混合零与正对角项显式拒绝） | 受显存预算约束的直接薄 SVD：当 $R=0$ 时作用于 $X=[\operatorname{Re}(A);\operatorname{Im}(A)]$，当全 $r_i>0$ 时作用于白化设计矩阵 $X_w=X R^{-1/2}$。截断、`effective_rank` 与 `condition_number`（$\sigma_{\max}/\sigma_{\min,\text{retained}}$）均针对该设计矩阵；启用滤波时，带正则的 `SVD` 与作用于 $G+R$ 的 `Spectral` 不因截断数值相同而自动等价。线性残差始终按原参数方程如实计算。 |
-| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在 `MCState` 与 `FullSumState` 上均实际执行 `gram_storage`（`replicated`/`sharded`/`auto`）、`solver`（`cholesky`/`cg`/`auto`）、`tolerance` 及非均匀对角 $R$ 的精确白化 Woodbury 对偶求解 |
+| `solvers.Dense` / `solvers.MinSR` / `solvers.MatrixFree` | 支持 | 要求严格正定正则化；`MinSR` 在 `MCState` 与 `FullSumState` 上均实际执行 `gram_storage`（`replicated`/`sharded`/`auto`）、`solver`（`cholesky`/`cg`/`auto`）、`tolerance` 及非均匀对角 $R$ 的精确白化 Woodbury 对偶求解。`MatrixFree` 支持可选的 O(chunk × P) 流式 `preconditioner="diagonal"` 与事务级参数空间 `warm_start=True`（始终以原方程真实残差为停机判据）；可使用 `solvers.recommend_solver(...)` 获取语义与预算驱动的选型建议。 |
 | Real-force SNR（`Spectral(snr_tol > 0)`） | 支持（MC + dense + 每 stage 等权 Born 抽样） | 针对真实实坐标逐样本力 `Im(D* δE)` / `-Re(D* δE)`；IID `counts` 使用全局总抽样数 $N = \sum c_u$，MCMC 使用有序 chain/time 分块标准误 |
 | SNR + `FullSumState`、`ReweightWithinStep`、`MinSR`/`MatrixFree`、tempered/非等权批次、缺少 `chain_ids`/`time_ids` 的 MCMC | 拒绝 | 不静默退回 dense 或错误的 IID 标准误公式 |
 | `sampling.ReweightWithinStep(min_ess_fraction=...)` | 支持（`MCState`） | 全局稳定对数重加权，保留基础 `weights` 与 `counts`，按 $(\sum c a)^2 / \sum c a^2$ 计算 ESS；低 ESS 默认回滚报错，可选整步重抽样重试 |
@@ -102,6 +102,11 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 生产采样（`MCState.sampler_rng`、`estimator_rng`）、accepted endpoint 观测（`TDVP.measurement_rng`）和独立 shadow 验证（`shadow_validation=True`、`TDVP.validation_rng` 及独立采样链）严格隔离，开启观测或 shadow 诊断不会扰动主轨迹与生产随机流。步骤记录中的 `projection_residual` 在每步首 stage（步首）计算，而 `observables` 在提交后的步末（endpoint）计算；评估精度时应区分变分投影误差、时间积分误差、MC 统计误差与正则化/滤波误差。
 
 当 `MCState` 配置 `MemoryPolicy` 时，`TDVP` 会额外计入 accepted/trial 参数向量、RK slopes、事务快照与 anchor 样本占用，再分配估计器与求解器工作区。
+
+## 已验证的执行加速与硬件支持范围
+
+- **FP64 稳态 Metropolis 短块 CUDA Graph**（`MetropolisSampler`，已在 NVIDIA Ada SM89 + PyTorch 2.12–2.14 + Triton + `CUDAGraph.register_generator_state` 上实测验证）：将固定大小的短 proposal block 捕获后重放到预分配输出缓冲区，并以有界多流 LRU 缓存隔离生产、观测和 shadow 三条随机流，避免相互驱逐。完整保持原地参数更新可见性、RNG 回滚一致性、hook/存储变更失效与 `MemoryPolicy` 记账；不满足资格的模型、规则、紧预算、CPU 及 Volta（SM70）自动使用可移植的 eager/Triton 路径。
+- **FullSum 执行优化与 Ada CUDA Graph 阶段**（`FullSumState` + `McLachlanRHS`）：全平台受益于预算内自动 `chunk_size`、不可变基组配置缓存（`sample()` 返回可变拷贝）、跨 Hamiltonian 与观测算符的有界 4 槽 CSR LRU 缓存、单阶段打包同步诊断及预算内原始 $G_0$ 保留。在已验证的 Ada SM89 CUDA 运行时（PyTorch 2.12–2.14）上，单卡纯 tensor `Dense` FullSum 阶段进一步启用有界 CUDA Graph 重放，遇到节点、hook、buffer 原地修改或预算不足时自动回退至 eager/amplitude 路径；Volta（SM70）与 CPU 保持可移植参考路径，不做未实测的图捕获扩展。
 
 `save_checkpoint(tdvp, path, fingerprint=...)` 与 `load_checkpoint(tdvp, path, fingerprint=...)` 原子发布独立的 HDF5 dynamics checkpoint（`format="nqs-torch-tdvp"`），保存完整模型权重、精确 active 参数布局、积分器/时间/分段状态及各 rank 的 CPU/CUDA/采样/观测/验证随机流与链状态，同时完全兼容既有 `VMC` v2 checkpoint。续算要求相同的 world size、设备类型、fingerprint 与 active 参数布局。
 
