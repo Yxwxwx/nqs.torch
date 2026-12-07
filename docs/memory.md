@@ -44,18 +44,23 @@ preconditioner = MinSR(
     memory_budget_bytes="auto",
     gram_storage="sharded",
     solver="cg",
+    preconditioner="auto",
     tolerance=1e-8,
     max_steps=200,
 )
 ```
 
-Both exact factorized and dense-derivative paths assemble each rank's Gram rows directly on the owning rank. During CG, the Gram matrix stays sharded and ranks exchange vectors of length $O(N_s)$. The Gram dimension is the total number of derivative rows after rank-local coalescing, doubled for a general complex log wavefunction with real parameters. This can differ from the global raw draw count in `MCState(n_samples=...)`. Step diagnostics provide the parameter-space `solver_residual` and the shifted sample-space `solver_dual_residual`, each recomputed from the corresponding linear system.
+Both exact factorized and dense-derivative paths assemble each rank's Gram rows directly on the owning rank. On multi-GPU CUDA runs, Gram assembly exploits symmetry (evaluating the upper triangular tiles and mirroring the lower half), uses `reduce_scatter_tensor` to land reduced tiles directly on owning ranks, and on qualified Ada (SM89) NCCL runs overlaps tile GEMMs with asynchronous `reduce_scatter_tensor` reductions while routing host-known failure-coordination rendezvous checks onto a dedicated control CUDA stream. Factorized NTK assembly also packs multiple compatible factor terms together within the active memory budget and supports arbitrary non-divisible head widths.
 
-In this release, a sharded Gram matrix always uses CG. Leaving `gram_storage="auto"` and `solver="auto"` allows `MinSR` to select replicated Cholesky when the estimated workspace fits the budget and switch to sharded CG when memory is tight; setting either option explicitly constrains the planner to your choice.
+During CG, the Gram matrix stays sharded and ranks exchange vectors of length $O(N_s)$. The Gram dimension is the total number of derivative rows after rank-local coalescing, doubled for a general complex log wavefunction with real parameters. This can differ from the global raw draw count in `MCState(n_samples=...)`. Step diagnostics provide the parameter-space `solver_residual` and the shifted sample-space `solver_dual_residual`, each recomputed from the corresponding linear system.
 
-Compare sharded CG with replicated Cholesky using the same global sample count and precision. Sharding reduces Gram storage per rank, while each CG iteration adds a vector exchange. Measure the full step after warm-up to choose between them when both fit.
+On CUDA, distributed CG reuses its matrix-vector, padded gather, and preconditioner buffers across iterations, batches convergence checks in GPU-resident blocks (eliminating per-iteration host scalar syncs while preserving conjugacy and rolling back on exact-zero breakdown), and supports `preconditioner="auto" | "none" | "jacobi" | "nystrom"`. Under `"auto"`, `MinSR` defaults to zero-allocation diagonal (`"jacobi"`) preconditioning for fast convergence on coalesced Monte Carlo weights; `"nystrom"` builds a low-rank randomized spectral preconditioner that accelerates severely ill-conditioned, small-shift kernel systems when the extra budget is available.
 
-FP64 sharded CG on NVIDIA SM70 and SM89 with NCCL automatically reuses its matrix-vector and padded gather buffers during a solve.
+In this release, a sharded Gram matrix always uses CG. Leaving `gram_storage="auto"` and `solver="auto"` allows `MinSR` to select replicated Cholesky on smaller matrices when the workspace fits, automatically switch to row-sharded CG on multi-GPU CUDA runs once the Gram dimension reaches $M \ge 8192$ or when replicated storage exceeds budget, and fall back to an implicit dual CG solve (matvec $u \mapsto \lambda u + Y(Y^T u)$ directly on row-sharded derivatives $Y$, avoiding any $M \times M$ Gram allocation) when even sharded Gram storage exceeds the active memory budget; setting `gram_storage` or `solver` explicitly constrains the planner to your choice.
+
+Compare sharded CG with replicated Cholesky using the same global sample count and precision. Sharding reduces Gram storage per rank and distributes both Gram construction and matvecs across GPUs, while each CG iteration exchanges an $O(N_s)$ vector. Measure the full step after warm-up to choose between them when both fit.
+
+FP64 sharded CG on NVIDIA SM70 and SM89 with NCCL automatically reuses its matrix-vector and padded gather buffers during a solve. Asynchronous Gram overlap (`use_gram_overlap`) is enabled on Ada (SM89); Volta (SM70) keeps the verified synchronous reduction path until explicitly qualified.
 
 ---
 

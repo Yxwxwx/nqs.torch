@@ -44,18 +44,23 @@ preconditioner = MinSR(
     memory_budget_bytes="auto",
     gram_storage="sharded",
     solver="cg",
+    preconditioner="auto",
     tolerance=1e-8,
     max_steps=200,
 )
 ```
 
-精确因子路径与稠密导数路径均可直接在各 rank 上组装所属的 Gram 行分片。CG 迭代期间，Gram 矩阵保持分片，rank 间交换 $O(N_s)$ 长度的向量。Gram 的维数取决于各 rank 合并重复组态后剩余的导数行。实参数的复数 log wavefunction 将每个保留组态展开成实部和虚部两行，因此 Gram 维数可能不同于 `MCState(n_samples=...)` 中的全局原始抽样次数。诊断信息给出参数空间的 `solver_residual` 和加 shift 后样本空间的 `solver_dual_residual`，分别用对应线性系统重新计算。
+精确因子路径与稠密导数路径均可直接在各 rank 上组装所属的 Gram 行分片。在多卡 CUDA 运行时，Gram 构造利用对称性（仅计算上三角块并镜像下三角）、采用 `reduce_scatter_tensor` 将归约结果直接落盘到目标 rank；在已验证的 Ada（SM89）NCCL 环境下，进一步将块 GEMM 与异步 `reduce_scatter_tensor` 重叠流水执行，并把已知状态的失败协调检查分流至独立的控制 CUDA 流。精确因子 NTK 路径还会在显存预算内自动打包多个兼容因子项，并支持任意非整除的输出宽度。
 
-当前版本中，行分片 Gram 仅配合 CG 使用。将 `gram_storage` 与 `solver` 均设为 `"auto"` 时，预算充足会优先选用复制 Gram 的 Cholesky 分解，预算紧张时则可自动切换为分片 CG；显式指定存储或求解器会将规划限制在指定方案内。
+CG 迭代期间，Gram 矩阵保持分片，rank 间交换 $O(N_s)$ 长度的向量。Gram 的维数取决于各 rank 合并重复组态后剩余的导数行。实参数的复数 log wavefunction 将每个保留组态展开成实部和虚部两行，因此 Gram 维数可能不同于 `MCState(n_samples=...)` 中的全局原始抽样次数。诊断信息给出参数空间的 `solver_residual` 和加 shift 后样本空间的 `solver_dual_residual`，分别用对应线性系统重新计算。
 
-比较分片 CG 和复制式 Cholesky 时，使用相同的全局样本数和精度。分片降低每 rank 的 Gram 存储，但每次 CG 迭代需要交换向量。两种方案均满足预算时，可以用预热后的完整 step 时间选择。
+在 CUDA 上，分布式 CG 会在一次求解内复用矩阵向量乘、带 padding 的 gather 缓冲区和预条件缓冲区，以 GPU 驻留的分块收敛检查消除每步迭代的标量 host 同步（同时保持共轭性并在除零分解时自动回滚），并支持 `preconditioner="auto" | "none" | "jacobi" | "nystrom"`。`"auto"` 默认启用零额外分配的对角（`"jacobi"`）预条件以适配带非均匀权重的合并 MC 样本；在极小 shift 或谱衰减剧烈的病态核矩阵上，可在预算允许时显式选用低秩随机谱预条件 `"nystrom"`。
 
-在使用 NCCL 的 NVIDIA SM70 和 SM89 上，FP64 分片 CG 会在一次求解中自动复用矩阵向量乘法和带 padding 的 gather 缓冲区。
+当前版本中，行分片 Gram 仅配合 CG 使用。将 `gram_storage` 与 `solver` 均设为 `"auto"` 时，小规模且预算充足会优先选用复制式 Cholesky；在多卡 CUDA 上，当 Gram 维数达到 $M \ge 8192$ 或复制式工作区超出预算时，规划器会自动切换为行分片 CG；若连行分片 Gram 仍超出当前预算，则进一步回退至隐式对偶 CG（直接在行分片导数 $Y$ 上执行 $u \mapsto \lambda u + Y(Y^T u)$，完全不分配 $M \times M$ 矩阵）。显式指定存储或求解器会将规划限制在指定方案内。
+
+比较分片 CG 和复制式 Cholesky 时，使用相同的全局样本数和精度。分片降低每 rank 的 Gram 存储并把构造与矩阵向量乘分摊到多卡，但每次 CG 迭代需要交换 $O(N_s)$ 向量。两种方案均满足预算时，可以用预热后的完整 step 时间选择。
+
+在使用 NCCL 的 NVIDIA SM70 和 SM89 上，FP64 分片 CG 会在一次求解中自动复用矩阵向量乘法和带 padding 的 gather 缓冲区。异步 Gram 重叠（`use_gram_overlap`）在 Ada（SM89）上启用；Volta（SM70）继续使用已验证的同步归约路径。
 
 ---
 
