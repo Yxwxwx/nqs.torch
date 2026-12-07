@@ -163,6 +163,11 @@ def use_fp64_sampler_graph(device):
     )
 
 
+def use_fullsum_rhs_graph(device):
+    """Capture pure-tensor FullSum TDVP stages on qualified Ada CUDA runtimes."""
+    return nvidia_arch(device) == (8, 9) and "2.12" <= torch.__version__ < "2.15"
+
+
 def use_modern_inference_graph(device):
     """Capture qualified wavefunction evaluation on SM80 and SM89."""
     return nvidia_arch(device) in {(8, 0), (8, 9)} and "2.14" <= torch.__version__ < "2.15"

@@ -7,7 +7,7 @@ from typing import Any, Literal
 import torch
 from torch.func import jacrev, jvp, vmap
 
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import NumericalSolverError, before_collective
 from nqs_torch._wavefunction import check_wavefunction_values
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
@@ -288,6 +288,7 @@ class FullSumTangentMap:
         *,
         use_amplitude: Literal["auto", True, False] = "auto",
         snapshot_state: bool = True,
+        retain_raw_metric: bool = False,
     ):
         self.state = state
         self.evaluation = evaluation
@@ -332,15 +333,27 @@ class FullSumTangentMap:
         )
         self._jacobian_cache: torch.Tensor | None = None
         self._design_cache: torch.Tensor | None = None
+        self._metric_cache: torch.Tensor | None = None
+        self._retain_raw_metric: bool = bool(retain_raw_metric)
+        self._retained_raw_metric: torch.Tensor | None = None
 
     def frozen_context(self):
         """Re-entrant context binding this stage's frozen active parameters and buffers."""
         return self._frozen_state.bind()
 
     def release_caches(self) -> None:
-        """Drop materialized Jacobian/design caches while preserving O(P) frozen primal state."""
+        """Drop materialized Jacobian/design caches while preserving O(P) state or budgeted G0."""
         self._jacobian_cache = None
         self._design_cache = None
+        if (
+            self._retain_raw_metric
+            and self._metric_cache is not None
+            and self.n_parameters**2 * 8 <= self.state.memory_budget_bytes
+        ):
+            self._retained_raw_metric = self._metric_cache.detach()
+        else:
+            self._retained_raw_metric = None
+        self._metric_cache = None
         if self._log_derivs is not None:
             self._log_derivs._products.clear()
 
@@ -416,10 +429,14 @@ class FullSumTangentMap:
                 else min(memory_budget_bytes, self.state.memory_budget_bytes)
             )
             required = 16 * len(self.x) * self.n_parameters
-            max_req = int(
-                self.parallel.max_(
-                    torch.tensor(required, device=self.device, dtype=torch.int64)
-                ).item()
+            max_req = (
+                required
+                if self.parallel.group is None
+                else int(
+                    self.parallel.max_(
+                        torch.tensor(required, device=self.device, dtype=torch.int64)
+                    ).item()
+                )
             )
             if max_req > budget:
                 raise MemoryError(
@@ -494,6 +511,9 @@ class FullSumTangentMap:
             return self._jvp_inner(velocity)
 
     def _adjoint_inner(self, u: torch.Tensor) -> torch.Tensor:
+        if self._design_cache is not None:
+            q = self.realify(u)
+            return self.parallel.sum_(self._design_cache.T @ q)
         if self._jacobian_cache is not None:
             return self.parallel.sum_((self._jacobian_cache.conj().T @ u).real.contiguous())
         overlap = self.parallel.sum_(torch.vdot(self.z, u))
@@ -522,6 +542,10 @@ class FullSumTangentMap:
             return self._adjoint_inner(u)
 
     def _metric_matvec_inner(self, velocity: torch.Tensor) -> torch.Tensor:
+        if self._retained_raw_metric is not None:
+            return self._retained_raw_metric @ velocity
+        if self._metric_cache is not None:
+            return self._metric_cache @ velocity
         if self._design_cache is not None:
             X = self._design_cache
             return self.parallel.sum_(X.T @ (X @ velocity))
@@ -547,6 +571,8 @@ class FullSumTangentMap:
 
     def dense_metric(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
         """Materialize G = Re(Aᴴ A) within memory budget."""
+        if self._metric_cache is not None:
+            return self._metric_cache
         budget = (
             self.state.memory_budget_bytes
             if memory_budget_bytes is None
@@ -555,7 +581,9 @@ class FullSumTangentMap:
         if self.n_parameters**2 * 8 > budget:
             raise MemoryError("dense FullSum metric exceeds the parameter-space memory budget")
         X = self.design(memory_budget_bytes=budget - self.n_parameters**2 * 8)
-        return self.parallel.sum_(X.T @ X)
+        G = self.parallel.sum_(X.T @ X)
+        self._metric_cache = G
+        return G
 
     def diagonal(self, *, memory_budget_bytes: int | None = None) -> torch.Tensor:
         """Return diag(G) from the realified horizontal tangent."""
@@ -639,8 +667,14 @@ class MCTangentMap:
                 return self._qgt_cache
             b, p = len(self.derivatives.x), self.n_parameters
             req = 64 * b * p + 24 * p * p
-            max_req = int(
-                self.parallel.max_(torch.tensor(req, device=self.device, dtype=torch.int64)).item()
+            max_req = (
+                req
+                if self.parallel.group is None
+                else int(
+                    self.parallel.max_(
+                        torch.tensor(req, device=self.device, dtype=torch.int64)
+                    ).item()
+                )
             )
             if max_req > memory_budget_bytes:
                 raise MemoryError(
@@ -668,8 +702,14 @@ class MCTangentMap:
             raw_x = self.raw_estimate.samples.configurations
             b, p = len(raw_x), self.n_parameters
             req = 64 * b * p
-            max_req = int(
-                self.parallel.max_(torch.tensor(req, device=self.device, dtype=torch.int64)).item()
+            max_req = (
+                req
+                if self.parallel.group is None
+                else int(
+                    self.parallel.max_(
+                        torch.tensor(req, device=self.device, dtype=torch.int64)
+                    ).item()
+                )
             )
             if max_req > memory_budget_bytes:
                 raise MemoryError(
@@ -723,6 +763,22 @@ def compute_mc_raw_variance(
     return parallel.sum_(var).real
 
 
+def projection_residual_tensor(
+    variance: torch.Tensor,
+    velocity: torch.Tensor,
+    rhs_raw: torch.Tensor,
+    gv: torch.Tensor,
+) -> torch.Tensor:
+    """Compute physical projection residual r = sqrt(Var(H) + vᵀ G v - 2 vᵀ b) on-device."""
+    var = variance.real.to(torch.float64)
+    quad = velocity.dot(gv)
+    lin = velocity.dot(rhs_raw)
+    r2 = var + quad - 2.0 * lin
+    floor = -1e-10 * torch.maximum(torch.ones_like(var), torch.maximum(var.abs(), quad.abs()))
+    r2 = torch.where((r2 < 0.0) & (r2 > floor), torch.zeros_like(r2), r2)
+    return r2.clamp_min(0.0).sqrt()
+
+
 def projection_residual(
     variance: torch.Tensor,
     velocity: torch.Tensor,
@@ -733,14 +789,8 @@ def projection_residual(
 
     Always uses the full formula with unregularized G and b, valid after regularization.
     """
-    var_val = float(variance.real.item())
     gv = metric_matvec(velocity)
-    quad = float(velocity.dot(gv).item())
-    lin = float(velocity.dot(rhs_raw).item())
-    r2 = var_val + quad - 2.0 * lin
-    if r2 < 0.0 and r2 > -1e-10 * max(1.0, abs(var_val), abs(quad)):
-        r2 = 0.0
-    return float(max(r2, 0.0) ** 0.5)
+    return float(projection_residual_tensor(variance, velocity, rhs_raw, gv).item())
 
 
 class McLachlanRHS:
@@ -768,6 +818,11 @@ class McLachlanRHS:
         self.sampling_policy = sampling_policy
         self.stage_observables = stage_observables or {}
         self.use_amplitude: Literal["auto", True, False] = use_amplitude
+        self._fullsum_graph = None
+
+    def graph_report(self) -> dict[str, Any] | None:
+        """Return FullSum CUDA Graph execution statistics if initialized, else None."""
+        return None if self._fullsum_graph is None else self._fullsum_graph.report()
 
     def evaluate(
         self,
@@ -790,19 +845,44 @@ class McLachlanRHS:
     def _evaluate_full_sum(self, H, context, timings) -> RHSResult:
         state = self.state
         assert isinstance(state, FullSumState)
+        keep_metric = (
+            bool(context.get("retain_stage0_metric", False)) and context.get("stage_index", 0) == 0
+        )
+
+        # Optional bounded pure-tensor CUDA Graph fast path for single-rank Dense FullSum stages.
+        if (
+            self.use_amplitude is not True
+            and not self.stage_observables
+            and hasattr(self.solver, "_solve_fullsum_deferred")
+            and state.parallel.group is None
+        ):
+            t_g = perf_counter()
+            if self._fullsum_graph is None:
+                from ._fullsum_graph import FullSumStageGraphCache
+
+                self._fullsum_graph = FullSumStageGraphCache()
+            captured = self._fullsum_graph.run_dense_stage(
+                state=state,
+                H=H,
+                solver=self.solver,
+                propagation=self.propagation,
+                keep_metric=keep_metric,
+            )
+            if captured is not None:
+                timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t_g)
+                return captured
+
         t0 = perf_counter()
         evaluation = state.rayleigh_data(H)
         timings["local_energy"] = timings.get("local_energy", 0.0) + (perf_counter() - t0)
 
-        keep_metric = (
-            bool(context.get("retain_stage0_metric", False)) and context.get("stage_index", 0) == 0
-        )
         t1 = perf_counter()
         tangent = FullSumTangentMap(
             state,
             evaluation,
             use_amplitude=self.use_amplitude,
             snapshot_state=keep_metric,
+            retain_raw_metric=keep_metric,
         )
         delta_psi = evaluation.applied - evaluation.energy * evaluation.state
         target = (-1j * delta_psi) if self.propagation == "real" else (-delta_psi)
@@ -821,15 +901,84 @@ class McLachlanRHS:
                 "n_parameters": tangent.n_parameters,
             },
         )
+        e_imag_t = (
+            evaluation.energy.imag
+            if evaluation.energy.is_complex()
+            else torch.zeros_like(evaluation.energy.real)
+        )
+        max_w_t = (
+            evaluation.state.abs().square().max()
+            if len(evaluation.state)
+            else evaluation.variance.new_zeros(())
+        )
+
         with tangent.frozen_context():
             t2 = perf_counter()
-            solve_res, rhs_raw = self.solver.solve(problem)
-            timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t2)
-
-            proj_res = projection_residual(
-                evaluation.variance, solve_res.direction, rhs_raw, tangent.metric_matvec
-            )
-        # Release materialized Jacobian/design caches immediately so RK stages do not accumulate them.
+            if hasattr(self.solver, "_solve_fullsum_deferred"):
+                sol, rhs_raw, gv_raw, lin_res_t, info_t = self.solver._solve_fullsum_deferred(
+                    problem
+                )
+                timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t2)
+                proj_res_t = projection_residual_tensor(evaluation.variance, sol, rhs_raw, gv_raw)
+                vel_bad_t = ~torch.isfinite(sol).all()
+                (
+                    info_val,
+                    vel_bad_val,
+                    lin_res_val,
+                    proj_res_val,
+                    e_re_val,
+                    e_im_val,
+                    var_val,
+                    max_w_val,
+                ) = torch.stack(
+                    (
+                        info_t.to(torch.float64),
+                        vel_bad_t.to(torch.float64),
+                        lin_res_t,
+                        proj_res_t,
+                        evaluation.energy.real,
+                        e_imag_t,
+                        evaluation.variance.real,
+                        max_w_t,
+                    )
+                ).tolist()
+                if int(info_val) != 0:
+                    raise NumericalSolverError(f"QGT factorization failed at pivot {int(info_val)}")
+                velocity = sol.to(torch.float64)
+                solver_iters = 1
+                eff_rank = None
+                cond_num = None
+            else:
+                solve_res, rhs_raw = self.solver.solve(problem)
+                timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t2)
+                gv_raw = tangent.metric_matvec(solve_res.direction)
+                proj_res_t = projection_residual_tensor(
+                    evaluation.variance, solve_res.direction, rhs_raw, gv_raw
+                )
+                vel_bad_t = ~torch.isfinite(solve_res.direction).all()
+                (
+                    vel_bad_val,
+                    proj_res_val,
+                    e_re_val,
+                    e_im_val,
+                    var_val,
+                    max_w_val,
+                ) = torch.stack(
+                    (
+                        vel_bad_t.to(torch.float64),
+                        proj_res_t,
+                        evaluation.energy.real,
+                        e_imag_t,
+                        evaluation.variance.real,
+                        max_w_t,
+                    )
+                ).tolist()
+                velocity = solve_res.direction.to(torch.float64)
+                lin_res_val = float(solve_res.residual)
+                solver_iters = int(solve_res.iterations)
+                eff_rank = solve_res.effective_rank
+                cond_num = solve_res.condition_number
+        # Release materialized Jacobian/design caches immediately; keep budgeted raw G0 if requested.
         tangent.release_caches()
 
         stage_obs = {}
@@ -841,28 +990,25 @@ class McLachlanRHS:
                     stage_obs[name] = state.expect(op).item()
 
         diagnostics = {
-            "energy": float(evaluation.energy.real.item()),
-            "energy_imag": float(evaluation.energy.imag.item())
-            if evaluation.energy.is_complex()
-            else 0.0,
-            "variance": float(evaluation.variance.real.item()),
-            "projection_residual": proj_res,
-            "linear_residual": float(solve_res.residual),
-            "solver_iterations": int(solve_res.iterations),
-            "effective_rank": solve_res.effective_rank,
-            "condition_number": solve_res.condition_number,
+            "energy": float(e_re_val),
+            "energy_imag": float(e_im_val),
+            "variance": float(var_val),
+            "projection_residual": float(proj_res_val),
+            "linear_residual": float(lin_res_val),
+            "solver_iterations": solver_iters,
+            "effective_rank": eff_rank,
+            "condition_number": cond_num,
             "has_node": evaluation.has_node,
             "tangent_mode": tangent.mode,
             "ess_fraction": 1.0,
-            "max_weight": float(evaluation.state.abs().square().max().item())
-            if len(evaluation.state)
-            else 0.0,
+            "max_weight": float(max_w_val),
         }
         return RHSResult(
-            velocity=solve_res.direction.to(torch.float64),
+            velocity=velocity,
             diagnostics=diagnostics,
             raw_metric_matvec=tangent.metric_matvec if keep_metric else None,
             stage_observables=stage_obs if stage_obs else None,
+            velocity_finite=not bool(vel_bad_val),
         )
 
     def _evaluate_mc(self, H, context, timings) -> RHSResult:

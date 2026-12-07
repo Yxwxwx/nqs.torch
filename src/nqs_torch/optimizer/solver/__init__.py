@@ -23,9 +23,14 @@ class SolveResult:
     retained_fraction: float | None = None
 
 
-def relative_residual(apply, x, rhs):
+def relative_residual_tensor(apply, x, rhs):
+    """Compute relative linear residual as a 0-D tensor without host synchronization."""
     norm = rhs.norm()
-    return ((apply(x) - rhs).norm() / torch.where(norm == 0, 1, norm)).item()
+    return (apply(x) - rhs).norm() / torch.where(norm == 0, 1, norm)
+
+
+def relative_residual(apply, x, rhs):
+    return float(relative_residual_tensor(apply, x, rhs).item())
 
 
 def positive_definite(matrix, rhs):

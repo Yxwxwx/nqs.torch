@@ -703,34 +703,35 @@ class TDVP:
 
                 peak_cpu = peak_gpu = reserved_gpu = None
                 if diagnostics:
-                    if stage_timings:
-                        keys = list(stage_timings.keys())
-                        vals = torch.tensor(
-                            [stage_timings[k] for k in keys] + [seconds],
-                            device=self.device,
-                            dtype=torch.float64,
-                        )
-                        synced = self.parallel.max_(vals).tolist()
-                        stage_timings = dict(zip(keys, synced[:-1], strict=True))
-                        seconds = float(synced[-1])
-                    else:
-                        seconds = float(
-                            self.parallel.max_(
-                                torch.tensor(seconds, device=self.device, dtype=torch.float64)
-                            ).item()
-                        )
                     peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
                     if self.device.type == "cuda":
                         peak_gpu = torch.cuda.max_memory_allocated(self.device)
                         reserved_gpu = torch.cuda.max_memory_reserved(self.device)
-                    peaks = torch.tensor(
-                        [peak_cpu, peak_gpu or 0, reserved_gpu or 0],
-                        device=self.device,
-                        dtype=torch.int64,
-                    )
-                    peak_cpu, g_alloc, g_res = self.parallel.max_(peaks).tolist()
-                    peak_gpu = g_alloc if self.device.type == "cuda" else None
-                    reserved_gpu = g_res if self.device.type == "cuda" else None
+                    if self.parallel.group is not None:
+                        if stage_timings:
+                            keys = list(stage_timings.keys())
+                            vals = torch.tensor(
+                                [stage_timings[k] for k in keys] + [seconds],
+                                device=self.device,
+                                dtype=torch.float64,
+                            )
+                            synced = self.parallel.max_(vals).tolist()
+                            stage_timings = dict(zip(keys, synced[:-1], strict=True))
+                            seconds = float(synced[-1])
+                        else:
+                            seconds = float(
+                                self.parallel.max_(
+                                    torch.tensor(seconds, device=self.device, dtype=torch.float64)
+                                ).item()
+                            )
+                        peaks = torch.tensor(
+                            [peak_cpu, peak_gpu or 0, reserved_gpu or 0],
+                            device=self.device,
+                            dtype=torch.int64,
+                        )
+                        peak_cpu, g_alloc, g_res = self.parallel.max_(peaks).tolist()
+                        peak_gpu = g_alloc if self.device.type == "cuda" else None
+                        reserved_gpu = g_res if self.device.type == "cuda" else None
 
                 d0 = attempt.stage_diagnostics[0] if attempt.stage_diagnostics else {}
                 ess_vals = [

@@ -242,7 +242,12 @@ class ExplicitRK:
             stage_ctx["retain_stage0_metric"] = need_stage0_metric and i == 0
             res = rhs.evaluate(t_i, trial, stage_ctx)
             vel = _validate_velocity(res.velocity, theta, i)
-            if not torch.isfinite(vel).all():
+            vel_finite = (
+                res.velocity_finite
+                if res.velocity_finite is not None
+                else bool(torch.isfinite(vel).all())
+            )
+            if not vel_finite:
                 if not self.adaptive:
                     raise StepRejectedError(
                         f"nonfinite RHS velocity at stage {i} (t={t_i:.6g}, dt={dt:.3e})"

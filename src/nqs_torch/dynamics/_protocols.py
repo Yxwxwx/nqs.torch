@@ -64,6 +64,7 @@ class RHSResult:
     raw_metric_matvec: Callable[[torch.Tensor], torch.Tensor] | None = None
     normalized_state: torch.Tensor | None = None
     stage_observables: dict[str, Any] | None = None
+    velocity_finite: bool | None = None
 
 
 class EvolutionRHS(Protocol):

@@ -1184,6 +1184,37 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     assert sol_tight.iterations > sol_loose.iterations
     assert binds_after_loose == 1 and binds_after_tight == 2
 
+    # P1-B: Budgeted raw G0 retention after release_caches(), CSR LRU cache across observe,
+    # and FullSumState.sample() mutability isolation from cached basis configurations.
+    t_g0 = FullSumTangentMap(fs_cg, ev_cg, retain_raw_metric=True)
+    G_raw = t_g0.dense_metric()
+    assert t_g0._jacobian_cache is not None and t_g0._design_cache is not None
+    t_g0.release_caches()
+    assert t_g0._jacobian_cache is None and t_g0._design_cache is None
+    assert t_g0._retained_raw_metric is not None
+    v_probe = torch.linspace(-0.3, 0.7, t_g0.n_parameters, dtype=torch.float64)
+    torch.testing.assert_close(t_g0.metric_matvec(v_probe), G_raw @ v_probe, atol=1e-13, rtol=1e-13)
+    # Tight budget drops retained G0 cleanly and falls back to frozen matvec
+    fs_cg_small = FullSumState(H4_cg.space, m_cg)
+    fs_cg_small.memory_budget_bytes = 8
+    t_g0_tight = FullSumTangentMap(fs_cg_small, ev_cg, retain_raw_metric=True)
+    t_g0_tight._metric_cache = G_raw
+    t_g0_tight.release_caches()
+    assert t_g0_tight._retained_raw_metric is None
+
+    # FullSumState.sample() returns mutable clone without corrupting internal basis cache
+    s_pub = fs_cg.sample()
+    orig_cfg = s_pub.configurations.clone()
+    s_pub.configurations.zero_()
+    torch.testing.assert_close(fs_cg._configurations(orig_cfg.device), orig_cfg, atol=0, rtol=0)
+
+    # FullSumState CSR LRU cache preserves Hamiltonian CSR across observable evaluations
+    H4_obs = _build_ising(4, [(0, 1), (1, 2), (2, 3), (3, 0)], j_zz=0.0, h_x=1.0, h_z=0.0)
+    csr_h0, _ = fs_cg._matrix(H4_cg, orig_cfg.device)
+    _ = fs_cg.expect(H4_obs)
+    csr_h1, _ = fs_cg._matrix(H4_cg, orig_cfg.device)
+    assert csr_h0 is csr_h1
+
 
 # ---------------------------------------------------------------------------
 # U5: Regularization spectra, real-force SNR statistics, and unsupported combos

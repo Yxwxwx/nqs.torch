@@ -1,5 +1,6 @@
 """Deterministic Rayleigh quotient with a bounded sector enumeration."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
 from operator import index
@@ -69,19 +70,38 @@ class FullSumState:
         q, r = divmod(self._dimension, parallel.size)
         self._counts = tuple(q + (i < r) for i in range(parallel.size))
         self._csr = None
+        self._csr_cache = OrderedDict()
+        self._csr_bytes = 0
+        self._csr_max_entries = 4
         self._gradient_states = None
+        self._cached_configs = None
         if self._available() < 0:
             raise MemoryError("sector vectors and gather padding exceed the enumeration budget")
+        if self._automatic_chunk and self._count > 0:
+            # Avoid splitting small/medium sectors into tiny chunks while staying within budget.
+            row_work = max(1, 256 * len(space.dims) + 1024)
+            budget_cap = max(1, self._available() // row_work)
+            self.chunk_size = max(1, min(self._count, 1024, budget_cap))
 
     @torch.no_grad()
     def sample(self):
         """Recompute the local lexicographic slice with a common Born weight scale."""
-        return self._samples()[0]
+        samples = self._samples()[0]
+        return SampleBatch(
+            samples.configurations.clone(),
+            weights=samples.weights,
+            log_psi=samples.log_psi,
+        )
 
     def _configurations(self, device):
-        return self.space.index.unrank(
+        cached = self._cached_configs
+        if cached is not None and cached[0] == device:
+            return cached[1]
+        x = self.space.index.unrank(
             torch.arange(self._offset, self._offset + self._count, device=device)
         )
+        self._cached_configs = (device, x)
+        return x
 
     def _amplitude_eval(self, amplitude_fn, x, log_scale):
         if not len(x):
@@ -121,8 +141,11 @@ class FullSumState:
             peak = logs.real.max() if len(x) else logs.real.new_full((), -torch.inf)
             if self.parallel.group is None:
                 scale = peak
-                invalid = bool(local_invalid.item())
-                has_node = bool(local_has_node.item())
+                invalid_f, has_node_f, peak_bad_f = torch.stack(
+                    (local_invalid, local_has_node, ~peak.isfinite())
+                ).tolist()
+                invalid = bool(invalid_f) or bool(peak_bad_f)
+                has_node = bool(has_node_f)
             else:
                 stats = self.parallel.max_(
                     torch.stack(
@@ -134,9 +157,12 @@ class FullSumState:
                     )
                 )
                 scale = stats[0]
-                invalid = bool(stats[1].item())
-                has_node = bool(stats[2].item())
-            if invalid or not scale.isfinite():
+                peak_val, invalid_val, has_node_val = stats.tolist()
+                invalid = bool(invalid_val) or not (
+                    peak_val == peak_val and abs(peak_val) < float("inf")
+                )
+                has_node = bool(has_node_val)
+            if invalid:
                 if amplitude_fn is not None:
                     use_amplitude_direct = True
                 else:
@@ -236,13 +262,29 @@ class FullSumState:
             return None, 0
         revision = getattr(H, "revision", None)
         settings = (device, self.memory_budget_bytes, self.chunk_size, revision)
-        if self._csr is None or self._csr[0] is not H or self._csr[1] != settings:
-            self._csr = None
-            csr = build_csr(
-                H, self._offset, self._count, device, self._available(), self.chunk_size
-            )
-            self._csr = (H, settings, csr)
-        return self._csr[2]
+        key = id(H)
+        cached = self._csr_cache.get(key)
+        if cached is not None and cached[0] is H and cached[1] == settings:
+            self._csr_cache.move_to_end(key)
+            self._csr = cached
+            return cached[2]
+        if cached is not None:
+            self._csr_cache.pop(key)
+            self._csr_bytes = max(0, self._csr_bytes - cached[2][1])
+        available = self._available()
+        csr = build_csr(H, self._offset, self._count, device, available, self.chunk_size)
+        entry = (H, settings, csr)
+        self._csr = entry
+        if csr[1] <= available:
+            while self._csr_cache and (
+                len(self._csr_cache) >= self._csr_max_entries
+                or self._csr_bytes + csr[1] > available
+            ):
+                _, evicted = self._csr_cache.popitem(last=False)
+                self._csr_bytes = max(0, self._csr_bytes - evicted[2][1])
+            self._csr_cache[key] = entry
+            self._csr_bytes += csr[1]
+        return csr
 
     def _apply(self, H, states, amplitude):
         matrix, _ = self._matrix(H, states.device)
@@ -397,3 +439,6 @@ class FullSumState:
         self._gradient_states = None
         if operator:
             self._csr = None
+            self._csr_cache.clear()
+            self._csr_bytes = 0
+            self._cached_configs = None

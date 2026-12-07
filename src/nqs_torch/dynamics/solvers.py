@@ -15,7 +15,6 @@ from nqs_torch.optimizer._qgt import QGT, diagonal_scale, diagonal_shift
 from nqs_torch.optimizer.solver import (
     SolveResult,
     conjugate_gradient,
-    positive_definite,
     relative_residual,
     spectral_solve,
 )
@@ -389,8 +388,12 @@ class SVD:
             k = min(total_rows, p)
             # Budget covers local Jacobian/design + gathered global X [M, P] + thin SVD U, S, Vh workspace
             required = 8 * (local_rows * p + 3 * total_rows * p + 2 * k * p + k * k)
-            max_req = int(
-                parallel.max_(torch.tensor(required, device=device, dtype=torch.int64)).item()
+            max_req = (
+                required
+                if parallel.group is None
+                else int(
+                    parallel.max_(torch.tensor(required, device=device, dtype=torch.int64)).item()
+                )
             )
             if max_req > self.memory_budget_bytes:
                 raise MemoryError(
@@ -564,12 +567,19 @@ class Dense:
                 "Dense Cholesky solver requires positive regularization; use Spectral or SVD for singular metrics"
             )
 
-    def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
+    def _solve_fullsum_deferred(self, problem: TangentProblem):
+        """Solve FullSum Dense Cholesky returning device tensors for single-sync stage assembly."""
         tangent = problem.tangent
+        assert isinstance(tangent, FullSumTangentMap)
         with _frozen_context(tangent):
-            if isinstance(tangent, FullSumTangentMap):
-                G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
-                rhs = tangent.adjoint(problem.target)
+            G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)
+            rhs = tangent.adjoint(problem.target)
+            G_reg = G.clone()
+            if self.diag_scale == 0.0 and self.diag_regularization is None:
+                shift = self.diag_shift
+                G_reg.diagonal().add_(shift)
+                reg = None
+            else:
                 reg = _build_reg_vector(
                     G.diagonal(), self.diag_shift, self.diag_scale, self.diag_regularization
                 )
@@ -577,10 +587,24 @@ class Dense:
                     raise TDVPContractError(
                         "Dense Cholesky solver requires strictly positive diagonal regularization"
                     )
-                G_reg = G.clone()
                 G_reg.diagonal().add_(reg)
-                sol = positive_definite(G_reg, rhs)
-                res = SolveResult(sol, relative_residual(G_reg.mv, sol, rhs), 1)
+            factor, info = torch.linalg.cholesky_ex(G_reg)
+            sol = torch.cholesky_solve(rhs[:, None], factor)[:, 0]
+            gv_raw = G @ sol
+            gv_reg = (gv_raw + self.diag_shift * sol) if reg is None else (gv_raw + reg * sol)
+            rhs_norm = rhs.norm()
+            lin_res_t = (gv_reg - rhs).norm() / torch.where(rhs_norm == 0, 1.0, rhs_norm)
+            return sol, rhs, gv_raw, lin_res_t, info
+
+    def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
+        tangent = problem.tangent
+        with _frozen_context(tangent):
+            if isinstance(tangent, FullSumTangentMap):
+                sol, rhs, _, lin_res_t, info = self._solve_fullsum_deferred(problem)
+                info_val, lin_res = torch.stack((info.to(torch.float64), lin_res_t)).tolist()
+                if int(info_val) != 0:
+                    raise NumericalSolverError(f"QGT factorization failed at pivot {int(info_val)}")
+                res = SolveResult(sol, float(lin_res), 1)
                 return res, rhs
             if isinstance(tangent, MCTangentMap):
                 qgt = tangent.qgt(memory_budget_bytes=self.memory_budget_bytes)
@@ -672,12 +696,18 @@ class MinSR:
                     if layout.sharded
                     else 24 * global_rows**2
                 )
-                max_work = int(
-                    parallel.max_(
-                        torch.tensor(
-                            operand_bytes + est_gram, device=tangent.device, dtype=torch.int64
-                        )
-                    ).item()
+                max_work = (
+                    operand_bytes + est_gram
+                    if parallel.group is None
+                    else int(
+                        parallel.max_(
+                            torch.tensor(
+                                operand_bytes + est_gram,
+                                device=tangent.device,
+                                dtype=torch.int64,
+                            )
+                        ).item()
+                    )
                 )
                 if max_work > budget:
                     raise MemoryError(
