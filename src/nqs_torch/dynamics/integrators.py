@@ -157,6 +157,7 @@ class RKAttemptResult:
     stage_diagnostics: tuple[dict[str, Any], ...]
     stage0_velocity: torch.Tensor | None
     stage_average_observables: dict[str, Any] | None
+    last_velocity: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -277,8 +278,9 @@ class ExplicitRK:
                 theta_high.add_(slopes[i], alpha=dt * b_i)
 
         stage_avg = _combine_stage_observables(stage_obs_list, tab.b)
-        # Clone stage-0 slope independently so returning it does not pin the full (stages, P) buffer.
+        # Clone stage-0 and last slopes independently so returning them does not pin the full (stages, P) buffer.
         stage0_vel = slopes[0].clone() if tab.stages > 0 else None
+        last_vel = slopes[tab.stages - 1].clone() if tab.stages > 0 else None
 
         if not self.adaptive:
             return RKAttemptResult(
@@ -291,6 +293,7 @@ class ExplicitRK:
                 stage_diagnostics=tuple(stage_diags),
                 stage0_velocity=stage0_vel,
                 stage_average_observables=stage_avg,
+                last_velocity=last_vel,
             )
 
         assert tab.b_low is not None and tab.err_order is not None
@@ -340,6 +343,7 @@ class ExplicitRK:
             stage_diagnostics=tuple(stage_diags),
             stage0_velocity=stage0_vel,
             stage_average_observables=stage_avg if accepted else None,
+            last_velocity=last_vel if accepted else None,
         )
 
     def _error_ratio(

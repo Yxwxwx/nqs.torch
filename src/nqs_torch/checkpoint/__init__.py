@@ -344,6 +344,8 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
     tdvp.segment_index = int(dyn["segment_index"])
     tdvp.total_rhs_evals = int(dyn["total_rhs_evals"])
     tdvp.total_rejected_steps = int(dyn["total_rejected_steps"])
+    if hasattr(tdvp, "_invalidate_runtime_caches"):
+        tdvp._invalidate_runtime_caches()
 
     torch.set_rng_state(local["cpu_rng"])
     if device.type == "cuda":

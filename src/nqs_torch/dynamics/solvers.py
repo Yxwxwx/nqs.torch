@@ -756,6 +756,8 @@ class MatrixFree:
     tolerance: float = 1e-8
     max_steps: int = 200
     linearization_budget_bytes: int = 128 << 20
+    preconditioner: Literal["none", "diagonal"] = "none"
+    warm_start: bool = False
 
     def __post_init__(self):
         diagonal_shift(self.diag_shift, allow_zero=True)
@@ -766,9 +768,27 @@ class MatrixFree:
             )
         if not 0 < self.tolerance < 1 or index(self.max_steps) < 1:
             raise ValueError("MatrixFree requires 0 < tolerance < 1 and positive max_steps")
+        if self.preconditioner not in ("none", "diagonal"):
+            raise ValueError("preconditioner must be 'none' or 'diagonal'")
+
+    def _build_preconditioner(self, tangent, rhs, reg_or_shift):
+        if self.preconditioner != "diagonal":
+            return None
+        diag_g = before_collective(
+            tangent.diagonal_chunked, memory_budget_bytes=self.linearization_budget_bytes
+        )
+        if diag_g is None:
+            if isinstance(reg_or_shift, torch.Tensor):
+                inv = reg_or_shift.reciprocal()
+                return lambda r: r * inv
+            return None
+        diag_total = diag_g + reg_or_shift
+        inv = diag_total.clamp_min(1e-30).reciprocal()
+        return lambda r: r * inv
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
         tangent = problem.tangent
+        guess = problem.metadata.get("warm_start_velocity") if self.warm_start else None
         with _frozen_context(tangent):
             if isinstance(tangent, FullSumTangentMap):
                 if tangent._log_derivs is not None:
@@ -783,34 +803,144 @@ class MatrixFree:
 
                     def matvec(v):
                         return tangent.metric_matvec(v) + reg * v
+
+                    reg_or_shift = reg
                 else:
                     shift = diagonal_shift(self.diag_shift)
 
                     def matvec(v):
                         return tangent.metric_matvec(v) + shift * v
 
+                    reg_or_shift = shift
+
+                precond = self._build_preconditioner(tangent, rhs, reg_or_shift)
                 res = conjugate_gradient(
-                    matvec, rhs, tolerance=self.tolerance, max_steps=self.max_steps
+                    matvec,
+                    rhs,
+                    tolerance=self.tolerance,
+                    max_steps=self.max_steps,
+                    precondition=precond,
+                    initial_guess=guess,
                 )
                 return res, rhs
 
             if isinstance(tangent, MCTangentMap):
-                base = _BaseMatrixFreeSR(
-                    diag_shift=self.diag_shift,
+                if self.preconditioner == "none" and not self.warm_start:
+                    base = _BaseMatrixFreeSR(
+                        diag_shift=self.diag_shift,
+                        tolerance=self.tolerance,
+                        max_steps=self.max_steps,
+                        linearization_budget_bytes=self.linearization_budget_bytes,
+                    )
+                    return base.direction_target(
+                        tangent.model,
+                        tangent.deriv_estimate,
+                        problem.target,
+                        diag_regularization=self.diag_regularization,
+                        chunk_size=tangent.chunk_size,
+                        parallel=tangent.parallel,
+                        euclidean=True,
+                    )
+                before_collective(tangent.derivatives.prepare, self.linearization_budget_bytes)
+                rhs = tangent.adjoint(problem.target)
+                if self.diag_regularization is not None:
+                    reg = _build_reg_vector(
+                        torch.zeros_like(rhs), self.diag_shift, 0.0, self.diag_regularization
+                    )
+                    if not bool((reg > 0).all()):
+                        raise TDVPContractError("MatrixFree requires strictly positive diagonal")
+
+                    def mc_matvec(v):
+                        return tangent.metric_matvec(v) + reg * v
+
+                    reg_or_shift = reg
+                else:
+                    shift = diagonal_shift(self.diag_shift)
+
+                    def mc_matvec(v):
+                        return tangent.metric_matvec(v) + shift * v
+
+                    reg_or_shift = shift
+
+                precond = self._build_preconditioner(tangent, rhs, reg_or_shift)
+                res = conjugate_gradient(
+                    mc_matvec,
+                    rhs,
                     tolerance=self.tolerance,
                     max_steps=self.max_steps,
-                    linearization_budget_bytes=self.linearization_budget_bytes,
+                    precondition=precond,
+                    initial_guess=guess,
                 )
-                return base.direction_target(
-                    tangent.model,
-                    tangent.deriv_estimate,
-                    problem.target,
-                    diag_regularization=self.diag_regularization,
-                    chunk_size=tangent.chunk_size,
-                    parallel=tangent.parallel,
-                    euclidean=True,
-                )
+                return res, rhs
             raise TypeError(f"MatrixFree does not support tangent type {type(tangent).__name__}")
 
 
-__all__ = ["SVD", "Dense", "MatrixFree", "MinSR", "Spectral"]
+def recommend_solver(
+    n_parameters: int,
+    n_rows: int,
+    *,
+    needs_spectral_filter: bool = False,
+    needs_snr: bool = False,
+    needs_direct_svd: bool = False,
+    positive_regularization: bool = True,
+    memory_budget_bytes: int = 1 << 28,
+) -> dict[str, object]:
+    """Explainable budget- and semantics-driven tangent solver recommendation.
+
+    Mathematical requirements (spectral filtering, SNR, singular metric, direct SVD)
+    always take precedence over runtime cost; Cholesky never substitutes for spectral cutoffs.
+    """
+    p = index(n_parameters)
+    rows = index(n_rows)
+    budget = index(memory_budget_bytes)
+    real_rows = 2 * rows
+    dense_bytes = 16 * rows * p + 24 * p * p
+    minsr_bytes = 16 * rows * p + 24 * real_rows * real_rows
+    svd_bytes = 8 * (
+        real_rows * p + 3 * real_rows * p + 2 * min(real_rows, p) * p + min(real_rows, p) ** 2
+    )
+
+    if needs_direct_svd:
+        return {
+            "solver": "SVD",
+            "reason": "direct singular-value solve / un-squared conditioning requested",
+            "estimated_bytes": svd_bytes,
+            "fits_budget": svd_bytes <= budget,
+        }
+    if needs_spectral_filter or needs_snr or not positive_regularization:
+        return {
+            "solver": "Spectral",
+            "reason": "preserves spectral cutoff, smooth filter, SNR, or singular-metric semantics",
+            "estimated_bytes": dense_bytes,
+            "fits_budget": dense_bytes <= budget,
+        }
+    if (p <= 512 or p <= real_rows) and dense_bytes <= budget:
+        return {
+            "solver": "Dense",
+            "reason": "strictly positive regularization with compact P fits dense Cholesky",
+            "estimated_bytes": dense_bytes,
+            "fits_budget": True,
+        }
+    if real_rows < p and minsr_bytes <= budget:
+        return {
+            "solver": "MinSR",
+            "reason": "sample-space row dimension 2*rows < P fits replicated MinSR dual solve",
+            "estimated_bytes": minsr_bytes,
+            "fits_budget": True,
+        }
+    if dense_bytes <= budget:
+        return {
+            "solver": "Dense",
+            "reason": "strictly positive regularization fits dense Cholesky within budget",
+            "estimated_bytes": dense_bytes,
+            "fits_budget": True,
+        }
+    return {
+        "solver": "MatrixFree",
+        "reason": "explicit metric and sample-space Gram exceed budget; use O(P) matrix-free CG",
+        "estimated_bytes": 64 * p,
+        "fits_budget": True,
+    }
+
+
+__all__ = ["SVD", "Dense", "MatrixFree", "MinSR", "Spectral", "recommend_solver"]

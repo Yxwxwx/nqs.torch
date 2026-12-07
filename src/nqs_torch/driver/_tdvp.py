@@ -91,6 +91,7 @@ class _DriverSnapshot:
     validation_rng: torch.Tensor
     validation_estimator_rng: torch.Tensor
     validation_sampler_state: Any
+    prev_velocity: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -225,6 +226,7 @@ class TDVP:
         )
         self.measurement_sampler_state: Any = None
         self.validation_sampler_state: Any = None
+        self._prev_velocity: torch.Tensor | None = None
 
         self.rhs = (
             McLachlanRHS(
@@ -240,6 +242,10 @@ class TDVP:
             if rhs is None
             else rhs
         )
+
+    def _invalidate_runtime_caches(self) -> None:
+        """Clear non-checkpointed solver/integrator acceleration caches safely."""
+        self._prev_velocity = None
 
     def _validate_contracts(self) -> None:
         """Enforce Phase-1 explicit rejection boundaries with no silent fallbacks."""
@@ -329,6 +335,7 @@ class TDVP:
             validation_rng=self.validation_rng.get_state(),
             validation_estimator_rng=self.validation_estimator_rng.get_state(),
             validation_sampler_state=_snapshot_sampler_state(self.validation_sampler_state),
+            prev_velocity=None if self._prev_velocity is None else self._prev_velocity.clone(),
         )
 
     def _restore(self, snap: _DriverSnapshot) -> None:
@@ -362,6 +369,7 @@ class TDVP:
         self.validation_sampler_state = _restore_sampler_state(
             self.validation_sampler_state, snap.validation_sampler_state
         )
+        self._prev_velocity = None if snap.prev_velocity is None else snap.prev_velocity.clone()
 
     def _snapshot_measurement(self) -> _MeasurementSnapshot:
         return _MeasurementSnapshot(
@@ -582,6 +590,7 @@ class TDVP:
                 "step_index": self.step_index,
                 "segment_index": seg_idx,
                 "stage_timings": stage_timings,
+                "prev_accepted_velocity": self._prev_velocity,
             }
             error: Exception | None = None
             outcome_code = 0  # 0=ok, 1=LowESS, 2=NumericalFailure, 3=OtherError
@@ -791,6 +800,15 @@ class TDVP:
         self.segment_index = record.segment_index
         self.total_rhs_evals += rhs_evals_step
         self.total_rejected_steps += rejections
+        if record.segment_index != seg_idx:
+            self._prev_velocity = None
+        else:
+            vel_hint = (
+                attempt.last_velocity
+                if attempt.last_velocity is not None
+                else attempt.stage0_velocity
+            )
+            self._prev_velocity = None if vel_hint is None else vel_hint.detach().clone()
         if self.integrator.adaptive:
             if not clipped:
                 self.dt = float(attempt.dt_next)

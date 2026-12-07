@@ -590,6 +590,59 @@ class FullSumTangentMap:
         X = self.design(memory_budget_bytes=memory_budget_bytes)
         return self.parallel.sum_(X.square().sum(0))
 
+    @torch.enable_grad()
+    def diagonal_chunked(self, *, memory_budget_bytes: int) -> torch.Tensor | None:
+        """Stream diag(G) in O(chunk * P) workspace without materializing full [2*D, P]."""
+        with self.frozen_context():
+            if self._metric_cache is not None:
+                return self._metric_cache.diagonal().clone()
+            if self._design_cache is not None:
+                return self.parallel.sum_(self._design_cache.square().sum(0))
+            p = self.n_parameters
+            if p == 0:
+                return torch.empty(0, dtype=torch.float64, device=self.device)
+            if self.mode != "log" or self._log_derivs is None:
+                return None
+            max_chunk = memory_budget_bytes // max(1, 32 * p)
+            if max_chunk < 1:
+                return None
+            chunk = min(self.chunk_size, max_chunk, max(1, len(self.x)))
+            sum_o = torch.zeros(p, dtype=torch.complex128, device=self.device)
+            sum_o2 = torch.zeros(p, dtype=torch.float64, device=self.device)
+            if len(self.x):
+                ld = self._log_derivs
+                differentials = vmap(jacrev(ld._single), in_dims=(None, 0))
+                for start in range(0, len(self.x), chunk):
+                    states = self.x[start : start + chunk]
+                    w = self._weights[start : start + len(states)]
+                    block = torch.empty(
+                        (len(states), p), device=self.device, dtype=torch.complex128
+                    )
+                    components = None
+                    if differentials is not None:
+                        try:
+                            components = differentials(ld.parameters, states)
+                        except torch.OutOfMemoryError:
+                            raise
+                        except RuntimeError:
+                            differentials = None
+                    if components is None:
+                        ld._jacobian_autograd(states, block)
+                    else:
+                        offset = 0
+                        for result, param in zip(components, ld.parameters, strict=True):
+                            shaped = result.reshape(len(states), 2, param.numel())
+                            block[:, offset : offset + param.numel()] = torch.complex(
+                                shaped[:, 0], shaped[:, 1]
+                            )
+                            offset += param.numel()
+                    sum_o.add_((w[:, None] * block).sum(0))
+                    sum_o2.add_((w[:, None] * (block.real.square() + block.imag.square())).sum(0))
+            self._frozen_state.assert_unmutated()
+            mean_o = self.parallel.sum_(sum_o)
+            total_o2 = self.parallel.sum_(sum_o2)
+            return (total_o2 - mean_o.abs().square()).clamp_min(0.0)
+
 
 def _call_amplitude_functional(model, param_dict, states, log_scale):
     """Evaluate model.amplitude(states, log_scale=log_scale) with functional parameter binding."""
@@ -748,6 +801,57 @@ class MCTangentMap:
                 return self._qgt_cache.matvec(velocity, diag_shift=0.0)
             return self.adjoint(self.jvp(velocity))
 
+    @torch.enable_grad()
+    def diagonal_chunked(self, *, memory_budget_bytes: int) -> torch.Tensor | None:
+        """Stream diag(G) in O(chunk * P) workspace without materializing full [2*B, P]."""
+        with self.frozen_context():
+            if self._qgt_cache is not None:
+                return self._qgt_cache.diagonal()
+            p = self.n_parameters
+            if p == 0:
+                return torch.empty(0, dtype=torch.float64, device=self.device)
+            max_chunk = memory_budget_bytes // max(1, 32 * p)
+            if max_chunk < 1:
+                return None
+            x = self.derivatives.x
+            weights = self.deriv_estimate.weights
+            chunk = min(self.chunk_size, max_chunk, max(1, len(x)))
+            sum_o = torch.zeros(p, dtype=torch.complex128, device=self.device)
+            sum_o2 = torch.zeros(p, dtype=torch.float64, device=self.device)
+            if len(x):
+                ld = self.derivatives
+                differentials = vmap(jacrev(ld._single), in_dims=(None, 0))
+                for start in range(0, len(x), chunk):
+                    states = x[start : start + chunk]
+                    w = weights[start : start + len(states)]
+                    block = torch.empty(
+                        (len(states), p), device=self.device, dtype=torch.complex128
+                    )
+                    components = None
+                    if differentials is not None:
+                        try:
+                            components = differentials(ld.parameters, states)
+                        except torch.OutOfMemoryError:
+                            raise
+                        except RuntimeError:
+                            differentials = None
+                    if components is None:
+                        ld._jacobian_autograd(states, block)
+                    else:
+                        offset = 0
+                        for result, param in zip(components, ld.parameters, strict=True):
+                            shaped = result.reshape(len(states), 2, param.numel())
+                            block[:, offset : offset + param.numel()] = torch.complex(
+                                shaped[:, 0], shaped[:, 1]
+                            )
+                            offset += param.numel()
+                    sum_o.add_((w[:, None] * block).sum(0))
+                    sum_o2.add_((w[:, None] * (block.real.square() + block.imag.square())).sum(0))
+            self._frozen_state.assert_unmutated()
+            mean_o = self.parallel.sum_(sum_o)
+            total_o2 = self.parallel.sum_(sum_o2)
+            return (total_o2 - mean_o.abs().square()).clamp_min(0.0)
+
 
 def compute_mc_raw_variance(
     raw_estimate: MonteCarloEstimate, parallel: SampleParallel
@@ -888,6 +992,13 @@ class McLachlanRHS:
         target = (-1j * delta_psi) if self.propagation == "real" else (-delta_psi)
         timings["derivatives"] = timings.get("derivatives", 0.0) + (perf_counter() - t1)
 
+        attempt_state = context.get("attempt_state")
+        warm_guess = None
+        if isinstance(attempt_state, dict) and "last_velocity" in attempt_state:
+            warm_guess = attempt_state["last_velocity"]
+        elif "prev_accepted_velocity" in context:
+            warm_guess = context["prev_accepted_velocity"]
+
         problem = TangentProblem(
             tangent=tangent,
             target=target,
@@ -899,6 +1010,7 @@ class McLachlanRHS:
                 "has_node": evaluation.has_node,
                 "tangent_mode": tangent.mode,
                 "n_parameters": tangent.n_parameters,
+                "warm_start_velocity": warm_guess,
             },
         )
         e_imag_t = (
@@ -1003,6 +1115,8 @@ class McLachlanRHS:
             "ess_fraction": 1.0,
             "max_weight": float(max_w_val),
         }
+        if isinstance(attempt_state, dict):
+            attempt_state["last_velocity"] = velocity.detach()
         return RHSResult(
             velocity=velocity,
             diagnostics=diagnostics,
@@ -1045,6 +1159,13 @@ class McLachlanRHS:
         target = deriv_estimate.weights.sqrt() * sample_target
         timings["derivatives"] = timings.get("derivatives", 0.0) + (perf_counter() - t2)
 
+        attempt_state = context.get("attempt_state")
+        warm_guess = None
+        if isinstance(attempt_state, dict) and "last_velocity" in attempt_state:
+            warm_guess = attempt_state["last_velocity"]
+        elif "prev_accepted_velocity" in context:
+            warm_guess = context["prev_accepted_velocity"]
+
         problem = TangentProblem(
             tangent=tangent,
             target=target,
@@ -1056,6 +1177,7 @@ class McLachlanRHS:
                 "sample_meta": sample_meta,
                 "n_parameters": tangent.n_parameters,
                 "sampler": state.sampler,
+                "warm_start_velocity": warm_guess,
             },
         )
         with tangent.frozen_context():
@@ -1099,8 +1221,11 @@ class McLachlanRHS:
             "ess_fraction": sample_meta.get("ess_fraction", 1.0),
             "max_weight": global_max_w,
         }
+        vel_mc = solve_res.direction.to(torch.float64)
+        if isinstance(attempt_state, dict):
+            attempt_state["last_velocity"] = vel_mc.detach()
         return RHSResult(
-            velocity=solve_res.direction.to(torch.float64),
+            velocity=vel_mc,
             diagnostics=diagnostics,
             raw_metric_matvec=tangent.metric_matvec if keep_metric else None,
             stage_observables=stage_obs if stage_obs else None,

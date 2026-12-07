@@ -134,17 +134,42 @@ def conjugate_gradient(
     precondition=None,
     accept_residual=None,
     reuse_workspace=False,
+    initial_guess=None,
 ):
     """Solve a real SPD operator using linear storage in the parameter count."""
     if not 0 < tolerance < 1 or max_steps < 1:
         raise ValueError("CG tolerance must be in (0,1) and max_steps positive")
-    x = torch.zeros_like(rhs)
-    residual = rhs.clone()
-    square = residual.dot(residual)
-    if square == 0:
-        return SolveResult(x, 0.0, 0)
-    norm = square.sqrt()
-    limit = square * tolerance**2
+    rhs_square = rhs.dot(rhs)
+    if rhs_square == 0:
+        return SolveResult(torch.zeros_like(rhs), 0.0, 0)
+    norm = rhs_square.sqrt()
+    limit = rhs_square * tolerance**2
+
+    use_guess = (
+        initial_guess is not None
+        and isinstance(initial_guess, torch.Tensor)
+        and initial_guess.shape == rhs.shape
+        and initial_guess.device == rhs.device
+        and initial_guess.dtype == rhs.dtype
+        and bool(torch.isfinite(initial_guess).all())
+    )
+    if use_guess:
+        x = initial_guess.detach().clone()
+        residual = rhs - apply(x)
+        square = residual.dot(residual)
+        if not bool(torch.isfinite(square)) or square > rhs_square:
+            x.zero_()
+            residual = rhs.clone()
+            square = rhs_square
+        elif square <= limit:
+            true = (residual.norm() / norm).item()
+            if true <= tolerance and (accept_residual is None or accept_residual(residual)):
+                return SolveResult(x, true, 0)
+    else:
+        x = torch.zeros_like(rhs)
+        residual = rhs.clone()
+        square = rhs_square
+
     search = residual.clone() if precondition is None else precondition(residual)
     if reuse_workspace and precondition is not None:
         search = search.clone()

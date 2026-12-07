@@ -557,6 +557,108 @@ def test_u1_weighted_target_and_solvers():
             diag_regularization=torch.tensor([0.0, 0.1, 0.2, 0.3], dtype=torch.float64),
         ).solve(prob_diag)
 
+    # P2-A: Explainable solver planner + chunked diagonal preconditioning + warm start
+    rec_spec = solvers.recommend_solver(152, 64, needs_spectral_filter=True)
+    assert rec_spec["solver"] == "Spectral"
+    rec_svd = solvers.recommend_solver(152, 64, needs_direct_svd=True)
+    assert rec_svd["solver"] == "SVD"
+    rec_dense = solvers.recommend_solver(152, 64, positive_regularization=True)
+    assert rec_dense["solver"] == "Dense"
+    rec_minsr = solvers.recommend_solver(8192, 512, positive_regularization=True)
+    assert rec_minsr["solver"] == "MinSR"
+    rec_mf = solvers.recommend_solver(
+        8192, 4096, positive_regularization=True, memory_budget_bytes=1 << 20
+    )
+    assert rec_mf["solver"] == "MatrixFree"
+
+    # Streaming chunked diagonal matches exact diag(G) without materializing full design
+    H_mf = _build_ising(4, [(0, 1), (1, 2), (2, 3), (3, 0)], j_zz=-1.0, h_x=-0.7, h_z=0.1)
+    m_mf = HolomorphicComplexRBM(4, 4, seed=71)
+    fs_mf = FullSumState(H_mf.space, m_mf, chunk_size=4)
+    ev_mf = fs_mf.rayleigh_data(H_mf)
+    t_mf = FullSumTangentMap(fs_mf, ev_mf)
+    diag_stream = t_mf.diagonal_chunked(memory_budget_bytes=1 << 20)
+    assert diag_stream is not None and t_mf._design_cache is None and t_mf._jacobian_cache is None
+    torch.testing.assert_close(diag_stream, t_mf.diagonal(), atol=1e-13, rtol=1e-13)
+    t_mf.release_caches()
+    # Tight budget declines streaming diagonal gracefully
+    assert t_mf.diagonal_chunked(memory_budget_bytes=16) is None
+
+    # Preconditioned + warm-started MatrixFree matches Dense reference to tol and saves iterations
+    u_mf = -1j * (ev_mf.applied - ev_mf.energy * ev_mf.state)
+    from nqs_torch.dynamics._protocols import TangentProblem
+
+    prob_mf = TangentProblem(
+        tangent=t_mf,
+        target=u_mf,
+        propagation="real",
+        energy=ev_mf.energy,
+        variance=ev_mf.variance,
+        metadata={"backend": "full_sum"},
+    )
+    sol_dense_ref, _ = solvers.Dense(diag_shift=1e-4).solve(prob_mf)
+    t_mf.release_caches()
+    sol_cg_plain, _ = solvers.MatrixFree(diag_shift=1e-4, tolerance=1e-10, max_steps=400).solve(
+        prob_mf
+    )
+    sol_cg_prec, _ = solvers.MatrixFree(
+        diag_shift=1e-4, tolerance=1e-10, max_steps=400, preconditioner="diagonal"
+    ).solve(prob_mf)
+    torch.testing.assert_close(sol_cg_prec.direction, sol_dense_ref.direction, atol=1e-8, rtol=1e-7)
+    assert sol_cg_prec.residual <= 1e-10
+    # On heterogeneous diagonal scaling, Jacobi preconditioning reduces CG iterations markedly
+    scale_reg = torch.logspace(-4, 2, t_mf.n_parameters, dtype=torch.float64)
+    sol_het_plain, _ = solvers.MatrixFree(
+        diag_shift=0.0, diag_regularization=scale_reg, tolerance=1e-10, max_steps=400
+    ).solve(prob_mf)
+    sol_het_prec, _ = solvers.MatrixFree(
+        diag_shift=0.0,
+        diag_regularization=scale_reg,
+        tolerance=1e-10,
+        max_steps=400,
+        preconditioner="diagonal",
+    ).solve(prob_mf)
+    torch.testing.assert_close(
+        sol_het_prec.direction, sol_het_plain.direction, atol=1e-8, rtol=1e-7
+    )
+    assert sol_het_prec.iterations < sol_het_plain.iterations
+    # Near-exact warm start converges in fewer iterations; bad warm start safely resets to x=0
+    prob_warm = TangentProblem(
+        tangent=t_mf,
+        target=u_mf,
+        propagation="real",
+        energy=ev_mf.energy,
+        variance=ev_mf.variance,
+        metadata={
+            "backend": "full_sum",
+            "warm_start_velocity": sol_dense_ref.direction * (1.0 + 1e-5),
+        },
+    )
+    sol_warm, _ = solvers.MatrixFree(
+        diag_shift=1e-4, tolerance=1e-12, max_steps=400, warm_start=True
+    ).solve(prob_warm)
+    assert sol_warm.residual <= 1e-12
+    dv_warm = sol_warm.direction - sol_dense_ref.direction
+    assert float(dv_warm.dot(t_mf.metric_matvec(dv_warm)).clamp_min(0.0).sqrt().item()) < 1e-10
+    torch.testing.assert_close(sol_warm.direction, sol_dense_ref.direction, atol=1e-8, rtol=1e-7)
+    assert sol_warm.iterations < sol_cg_plain.iterations
+    prob_bad_warm = TangentProblem(
+        tangent=t_mf,
+        target=u_mf,
+        propagation="real",
+        energy=ev_mf.energy,
+        variance=ev_mf.variance,
+        metadata={
+            "backend": "full_sum",
+            "warm_start_velocity": 1e6 * torch.ones_like(sol_dense_ref.direction),
+        },
+    )
+    sol_bad, _ = solvers.MatrixFree(
+        diag_shift=1e-4, tolerance=1e-10, max_steps=400, preconditioner="diagonal", warm_start=True
+    ).solve(prob_bad_warm)
+    torch.testing.assert_close(sol_bad.direction, sol_dense_ref.direction, atol=1e-8, rtol=1e-7)
+    assert sol_bad.residual <= 1e-10
+
 
 # ---------------------------------------------------------------------------
 # U2: Node-safe amplitude tangent oracle & non-Kähler energy non-conservation
