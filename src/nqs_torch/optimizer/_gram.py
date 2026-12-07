@@ -94,10 +94,12 @@ def _symmetric_block_mm(matrix, start, stop, out, *, block=512):
 
 
 def _reuse_cg_workspace(matrix, sharded, group):
+    if matrix.dtype != torch.float64:
+        return False
+    if not sharded:
+        return matrix.device.type == "cuda"
     return (
-        sharded
-        and matrix.dtype == torch.float64
-        and nvidia_arch(matrix.device) in ((7, 0), (8, 9))
+        nvidia_arch(matrix.device) in ((7, 0), (8, 9))
         and group is not None
         and dist.get_backend(group) == "nccl"
     )
@@ -110,7 +112,12 @@ def _reused_matvec(matrix, counts, parallel, sharded):
     padded = matrix.new_zeros(width)
     local = padded[:rows]
     if not sharded:
-        return lambda vector: torch.mv(matrix, vector, out=local)
+
+        def apply_local(vector):
+            with torch.profiler.record_function("vmc::cg_local_matvec"):
+                return torch.mv(matrix, vector, out=local)
+
+        return apply_local
     gathered = matrix.new_empty(len(counts) * width)
     sources = [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
     ragged = not all(count == width for count in counts)
@@ -124,7 +131,7 @@ def _reused_matvec(matrix, counts, parallel, sharded):
 
     def apply(vector):
         with torch.profiler.record_function("vmc::cg_local_matvec"):
-            before_collective(torch.mv, matrix, vector, out=local)
+            torch.mv(matrix, vector, out=local)
         with torch.profiler.record_function("vmc::cg_gather"):
             if nccl:
                 gather_tensor(gathered, padded, group=group)
@@ -135,6 +142,60 @@ def _reused_matvec(matrix, counts, parallel, sharded):
         return result
 
     return apply
+
+
+def _nystrom_preconditioner(matrix, counts, offset, shift, parallel, sharded, *, rank_k=64):
+    """Build a strictly SPD randomized Nystrom preconditioner for (K + shift * I)."""
+    device, dtype = matrix.device, matrix.dtype
+    m_local, m_global = matrix.shape
+    k = min(rank_k, m_global // 4)
+    if k < 4 or shift <= 0.0:
+        return None
+    gen = torch.Generator(device=device).manual_seed(12345)
+    omega = torch.randn((m_global, k), generator=gen, device=device, dtype=dtype)
+    y_local = torch.mm(matrix, omega)
+    y_local.sub_(omega[offset : offset + m_local], alpha=shift)
+    if sharded:
+        y_flat = parallel.gather_vector(
+            y_local.contiguous().reshape(-1), tuple(c * k for c in counts)
+        )
+        y_mat = y_flat.view(m_global, k)
+    else:
+        y_mat = y_local
+    b_mat = omega.T @ y_mat
+    b_mat = 0.5 * (b_mat + b_mat.T)
+    nu = max(
+        float(torch.finfo(dtype).eps) * float(b_mat.diagonal().sum().clamp_min(1.0).item()),
+        1e-14,
+    )
+    b_mat.diagonal().add_(nu)
+    chol, info = torch.linalg.cholesky_ex(b_mat)
+    if int(info.item()) != 0:
+        return None
+    c_mat = torch.linalg.solve_triangular(chol, y_mat.T, upper=False).T
+    # Fast k x k eigendecomposition avoids slow (M, k) GPU SVD: C^T C = V diag(eig) V^T.
+    gram_k = c_mat.T @ c_mat
+    gram_k = 0.5 * (gram_k + gram_k.T)
+    eig, v_mat = torch.linalg.eigh(gram_k)
+    keep = eig > (float(torch.finfo(dtype).eps) * float(eig[-1].clamp_min(1.0).item()))
+    if not bool(keep.any()):
+        return None
+    eig = eig[keep]
+    v_mat = v_mat[:, keep]
+    u_mat = c_mat @ (v_mat * eig.rsqrt()[None, :])
+    inv_shift = 1.0 / shift
+    coeff = eig / (shift * (eig + shift))
+    u_t = u_mat.T.contiguous()
+    tmp_k = torch.empty(len(eig), device=device, dtype=dtype)
+
+    def apply_out(r_vec, out_vec):
+        torch.mv(u_t, r_vec, out=tmp_k)
+        tmp_k.mul_(coeff)
+        torch.mv(u_mat, tmp_k, out=out_vec)
+        out_vec.mul_(-1.0).add_(r_vec, alpha=inv_shift)
+        return out_vec
+
+    return apply_out
 
 
 def _add_owner_rows(matrix, update, offset):
@@ -441,7 +502,19 @@ class GramLayout:
         if owner is None or owner == self.parallel.rank:
             _add_owner_rows(matrix, update, offset)
 
-    def solve(self, matrix, rhs, shift, method, *, tolerance, max_steps, accept_residual):
+    def solve(
+        self,
+        matrix,
+        rhs,
+        shift,
+        method,
+        *,
+        tolerance,
+        max_steps,
+        accept_residual,
+        preconditioner="auto",
+        preconditioner_budget=None,
+    ):
         """Apply the diagonal shift once and solve without gathering Gram rows."""
         offset = self.offset
         diagonal = matrix[:, offset : offset + len(matrix)].diagonal().add_(shift)
@@ -455,27 +528,65 @@ class GramLayout:
 
             def apply(vector):
                 with torch.profiler.record_function("vmc::cg_local_matvec"):
-                    local = before_collective(torch.mv, matrix, vector)
+                    local = torch.mv(matrix, vector)
                 if self.sharded:
                     with torch.profiler.record_function("vmc::cg_gather"):
                         return self.parallel.gather_vector(local, self.counts)
                 return local
 
-            inverse = before_collective(torch.reciprocal, diagonal)
-            if self.sharded:
-                inverse = self.parallel.gather_vector(inverse, self.counts)
             reuse = _reuse_cg_workspace(matrix, self.sharded, self.parallel.group)
             if reuse:
                 apply = before_collective(
                     _reused_matvec, matrix, self.counts, self.parallel, self.sharded
                 )
+
+            selected = preconditioner
+            m_global = matrix.shape[1]
+            if selected == "auto":
+                # Coalesced MC sample weights create wide diagonal variation in K = Y Y^T,
+                # so zero-allocation diagonal Jacobi is the fastest general default.
+                # Opt-in preconditioner="nystrom" / "none" remain available explicitly.
+                selected = "jacobi"
+
+            precond_out = None
+            if selected == "jacobi":
+                inverse = before_collective(torch.reciprocal, diagonal)
+                if self.sharded:
+                    inverse = self.parallel.gather_vector(inverse, self.counts)
+
+                def _jacobi_out(residual, out, inv=inverse):
+                    return torch.mul(residual, inv, out=out)
+
+                precond_out = _jacobi_out
+            elif selected == "nystrom":
+                rank_k = 128 if m_global >= 8192 else 64
+                if preconditioner_budget is not None:
+                    max_k = preconditioner_budget // max(1, 6 * m_global * matrix.element_size())
+                    rank_k = min(rank_k, max_k)
+                if rank_k >= 8:
+                    with torch.profiler.record_function("vmc::cg_preconditioner"):
+                        precond_out = before_collective(
+                            _nystrom_preconditioner,
+                            matrix,
+                            self.counts,
+                            offset,
+                            shift,
+                            self.parallel,
+                            self.sharded,
+                            rank_k=rank_k,
+                        )
+
+            check_every = (
+                4 if matrix.device.type == "cuda" and max_steps >= 4 and m_global >= 256 else 1
+            )
             result = conjugate_gradient(
                 apply,
                 rhs,
                 tolerance=tolerance,
                 max_steps=max_steps,
-                precondition=lambda residual: residual * inverse,
+                precondition_out=precond_out,
                 accept_residual=accept_residual,
                 reuse_workspace=reuse,
+                check_every=check_every,
             )
             return result.direction, result.iterations, result.residual

@@ -132,13 +132,17 @@ def conjugate_gradient(
     tolerance=1e-6,
     max_steps=100,
     precondition=None,
+    precondition_out=None,
     accept_residual=None,
     reuse_workspace=False,
+    check_every=1,
     initial_guess=None,
 ):
     """Solve a real SPD operator using linear storage in the parameter count."""
     if not 0 < tolerance < 1 or max_steps < 1:
         raise ValueError("CG tolerance must be in (0,1) and max_steps positive")
+    if check_every < 1:
+        raise ValueError("check_every must be positive")
     rhs_square = rhs.dot(rhs)
     if rhs_square == 0:
         return SolveResult(torch.zeros_like(rhs), 0.0, 0)
@@ -170,48 +174,173 @@ def conjugate_gradient(
         residual = rhs.clone()
         square = rhs_square
 
-    search = residual.clone() if precondition is None else precondition(residual)
-    if reuse_workspace and precondition is not None:
-        search = search.clone()
-    product = square if precondition is None else residual.dot(search)
-    for i in range(1, max_steps + 1):
-        value = apply(search)
-        curvature = search.dot(value)
-        curvature_value = curvature.item()
-        if not isfinite(curvature_value) or curvature_value <= 0:
-            raise NumericalSolverError("QGT is non-finite or not positive definite")
-        step = product / curvature
-        if reuse_workspace:
-            x.addcmul_(search, step)
-            residual.addcmul_(value, -step)
-        else:
-            x.add_(step * search)
-            residual.sub_(step * value)
-        updated = residual.dot(residual)
-        if updated <= limit:
-            actual = rhs - apply(x)
-            true = (actual.norm() / norm).item()
-            if true <= tolerance:
-                if accept_residual is None or accept_residual(actual):
-                    return SolveResult(x, true, i)
+    has_precond = precondition_out is not None or precondition is not None
+    precond_buf = (
+        torch.empty_like(rhs)
+        if precondition_out is not None or (has_precond and (reuse_workspace or check_every > 1))
+        else None
+    )
+
+    def _precond(r_vec):
+        if precondition_out is not None:
+            assert precond_buf is not None
+            return precondition_out(r_vec, precond_buf)
+        if precondition is not None:
+            out = precondition(r_vec)
+            if precond_buf is not None:
+                precond_buf.copy_(out)
+                return precond_buf
+            return out
+        return r_vec
+
+    if not has_precond:
+        search = residual.clone()
+        product = square
+    else:
+        search = _precond(residual).clone()
+        product = residual.dot(search)
+
+    if check_every == 1:
+        for i in range(1, max_steps + 1):
+            value = apply(search)
+            curvature = search.dot(value)
+            curvature_value = curvature.item()
+            if not isfinite(curvature_value) or curvature_value <= 0:
+                raise NumericalSolverError("QGT is non-finite or not positive definite")
+            step = product / curvature
+            if reuse_workspace:
+                x.addcmul_(search, step)
+                residual.addcmul_(value, -step)
             else:
-                residual = actual
-                search = residual.clone() if precondition is None else precondition(residual)
-                if reuse_workspace and precondition is not None:
-                    search = search.clone()
-                product = residual.dot(search)
+                x.add_(step * search)
+                residual.sub_(step * value)
+            updated = residual.dot(residual)
+            if updated <= limit:
+                actual = rhs - apply(x)
+                true = (actual.norm() / norm).item()
+                if true <= tolerance:
+                    if accept_residual is None or accept_residual(actual):
+                        return SolveResult(x, true, i)
+                else:
+                    residual = actual
+                    if not has_precond:
+                        search = residual.clone()
+                        product = residual.dot(search)
+                    else:
+                        search = _precond(residual).clone()
+                        product = residual.dot(search)
+                    continue
+            preconditioned = _precond(residual)
+            next_product = updated if not has_precond else residual.dot(preconditioned)
+            if reuse_workspace:
+                search.mul_(next_product / product).add_(preconditioned)
+            else:
+                search = preconditioned + (next_product / product) * search
+            product = next_product
+    else:
+        # Clean unmasked GPU-resident block-checked recurrence: avoids per-iteration host
+        # syncs and scalar-mask kernel overhead while preserving full CG conjugacy across
+        # accept_residual checks. A lightweight x/r/p/product checkpoint protects against
+        # exact-zero mid-block division on tiny or singular-RHS problems.
+        x_snap = torch.empty_like(x)
+        r_snap = torch.empty_like(residual)
+        p_snap = torch.empty_like(search)
+        step_idx = 0
+        while step_idx < max_steps:
+            block = min(check_every, max_steps - step_idx)
+            x_snap.copy_(x)
+            r_snap.copy_(residual)
+            p_snap.copy_(search)
+            prod_snap = product
+            min_curv = None
+            for _ in range(block):
+                step_idx += 1
+                value = apply(search)
+                curvature = search.dot(value)
+                min_curv = curvature if min_curv is None else torch.minimum(min_curv, curvature)
+                step = product / curvature
+                x.addcmul_(search, step)
+                residual.addcmul_(value, -step)
+                preconditioned = _precond(residual)
+                next_product = (
+                    residual.dot(residual) if not has_precond else residual.dot(preconditioned)
+                )
+                search.mul_(next_product / product).add_(preconditioned)
+                product = next_product
+
+            assert min_curv is not None
+            updated = residual.dot(residual)
+            mc_val, upd_val, prod_val, lim_val = torch.stack(
+                (min_curv, updated, product, limit)
+            ).tolist()
+            if not (isfinite(mc_val) and mc_val > 0.0 and isfinite(upd_val) and isfinite(prod_val)):
+                # Replay the current block one step at a time to distinguish exact-zero
+                # convergence from genuine non-PD breakdown.
+                x.copy_(x_snap)
+                residual.copy_(r_snap)
+                search.copy_(p_snap)
+                product = prod_snap
+                step_idx -= block
+                for _ in range(block):
+                    step_idx += 1
+                    value = apply(search)
+                    curvature = search.dot(value)
+                    cv = curvature.item()
+                    if not isfinite(cv) or cv <= 0.0:
+                        raise NumericalSolverError("QGT is non-finite or not positive definite")
+                    step = product / curvature
+                    x.addcmul_(search, step)
+                    residual.addcmul_(value, -step)
+                    upd = residual.dot(residual)
+                    if upd <= limit:
+                        actual = rhs - apply(x)
+                        true = (actual.norm() / norm).item()
+                        if isfinite(true) and true <= tolerance:
+                            if accept_residual is None or accept_residual(actual):
+                                return SolveResult(x, true, step_idx)
+                        else:
+                            residual.copy_(actual)
+                            if not has_precond:
+                                search.copy_(residual)
+                                product = residual.dot(residual)
+                            else:
+                                search.copy_(_precond(residual))
+                                product = residual.dot(search)
+                            continue
+                    preconditioned = _precond(residual)
+                    next_product = upd if not has_precond else residual.dot(preconditioned)
+                    search.mul_(next_product / product).add_(preconditioned)
+                    product = next_product
                 continue
-        preconditioned = residual if precondition is None else precondition(residual)
-        next_product = updated if precondition is None else residual.dot(preconditioned)
-        if reuse_workspace:
-            search.mul_(next_product / product).add_(preconditioned)
-        else:
-            search = preconditioned + (next_product / product) * search
-        product = next_product
+
+            if upd_val <= lim_val:
+                actual = rhs - apply(x)
+                true = (actual.norm() / norm).item()
+                if isfinite(true) and true <= tolerance:
+                    if accept_residual is None or accept_residual(actual):
+                        return SolveResult(x, true, step_idx)
+                    # Dual tolerance met, primal check requests more steps: keep conjugacy!
+                else:
+                    # True residual drifted: replace residual and restart search direction.
+                    residual.copy_(actual)
+                    if not has_precond:
+                        search.copy_(residual)
+                        product = residual.dot(residual)
+                    else:
+                        search.copy_(_precond(residual))
+                        product = residual.dot(search)
+
     actual = rhs - apply(x)
     true = (actual.norm() / norm).item()
-    if true <= tolerance and (accept_residual is None or accept_residual(actual)):
+    if (
+        isfinite(true)
+        and true <= tolerance
+        and (accept_residual is None or accept_residual(actual))
+    ):
         return SolveResult(x, true, max_steps)
     raise NumericalSolverError(
         f"CG did not converge after {max_steps} iterations (residual {true:.3e})"
     )
+
+
+from ._pipelined import pipelined_conjugate_gradient  # noqa: E402, F401

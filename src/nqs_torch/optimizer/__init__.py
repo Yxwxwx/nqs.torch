@@ -73,6 +73,9 @@ class MinSR:
     solver: Literal["cholesky", "cg", "auto"] = field(default="cholesky", kw_only=True)
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=200, kw_only=True)
+    preconditioner: Literal["auto", "none", "jacobi", "nystrom"] = field(
+        default="auto", kw_only=True
+    )
 
     def __post_init__(self):
         if self.gram_storage not in ("replicated", "sharded", "auto"):
@@ -81,6 +84,8 @@ class MinSR:
             raise ValueError("solver must be 'cholesky', 'cg', or 'auto'")
         if self.gram_storage == "sharded" and self.solver == "cholesky":
             raise ValueError("a sharded Gram needs solver='cg' or 'auto'")
+        if self.preconditioner not in ("auto", "none", "jacobi", "nystrom"):
+            raise ValueError("preconditioner must be 'auto', 'none', 'jacobi', or 'nystrom'")
         if not 0 < self.tolerance < 1 or index(self.max_steps) < 1:
             raise ValueError("MinSR requires 0 < tolerance < 1 and positive max_steps")
 
@@ -122,6 +127,7 @@ class MinSR:
             tolerance=self.tolerance,
             max_steps=self.max_steps,
             accept_residual=accepted,
+            preconditioner=self.preconditioner,
         )
 
     def _check_primal(self, residual):
@@ -436,8 +442,16 @@ class MatrixFreeSR:
             applied = parallel.sum_(flatten(result))
             return applied + (shift * vector if total_reg is None else total_reg * vector)
 
+        check = 4 if device.type == "cuda" and self.max_steps >= 4 else 1
         return (
-            conjugate_gradient(matvec, rhs, tolerance=self.tolerance, max_steps=self.max_steps),
+            conjugate_gradient(
+                matvec,
+                rhs,
+                tolerance=self.tolerance,
+                max_steps=self.max_steps,
+                reuse_workspace=device.type == "cuda",
+                check_every=check,
+            ),
             rhs,
         )
 
@@ -447,6 +461,7 @@ class MatrixFreeSR:
         budget = self.linearization_budget_bytes - compute_operand_bytes()
         before_collective(derivatives.prepare, budget)
         weights = estimate.weights
+        device = estimate.samples.configurations.device
 
         def matvec(vector):
             projected = before_collective(derivatives.jvp, vector)
@@ -455,6 +470,12 @@ class MatrixFreeSR:
             result = before_collective(derivatives.adjoint, target)
             return parallel.sum_(flatten(result)) + shift * vector
 
+        check = 4 if device.type == "cuda" and self.max_steps >= 4 else 1
         return conjugate_gradient(
-            matvec, flatten(gradient), tolerance=self.tolerance, max_steps=self.max_steps
+            matvec,
+            flatten(gradient),
+            tolerance=self.tolerance,
+            max_steps=self.max_steps,
+            reuse_workspace=device.type == "cuda",
+            check_every=check,
         )

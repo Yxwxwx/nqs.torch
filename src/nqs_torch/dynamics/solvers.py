@@ -634,6 +634,9 @@ class MinSR:
     solver: Literal["cholesky", "cg", "auto"] = field(default="cholesky", kw_only=True)
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=200, kw_only=True)
+    preconditioner: Literal["auto", "none", "jacobi", "nystrom"] = field(
+        default="auto", kw_only=True
+    )
 
     def __post_init__(self):
         diagonal_shift(self.diag_shift, allow_zero=True)
@@ -649,6 +652,7 @@ class MinSR:
             solver=self.solver,
             tolerance=self.tolerance,
             max_steps=self.max_steps,
+            preconditioner=self.preconditioner,
         )
 
     def _base(self, budget):
@@ -659,6 +663,7 @@ class MinSR:
             solver=self.solver,
             tolerance=self.tolerance,
             max_steps=self.max_steps,
+            preconditioner=self.preconditioner,
         )
 
     def solve(self, problem: TangentProblem) -> tuple[SolveResult, torch.Tensor]:
