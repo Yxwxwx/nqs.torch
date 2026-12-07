@@ -367,7 +367,9 @@ def factored_minsr(
     )
     if not policy._legacy_solver:
         factor_work += 2 * derivatives.n_parameters * torch.float64.itemsize
-    gram_layout = policy._layout(counts, parallel, 48 * rows**2 + factor_work, budget)
+    gram_layout = policy._layout(
+        counts, parallel, 48 * rows**2 + factor_work, budget, device=x.device, components=components
+    )
     tile = max(n, 1)
     min_gram = 24 * rows**2
     if gram_layout.sharded:

@@ -695,7 +695,9 @@ class MinSR:
                             torch.tensor(replicated_bytes, device=tangent.device, dtype=torch.int64)
                         ).item()
                     )
-                layout = base._layout(counts, parallel, replicated_bytes, budget)
+                layout = base._layout(
+                    counts, parallel, replicated_bytes, budget, device=tangent.device
+                )
                 est_gram = (
                     8 * global_rows * (max(layout.counts) + 11)
                     if layout.sharded
@@ -889,8 +891,11 @@ def recommend_solver(
     needs_direct_svd: bool = False,
     positive_regularization: bool = True,
     memory_budget_bytes: int = 1 << 28,
+    world_size: int = 1,
+    has_factors: bool = False,
+    complex_wavefunction: bool = True,
 ) -> dict[str, object]:
-    """Explainable budget- and semantics-driven tangent solver recommendation.
+    """Explainable budget-, structure-, and parallelism-driven tangent solver recommendation.
 
     Mathematical requirements (spectral filtering, SNR, singular metric, direct SVD)
     always take precedence over runtime cost; Cholesky never substitutes for spectral cutoffs.
@@ -898,9 +903,16 @@ def recommend_solver(
     p = index(n_parameters)
     rows = index(n_rows)
     budget = index(memory_budget_bytes)
-    real_rows = 2 * rows
-    dense_bytes = 16 * rows * p + 24 * p * p
-    minsr_bytes = 16 * rows * p + 24 * real_rows * real_rows
+    world = max(1, index(world_size))
+    comps = 2 if complex_wavefunction else 1
+    real_rows = comps * rows
+    local_rows = (rows + world - 1) // world
+    dense_bytes = 16 * local_rows * p + 24 * p * p
+    jac_bytes = 0 if has_factors else 16 * local_rows * p
+    minsr_rep_bytes = jac_bytes + 24 * real_rows * real_rows
+    sharded_rows = (real_rows + world - 1) // world
+    minsr_shard_bytes = jac_bytes + 8 * real_rows * (sharded_rows + 16)
+    implicit_dual_bytes = jac_bytes + 8 * (real_rows // world) * p + 64 * p
     svd_bytes = 8 * (
         real_rows * p + 3 * real_rows * p + 2 * min(real_rows, p) * p + min(real_rows, p) ** 2
     )
@@ -926,13 +938,44 @@ def recommend_solver(
             "estimated_bytes": dense_bytes,
             "fits_budget": True,
         }
-    if real_rows < p and minsr_bytes <= budget:
-        return {
-            "solver": "MinSR",
-            "reason": "sample-space row dimension 2*rows < P fits replicated MinSR dual solve",
-            "estimated_bytes": minsr_bytes,
-            "fits_budget": True,
-        }
+    if real_rows < p or has_factors:
+        if (
+            world > 1
+            and (real_rows >= 8192 or minsr_rep_bytes > budget)
+            and minsr_shard_bytes <= budget
+        ):
+            return {
+                "solver": "MinSR",
+                "gram_storage": "sharded",
+                "cg_solver": "cg",
+                "reason": (
+                    "multi-rank factored/dual problem uses sharded Gram + distributed CG "
+                    "for O(M^2/p) memory and overlapped reductions"
+                ),
+                "estimated_bytes": minsr_shard_bytes,
+                "fits_budget": True,
+            }
+        if minsr_rep_bytes <= budget:
+            return {
+                "solver": "MinSR",
+                "gram_storage": "replicated",
+                "cg_solver": "cholesky",
+                "reason": "sample-space row dimension fits replicated MinSR Cholesky dual solve",
+                "estimated_bytes": minsr_rep_bytes,
+                "fits_budget": True,
+            }
+        if not has_factors and implicit_dual_bytes <= budget:
+            return {
+                "solver": "MinSR",
+                "gram_storage": "auto",
+                "cg_solver": "cg",
+                "reason": (
+                    "explicit M x M Gram exceeds budget; use implicit dual MinSR "
+                    "(u -> shift*u + Y(Y^T u)) on row-sharded design"
+                ),
+                "estimated_bytes": implicit_dual_bytes,
+                "fits_budget": True,
+            }
     if dense_bytes <= budget:
         return {
             "solver": "Dense",

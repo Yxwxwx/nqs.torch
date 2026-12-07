@@ -469,6 +469,106 @@ def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
         layout.add(gram, update, owner, offset)
 
 
+def implicit_dual_solve(
+    whitened,
+    local_rhs,
+    shift,
+    parallel,
+    *,
+    tolerance,
+    max_steps,
+    accept_local_residual=None,
+):
+    """Solve (shift*I + Y Y^T) u = q on row-sharded Y without materializing M x M Gram.
+
+    Vectors u, r, p stay row-sharded [M_r] across ranks; each matvec computes
+    v = all_reduce(Y_r^T p_r) and y_r = shift * p_r + Y_r v, using O(M_r P + P) memory.
+    """
+    device, dtype = whitened.device, whitened.dtype
+    zero_scalar = torch.zeros((), dtype=dtype, device=device)
+
+    def _sum_scalar(val):
+        return parallel.sum_(val.clone()) if parallel.group is not None else val
+
+    def apply(vec_local):
+        with torch.profiler.record_function("vmc::implicit_dual_matvec"):
+            v_local = (
+                whitened.T @ vec_local
+                if len(vec_local)
+                else torch.zeros(whitened.shape[1], dtype=dtype, device=device)
+            )
+            v_global = parallel.sum_(v_local)
+            if len(vec_local):
+                out = whitened @ v_global
+                out.add_(vec_local, alpha=shift)
+                return out
+            return vec_local.clone()
+
+    rhs_sq = _sum_scalar(local_rhs.dot(local_rhs) if len(local_rhs) else zero_scalar)
+    rhs_sq_val = float(rhs_sq.item())
+    if rhs_sq_val == 0.0:
+        return torch.zeros_like(local_rhs), 0, 0.0
+    norm = rhs_sq.sqrt()
+    limit_val = rhs_sq_val * (tolerance * tolerance)
+
+    # Diagonal of (shift*I + Y Y^T) is simply shift + ||row_i(Y)||^2 (purely local!).
+    inv_diag = (
+        (whitened.square().sum(dim=1) + shift).reciprocal()
+        if len(local_rhs)
+        else torch.empty_like(local_rhs)
+    )
+    x = torch.zeros_like(local_rhs)
+    r = local_rhs.clone()
+    z = r * inv_diag
+    p = z.clone()
+    rz = _sum_scalar(r.dot(z) if len(r) else zero_scalar)
+
+    for i in range(1, max_steps + 1):
+        ap = apply(p)
+        curv = _sum_scalar(p.dot(ap) if len(p) else zero_scalar)
+        cv = float(curv.item())
+        if not (cv > 0.0) or cv != cv or cv == float("inf"):
+            raise NumericalSolverError("implicit dual operator is non-finite or not SPD")
+        alpha = rz / curv
+        x.addcmul_(p, alpha)
+        r.addcmul_(ap, -alpha)
+        torch.mul(r, inv_diag, out=z)
+        # Pack (r.r, r.z) into ONE scalar all_reduce per iteration.
+        local_pair = torch.stack(
+            (
+                r.dot(r) if len(r) else zero_scalar,
+                r.dot(z) if len(r) else zero_scalar,
+            )
+        )
+        pair = parallel.sum_(local_pair) if parallel.group is not None else local_pair
+        rr_val = float(pair[0].item())
+        rz_next = pair[1]
+        if rr_val <= limit_val:
+            actual = local_rhs - apply(x)
+            actual_sq = _sum_scalar(actual.dot(actual) if len(actual) else zero_scalar)
+            true = float((actual_sq.sqrt() / norm).item())
+            if true <= tolerance:
+                if accept_local_residual is None or accept_local_residual(actual):
+                    return x, i, true
+            else:
+                r.copy_(actual)
+                torch.mul(r, inv_diag, out=z)
+                p.copy_(z)
+                rz = _sum_scalar(r.dot(z) if len(r) else zero_scalar)
+                continue
+        p.mul_(rz_next / rz).add_(z)
+        rz = rz_next
+
+    actual = local_rhs - apply(x)
+    actual_sq = _sum_scalar(actual.dot(actual) if len(actual) else zero_scalar)
+    true = float((actual_sq.sqrt() / norm).item())
+    if true <= tolerance and (accept_local_residual is None or accept_local_residual(actual)):
+        return x, max_steps, true
+    raise NumericalSolverError(
+        f"implicit dual CG did not converge after {max_steps} iterations (residual {true:.3e})"
+    )
+
+
 @dataclass(frozen=True)
 class GramLayout:
     """Rank-ordered sample/derivative rows, with no padding in the matrix."""

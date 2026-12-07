@@ -111,6 +111,7 @@ def pipelined_conjugate_gradient(
     prev_alpha = None
     since_replace = 0
     consecutive_restarts = 0
+    min_denom = None
 
     for i in range(1, max_steps + 1):
         packed, wait_fn = _dot3(r, u, w, u, r, r)
@@ -128,6 +129,7 @@ def pipelined_conjugate_gradient(
             assert prev_gamma is not None and prev_alpha is not None
             beta = gamma / prev_gamma
             denom = delta - (beta / prev_alpha) * gamma
+        min_denom = denom if min_denom is None else torch.minimum(min_denom, denom)
 
         need_check = (
             (i % check_every == 0)
@@ -136,9 +138,17 @@ def pipelined_conjugate_gradient(
             or (since_replace == 0)
         )
         if need_check:
-            g_val, d_val, rr_val = torch.stack((gamma, denom, rr)).tolist()
-            if not (isfinite(g_val) and isfinite(d_val) and g_val > 0.0 and d_val > 0.0):
-                if since_replace == 0 or consecutive_restarts >= 2:
+            g_val, d_val, md_val, rr_val = torch.stack((gamma, denom, min_denom, rr)).tolist()
+            min_denom = None
+            if not (
+                isfinite(g_val)
+                and isfinite(d_val)
+                and isfinite(md_val)
+                and g_val > 0.0
+                and d_val > 0.0
+                and md_val > 0.0
+            ):
+                if since_replace == 0 or consecutive_restarts >= 2 or md_val <= 0.0 and d_val > 0.0:
                     raise NumericalSolverError("QGT is non-finite or not positive definite")
                 consecutive_restarts += 1
                 r.copy_(rhs - apply(x))
@@ -187,12 +197,15 @@ def pipelined_conjugate_gradient(
                 prev_gamma = None
                 prev_alpha = None
             elif since_replace >= replace_every:
+                # True KSPPIPECGRR residual replacement (Cools et al. 2018): refresh
+                # (r, u, w) and (s, q, z) from x and p while preserving Krylov conjugacy.
                 r.copy_(rhs - apply(x))
                 _apply_precond(r, u)
                 w.copy_(apply(u))
-                since_replace = 0
-                prev_gamma = None
-                prev_alpha = None
+                s.copy_(apply(p))
+                _apply_precond(s, q)
+                z.copy_(apply(q))
+                since_replace = 1
 
     actual = rhs - apply(x)
     true = float((_dot1(actual, actual).sqrt() / norm).item())

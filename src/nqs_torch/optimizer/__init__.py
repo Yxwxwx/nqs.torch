@@ -17,7 +17,7 @@ from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors
 
-from ._gram import GramLayout, sharded_dense_gram, symmetric_gram
+from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
 from .solver import SolveResult, conjugate_gradient, positive_definite, relative_residual
@@ -93,22 +93,31 @@ class MinSR:
     def _legacy_solver(self):
         return self.gram_storage == "replicated" and self.solver == "cholesky"
 
-    def _layout(self, counts, parallel, replicated_bytes, budget):
+    def _layout(self, counts, parallel, replicated_bytes, budget, *, device=None, components=1):
         sharded = self.gram_storage == "sharded"
         if sharded and parallel.size == 1:
             raise ValueError("a sharded MinSR Gram requires at least two ranks")
+        global_rows = sum(counts)
+        auto_large_cuda = (
+            self.gram_storage == "auto"
+            and self.solver == "auto"
+            and parallel.size > 1
+            and device is not None
+            and device.type == "cuda"
+            and global_rows * components >= 8192
+        )
         sharded |= (
             self.gram_storage == "auto"
             and self.solver != "cholesky"
             and parallel.size > 1
-            and replicated_bytes > budget
+            and (replicated_bytes > budget or auto_large_cuda)
         )
         if sharded:
-            rows, extra = divmod(sum(counts), parallel.size)
+            rows, extra = divmod(global_rows, parallel.size)
             counts = tuple(rows + (rank < extra) for rank in range(parallel.size))
         return GramLayout(counts, parallel, sharded)
 
-    def _solve_gram(self, layout, matrix, rhs, shift, lift, force):
+    def _solve_gram(self, layout, matrix, rhs, shift, lift, force, *, preconditioner_budget=None):
         solver = "cg" if layout.sharded or self.solver == "cg" else "cholesky"
         force_norm = force.norm()
         scale = torch.where(force_norm == 0, 1, force_norm)
@@ -128,6 +137,7 @@ class MinSR:
             max_steps=self.max_steps,
             accept_residual=accepted,
             preconditioner=self.preconditioner,
+            preconditioner_budget=preconditioner_budget,
         )
 
     def _check_primal(self, residual):
@@ -206,23 +216,88 @@ class MinSR:
         # Use the worst input-rank allocation in the shared storage decision.
         if not self._legacy_solver and parallel.group is not None:
             replicated = parallel.max_(rows.new_tensor(replicated, dtype=torch.int64)).item()
-        layout = self._layout(counts, parallel, replicated, self.memory_budget_bytes)
+        layout = self._layout(
+            counts, parallel, replicated, self.memory_budget_bytes, device=rows.device
+        )
         tile = global_rows
+        use_implicit_dual = False
         if layout.sharded:
             retained = operand_bytes + rows.element_size() * global_rows * (max(layout.counts) + 10)
             maximum = parallel.max_(rows.new_tensor(retained, dtype=torch.int64)).item()
-            tile = min(
-                max(layout.counts), (self.memory_budget_bytes - maximum) // (8 * global_rows)
-            )
-            _require_workspace(
-                retained + 8 * global_rows * max(tile, 1),
-                self.memory_budget_bytes,
-                rows.device,
-                parallel,
-            )
+            if (
+                self.gram_storage == "auto"
+                and self.solver != "cholesky"
+                and retained + 8 * global_rows > self.memory_budget_bytes
+            ):
+                implicit_bytes = rows.element_size() * (
+                    (3 if general_diag else 2) * rows.numel() + 6 * len(rows) + 4 * qgt.n_parameters
+                )
+                max_imp = parallel.max_(rows.new_tensor(implicit_bytes, dtype=torch.int64)).item()
+                if max_imp + compute_operand_bytes() <= self.memory_budget_bytes:
+                    use_implicit_dual = True
+            if not use_implicit_dual:
+                tile = min(
+                    max(layout.counts), (self.memory_budget_bytes - maximum) // (8 * global_rows)
+                )
+                _require_workspace(
+                    retained + 8 * global_rows * max(tile, 1),
+                    self.memory_budget_bytes,
+                    rows.device,
+                    parallel,
+                )
         else:
-            _require_workspace(replicated, self.memory_budget_bytes, rows.device, parallel)
+            if (
+                self.gram_storage == "auto"
+                and self.solver != "cholesky"
+                and replicated > self.memory_budget_bytes
+            ):
+                implicit_bytes = rows.element_size() * (
+                    (3 if general_diag else 2) * rows.numel() + 6 * len(rows) + 4 * qgt.n_parameters
+                )
+                max_imp = parallel.max_(rows.new_tensor(implicit_bytes, dtype=torch.int64)).item()
+                if max_imp + compute_operand_bytes() <= self.memory_budget_bytes:
+                    use_implicit_dual = True
+            if not use_implicit_dual:
+                _require_workspace(replicated, self.memory_budget_bytes, rows.device, parallel)
         local_epsilon = qgt.realify_euclidean(target) if euclidean else qgt.realify(target)
+        rhs_force = parallel.sum_(rows.T @ local_epsilon)
+        if use_implicit_dual:
+            force_norm = rhs_force.norm()
+            scale = torch.where(force_norm == 0, 1, force_norm)
+            threshold = 0.9 * min(self.tolerance, 1e-6) * scale
+
+            def accepted_local(sample_residual_local):
+                def _local_mv():
+                    if len(rows):
+                        return torch.mv(rows.T, sample_residual_local)
+                    return torch.zeros_like(rhs_force)
+
+                lifted = parallel.sum_(before_collective(_local_mv))
+                return lifted.norm() <= threshold
+
+            local_coef, iterations, dual = implicit_dual_solve(
+                whitened,
+                local_epsilon,
+                shift,
+                parallel,
+                tolerance=self.tolerance,
+                max_steps=self.max_steps,
+                accept_local_residual=accepted_local,
+            )
+            if inv_sqrt is None:
+                vector = parallel.sum_(rows.T @ local_coef)
+
+                def matvec_imp(p):
+                    return qgt.matvec(p, diag_shift=shift)
+            else:
+                vector = parallel.sum_(whitened.T @ local_coef) * inv_sqrt
+
+                def matvec_imp(p):
+                    return qgt.matvec(p, diag_regularization=reg)
+
+            residual = relative_residual(matvec_imp, vector, rhs_force)
+            self._check_primal(residual)
+            return SolveResult(vector, residual, iterations, dual), rhs_force
         epsilon = parallel.gather_vector(local_epsilon, counts)
         column_shard = parallel.shard_columns(whitened, counts)
         if layout.sharded:
@@ -239,14 +314,24 @@ class MinSR:
             local = vector[offset : offset + len(rows)]
             return parallel.sum_(before_collective(torch.mv, rows.T, local))
 
-        rhs_force = parallel.sum_(rows.T @ local_epsilon)
         if self._legacy_solver:
             gram.diagonal().add_(shift)
             coefficients = before_collective(positive_definite, gram, epsilon)
             iterations, dual = 1, None
         else:
+            precond_budget = (
+                max(self.memory_budget_bytes - maximum, 0)
+                if layout.sharded
+                else max(self.memory_budget_bytes - replicated, 0)
+            )
             coefficients, iterations, dual = self._solve_gram(
-                layout, gram, epsilon, shift, lift_residual, rhs_force
+                layout,
+                gram,
+                epsilon,
+                shift,
+                lift_residual,
+                rhs_force,
+                preconditioner_budget=precond_budget,
             )
         del gram, column_shard
         local_coef = coefficients[offset : offset + len(rows)]
@@ -374,9 +459,22 @@ class MinSR:
         if self.memory_budget_bytes == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         operand_bytes = 96 * max(counts) // 2 * p + 8 * n * width
-        layout = self._layout(counts, parallel, operand_bytes + 24 * n**2, self.memory_budget_bytes)
+        layout = self._layout(
+            counts,
+            parallel,
+            operand_bytes + 24 * n**2,
+            self.memory_budget_bytes,
+            device=derivatives.x.device,
+        )
         gram_bytes = 8 * n * (max(layout.counts) + 11) if layout.sharded else 24 * n**2
         work = 96 * b * p + 8 * n * width + gram_bytes
+        if (
+            self.gram_storage == "auto"
+            and self.solver != "cholesky"
+            and work + compute_operand_bytes() > self.memory_budget_bytes
+        ):
+            # Implicit dual fallback needs only row-sharded Jacobian/design + O(P) workspace.
+            work = 96 * b * p + 64 * p
         _require_workspace(work, self.memory_budget_bytes, derivatives.x.device, parallel)
         return QGT(
             before_collective(derivatives.jacobian), estimate.weights, parallel=parallel

@@ -921,3 +921,120 @@ def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
     assert torch.equal(state.sampler_rng.get_state(), resumed.state.sampler_rng.get_state())
     for p, q in zip(state.model.parameters(), resumed.state.model.parameters(), strict=True):
         torch.testing.assert_close(p, q, atol=0, rtol=0)
+
+
+def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_device):
+    """Verify fixed-draw parallel equivalence for sharded Gram, Nystrom, PIPECGRR, and implicit dual."""
+    from nqs_torch.optimizer.solver import pipelined_conjugate_gradient
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    world = parallel.size
+    rank = parallel.rank
+
+    # Uneven sample counts including an empty rank when world >= 3
+    if world == 2:
+        counts = (13, 19)
+    else:
+        counts = tuple([0] + [11 + r for r in range(1, world)])
+    n_total = sum(counts)
+    p_dim = 18
+    off = sum(counts[:rank])
+    end = off + counts[rank]
+
+    gen = torch.Generator(device="cpu").manual_seed(909)
+    jac_full = torch.complex(
+        torch.randn((n_total, p_dim), generator=gen, dtype=torch.float64),
+        torch.randn((n_total, p_dim), generator=gen, dtype=torch.float64),
+    ).to(device)
+    w_raw = torch.rand(n_total, generator=gen, dtype=torch.float64).to(device) + 0.1
+    w_full = w_raw / w_raw.sum()
+    e_full = torch.complex(
+        torch.randn(n_total, generator=gen, dtype=torch.float64),
+        torch.randn(n_total, generator=gen, dtype=torch.float64),
+    ).to(device)
+    de_full = e_full - (w_full * e_full).sum()
+    reg_extra = (torch.rand(p_dim, generator=gen, dtype=torch.float64) + 0.05).to(device)
+
+    # Independent serial FP64 oracle
+    qgt_serial = QGT(jac_full, w_full)
+    g_serial = qgt_serial.dense()
+    ref_shift = MinSR(0.08).solve(qgt_serial, de_full)
+    ref_diag = MinSR(0.08).solve_target(
+        qgt_serial, 2 * de_full, diag_scale=0.15, diag_regularization=reg_extra
+    )
+
+    qgt_dist = QGT(jac_full[off:end], w_full[off:end], parallel=parallel)
+    for pre in ("none", "jacobi", "nystrom"):
+        res = MinSR(
+            0.08,
+            gram_storage="sharded",
+            solver="cg",
+            tolerance=1e-11,
+            max_steps=300,
+            preconditioner=pre,
+        ).solve(qgt_dist, de_full[off:end])
+        dv = res.direction - ref_shift.direction
+        g_norm = float(torch.sqrt((dv @ (g_serial @ dv)).clamp_min(0.0)).item())
+        assert g_norm < 1e-10
+        assert res.residual <= 1e-11
+        assert res.dual_residual is not None and res.dual_residual <= 1e-11
+
+    # Tight budget triggers distributed implicit_dual_solve with non-uniform positive regularizer
+    tight_budget = 8 * (3 * (2 * max(counts) * p_dim) + 12 * max(counts) + 8 * p_dim) + 4096
+    res_imp = MinSR(
+        0.08,
+        memory_budget_bytes=tight_budget,
+        gram_storage="auto",
+        solver="auto",
+        tolerance=1e-11,
+        max_steps=300,
+    ).solve_target(qgt_dist, 2 * de_full[off:end], diag_scale=0.15, diag_regularization=reg_extra)
+    dv_imp = res_imp.direction - ref_diag.direction
+    assert float(torch.sqrt((dv_imp @ (g_serial @ dv_imp)).clamp_min(0.0)).item()) < 1e-10
+    assert res_imp.residual <= 1e-11
+
+    # Distributed PIPECGRR with explicit scalar all_reduce
+    a_full = g_serial + 0.08 * torch.eye(p_dim, dtype=torch.float64, device=device)
+    rhs_full = qgt_serial.force(de_full)
+
+    def reduce_fn(vec):
+        out = vec.clone()
+        parallel.sum_(out)
+        return out / world
+
+    res_pipe = pipelined_conjugate_gradient(
+        a_full.mv, rhs_full, tolerance=1e-11, max_steps=200, reduce_scalars=reduce_fn
+    )
+    assert res_pipe.residual <= 1e-11
+    torch.testing.assert_close(res_pipe.direction, ref_shift.direction, atol=1e-10, rtol=1e-9)
+
+    # Complex-phase NNBF factored path (o=1 non-divisible phase head) on sharded CG
+    torch.manual_seed(77)
+    basis = [(Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",)))] * 5
+    space = Space(basis, sector={0: 2})
+    model = NNBF(space, hidden_sizes=(6,), complex_phase=True).to(device)
+    for param in model.parameters():
+        dist.broadcast(param.data, src=0)
+    x_all = space.index.unrank(torch.arange(10, device=device))
+    nnbf_counts = (4, 6) if world == 2 else (0, 3, 3, 4)[:world]
+    if sum(nnbf_counts) != 10:
+        nnbf_counts = tuple(parallel.partition(10)[1] for _ in range(world))
+    n_off = sum(nnbf_counts[:rank])
+    n_end = n_off + nnbf_counts[rank]
+    w_nnbf = torch.arange(1, 11, dtype=torch.float64, device=device) / 55.0
+    e_nnbf = torch.complex(
+        torch.linspace(-1.0, 1.0, 10, dtype=torch.float64, device=device),
+        torch.linspace(0.5, -0.4, 10, dtype=torch.float64, device=device),
+    )
+    mean_nnbf = (w_nnbf * e_nnbf).sum()
+    est_local = MonteCarloEstimate(
+        SampleBatch(x_all[n_off:n_end]), e_nnbf[n_off:n_end], w_nnbf[n_off:n_end], mean_nnbf
+    )
+    jac_nnbf = LogDerivatives(model, x_all, chunk_size=4).jacobian()
+    ref_nnbf = MinSR(0.1).solve(QGT(jac_nnbf, w_nnbf), e_nnbf - mean_nnbf)
+    got_nnbf, _ = MinSR(
+        0.1, gram_storage="sharded", solver="cg", tolerance=1e-11
+    )._direction_with_force(model, est_local, chunk_size=4, parallel=parallel)
+    assert got_nnbf.residual <= 1e-11
+    torch.testing.assert_close(got_nnbf.direction, ref_nnbf.direction, atol=1e-10, rtol=1e-9)

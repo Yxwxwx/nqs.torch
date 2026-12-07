@@ -410,3 +410,112 @@ def test_vmc_reuses_dense_log_derivatives_without_bypassing_custom_force(monkeyp
     assert actual.solver_residual is not None
     assert actual.solver_residual < 1e-10
     torch.testing.assert_close(after.state.model.theta, before.state.model.theta)
+
+
+def test_p3_symmetric_gram_cg_blocks_nystrom_pipecgrr_and_implicit_dual():
+    from nqs_torch._precision.failure import NumericalSolverError
+    from nqs_torch.dynamics.solvers import recommend_solver
+    from nqs_torch.optimizer._gram import symmetric_gram
+    from nqs_torch.optimizer.solver import conjugate_gradient, pipelined_conjugate_gradient
+
+    # 1. Symmetric Gram exact symmetry & FP64 oracle (also exercise tiled path)
+    gen = torch.Generator().manual_seed(301)
+    x_mat = torch.randn((32, 16), generator=gen, dtype=torch.float64)
+    g_ref = x_mat @ x_mat.T
+    g_sym = symmetric_gram(x_mat, block=7)
+    torch.testing.assert_close(g_sym, g_ref, atol=1e-13, rtol=1e-12)
+    assert torch.equal(g_sym, g_sym.T)
+
+    # 2. Block-checked CG (check_every=4) vs check_every=1, breakdown, and exact-zero hit
+    u_mat, _ = torch.linalg.qr(torch.randn((64, 64), generator=gen, dtype=torch.float64))
+    eigs_ill = torch.logspace(0.0, -4.5, 64, dtype=torch.float64)
+    a_ill = (u_mat * eigs_ill) @ u_mat.T
+    rhs = torch.randn(64, generator=gen, dtype=torch.float64)
+    x_exact = torch.linalg.solve(a_ill, rhs)
+
+    res_c1 = conjugate_gradient(a_ill.mv, rhs, tolerance=1e-10, max_steps=600, check_every=1)
+    res_c4 = conjugate_gradient(a_ill.mv, rhs, tolerance=1e-10, max_steps=600, check_every=4)
+    torch.testing.assert_close(res_c4.direction, x_exact, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(res_c4.direction, res_c1.direction, atol=1e-6, rtol=1e-6)
+    assert res_c4.residual <= 1e-10
+
+    # Exact-zero convergence inside a block (dim=2 with check_every=4)
+    a_tiny = torch.tensor([[3.0, 1.0], [1.0, 2.0]], dtype=torch.float64)
+    b_tiny = torch.tensor([1.0, -2.0], dtype=torch.float64)
+    res_tiny = conjugate_gradient(a_tiny.mv, b_tiny, tolerance=1e-12, max_steps=20, check_every=4)
+    torch.testing.assert_close(
+        res_tiny.direction, torch.linalg.solve(a_tiny, b_tiny), atol=1e-12, rtol=1e-11
+    )
+
+    # Non-PD breakdown detection
+    a_indef = torch.diag(torch.tensor([1.0, -2.0, 3.0, 4.0], dtype=torch.float64))
+    with pytest.raises(NumericalSolverError):
+        conjugate_gradient(
+            a_indef.mv, torch.ones(4, dtype=torch.float64), max_steps=16, check_every=4
+        )
+
+    # 3. PIPECGRR on ill-conditioned system (with residual replacement) and breakdown check
+    res_pipe = pipelined_conjugate_gradient(
+        a_ill.mv, rhs, tolerance=1e-10, max_steps=600, replace_every=30, check_every=4
+    )
+    assert res_pipe.residual <= 1e-10
+    torch.testing.assert_close(res_pipe.direction, x_exact, atol=1e-6, rtol=1e-6)
+    with pytest.raises(NumericalSolverError):
+        pipelined_conjugate_gradient(a_indef.mv, torch.ones(4, dtype=torch.float64), max_steps=16)
+
+    # 4. MinSR preconditioners ("none", "jacobi", "nystrom") + implicit_dual fallback
+    rng = np.random.default_rng(302)
+    jac_np = rng.normal(size=(40, 24)) + 1j * rng.normal(size=(40, 24))
+    w_np = rng.uniform(0.1, 2.0, size=40)
+    w_np /= w_np.sum()
+    e_np = rng.normal(size=40) + 1j * rng.normal(size=40)
+    de_np = e_np - np.sum(w_np * e_np)
+    d_np = jac_np - (w_np @ jac_np)[None, :]
+    g_np = ((d_np.conj().T * w_np) @ d_np).real
+    f_np = (2.0 * ((d_np.conj().T * w_np) @ de_np)).real
+    reg_extra = rng.uniform(0.01, 0.2, size=24)
+    v_ref_shift = np.linalg.solve(g_np + 0.05 * np.eye(24), f_np)
+    v_ref_diag = np.linalg.solve(g_np + np.diag(0.05 + 0.1 * np.diag(g_np) + reg_extra), f_np)
+
+    qgt = QGT(torch.from_numpy(jac_np), torch.from_numpy(w_np))
+    target = torch.from_numpy(de_np)
+    for pre in ("none", "jacobi", "nystrom"):
+        res_p = MinSR(0.05, solver="cg", tolerance=1e-11, max_steps=300, preconditioner=pre).solve(
+            qgt, target
+        )
+        assert res_p.residual <= 1e-11
+        torch.testing.assert_close(
+            res_p.direction, torch.from_numpy(v_ref_shift), atol=1e-10, rtol=1e-9
+        )
+
+    # Tight budget triggers automatic implicit dual fallback (M=80: 24*80^2=153600 > 90000, while Y fits!)
+    imp_solver = MinSR(
+        0.05,
+        memory_budget_bytes=90_000,
+        gram_storage="auto",
+        solver="auto",
+        tolerance=1e-11,
+        max_steps=300,
+    )
+    res_imp = imp_solver.solve_target(
+        qgt,
+        2 * target,
+        diag_scale=0.1,
+        diag_regularization=torch.from_numpy(reg_extra),
+    )
+    assert res_imp.residual <= 1e-11
+    torch.testing.assert_close(
+        res_imp.direction, torch.from_numpy(v_ref_diag), atol=1e-10, rtol=1e-9
+    )
+
+    # 5. Multi-GPU / factored / implicit-dual solver recommendation
+    rec_sharded = recommend_solver(
+        500_000, 16384, world_size=4, has_factors=True, memory_budget_bytes=8 << 30
+    )
+    assert rec_sharded["solver"] == "MinSR" and rec_sharded["gram_storage"] == "sharded"
+    rec_small = recommend_solver(240, 1024, world_size=1, memory_budget_bytes=1 << 30)
+    assert rec_small["solver"] == "Dense"
+    rec_mf = recommend_solver(
+        1_000_000, 65536, world_size=2, has_factors=False, memory_budget_bytes=512 << 20
+    )
+    assert rec_mf["solver"] == "MatrixFree"
