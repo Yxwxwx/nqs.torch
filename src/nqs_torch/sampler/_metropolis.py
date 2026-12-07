@@ -6,7 +6,7 @@ from operator import index
 
 import torch
 
-from nqs_torch._dispatch import use_triton_metropolis
+from nqs_torch._dispatch import use_fp64_sampler_graph, use_triton_metropolis
 from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import wavefunction_values
@@ -67,6 +67,12 @@ class MetropolisSampler:
             raise ValueError(
                 "positive chain and sweep sizes and nonnegative n_discard are required"
             )
+        self._graph_cache = None
+
+    def graph_report(self):
+        """Return bounded CUDA Graph cache statistics if initialized, else None."""
+        cache = self._graph_cache
+        return None if not cache else cache.report()
 
     def _initial(self, model, generator):
         x = self.space.random_states(self.n_chains, generator=generator)
@@ -178,13 +184,26 @@ class MetropolisSampler:
         discard = self.n_discard if sweep == 0 else 0
         fused = type(self) is MetropolisSampler and use_triton_metropolis(x)
         result = None
-        if fused and self.sampling_power == 2 and (sweep or discard >= 256):
+        if fused and self.sampling_power == 2:
             identity = precision_identity()
             if sweep and identity is not None and not identity[2]:
                 from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
 
                 result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
-            elif discard and identity is None:
+            elif identity is None and use_fp64_sampler_graph(x.device):
+                cache = self._graph_cache
+                if cache is not False:
+                    from nqs_torch._kernels.native.cuda.sampler_graph import (
+                        SamplerGraphCache,
+                        replay_fp64_trajectory,
+                    )
+
+                    if cache is None:
+                        cache = self._graph_cache = SamplerGraphCache()
+                    result = replay_fp64_trajectory(
+                        cache, self, model, x, logs, n_samples, steps, discard, generator
+                    )
+            elif discard >= 256 and identity is None:
                 from nqs_torch._kernels.native.cuda.sampler_graph import replay_burn_in
 
                 result = replay_burn_in(self, model, x, logs, n_samples, steps, discard, generator)
@@ -214,7 +233,9 @@ class MetropolisSampler:
         if logs is None:
             logs = wavefunction_values(model, x)
         logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
-        states, log_values = [], []
+        n_chains, sites = x.shape
+        out_states = x.new_empty((steps, n_chains, sites))
+        out_logs = logs.new_empty((steps, n_chains))
         advance = counters = None
         if fused:
             from nqs_torch._kernels.triton.sampler.metropolis import advance
@@ -235,7 +256,7 @@ class MetropolisSampler:
                 else:
                     candidate, trial, legal, correction = self._proposal(model, x, logs, generator)
                     u = torch.rand(
-                        len(x), device=x.device, dtype=torch.float64, generator=generator
+                        n_chains, device=x.device, dtype=torch.float64, generator=generator
                     )
                     next_x, logs = advance(
                         x,
@@ -251,11 +272,18 @@ class MetropolisSampler:
                     )
                 x = next_x
             if i >= discard:
-                states.append(x)
-                log_values.append(logs)
-        logs = torch.cat(log_values)[:n_samples]
-        invalid |= (logs.real == -torch.inf).any()
-        return torch.cat(states)[:n_samples], logs, x, count, invalid, counters
+                out_states[i - discard].copy_(x)
+                out_logs[i - discard].copy_(logs)
+        flat_logs = out_logs.reshape(steps * n_chains)[:n_samples]
+        invalid |= (flat_logs.real == -torch.inf).any()
+        return (
+            out_states.reshape(steps * n_chains, sites)[:n_samples],
+            flat_logs,
+            x,
+            count,
+            invalid,
+            counters,
+        )
 
 
 def _valid_log(logs):

@@ -153,6 +153,16 @@ def use_trajectory_graph(device):
     return nvidia_arch(device) == (8, 9) and "2.14" <= torch.__version__ < "2.15"
 
 
+def use_fp64_sampler_graph(device):
+    """Capture FP64 short-block Metropolis replays with explicit generator registration."""
+    return (
+        nvidia_arch(device) == (8, 9)
+        and "2.12" <= torch.__version__ < "2.15"
+        and has_triton()
+        and hasattr(torch.cuda.CUDAGraph, "register_generator_state")
+    )
+
+
 def use_modern_inference_graph(device):
     """Capture qualified wavefunction evaluation on SM80 and SM89."""
     return nvidia_arch(device) in {(8, 0), (8, 9)} and "2.14" <= torch.__version__ < "2.15"

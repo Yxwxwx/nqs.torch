@@ -157,3 +157,115 @@ def test_native_precision_neighbor_graph_replays_live_parameters_on_caller_strea
             assert replay_neighbors(model, x, 256, workspace=workspace) is None
         assert workspace.capture is None and workspace.charged_bytes == 0
     caller.wait_stream(stream)
+
+
+@pytest.mark.gpu
+def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
+    from nqs_torch._precision.failure import NumericalValueError
+    from nqs_torch.memory import MemoryPolicy
+    from nqs_torch.sampler.rules import ExchangeRule
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not sampler_graph.use_fp64_sampler_graph(device):
+        pytest.skip("FP64 short-block sampler graphs require Ada + PyTorch 2.12+ with Triton")
+
+    torch.manual_seed(42)
+    empty, occupied = (Q(n, groups=("U1Fermi",)) for n in (0, 1))
+    space = Space([(empty, occupied)] * 16, sector={0: 4})
+    base_model = NNBF(
+        space, hidden_sizes=(32,), n_determinants=1, complex_phase=True, device=device
+    )
+
+    # 1. Exact parity on full block (sweep=12), remainder block (sweep=20), and in-place updates
+    for n_chains, sweep_size, n_discard, n_samples in ((32, 12, 8, 128), (64, 20, 6, 300)):
+        model = deepcopy(base_model)
+        s_graph = MetropolisSampler(
+            space,
+            rule=ExchangeRule(),
+            n_chains=n_chains,
+            sweep_size=sweep_size,
+            n_discard=n_discard,
+        )
+        s_eager = MetropolisSampler(
+            space,
+            rule=ExchangeRule(),
+            n_chains=n_chains,
+            sweep_size=sweep_size,
+            n_discard=n_discard,
+        )
+        s_eager._graph_cache = False
+        g1 = torch.Generator(device=device).manual_seed(314)
+        g2 = torch.Generator(device=device).manual_seed(314)
+        b1, st1 = s_graph.sample(model, n_samples=n_samples, generator=g1)
+        b2, st2 = s_eager.sample(model, n_samples=n_samples, generator=g2)
+        assert torch.equal(b1.configurations, b2.configurations)
+        torch.testing.assert_close(b1.log_psi, b2.log_psi, rtol=0, atol=0)
+        assert st1.accepted == st2.accepted and torch.equal(g1.get_state(), g2.get_state())
+
+        held_x = b1.configurations.clone()
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(0.01)
+        b1_next, st1_next = s_graph.sample(model, n_samples=n_samples, generator=g1, state=st1)
+        b2_next, st2_next = s_eager.sample(model, n_samples=n_samples, generator=g2, state=st2)
+        assert torch.equal(b1_next.configurations, b2_next.configurations)
+        torch.testing.assert_close(b1_next.log_psi, b2_next.log_psi, rtol=0, atol=0)
+        assert st1_next.accepted == st2_next.accepted
+        assert torch.equal(b1.configurations, held_x)
+        rep = s_graph.graph_report()
+        assert rep is not None and rep["captures"] == 1 and rep["hits"] == 1
+
+    # 2. Three interleaved RNG streams (production, measurement, shadow) without eviction
+    model = deepcopy(base_model)
+    sampler = MetropolisSampler(space, rule=ExchangeRule(), n_chains=64, sweep_size=12, n_discard=4)
+    state = MCState(
+        model, sampler, n_samples=256, seed=11, device=device, memory=MemoryPolicy("auto")
+    )
+    gens = [
+        state.sampler_rng,
+        torch.Generator(device=device).manual_seed(22),
+        torch.Generator(device=device).manual_seed(33),
+    ]
+    states = [None, None, None]
+    for _ in range(2):
+        for idx, gen in enumerate(gens):
+            _, states[idx] = state._sample_stream(
+                generator=gen, state=states[idx], update_diagnostics=False
+            )
+    mem_rep = state.memory_report()
+    assert mem_rep is not None and mem_rep["sampler_graph"] is not None
+    sg = mem_rep["sampler_graph"]
+    assert sg["captures"] == 3 and sg["hits"] == 3 and sg["evictions"] == 0
+
+    # 3. RNG rollback reproduces exact trajectory on replay
+    snap_rng = gens[0].get_state().clone()
+    snap_st = deepcopy(states[0])
+    ba, _ = state._sample_stream(generator=gens[0], state=snap_st, update_diagnostics=False)
+    gens[0].set_state(snap_rng)
+    bb, _ = state._sample_stream(generator=gens[0], state=snap_st, update_diagnostics=False)
+    assert torch.equal(ba.configurations, bb.configurations)
+
+    # 4. Forward hooks invalidate graph; NaN fails cleanly; tight MemoryPolicy disables cache
+    hook_hits = [0]
+    with model.register_forward_hook(lambda _m, _i, _o: hook_hits.__setitem__(0, hook_hits[0] + 1)):
+        state.sample()
+    assert hook_hits[0] > 0
+
+    with torch.no_grad():
+        assert model.phase is not None
+        model.phase.weight.fill_(float("nan"))
+    with pytest.raises(NumericalValueError):
+        state.sample()
+
+    tight_model = deepcopy(base_model)
+    tight_sampler = MetropolisSampler(space, rule=ExchangeRule(), n_chains=64, sweep_size=12)
+    tight_state = MCState(
+        tight_model,
+        tight_sampler,
+        n_samples=128,
+        seed=5,
+        device=device,
+        memory=MemoryPolicy(budget_bytes=4 << 20),
+    )
+    tight_state.sample()
+    assert tight_state._sampler_graph is None and tight_sampler.graph_report() is None

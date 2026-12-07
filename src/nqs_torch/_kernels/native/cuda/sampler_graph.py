@@ -1,12 +1,15 @@
 """Capture bounded, rank-local Metropolis trajectories on qualified CUDA devices."""
 
+from collections import OrderedDict
 from contextlib import nullcontext
+from dataclasses import dataclass, field
 
 import torch
 
 from nqs_torch._dispatch import (
     graph_kernels,
     modern_fp64_lu_shape,
+    use_fp64_sampler_graph,
     use_modern_inference_graph,
     use_trajectory_graph,
 )
@@ -25,8 +28,11 @@ from nqs_torch.sampler.rules import (
 
 from ._graph import model_graph_key
 
+_FP64_MAX_BLOCK_PROPOSALS = 12
+_FP64_FALLBACK_BLOCK_PROPOSALS = 8
 
-def _capture(draw, device, generator, operands=nullcontext):
+
+def _capture(draw, device, generator, operands=nullcontext, *, register_generator=False, pool=None):
     """Warm and capture a device operation without advancing the caller's RNG."""
     current = torch.cuda.current_stream(device)
     side = torch.cuda.Stream(device=device)
@@ -37,16 +43,109 @@ def _capture(draw, device, generator, operands=nullcontext):
         with graph_kernels(), operands(), torch.cuda.stream(side):
             draw()
         current.wait_stream(side)
+        if register_generator:
+            graph.register_generator_state(generator)
         with (
             torch.cuda.device(device),
             graph_kernels(),
             operands(),
-            torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"),
+            torch.cuda.graph(graph, pool=pool, stream=side, capture_error_mode="thread_local"),
         ):
             output = draw()
     finally:
         generator.set_state(rng)
     return graph, output
+
+
+@dataclass
+class _FP64BlockEntry:
+    key: tuple
+    generator: torch.Generator
+    static_x: torch.Tensor
+    static_logs: torch.Tensor
+    static_counters: torch.Tensor
+    graph: torch.cuda.CUDAGraph
+    estimated_bytes: int
+
+
+@dataclass
+class SamplerGraphCache:
+    """Bounded LRU cache for FP64 short-block Metropolis CUDA Graphs across RNG streams."""
+
+    budget: int = 64 << 20
+    max_entries: int = 4
+    entries: OrderedDict = field(default_factory=OrderedDict)
+    _pools: dict = field(default_factory=dict)
+    charged_bytes: int = 0
+    reserved_growth: int = 0
+    captures: int = 0
+    replays: int = 0
+    hits: int = 0
+    misses: int = 0
+    evictions: int = 0
+    invalidations: dict[str, int] = field(default_factory=dict)
+    last_decision: dict | None = None
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self._pools.clear()
+        self.charged_bytes = 0
+        self.reserved_growth = 0
+
+    def set_budget(self, budget: int) -> None:
+        self.budget = int(budget)
+        while self.entries and self.charged_bytes > self.budget:
+            _, evicted = self.entries.popitem(last=False)
+            self.charged_bytes = max(0, self.charged_bytes - evicted.estimated_bytes)
+            self.evictions += 1
+
+    def _note_decline(self, reason: str, **extra) -> None:
+        self.invalidations[reason] = self.invalidations.get(reason, 0) + 1
+        self.last_decision = {"path": "eager", "reason": reason, **extra}
+
+    def _evict_for(self, needed_bytes: int) -> bool:
+        if needed_bytes > self.budget or self.max_entries < 1:
+            return False
+        while self.entries and (
+            len(self.entries) >= self.max_entries or self.charged_bytes + needed_bytes > self.budget
+        ):
+            _, evicted = self.entries.popitem(last=False)
+            self.charged_bytes = max(0, self.charged_bytes - evicted.estimated_bytes)
+            self.evictions += 1
+        return self.charged_bytes + needed_bytes <= self.budget
+
+    def _pool_for(self, stream):
+        pool = self._pools.get(stream)
+        if pool is None:
+            pool = torch.cuda.graph_pool_handle()
+            self._pools[stream] = pool
+        return pool
+
+    def report(self) -> dict:
+        return {
+            "planned_bytes": self.budget,
+            "charged_bytes": self.charged_bytes,
+            "reserved_growth_bytes": self.reserved_growth,
+            "entries": len(self.entries),
+            "max_entries": self.max_entries,
+            "captures": self.captures,
+            "replays": self.replays,
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+            "invalidations": dict(self.invalidations),
+            "last_decision": self.last_decision,
+        }
+
+
+def sampler_graph_workspace(current, device, budget):
+    """Allocate or resize a bounded FP64 Metropolis graph cache for MCState MemoryPolicy."""
+    if budget < (8 << 20) or not use_fp64_sampler_graph(device):
+        return None
+    if current is None:
+        return SamplerGraphCache(budget=budget, max_entries=4)
+    current.set_budget(budget)
+    return current
 
 
 def _rule_key(rule, space):
@@ -63,15 +162,233 @@ def _rule_key(rule, space):
     return None
 
 
-def _sampler_graph_eligible(sampler, x):
+def _sampler_graph_eligible(sampler, x, *, min_chains=64):
     return (
-        64 <= len(x) <= 256
+        min_chains <= len(x) <= 256
         and x.is_contiguous()
         and type(sampler.space) is Space
+        and not torch.is_grad_enabled()
         and not torch.is_autocast_enabled()
         and not torch.is_inference_mode_enabled()
         and not torch.compiler.is_compiling()
     )
+
+
+def _fp64_block_size(sweep_size: int) -> int:
+    if sweep_size <= _FP64_MAX_BLOCK_PROPOSALS:
+        return sweep_size
+    return _FP64_FALLBACK_BLOCK_PROPOSALS
+
+
+def _estimate_fp64_block_bytes(model, x: torch.Tensor, logs: torch.Tensor, block: int) -> int:
+    static_bytes = x.numel() * x.element_size() + logs.numel() * logs.element_size() + 16
+    width = sum(layer.out_features for layer in model.modules() if type(layer) is torch.nn.Linear)
+    workspace_bytes = max(4 << 20, len(x) * (block + 1) * max(width, 64) * 8)
+    return static_bytes + workspace_bytes
+
+
+def replay_fp64_trajectory(
+    cache: SamplerGraphCache,
+    sampler,
+    model,
+    x: torch.Tensor,
+    logs: torch.Tensor | None,
+    n_samples: int,
+    steps: int,
+    discard: int,
+    generator: torch.Generator,
+):
+    """Run FP64 Metropolis trajectories via bounded short-block CUDA Graph replay.
+
+    Supports multiple concurrent RNG streams (e.g. production, endpoint measurement,
+    shadow validation) without mutual cache eviction, preserves exact RNG and
+    failure-coordination semantics, and preallocates output buffers.
+    """
+    if not use_fp64_sampler_graph(x.device):
+        cache._note_decline("unsupported_device_or_runtime")
+        return None
+    if not _sampler_graph_eligible(sampler, x, min_chains=32):
+        cache._note_decline("ineligible_sampler_or_batch", n_chains=len(x))
+        return None
+    if uses_precision(model):
+        cache._note_decline("mixed_precision_active")
+        return None
+    rule = _rule_key(sampler.rule, sampler.space)
+    if rule is None:
+        cache._note_decline("unsupported_rule", rule=type(sampler.rule).__name__)
+        return None
+    block = _fp64_block_size(sampler.sweep_size)
+    model_key = model_graph_key(None, model, x, block)
+    if model_key is None:
+        cache._note_decline("ineligible_model", model=type(model).__name__)
+        return None
+
+    if logs is None:
+        logs = wavefunction_values(model, x)
+    logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
+
+    current = torch.cuda.current_stream(x.device)
+    space = sampler.space
+    stream_key = (
+        generator,
+        current,
+        tuple(x.shape),
+        logs.dtype,
+        block,
+        sampler.sampling_power,
+        id(space),
+        space.dims,
+        space.target,
+        space.operations,
+        rule,
+        model_key,
+    )
+
+    entry = cache.entries.get(stream_key)
+
+    from nqs_torch._kernels.triton.sampler.metropolis import advance
+
+    if entry is None:
+        cache.misses += 1
+        est_bytes = _estimate_fp64_block_bytes(model, x, logs, block)
+        if not cache._evict_for(est_bytes):
+            cache._note_decline(
+                "budget_exceeded", required_bytes=est_bytes, budget_bytes=cache.budget
+            )
+            return None
+        static_x = x.clone()
+        static_logs = logs.clone()
+        static_counters = x.new_zeros(2)
+        static_count, static_invalid = static_counters.unbind()
+        power = sampler.sampling_power
+
+        def run_block():
+            cur_x, cur_logs = static_x, static_logs
+            for _ in range(block):
+                candidate, trial, legal, correction = sampler._proposal(
+                    model, cur_x, cur_logs, generator
+                )
+                u = torch.rand(
+                    len(cur_x), device=cur_x.device, dtype=torch.float64, generator=generator
+                )
+                cur_x, cur_logs = advance(
+                    cur_x,
+                    candidate,
+                    cur_logs,
+                    trial,
+                    legal,
+                    correction,
+                    u,
+                    power,
+                    static_invalid,
+                    static_count,
+                )
+            static_x.copy_(cur_x)
+            static_logs.copy_(cur_logs)
+            return None
+
+        before_reserved = torch.cuda.memory_reserved(x.device)
+        pool = cache._pool_for(current)
+        try:
+            graph, _ = _capture(
+                run_block,
+                x.device,
+                generator,
+                register_generator=True,
+                pool=pool,
+            )
+        except RuntimeError as exc:
+            cache._note_decline("capture_failed", error=str(exc))
+            return None
+        after_reserved = torch.cuda.memory_reserved(x.device)
+        cache.reserved_growth += max(0, after_reserved - before_reserved)
+        entry = _FP64BlockEntry(
+            key=stream_key,
+            generator=generator,
+            static_x=static_x,
+            static_logs=static_logs,
+            static_counters=static_counters,
+            graph=graph,
+            estimated_bytes=est_bytes,
+        )
+        cache.entries[stream_key] = entry
+        cache.charged_bytes += est_bytes
+        cache.captures += 1
+    else:
+        cache.hits += 1
+        cache.entries.move_to_end(stream_key)
+
+    static_x = entry.static_x
+    static_logs = entry.static_logs
+    static_counters = entry.static_counters
+    static_count, static_invalid = static_counters.unbind()
+    graph = entry.graph
+
+    static_x.copy_(x)
+    static_logs.copy_(logs)
+    static_counters.zero_()
+    valid = torch.isfinite(logs.real) | (logs.real == -torch.inf)
+    if logs.is_complex():
+        valid = valid & torch.isfinite(logs.imag)
+    static_invalid.copy_(~valid.all())
+
+    n_chains, sites = x.shape
+    out_states = x.new_empty((steps, n_chains, sites))
+    out_logs = logs.new_empty((steps, n_chains))
+
+    blocks_per_sweep, rem_per_sweep = divmod(sampler.sweep_size, block)
+    power = sampler.sampling_power
+    total_replays = 0
+
+    for i in range(discard + steps):
+        if i == discard and discard > 0:
+            # Keep accumulated burn-in invalid flag; count only post-discard acceptances.
+            static_count.zero_()
+        for _ in range(blocks_per_sweep):
+            graph.replay()
+            total_replays += 1
+        if rem_per_sweep:
+            cur_x, cur_logs = static_x, static_logs
+            rem_count = static_count if i >= discard else None
+            for _ in range(rem_per_sweep):
+                candidate, trial, legal, correction = sampler._proposal(
+                    model, cur_x, cur_logs, generator
+                )
+                u = torch.rand(n_chains, device=x.device, dtype=torch.float64, generator=generator)
+                cur_x, cur_logs = advance(
+                    cur_x,
+                    candidate,
+                    cur_logs,
+                    trial,
+                    legal,
+                    correction,
+                    u,
+                    power,
+                    static_invalid,
+                    rem_count,
+                )
+            static_x.copy_(cur_x)
+            static_logs.copy_(cur_logs)
+        if i >= discard:
+            out_states[i - discard].copy_(static_x)
+            out_logs[i - discard].copy_(static_logs)
+
+    cache.replays += total_replays
+    cache.last_decision = {
+        "path": "fp64_short_block_graph",
+        "block_proposals": block,
+        "blocks_per_sweep": blocks_per_sweep,
+        "remainder_proposals": rem_per_sweep,
+        "replays_this_call": total_replays,
+    }
+
+    flat_states = out_states.reshape(steps * n_chains, sites)[:n_samples]
+    flat_logs = out_logs.reshape(steps * n_chains)[:n_samples]
+    static_invalid |= (flat_logs.real == -torch.inf).any()
+    # Publish independent outputs so subsequent replays never overwrite live state/counters.
+    counters_out = static_counters.clone()
+    count_out, invalid_out = counters_out.unbind()
+    return flat_states, flat_logs, static_x.clone(), count_out, invalid_out, counters_out
 
 
 def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator):

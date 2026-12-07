@@ -37,7 +37,7 @@ from nqs_torch.memory import (
     _storage_bytes,
     _ValueTuning,
 )
-from nqs_torch.sampler import AutoregressiveSampler, SampleBatch
+from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch
 from nqs_torch.wavefunction import _sampling_signature
 
 
@@ -130,6 +130,7 @@ class MCState:
         self._memory_plan: dict[str, Any] | None = None
         self._memory_h_id = None
         self._neighbor_graph = None
+        self._sampler_graph = None
         self._value_tuning = None
         device = model_device(model) if device is None else torch.device(device)
         self.seed = index(seed)
@@ -155,6 +156,7 @@ class MCState:
                 "planned_bytes": self._neighbor_graph.charged_bytes,
                 "reserved_growth_bytes": self._neighbor_graph.reserved_growth,
             },
+            sampler_graph=None if self._sampler_graph is None else self._sampler_graph.report(),
             calibration=None
             if self._value_tuning is None
             else {
@@ -198,6 +200,16 @@ class MCState:
         self._neighbor_graph = graph
         graph_bytes = graph.budget if graph is not None else 0
         workspace -= graph_bytes
+        sampler_graph = None
+        if is_nvidia(device) and not precision_bytes and type(self.sampler) is MetropolisSampler:
+            from nqs_torch._kernels.native.cuda.sampler_graph import sampler_graph_workspace
+
+            sampler_graph = sampler_graph_workspace(
+                self._sampler_graph, device, min(64 << 20, workspace // 8)
+            )
+        self._sampler_graph = sampler_graph
+        sampler_graph_bytes = sampler_graph.budget if sampler_graph is not None else 0
+        workspace -= sampler_graph_bytes
         cap = _resource_limit(
             self.requested_chunk_size, 4096, name="chunk_size", memory=self.memory
         )
@@ -217,9 +229,14 @@ class MCState:
             sample_bytes=sample_bytes,
             optimizer_bytes=optimizer_bytes,
             optimizer_workspace_unknown=unknown,
-            estimator_budget_bytes=limit - (persistent - resident) - sample_bytes - graph_bytes,
+            estimator_budget_bytes=limit
+            - (persistent - resident)
+            - sample_bytes
+            - graph_bytes
+            - sampler_graph_bytes,
             derivative_budget_bytes=workspace,
             graph_budget_bytes=graph_bytes,
+            sampler_graph_budget_bytes=sampler_graph_bytes,
         )
 
     def _estimator_with_memory(self, estimator, center_index):
@@ -265,6 +282,10 @@ class MCState:
             # its preflight reserve once the value phase completes.
             live = max(graph.charged_bytes, graph.reserved_growth)
             budget += self._memory_plan["graph_budget_bytes"] - live
+        s_graph = self._sampler_graph
+        if s_graph is not None:
+            live_s = max(s_graph.charged_bytes, s_graph.reserved_growth)
+            budget += self._memory_plan["sampler_graph_budget_bytes"] - live_s
         name = (
             "linearization_budget_bytes" if solver_type is MatrixFreeSR else "memory_budget_bytes"
         )
@@ -278,7 +299,16 @@ class MCState:
 
     def _sampler_with_memory(self):
         sampler = self.sampler
-        if self.memory is None or type(sampler) is not AutoregressiveSampler:
+        if self.memory is None:
+            return sampler
+        if (
+            type(sampler) is MetropolisSampler
+            and getattr(sampler.sample, "__func__", None) is MetropolisSampler.sample
+        ):
+            resolved = copy(sampler)
+            resolved._graph_cache = False if self._sampler_graph is None else self._sampler_graph
+            return resolved
+        if type(sampler) is not AutoregressiveSampler:
             return sampler
         if getattr(sampler.sample, "__func__", None) is not AutoregressiveSampler.sample:
             return sampler
@@ -441,7 +471,7 @@ class MCState:
             n_samples=n_local,
             generator=generator,
         )
-        if update_diagnostics and sampler is not self.sampler:
+        if update_diagnostics and sampler is not self.sampler and hasattr(sampler, "diagnostics"):
             self.sampler.diagnostics = sampler.diagnostics
         return samples, new_state
 
