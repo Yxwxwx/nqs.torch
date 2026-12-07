@@ -17,7 +17,7 @@ from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors
 
-from ._gram import GramLayout
+from ._gram import GramLayout, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
 from .solver import SolveResult, conjugate_gradient, positive_definite, relative_residual
@@ -221,11 +221,12 @@ class MinSR:
         column_shard = parallel.shard_columns(whitened, counts)
         if layout.sharded:
             gram = before_collective(rows.new_zeros, layout.shape)
-            for owner, offset, first, stop in layout.tiles(tile):
-                update = before_collective(torch.mm, column_shard[first:stop], column_shard.T)
-                layout.add(gram, update, owner, offset)
+            available_gram = max(self.memory_budget_bytes - maximum, 8 * global_rows * max(tile, 1))
+            sharded_dense_gram(
+                gram, layout, column_shard, max(tile, 1), available_bytes=available_gram
+            )
         else:
-            gram = parallel.sum_(before_collective(torch.mm, column_shard, column_shard.T))
+            gram = parallel.sum_(before_collective(symmetric_gram, column_shard))
         offset = sum(counts[: parallel.rank])
 
         def lift_residual(vector):

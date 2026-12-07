@@ -1,9 +1,11 @@
 """Sample-space MinSR from row-wise factored log derivatives."""
 
+from itertools import accumulate
+
 import torch
 import torch.distributed as dist
 
-from nqs_torch._dispatch import use_root_gram, use_sharded_ntk
+from nqs_torch._dispatch import use_gram_overlap, use_root_gram, use_sharded_ntk
 from nqs_torch._precision.failure import (
     NumericalSolverError,
     before_collective,
@@ -12,18 +14,18 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
-from ._gram import GramLayout, _GramOverlap
+from ._gram import GramLayout, _GramOverlap, select_gram_tile
 from ._qgt import diagonal_shift
 from .solver import SolveResult, positive_definite, relative_residual
 
 
 def _factor_bundle_limit(device):
-    # Keep the reference dispatch until the complete step is qualified on this device.
-    return 1
+    # Bundle all eligible NNBF factors into one Gram reduction wave within memory budget.
+    return 8
 
 
 def _factor_overlap_enabled(device):
-    return False
+    return use_gram_overlap(device)
 
 
 def _exchange_factor(factor, counts, derivative_counts, parallel):
@@ -60,6 +62,87 @@ def _accumulate_factor_tile(update, product, activation, factors, first, last, c
         if i:
             update.add_(target)
     return update
+
+
+def _bundled_gram_scatter(
+    gram,
+    layout,
+    factors,
+    packed,
+    counts,
+    derivative_counts,
+    size,
+    tile,
+    components,
+    scatter_tile,
+):
+    """Assemble sharded factored Gram via double-buffered async reduce_scatter_tensor."""
+    n = sum(counts)
+    world = layout.parallel.size
+    max_local = max(layout.counts)
+    starts = tuple(accumulate(layout.counts, initial=0))
+    local_n = layout.counts[layout.parallel.rank]
+
+    def workspace_scatter():
+        sends = tuple(
+            gram.new_empty((world, scatter_tile * components, n * components)) for _ in range(2)
+        )
+        recvs = tuple(gram.new_empty((scatter_tile * components, n * components)) for _ in range(2))
+        product = gram.new_empty((scatter_tile * components, n * components))
+        activation = gram.new_empty((scatter_tile, n))
+        pipeline = _GramOverlap(gram, layout.parallel)
+        return sends, recvs, product, activation, pipeline
+
+    sends, recvs, product, activation, pipeline = before_collective(workspace_scatter)
+    sequence = 0
+    try:
+        for start in range(0, len(factors), size):
+            batch = factors[start : start + size]
+            if packed is None:
+                bundle = [
+                    _exchange_factor(factor, counts, derivative_counts, layout.parallel)
+                    for factor in batch
+                ]
+            else:
+                bundle = [(*next(packed), bias) for _, _, bias in batch]
+            for offset in range(0, max_local, scatter_tile):
+                chunk = min(scatter_tile, max_local - offset)
+                slot = sequence % 2
+                send_buf = sends[slot][:, : chunk * components, :]
+                recv_buf = recvs[slot][: chunk * components, :]
+
+                def produce_wave(bundle=bundle, off=offset, ch=chunk, out=send_buf, s=slot):
+                    pipeline.acquire(s)
+                    for owner in range(world):
+                        own_cnt = layout.counts[owner]
+                        valid = max(0, min(ch, own_cnt - off))
+                        if valid > 0:
+                            first = starts[owner] + off
+                            _accumulate_factor_tile(
+                                out[owner, : valid * components],
+                                product,
+                                activation,
+                                bundle,
+                                first,
+                                first + valid,
+                                components,
+                            )
+                        if valid < ch:
+                            out[owner, valid * components : ch * components].zero_()
+                    return out
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    payload = before_collective(produce_wave)
+                del produce_wave
+                owned = max(0, min(chunk, local_n - offset))
+                pipeline.submit_scatter(
+                    slot, gram, payload, recv_buf, offset * components, owned * components
+                )
+                sequence += 1
+            before_collective(pipeline.raise_pending)
+            del bundle
+    finally:
+        pipeline.drain()
 
 
 def _bundled_gram(
@@ -178,17 +261,65 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
 def _packed_factor_views(factors, local_rows, counts, derivative_counts, parallel):
     """Gather weights, energy and activations together, then shard cotangent columns."""
     size = parallel.size
+    rank = parallel.rank
     widths = (local_rows.shape[1], *(a.shape[1] for a, _, _ in factors))
-    shards = tuple(d.shape[1] // size for _, d, _ in factors)
     total = sum(widths)
-    activations = torch.cat((local_rows, *(a for a, _, _ in factors)), dim=1)
-    across = parallel.gather_vector(activations.flatten(), tuple(n * total for n in counts))
-    sample_data, *across = across.view(sum(counts), total).split(widths, dim=1)
-    by_rank = torch.cat(
-        [d.reshape(len(d), size, width) for (_, d, _), width in zip(factors, shards, strict=True)],
-        dim=2,
-    )
-    columns = parallel.shard_columns(by_rank.flatten(1), derivative_counts).split(shards, dim=1)
+    with torch.profiler.record_function("vmc::factor_exchange"):
+        activations = torch.cat((local_rows, *(a for a, _, _ in factors)), dim=1)
+        across = parallel.gather_vector(activations.flatten(), tuple(n * total for n in counts))
+        sample_data, *across = across.view(sum(counts), total).split(widths, dim=1)
+        if all(d.shape[1] % size == 0 for _, d, _ in factors):
+            shards = tuple(d.shape[1] // size for _, d, _ in factors)
+            by_rank = torch.cat(
+                [
+                    d.reshape(len(d), size, width)
+                    for (_, d, _), width in zip(factors, shards, strict=True)
+                ],
+                dim=2,
+            )
+            columns = parallel.shard_columns(by_rank.flatten(1), derivative_counts).split(
+                shards, dim=1
+            )
+        else:
+            # General factor widths (including o=1 complex phase heads): pack per-destination
+            # column shards into one contiguous all_to_all_single exchange.
+            per_factor_widths = [
+                tuple(d.shape[1] // size + (r < d.shape[1] % size) for r in range(size))
+                for _, d, _ in factors
+            ]
+            dest_widths = [sum(fw[r] for fw in per_factor_widths) for r in range(size)]
+            local_d_rows = len(factors[0][1])
+            total_o = sum(dest_widths)
+            send = factors[0][1].new_empty(local_d_rows * total_o, dtype=torch.float64)
+            col_starts = [0] * len(factors)
+            buf_off = 0
+            for r in range(size):
+                w_r = dest_widths[r]
+                span = local_d_rows * w_r
+                if span:
+                    dest_view = send[buf_off : buf_off + span].view(local_d_rows, w_r)
+                    inner_off = 0
+                    for fi, (_, d, _) in enumerate(factors):
+                        fw = per_factor_widths[fi][r]
+                        if fw:
+                            c0 = col_starts[fi]
+                            dest_view[:, inner_off : inner_off + fw].copy_(d[:, c0 : c0 + fw])
+                            col_starts[fi] = c0 + fw
+                            inner_off += fw
+                buf_off += span
+            my_width = dest_widths[rank]
+            total_d_rows = sum(derivative_counts)
+            receive = send.new_empty(total_d_rows * my_width)
+            with torch.profiler.record_function("vmc::communication"):
+                dist.all_to_all_single(
+                    receive,
+                    send,
+                    output_split_sizes=[count * my_width for count in derivative_counts],
+                    input_split_sizes=[local_d_rows * w for w in dest_widths],
+                    group=parallel.group,
+                )
+            my_shards = tuple(fw[rank] for fw in per_factor_widths)
+            columns = receive.view(total_d_rows, my_width).split(my_shards, dim=1)
     return sample_data, zip(across, columns, strict=True)
 
 
@@ -311,7 +442,6 @@ def factored_minsr(
             parallel.size > 1
             and parameter_layout is not None
             and sum(i for i, _, _ in widths) > 0
-            and all(o % parallel.size == 0 for _, o, _ in widths)
             and len(widths) > 1
             and use_sharded_ntk(x.device)
             and dist.get_backend(parallel.group) == "nccl"
@@ -340,6 +470,7 @@ def factored_minsr(
             ).view(n, local_rows.shape[1])
         bundle_size = 1
         overlap = False
+        scatter_budget = 0
         if gram_layout.sharded and (limit := _factor_bundle_limit(x.device)) > 1:
             item = torch.float64.itemsize
             # Baseline already budgets one factor and two tile products. Fusing adds
@@ -362,19 +493,60 @@ def factored_minsr(
                     and dist.get_backend(parallel.group) == "nccl"
                     and free - resident >= item * tile * n * components**2
                 )
+                if overlap:
+                    scatter_budget = free - resident + item * tile * n * (1 + 2 * components**2)
         if bundle_size > 1:
-            _bundled_gram(
-                gram,
-                gram_layout,
-                factors,
-                packed,
-                counts,
-                derivative_counts,
-                bundle_size,
-                tile,
-                components,
-                overlap=overlap,
-            )
+            scatter_tile = 0
+            if (
+                overlap
+                and parallel.size >= 2
+                and n >= 256
+                and type(gram_layout).tiles is GramLayout.tiles
+                and scatter_budget > 0
+            ):
+                cand = select_gram_tile(
+                    max(gram_layout.counts),
+                    n,
+                    parallel.size,
+                    components,
+                    scatter_budget,
+                    use_scatter=True,
+                    max_tile=tile,
+                )
+                needed = (
+                    torch.float64.itemsize
+                    * cand
+                    * n
+                    * ((2 * (parallel.size + 1) + 1) * (components**2) + 1)
+                )
+                if cand >= 64 and needed <= scatter_budget:
+                    scatter_tile = cand
+            if scatter_tile > 0:
+                _bundled_gram_scatter(
+                    gram,
+                    gram_layout,
+                    factors,
+                    packed,
+                    counts,
+                    derivative_counts,
+                    bundle_size,
+                    tile,
+                    components,
+                    scatter_tile,
+                )
+            else:
+                _bundled_gram(
+                    gram,
+                    gram_layout,
+                    factors,
+                    packed,
+                    counts,
+                    derivative_counts,
+                    bundle_size,
+                    tile,
+                    components,
+                    overlap=overlap,
+                )
         for activations, delta, bias_count in factors if bundle_size == 1 else ():
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.

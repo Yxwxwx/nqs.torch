@@ -312,8 +312,13 @@ def use_slater_differentials(device):
 
 
 def use_sharded_ntk(device):
-    """Use the Volta-tuned NCCL packing for parameter-blockized kernel products."""
-    return is_volta(device)
+    """Use packed NCCL exchanges for parameter-blockized kernel products."""
+    return nvidia_arch(device) in {(7, 0), (8, 9)}
+
+
+def use_gram_overlap(device):
+    """Enable double-buffered async Gram tile reductions on qualified NVIDIA GPUs."""
+    return nvidia_arch(device) == (8, 9)
 
 
 def use_triton_transformer_norm(device, execution, *, reference=False):

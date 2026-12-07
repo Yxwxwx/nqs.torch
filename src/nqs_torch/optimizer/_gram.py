@@ -7,9 +7,90 @@ import torch
 import torch.distributed as dist
 
 from .._backend import nvidia_arch
+from .._dispatch import use_gram_overlap
 from .._precision.failure import NumericalSolverError, before_collective
 from ..distributed import SampleParallel
 from .solver import conjugate_gradient, positive_definite, relative_residual
+
+_TILE_CANDIDATES = (128, 256, 512, 1024, 2048)
+
+
+def select_gram_tile(
+    max_local,
+    total_cols,
+    world_size,
+    components,
+    available_bytes,
+    *,
+    use_scatter=False,
+    max_tile=2048,
+):
+    """Choose a Gram tile height from measured bandwidth/overlap thresholds within budget."""
+    if max_local <= 0:
+        return 1
+    item = torch.float64.itemsize
+    # Each row of the tile spans total_cols * components doubles per component row.
+    row_bytes = max(item * total_cols * (components**2), 1)
+    if use_scatter:
+        # Double-buffered send (world_size * tile) + recv (tile) + scratch (tile + activation).
+        per_row = (2 * (world_size + 1) + 1) * row_bytes + item * total_cols
+    else:
+        per_row = 3 * row_bytes + item * total_cols
+    budget_cap = max(available_bytes // max(per_row, 1), 1)
+    upper = min(max_local, max_tile, budget_cap)
+    if upper <= 128:
+        return upper
+    # Aim for >= 2 waves per rank for overlap and ~16-48 MiB per NCCL collective.
+    target_bytes = 32 << 20
+    wave_factor = world_size if use_scatter else 1
+    desired = max(128, target_bytes // max(wave_factor * row_bytes, 1))
+    if max_local >= 256:
+        desired = min(desired, max(128, max_local // 2))
+    chosen = 128
+    for candidate in _TILE_CANDIDATES:
+        if candidate <= upper and candidate <= desired:
+            chosen = candidate
+    return min(chosen, upper)
+
+
+def symmetric_gram(matrix, *, block=None):
+    """Compute symmetric matrix @ matrix.T exploiting lower-triangular symmetry for large GEMMs."""
+    m, p = matrix.shape
+    if m < 1024 or p < 512:
+        return torch.mm(matrix, matrix.T)
+    if block is None:
+        # Target 6-8 blocks along each axis (~56-58% of full GEMM FLOPs) with >=512 block size.
+        block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
+    out = matrix.new_empty((m, m))
+    for i in range(0, m, block):
+        i_end = min(i + block, m)
+        row_i = matrix[i:i_end]
+        for j in range(0, i + 1, block):
+            j_end = min(j + block, m)
+            tile = torch.mm(row_i, matrix[j:j_end].T, out=out[i:i_end, j:j_end])
+            if j < i:
+                out[j:j_end, i:i_end].copy_(tile.T)
+    return out
+
+
+def _symmetric_block_mm(matrix, start, stop, out, *, block=512):
+    """Compute symmetric diagonal block matrix[start:stop] @ matrix[start:stop].T into out."""
+    m = stop - start
+    if m == 0:
+        return out
+    sub = matrix[start:stop]
+    if m < 1024 or matrix.shape[1] < 512:
+        return torch.mm(sub, sub.T, out=out)
+    step = max(block, min(2048, ((m + 5) // 6 + 63) & ~63))
+    for i in range(0, m, step):
+        i_end = min(i + step, m)
+        row_i = sub[i:i_end]
+        for j in range(0, i + 1, step):
+            j_end = min(j + step, m)
+            tile = torch.mm(row_i, sub[j:j_end].T, out=out[i:i_end, j:j_end])
+            if j < i:
+                out[j:j_end, i:i_end].copy_(tile.T)
+    return out
 
 
 def _reuse_cg_workspace(matrix, sharded, group):
@@ -101,6 +182,50 @@ class _GramOverlap:
             # This includes the NCCL input dependency on ranks that don't own the output.
             self.consumed[slot].record(self.comm)
 
+    def submit_scatter(self, slot, gram, send_buf, recv_buf, offset, owned_rows):
+        group = self.parallel.group
+        assert group is not None
+        self.ready[slot].record(self.compute)
+        with torch.cuda.stream(self.comm):
+            self.comm.wait_event(self.ready[slot])
+            send_buf.record_stream(self.comm)
+            recv_buf.record_stream(self.comm)
+            with torch.profiler.record_function("vmc::gram_payload"):
+                work = dist.reduce_scatter_tensor(
+                    recv_buf, send_buf.reshape(-1), group=group, async_op=True
+                )
+                assert work is not None
+                self.work[slot] = work
+                work.wait()
+            if owned_rows > 0:
+                try:
+                    _add_owner_rows(gram, recv_buf[:owned_rows], offset)
+                except (MemoryError, torch.OutOfMemoryError, ValueError) as error:
+                    self.pending_error = error
+            self.consumed[slot].record(self.comm)
+
+    def submit_symmetric_offdiag(self, slot, gram, payload, rank_a, rank_b, col_a, col_b, row_off):
+        """Reduce one off-diagonal tile K[a, b] once and place it on rank_a and transposed on rank_b."""
+        group = self.parallel.group
+        assert group is not None
+        self.ready[slot].record(self.compute)
+        with torch.cuda.stream(self.comm):
+            self.comm.wait_event(self.ready[slot])
+            payload.record_stream(self.comm)
+            with torch.profiler.record_function("vmc::gram_payload"):
+                work = dist.all_reduce(payload, group=group, async_op=True)
+                assert work is not None
+                self.work[slot] = work
+                work.wait()
+            try:
+                if self.parallel.rank == rank_a:
+                    _add_owner_rows(gram[:, col_b[0] : col_b[1]], payload, row_off)
+                elif self.parallel.rank == rank_b:
+                    gram[:, col_a[0] + row_off : col_a[0] + row_off + len(payload)].add_(payload.T)
+            except (MemoryError, torch.OutOfMemoryError, ValueError) as error:
+                self.pending_error = error
+            self.consumed[slot].record(self.comm)
+
     def raise_pending(self):
         if self.pending_error is not None:
             raise self.pending_error
@@ -110,6 +235,177 @@ class _GramOverlap:
         # Work.wait has already enqueued each dependency on self.comm.
         self.comm.synchronize()
         self.work[:] = (None, None)
+
+
+def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
+    """Assemble sharded dense Gram X_r X_r^T with async overlap and symmetry when eligible."""
+    parallel = layout.parallel
+    group = parallel.group
+    device = gram.device
+    global_rows = sum(layout.counts)
+    p_local = column_shard.shape[1]
+    use_async = (
+        group is not None
+        and device.type == "cuda"
+        and dist.get_backend(group) == "nccl"
+        and use_gram_overlap(device)
+        and global_rows >= 256
+    )
+    if not use_async:
+        for owner, offset, first, stop in layout.tiles(tile):
+            update = before_collective(torch.mm, column_shard[first:stop], column_shard.T)
+            layout.add(gram, update, owner, offset)
+        return
+
+    item = gram.element_size()
+    world = parallel.size
+    max_local = max(layout.counts)
+    # On 2-rank GEMM-dominated problems (large P_local), exploit Gram symmetry across
+    # K_00, K_11 (triangular tiles) and K_01 (computed once + overlapped all_reduce).
+    c0, c1 = layout.counts[0], layout.counts[1] if world == 2 else 0
+    sym_tile = min(max(128, tile), max(c0, 1))
+    sym_slot_bytes = item * max(c0 * c0, c1 * c1, sym_tile * max(c1, 1))
+    if (
+        world == 2
+        and p_local >= 2048
+        and global_rows >= 1024
+        and c0 > 0
+        and c1 > 0
+        and 2 * sym_slot_bytes <= available_bytes
+    ):
+        offsets = (0, c0, global_rows)
+        off_tile_rows = min(c0, max(256, min(tile, c0 // 2 or c0)))
+        slot_cap = max(c0 * c0, c1 * c1, off_tile_rows * c1)
+
+        def _alloc_sym():
+            slots = tuple(gram.new_empty(slot_cap) for _ in range(2))
+            return slots, _GramOverlap(gram, parallel)
+
+        slots, pipeline = before_collective(_alloc_sym)
+        seq = 0
+        try:
+            # 1. Off-diagonal block K[0:c0, c0:M] computed ONCE in overlapped strips.
+            for row_off in range(0, c0, off_tile_rows):
+                row_end = min(row_off + off_tile_rows, c0)
+                h = row_end - row_off
+                slot = seq % 2
+                buf = slots[slot][: h * c1].view(h, c1)
+
+                def _prod_off(r0=row_off, r1=row_end, out=buf, s=slot):
+                    pipeline.acquire(s)
+                    return torch.mm(column_shard[r0:r1], column_shard[c0:global_rows].T, out=out)
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    payload = before_collective(_prod_off)
+                pipeline.submit_symmetric_offdiag(
+                    slot, gram, payload, 0, 1, (0, c0), (c0, global_rows), row_off
+                )
+                seq += 1
+            # 2. Diagonal blocks K_00 and K_11 computed via lower-triangular symmetric GEMM.
+            for owner in (0, 1):
+                lo, hi = offsets[owner], offsets[owner + 1]
+                m_own = hi - lo
+                slot = seq % 2
+                buf = slots[slot][: m_own * m_own].view(m_own, m_own)
+
+                def _prod_diag(a=lo, b=hi, out=buf, s=slot):
+                    pipeline.acquire(s)
+                    return _symmetric_block_mm(column_shard, a, b, out)
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    payload = before_collective(_prod_diag)
+                pipeline.submit(slot, gram[:, lo:hi], payload, owner, 0)
+                seq += 1
+            before_collective(pipeline.raise_pending)
+        finally:
+            pipeline.drain()
+        return
+
+    # General N-rank path: double-buffered async reduce_scatter_tensor when it fits budget,
+    # otherwise double-buffered async owner-based dist.reduce.
+    scatter_tile = select_gram_tile(
+        max_local, global_rows, world, 1, available_bytes, use_scatter=True
+    )
+    scatter_bytes = 2 * (world + 1) * scatter_tile * global_rows * item
+    if world >= 2 and max_local >= 128 and scatter_bytes <= available_bytes:
+        starts = tuple(accumulate(layout.counts, initial=0))
+
+        def _alloc_scatter():
+            sends = tuple(gram.new_empty((world, scatter_tile, global_rows)) for _ in range(2))
+            recvs = tuple(gram.new_empty((scatter_tile, global_rows)) for _ in range(2))
+            return sends, recvs, _GramOverlap(gram, parallel)
+
+        sends, recvs, pipeline = before_collective(_alloc_scatter)
+        local_rows = layout.counts[parallel.rank]
+        seq = 0
+        try:
+            for offset in range(0, max_local, scatter_tile):
+                chunk = min(scatter_tile, max_local - offset)
+                slot = seq % 2
+                send_buf = sends[slot][:, :chunk, :]
+                recv_buf = recvs[slot][:chunk, :]
+
+                def _prod_wave(off=offset, ch=chunk, out=send_buf, s=slot):
+                    pipeline.acquire(s)
+                    for owner in range(world):
+                        own_cnt = layout.counts[owner]
+                        valid = max(0, min(ch, own_cnt - off))
+                        if valid > 0:
+                            g_start = starts[owner] + off
+                            torch.mm(
+                                column_shard[g_start : g_start + valid],
+                                column_shard.T,
+                                out=out[owner, :valid],
+                            )
+                        if valid < ch:
+                            out[owner, valid:ch].zero_()
+                    return out
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    payload = before_collective(_prod_wave)
+                owned = max(0, min(chunk, local_rows - offset))
+                pipeline.submit_scatter(slot, gram, payload, recv_buf, offset, owned)
+                seq += 1
+            before_collective(pipeline.raise_pending)
+        finally:
+            pipeline.drain()
+        return
+
+    # Double-buffered owner-based async dist.reduce fallback (minimal memory footprint).
+    red_tile = min(
+        tile,
+        select_gram_tile(max_local, global_rows, world, 1, available_bytes, use_scatter=False),
+    )
+    if 2 * red_tile * global_rows * item <= available_bytes:
+
+        def _alloc_red():
+            payloads = tuple(gram.new_empty((red_tile, global_rows)) for _ in range(2))
+            return payloads, _GramOverlap(gram, parallel)
+
+        payloads, pipeline = before_collective(_alloc_red)
+        seq = 0
+        try:
+            for owner, offset, first, stop in layout.tiles(red_tile):
+                slot = seq % 2
+                buf = payloads[slot][: stop - first]
+
+                def _prod_tile(a=first, b=stop, out=buf, s=slot):
+                    pipeline.acquire(s)
+                    return torch.mm(column_shard[a:b], column_shard.T, out=out)
+
+                with torch.profiler.record_function("vmc::gram_tile_compute"):
+                    update = before_collective(_prod_tile)
+                assert owner is not None
+                pipeline.submit(slot, gram, update, owner, offset)
+                seq += 1
+            before_collective(pipeline.raise_pending)
+        finally:
+            pipeline.drain()
+        return
+
+    for owner, offset, first, stop in layout.tiles(tile):
+        update = before_collective(torch.mm, column_shard[first:stop], column_shard.T)
+        layout.add(gram, update, owner, offset)
 
 
 @dataclass(frozen=True)

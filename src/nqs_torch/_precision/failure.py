@@ -9,8 +9,8 @@ import torch.distributed as dist
 
 from nqs_torch.distributed import SampleParallel
 
-_COORDINATE: ContextVar[tuple[SampleParallel, torch.Tensor] | None] = ContextVar(
-    "nqs_torch_precision_coordinate", default=None
+_COORDINATE: ContextVar[tuple[SampleParallel, torch.Tensor, torch.cuda.Stream | None] | None] = (
+    ContextVar("nqs_torch_precision_coordinate", default=None)
 )
 
 
@@ -31,7 +31,12 @@ def coordination_scope(parallel, device):
     """Keep cooperating ranks on the same collective schedule during an attempt."""
     context = None
     if parallel.group is not None:
-        context = parallel, torch.empty((), dtype=torch.int32, device=device)
+        stream = (
+            torch.cuda.Stream(device=device)
+            if device.type == "cuda" and dist.get_backend(parallel.group) == "nccl"
+            else None
+        )
+        context = parallel, torch.empty((), dtype=torch.int32, device=device), stream
     token = _COORDINATE.set(context)
     try:
         yield
@@ -48,10 +53,16 @@ def before_collective[**P, T](operation: Callable[P, T], *args: P.args, **kwargs
     context = _COORDINATE.get()
     if context is None:
         return operation(*args, **kwargs)
-    parallel, flag = context
+    parallel, flag, stream = context
     result, error, code = _call_local(operation, args, kwargs)
     with torch.profiler.record_function("vmc::status_rendezvous"):
-        status = int(parallel.max_(flag.fill_(code)).item())
+        if stream is not None and not torch.cuda.is_current_stream_capturing():
+            # Run the host-known status rendezvous off the compute stream so
+            # asynchronous compute kernels can overlap with in-flight collectives.
+            with torch.cuda.stream(stream):
+                status = int(parallel.max_(flag.fill_(code)).item())
+        else:
+            status = int(parallel.max_(flag.fill_(code)).item())
     _raise_collective_failure(operation, error, status)
     return cast(T, result)
 

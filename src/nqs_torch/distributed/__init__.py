@@ -99,9 +99,20 @@ class SampleParallel:
         widths = [q + (rank < r) for rank in range(self.size)]
         local_width = widths[self.rank]
         if r == 0:
-            send = rows.reshape(len(rows), len(widths), q).transpose(0, 1).reshape(-1)
+            send = rows.reshape(len(rows), len(widths), q).transpose(0, 1).contiguous().reshape(-1)
         else:
-            send = torch.cat([columns.reshape(-1) for columns in rows.split(widths, dim=1)])
+            send = rows.new_empty(rows.numel())
+            n_rows = len(rows)
+            col_off = 0
+            buf_off = 0
+            for width in widths:
+                span = n_rows * width
+                if span:
+                    send[buf_off : buf_off + span].view(n_rows, width).copy_(
+                        rows[:, col_off : col_off + width]
+                    )
+                col_off += width
+                buf_off += span
         receive = rows.new_empty(sum(counts) * local_width)
         with torch.profiler.record_function("vmc::communication"):
             dist.all_to_all_single(
