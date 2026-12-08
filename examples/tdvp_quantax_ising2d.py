@@ -84,7 +84,13 @@ class ComplexConv2DWavefunction(nn.Module):
     """Translation-equivariant FP64 complex circular-padding 2D CNN for 4x4 PBC."""
 
     def __init__(
-        self, lx: int = 4, ly: int = 4, channels: int = 4, *, seed: int = 42, device="cpu"
+        self,
+        lx: int = 4,
+        ly: int = 4,
+        channels: int = 4,
+        *,
+        seed: int = 42,
+        device: str | torch.device = "cpu",
     ):
         super().__init__()
         self.lx, self.ly = lx, ly
@@ -206,6 +212,7 @@ def main():
         for rec in hist_fs:
             if rec.observables is not None:
                 fs_Mx_list.append(float(np.real(rec.observables["Mx"])))
+                assert rec.projection_residual is not None
                 fs_proj.append(rec.projection_residual)
         fs_Mx = np.asarray(fs_Mx_list)
         _, z_fs_end, _, _ = fs_state.normalized_state()
@@ -237,7 +244,9 @@ def main():
         integrator=integrators.Heun(dt=args.dt),
         sampling=sampling.ResampleEachStage(reset_chains_every=50),
     )
-    mc_Mx_list = [float(np.real(mc_drv.measure({"Mx": Mx})["Mx"]))]
+    initial = mc_drv.measure({"Mx": Mx})
+    assert initial is not None
+    mc_Mx_list = [float(np.real(initial["Mx"]))]
     mc_proj = [0.0]
     t0_mc = perf_counter()
     hist_mc = mc_drv.run(t_end=args.t_end, times=times[1:], observe={"Mx": Mx})
@@ -245,6 +254,7 @@ def main():
     for rec in hist_mc:
         if rec.observables is not None:
             mc_Mx_list.append(float(np.real(rec.observables["Mx"])))
+            assert rec.projection_residual is not None
             mc_proj.append(rec.projection_residual)
     mc_Mx = np.asarray(mc_Mx_list)
     _, z_mc_end, _, _ = FullSumState(

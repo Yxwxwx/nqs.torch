@@ -439,12 +439,7 @@ class FullSumStageGraphCache:
             "n_parameters": n_params,
         }
 
-        raw_metric_fn = None
-        if keep_metric:
-            g0 = entry.out_G.detach().clone()
-
-            def raw_metric_fn(v: torch.Tensor, _g0: torch.Tensor = g0) -> torch.Tensor:
-                return _g0 @ v
+        raw_metric_fn = entry.out_G.detach().clone().mv if keep_metric else None
 
         diagnostics = {
             "energy": float(e_re_f),

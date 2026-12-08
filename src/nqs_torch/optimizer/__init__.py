@@ -202,7 +202,6 @@ class MinSR:
             inv_sqrt = None
             shift = diagonal_shift(self.diag_shift)
         rows, parallel = qgt.design, qgt.parallel
-        whitened = rows if inv_sqrt is None else rows * inv_sqrt[None, :]
         if counts is None:
             counts = parallel.row_counts(len(rows), rows.device)
         global_rows = sum(counts)
@@ -210,55 +209,43 @@ class MinSR:
         operand_bytes = rows.element_size() * (
             (3 if general_diag else 2) * rows.numel() + global_rows * width
         )
-        replicated = operand_bytes + 24 * global_rows**2
-        if self.memory_budget_bytes == "auto":
+        compute_bytes = compute_operand_bytes()
+        replicated = operand_bytes + 24 * global_rows**2 + compute_bytes
+        budget = self.memory_budget_bytes
+        if budget == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         # Use the worst input-rank allocation in the shared storage decision.
-        if not self._legacy_solver and parallel.group is not None:
+        if parallel.group is not None:
             replicated = parallel.max_(rows.new_tensor(replicated, dtype=torch.int64)).item()
-        layout = self._layout(
-            counts, parallel, replicated, self.memory_budget_bytes, device=rows.device
-        )
-        tile = global_rows
-        use_implicit_dual = False
+        layout = self._layout(counts, parallel, replicated, budget, device=rows.device)
+        row_bytes = rows.element_size() * global_rows
+        retained = replicated
         if layout.sharded:
-            retained = operand_bytes + rows.element_size() * global_rows * (max(layout.counts) + 10)
-            maximum = parallel.max_(rows.new_tensor(retained, dtype=torch.int64)).item()
-            if (
-                self.gram_storage == "auto"
-                and self.solver != "cholesky"
-                and retained + 8 * global_rows > self.memory_budget_bytes
-            ):
-                implicit_bytes = rows.element_size() * (
-                    (3 if general_diag else 2) * rows.numel() + 6 * len(rows) + 4 * qgt.n_parameters
+            local_retained = operand_bytes + row_bytes * (max(layout.counts) + 10) + compute_bytes
+            retained = parallel.max_(rows.new_tensor(local_retained, dtype=torch.int64)).item()
+        minimum = retained + (row_bytes if layout.sharded else 0)
+        available_gram = budget - retained
+        use_implicit_dual = False
+        if minimum > budget:
+            if self.gram_storage == "auto" and self.solver != "cholesky":
+                implicit_bytes = (
+                    rows.element_size()
+                    * (
+                        (3 if general_diag else 2) * rows.numel()
+                        + 6 * len(rows)
+                        + 4 * qgt.n_parameters
+                    )
+                    + compute_bytes
                 )
-                max_imp = parallel.max_(rows.new_tensor(implicit_bytes, dtype=torch.int64)).item()
-                if max_imp + compute_operand_bytes() <= self.memory_budget_bytes:
-                    use_implicit_dual = True
+                use_implicit_dual = (
+                    parallel.max_(rows.new_tensor(implicit_bytes, dtype=torch.int64)).item()
+                    <= budget
+                )
             if not use_implicit_dual:
-                tile = min(
-                    max(layout.counts), (self.memory_budget_bytes - maximum) // (8 * global_rows)
+                raise MemoryError(
+                    f"dense log derivatives and solve require about {minimum} bytes; limit {budget}"
                 )
-                _require_workspace(
-                    retained + 8 * global_rows * max(tile, 1),
-                    self.memory_budget_bytes,
-                    rows.device,
-                    parallel,
-                )
-        else:
-            if (
-                self.gram_storage == "auto"
-                and self.solver != "cholesky"
-                and replicated > self.memory_budget_bytes
-            ):
-                implicit_bytes = rows.element_size() * (
-                    (3 if general_diag else 2) * rows.numel() + 6 * len(rows) + 4 * qgt.n_parameters
-                )
-                max_imp = parallel.max_(rows.new_tensor(implicit_bytes, dtype=torch.int64)).item()
-                if max_imp + compute_operand_bytes() <= self.memory_budget_bytes:
-                    use_implicit_dual = True
-            if not use_implicit_dual:
-                _require_workspace(replicated, self.memory_budget_bytes, rows.device, parallel)
+        whitened = rows if inv_sqrt is None else before_collective(torch.mul, rows, inv_sqrt)
         local_epsilon = qgt.realify_euclidean(target) if euclidean else qgt.realify(target)
         rhs_force = parallel.sum_(rows.T @ local_epsilon)
         if use_implicit_dual:
@@ -302,9 +289,14 @@ class MinSR:
         column_shard = parallel.shard_columns(whitened, counts)
         if layout.sharded:
             gram = before_collective(rows.new_zeros, layout.shape)
-            available_gram = max(self.memory_budget_bytes - maximum, 8 * global_rows * max(tile, 1))
+            tile = min(max(layout.counts), available_gram // row_bytes)
             sharded_dense_gram(
-                gram, layout, column_shard, max(tile, 1), available_bytes=available_gram
+                gram,
+                layout,
+                column_shard,
+                tile,
+                n_parameters=qgt.n_parameters,
+                available_bytes=available_gram,
             )
         else:
             gram = parallel.sum_(before_collective(symmetric_gram, column_shard))
@@ -319,11 +311,6 @@ class MinSR:
             coefficients = before_collective(positive_definite, gram, epsilon)
             iterations, dual = 1, None
         else:
-            precond_budget = (
-                max(self.memory_budget_bytes - maximum, 0)
-                if layout.sharded
-                else max(self.memory_budget_bytes - replicated, 0)
-            )
             coefficients, iterations, dual = self._solve_gram(
                 layout,
                 gram,
@@ -331,7 +318,7 @@ class MinSR:
                 shift,
                 lift_residual,
                 rhs_force,
-                preconditioner_budget=precond_budget,
+                preconditioner_budget=available_gram,
             )
         del gram, column_shard
         local_coef = coefficients[offset : offset + len(rows)]

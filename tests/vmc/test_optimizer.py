@@ -225,6 +225,7 @@ def _check_tiled_factor_minsr(device, complex_phase, budget_mib, *, rows=687, hi
     assert dense_result is not None
     dense, dense_force = dense_result
     budget = budget_mib << 20
+    resident = 0
     if device == "cuda":
         torch.cuda.synchronize()
         resident = torch.cuda.memory_allocated()

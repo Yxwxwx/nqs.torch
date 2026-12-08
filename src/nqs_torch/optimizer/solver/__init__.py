@@ -149,15 +149,13 @@ def conjugate_gradient(
     norm = rhs_square.sqrt()
     limit = rhs_square * tolerance**2
 
-    use_guess = (
-        initial_guess is not None
-        and isinstance(initial_guess, torch.Tensor)
+    if (
+        isinstance(initial_guess, torch.Tensor)
         and initial_guess.shape == rhs.shape
         and initial_guess.device == rhs.device
         and initial_guess.dtype == rhs.dtype
         and bool(torch.isfinite(initial_guess).all())
-    )
-    if use_guess:
+    ):
         x = initial_guess.detach().clone()
         residual = rhs - apply(x)
         square = residual.dot(residual)

@@ -5,7 +5,7 @@ from math import isfinite
 from operator import index
 from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Callable, Iterable, Literal
 
 import torch
 
@@ -904,7 +904,7 @@ class TDVP:
         t_end: float | None = None,
         *,
         n_steps: int | None = None,
-        times: Sequence[float] | None = None,
+        times: Iterable[float] | None = None,
         observe: dict[str, Any] | None = None,
         callback: Callable[[TDVPStep], None] | None = None,
         log_every: int = 1,

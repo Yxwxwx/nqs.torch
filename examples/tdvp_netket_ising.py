@@ -89,7 +89,14 @@ def build_total_pauli(n_sites: int, axis: str):
 class ComplexRBM(nn.Module):
     """Holomorphic complex RBM expressed in paired real/imag FP64 coordinates."""
 
-    def __init__(self, n_sites: int, alpha: int = 1, *, seed: int = 1234, device="cpu"):
+    def __init__(
+        self,
+        n_sites: int,
+        alpha: int = 1,
+        *,
+        seed: int = 1234,
+        device: str | torch.device = "cpu",
+    ):
         super().__init__()
         n_hidden = alpha * n_sites
         g = torch.Generator(device="cpu").manual_seed(seed)

@@ -142,7 +142,7 @@ class MCState:
         self._precision_resume = None
         self._set_precision(precision)
 
-    def memory_report(self):
+    def memory_report(self) -> dict[str, Any] | None:
         """Return the request and the latest resolved stage limits."""
         if self.memory is None:
             return None
@@ -306,7 +306,8 @@ class MCState:
             and getattr(sampler.sample, "__func__", None) is MetropolisSampler.sample
         ):
             resolved = copy(sampler)
-            resolved._graph_cache = False if self._sampler_graph is None else self._sampler_graph
+            resolved._graph_cache = self._sampler_graph
+            resolved._fp64_graph_enabled = self._sampler_graph is not None
             return resolved
         if type(sampler) is not AutoregressiveSampler:
             return sampler
@@ -471,7 +472,11 @@ class MCState:
             n_samples=n_local,
             generator=generator,
         )
-        if update_diagnostics and sampler is not self.sampler and hasattr(sampler, "diagnostics"):
+        if (
+            update_diagnostics
+            and sampler is not self.sampler
+            and isinstance(sampler, AutoregressiveSampler)
+        ):
             self.sampler.diagnostics = sampler.diagnostics
         return samples, new_state
 
@@ -532,16 +537,18 @@ class MCState:
             samples = self._sample_for_estimate(estimator)
         fresh = getattr(self, "_fresh", None)
         self._fresh = None
+        logs = samples.log_psi
         known = None
         unique = False
         if (
             fresh is not None
             and fresh[0] is samples
-            and fresh[1:3] == (samples.configurations._version, samples.log_psi._version)
+            and logs is not None
+            and fresh[1:3] == (samples.configurations._version, logs._version)
             and fresh[3] == _sampling_signature(self.model, self.sampler_rng.device)
             and getattr(H, "space", None) is getattr(self.sampler, "space", None)
         ):
-            known = samples.log_psi
+            known = logs
             sampler = self.sampler
             # The built-in tree visits each leaf once. Reuse this for the derivative pass.
             unique = (

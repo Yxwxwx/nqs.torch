@@ -38,8 +38,8 @@ class _FrozenBindGuard:
         self._needs_swap = False
         self._saved_active = None
         self._saved_buffers = None
-        self._exp_active_v = None
-        self._exp_buf_v = None
+        self._exp_active_v: tuple[int, ...] = ()
+        self._exp_buf_v: tuple[int, ...] = ()
 
     def __enter__(self):
         st = self._state
@@ -1126,9 +1126,11 @@ class McLachlanRHS:
     def _evaluate_mc(self, H, context, timings) -> RHSResult:
         state = self.state
         assert isinstance(state, MCState)
+        sampling_policy = self.sampling_policy
+        assert sampling_policy is not None
         state.reset(chains=False)
         t0 = perf_counter()
-        samples, sample_meta = self.sampling_policy.stage_samples(
+        samples, sample_meta = sampling_policy.stage_samples(
             state, context=context, estimator=self.estimator
         )
         timings["sampling"] = timings.get("sampling", 0.0) + (perf_counter() - t0)

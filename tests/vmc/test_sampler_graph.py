@@ -81,13 +81,15 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
 
 
 @pytest.mark.gpu
-def test_fp64_burn_in_graph_preserves_rng_samples_and_counters():
+def test_fp64_burn_in_graph_preserves_rng_samples_and_counters(monkeypatch):
     device = torch.device("cuda", torch.cuda.current_device())
     if (
         not sampler_graph.use_modern_inference_graph(device)
         or native_operator(device, "cublas_lu") is None
     ):
         pytest.skip("FP64 burn-in graphs require the qualified Ampere or Ada runtime and native LU")
+    # Exercise standalone burn-in even on Ada, where the short-block path takes precedence.
+    monkeypatch.setattr("nqs_torch.sampler._metropolis.use_fp64_sampler_graph", lambda _: False)
 
     torch.manual_seed(92)
     empty, occupied = (Q(n, groups=("U1Fermi",)) for n in (0, 1))
@@ -108,6 +110,8 @@ def test_fp64_burn_in_graph_preserves_rng_samples_and_counters():
         with patch.object(sampler_graph, "replay_burn_in", return_value=None):
             expected = eager.sample()
         assert torch.equal(got.configurations, expected.configurations)
+        assert got.chain_ids is not None and expected.chain_ids is not None
+        assert got.time_ids is not None and expected.time_ids is not None
         assert torch.equal(got.chain_ids, expected.chain_ids)
         assert torch.equal(got.time_ids, expected.time_ids)
         torch.testing.assert_close(got.log_psi, expected.log_psi, rtol=0, atol=1e-13)
@@ -193,11 +197,12 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
             sweep_size=sweep_size,
             n_discard=n_discard,
         )
-        s_eager._graph_cache = False
+        s_eager._fp64_graph_enabled = False
         g1 = torch.Generator(device=device).manual_seed(314)
         g2 = torch.Generator(device=device).manual_seed(314)
         b1, st1 = s_graph.sample(model, n_samples=n_samples, generator=g1)
         b2, st2 = s_eager.sample(model, n_samples=n_samples, generator=g2)
+        assert st1 is not None and st2 is not None
         assert torch.equal(b1.configurations, b2.configurations)
         torch.testing.assert_close(b1.log_psi, b2.log_psi, rtol=0, atol=0)
         assert st1.accepted == st2.accepted and torch.equal(g1.get_state(), g2.get_state())
@@ -208,6 +213,7 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
                 p.add_(0.01)
         b1_next, st1_next = s_graph.sample(model, n_samples=n_samples, generator=g1, state=st1)
         b2_next, st2_next = s_eager.sample(model, n_samples=n_samples, generator=g2, state=st2)
+        assert st1_next is not None and st2_next is not None
         assert torch.equal(b1_next.configurations, b2_next.configurations)
         torch.testing.assert_close(b1_next.log_psi, b2_next.log_psi, rtol=0, atol=0)
         assert st1_next.accepted == st2_next.accepted
@@ -226,7 +232,7 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
         torch.Generator(device=device).manual_seed(22),
         torch.Generator(device=device).manual_seed(33),
     ]
-    states = [None, None, None]
+    states: list[SamplerState | None] = [None, None, None]
     for _ in range(2):
         for idx, gen in enumerate(gens):
             _, states[idx] = state._sample_stream(
@@ -258,7 +264,7 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
         state.sample()
 
     tight_model = deepcopy(base_model)
-    tight_sampler = MetropolisSampler(space, rule=ExchangeRule(), n_chains=64, sweep_size=12)
+    tight_sampler = MetropolisSampler(space, rule=ExchangeRule(), n_chains=64, n_discard=256)
     tight_state = MCState(
         tight_model,
         tight_sampler,
@@ -267,5 +273,10 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
         device=device,
         memory=MemoryPolicy(budget_bytes=4 << 20),
     )
-    tight_state.sample()
+    with (
+        patch("nqs_torch.sampler._metropolis.use_fp64_sampler_graph", return_value=False),
+        patch.object(sampler_graph, "replay_burn_in") as burn_in,
+    ):
+        tight_state.sample()
+        burn_in.assert_not_called()
     assert tight_state._sampler_graph is None and tight_sampler.graph_report() is None

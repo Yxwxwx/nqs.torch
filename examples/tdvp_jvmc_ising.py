@@ -65,7 +65,14 @@ def build_jvmc_ising(n_sites: int = 6):
 class CpxRBM(nn.Module):
     """Complex RBM (hidden=10, visible & hidden bias) in paired Re/Im FP64 coordinates."""
 
-    def __init__(self, n_sites: int = 6, n_hidden: int = 10, *, seed: int = 123, device="cpu"):
+    def __init__(
+        self,
+        n_sites: int = 6,
+        n_hidden: int = 10,
+        *,
+        seed: int = 123,
+        device: str | torch.device = "cpu",
+    ):
         super().__init__()
         g = torch.Generator(device="cpu").manual_seed(seed)
         scale = 0.2
@@ -168,6 +175,7 @@ def main():
         ev = fs_state.rayleigh_data(H)
         fs_E.append(float(ev.energy.real.item()))
         fs_Var.append(float(ev.variance.item()))
+        assert rec.projection_residual is not None
         fs_proj.append(rec.projection_residual)
         fs_fid.append(float(abs(np.vdot(ed_states[idx], ev.state.detach().cpu().numpy())) ** 2))
     fs_seconds = perf_counter() - t0_fs

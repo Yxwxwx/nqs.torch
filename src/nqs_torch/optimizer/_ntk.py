@@ -72,7 +72,6 @@ def _bundled_gram_scatter(
     counts,
     derivative_counts,
     size,
-    tile,
     components,
     scatter_tile,
 ):
@@ -84,9 +83,7 @@ def _bundled_gram_scatter(
     local_n = layout.counts[layout.parallel.rank]
 
     def workspace_scatter():
-        sends = tuple(
-            gram.new_empty((world, scatter_tile * components, n * components)) for _ in range(2)
-        )
+        sends = tuple(gram.new_empty(world * scatter_tile * n * components**2) for _ in range(2))
         recvs = tuple(gram.new_empty((scatter_tile * components, n * components)) for _ in range(2))
         product = gram.new_empty((scatter_tile * components, n * components))
         activation = gram.new_empty((scatter_tile, n))
@@ -108,7 +105,9 @@ def _bundled_gram_scatter(
             for offset in range(0, max_local, scatter_tile):
                 chunk = min(scatter_tile, max_local - offset)
                 slot = sequence % 2
-                send_buf = sends[slot][:, : chunk * components, :]
+                send_buf = sends[slot][: world * chunk * n * components**2].view(
+                    world, chunk * components, n * components
+                )
                 recv_buf = recvs[slot][: chunk * components, :]
 
                 def produce_wave(bundle=bundle, off=offset, ch=chunk, out=send_buf, s=slot):
@@ -532,7 +531,6 @@ def factored_minsr(
                     counts,
                     derivative_counts,
                     bundle_size,
-                    tile,
                     components,
                     scatter_tile,
                 )

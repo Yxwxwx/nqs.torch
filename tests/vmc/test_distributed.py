@@ -639,9 +639,9 @@ def test_factored_gram_honors_packet_and_packing_budgets(distributed_device, mon
         policy = MinSR(
             0.1, memory_budget_bytes=budget, gram_storage="sharded", solver="cg", tolerance=1e-12
         )
-        result, actual_force = policy._direction_with_force(
-            model, estimate, chunk_size=2, parallel=parallel
-        )
+        solved = policy._direction_with_force(model, estimate, chunk_size=2, parallel=parallel)
+        assert solved is not None
+        result, actual_force = solved
         assert packed == [True] * expect_packed, budget
         assert payloads == [buffers] * bundles, budget
         packed.clear()
@@ -923,7 +923,7 @@ def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
         torch.testing.assert_close(p, q, atol=0, rtol=0)
 
 
-def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_device):
+def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_device, monkeypatch):
     """Verify fixed-draw parallel equivalence for sharded Gram, Nystrom, PIPECGRR, and implicit dual."""
     from nqs_torch.optimizer.solver import pipelined_conjugate_gradient
 
@@ -931,6 +931,69 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
     parallel = SampleParallel(dist.group.WORLD)
     world = parallel.size
     rank = parallel.rank
+
+    if device.type == "cuda" and world == 2 and torch.cuda.get_device_capability(device) == (8, 9):
+        from nqs_torch.optimizer._gram import GramLayout, _GramOverlap, sharded_dense_gram
+
+        # 4095 parameters split into 2048 and 2047 columns. The schedule must
+        # agree at the symmetric path boundary and keep the short wave contiguous.
+        gram_counts = (513, 512)
+        layout = GramLayout(gram_counts, parallel, sharded=True)
+        gen = torch.Generator(device=device).manual_seed(910)
+        columns = torch.randn(
+            (sum(gram_counts), 4095), generator=gen, device=device, dtype=torch.float64
+        )
+        row_span = slice(layout.offset, layout.offset + gram_counts[rank])
+        gram = columns.new_zeros(layout.shape)
+        waves = []
+        submit = _GramOverlap.submit_scatter
+
+        def check_scatter(self, slot, target, send, recv, offset, owned):
+            assert send.is_contiguous()
+            waves.append(len(recv))
+            return submit(self, slot, target, send, recv, offset, owned)
+
+        monkeypatch.setattr(_GramOverlap, "submit_scatter", check_scatter)
+        for width in (4095, 4096):
+            current = columns if width == 4095 else torch.nn.functional.pad(columns, (0, 1))
+            col_offset, local_width = parallel.partition(width)
+            sharded_dense_gram(
+                gram.zero_(),
+                layout,
+                current[:, col_offset : col_offset + local_width].contiguous(),
+                128,
+                n_parameters=width,
+                available_bytes=8 << 20,
+            )
+            torch.testing.assert_close(gram, current[row_span] @ current.T, atol=1e-10, rtol=1e-12)
+        assert sum(waves) == max(gram_counts) and waves[-1] < waves[0]
+
+        # Factored waves use the same packed transport with two derivative rows per sample.
+        sample_counts = (130, 129)
+        sample_layout = GramLayout(sample_counts, parallel, sharded=True)
+        first = sample_layout.offset
+        local = slice(first, first + sample_counts[rank])
+        delta_rows = slice(2 * local.start, 2 * local.stop)
+        n = sum(sample_counts)
+        activation = columns[:n, :3].contiguous()
+        delta = columns[: 2 * n, 3:8].contiguous()
+        gram_factored = columns.new_zeros((2 * sample_counts[rank], 2 * n))
+        waves.clear()
+        _ntk._bundled_gram_scatter(
+            gram_factored,
+            sample_layout,
+            [(activation[local], delta[delta_rows], 1)],
+            None,
+            sample_counts,
+            tuple(2 * c for c in sample_counts),
+            1,
+            2,
+            128,
+        )
+        design = (activation.repeat_interleave(2, dim=0)[:, :, None] * delta[:, None, :]).flatten(1)
+        design = torch.cat((design, delta), dim=1)
+        torch.testing.assert_close(gram_factored, design[delta_rows] @ design.T)
+        assert waves == [256, 4]
 
     # Uneven sample counts including an empty rank when world >= 3
     if world == 2:
@@ -980,8 +1043,12 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
         assert res.residual <= 1e-11
         assert res.dual_residual is not None and res.dual_residual <= 1e-11
 
-    # Tight budget triggers distributed implicit_dual_solve with non-uniform positive regularizer
-    tight_budget = 8 * (3 * (2 * max(counts) * p_dim) + 12 * max(counts) + 8 * p_dim) + 4096
+    # Only the smallest rank's dense Gram fits at this budget. Every rank must use
+    # implicit dual, even if it owns no rows.
+    real_rows = 2 * n_total
+    gram_rows = (real_rows + world - 1) // world
+    min_columns = p_dim // world
+    tight_budget = 8 * (6 * min(counts) * p_dim + real_rows * (min_columns + gram_rows + 11))
     res_imp = MinSR(
         0.08,
         memory_budget_bytes=tight_budget,
@@ -1017,9 +1084,10 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
     for param in model.parameters():
         dist.broadcast(param.data, src=0)
     x_all = space.index.unrank(torch.arange(10, device=device))
-    nnbf_counts = (4, 6) if world == 2 else (0, 3, 3, 4)[:world]
-    if sum(nnbf_counts) != 10:
-        nnbf_counts = tuple(parallel.partition(10)[1] for _ in range(world))
+    quotient, remainder = divmod(10, world - 1)
+    nnbf_counts = (
+        (4, 6) if world == 2 else (0, *(quotient + (i < remainder) for i in range(world - 1)))
+    )
     n_off = sum(nnbf_counts[:rank])
     n_end = n_off + nnbf_counts[rank]
     w_nnbf = torch.arange(1, 11, dtype=torch.float64, device=device) / 55.0
@@ -1033,8 +1101,10 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
     )
     jac_nnbf = LogDerivatives(model, x_all, chunk_size=4).jacobian()
     ref_nnbf = MinSR(0.1).solve(QGT(jac_nnbf, w_nnbf), e_nnbf - mean_nnbf)
-    got_nnbf, _ = MinSR(
+    nnbf_solve = MinSR(
         0.1, gram_storage="sharded", solver="cg", tolerance=1e-11
     )._direction_with_force(model, est_local, chunk_size=4, parallel=parallel)
+    assert nnbf_solve is not None
+    got_nnbf, _ = nnbf_solve
     assert got_nnbf.residual <= 1e-11
     torch.testing.assert_close(got_nnbf.direction, ref_nnbf.direction, atol=1e-10, rtol=1e-9)

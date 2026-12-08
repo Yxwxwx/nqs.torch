@@ -1,10 +1,10 @@
 """Regularized, rank-aware, and direct-SVD tangent solvers for TDVP / tVMC."""
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from math import isfinite
 from operator import index
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 
@@ -24,9 +24,9 @@ from ._protocols import TangentProblem, TDVPContractError
 from ._tangent import FullSumTangentMap, MCTangentMap
 
 
-def _frozen_context(tangent):
+def _frozen_context(tangent) -> AbstractContextManager:
     ctx = getattr(tangent, "frozen_context", None)
-    return ctx() if callable(ctx) else nullcontext()
+    return cast(AbstractContextManager, ctx()) if callable(ctx) else nullcontext()
 
 
 def _validate_snr_eligibility(problem: TangentProblem) -> str:
@@ -279,7 +279,7 @@ class Spectral:
             if self.snr_tol > 0.0:
                 _validate_snr_eligibility(problem)
 
-                def snr_cb(eigenvectors, _eigenvalues, _active):
+                def snr_weights(eigenvectors, _eigenvalues, _active):
                     return _compute_real_force_snr_weights(
                         problem,
                         eigenvectors,
@@ -287,6 +287,8 @@ class Spectral:
                         min_blocks=self.min_snr_blocks,
                         memory_budget_bytes=self.memory_budget_bytes,
                     )
+
+                snr_cb = snr_weights
 
             if isinstance(tangent, FullSumTangentMap):
                 G = tangent.dense_metric(memory_budget_bytes=self.memory_budget_bytes // 2)

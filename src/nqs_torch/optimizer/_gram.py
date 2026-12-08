@@ -13,6 +13,7 @@ from ..distributed import SampleParallel
 from .solver import conjugate_gradient, positive_definite, relative_residual
 
 _TILE_CANDIDATES = (128, 256, 512, 1024, 2048)
+_reduce_scatter = getattr(dist, "reduce_scatter_single", None) or dist.reduce_scatter_tensor
 
 
 def select_gram_tile(
@@ -53,41 +54,22 @@ def select_gram_tile(
     return min(chosen, upper)
 
 
-def symmetric_gram(matrix, *, block=None):
+def symmetric_gram(matrix, *, block=None, out=None):
     """Compute symmetric matrix @ matrix.T exploiting lower-triangular symmetry for large GEMMs."""
     m, p = matrix.shape
-    if m < 1024 or p < 512:
-        return torch.mm(matrix, matrix.T)
     if block is None:
+        if m < 1024 or p < 512:
+            return torch.mm(matrix, matrix.T, out=out)
         # Target 6-8 blocks along each axis (~56-58% of full GEMM FLOPs) with >=512 block size.
         block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
-    out = matrix.new_empty((m, m))
+    if out is None:
+        out = matrix.new_empty((m, m))
     for i in range(0, m, block):
         i_end = min(i + block, m)
         row_i = matrix[i:i_end]
         for j in range(0, i + 1, block):
             j_end = min(j + block, m)
             tile = torch.mm(row_i, matrix[j:j_end].T, out=out[i:i_end, j:j_end])
-            if j < i:
-                out[j:j_end, i:i_end].copy_(tile.T)
-    return out
-
-
-def _symmetric_block_mm(matrix, start, stop, out, *, block=512):
-    """Compute symmetric diagonal block matrix[start:stop] @ matrix[start:stop].T into out."""
-    m = stop - start
-    if m == 0:
-        return out
-    sub = matrix[start:stop]
-    if m < 1024 or matrix.shape[1] < 512:
-        return torch.mm(sub, sub.T, out=out)
-    step = max(block, min(2048, ((m + 5) // 6 + 63) & ~63))
-    for i in range(0, m, step):
-        i_end = min(i + step, m)
-        row_i = sub[i:i_end]
-        for j in range(0, i + 1, step):
-            j_end = min(j + step, m)
-            tile = torch.mm(row_i, sub[j:j_end].T, out=out[i:i_end, j:j_end])
             if j < i:
                 out[j:j_end, i:i_end].copy_(tile.T)
     return out
@@ -252,9 +234,7 @@ class _GramOverlap:
             send_buf.record_stream(self.comm)
             recv_buf.record_stream(self.comm)
             with torch.profiler.record_function("vmc::gram_payload"):
-                work = dist.reduce_scatter_tensor(
-                    recv_buf, send_buf.reshape(-1), group=group, async_op=True
-                )
+                work = _reduce_scatter(recv_buf, send_buf.view(-1), group=group, async_op=True)
                 assert work is not None
                 self.work[slot] = work
                 work.wait()
@@ -298,13 +278,12 @@ class _GramOverlap:
         self.work[:] = (None, None)
 
 
-def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
+def sharded_dense_gram(gram, layout, column_shard, tile, *, n_parameters, available_bytes):
     """Assemble sharded dense Gram X_r X_r^T with async overlap and symmetry when eligible."""
     parallel = layout.parallel
     group = parallel.group
     device = gram.device
     global_rows = sum(layout.counts)
-    p_local = column_shard.shape[1]
     use_async = (
         group is not None
         and device.type == "cuda"
@@ -324,19 +303,17 @@ def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
     # On 2-rank GEMM-dominated problems (large P_local), exploit Gram symmetry across
     # K_00, K_11 (triangular tiles) and K_01 (computed once + overlapped all_reduce).
     c0, c1 = layout.counts[0], layout.counts[1] if world == 2 else 0
-    sym_tile = min(max(128, tile), max(c0, 1))
-    sym_slot_bytes = item * max(c0 * c0, c1 * c1, sym_tile * max(c1, 1))
+    slot_cap = max(c0, c1) ** 2
     if (
         world == 2
-        and p_local >= 2048
+        and n_parameters // world >= 2048
         and global_rows >= 1024
         and c0 > 0
         and c1 > 0
-        and 2 * sym_slot_bytes <= available_bytes
+        and 2 * item * slot_cap <= available_bytes
     ):
         offsets = (0, c0, global_rows)
         off_tile_rows = min(c0, max(256, min(tile, c0 // 2 or c0)))
-        slot_cap = max(c0 * c0, c1 * c1, off_tile_rows * c1)
 
         def _alloc_sym():
             slots = tuple(gram.new_empty(slot_cap) for _ in range(2))
@@ -371,7 +348,9 @@ def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
 
                 def _prod_diag(a=lo, b=hi, out=buf, s=slot):
                     pipeline.acquire(s)
-                    return _symmetric_block_mm(column_shard, a, b, out)
+                    m = b - a
+                    block = max(512, min(2048, ((m + 5) // 6 + 63) & ~63)) if m >= 1024 else None
+                    return symmetric_gram(column_shard[a:b], block=block, out=out)
 
                 with torch.profiler.record_function("vmc::gram_tile_compute"):
                     payload = before_collective(_prod_diag)
@@ -392,7 +371,7 @@ def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
         starts = tuple(accumulate(layout.counts, initial=0))
 
         def _alloc_scatter():
-            sends = tuple(gram.new_empty((world, scatter_tile, global_rows)) for _ in range(2))
+            sends = tuple(gram.new_empty(world * scatter_tile * global_rows) for _ in range(2))
             recvs = tuple(gram.new_empty((scatter_tile, global_rows)) for _ in range(2))
             return sends, recvs, _GramOverlap(gram, parallel)
 
@@ -403,7 +382,10 @@ def sharded_dense_gram(gram, layout, column_shard, tile, *, available_bytes):
             for offset in range(0, max_local, scatter_tile):
                 chunk = min(scatter_tile, max_local - offset)
                 slot = seq % 2
-                send_buf = sends[slot][:, :chunk, :]
+                # Compact the rank blocks in place, including the last short wave.
+                send_buf = sends[slot][: world * chunk * global_rows].view(
+                    world, chunk, global_rows
+                )
                 recv_buf = recvs[slot][:chunk, :]
 
                 def _prod_wave(off=offset, ch=chunk, out=send_buf, s=slot):
@@ -513,7 +495,7 @@ def implicit_dual_solve(
 
     # Diagonal of (shift*I + Y Y^T) is simply shift + ||row_i(Y)||^2 (purely local!).
     inv_diag = (
-        (whitened.square().sum(dim=1) + shift).reciprocal()
+        torch.linalg.vector_norm(whitened, dim=1).square_().add_(shift).reciprocal_()
         if len(local_rhs)
         else torch.empty_like(local_rhs)
     )

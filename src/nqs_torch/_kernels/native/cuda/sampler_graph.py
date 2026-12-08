@@ -43,7 +43,8 @@ def _capture(draw, device, generator, operands=nullcontext, *, register_generato
         with graph_kernels(), operands(), torch.cuda.stream(side):
             draw()
         current.wait_stream(side)
-        if register_generator:
+        # PyTorch 2.14 tracks used generators during capture and registration is a no-op.
+        if register_generator and torch.__version__ < "2.14":
             graph.register_generator_state(generator)
         with (
             torch.cuda.device(device),

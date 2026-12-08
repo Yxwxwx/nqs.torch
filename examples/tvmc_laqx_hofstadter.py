@@ -98,7 +98,15 @@ class FrozenBackboneFermionAnsatz(nn.Module):
     PEFT-style restricted-subspace tVMC on the 8x6 Hofstadter fermion protocol.
     """
 
-    def __init__(self, space, *, hidden_sizes=(32,), head_dim=16, seed=100, device="cpu"):
+    def __init__(
+        self,
+        space,
+        *,
+        hidden_sizes=(32,),
+        head_dim=16,
+        seed=100,
+        device: str | torch.device = "cpu",
+    ):
         super().__init__()
         torch.manual_seed(seed)
         self.n_sites = len(space.dims)

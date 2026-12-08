@@ -1,15 +1,17 @@
 """Focused 9-case scientific and systems regression suite (U1-U9) for TDVP / tVMC."""
 
 from copy import deepcopy
+from multiprocessing.process import BaseProcess
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from scipy.linalg import expm
 from torch import nn
+from torch.multiprocessing.spawn import start_processes
 
 from nqs_torch import HamiltonianDriver, Q
 from nqs_torch.checkpoint import load_checkpoint, load_model_state, save_checkpoint
@@ -37,7 +39,7 @@ from nqs_torch.hilbert import Space
 from nqs_torch.models import NNBF
 from nqs_torch.optimizer import QGT, MatrixFreeSR
 from nqs_torch.optimizer import MinSR as BaseMinSR
-from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch
+from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch, SamplerState
 from nqs_torch.sampler.rules import LocalRule
 from nqs_torch.vqs import FullSumState, MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
@@ -342,7 +344,7 @@ def test_u1_weighted_target_and_solvers():
         O_np - (w_zero.numpy() @ O_np)[None, :]
     )
     np.testing.assert_allclose(
-        t_mc_zero.metric_matvec(v_rand).numpy(), G_zero_np.real @ v_rand.numpy(), atol=1e-12
+        t_mc_zero.metric_matvec(v_rand).numpy(), np.real(G_zero_np) @ v_rand.numpy(), atol=1e-12
     )
     # Euclidean target solve through factored MinSR, dense QGT, MatrixFree, and direct SVD on zero-weight batch
     target_euc_zero = w_zero.sqrt() * (-1j * est_zero.centered_values)
@@ -357,12 +359,12 @@ def test_u1_weighted_target_and_solvers():
         metadata={"backend": "mc"},
     )
     v_zero_ref = np.linalg.solve(
-        G_zero_np.real + lam * np.eye(G_zero_np.shape[0]),
-        (
+        np.real(G_zero_np) + lam * np.eye(G_zero_np.shape[0]),
+        np.imag(
             (O_np - (w_zero.numpy() @ O_np)[None, :]).conj().T
             * w_zero.numpy()
             @ est_zero.centered_values.numpy()
-        ).imag,
+        ),
     )
     for slv in (
         solvers.Dense(diag_shift=lam),
@@ -423,6 +425,8 @@ def test_u1_weighted_target_and_solvers():
     # both MinSR (dense & factored) and MatrixFree must match the original stage's NumPy oracle
     # and restore live state on exit with O(1) bind_count per solve!
     class _BufferedMCModel(nn.Module):
+        scale: torch.Tensor
+
         def __init__(self, n_sites: int, seed: int = 119):
             super().__init__()
             g = torch.Generator().manual_seed(seed)
@@ -547,6 +551,7 @@ def test_u1_weighted_target_and_solvers():
     np.testing.assert_allclose(sol_diag.direction.numpy(), v_svd_oracle, atol=1e-12, rtol=1e-10)
     assert sol_diag.effective_rank == int(active_d.sum())
     expected_cond = float(s_max / sigma[active_d].min())
+    assert sol_diag.condition_number is not None
     np.testing.assert_allclose(sol_diag.condition_number, expected_cond, atol=1e-12, rtol=1e-10)
     # Filtering creates a genuine nonzero residual against original (G + R) v = rhs; must NOT be hidden!
     assert sol_diag.residual > 1e-3
@@ -903,7 +908,8 @@ def test_u3_exact_complex_state_holomorphic_and_frozen_layout():
     lam = 1e-3
     zdot = np.linalg.solve(S_c + lam * np.eye(S_c.shape[0]), -1j * F_c)
     # Check real block form [[Re S, -Im S], [Im S, Re S]] [xdot; ydot] = [Im F; -Re F]
-    block_G = np.block([[S_c.real, -S_c.imag], [S_c.imag, S_c.real]])
+    re, im = np.real(S_c), np.imag(S_c)
+    block_G = np.block([[re, -im], [im, re]])
     block_rhs = np.concatenate([F_c.imag, -F_c.real])
     block_sol = np.linalg.solve(block_G + lam * np.eye(block_G.shape[0]), block_rhs)
     np.testing.assert_allclose(block_sol[: len(zdot)], zdot.real, atol=1e-11)
@@ -1163,6 +1169,7 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     ):
         att_alias = integ_alias.attempt(_AliasLinearRHS(), 0.0, theta0, 0.1, {})
         np.testing.assert_allclose(att_alias.theta_next.item(), exact_val, atol=1e-14, rtol=0.0)
+        assert att_alias.stage0_velocity is not None
         np.testing.assert_allclose(att_alias.stage0_velocity.item(), 1.0, atol=1e-14, rtol=0.0)
         assert torch.equal(theta0, theta0_orig)
 
@@ -1170,6 +1177,7 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
         att_buf = integ_alias.attempt(rhs_buf, 0.0, theta0, 0.1, {})
         rhs_buf.buf.fill_(999.0)  # overwriting buffer after return must not affect saved outputs
         np.testing.assert_allclose(att_buf.theta_next.item(), exact_val, atol=1e-14, rtol=0.0)
+        assert att_buf.stage0_velocity is not None
         np.testing.assert_allclose(att_buf.stage0_velocity.item(), 1.0, atol=1e-14, rtol=0.0)
         assert torch.equal(theta0, theta0_orig)
 
@@ -1195,6 +1203,8 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     # Part 6: Minimal registered-buffer frozen-stage oracle, exception restoration,
     # stateful forward buffer-mutation rejection, and O(1) bind_count across CG iterations.
     class _BufferMetricModel(nn.Module):
+        c: torch.Tensor
+
         def __init__(self):
             super().__init__()
             self.theta = nn.Parameter(torch.tensor([0.0], dtype=torch.float64))
@@ -1237,6 +1247,8 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
 
     # Stateful model mutating a registered buffer in forward -> rejected with TDVPContractError & restored
     class _StatefulBufferModel(nn.Module):
+        counter: torch.Tensor
+
         def __init__(self):
             super().__init__()
             self.theta = nn.Parameter(torch.tensor([0.2], dtype=torch.float64))
@@ -1766,6 +1778,11 @@ def test_u6_stage_sampling_reweight_ess_and_raw_statistics():
 # ---------------------------------------------------------------------------
 
 
+def _chain_rows(state: object) -> torch.Tensor:
+    assert isinstance(state, SamplerState)
+    return state.configurations
+
+
 def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp_path: Path):
     H2 = _build_ising(2, [(0, 1)], j_zz=-1.0, h_x=-0.7)
     Mx = _build_ising(2, [], j_zz=0.0, h_x=0.5)
@@ -1786,7 +1803,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     )
     drv_rb.step()  # establish non-trivial chains and time > 0
     params_before = [p.detach().clone() for p in model_rb.parameters()]
-    chains_before = st_rb.sampler_state.configurations.clone()
+    chains_before = _chain_rows(st_rb.sampler_state).clone()
     srng_before = st_rb.sampler_rng.get_state().clone()
     erng_before = st_rb.estimator_rng.get_state().clone()
     t_before, step_before = drv_rb.time, drv_rb.step_index
@@ -1803,7 +1820,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
         drv_rb.step()
     for p, b in zip(model_rb.parameters(), params_before, strict=True):
         assert torch.equal(p, b)
-    assert torch.equal(st_rb.sampler_state.configurations, chains_before)
+    assert torch.equal(_chain_rows(st_rb.sampler_state), chains_before)
     assert torch.equal(st_rb.sampler_rng.get_state(), srng_before)
     assert torch.equal(st_rb.estimator_rng.get_state(), erng_before)
     assert drv_rb.time == t_before and drv_rb.step_index == step_before
@@ -1829,7 +1846,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     drv_rb.shadow_validation = True
     orig_shadow = drv_rb._compute_shadow_residual
 
-    def failing_shadow(H_op, vel):
+    def failing_shadow(H, velocity):
         raise RuntimeError("injected shadow failure")
 
     drv_rb._compute_shadow_residual = failing_shadow
@@ -1876,11 +1893,12 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     # Warm up measurement chains once identically on both twins
     obs0_a = drv_ma.measure({"Mx": Mx})
     obs0_b = drv_mb.measure({"Mx": Mx})
+    assert obs0_a is not None and obs0_b is not None
     np.testing.assert_allclose(obs0_a["Mx"], obs0_b["Mx"], atol=1e-14)
     prod_p_before = [p.detach().clone() for p in m_meas_a.parameters()]
     prod_rng_before = st_ma.sampler_rng.get_state().clone()
     prod_erng_before = st_ma.estimator_rng.get_state().clone()
-    prod_chains_before = st_ma.sampler_state.configurations.clone()
+    prod_chains_before = _chain_rows(st_ma.sampler_state).clone()
     meas_rng_before = drv_ma.measurement_rng.get_state().clone()
     meas_erng_before = drv_ma.measurement_estimator_rng.get_state().clone()
     meas_chains_before = drv_ma.measurement_sampler_state.configurations.clone()
@@ -1900,7 +1918,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
         assert torch.equal(p, b)
     assert torch.equal(st_ma.sampler_rng.get_state(), prod_rng_before)
     assert torch.equal(st_ma.estimator_rng.get_state(), prod_erng_before)
-    assert torch.equal(st_ma.sampler_state.configurations, prod_chains_before)
+    assert torch.equal(_chain_rows(st_ma.sampler_state), prod_chains_before)
     assert torch.equal(drv_ma.measurement_rng.get_state(), meas_rng_before)
     assert torch.equal(drv_ma.measurement_estimator_rng.get_state(), meas_erng_before)
     assert torch.equal(drv_ma.measurement_sampler_state.configurations, meas_chains_before)
@@ -1928,6 +1946,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     # Retry after clearing faults matches clean twin bit-for-bit!
     obs1_a = drv_ma.measure({"Mx": Mx})
     obs1_b = drv_mb.measure({"Mx": Mx})
+    assert obs1_a is not None and obs1_b is not None
     np.testing.assert_allclose(obs1_a["Mx"], obs1_b["Mx"], atol=1e-14, rtol=0.0)
     assert torch.equal(
         drv_ma.measurement_sampler_state.configurations,
@@ -1989,7 +2008,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     for p1, p2 in zip(m_plain.parameters(), m_obs.parameters(), strict=True):
         assert torch.equal(p1, p2)
     assert torch.equal(s_plain.sampler_rng.get_state(), s_obs.sampler_rng.get_state())
-    assert torch.equal(s_plain.sampler_state.configurations, s_obs.sampler_state.configurations)
+    assert torch.equal(_chain_rows(s_plain.sampler_state), _chain_rows(s_obs.sampler_state))
 
     # Part 3: Dynamics checkpoint round-trip (continuous 4 steps == 2 steps + save/load + 2 steps)
     # Also tests frozen parameters and mismatch rejection!
@@ -2277,16 +2296,14 @@ def _u8_worker(rank: int, world_size: int, store_path: str, chk_path: str, ref_p
         orig_exact_sample = exact_s.sample
         fail_mode = {"which": None, "calls": 0}
 
-        def guarded_exact_sample(model_obj, *, n_samples, generator, state=None):
+        def guarded_exact_sample(model, *, n_samples, generator, state=None):
             fail_mode["calls"] += 1
             # During Euler step: call 1 = production stage 0, call 2 = shadow or measurement
             if rank == 1 and fail_mode["which"] == "step_diag" and fail_mode["calls"] == 2:
                 raise RuntimeError("rank-1 diagnostic sampling boom")
             if rank == 1 and fail_mode["which"] == "standalone_measure":
                 raise RuntimeError("rank-1 standalone measure sampling boom")
-            return orig_exact_sample(
-                model_obj, n_samples=n_samples, generator=generator, state=state
-            )
+            return orig_exact_sample(model, n_samples=n_samples, generator=generator, state=state)
 
         exact_s.sample = guarded_exact_sample
         st_diag = MCState(m_diag, exact_s, n_samples=6, seed=88, parallel=parallel)
@@ -2428,14 +2445,15 @@ def test_u8_distributed_global_weights_uneven_and_empty_ranks(tmp_path: Path):
 
     store = str(tmp_path / "gloo_store")
     chk = str(tmp_path / "dist_tdvp.chk")
-    ctx = mp.start_processes(_u8_worker, args=(3, store, chk, ref), nprocs=3, join=False)
+    ctx = start_processes(_u8_worker, args=(3, store, chk, ref), nprocs=3, join=False)
+    assert ctx is not None
     try:
         deadline = perf_counter() + 120.0
         while not ctx.join(timeout=max(0.1, deadline - perf_counter())):
             if perf_counter() >= deadline:
                 raise TimeoutError("U8 distributed worker timed out (possible collective hang)")
     except BaseException:
-        for proc in ctx.processes:
+        for proc in cast(list[BaseProcess], ctx.processes):
             if proc.is_alive():
                 proc.terminate()
         raise

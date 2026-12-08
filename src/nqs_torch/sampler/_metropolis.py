@@ -68,6 +68,7 @@ class MetropolisSampler:
                 "positive chain and sweep sizes and nonnegative n_discard are required"
             )
         self._graph_cache = None
+        self._fp64_graph_enabled = True
 
     def graph_report(self):
         """Return bounded CUDA Graph cache statistics if initialized, else None."""
@@ -190,20 +191,19 @@ class MetropolisSampler:
                 from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
 
                 result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
-            elif identity is None and use_fp64_sampler_graph(x.device):
-                cache = self._graph_cache
-                if cache is not False:
-                    from nqs_torch._kernels.native.cuda.sampler_graph import (
-                        SamplerGraphCache,
-                        replay_fp64_trajectory,
-                    )
+            elif identity is None and self._fp64_graph_enabled and use_fp64_sampler_graph(x.device):
+                from nqs_torch._kernels.native.cuda.sampler_graph import (
+                    SamplerGraphCache,
+                    replay_fp64_trajectory,
+                )
 
-                    if cache is None:
-                        cache = self._graph_cache = SamplerGraphCache()
-                    result = replay_fp64_trajectory(
-                        cache, self, model, x, logs, n_samples, steps, discard, generator
-                    )
-            elif discard >= 256 and identity is None:
+                cache = self._graph_cache
+                if cache is None:
+                    cache = self._graph_cache = SamplerGraphCache()
+                result = replay_fp64_trajectory(
+                    cache, self, model, x, logs, n_samples, steps, discard, generator
+                )
+            elif discard >= 256 and identity is None and self._fp64_graph_enabled:
                 from nqs_torch._kernels.native.cuda.sampler_graph import replay_burn_in
 
                 result = replay_burn_in(self, model, x, logs, n_samples, steps, discard, generator)

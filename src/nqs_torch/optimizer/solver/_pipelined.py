@@ -74,15 +74,13 @@ def pipelined_conjugate_gradient(
     norm = rhs_square.sqrt()
     limit_val = rhs_sq_val * (tolerance * tolerance)
 
-    use_guess = (
-        initial_guess is not None
-        and isinstance(initial_guess, torch.Tensor)
+    if (
+        isinstance(initial_guess, torch.Tensor)
         and initial_guess.shape == rhs.shape
         and initial_guess.device == rhs.device
         and initial_guess.dtype == rhs.dtype
         and bool(torch.isfinite(initial_guess).all())
-    )
-    if use_guess:
+    ):
         x = initial_guess.detach().clone()
         r = rhs - apply(x)
         r_sq = float(_dot1(r, r).item())
