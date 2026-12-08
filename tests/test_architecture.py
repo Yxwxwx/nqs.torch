@@ -22,6 +22,7 @@ DOMAINS = {
     "local_energy",
     "logging",
     "models",
+    "objective",
     "optimizer",
     "sampler",
     "vqs",
@@ -83,24 +84,38 @@ def test_import_boundaries():
                 reason = "native build entry points belong in _native"
             elif layer == "hilbert" and target in DOMAINS:
                 reason = "Hilbert spaces are independent of their algorithm consumers"
-            elif layer == "models" and target in {"hamiltonian", "driver", "dynamics"}:
-                reason = "wavefunctions are independent of Hamiltonians and VMC/TDVP drivers"
-            elif layer == "gradient" and target in {"driver", "dynamics", "optimizer"}:
-                reason = "derivative computation does not select a training or dynamics update"
+            elif layer == "models" and target in {"hamiltonian", "driver", "dynamics", "objective"}:
+                reason = "wavefunctions are independent of Hamiltonians, objectives, and VMC/TDVP drivers"
+            elif layer == "gradient" and target in {"driver", "dynamics", "objective", "optimizer"}:
+                reason = "derivative computation does not select an objective, training, or dynamics update"
             elif layer in {"sampler", "estimator"} and target in {
                 "driver",
                 "dynamics",
+                "objective",
                 "optimizer",
             }:
-                reason = "sampling and estimation do not select or apply training/dynamics updates"
-            elif layer == "optimizer" and target in {"driver", "dynamics", "hamiltonian", "models"}:
+                reason = (
+                    "sampling and estimation do not depend on objectives, optimizers, or drivers"
+                )
+            elif layer == "optimizer" and target in {
+                "driver",
+                "dynamics",
+                "hamiltonian",
+                "models",
+                "objective",
+            }:
                 reason = "natural-gradient solvers consume numerical data and model capabilities"
+            elif layer == "objective" and target in {"driver", "dynamics", "models"}:
+                reason = (
+                    "objectives remain independent of drivers, dynamics, and concrete model classes"
+                )
             elif layer == "dynamics" and target in {"driver", "hamiltonian", "models"}:
                 reason = "dynamics layers remain independent of drivers, Hamiltonians, and specific models"
             elif layer == "hamiltonian" and target in {
                 "models",
                 "sampler",
                 "gradient",
+                "objective",
                 "optimizer",
                 "estimator",
                 "vqs",

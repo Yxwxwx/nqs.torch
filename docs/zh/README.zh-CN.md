@@ -65,6 +65,7 @@ pip install 'nqs-torch[cu126]' --extra-index-url https://download.pytorch.org/wh
 - **稀疏 ED。** 在 CPU 上调用 SciPy ARPACK，在 GPU 和多卡场景下使用 restarted block Rayleigh–Ritz，支持组装 CSR 矩阵、matrix-free 算符以及按行切分的多 GPU 求解。（[多 GPU ED](../../examples/distributed_ed.py)）
 - **批量 local energy。** 提供 `exact`、`semistochastic` 与 `direct` 重要性抽样估计器，自动对压缩组态去重并按显存预算流式求值。（[Semistochastic 与 direct local energy](../../examples/semistochastic_local_energy.py)）
 - **可组合的 VMC、显存预算与精度控制。** 自由搭配 Metropolis 或 autoregressive sampler、local energy 估计器、标准 PyTorch optimizer 以及自然梯度 preconditioner（`SR`、`MinSR`、`MatrixFreeSR`），支持按 rank 规划显存的 `MemoryPolicy`、多 GPU 行分片与隐式对偶 CG 求解、可选混合精度训练与 `float64` 精修，以及原子写入的 HDF5 checkpoint 续算。（[自定义 VMC](../../examples/custom_vmc.py) · [显存预算 VMC](../../examples/memory_budget_vmc.py) · [混合精度 VMC](../../examples/mixed_precision_vmc.py)）
+- **激发态与多态 VMC。** 支持顺序 `OverlapPenalty` / `SubspaceProjectorPenalty` 与联合 Natural Excited States（`NES`），通用兼容物理 `NNBF`/`SpinAdaptedNNBF`（含多空间轨道组 `n_orbital_sets`）、自回归 `Transformer`、混合 TN + NN 及普通 `nn.Module`，配备节点安全多列作用、公共测度与 tuple 采样、独立 Ritz 与跃迁估计及版本化 HDF5 续算。（[三类 ansatz 激发态示例](../../examples/excited_states.py) · [分子激发态示例](../../examples/molecular_excited_states.py)）
 - **实/虚时间 TDVP 与 tVMC。** 在静态、平滑含时或分段 quench Hamiltonian 下演化任意 `nn.Module` 波函数，支持确定性 `FullSumState`（含自适应 RK23/RK45 + FSAL）与随机 `MCState`（`ResampleEachStage` / `ReweightWithinStep`），提供谱滤波/SVD/MinSR/MatrixFree 切空间求解器、冻结参数子空间与事务级 HDF5 动力学 checkpoint。（[1D Ising TDVP](../../examples/tdvp_netket_ising.py) · [Hofstadter tVMC](../../examples/tvmc_laqx_hofstadter.py)）
 
 ## 文档导航

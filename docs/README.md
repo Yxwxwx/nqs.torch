@@ -23,6 +23,7 @@ Each guide explains the physics and API contract first, then notes which runtime
 | Low-lying eigenpairs on CPU, GPU, or multiple GPUs | [Sparse exact diagonalization](exact.md) |
 | Exact, semistochastic, and direct local-energy estimators | [Batch local energy](local_energy.md) |
 | Sampling, SR / MinSR / MatrixFreeSR, multi-GPU runs, and checkpoints | [Variational Monte Carlo](vmc.md) |
+| Sequential overlap penalty, NES multi-state VMC, Ritz analysis, and spin diagnostics | [Excited states and multi-state VMC](excited_states.md) |
 | Real- and imaginary-time FullSum TDVP, Monte Carlo tVMC, and checkpoints | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
 | Per-rank workspace limits and row-sharded / implicit-dual MinSR | [Memory budgets](memory.md) |
 
