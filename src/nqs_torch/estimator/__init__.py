@@ -11,7 +11,28 @@ from nqs_torch.local_energy._api import _local_energy, _unique_centers
 from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
 from nqs_torch.wavefunction import inference_chunk_size
 
+from ._cross_state import (
+    GeneralizedRitzResult,
+    SubspaceEstimate,
+    estimate_subspace,
+    solve_generalized_ritz,
+    subspace_principal_angles,
+)
 from ._observations import Observations, observe_counts
+from ._spin import OneBodyOperator, SpinSquaredOperator
+
+__all__ = [
+    "GeneralizedRitzResult",
+    "LocalEnergyEstimator",
+    "Observations",
+    "OneBodyOperator",
+    "SpinSquaredOperator",
+    "SubspaceEstimate",
+    "estimate_subspace",
+    "observe_counts",
+    "solve_generalized_ritz",
+    "subspace_principal_angles",
+]
 
 
 @dataclass(frozen=True)

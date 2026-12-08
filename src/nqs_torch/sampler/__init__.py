@@ -3,13 +3,29 @@
 from ._autoregressive import AutoregressiveSampler
 from ._exact import ExactSampler
 from ._metropolis import MetropolisSampler, SamplerState
+from ._multistate import (
+    ExactSum,
+    GuidedMixture,
+    MeasureBatch,
+    MeasureSamplerState,
+    NESMetropolis,
+    TupleBatch,
+    TupleSamplerState,
+)
 from ._state import SampleBatch, Sampler
 
 __all__ = [
     "AutoregressiveSampler",
     "ExactSampler",
+    "ExactSum",
+    "GuidedMixture",
+    "MeasureBatch",
+    "MeasureSamplerState",
     "MetropolisSampler",
+    "NESMetropolis",
     "SampleBatch",
     "Sampler",
     "SamplerState",
+    "TupleBatch",
+    "TupleSamplerState",
 ]

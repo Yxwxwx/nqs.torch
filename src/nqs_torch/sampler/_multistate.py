@@ -1,0 +1,1154 @@
+"""Multi-state and tuple samplers, explicit measure batches, and exact sector summation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from math import isfinite, log
+from operator import index
+from typing import Any, Literal
+
+import torch
+
+from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._wavefunction import scale_amplitude, wavefunction_values
+from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert._configuration import bounded_dimension
+from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
+
+from ._autoregressive import AutoregressiveSampler
+from .rules import ConstrainedRule
+
+
+@dataclass(frozen=True)
+class MeasureBatch:
+    """Rank-local physical configurations [B, L] with a frozen unnormalized measure log u(x)."""
+
+    configurations: torch.Tensor
+    log_measure: torch.Tensor
+    weights: torch.Tensor | None = None
+    counts: torch.Tensor | None = None
+    chain_ids: torch.Tensor | None = None
+    time_ids: torch.Tensor | None = None
+    proposal_log_prob: torch.Tensor | None = None
+    guide_identity: str | None = None
+    model_revision: tuple | None = None
+    n_draws_local: int | None = None
+    n_draws_global: int | None = None
+
+    def __post_init__(self):
+        x = self.configurations
+        if not isinstance(x, torch.Tensor) or x.dtype != torch.int64 or x.ndim != 2:
+            raise TypeError("MeasureBatch.configurations must be an int64 tensor [B, L]")
+        lm = self.log_measure
+        if (
+            not isinstance(lm, torch.Tensor)
+            or lm.shape != (len(x),)
+            or lm.device != x.device
+            or not lm.is_floating_point()
+        ):
+            raise ValueError(
+                "MeasureBatch.log_measure must be a real tensor [B] on the same device"
+            )
+        for name in ("weights", "counts", "chain_ids", "time_ids", "proposal_log_prob"):
+            val = getattr(self, name)
+            if val is not None and (
+                not isinstance(val, torch.Tensor)
+                or val.shape != (len(x),)
+                or val.device != x.device
+            ):
+                raise ValueError(
+                    f"MeasureBatch.{name} must have shape [B] on the configuration device"
+                )
+        if self.counts is not None and (self.chain_ids is not None or self.time_ids is not None):
+            raise ValueError("counts cannot replace ordered chain observations")
+
+    def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
+        """Return local FP64 weights whose global sum over ``parallel`` equals 1."""
+        x = self.configurations
+        w = torch.ones(len(x), dtype=torch.float64, device=x.device)
+        if self.weights is not None:
+            w.mul_(self.weights.detach().to(torch.float64))
+        if self.counts is not None:
+            w.mul_(self.counts.to(torch.float64))
+        valid = torch.isfinite(w) & (w >= 0)
+        if self.weights is not None:
+            valid &= (self.weights >= 0) & torch.isfinite(self.weights)
+        if self.counts is not None:
+            valid &= self.counts >= 0
+        mass, invalid = parallel.sum_(torch.stack((w.sum(), (~valid).sum().to(torch.float64))))
+        if invalid > 0 or not torch.isfinite(mass) or mass <= 0:
+            raise ValueError(
+                "MeasureBatch needs finite nonnegative weights with positive global mass"
+            )
+        return w / mass
+
+
+@dataclass(frozen=True)
+class TupleBatch:
+    """Rank-local NES tuple configurations [B, K, L] with a frozen measure log u(X).
+
+    Explicitly distinct from physical [B, L] batches: statistics, counts, and sample-space
+    Gram dimensions are indexed by complete tuples [B], never flattened B*K physical rows.
+    """
+
+    configurations: torch.Tensor
+    log_measure: torch.Tensor
+    weights: torch.Tensor | None = None
+    counts: torch.Tensor | None = None
+    chain_ids: torch.Tensor | None = None
+    time_ids: torch.Tensor | None = None
+    proposal_log_prob: torch.Tensor | None = None
+    guide_identity: str | None = None
+    model_revision: tuple | None = None
+    n_draws_local: int | None = None
+    n_draws_global: int | None = None
+
+    def __post_init__(self):
+        x = self.configurations
+        if not isinstance(x, torch.Tensor) or x.dtype != torch.int64 or x.ndim != 3:
+            raise TypeError("TupleBatch.configurations must be an int64 tensor [B, K, L]")
+        lm = self.log_measure
+        if (
+            not isinstance(lm, torch.Tensor)
+            or lm.shape != (len(x),)
+            or lm.device != x.device
+            or not lm.is_floating_point()
+        ):
+            raise ValueError("TupleBatch.log_measure must be a real tensor [B] on the same device")
+        for name in ("weights", "counts", "chain_ids", "time_ids", "proposal_log_prob"):
+            val = getattr(self, name)
+            if val is not None and (
+                not isinstance(val, torch.Tensor)
+                or val.shape != (len(x),)
+                or val.device != x.device
+            ):
+                raise ValueError(
+                    f"TupleBatch.{name} must have shape [B] on the configuration device"
+                )
+        if self.counts is not None and (self.chain_ids is not None or self.time_ids is not None):
+            raise ValueError("counts cannot replace ordered chain observations")
+
+    @property
+    def n_tuples(self) -> int:
+        return int(self.configurations.shape[0])
+
+    @property
+    def n_states(self) -> int:
+        return int(self.configurations.shape[1])
+
+    def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
+        """Return local FP64 tuple weights whose global sum over ``parallel`` equals 1."""
+        x = self.configurations
+        w = torch.ones(len(x), dtype=torch.float64, device=x.device)
+        if self.weights is not None:
+            w.mul_(self.weights.detach().to(torch.float64))
+        if self.counts is not None:
+            w.mul_(self.counts.to(torch.float64))
+        valid = torch.isfinite(w) & (w >= 0)
+        if self.weights is not None:
+            valid &= (self.weights >= 0) & torch.isfinite(self.weights)
+        if self.counts is not None:
+            valid &= self.counts >= 0
+        mass, invalid = parallel.sum_(torch.stack((w.sum(), (~valid).sum().to(torch.float64))))
+        if invalid > 0 or not torch.isfinite(mass) or mass <= 0:
+            raise ValueError(
+                "TupleBatch needs finite nonnegative weights with positive global mass"
+            )
+        return w / mass
+
+    def coalesce(self) -> "TupleBatch":
+        """Coalesce identical complete [K, L] tuples into unique tuples with integer counts."""
+        x = self.configurations
+        if len(x) <= 1 or self.counts is not None:
+            return self
+        b, k, length = x.shape
+        flat = x.reshape(b, k * length)
+        uniq_flat, inverse, counts = torch.unique(
+            flat, dim=0, return_inverse=True, return_counts=True
+        )
+        if len(uniq_flat) == b:
+            return self
+        # First occurrence index for log_measure and proposal_log_prob (identical for equal tuples)
+        first = torch.empty(len(uniq_flat), dtype=torch.int64, device=x.device)
+        first.scatter_(0, inverse, torch.arange(b, device=x.device))
+        new_weights = None
+        if self.weights is not None:
+            w_sum = torch.zeros(len(uniq_flat), dtype=torch.float64, device=x.device)
+            w_sum.index_add_(0, inverse, self.weights.to(torch.float64))
+            new_weights = w_sum / counts.to(torch.float64)
+        return TupleBatch(
+            configurations=uniq_flat.reshape(len(uniq_flat), k, length),
+            log_measure=self.log_measure[first],
+            weights=new_weights,
+            counts=counts.to(torch.int64),
+            proposal_log_prob=None
+            if self.proposal_log_prob is None
+            else self.proposal_log_prob[first],
+            guide_identity=self.guide_identity,
+            model_revision=self.model_revision,
+            n_draws_local=self.n_draws_local or b,
+            n_draws_global=self.n_draws_global,
+        )
+
+
+@dataclass
+class MeasureSamplerState:
+    """Persistent chain state for GuidedMixture MCMC."""
+
+    configurations: torch.Tensor
+    sweeps: int = 0
+    accepted: int = 0
+    attempts: int = 0
+    guide_identity: str | None = None
+
+    @property
+    def acceptance_rate(self) -> float | None:
+        return self.accepted / self.attempts if self.attempts else None
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "kind": "MeasureSamplerState",
+            "configurations": self.configurations.detach().clone(),
+            "sweeps": int(self.sweeps),
+            "accepted": int(self.accepted),
+            "attempts": int(self.attempts),
+            "guide_identity": self.guide_identity,
+        }
+
+    def set_state(self, payload: dict[str, Any]) -> None:
+        device = self.configurations.device
+        self.configurations = payload["configurations"].to(device=device, dtype=torch.int64).clone()
+        self.sweeps = int(payload["sweeps"])
+        self.accepted = int(payload["accepted"])
+        self.attempts = int(payload["attempts"])
+        self.guide_identity = payload.get("guide_identity")
+
+    def clone(self) -> "MeasureSamplerState":
+        return MeasureSamplerState(
+            configurations=self.configurations.detach().clone(),
+            sweeps=self.sweeps,
+            accepted=self.accepted,
+            attempts=self.attempts,
+            guide_identity=self.guide_identity,
+        )
+
+
+@dataclass
+class TupleSamplerState:
+    """Persistent [n_chains, K, L] chain state for NESMetropolis."""
+
+    configurations: torch.Tensor
+    sweeps: int = 0
+    accepted: int = 0
+    attempts: int = 0
+    guide_identity: str | None = None
+
+    @property
+    def acceptance_rate(self) -> float | None:
+        return self.accepted / self.attempts if self.attempts else None
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "kind": "TupleSamplerState",
+            "configurations": self.configurations.detach().clone(),
+            "sweeps": int(self.sweeps),
+            "accepted": int(self.accepted),
+            "attempts": int(self.attempts),
+            "guide_identity": self.guide_identity,
+        }
+
+    def set_state(self, payload: dict[str, Any]) -> None:
+        device = self.configurations.device
+        self.configurations = payload["configurations"].to(device=device, dtype=torch.int64).clone()
+        self.sweeps = int(payload["sweeps"])
+        self.accepted = int(payload["accepted"])
+        self.attempts = int(payload["attempts"])
+        self.guide_identity = payload.get("guide_identity")
+
+    def clone(self) -> "TupleSamplerState":
+        return TupleSamplerState(
+            configurations=self.configurations.detach().clone(),
+            sweeps=self.sweeps,
+            accepted=self.accepted,
+            attempts=self.attempts,
+            guide_identity=self.guide_identity,
+        )
+
+
+class ExactSum:
+    """Deterministic physical Hilbert-space enumeration (D states, never D^K tuples)."""
+
+    is_exact_sum = True
+
+    def __init__(self, *, max_states: int = 100_000, memory_budget_bytes: int = 1 << 30):
+        self.max_states = index(max_states)
+        self.memory_budget_bytes = index(memory_budget_bytes)
+        if self.max_states < 1 or self.memory_budget_bytes < 1:
+            raise ValueError("max_states and memory_budget_bytes must be positive")
+        self._cache: tuple[int, torch.device, int, int, torch.Tensor] | None = None
+
+    def configurations(
+        self, space, *, device: torch.device, parallel: SampleParallel = SampleParallel()
+    ) -> torch.Tensor:
+        bytes_per_state = 8 * len(space.dims) + 128
+        dim = bounded_dimension(
+            space,
+            max_states=self.max_states,
+            memory_budget_bytes=self.memory_budget_bytes,
+            bytes_per_state=bytes_per_state,
+        )
+        offset, count = parallel.partition(dim)
+        if (
+            self._cache is not None
+            and self._cache[0] == id(space)
+            and self._cache[1] == device
+            and self._cache[2] == offset
+            and self._cache[3] == count
+        ):
+            return self._cache[4]
+        x = space.index.unrank(torch.arange(offset, offset + count, device=device))
+        self._cache = (id(space), device, offset, count, x)
+        return x
+
+
+def _resolve_guide(space, guide):
+    resolved = space.constrained_proposal if guide is None else guide
+    if not hasattr(resolved, "sample") or not hasattr(resolved, "log_probability"):
+        raise TypeError("guide must provide .sample(n, generator=...) and .log_probability(x)")
+    return resolved
+
+
+def _guide_identity(guide) -> str:
+    return f"{type(guide).__module__}.{type(guide).__qualname__}"
+
+
+def _extract_components(target) -> list[torch.nn.Module]:
+    """Extract single-state component modules from a container or sequence without importing models."""
+    if isinstance(target, (list, tuple)):
+        return list(target)
+    if hasattr(target, "states") and hasattr(target, "n_states"):
+        return list(target.states)
+    if hasattr(target, "n_states") and hasattr(target, "state_view"):
+        return [target.state_view(i) for i in range(int(target.n_states))]
+    return [target]
+
+
+def _can_sample_ar(module: torch.nn.Module) -> bool:
+    if hasattr(module, "model") and hasattr(module, "verify_immutable"):
+        return _can_sample_ar(module.model)
+    return conditional_log_probs.resolve(module) is not None
+
+
+def _eval_log_abs_components(
+    components: list[torch.nn.Module], x: torch.Tensor, chunk_size: int
+) -> torch.Tensor:
+    """Return [B, M] FP64 log |psi_m(x)| for each component (exact -inf at nodes)."""
+    m = len(components)
+    if len(x) == 0:
+        return torch.empty((0, m), dtype=torch.float64, device=x.device)
+    cols = []
+    for comp in components:
+        parts = []
+        for batch in x.split(chunk_size):
+            vals = wavefunction_values(comp, batch)
+            parts.append(vals.real.to(torch.float64))
+        cols.append(torch.cat(parts, dim=0))
+    return torch.stack(cols, dim=1)
+
+
+def _eval_family_rows_scaled(
+    family, rows: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
+) -> torch.Tensor:
+    """Evaluate exp(-col_scales) * psi_a(rows) [N, K] in FP64/complex128 for MCMC updates."""
+    n = len(rows)
+    k = len(col_scales)
+    if n == 0:
+        return torch.empty((0, k), dtype=torch.complex128, device=rows.device)
+    amp_fn = getattr(family, "amplitude", None)
+    chunks = []
+    for start in range(0, n, chunk_size):
+        sub = rows[start : start + chunk_size]
+        if amp_fn is not None:
+            val = amp_fn(sub, log_scale=col_scales)
+        else:
+            logs = family(sub)
+            lr = logs.real.to(torch.float64)
+            is_n = lr.isneginf()
+            sr = torch.where(is_n, torch.zeros_like(lr), lr)
+            if logs.is_complex():
+                si = torch.where(is_n, torch.zeros_like(logs.imag), logs.imag).to(torch.float64)
+                u = torch.polar(torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr)), si)
+            else:
+                u = torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr))
+            val = scale_amplitude(u, sr - col_scales[None, :])
+        chunks.append(val.to(torch.complex128 if val.is_complex() else torch.float64))
+    dt = chunks[0].dtype
+    for c in chunks[1:]:
+        dt = torch.promote_types(dt, c.dtype)
+    return torch.cat([c.to(dt) for c in chunks], dim=0)
+
+
+def _det_log_abs_from_phi(phi: torch.Tensor) -> torch.Tensor:
+    if len(phi) == 0:
+        return torch.empty(0, dtype=torch.float64, device=phi.device)
+    if phi.shape[-1] == 1:
+        return phi[:, 0, 0].abs().log().to(torch.float64)
+    _, logabsdet = torch.linalg.slogdet(phi)
+    return logabsdet.to(torch.float64)
+
+
+def _eval_det_log_abs(
+    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
+) -> torch.Tensor:
+    """Evaluate log |det(exp(-col_scales) * Phi(X))| [B] for tuples [B, K, L] in FP64."""
+    b, k, length = x_tuples.shape
+    if b == 0:
+        return torch.empty(0, dtype=torch.float64, device=x_tuples.device)
+    flat = x_tuples.reshape(b * k, length)
+    phi = _eval_family_rows_scaled(
+        family, flat, col_scales, max(1, (chunk_size // max(1, k)) * k)
+    ).reshape(b, k, k)
+    return _det_log_abs_from_phi(phi)
+
+
+class GuidedMixture:
+    """Common-measure physical configuration sampler for Route A and cross-state evaluation.
+
+    Samples from an unnormalized mixture over candidate/reference states plus a full-support
+    guide r(x):
+        u(x) = sum_a w_a exp(-2 s_a) |psi_a(x)|^2 + guide_strength * r(x)
+    Never assumes unnormalized models (NNBF, TN, ProductWavefunction) provide exact Born
+    normalization. When ``mode='auto'`` or ``'ar_mixture'`` and all components expose
+    verified normalized autoregressive sampling, draws exact IID mixture samples with exact
+    normalized log density.
+    """
+
+    def __init__(
+        self,
+        *,
+        guide=None,
+        guide_strength: float = 1e-3,
+        component_weights: tuple[float, ...] | list[float] | None = None,
+        mode: Literal["auto", "metropolis", "ar_mixture", "importance"] = "auto",
+        rule=None,
+        guide_jump_prob: float = 0.25,
+        n_chains: int = 64,
+        sweep_size: int = 1,
+        n_discard: int = 16,
+    ):
+        if mode not in ("auto", "metropolis", "ar_mixture", "importance"):
+            raise ValueError(
+                "GuidedMixture mode must be 'auto', 'metropolis', 'ar_mixture', or 'importance'"
+            )
+        self.guide = guide
+        self.guide_strength = float(guide_strength)
+        if not isfinite(self.guide_strength) or self.guide_strength < 0:
+            raise ValueError("guide_strength must be finite and nonnegative")
+        if mode == "importance" and self.guide_strength < 0:
+            raise ValueError("importance mode requires nonnegative guide_strength")
+        self.component_weights = (
+            None if component_weights is None else tuple(float(w) for w in component_weights)
+        )
+        if self.component_weights is not None and any(
+            not isfinite(w) or w <= 0 for w in self.component_weights
+        ):
+            raise ValueError("component_weights must be finite and strictly positive")
+        self.mode = mode
+        self.rule = ConstrainedRule() if rule is None else rule
+        self.guide_jump_prob = float(guide_jump_prob)
+        if not 0.0 <= self.guide_jump_prob <= 1.0:
+            raise ValueError("guide_jump_prob must lie in [0, 1]")
+        self.n_chains = index(n_chains)
+        self.sweep_size = index(sweep_size)
+        self.n_discard = index(n_discard)
+        if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
+            raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
+        self.diagnostics: dict[str, Any] = {}
+
+    @torch.no_grad()
+    def sample_measure(
+        self,
+        space,
+        target,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: MeasureSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[MeasureBatch, MeasureSamplerState | None]:
+        """Draw ``n_samples`` rank-local configurations with frozen log_measure."""
+        n_samples = index(n_samples)
+        if n_samples < 0:
+            raise ValueError("n_samples must be nonnegative")
+        device = generator.device
+        guide = _resolve_guide(space, self.guide)
+        gid = _guide_identity(guide)
+        components = _extract_components(target)
+        m = len(components)
+        if self.component_weights is not None:
+            if len(self.component_weights) != m:
+                raise ValueError(
+                    f"expected {m} component_weights, got {len(self.component_weights)}"
+                )
+            w_comp = torch.tensor(self.component_weights, dtype=torch.float64, device=device)
+        else:
+            w_comp = torch.ones(m, dtype=torch.float64, device=device)
+        log_w = w_comp.log()
+
+        all_ar = all(_can_sample_ar(c) for c in components)
+        if self.mode == "ar_mixture" and not all_ar:
+            raise TypeError(
+                "GuidedMixture(mode='ar_mixture') requires all components to support normalized AR sampling"
+            )
+        effective_mode = (
+            "ar_mixture"
+            if (self.mode == "auto" and all_ar)
+            else ("metropolis" if self.mode == "auto" else self.mode)
+        )
+
+        if n_samples == 0:
+            if effective_mode == "metropolis" and parallel.group is not None:
+                # Participate in all_reduce(max) collectives with -inf sentinels so empty ranks never deadlock
+                neg_inf_comp = torch.full((m,), -torch.inf, dtype=torch.float64, device=device)
+                parallel.max_(neg_inf_comp)
+                neg_inf_r = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+                parallel.max_(neg_inf_r)
+            empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
+            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+            self.diagnostics = {
+                "mode": effective_mode,
+                "n_samples_local": 0,
+                "acceptance_rate": None,
+            }
+            return MeasureBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
+
+        if effective_mode == "importance":
+            x, log_q = guide.sample(n_samples, generator=generator)
+            self.diagnostics = {
+                "mode": "importance",
+                "n_samples_local": n_samples,
+                "acceptance_rate": None,
+                "guide_identity": gid,
+            }
+            return (
+                MeasureBatch(
+                    configurations=x,
+                    log_measure=log_q.to(torch.float64),
+                    proposal_log_prob=log_q.to(torch.float64),
+                    guide_identity=gid,
+                    n_draws_local=n_samples,
+                ),
+                None,
+            )
+
+        if effective_mode == "ar_mixture":
+            # Exact normalized mixture: alpha_a = w_a / Z, alpha_g = eps / Z
+            eps = self.guide_strength
+            total_w = float(w_comp.sum().item()) + eps
+            probs = torch.cat((w_comp, w_comp.new_tensor([eps]))) / total_w
+            log_probs = probs.clamp_min(1e-300).log()
+            comp_ids = torch.multinomial(
+                probs, num_samples=n_samples, replacement=True, generator=generator
+            )
+            x_out = torch.empty((n_samples, len(space.dims)), dtype=torch.int64, device=device)
+            ar_sampler = AutoregressiveSampler(space, method="iid", chunk_size=chunk_size)
+            log_norms = []
+            for idx, comp in enumerate(components):
+                raw_comp = (
+                    comp.model
+                    if (hasattr(comp, "model") and hasattr(comp, "verify_immutable"))
+                    else comp
+                )
+                ln = log_born_normalizer(raw_comp, space=space, device=device)
+                log_norms.append(0.0 if ln is None else float(ln.item()))
+                mask = comp_ids == idx
+                cnt = int(mask.sum().item())
+                if cnt > 0:
+                    sb, _ = ar_sampler.sample(raw_comp, n_samples=cnt, generator=generator)
+                    x_out[mask] = sb.configurations
+            g_mask = comp_ids == m
+            g_cnt = int(g_mask.sum().item())
+            if g_cnt > 0:
+                xg, _ = guide.sample(g_cnt, generator=generator)
+                x_out[g_mask] = xg
+            # Exact log mixture density log q(x) = logsumexp(log(alpha_a) + 2*Re(log psi_a) - log Z_a, log(alpha_g) + log r(x))
+            # Evaluate on unwrapped AR models so any FrozenState.log_scale_offset does not shift normalized log p_a(x).
+            raw_components = [
+                c.model if (hasattr(c, "model") and hasattr(c, "verify_immutable")) else c
+                for c in components
+            ]
+            log_abs = _eval_log_abs_components(raw_components, x_out, chunk_size)
+            ln_t = torch.tensor(log_norms, dtype=torch.float64, device=device)
+            terms = [log_probs[i] + 2.0 * log_abs[:, i] - ln_t[i] for i in range(m)]
+            if eps > 0.0:
+                log_r = guide.log_probability(x_out).to(torch.float64)
+                terms.append(log_probs[m] + log_r)
+            log_u = torch.logsumexp(torch.stack(terms, dim=1), dim=1)
+            self.diagnostics = {
+                "mode": "ar_mixture",
+                "n_samples_local": n_samples,
+                "acceptance_rate": 1.0,
+                "guide_identity": gid,
+            }
+            return (
+                MeasureBatch(
+                    configurations=x_out,
+                    log_measure=log_u,
+                    proposal_log_prob=log_u,
+                    guide_identity=gid,
+                    n_draws_local=n_samples,
+                ),
+                None,
+            )
+
+        # General Metropolis-Hastings on common unnormalized measure u(x)
+        n_chains = self.n_chains
+        if state is None or state.configurations.shape != (n_chains, len(space.dims)):
+            x, _ = guide.sample(n_chains, generator=generator)
+            burn_in = self.n_discard
+        else:
+            x = state.configurations.to(device=device, dtype=torch.int64).clone()
+            burn_in = 0
+
+        # Freeze per-component log-scales s_a and guide anchor using current chain states (globally balanced)
+        probe_log_abs = _eval_log_abs_components(components, x, chunk_size)
+        probe_log_r = guide.log_probability(x).to(torch.float64)
+        local_comp_peak = probe_log_abs.amax(dim=0)
+        global_comp_peak = parallel.max_(local_comp_peak.clone())
+        comp_scales = torch.where(
+            global_comp_peak.isfinite(), global_comp_peak, torch.zeros_like(global_comp_peak)
+        )
+        local_r_peak = probe_log_r.max()
+        global_r_peak = parallel.max_(local_r_peak.clone())
+        r_anchor = (
+            global_r_peak if torch.isfinite(global_r_peak) else torch.zeros_like(global_r_peak)
+        )
+
+        eps = self.guide_strength
+        log_eps = log(eps) if eps > 0.0 else -float("inf")
+
+        def eval_log_u(
+            states_batch: torch.Tensor, known_log_r: torch.Tensor | None = None
+        ) -> torch.Tensor:
+            la = _eval_log_abs_components(components, states_batch, chunk_size)
+            terms = log_w[None, :] + 2.0 * (la - comp_scales[None, :])
+            if eps > 0.0:
+                lr = (
+                    guide.log_probability(states_batch).to(torch.float64)
+                    if known_log_r is None
+                    else known_log_r
+                )
+                # Anchor guide at r_anchor so guide_strength is on O(1) scale relative to balanced |psi_a|^2
+                g_term = (log_eps + lr - r_anchor)[:, None]
+                all_terms = torch.cat((terms, g_term), dim=1)
+            else:
+                all_terms = terms
+            return torch.logsumexp(all_terms, dim=1)
+
+        log_u = eval_log_u(x, probe_log_r)
+        if eps == 0.0:
+            for _ in range(32):
+                dead = ~torch.isfinite(log_u)
+                if not bool(dead.any()):
+                    break
+                fresh, fresh_r = guide.sample(n_chains, generator=generator)
+                x = torch.where(dead[:, None], fresh, x)
+                log_u = torch.where(dead, eval_log_u(x, fresh_r), log_u)
+            if not bool(torch.isfinite(log_u).all()):
+                raise NumericalValueError(
+                    "GuidedMixture(guide_strength=0) could not initialize chains away from nodes"
+                )
+
+        accepted_total = 0
+        attempts_total = 0
+        sweeps_done = 0
+
+        def one_sweep(cur_x: torch.Tensor, cur_lu: torch.Tensor):
+            nonlocal accepted_total, attempts_total, sweeps_done
+            for _ in range(self.sweep_size):
+                u_jump = torch.rand(
+                    1, dtype=torch.float64, device=device, generator=generator
+                ).item()
+                if u_jump < self.guide_jump_prob:
+                    prop, prop_lr = guide.sample(n_chains, generator=generator)
+                    cur_lr = guide.log_probability(cur_x).to(torch.float64)
+                    prop_lu = eval_log_u(prop, prop_lr)
+                    log_acc = (prop_lu - cur_lu) + (cur_lr - prop_lr)
+                    legal = torch.isfinite(prop_lu)
+                else:
+                    prop, corr = self.rule(space, cur_x, generator=generator)
+                    legal = space.contains(prop)
+                    cand = torch.where(legal[:, None], prop, cur_x)
+                    prop_lu = eval_log_u(cand)
+                    log_acc = prop_lu - cur_lu
+                    if corr is not None:
+                        log_acc = log_acc + corr.to(torch.float64)
+                    prop = cand
+                    legal = legal & torch.isfinite(prop_lu)
+                u = torch.rand(n_chains, dtype=torch.float64, device=device, generator=generator)
+                accept = legal & (u.clamp_min(1e-300).log() < log_acc)
+                cur_x = torch.where(accept[:, None], prop, cur_x)
+                cur_lu = torch.where(accept, prop_lu, cur_lu)
+                accepted_total += int(accept.sum().item())
+                attempts_total += n_chains
+            sweeps_done += 1
+            return cur_x, cur_lu
+
+        for _ in range(burn_in):
+            x, log_u = one_sweep(x, log_u)
+
+        steps_needed = (n_samples + n_chains - 1) // n_chains
+        xs = []
+        lus = []
+        cids = []
+        tids = []
+        chain_range = torch.arange(n_chains, dtype=torch.int64, device=device)
+        for t in range(steps_needed):
+            x, log_u = one_sweep(x, log_u)
+            xs.append(x.clone())
+            lus.append(log_u.clone())
+            cids.append(chain_range)
+            tids.append(torch.full((n_chains,), t, dtype=torch.int64, device=device))
+
+        all_x = torch.cat(xs, dim=0)[:n_samples]
+        all_lu = torch.cat(lus, dim=0)[:n_samples]
+        all_cid = torch.cat(cids, dim=0)[:n_samples]
+        all_tid = torch.cat(tids, dim=0)[:n_samples]
+
+        new_state = MeasureSamplerState(
+            configurations=x.detach().clone(),
+            sweeps=(state.sweeps if state is not None else 0) + sweeps_done,
+            accepted=accepted_total,
+            attempts=attempts_total,
+            guide_identity=gid,
+        )
+        self.diagnostics = {
+            "mode": "metropolis",
+            "n_samples_local": n_samples,
+            "n_chains": n_chains,
+            "acceptance_rate": new_state.acceptance_rate,
+            "guide_identity": gid,
+            "guide_strength": eps,
+            "guide_anchor_log_r": float(r_anchor.item()),
+            "component_log_scales": comp_scales.tolist(),
+        }
+        return (
+            MeasureBatch(
+                configurations=all_x,
+                log_measure=all_lu,
+                chain_ids=all_cid,
+                time_ids=all_tid,
+                guide_identity=gid,
+                n_draws_local=n_samples,
+            ),
+            new_state,
+        )
+
+
+class NESMetropolis:
+    """Tuple sampler for Natural Excited States on X = (x_1, ..., x_K) in D^K.
+
+    Modes:
+    - ``'guided'`` (default, node-safe): MCMC targeting
+      u(X) = |det Phi(X)|^2 exp(-2 s_Omega) + guide_strength * prod_i r(x_i).
+    - ``'born'``: pure determinant Born MCMC targeting |det Phi(X)|^2.
+    - ``'ar_mh'``: proposes replica rows from the full-support AR mixture
+      r_mix(x) = sum_a alpha_a p_a(x) + alpha_g r(x) with exact Metropolis-Hastings
+      correction (never mistakes independent per-head AR sampling for NES Born).
+    - ``'importance'``: IID product proposal q(X) = prod_i r_mix(x_i) (or prod_i r(x_i))
+      with exact log proposal density and ESS/tail diagnostics.
+    """
+
+    def __init__(
+        self,
+        *,
+        guide=None,
+        guide_strength: float = 1e-3,
+        mode: Literal["guided", "born", "ar_mh", "importance"] = "guided",
+        rule=None,
+        guide_jump_prob: float = 0.25,
+        n_chains: int = 64,
+        sweep_size: int = 1,
+        n_discard: int = 16,
+    ):
+        if mode not in ("guided", "born", "ar_mh", "importance"):
+            raise ValueError(
+                "NESMetropolis mode must be 'guided', 'born', 'ar_mh', or 'importance'"
+            )
+        self.guide = guide
+        self.guide_strength = float(guide_strength)
+        if not isfinite(self.guide_strength) or self.guide_strength < 0:
+            raise ValueError("guide_strength must be finite and nonnegative")
+        if mode in ("guided", "ar_mh") and self.guide_strength <= 0:
+            raise ValueError(
+                f"NESMetropolis(mode={mode!r}) requires guide_strength > 0 for full support"
+            )
+        self.mode = mode
+        self.rule = ConstrainedRule() if rule is None else rule
+        self.guide_jump_prob = float(guide_jump_prob)
+        if not 0.0 <= self.guide_jump_prob <= 1.0:
+            raise ValueError("guide_jump_prob must lie in [0, 1]")
+        self.n_chains = index(n_chains)
+        self.sweep_size = index(sweep_size)
+        self.n_discard = index(n_discard)
+        if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
+            raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
+        self.diagnostics: dict[str, Any] = {}
+
+    @torch.no_grad()
+    def sample_tuples(
+        self,
+        space,
+        family,
+        *,
+        n_tuples: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[TupleBatch, TupleSamplerState | None]:
+        """Draw ``n_tuples`` rank-local tuples [B, K, L] with frozen log_measure."""
+        n_tuples = index(n_tuples)
+        if n_tuples < 0:
+            raise ValueError("n_tuples must be nonnegative")
+        k = int(getattr(family, "n_states", 1))
+        n_sites = len(space.dims)
+        device = generator.device
+        guide = _resolve_guide(space, self.guide)
+        gid = _guide_identity(guide)
+
+        if n_tuples == 0:
+            if parallel.group is not None:
+                # Participate in global scale/anchor collectives with -inf sentinels so empty ranks never deadlock
+                neg_inf_col = torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
+                parallel.max_(neg_inf_col)
+                if self.mode in ("guided", "born", "ar_mh"):
+                    neg_inf_det = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+                    parallel.max_(neg_inf_det)
+                    neg_inf_r = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+                    parallel.max_(neg_inf_r)
+            empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
+            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+            self.diagnostics = {
+                "mode": self.mode,
+                "n_tuples_local": 0,
+                "n_states": k,
+                "acceptance_rate": None,
+            }
+            return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
+
+        components = _extract_components(family)
+        all_ar = len(components) == k and all(_can_sample_ar(c) for c in components)
+        if self.mode == "ar_mh" and not all_ar:
+            raise TypeError(
+                "NESMetropolis(mode='ar_mh') requires all K components to support normalized AR sampling"
+            )
+
+        # Helper for AR mixture proposal r_mix(x) = sum_a alpha_a p_a(x) + alpha_g r(x)
+        ar_sampler = (
+            AutoregressiveSampler(space, method="iid", chunk_size=chunk_size) if all_ar else None
+        )
+        ar_log_norms = None
+        ar_alpha_log = None
+        ar_probs = None
+        if all_ar:
+            ar_log_norms = []
+            for comp in components:
+                raw_c = (
+                    comp.model
+                    if (hasattr(comp, "model") and hasattr(comp, "verify_immutable"))
+                    else comp
+                )
+                ln = log_born_normalizer(raw_c, space=space, device=device)
+                ar_log_norms.append(0.0 if ln is None else float(ln.item()))
+            g_alpha = max(self.guide_strength, 1e-3)
+            raw_p = torch.tensor([1.0] * k + [g_alpha], dtype=torch.float64, device=device)
+            ar_probs = raw_p / raw_p.sum()
+            ar_alpha_log = ar_probs.log()
+
+        def sample_row_proposal(n_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+            if all_ar and self.mode in ("ar_mh", "importance"):
+                assert (
+                    ar_sampler is not None
+                    and ar_probs is not None
+                    and ar_alpha_log is not None
+                    and ar_log_norms is not None
+                )
+                cids = torch.multinomial(
+                    ar_probs, num_samples=n_rows, replacement=True, generator=generator
+                )
+                out = torch.empty((n_rows, n_sites), dtype=torch.int64, device=device)
+                for idx, comp in enumerate(components):
+                    raw_c = (
+                        comp.model
+                        if (hasattr(comp, "model") and hasattr(comp, "verify_immutable"))
+                        else comp
+                    )
+                    mask = cids == idx
+                    cnt = int(mask.sum().item())
+                    if cnt > 0:
+                        sb, _ = ar_sampler.sample(raw_c, n_samples=cnt, generator=generator)
+                        out[mask] = sb.configurations
+                gmask = cids == k
+                gcnt = int(gmask.sum().item())
+                if gcnt > 0:
+                    xg, _ = guide.sample(gcnt, generator=generator)
+                    out[gmask] = xg
+                return out, eval_row_proposal_log_prob(out)
+            return guide.sample(n_rows, generator=generator)
+
+        def eval_row_proposal_log_prob(rows: torch.Tensor) -> torch.Tensor:
+            if all_ar and self.mode in ("ar_mh", "importance"):
+                assert ar_alpha_log is not None and ar_log_norms is not None
+                raw_comps = [
+                    c.model if (hasattr(c, "model") and hasattr(c, "verify_immutable")) else c
+                    for c in components
+                ]
+                la = _eval_log_abs_components(raw_comps, rows, chunk_size)
+                ln_t = torch.tensor(ar_log_norms, dtype=torch.float64, device=device)
+                lr = guide.log_probability(rows).to(torch.float64)
+                terms = [ar_alpha_log[i] + 2.0 * la[:, i] - ln_t[i] for i in range(k)]
+                terms.append(ar_alpha_log[k] + lr)
+                return torch.logsumexp(torch.stack(terms, dim=1), dim=1)
+            return guide.log_probability(rows).to(torch.float64)
+
+        if self.mode == "importance":
+            flat_rows, flat_log_q = sample_row_proposal(n_tuples * k)
+            x_tup = flat_rows.reshape(n_tuples, k, n_sites)
+            log_q_tup = flat_log_q.reshape(n_tuples, k).sum(dim=1)
+            # Balance per-column log scales globally so |det Phi|^2 / q(X) ESS never overflows/underflows
+            imp_logs = family(flat_rows).real.to(torch.float64)
+            local_col_peak = imp_logs.amax(dim=0)
+            global_col_peak = parallel.max_(local_col_peak.clone())
+            col_scales = torch.where(
+                global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
+            )
+            log_det = _eval_det_log_abs(family, x_tup, col_scales, chunk_size)
+            log_iw = 2.0 * log_det - log_q_tup
+            finite_iw = torch.isfinite(log_iw)
+            if bool(finite_iw.any()):
+                peak_iw = log_iw[finite_iw].max()
+                iw = torch.where(finite_iw, (log_iw - peak_iw).exp(), torch.zeros_like(log_iw))
+                iw_norm = iw / iw.sum().clamp_min(1e-300)
+                ess = float((1.0 / iw_norm.square().sum()).item())
+                max_iw = float(iw_norm.max().item())
+            else:
+                ess, max_iw = 0.0, 0.0
+            self.diagnostics = {
+                "mode": "importance",
+                "n_tuples_local": n_tuples,
+                "n_states": k,
+                "n_physical_evals_local": n_tuples * k,
+                "acceptance_rate": None,
+                "proposal_is_ar_mixture": bool(all_ar),
+                "importance_ess": ess,
+                "importance_max_weight": max_iw,
+                "guide_identity": gid,
+            }
+            return (
+                TupleBatch(
+                    configurations=x_tup,
+                    log_measure=log_q_tup,
+                    proposal_log_prob=log_q_tup,
+                    guide_identity=gid,
+                    n_draws_local=n_tuples,
+                ),
+                None,
+            )
+
+        # MCMC modes: 'guided', 'born', 'ar_mh'
+        n_chains = self.n_chains
+        if state is None or state.configurations.shape != (n_chains, k, n_sites):
+            init_rows, _ = sample_row_proposal(n_chains * k)
+            x = init_rows.reshape(n_chains, k, n_sites)
+            burn_in = self.n_discard
+        else:
+            x = state.configurations.to(device=device, dtype=torch.int64).clone()
+            burn_in = 0
+
+        # Freeze per-column log scales and determinant anchor across ranks
+        flat_init = x.reshape(n_chains * k, n_sites)
+        init_logs = family(flat_init).real.to(torch.float64)
+        local_col_peak = init_logs.amax(dim=0)
+        global_col_peak = parallel.max_(local_col_peak.clone())
+        col_scales = torch.where(
+            global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
+        )
+        col_scale_sum = col_scales.sum()
+
+        # In pure 'born' mode, ensure initial tuples have nonzero determinant
+        init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
+        if self.mode == "born":
+            for _ in range(64):
+                dead = ~torch.isfinite(init_det_log)
+                if not bool(dead.any()):
+                    break
+                fresh_rows, _ = sample_row_proposal(n_chains * k)
+                fresh = fresh_rows.reshape(n_chains, k, n_sites)
+                x = torch.where(dead[:, None, None], fresh, x)
+                init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
+            if not bool(torch.isfinite(init_det_log).all()):
+                raise NumericalValueError(
+                    "NESMetropolis(mode='born') could not initialize chains with nonzero determinant"
+                )
+
+        # Anchor log|det| and guide log r(X) so guide_strength has a well-defined O(1) scale
+        finite_det = torch.where(
+            torch.isfinite(init_det_log), init_det_log, torch.full_like(init_det_log, -torch.inf)
+        )
+        local_det_peak = finite_det.max()
+        global_det_peak = parallel.max_(local_det_peak.clone())
+        det_anchor = (
+            global_det_peak
+            if torch.isfinite(global_det_peak)
+            else torch.zeros_like(global_det_peak)
+        )
+
+        init_log_r = (
+            guide.log_probability(x.reshape(n_chains * k, n_sites))
+            .to(torch.float64)
+            .reshape(n_chains, k)
+            .sum(dim=1)
+        )
+        local_r_peak = init_log_r.max()
+        global_r_peak = parallel.max_(local_r_peak.clone())
+        r_anchor = (
+            global_r_peak if torch.isfinite(global_r_peak) else torch.zeros_like(global_r_peak)
+        )
+
+        eps = self.guide_strength if self.mode != "born" else 0.0
+        log_eps = log(eps) if eps > 0.0 else -float("inf")
+
+        def log_u_from_phi_and_lr(phi_mat: torch.Tensor, lr_sum: torch.Tensor) -> torch.Tensor:
+            dlog = _det_log_abs_from_phi(phi_mat)
+            log_det_sq = 2.0 * (dlog + col_scale_sum)
+            if eps <= 0.0:
+                return log_det_sq
+            log_guide_term = log_eps + 2.0 * (det_anchor + col_scale_sum) + (lr_sum - r_anchor)
+            return torch.logaddexp(log_det_sq, log_guide_term)
+
+        # Maintain live Phi [n_chains, K, K] and per-replica guide log r [n_chains, K] so each
+        # single-replica proposal evaluates only n_chains rows instead of n_chains * K (exact Kx speedup).
+        cur_phi = _eval_family_rows_scaled(
+            family, x.reshape(n_chains * k, n_sites), col_scales, chunk_size
+        ).reshape(n_chains, k, k)
+        cur_lr_rows = (
+            guide.log_probability(x.reshape(n_chains * k, n_sites))
+            .to(torch.float64)
+            .reshape(n_chains, k)
+        )
+        log_u = log_u_from_phi_and_lr(cur_phi, cur_lr_rows.sum(dim=1))
+        accepted_total = 0
+        attempts_total = 0
+        sweeps_done = 0
+
+        def one_sweep(
+            cur_x: torch.Tensor,
+            cur_lu: torch.Tensor,
+            phi_state: torch.Tensor,
+            lr_rows: torch.Tensor,
+        ):
+            nonlocal accepted_total, attempts_total, sweeps_done
+            for _ in range(self.sweep_size):
+                for replica in range(k):
+                    cur_row = cur_x[:, replica, :]
+                    if self.mode == "ar_mh":
+                        prop_row, prop_lq = sample_row_proposal(n_chains)
+                        cur_lq = eval_row_proposal_log_prob(cur_row)
+                        prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
+                        corr = cur_lq - prop_lq
+                        legal = torch.ones(n_chains, dtype=torch.bool, device=device)
+                    else:
+                        u_jump = torch.rand(
+                            1, dtype=torch.float64, device=device, generator=generator
+                        ).item()
+                        if u_jump < self.guide_jump_prob:
+                            prop_row, prop_row_lr = guide.sample(n_chains, generator=generator)
+                            prop_row_lr = prop_row_lr.to(torch.float64)
+                            corr = lr_rows[:, replica] - prop_row_lr
+                            legal = torch.ones(n_chains, dtype=torch.bool, device=device)
+                        else:
+                            prop_raw, corr = self.rule(space, cur_row, generator=generator)
+                            legal = space.contains(prop_raw)
+                            prop_row = torch.where(legal[:, None], prop_raw, cur_row)
+                            prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
+                    # Evaluate ONLY the single proposed replica row [n_chains, K]
+                    new_phi_row = _eval_family_rows_scaled(
+                        family, prop_row, col_scales, chunk_size
+                    ).to(phi_state.dtype)
+                    prop_phi = phi_state.clone()
+                    prop_phi[:, replica, :] = new_phi_row
+                    prop_lr_sum = lr_rows.sum(dim=1) - lr_rows[:, replica] + prop_row_lr
+                    prop_lu = log_u_from_phi_and_lr(prop_phi, prop_lr_sum)
+                    log_acc = prop_lu - cur_lu
+                    if corr is not None:
+                        log_acc = log_acc + corr.to(torch.float64)
+                    legal = legal & torch.isfinite(prop_lu)
+                    u = torch.rand(
+                        n_chains, dtype=torch.float64, device=device, generator=generator
+                    )
+                    accept = legal & (u.clamp_min(1e-300).log() < log_acc)
+                    if bool(accept.any()):
+                        cur_x = cur_x.clone()
+                        cur_x[:, replica, :] = torch.where(accept[:, None], prop_row, cur_row)
+                        phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
+                        lr_rows = lr_rows.clone()
+                        lr_rows[:, replica] = torch.where(accept, prop_row_lr, lr_rows[:, replica])
+                        cur_lu = torch.where(accept, prop_lu, cur_lu)
+                    accepted_total += int(accept.sum().item())
+                    attempts_total += n_chains
+            sweeps_done += 1
+            return cur_x, cur_lu, phi_state, lr_rows
+
+        for _ in range(burn_in):
+            x, log_u, cur_phi, cur_lr_rows = one_sweep(x, log_u, cur_phi, cur_lr_rows)
+
+        steps_needed = (n_tuples + n_chains - 1) // n_chains
+        xs = []
+        lus = []
+        cids = []
+        tids = []
+        chain_range = torch.arange(n_chains, dtype=torch.int64, device=device)
+        for t in range(steps_needed):
+            x, log_u, cur_phi, cur_lr_rows = one_sweep(x, log_u, cur_phi, cur_lr_rows)
+            xs.append(x.clone())
+            lus.append(log_u.clone())
+            cids.append(chain_range)
+            tids.append(torch.full((n_chains,), t, dtype=torch.int64, device=device))
+
+        all_x = torch.cat(xs, dim=0)[:n_tuples]
+        all_lu = torch.cat(lus, dim=0)[:n_tuples]
+        all_cid = torch.cat(cids, dim=0)[:n_tuples]
+        all_tid = torch.cat(tids, dim=0)[:n_tuples]
+
+        new_state = TupleSamplerState(
+            configurations=x.detach().clone(),
+            sweeps=(state.sweeps if state is not None else 0) + sweeps_done,
+            accepted=accepted_total,
+            attempts=attempts_total,
+            guide_identity=gid,
+        )
+        self.diagnostics = {
+            "mode": self.mode,
+            "n_tuples_local": n_tuples,
+            "n_states": k,
+            "n_physical_evals_local": n_tuples * k,
+            "n_chains": n_chains,
+            "acceptance_rate": new_state.acceptance_rate,
+            "guide_identity": gid,
+            "guide_strength": eps,
+            "det_anchor": float(det_anchor.item()),
+            "col_scale_sum": float(col_scale_sum.item()),
+        }
+        return (
+            TupleBatch(
+                configurations=all_x,
+                log_measure=all_lu,
+                chain_ids=all_cid,
+                time_ids=all_tid,
+                guide_identity=gid,
+                n_draws_local=n_tuples,
+            ),
+            new_state,
+        )

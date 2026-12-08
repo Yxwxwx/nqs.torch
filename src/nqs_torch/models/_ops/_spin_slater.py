@@ -20,7 +20,7 @@ def _tiles(spatial, spins, factors, weights, chunk):
 
 # PyTorch supplies one tangent or gradient per actual forward argument at runtime.
 class _SpinSum(torch.autograd.Function):
-    """Retain shared operands, recomputing one term tile at a time for VJP/JVP."""
+    """Retain shared operands, recomputing one (orbital-set, term) tile at a time for VJP/JVP."""
 
     generate_vmap_rule = True
 
@@ -28,12 +28,20 @@ class _SpinSum(torch.autograd.Function):
     def forward(
         spatial, spins, factors, weights, log_scale, chunk, execution, real_projection, accelerator
     ):
+        has_sets = spatial.ndim == 4
         peak = spatial.real.new_full((len(spatial), 1), -torch.inf)
         total = spatial.new_zeros(
             len(spatial), dtype=torch.promote_types(factors.dtype, spatial.dtype)
         )
-        for matrix, _, coefficients in _tiles(spatial, spins, factors, weights, chunk):
-            total, peak = accumulate_terms(total, peak, matrix, coefficients, execution)
+        if has_sets:
+            for d in range(spatial.shape[1]):
+                for matrix, _, coefficients in _tiles(
+                    spatial[:, d], spins, factors, weights, chunk
+                ):
+                    total, peak = accumulate_terms(total, peak, matrix, coefficients, execution)
+        else:
+            for matrix, _, coefficients in _tiles(spatial, spins, factors, weights, chunk):
+                total, peak = accumulate_terms(total, peak, matrix, coefficients, execution)
         if real_projection:
             total = total.real
         return finish_sum(total, peak, log_scale)
@@ -55,20 +63,43 @@ class _SpinSum(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad, _grad_peak):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
-        result = torch.zeros_like(spatial)
-        for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):
-            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:2]), scale)
-            contribution = grad[:, None, None] * (cofactor * spin_values).sum(1).conj()
-            result = result + (contribution if spatial.is_complex() else contribution.real)
+        if spatial.ndim == 4:
+            slices = []
+            for d in range(spatial.shape[1]):
+                acc = torch.zeros_like(spatial[:, d])
+                for matrix, spin_values, w in _tiles(
+                    spatial[:, d], spins, factors, weights, ctx.chunk
+                ):
+                    cofactor = ctx.cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+                    contribution = grad[:, None, None] * (cofactor * spin_values).sum(1).conj()
+                    acc = acc + (contribution if spatial.is_complex() else contribution.real)
+                slices.append(acc)
+            result = torch.stack(slices, dim=1)
+        else:
+            result = torch.zeros_like(spatial)
+            for matrix, spin_values, w in _tiles(spatial, spins, factors, weights, ctx.chunk):
+                cofactor = ctx.cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+                contribution = grad[:, None, None] * (cofactor * spin_values).sum(1).conj()
+                result = result + (contribution if spatial.is_complex() else contribution.real)
         return result, None, None, None, None, None, None, None, None
 
     @staticmethod
     def jvp(ctx, tangent, *_):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
         result = spatial.new_zeros(len(spatial))
-        for matrix, spin_values, weights in _tiles(spatial, spins, factors, weights, ctx.chunk):
-            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:2]), scale)
-            result = result + ((cofactor * spin_values).sum(1) * tangent).sum(dim=(-1, -2))
+        if spatial.ndim == 4:
+            for d in range(spatial.shape[1]):
+                for matrix, spin_values, w in _tiles(
+                    spatial[:, d], spins, factors, weights, ctx.chunk
+                ):
+                    cofactor = ctx.cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+                    result = result + ((cofactor * spin_values).sum(1) * tangent[:, d]).sum(
+                        dim=(-1, -2)
+                    )
+        else:
+            for matrix, spin_values, w in _tiles(spatial, spins, factors, weights, ctx.chunk):
+                cofactor = ctx.cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+                result = result + ((cofactor * spin_values).sum(1) * tangent).sum(dim=(-1, -2))
         return (result.real if ctx.real_projection else result), None
 
 

@@ -1,0 +1,616 @@
+"""Method-neutral multi-state wavefunction containers, views, and frozen snapshots."""
+
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from hashlib import sha256
+from operator import index
+from typing import Any, Sequence
+
+import torch
+from torch import nn
+
+from nqs_torch._wavefunction import (
+    _require,
+    check_wavefunction_values,
+    model_device,
+    scale_amplitude,
+    wavefunction_values,
+)
+from nqs_torch.wavefunction import conditional_log_probs
+
+
+def _same_space(left, right) -> bool:
+    if left is right:
+        return True
+    return (
+        left.charges,
+        left.axes,
+        left.target,
+        left.legacy_parity,
+    ) == (
+        right.charges,
+        right.axes,
+        right.target,
+        right.legacy_parity,
+    )
+
+
+def _tensor_fingerprint(tensors: Sequence[torch.Tensor]) -> str:
+    digest = sha256()
+    for t in tensors:
+        arr = t.detach().cpu().resolve_conj().resolve_neg().contiguous()
+        digest.update(str(tuple(arr.shape)).encode())
+        digest.update(str(arr.dtype).encode())
+        digest.update(arr.view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _eval_single_amplitude(
+    model: nn.Module, x: torch.Tensor, log_scale: float | torch.Tensor = 0.0
+) -> torch.Tensor:
+    """Evaluate exp(-log_scale) * psi(x) for a single-state model without masking node errors.
+
+    When ``log_scale`` is per-sample [B], decomposes into a scalar base scale passed to
+    ``model.amplitude(x, log_scale=base)`` followed by exact ``scale_amplitude`` rescaling,
+    so built-in models expecting scalar ``log_scale`` (e.g. NNBF, Slater, SpinAdaptedNNBF)
+    all support arbitrary per-sample common-measure scales cleanly.
+    """
+    scale = (
+        log_scale.to(device=x.device, dtype=torch.float64)
+        if isinstance(log_scale, torch.Tensor)
+        else torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
+    )
+    amp_fn = getattr(model, "amplitude", None)
+    if amp_fn is not None:
+        if scale.ndim > 0:
+            if len(x) == 0:
+                val = amp_fn(x, log_scale=0.0)
+                return check_wavefunction_values(val, x)
+            finite_s = scale.detach()
+            finite_mask = torch.isfinite(finite_s)
+            base = finite_s[finite_mask].amax() if bool(finite_mask.any()) else scale.new_zeros(())
+            val = check_wavefunction_values(amp_fn(x, log_scale=base), x)
+            return scale_amplitude(val, base - scale)
+        val = amp_fn(x, log_scale=scale)
+        return check_wavefunction_values(val, x)
+    logs = wavefunction_values(model, x)
+    log_real = logs.real
+    is_node = log_real.isneginf()
+    if torch.is_grad_enabled() and logs.requires_grad:
+        _require(
+            (~is_node).all(),
+            "differentiation at a wavefunction node requires model.amplitude(x, log_scale=...)",
+        )
+    if logs.is_complex():
+        safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
+        safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
+        shift = safe_real.detach()
+        unit = torch.complex(safe_real - shift, safe_imag).exp()
+        unit = torch.where(is_node, torch.zeros_like(unit), unit)
+        return scale_amplitude(unit, shift - scale)
+    safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
+    shift = safe_real.detach()
+    unit = (safe_real - shift).exp()
+    unit = torch.where(is_node, torch.zeros_like(unit), unit)
+    return scale_amplitude(unit, shift - scale)
+
+
+def _check_multistate_values(
+    values: torch.Tensor, states: torch.Tensor, n_states: int
+) -> torch.Tensor:
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.shape != (len(states), n_states)
+        or values.device != states.device
+        or not (values.is_floating_point() or values.is_complex())
+    ):
+        raise ValueError(
+            f"multi-state model must return floating or complex [B, {n_states}] on the input device"
+        )
+    return values
+
+
+def _promote_stack(columns: list[torch.Tensor]) -> torch.Tensor:
+    dtype = columns[0].dtype
+    for col in columns[1:]:
+        dtype = torch.promote_types(dtype, col.dtype)
+    return torch.stack([col.to(dtype) for col in columns], dim=1)
+
+
+def _select_column_scale(
+    log_scale: float | torch.Tensor, col: int, n_states: int, batch: int, device: torch.device
+) -> torch.Tensor:
+    if not isinstance(log_scale, torch.Tensor):
+        return torch.as_tensor(log_scale, dtype=torch.float64, device=device)
+    if log_scale.ndim == 0:
+        return log_scale
+    if log_scale.ndim == 1:
+        if len(log_scale) == batch:
+            return log_scale
+        if len(log_scale) == n_states:
+            return log_scale[col]
+        raise ValueError("1D log_scale must have length B or K")
+    if log_scale.ndim == 2 and log_scale.shape == (batch, n_states):
+        return log_scale[:, col]
+    raise ValueError("log_scale must be scalar, [B], [K], or [B, K]")
+
+
+class FrozenState(nn.Module):
+    """Deep-copied, immutable single-state wavefunction snapshot for deflation or evaluation.
+
+    Unlike ``detach()`` or a shallow ``state_dict()`` view, ``FrozenState`` owns
+    independent backing storage for every parameter and buffer (including shared
+    trunks, spin expansions, and tensor-network leaves) and rejects any subsequent
+    in-place mutation.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        source_metadata: dict[str, Any] | None = None,
+        log_scale_offset: float = 0.0,
+    ):
+        super().__init__()
+        if not isinstance(model, nn.Module):
+            raise TypeError("FrozenState requires an nn.Module")
+        # Preserve immutable Hilbert Space / prefix-constraint descriptors by identity so
+        # autoregressive samplers recognize the frozen model's space without duplicating tables.
+        memo: dict[int, Any] = {}
+        for mod in model.modules():
+            sp = getattr(mod, "space", None)
+            if sp is not None:
+                memo[id(sp)] = sp
+                pc = getattr(sp, "prefix_constraint", None)
+                if pc is not None:
+                    memo[id(pc)] = pc
+            con = getattr(mod, "constraint", None)
+            if con is not None:
+                memo[id(con)] = con
+        snapshot = deepcopy(model, memo)
+        snapshot.eval()
+        for param in snapshot.parameters():
+            param.requires_grad_(False)
+        self.model = snapshot
+        if getattr(snapshot, "space", None) is not None:
+            self.space = snapshot.space
+        self.log_scale_offset = float(log_scale_offset)
+        self.source_metadata = dict(source_metadata or {})
+        tensors = (*self.model.parameters(), *self.model.buffers())
+        self._versions = tuple((id(t), t._version) for t in tensors)
+        self.fingerprint = _tensor_fingerprint(tensors)
+        self.eval()
+
+    def verify_immutable(self) -> None:
+        """Confirm that no parameter or buffer in the frozen snapshot has been mutated."""
+        tensors = (*self.model.parameters(), *self.model.buffers())
+        if len(tensors) != len(self._versions) or any(
+            (id(t), t._version) != sig for t, sig in zip(tensors, self._versions, strict=True)
+        ):
+            raise RuntimeError("FrozenState parameters or buffers were mutated after freezing")
+
+    def shares_storage_with(self, other: nn.Module) -> bool:
+        """Return True if any parameter or buffer shares backing storage with ``other``."""
+        mine = {
+            t.untyped_storage().data_ptr()
+            for t in (*self.model.parameters(), *self.model.buffers())
+            if t.numel() > 0
+        }
+        theirs = {
+            t.untyped_storage().data_ptr()
+            for t in (*other.parameters(), *other.buffers())
+            if t.numel() > 0
+        }
+        return bool(mine & theirs)
+
+    @property
+    def has_amplitude(self) -> bool:
+        return getattr(self.model, "amplitude", None) is not None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        self.verify_immutable()
+        with torch.no_grad():
+            vals = wavefunction_values(self.model, x)
+            if self.log_scale_offset != 0.0:
+                vals = vals - self.log_scale_offset
+            return vals
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        self.verify_immutable()
+        with torch.no_grad():
+            total_scale = (
+                log_scale + self.log_scale_offset if self.log_scale_offset != 0.0 else log_scale
+            )
+            return _eval_single_amplitude(self.model, x, log_scale=total_scale)
+
+
+class _ColumnStateView(nn.Module):
+    """Single-state nn.Module view selecting one column of a multi-state container."""
+
+    def __init__(self, parent: nn.Module, col: int):
+        super().__init__()
+        self._parent = parent
+        self._col = index(col)
+        if getattr(parent, "space", None) is not None:
+            self.space = parent.space
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._parent(x)[:, self._col]
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        return self._parent.amplitude(x, log_scale=log_scale)[:, self._col]
+
+
+class LinearCombinationWavefunction(nn.Module):
+    """Normalized-safe linear combination chi(x) = sum_a c_a exp(-offset_a) psi_a(x).
+
+    Does not inherit autoregressive Born normalization even when components are AR.
+    """
+
+    sample_log_reuse = False
+
+    def __init__(
+        self,
+        states: Sequence[nn.Module],
+        coefficients: torch.Tensor,
+        *,
+        log_scales: torch.Tensor | Sequence[float] | None = None,
+    ):
+        super().__init__()
+        if not states:
+            raise ValueError("LinearCombinationWavefunction requires at least one state")
+        coef = torch.as_tensor(coefficients)
+        if coef.ndim != 1 or len(coef) != len(states):
+            raise ValueError("coefficients must be a 1D tensor matching len(states)")
+        spaces = [s.space for s in states if getattr(s, "space", None) is not None]
+        if spaces:
+            self.space = spaces[0]
+            for other in spaces[1:]:
+                if not _same_space(self.space, other):
+                    raise ValueError("all states in a linear combination must share one Space")
+        self.states = nn.ModuleList(states)
+        device = model_device(self.states)
+        coef_dtype = torch.complex128 if coef.is_complex() else torch.float64
+        self.register_buffer("coefficients", coef.detach().to(device=device, dtype=coef_dtype))
+        if log_scales is None:
+            scales = torch.zeros(len(states), dtype=torch.float64, device=device)
+        else:
+            scales = torch.as_tensor(log_scales, dtype=torch.float64, device=device).detach()
+            if scales.shape != (len(states),):
+                raise ValueError("log_scales must have shape [K]")
+        self.register_buffer("log_scales", scales)
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        scale = (
+            log_scale
+            if isinstance(log_scale, torch.Tensor)
+            else torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
+        )
+        total = None
+        for idx, state in enumerate(self.states):
+            c = self.coefficients[idx]
+            if c == 0:
+                continue
+            amp = _eval_single_amplitude(state, x, log_scale=scale + self.log_scales[idx])
+            term = c * amp
+            total = term if total is None else total + term
+        if total is None:
+            return x.new_zeros(len(x), dtype=self.coefficients.dtype)
+        return total
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            col_logs = []
+            for idx, state in enumerate(self.states):
+                logs = wavefunction_values(state, x).real - self.log_scales[idx]
+                c_abs = self.coefficients[idx].abs()
+                if c_abs > 0:
+                    col_logs.append(logs + c_abs.log())
+            if not col_logs:
+                return torch.full(
+                    (len(x),), complex(-torch.inf, 0.0), dtype=torch.complex128, device=x.device
+                )
+            peak = torch.stack(col_logs, dim=1).amax(dim=1)
+            peak = torch.where(peak.isfinite(), peak, torch.zeros_like(peak))
+        val = self.amplitude(x, log_scale=peak)
+        mag = val.abs()
+        phase = val.angle() if val.is_complex() else (val < 0).to(val.dtype) * torch.pi
+        return torch.complex(peak + mag.log(), torch.where(mag == 0, 0.0, phase))
+
+
+class StateCollection(nn.Module):
+    """Method-neutral collection of K single-state PyTorch wavefunctions.
+
+    Preserves the ordinary ``int64[B, L] -> logpsi[B]`` contract of every member,
+    supports heterogeneous models, repeated module references, and shared trunks,
+    and deduplicates trainable parameters cleanly.
+    """
+
+    def __init__(self, states: Sequence[nn.Module]):
+        super().__init__()
+        if not states or not all(isinstance(s, nn.Module) for s in states):
+            raise TypeError("StateCollection requires a nonempty sequence of nn.Module states")
+        spaces = [s.space for s in states if getattr(s, "space", None) is not None]
+        if spaces:
+            self.space = spaces[0]
+            for other in spaces[1:]:
+                if not _same_space(self.space, other):
+                    raise ValueError("all states in StateCollection must share one Space")
+        self.states = nn.ModuleList(states)
+
+    @property
+    def n_states(self) -> int:
+        return len(self.states)
+
+    @property
+    def has_amplitude(self) -> bool:
+        return all(getattr(s, "amplitude", None) is not None for s in self.states)
+
+    def state_view(self, state_index: int) -> nn.Module:
+        """Return the single-state module at ``state_index``."""
+        return self.states[index(state_index)]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Evaluate raw log amplitudes [B, K] for all K candidate states."""
+        cols = [wavefunction_values(state, x) for state in self.states]
+        return _check_multistate_values(_promote_stack(cols), x, self.n_states)
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        """Evaluate scaled amplitudes [B, K], preserving node derivatives where supported."""
+        cols = [
+            _eval_single_amplitude(
+                state,
+                x,
+                log_scale=_select_column_scale(log_scale, idx, self.n_states, len(x), x.device),
+            )
+            for idx, state in enumerate(self.states)
+        ]
+        return _check_multistate_values(_promote_stack(cols), x, self.n_states)
+
+    def linear_combination(
+        self,
+        coefficients: torch.Tensor,
+        *,
+        log_scales: torch.Tensor | Sequence[float] | None = None,
+    ) -> LinearCombinationWavefunction:
+        """Build a single-state linear combination from these candidate states."""
+        return LinearCombinationWavefunction(list(self.states), coefficients, log_scales=log_scales)
+
+    def clone_frozen(
+        self,
+        state_index: int = 0,
+        *,
+        source_metadata: dict[str, Any] | None = None,
+        log_scale_offset: float = 0.0,
+    ) -> FrozenState:
+        """Deep-copy and freeze one complete single-state function with disjoint storage."""
+        idx = index(state_index)
+        meta = dict(source_metadata or {})
+        meta.setdefault("state_index", idx)
+        meta.setdefault("container", type(self).__name__)
+        frozen = FrozenState(
+            self.states[idx], source_metadata=meta, log_scale_offset=log_scale_offset
+        )
+        if frozen.shares_storage_with(self):
+            raise RuntimeError("frozen state snapshot unexpectedly shares storage with live model")
+        return frozen
+
+    def parameter_sharing_map(self) -> dict[str, list[int]]:
+        """Record which state indices reference each unique parameter tensor."""
+        seen: dict[int, tuple[str, list[int]]] = {}
+        for idx, state in enumerate(self.states):
+            for name, param in state.named_parameters():
+                pid = id(param)
+                if pid not in seen:
+                    seen[pid] = (f"states.{idx}.{name}", [idx])
+                elif idx not in seen[pid][1]:
+                    seen[pid][1].append(idx)
+        return {label: indices for label, indices in seen.values()}
+
+    def version_signature(self) -> tuple[tuple[int, int], ...]:
+        """O(1) parameter and buffer mutation signature for cache invalidation."""
+        return tuple((id(t), t._version) for t in (*self.parameters(), *self.buffers()))
+
+
+class SharedBackboneStates(nn.Module):
+    """Multi-head adapter for a single nn.Module returning [B, K] log amplitudes.
+
+    Registers shared trunk and head parameters exactly once (never copies the trunk)
+    and supports deep-copying a completely frozen single-state function via
+    ``clone_frozen(index)``.
+    """
+
+    def __init__(self, module: nn.Module, *, n_states: int, space=None):
+        super().__init__()
+        if not isinstance(module, nn.Module):
+            raise TypeError("SharedBackboneStates requires an nn.Module")
+        k = index(n_states)
+        if k < 1:
+            raise ValueError("n_states must be positive")
+        self.module = module
+        self._n_states = k
+        resolved_space = space if space is not None else getattr(module, "space", None)
+        if resolved_space is not None:
+            self.space = resolved_space
+
+    @property
+    def n_states(self) -> int:
+        return self._n_states
+
+    @property
+    def has_amplitude(self) -> bool:
+        return getattr(self.module, "amplitude", None) is not None
+
+    def state_view(self, state_index: int) -> nn.Module:
+        idx = index(state_index)
+        if not 0 <= idx < self._n_states:
+            raise IndexError("state_index out of range")
+        return _ColumnStateView(self, idx)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        values = self.module(x)
+        return _check_multistate_values(values, x, self._n_states)
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        amp_fn = getattr(self.module, "amplitude", None)
+        if isinstance(log_scale, torch.Tensor):
+            if log_scale.ndim == 0:
+                scale = log_scale
+            elif log_scale.ndim == 1 and len(log_scale) == len(x):
+                scale = log_scale[:, None]
+            elif log_scale.ndim == 1 and len(log_scale) == self._n_states:
+                scale = log_scale[None, :]
+            elif log_scale.shape == (len(x), self._n_states):
+                scale = log_scale
+            else:
+                raise ValueError("log_scale must be scalar, [B], [K], or [B, K]")
+        else:
+            scale = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
+        if amp_fn is not None:
+            if scale.ndim == 0:
+                values = amp_fn(x, log_scale=scale)
+                return _check_multistate_values(values, x, self._n_states)
+            # Decompose per-sample/per-column scale into a scalar base so custom multi-head
+            # modules accepting only scalar log_scale work seamlessly without overflow.
+            finite = scale[torch.isfinite(scale)]
+            base = float(finite.mean().item()) if finite.numel() else 0.0
+            values = _check_multistate_values(amp_fn(x, log_scale=base), x, self._n_states)
+            return scale_amplitude(values, base - scale)
+        logs = self.forward(x)
+        log_real = logs.real
+        is_node = log_real.isneginf()
+        if torch.is_grad_enabled() and logs.requires_grad:
+            _require(
+                (~is_node).all(),
+                "differentiation at a wavefunction node requires module.amplitude(x, log_scale=...)",
+            )
+        safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
+        shift = safe_real.detach()
+        if logs.is_complex():
+            safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
+            unit = torch.complex(safe_real - shift, safe_imag).exp()
+        else:
+            unit = (safe_real - shift).exp()
+        unit = torch.where(is_node, torch.zeros_like(unit), unit)
+        return scale_amplitude(unit, shift - scale)
+
+    def linear_combination(
+        self,
+        coefficients: torch.Tensor,
+        *,
+        log_scales: torch.Tensor | Sequence[float] | None = None,
+    ) -> LinearCombinationWavefunction:
+        views = [self.state_view(i) for i in range(self._n_states)]
+        return LinearCombinationWavefunction(views, coefficients, log_scales=log_scales)
+
+    def clone_frozen(
+        self,
+        state_index: int = 0,
+        *,
+        source_metadata: dict[str, Any] | None = None,
+        log_scale_offset: float = 0.0,
+    ) -> FrozenState:
+        """Deep-copy the entire shared backbone and wrap the selected head as FrozenState."""
+        idx = index(state_index)
+        if not 0 <= idx < self._n_states:
+            raise IndexError("state_index out of range")
+        meta = dict(source_metadata or {})
+        meta.setdefault("state_index", idx)
+        meta.setdefault("container", type(self).__name__)
+        frozen = FrozenState(
+            self.state_view(idx), source_metadata=meta, log_scale_offset=log_scale_offset
+        )
+        if frozen.shares_storage_with(self):
+            raise RuntimeError("frozen state snapshot unexpectedly shares storage with live model")
+        return frozen
+
+    def parameter_sharing_map(self) -> dict[str, list[int]]:
+        all_states = list(range(self._n_states))
+        return {name: list(all_states) for name, _ in self.module.named_parameters()}
+
+    def version_signature(self) -> tuple[tuple[int, int], ...]:
+        return tuple((id(t), t._version) for t in (*self.parameters(), *self.buffers()))
+
+
+@dataclass(frozen=True)
+class MultiStateCapabilities:
+    """Explicit runtime capabilities of a multi-state wavefunction container."""
+
+    n_states: int
+    supports_amplitude: bool
+    ar_component_indices: tuple[int, ...]
+    all_ar_normalized: bool
+    has_shared_parameters: bool
+    spin_adapted_indices: tuple[int, ...]
+
+
+def _is_normalized_ar_state(state: nn.Module) -> bool:
+    """True only when ``state`` provides verified normalized AR conditional probabilities.
+
+    Composite products (e.g., ``ProductWavefunction``) and linear combinations do NOT
+    automatically inherit AR Born normalization.
+    """
+    if isinstance(state, LinearCombinationWavefunction):
+        return False
+    if isinstance(state, FrozenState):
+        return _is_normalized_ar_state(state.model)
+    return conditional_log_probs.resolve(state) is not None
+
+
+def multistate_capabilities(family: nn.Module) -> MultiStateCapabilities:
+    """Inspect a multi-state family without branching on concrete model classes."""
+    n_states = int(getattr(family, "n_states", 1))
+    if isinstance(family, StateCollection):
+        ar_indices = tuple(
+            i for i, state in enumerate(family.states) if _is_normalized_ar_state(state)
+        )
+        sharing = family.parameter_sharing_map()
+        has_shared = any(len(indices) > 1 for indices in sharing.values())
+        sa_indices = tuple(
+            i
+            for i, state in enumerate(family.states)
+            if hasattr(state, "two_s") and hasattr(state, "spin_loss")
+        )
+        return MultiStateCapabilities(
+            n_states=n_states,
+            supports_amplitude=family.has_amplitude,
+            ar_component_indices=ar_indices,
+            all_ar_normalized=len(ar_indices) == n_states,
+            has_shared_parameters=has_shared,
+            spin_adapted_indices=sa_indices,
+        )
+    if isinstance(family, SharedBackboneStates):
+        return MultiStateCapabilities(
+            n_states=n_states,
+            supports_amplitude=family.has_amplitude,
+            ar_component_indices=(),
+            all_ar_normalized=False,
+            has_shared_parameters=n_states > 1,
+            spin_adapted_indices=(),
+        )
+    ar = (0,) if _is_normalized_ar_state(family) else ()
+    sa = (0,) if (hasattr(family, "two_s") and hasattr(family, "spin_loss")) else ()
+    return MultiStateCapabilities(
+        n_states=1,
+        supports_amplitude=getattr(family, "amplitude", None) is not None,
+        ar_component_indices=ar,
+        all_ar_normalized=bool(ar),
+        has_shared_parameters=False,
+        spin_adapted_indices=sa,
+    )
+
+
+def as_multistate(model: nn.Module | Sequence[nn.Module]) -> StateCollection | SharedBackboneStates:
+    """Normalize a single module, multi-head module, sequence of modules, or multi-state container."""
+    if isinstance(model, (StateCollection, SharedBackboneStates)):
+        return model
+    if isinstance(model, nn.Module):
+        n_states = getattr(model, "n_states", None)
+        if n_states is not None:
+            return SharedBackboneStates(model, n_states=int(n_states))
+        return StateCollection([model])
+    if isinstance(model, Sequence):
+        return StateCollection(model)
+    raise TypeError("expected a StateCollection, SharedBackboneStates, nn.Module, or sequence")

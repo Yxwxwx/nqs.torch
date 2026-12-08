@@ -564,3 +564,8 @@ class MatrixFreeSR:
             reuse_workspace=device.type == "cuda",
             check_every=check,
         )
+
+
+from ._excited_solver import solve_natural_gradient  # noqa: E402
+
+__all__ = ["MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]

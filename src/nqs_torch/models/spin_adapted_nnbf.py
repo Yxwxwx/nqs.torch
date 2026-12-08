@@ -16,8 +16,9 @@ from .spin import SpinExpansion, prepare_spin_expansion, projected_loss, verify_
 from .spin._cg_tree import tree_data, validate_tree
 
 
-def _backbone(sites, columns, hidden_sizes, dtype, device):
-    widths = (3 * sites, *map(index, hidden_sizes), sites * columns)
+def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
+    out_shape = (sites, columns) if n_orbital_sets == 1 else (n_orbital_sets, sites, columns)
+    widths = (3 * sites, *map(index, hidden_sizes), n_orbital_sets * sites * columns)
     if min(widths[:-1]) < 1:
         raise ValueError("hidden sizes must be positive")
     if not columns:
@@ -26,14 +27,17 @@ def _backbone(sites, columns, hidden_sizes, dtype, device):
     for left, right in zip(widths, widths[1:-1]):
         layers.extend((nn.Linear(left, right, dtype=dtype, device=device), nn.SiLU()))
     layers.append(nn.Linear(widths[-2], widths[-1], dtype=dtype, device=device))
-    return nn.Sequential(*layers, nn.Unflatten(-1, (sites, columns)))
+    return nn.Sequential(*layers, nn.Unflatten(-1, out_shape))
 
 
 class SpinAdaptedNNBF(nn.Module):
     """Spatial backflow combined with a fixed, exact or fitted CG spin function.
 
     A user backbone accepts int64 total occupations [B,K] and returns real or
-    complex spatial orbitals [B,K,columns]. Alpha and beta share the same basis.
+    complex spatial orbitals [B,K,columns] (when ``n_orbital_sets=1``) or
+    [B,D,K,columns] (for arbitrary ``n_orbital_sets=D >= 1``). All D orbital sets
+    share the same fixed spin function while preserving signs, complex phases,
+    cancellations, and determinant polynomial node derivatives.
     """
 
     _spin_factors: torch.Tensor
@@ -53,6 +57,7 @@ class SpinAdaptedNNBF(nn.Module):
         two_s,
         two_sz=None,
         hidden_sizes=(128,),
+        n_orbital_sets=1,
         backbone=None,
         spin_tree=None,
         decomposition="fourier",
@@ -82,6 +87,9 @@ class SpinAdaptedNNBF(nn.Module):
         if two_sz is not None and index(two_sz) != ms2:
             raise ValueError("two_sz must match the space projection")
         two_s = index(two_s)
+        n_sets = index(n_orbital_sets)
+        if n_sets < 1:
+            raise ValueError("n_orbital_sets must be positive")
         sites = len(space.dims)
         holes = 2 * sites - electrons
         if not abs(ms2) <= two_s <= min(electrons, holes) or (electrons - two_s) % 2:
@@ -152,6 +160,7 @@ class SpinAdaptedNNBF(nn.Module):
                 raise ValueError(
                     f"projected CP loss {loss:.6g} at model precision exceeds spin_tol"
                 )
+        self._n_orbital_sets = n_sets
         self._identity = {
             "version": spin_expansion.version,
             "order": spin_expansion.order,
@@ -165,6 +174,8 @@ class SpinAdaptedNNBF(nn.Module):
             "sites": sites,
             "core_pairs": pairs,
         }
+        if n_sets > 1:
+            self._identity["n_orbital_sets"] = n_sets
         self._spin_loss = loss
         self._spin_tree = tree
         self._operator_budget = budget
@@ -173,7 +184,7 @@ class SpinAdaptedNNBF(nn.Module):
         )
         self.execution = execution
         self.backbone = (
-            _backbone(sites, effective - pairs, hidden_sizes, dtype, device)
+            _backbone(sites, effective - pairs, hidden_sizes, dtype, device, n_orbital_sets=n_sets)
             if backbone is None
             else backbone
         )
@@ -248,6 +259,11 @@ class SpinAdaptedNNBF(nn.Module):
         return self.n_effective_electrons - self._identity["core_pairs"]
 
     @property
+    def n_orbital_sets(self):
+        """Number of independent spatial orbital sets D_orb summed per state."""
+        return self._n_orbital_sets
+
+    @property
     def n_spin_terms(self):
         return self._spin_weights.numel()
 
@@ -298,7 +314,9 @@ class SpinAdaptedNNBF(nn.Module):
         order = self.n_effective_electrons
         # Bound explicit matrix/cofactor scratch and the gathered rows saved for
         # differentiation. A user backbone's activations are outside this budget.
-        saved = 16 * batch * max(1, order**2) if torch.is_grad_enabled() else 0
+        saved = (
+            16 * batch * self._n_orbital_sets * max(1, order**2) if torch.is_grad_enabled() else 0
+        )
         capacity = tile_capacity(order, self._operator_budget - saved)
         terms = min(self._term_cap, self.n_spin_terms, capacity)
         return max(1, capacity // terms), terms
@@ -337,19 +355,39 @@ class SpinAdaptedNNBF(nn.Module):
             local = 3 - batch if self.representation == "hole" else batch
             rows = occupied_rows(local, self._modes, 2, self.n_effective_electrons)
             spatial = (
-                self._spin_weights.new_empty((len(batch), batch.shape[1], 0))
+                self._spin_weights.new_empty(
+                    (len(batch), batch.shape[1], 0)
+                    if self._n_orbital_sets == 1
+                    else (len(batch), self._n_orbital_sets, batch.shape[1], 0)
+                )
                 if self.backbone is None
                 else precision_forward(self.backbone, (local & 1) + (local >> 1))
             )
+            valid_shape = (
+                spatial.shape == (len(batch), batch.shape[1], columns)
+                or (
+                    self._n_orbital_sets == 1
+                    and spatial.shape == (len(batch), 1, batch.shape[1], columns)
+                )
+                if self._n_orbital_sets == 1
+                else spatial.shape == (len(batch), self._n_orbital_sets, batch.shape[1], columns)
+            )
             if (
                 not isinstance(spatial, torch.Tensor)
-                or spatial.shape != (len(batch), batch.shape[1], columns)
+                or not valid_shape
                 or spatial.device != batch.device
                 or spatial.real.dtype != self._spin_weights.dtype
             ):
-                raise ValueError(
-                    "backbone must return floating spatial orbitals [B,K,columns] on the input device at the model precision"
+                expected = (
+                    "[B, K, columns]"
+                    if self._n_orbital_sets == 1
+                    else f"[B, {self._n_orbital_sets}, K, columns]"
                 )
+                raise ValueError(
+                    f"backbone must return floating spatial orbitals {expected} on the input device at the model precision"
+                )
+            if self._n_orbital_sets == 1 and spatial.ndim == 4:
+                spatial = spatial[:, 0]
             real_projection = (
                 not spatial.is_complex() and self._identity["decomposition"] == "fourier"
             )
@@ -362,7 +400,15 @@ class SpinAdaptedNNBF(nn.Module):
             # plan. Only real tiles qualify for the smaller warp workspace.
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
             for orbitals, occupied in zip(spatial.split(chunk), rows.split(chunk), strict=True):
-                gathered = orbitals.gather(1, (occupied // 2)[..., None].expand(-1, -1, columns))
+                if orbitals.ndim == 4:
+                    orb_idx = (occupied // 2)[:, None, :, None].expand(
+                        -1, self._n_orbital_sets, -1, columns
+                    )
+                    gathered = orbitals.gather(2, orb_idx)
+                else:
+                    gathered = orbitals.gather(
+                        1, (occupied // 2)[..., None].expand(-1, -1, columns)
+                    )
                 if len(self._core_spin):
                     gathered = gathered.index_select(-1, self._columns)
                 phase = hole_phase(occupied) if self.representation == "hole" else None

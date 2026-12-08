@@ -14,7 +14,11 @@ import torch
 
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.sampler import SamplerState
+from nqs_torch.sampler import (
+    MeasureSamplerState,
+    SamplerState,
+    TupleSamplerState,
+)
 
 from . import _hdf5
 
@@ -24,6 +28,8 @@ _FORMAT = "nqs-torch-vmc"
 _VERSION = 2
 _DYNAMICS_FORMAT = "nqs-torch-tdvp"
 _DYNAMICS_VERSION = 1
+_EXCITED_FORMAT = "nqs-torch-excited"
+_EXCITED_VERSION = 1
 
 
 def _digest(path):
@@ -102,6 +108,15 @@ def _is_tdvp(driver) -> bool:
     )
 
 
+def _is_excited(driver) -> bool:
+    return (
+        hasattr(driver, "objective")
+        and hasattr(driver, "state")
+        and hasattr(driver, "optimizer")
+        and hasattr(driver.state, "freeze")
+    )
+
+
 def _serialize_sampler_state(sampler_state):
     if sampler_state is None:
         return None
@@ -110,6 +125,8 @@ def _serialize_sampler_state(sampler_state):
             "kind": "SamplerState",
             "fields": {f.name: getattr(sampler_state, f.name) for f in fields(sampler_state)},
         }
+    if isinstance(sampler_state, (MeasureSamplerState, TupleSamplerState)):
+        return sampler_state.get_state()
     if hasattr(sampler_state, "get_state") and callable(sampler_state.get_state):
         return {"kind": "custom", "state": sampler_state.get_state()}
     raise TypeError(
@@ -125,6 +142,22 @@ def _deserialize_sampler_state(payload, existing, device):
         data = dict(payload["fields"])
         data["configurations"] = data["configurations"].to(device)
         return SamplerState(**data)
+    if kind == "MeasureSamplerState":
+        return MeasureSamplerState(
+            configurations=payload["configurations"].to(device=device, dtype=torch.int64).clone(),
+            sweeps=int(payload["sweeps"]),
+            accepted=int(payload["accepted"]),
+            attempts=int(payload["attempts"]),
+            guide_identity=payload.get("guide_identity"),
+        )
+    if kind == "TupleSamplerState":
+        return TupleSamplerState(
+            configurations=payload["configurations"].to(device=device, dtype=torch.int64).clone(),
+            sweeps=int(payload["sweeps"]),
+            accepted=int(payload["accepted"]),
+            attempts=int(payload["attempts"]),
+            guide_identity=payload.get("guide_identity"),
+        )
     if kind == "custom":
         if existing is None or not hasattr(existing, "set_state"):
             raise ValueError(
@@ -371,10 +404,307 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
         tdvp.state.reset(operator=True)
 
 
+def _excited_identity(driver, fingerprint):
+    if not fingerprint:
+        raise ValueError("supply a stable fingerprint for the operator and excited-state inputs")
+    model = driver.state.model
+    refs = tuple(getattr(driver.objective, "references", ()))
+
+    def name(obj):
+        return f"{type(obj).__module__}.{type(obj).__qualname__}"
+
+    def schema(mod):
+        return [
+            (key, tuple(value.shape), str(value.dtype))
+            if isinstance(value, torch.Tensor)
+            else (key, name(value))
+            for key, value in mod.state_dict().items()
+        ]
+
+    sharing = model.parameter_sharing_map() if hasattr(model, "parameter_sharing_map") else {}
+    sampling = driver.state.sampling
+    guide_obj = getattr(sampling, "guide", None)
+    guide_id = None if guide_obj is None else name(guide_obj)
+    comp_w = getattr(sampling, "component_weights", None)
+    comp_w_val = None if comp_w is None else [float(w) for w in comp_w]
+    prec = getattr(driver, "preconditioner", None)
+    prec_id = (
+        None
+        if prec is None
+        else {
+            "type": name(prec),
+            "diag_shift": getattr(prec, "diag_shift", None),
+            "solver": getattr(prec, "solver", None),
+            "gram_storage": getattr(prec, "gram_storage", None),
+        }
+    )
+    sched = getattr(driver.objective, "beta_schedule", None)
+    fixed_betas = (
+        None
+        if sched is not None
+        else (
+            list(getattr(driver.objective, "_beta_tuple", ()))
+            if hasattr(driver.objective, "_beta_tuple")
+            else None
+        )
+    )
+    identity = {
+        "driver": "ExcitedVMC",
+        "inputs": fingerprint,
+        "model": name(model),
+        "model_state": schema(model),
+        "parameter_sharing": sharing,
+        "optimizer": name(driver.optimizer),
+        "preconditioner": prec_id,
+        "state": name(driver.state),
+        "sampling": name(sampling),
+        "sampling_mode": getattr(sampling, "mode", "exact"),
+        "sampling_guide": guide_id,
+        "sampling_guide_strength": getattr(sampling, "guide_strength", None),
+        "sampling_component_weights": comp_w_val,
+        "sampling_n_chains": getattr(sampling, "n_chains", None),
+        "objective": name(driver.objective),
+        "objective_mode": getattr(driver.objective, "mode", None),
+        "objective_fixed_betas": fixed_betas,
+        "objective_has_beta_schedule": sched is not None,
+        "energy_reduction": getattr(driver.objective, "energy_reduction", None),
+        "n_references": len(refs),
+        "reference_schemas": [schema(r) for r in refs],
+        "reference_fingerprints": [getattr(r, "fingerprint", None) for r in refs],
+        "reference_log_scale_offsets": [float(getattr(r, "log_scale_offset", 0.0)) for r in refs],
+    }
+    return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def _excited_local_state(driver, device):
+    state = driver.state
+    result: dict[str, Any] = {
+        "device": str(device),
+        "cpu_rng": torch.get_rng_state(),
+        "sampler_rng": state.sampler_rng.get_state(),
+        "estimator_rng": state.estimator_rng.get_state(),
+        "chains": _serialize_sampler_state(state.sampler_state),
+    }
+    if device.type == "cuda":
+        result["device_rng"] = torch.cuda.get_rng_state(device)
+    return result
+
+
+def _excited_metadata(file):
+    attrs = file.attrs
+    if (
+        attrs.get("format") != _EXCITED_FORMAT
+        or attrs.get("version") != _EXCITED_VERSION
+        or not attrs.get("complete")
+    ):
+        raise ValueError("incomplete or unsupported excited-state HDF5 checkpoint")
+    return {key: attrs[key] for key in ("generation", "identity", "world_size")}
+
+
+def _save_excited_checkpoint(driver, path, *, fingerprint):
+    parallel = getattr(driver.state, "parallel", SampleParallel())
+    device = driver.state.device
+    work = None
+    target = None
+    error = None
+    try:
+        if parallel.rank == 0:
+            target = _checkpoint_file(Path(path))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            work = TemporaryDirectory(prefix=".checkpoint-", dir=target.parent)
+    except Exception as exc:
+        error = exc
+    try:
+        _check_collective(error, parallel, device)
+        directory_name = parallel.broadcast_object(work.name if work is not None else None)
+        assert directory_name is not None
+        directory = Path(directory_name)
+        output = directory / "checkpoint.chk"
+        identity = local = None
+        try:
+            for ref in getattr(driver.objective, "references", ()):
+                if hasattr(ref, "verify_immutable"):
+                    ref.verify_immutable()
+            identity = _excited_identity(driver, fingerprint)
+            local = _excited_local_state(driver, device)
+            if parallel.size > 1:
+                with h5py.File(directory / f"rank-{parallel.rank}.h5", "w") as shard:
+                    shard.attrs["identity"] = identity
+                    shard.attrs["iteration"] = driver.iteration
+                    _hdf5.write(shard, "local", local)
+        except Exception as exc:
+            error = exc
+        _check_collective(error, parallel, device)
+        if parallel.rank == 0:
+            try:
+                assert target is not None and identity is not None and local is not None
+                refs = tuple(getattr(driver.objective, "references", ()))
+                sched = getattr(driver.objective, "beta_schedule", None)
+                precond = driver.preconditioner
+                solver_meta = (
+                    None
+                    if precond is None
+                    else {
+                        "type": type(precond).__name__,
+                        **{
+                            k: v
+                            for k, v in getattr(precond, "__dict__", {}).items()
+                            if v is None or type(v) in (str, bool, int, float)
+                        },
+                    }
+                )
+                sampling = driver.state.sampling
+                sampling_meta = {
+                    "type": type(sampling).__name__,
+                    "mode": getattr(sampling, "mode", "exact"),
+                    "guide_strength": getattr(sampling, "guide_strength", None),
+                    "n_samples": driver.state.n_samples,
+                }
+                excited_payload = {
+                    "iteration": int(driver.iteration),
+                    "objective": {
+                        "type": type(driver.objective).__name__,
+                        "mode": getattr(driver.objective, "mode", None),
+                        "energy_reduction": getattr(driver.objective, "energy_reduction", None),
+                        "rank_tol": getattr(driver.objective, "rank_tol", None),
+                        "betas": list(getattr(driver.objective, "_beta_tuple", ())),
+                    },
+                    "beta_schedule": None if sched is None else sched.state_dict(),
+                    "preconditioner": solver_meta,
+                    "sampling": sampling_meta,
+                    "parameter_sharing": (
+                        driver.state.model.parameter_sharing_map()
+                        if hasattr(driver.state.model, "parameter_sharing_map")
+                        else {}
+                    ),
+                    "root_history": list(getattr(driver, "root_history", ())),
+                    "user_fingerprint": fingerprint,
+                }
+                ref_payloads = [
+                    {
+                        "state_dict": ref.state_dict(),
+                        "fingerprint": getattr(ref, "fingerprint", None),
+                        "log_scale_offset": float(getattr(ref, "log_scale_offset", 0.0)),
+                        "source_metadata": dict(getattr(ref, "source_metadata", {})),
+                    }
+                    for ref in refs
+                ]
+                with h5py.File(output, "w") as file:
+                    file.attrs.update(
+                        format=_EXCITED_FORMAT,
+                        version=_EXCITED_VERSION,
+                        identity=identity,
+                        generation=uuid4().hex,
+                        world_size=parallel.size,
+                        iteration=driver.iteration,
+                    )
+                    _hdf5.write(file, "model", driver.state.model.state_dict())
+                    _hdf5.write(file, "optimizer", driver.optimizer.state_dict())
+                    _hdf5.write(file, "excited", excited_payload)
+                    _hdf5.write(file, "references", ref_payloads)
+                    ranks = file.create_group("ranks")
+                    if parallel.size == 1:
+                        _hdf5.write(ranks, "0", local)
+                    else:
+                        for rank in range(parallel.size):
+                            with h5py.File(directory / f"rank-{rank}.h5", "r") as shard:
+                                if shard.attrs["identity"] != identity:
+                                    raise ValueError("checkpoint fingerprints differ across ranks")
+                                if shard.attrs["iteration"] != driver.iteration:
+                                    raise ValueError("checkpoint iterations differ across ranks")
+                                shard.copy("local", ranks, name=str(rank))
+                    file.attrs["complete"] = True
+                with output.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                output.replace(target)
+            except Exception as exc:
+                error = exc
+        _check_collective(error, parallel, device)
+    finally:
+        if work is not None:
+            work.cleanup()
+
+
+def _load_excited_checkpoint(driver, path, *, fingerprint):
+    path = Path(path)
+    parallel = getattr(driver.state, "parallel", SampleParallel())
+    device = driver.state.device
+    metadata = None
+    error = None
+    if parallel.rank == 0:
+        try:
+            target = _checkpoint_file(path)
+            with h5py.File(target, "r") as file:
+                metadata = (str(target), _excited_metadata(file))
+        except Exception as exc:
+            error = exc
+    _check_collective(error, parallel, device)
+    published = parallel.broadcast_object(metadata)
+    assert published is not None
+    target, expected = published
+    shared = local = None
+    try:
+        if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
+            driver, fingerprint
+        ):
+            raise ValueError("excited-state checkpoint fingerprint or world size does not match")
+        with h5py.File(target, "r") as file:
+            if _excited_metadata(file) != expected:
+                raise ValueError("checkpoint changed while opening it across ranks")
+            shared = {
+                "model": _hdf5.read(file["model"]),
+                "optimizer": _hdf5.read(file["optimizer"]),
+                "excited": _hdf5.read(file["excited"]),
+                "references": _hdf5.read(file["references"]),
+            }
+            ranks = file["ranks"]
+            if not isinstance(ranks, h5py.Group):
+                raise ValueError("checkpoint ranks must be an HDF5 group")
+            local = _hdf5.read(ranks[str(parallel.rank)])
+        if not isinstance(local, dict):
+            raise ValueError("checkpoint rank state must be a mapping")
+        has_device_rng = "device_rng" in local
+        if (device.type == "cuda") != has_device_rng:
+            raise ValueError("excited-state checkpoint device type must match for restart")
+        refs = tuple(getattr(driver.objective, "references", ()))
+        if len(refs) != len(shared["references"]):
+            raise ValueError("checkpoint reference count does not match objective")
+    except Exception as exc:
+        error = exc
+    _check_collective(error, parallel, device)
+    assert shared is not None and isinstance(local, dict)
+
+    driver.state.model.load_state_dict(shared["model"])
+    driver.optimizer.load_state_dict(shared["optimizer"])
+    exc_meta = shared["excited"]
+    driver.iteration = int(exc_meta["iteration"])
+    driver.root_history = list(exc_meta.get("root_history", ()))
+    sched = getattr(driver.objective, "beta_schedule", None)
+    if sched is not None and exc_meta.get("beta_schedule") is not None:
+        sched.load_state_dict(exc_meta["beta_schedule"])
+    for ref, ref_saved in zip(
+        getattr(driver.objective, "references", ()), shared["references"], strict=True
+    ):
+        if hasattr(ref, "fingerprint") and ref_saved.get("fingerprint") != ref.fingerprint:
+            raise ValueError("checkpoint frozen reference fingerprint mismatch")
+
+    torch.set_rng_state(local["cpu_rng"])
+    if device.type == "cuda":
+        torch.cuda.set_rng_state(local["device_rng"], device)
+    driver.state.sampler_rng.set_state(local["sampler_rng"])
+    driver.state.estimator_rng.set_state(local["estimator_rng"])
+    driver.state.sampler_state = _deserialize_sampler_state(
+        local.get("chains"), driver.state.sampler_state, device
+    )
+    driver.state.reset(chains=False)
+
+
 def save_checkpoint(vmc, path, *, fingerprint):
     """Atomically publish one HDF5 checkpoint after all local states are written."""
     if _is_tdvp(vmc):
         return _save_tdvp_checkpoint(vmc, path, fingerprint=fingerprint)
+    if _is_excited(vmc):
+        return _save_excited_checkpoint(vmc, path, fingerprint=fingerprint)
     parallel = getattr(vmc.state, "parallel", SampleParallel())
     device = model_device(vmc.state.model)
     work = None
@@ -486,8 +816,11 @@ def load_model_state(path):
     target = _checkpoint_file(path)
     if target.exists() or not path.is_dir():
         with h5py.File(target, "r") as file:
-            if file.attrs.get("format") == _DYNAMICS_FORMAT:
+            fmt = file.attrs.get("format")
+            if fmt == _DYNAMICS_FORMAT:
                 _dynamics_metadata(file)
+            elif fmt == _EXCITED_FORMAT:
+                _excited_metadata(file)
             else:
                 _metadata(file)
             return _hdf5.read(file["model"])
@@ -498,6 +831,8 @@ def load_checkpoint(vmc, path, *, fingerprint):
     """Restore committed model, optimizer/dynamics, and rank state with matching inputs."""
     if _is_tdvp(vmc):
         return _load_tdvp_checkpoint(vmc, path, fingerprint=fingerprint)
+    if _is_excited(vmc):
+        return _load_excited_checkpoint(vmc, path, fingerprint=fingerprint)
     path = Path(path)
     parallel = getattr(vmc.state, "parallel", SampleParallel())
     device = model_device(vmc.state.model)

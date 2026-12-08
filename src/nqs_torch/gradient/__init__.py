@@ -85,3 +85,30 @@ def energy_gradient(
     return weighted_vjp(
         model, x, weights, 2 * centered_energy, chunk_size=chunk_size, parallel=parallel
     )
+
+
+from ._amplitude import (  # noqa: E402
+    AmplitudeTangentOperator,
+    FrozenSnapshot,
+    RealParameterLayout,
+    det_action,
+    node_safe_det,
+    node_safe_det_and_cofactors,
+    realify_residual,
+    row_replacement_det_action,
+)
+
+__all__ = [
+    "AmplitudeTangentOperator",
+    "FrozenSnapshot",
+    "RealParameterLayout",
+    "det_action",
+    "energy_gradient",
+    "node_safe_det",
+    "node_safe_det_and_cofactors",
+    "realify_residual",
+    "row_replacement_det_action",
+    "trainable_parameters",
+    "vjp",
+    "weighted_vjp",
+]
