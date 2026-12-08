@@ -45,7 +45,7 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 | Preconditioner | 求解线性方程 | 适用规模 |
 | --- | --- | --- |
 | `SR` | 参数空间稠密 $P \times P$ quantum geometric tensor | 参数量适中（$P \lesssim N_s$） |
-| `MinSR` | 样本空间稠密 $N_s \times N_s$ Gram 矩阵 | 过参数化网络（$P \gg N_s$） |
+| `MinSR` | 样本空间 $N_s \times N_s$ Gram 矩阵（支持复制式、行分片 CG 与紧预算隐式对偶 CG） | 过参数化网络（$P \gg N_s$） |
 | `MatrixFreeSR` | 通过分块 JVP/VJP 进行共轭梯度求解 | $P$ 与 $N_s$ 均较大，避免构造稠密 $B \times P$ 或 $P \times P$ 缓冲 |
 
 可通过 `memory_budget_bytes`（`MatrixFreeSR` 为 `linearization_budget_bytes`）控制工作区显存，并在每步诊断信息中检查 `step.solver_residual`。
@@ -79,4 +79,4 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
 
 ---
 
-相关示例与文档：[多 GPU 分子 VMC](../../examples/hydrogen_chain_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py) · [显存预算与行分片 MinSR](memory.md)
+相关示例与文档：[多 GPU 分子 VMC](../../examples/hydrogen_chain_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py) · [显存预算与行分片 MinSR](memory.md) · [波函数计算精度](precision.md) · [含时变分原理（TDVP / tVMC）](tdvp.md)

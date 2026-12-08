@@ -6,7 +6,7 @@ The base package runs on CPU with standard PyTorch. On supported NVIDIA GPUs, in
 
 ## Installing native wheels
 
-`nqs-torch` bundles the Python API, Triton kernels, and C++/CUDA sources. For the `0.1.1.dev1` wheelhouse, use CPython 3.12 on Linux x86-64 with PyTorch `2.14.1+cu126` from the CUDA 12.6 index or a verified runtime wheelhouse.
+`nqs-torch` bundles the Python API, Triton kernels, and C++/CUDA sources. For the `0.1.1` wheelhouse, use CPython 3.12 on Linux x86-64 with PyTorch `2.14.1+cu126` from the CUDA 12.6 index or a verified runtime wheelhouse.
 
 | Extra | Native wheel | Target architectures |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ The base package runs on CPU with standard PyTorch. On supported NVIDIA GPUs, in
 ```bash
 python -m pip install "torch==2.14.1+cu126" --index-url https://download.pytorch.org/whl/cu126
 python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtime-wheelhouse \
-  'nqs-torch[sm89]==0.1.1.dev1'
+  'nqs-torch[sm89]==0.1.1'
 ```
 
 Select `sm70` for V100 or `sm80` / `sm89` for A100 and RTX 4090 D. These extras only manage package dependencies and leave the default reference precision unchanged. On the first eligible call, the loader validates the kernel library and installed core version against the wheel manifest (including glibc compatibility) before binding operators to the input tensor's device. Both wheel families can coexist in the same environment.

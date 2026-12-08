@@ -82,13 +82,14 @@ Overrides target registered affine module paths, and `precision_report()` displa
 
 ## CUDA Graph replay
 
-On PyTorch 2.14, eligible VMC workloads automatically capture and replay fixed-shape GPU graphs to cut Python and kernel-launch overhead while preserving exact numerical and RNG semantics:
+On supported PyTorch 2.12–2.14 CUDA builds, eligible VMC and TDVP workloads automatically capture and replay fixed-shape GPU graphs to cut Python and kernel-launch overhead while preserving exact numerical and RNG semantics:
 
-- **Short Metropolis trajectories (RTX 4090 D).** For eligible mixed-precision `NNBF` models and qualified real networks, short fixed-shape Metropolis trajectories replay as CUDA Graphs using the live master parameters and the sampler's CUDA RNG.
-- **Fixed-size local-energy neighbor chunks (A100 and RTX 4090 D).** When the matching [native wheel](native_development.md#installing-native-wheels) supplies `float64` batched LU, eligible `NNBF` models replay full-size neighbor batches in `local_energy`, leaving only variable-length remainder chunks on the eager path.
-- **Long `float64` Metropolis burn-in (A100 and RTX 4090 D).** Under the same runtime and native `float64` LU, eligible `float64` `NNBF` models replay fixed-size blocks of a long Metropolis burn-in. The graph is captured at chain initialization and preserves every chain's RNG stream and sweep count.
+- **Short Metropolis trajectories (RTX 4090 D).** For eligible mixed-precision `NNBF` models, qualified real networks, and steady-state `float64` Metropolis short blocks (via a budgeted multi-stream LRU cache isolating production, measurement, and validation RNG streams), fixed-shape trajectories replay as CUDA Graphs using live master parameters and the sampler's CUDA RNG.
+- **Fixed-size local-energy neighbor chunks (A100 and RTX 4090 D, PyTorch 2.14).** When the matching [native wheel](native_development.md#installing-native-wheels) supplies `float64` batched LU, eligible `NNBF` models replay full-size neighbor batches in `local_energy`, leaving only variable-length remainder chunks on the eager path.
+- **Long `float64` Metropolis burn-in (A100 and RTX 4090 D, PyTorch 2.14).** Under the same runtime and native `float64` LU, eligible `float64` `NNBF` models replay fixed-size blocks of a long Metropolis burn-in. The graph is captured at chain initialization and preserves every chain's RNG stream and sweep count.
+- **FullSum `Dense` TDVP stages (RTX 4090 D).** Single-rank pure-tensor FullSum stages also replay via a bounded CUDA Graph; see [TDVP / tVMC](tdvp.md#verified-execution-acceleration-and-hardware-scope).
 
-Each shape incurs a one-time capture cost and is rebuilt on demand after checkpoint restore.
+Each shape incurs a one-time capture cost, respects active `MemoryPolicy` limits, and is rebuilt on demand after checkpoint restore.
 
 ## Two-stage refinement, fallback, and final measurement
 

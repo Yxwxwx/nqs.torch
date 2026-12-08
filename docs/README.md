@@ -2,7 +2,7 @@
 
 [简体中文](zh/README.md) · [Installation](../README.md#installation)
 
-In `nqs.torch`, Hamiltonians, wavefunctions, samplers, estimators, and optimizers are decoupled by design. A compiled `Hamiltonian` exposes bra rows $H_{xy} = \langle x|H|y\rangle$ to both exact diagonalization and batched local-energy evaluation; `VMC` then wires a variational state (`MCState` or `FullSumState`), an estimator, a PyTorch optimizer, and an optional natural-gradient preconditioner into a training loop.
+In `nqs.torch`, Hamiltonians, wavefunctions, samplers, estimators, optimizers, and integrators are decoupled by design. A compiled `Hamiltonian` exposes bra rows $H_{xy} = \langle x|H|y\rangle$ to exact diagonalization, batched local-energy evaluation, and dynamics; `VMC` and `TDVP` then wire a variational state (`MCState` or `FullSumState`), an estimator, and a solver or optimizer into ground-state optimization or time evolution.
 
 Each guide explains the physics and API contract first, then notes which runtime optimizations apply automatically and which require explicit configuration. All example commands assume you are running from the repository root after installation.
 
@@ -24,6 +24,7 @@ Each guide explains the physics and API contract first, then notes which runtime
 | Exact, semistochastic, and direct local-energy estimators | [Batch local energy](local_energy.md) |
 | Sampling, SR / MinSR / MatrixFreeSR, multi-GPU runs, and checkpoints | [Variational Monte Carlo](vmc.md) |
 | Real- and imaginary-time FullSum TDVP, Monte Carlo tVMC, and checkpoints | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
+| Per-rank workspace limits and row-sharded / implicit-dual MinSR | [Memory budgets](memory.md) |
 
 ### Wavefunction ansätze
 
@@ -31,7 +32,6 @@ Each guide explains the physics and API contract first, then notes which runtime
 | --- | --- |
 | Built-in ansätze, spin-adapted NNBF, and custom performance hooks | [Wavefunction models and extension points](models.md) |
 | Value precision, derivative replay, and reference restart | [Wavefunction compute precision](precision.md) |
-| Per-rank workspace limits and row-sharded MinSR | [Memory budgets](memory.md) |
 | Autoregressive Transformers, symmetry masking, and counted-tree sampling | [Autoregressive wavefunctions](autoregressive.md) |
 | `quimb` tensor networks, hybrid TN + NN, and exact MPS sampling | [Tensor-network and hybrid wavefunctions](tensor_network.md) |
 

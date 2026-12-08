@@ -82,13 +82,14 @@ policy = policy.with_module("backflow", forward_dtype="reference", derivative_dt
 
 ## CUDA Graph 重放
 
-在 PyTorch 2.14 上，符合条件的 VMC 工作负载会自动捕获并重放固定形状的 CUDA Graph，在降低 Python 与核函数启动开销的同时严格保持数值与随机数语义一致：
+在受支持的 PyTorch 2.12–2.14 CUDA 运行时上，符合条件的 VMC 与 TDVP 工作负载会自动捕获并重放固定形状的 CUDA Graph，在降低 Python 与核函数启动开销的同时严格保持数值与随机数语义一致：
 
-- **短程 Metropolis 轨迹（RTX 4090 D）。** 对于符合条件的混合精度 `NNBF` 及受支持的实数网络，VMC 会将短程固定形状的 Metropolis 轨迹捕获为 CUDA Graph，重放时直接读取当前 master parameters 与 sampler 的 CUDA RNG。
-- **固定大小的 local energy 邻居批次（A100 与 RTX 4090 D）。** 当匹配的[原生 wheel](native_development.md#安装预编译原生-wheel) 提供 `float64` 批量 LU 时，符合条件的 `NNBF` 也会以 CUDA Graph 重放 `local_energy` 中的满尺寸邻居块，仅对长度不定的尾块走 eager 路径。
-- **长程 `float64` Metropolis burn-in（A100 与 RTX 4090 D）。** 在相同运行时与原生 `float64` LU 下，符合条件的 `float64` `NNBF` 还可按固定块大小重放长程 Metropolis 热化过程；Graph 在链初始化阶段捕获，重放时完整保留每条链的随机流与 sweep 计数。
+- **短程 Metropolis 轨迹（RTX 4090 D）。** 对于符合条件的混合精度 `NNBF`、受支持的实数网络以及稳态 `float64` Metropolis 短块（通过有界多流 LRU 缓存隔离生产、观测与验证随机流），固定形状轨迹会以 CUDA Graph 重放，直接读取当前 master parameters 与 sampler 的 CUDA RNG。
+- **固定大小的 local energy 邻居批次（A100 与 RTX 4090 D，PyTorch 2.14）。** 当匹配的[原生 wheel](native_development.md#安装预编译原生-wheel) 提供 `float64` 批量 LU 时，符合条件的 `NNBF` 也会以 CUDA Graph 重放 `local_energy` 中的满尺寸邻居块，仅对长度不定的尾块走 eager 路径。
+- **长程 `float64` Metropolis burn-in（A100 与 RTX 4090 D，PyTorch 2.14）。** 在相同运行时与原生 `float64` LU 下，符合条件的 `float64` `NNBF` 还可按固定块大小重放长程 Metropolis 热化过程；Graph 在链初始化阶段捕获，重放时完整保留每条链的随机流与 sweep 计数。
+- **FullSum `Dense` TDVP 阶段（RTX 4090 D）。** 单卡纯张量 FullSum 阶段同样支持有界 CUDA Graph 重放，详见[含时变分原理（TDVP / tVMC）](tdvp.md#已验证的执行加速与硬件支持范围)。
 
-每种输入形状仅在首次捕获时产生一次性开销；从 checkpoint 恢复后将按需重新捕获。
+每种输入形状仅在首次捕获时产生一次性开销，受 `MemoryPolicy` 预算约束，并在从 checkpoint 恢复后按需重新捕获。
 
 ## 两阶段精修、数值回退与最终评估
 

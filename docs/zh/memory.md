@@ -58,9 +58,7 @@ CG 迭代期间，Gram 矩阵保持分片，rank 间交换 $O(N_s)$ 长度的向
 
 当前版本中，行分片 Gram 仅配合 CG 使用。将 `gram_storage` 与 `solver` 均设为 `"auto"` 时，小规模且预算充足会优先选用复制式 Cholesky；在多卡 CUDA 上，当 Gram 维数达到 $M \ge 8192$ 或复制式工作区超出预算时，规划器会自动切换为行分片 CG；若连行分片 Gram 仍超出当前预算，则进一步回退至隐式对偶 CG（直接在行分片导数 $Y$ 上执行 $u \mapsto \lambda u + Y(Y^T u)$，完全不分配 $M \times M$ 矩阵）。显式指定存储或求解器会将规划限制在指定方案内。
 
-比较分片 CG 和复制式 Cholesky 时，使用相同的全局样本数和精度。分片降低每 rank 的 Gram 存储并把构造与矩阵向量乘分摊到多卡，但每次 CG 迭代需要交换 $O(N_s)$ 向量。两种方案均满足预算时，可以用预热后的完整 step 时间选择。
-
-在使用 NCCL 的 NVIDIA SM70 和 SM89 上，FP64 分片 CG 会在一次求解中自动复用矩阵向量乘法和带 padding 的 gather 缓冲区。异步 Gram 重叠（`use_gram_overlap`）在 Ada（SM89）上启用；Volta（SM70）继续使用已验证的同步归约路径。
+比较分片 CG 和复制式 Cholesky 时，使用相同的全局样本数和精度。分片降低每 rank 的 Gram 存储并把构造与矩阵向量乘分摊到多卡，但每次 CG 迭代需要交换 $O(N_s)$ 向量。两种方案均满足预算时，可以用预热后的完整 step 时间选择。异步 Gram 归约重叠（`use_gram_overlap`）在 Ada（SM89）上启用，Volta（SM70）继续使用已验证的同步归约路径。
 
 ---
 

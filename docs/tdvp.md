@@ -74,7 +74,7 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 
 ## Supported combinations and explicit boundaries
 
-Phase 1 enforces mathematical and statistical contracts upfront and rejects unsupported combinations with `TDVPContractError` rather than silently changing algorithms:
+`TDVP` enforces mathematical and statistical contracts upfront and rejects unsupported combinations with `TDVPContractError` rather than silently changing algorithms:
 
 | Component / combination | Status | Notes |
 | --- | --- | --- |
@@ -87,7 +87,7 @@ Phase 1 enforces mathematical and statistical contracts upfront and rejects unsu
 | Real-force SNR (`Spectral(snr_tol > 0)`) | Supported (MC + dense + fresh equal-weight Born draws) | Uses `Im(D* δE)` (real) / `-Re(D* δE)` (imag), true global $N = \sum c_u$ for IID counts, and ordered chain/time block-means for MCMC |
 | SNR + `FullSumState`, `ReweightWithinStep`, `MinSR`/`MatrixFree`, tempered/weighted batches, or MCMC without `chain_ids`/`time_ids` | Rejected | No silent dense fallback or invalid IID variance formula |
 | `sampling.ReweightWithinStep(min_ess_fraction=...)` | Supported (`MCState`) | Global stabilized log ratios preserving base `weights` and `counts`, count-compressed importance ESS $= (\sum c a)^2 / \sum c a^2$, rollback or bounded whole-step resample retry on low ESS. Note that importance ESS only measures reweighting weight degeneracy relative to the stage-0 anchor; when using Metropolis chains, monitor chain autocorrelation ($\tau_{\mathrm{int}}$) and acceptance rate separately for slow observables. |
-| Direct / semistochastic local-energy estimators in `TDVP` | Rejected | Preserved in `VMC`; Phase 1 tVMC requires exact local energy |
+| Direct / semistochastic local-energy estimators in `TDVP` | Rejected | Preserved in `VMC`; current `TDVP` requires exact local energy |
 
 ## Time-dependent Hamiltonians, quenches, and frozen parameters
 

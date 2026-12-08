@@ -6,7 +6,7 @@
 
 ## 安装预编译原生 wheel
 
-`nqs-torch` 包含 Python API、Triton 核函数与 C++/CUDA 源码。安装 `0.1.1.dev1` wheelhouse 时，请使用 Linux x86-64 下的 CPython 3.12，并先从 CUDA 12.6 索引或已验证的运行时 wheelhouse 安装 `torch==2.14.1+cu126`。
+`nqs-torch` 包含 Python API、Triton 核函数与 C++/CUDA 源码。安装 `0.1.1` wheelhouse 时，请使用 Linux x86-64 下的 CPython 3.12，并先从 CUDA 12.6 索引或已验证的运行时 wheelhouse 安装 `torch==2.14.1+cu126`。
 
 | Extra | 原生包名 | 目标架构 |
 | --- | --- | --- |
@@ -16,7 +16,7 @@
 ```bash
 python -m pip install "torch==2.14.1+cu126" --index-url https://download.pytorch.org/whl/cu126
 python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtime-wheelhouse \
-  'nqs-torch[sm89]==0.1.1.dev1'
+  'nqs-torch[sm89]==0.1.1'
 ```
 
 V100 请选用 `sm70`，A100 与 RTX 4090 D 选用 `sm80` 或 `sm89`。这些 extra 仅决定安装的依赖，不会改变默认的 reference 计算精度。首次调用符合条件的 CUDA 算子时，加载器会按 wheel manifest 核对核函数库、核心包版本及 glibc 兼容性，并按输入张量所在设备自动绑定算子；两套架构的原生 wheel 可以在同一匹配环境中共存。

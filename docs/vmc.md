@@ -45,7 +45,7 @@ Omit `preconditioner` to apply plain energy gradients with any PyTorch optimizer
 | Preconditioner | Linear system | Best suited for |
 | --- | --- | --- |
 | `SR` | Dense $P \times P$ quantum geometric tensor in parameter space | Moderate parameter counts ($P \lesssim N_s$) |
-| `MinSR` | Dense $N_s \times N_s$ Gram matrix in sample space | Overparameterized networks ($P \gg N_s$) |
+| `MinSR` | Sample-space $N_s \times N_s$ Gram matrix (replicated, row-sharded CG, or implicit dual CG under tight budgets) | Overparameterized networks ($P \gg N_s$) |
 | `MatrixFreeSR` | Conjugate-gradient solve via chunked JVP/VJP products | Large $P$ and large $N_s$, avoiding dense $B \times P$ or $P \times P$ buffers |
 
 Configure `memory_budget_bytes` (or `linearization_budget_bytes` for `MatrixFreeSR`) to bound workspace and inspect `step.solver_residual` in step diagnostics.
@@ -79,4 +79,4 @@ Pass a `JSONLLogger` via `vmc.run(..., callback=logger, log_every=k)` to record 
 
 ---
 
-Examples and related guides: [Multi-GPU molecular VMC](../examples/hydrogen_chain_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets and sharded MinSR](memory.md)
+Examples and related guides: [Multi-GPU molecular VMC](../examples/hydrogen_chain_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets and sharded MinSR](memory.md) · [Wavefunction compute precision](precision.md) · [TDVP / tVMC](tdvp.md)

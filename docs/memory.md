@@ -58,9 +58,7 @@ On CUDA, distributed CG reuses its matrix-vector, padded gather, and preconditio
 
 In this release, a sharded Gram matrix always uses CG. Leaving `gram_storage="auto"` and `solver="auto"` allows `MinSR` to select replicated Cholesky on smaller matrices when the workspace fits, automatically switch to row-sharded CG on multi-GPU CUDA runs once the Gram dimension reaches $M \ge 8192$ or when replicated storage exceeds budget, and fall back to an implicit dual CG solve (matvec $u \mapsto \lambda u + Y(Y^T u)$ directly on row-sharded derivatives $Y$, avoiding any $M \times M$ Gram allocation) when even sharded Gram storage exceeds the active memory budget; setting `gram_storage` or `solver` explicitly constrains the planner to your choice.
 
-Compare sharded CG with replicated Cholesky using the same global sample count and precision. Sharding reduces Gram storage per rank and distributes both Gram construction and matvecs across GPUs, while each CG iteration exchanges an $O(N_s)$ vector. Measure the full step after warm-up to choose between them when both fit.
-
-FP64 sharded CG on NVIDIA SM70 and SM89 with NCCL automatically reuses its matrix-vector and padded gather buffers during a solve. Asynchronous Gram overlap (`use_gram_overlap`) is enabled on Ada (SM89); Volta (SM70) keeps the verified synchronous reduction path until explicitly qualified.
+Compare sharded CG with replicated Cholesky using the same global sample count and precision. Sharding reduces Gram storage per rank and distributes both Gram construction and matvecs across GPUs, while each CG iteration exchanges an $O(N_s)$ vector. Measure the full step after warm-up to choose between them when both fit. Asynchronous Gram reduction overlap (`use_gram_overlap`) is enabled on Ada (SM89); Volta (SM70) keeps the verified synchronous reduction path.
 
 ---
 
