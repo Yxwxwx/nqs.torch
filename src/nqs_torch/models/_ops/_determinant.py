@@ -45,7 +45,7 @@ def _cofactors(matrix, weight, scale, *, accelerator=None):
     if order == 1:
         return (weight.sgn() * (weight.abs().log() - scale).exp())[:, :, None, None]
     if order == 2:
-        cofactor = matrix.flip((-2, -1)).mT * matrix.new_tensor(((1, -1), (-1, 1)))
+        cofactor = matrix.flip((-2, -1)) * matrix.new_tensor(((1, -1), (-1, 1)))
         logabs = cofactor.abs().log() + (weight.abs().log() - scale)[..., None, None]
         return cofactor.sgn() * weight.sgn()[..., None, None] * logabs.exp()
     if accelerator is not None and not matrix.requires_grad:

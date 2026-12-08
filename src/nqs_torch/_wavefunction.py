@@ -18,6 +18,35 @@ def _require(condition, message):
             torch._assert_async(condition, message)  # pyright: ignore[reportPrivateImportUsage]
 
 
+class _Ldexp(torch.autograd.Function):
+    """Exact ldexp(x, int_power) with linear JVP and VJP for both positive and negative exponents.
+
+    Works around PyTorch's LdexpBackward0 evaluating integer ``2 ** power == 0`` for ``power < 0``.
+    """
+
+    generate_vmap_rule = True
+
+    @staticmethod
+    def forward(x, power):
+        return torch.ldexp(x, power)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        _, power = inputs
+        ctx.save_for_backward(power)
+        ctx.save_for_forward(power)
+
+    @staticmethod
+    def backward(ctx, grad):  # pyright: ignore[reportIncompatibleMethodOverride]
+        (power,) = ctx.saved_tensors
+        return torch.ldexp(grad, power), None
+
+    @staticmethod
+    def jvp(ctx, d_x, _d_power):  # pyright: ignore[reportIncompatibleMethodOverride]
+        (power,) = ctx.saved_tensors
+        return torch.ldexp(d_x, power)
+
+
 def scale_amplitude(value, log_multiplier):
     """Apply a real exponential scale without overflowing the multiplier at a node."""
     # Beyond this interval every nonzero FP64 component already over/underflows.
@@ -28,8 +57,8 @@ def scale_amplitude(value, log_multiplier):
     power = power.to(torch.int32)
     if value.is_complex():
         parts = torch.view_as_real(value.resolve_conj())
-        return torch.view_as_complex(torch.ldexp(parts * fraction[..., None], power[..., None]))
-    return torch.ldexp(value * fraction, power)
+        return torch.view_as_complex(_Ldexp.apply(parts * fraction[..., None], power[..., None]))
+    return _Ldexp.apply(value * fraction, power)
 
 
 def wavefunction_values(model, states, *, parameters=None):
