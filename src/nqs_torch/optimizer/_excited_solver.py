@@ -6,11 +6,23 @@ from dataclasses import replace
 
 import torch
 
+from nqs_torch._precision.failure import before_collective
 from nqs_torch.distributed import SampleParallel
 
 from . import SR, MatrixFreeSR, MinSR
 from ._qgt import QGT, diagonal_shift
 from .solver import SolveResult, conjugate_gradient
+
+
+def _design_peak_bytes(tangent, target: torch.Tensor | None) -> int:
+    """Return conservative local construction peak bytes for materializing X."""
+    explicit_peak = getattr(tangent, "design_construction_peak_bytes", None)
+    if explicit_peak is not None:
+        return int(explicit_peak)
+    rows = getattr(tangent, "design_rows_local", None)
+    if rows is None:
+        rows = 0 if target is None else int(len(target))
+    return int(rows) * int(tangent.n_parameters) * 8
 
 
 def solve_natural_gradient(
@@ -26,8 +38,8 @@ def solve_natural_gradient(
 
     Never reconstructs a single-state energy RHS. Uses ``QGT.from_design(X, complex_rows=False)``
     with ``euclidean=True`` for MinSR (reusing replicated/sharded/implicit dual solvers),
-    dense Cholesky on ``QGT.from_design`` for SR, and matrix-free CG with ``tangent.matvec``
-    for MatrixFreeSR.
+    dense Cholesky on ``QGT.from_design`` for SR, and true matrix-free CG with ``tangent.matvec``
+    (never calling ``tangent.design_matrix()``) for MatrixFreeSR.
     """
     if tangent is None:
         raise ValueError("natural-gradient solve requires tangent=AmplitudeTangentOperator")
@@ -50,17 +62,23 @@ def solve_natural_gradient(
         )
 
     if isinstance(preconditioner, SR):
-        budget = (
-            preconditioner.memory_budget_bytes
-            if memory_budget_bytes is None
-            else min(preconditioner.memory_budget_bytes, memory_budget_bytes)
-        )
-        p = tangent.n_parameters
-        design_bytes = 0 if target is None else int(len(target)) * p * 8
-        if 24 * p * p + design_bytes > budget:
-            raise MemoryError(
-                f"dense SR requires about {24 * p * p + design_bytes} bytes; limit {budget}"
+
+        def _check_sr_budget() -> int:
+            budget = (
+                preconditioner.memory_budget_bytes
+                if memory_budget_bytes is None
+                else min(preconditioner.memory_budget_bytes, memory_budget_bytes)
             )
+            p = tangent.n_parameters
+            peak_design = _design_peak_bytes(tangent, target)
+            if 24 * p * p + peak_design > budget:
+                raise MemoryError(
+                    f"dense SR requires about {24 * p * p + peak_design} bytes "
+                    f"(Gram={24 * p * p}, design_peak={peak_design}); limit {budget}"
+                )
+            return int(budget)
+
+        budget = before_collective(_check_sr_budget)
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
         return qgt.solve(
@@ -74,23 +92,30 @@ def solve_natural_gradient(
             raise ValueError(
                 "MinSR requires an explicit realified Euclidean target y with X^T y = force"
             )
-        solver = preconditioner
-        if solver.memory_budget_bytes == "auto":
-            if memory_budget_bytes is None:
-                raise ValueError(
-                    "MinSR(memory_budget_bytes='auto') requires a MemoryPolicy on MultiState"
+
+        def _check_minsr_budget():
+            solver = preconditioner
+            if solver.memory_budget_bytes == "auto":
+                if memory_budget_bytes is None:
+                    raise ValueError(
+                        "MinSR(memory_budget_bytes='auto') requires a MemoryPolicy on MultiState"
+                    )
+                solver = replace(solver, memory_budget_bytes=memory_budget_bytes)
+            elif memory_budget_bytes is not None:
+                solver = replace(
+                    solver,
+                    memory_budget_bytes=min(solver.memory_budget_bytes, memory_budget_bytes),
                 )
-            solver = replace(solver, memory_budget_bytes=memory_budget_bytes)
-        elif memory_budget_bytes is not None:
-            solver = replace(
-                solver, memory_budget_bytes=min(solver.memory_budget_bytes, memory_budget_bytes)
-            )
-        eff_budget = int(solver.memory_budget_bytes)
-        design_bytes = int(len(target)) * tangent.n_parameters * 8
-        if design_bytes > eff_budget:
-            raise MemoryError(
-                f"MinSR design matrix requires about {design_bytes} bytes; limit {eff_budget}"
-            )
+            eff_budget = int(solver.memory_budget_bytes)
+            peak_design = _design_peak_bytes(tangent, target)
+            if peak_design > eff_budget:
+                raise MemoryError(
+                    f"MinSR design matrix construction requires about {peak_design} bytes; "
+                    f"limit {eff_budget}"
+                )
+            return solver
+
+        solver = before_collective(_check_minsr_budget)
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
         return solver.solve_target(qgt, target.to(torch.float64), euclidean=True)

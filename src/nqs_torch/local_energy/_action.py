@@ -82,9 +82,14 @@ def _eval_family_polar_no_grad(
             safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag).to(
                 torch.float64
             )
-            unit = torch.polar(
-                torch.where(is_node, torch.zeros_like(shift), torch.ones_like(shift)), safe_imag
-            )
+            # Keep signed real wavefunctions (e.g. SpinAdaptedNNBF(dtype=float64), where imag is 0 or +-pi)
+            # strictly float64 rather than inflating downstream design matrices and Grams by 2x-4x.
+            if bool((torch.sin(safe_imag).abs() <= 1e-12).all()):
+                unit = torch.where(is_node, torch.zeros_like(shift), torch.cos(safe_imag))
+            else:
+                unit = torch.polar(
+                    torch.where(is_node, torch.zeros_like(shift), torch.ones_like(shift)), safe_imag
+                )
         else:
             unit = torch.where(is_node, torch.zeros_like(shift), torch.ones_like(shift))
         amp_chunks.append(unit)

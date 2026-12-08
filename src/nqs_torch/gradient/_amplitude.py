@@ -8,10 +8,45 @@ from typing import Callable
 import torch
 from torch.func import jvp as func_jvp
 
+from nqs_torch._precision.failure import NumericalFailure
 from nqs_torch.distributed import SampleParallel
 
 from . import trainable_parameters
 from ._log_derivatives import flatten, unflatten
+
+_AD_CAPABILITY_MARKERS = (
+    "forward-mode",
+    "forward mode",
+    "forward ad",
+    "dual tensor",
+    "dual level",
+    "jvp",
+    "vmap",
+    "functorch",
+    "batchedtensor",
+    "not implemented for",
+    "is not supported",
+    "cannot be called with",
+    "data-dependent",
+    "item() cannot be called",
+    "mutating a directly",
+    "inplace update",
+    "in-place",
+    "broadcast shape",
+    "batching rule",
+)
+
+
+def _is_ad_capability_error(exc: Exception) -> bool:
+    """Return True only for recognized missing forward-AD/vmap rules, never OOM or user errors."""
+    if isinstance(exc, (torch.OutOfMemoryError, MemoryError, NumericalFailure)):
+        return False
+    if isinstance(exc, NotImplementedError):
+        return True
+    if isinstance(exc, (RuntimeError, ValueError)):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in _AD_CAPABILITY_MARKERS)
+    return False
 
 
 class RealParameterLayout:
@@ -301,6 +336,8 @@ class AmplitudeTangentOperator:
     adjoint_fn: Callable[[torch.Tensor], torch.Tensor]
     design_fn: Callable[[], torch.Tensor]
     metric_scale: float = 1.0
+    design_rows_local: int | None = None
+    design_construction_peak_bytes: int | None = None
     _design_cache: torch.Tensor | None = None
     _revision: tuple[int, ...] = ()
 
@@ -438,8 +475,10 @@ def parameter_jvp_functional(
             (base,),
             (direction,),
         )[1]
-    except RuntimeError:
-        # Fallback for modules without forward-mode rules (e.g., sparse symmray blocks):
+    except Exception as exc:
+        if not _is_ad_capability_error(exc):
+            raise
+        # Legitimate fallback only for modules lacking forward-mode AD rules (e.g. sparse symmray blocks)
         # compute exact reverse-mode rows and contract with vector.
         values = eval_fn(model)
         flat = values.reshape(-1)
@@ -531,8 +570,10 @@ def parameter_jacobian_rows(
 
         differentials = vmap(jacrev(_single_real_imag), in_dims=(None, 0))
 
-    rows_list: list[torch.Tensor] = []
-    for start in range(0, len(inputs), chunk_size):
+    out: torch.Tensor | None = None
+    row_pos = 0
+    total_inputs = len(inputs)
+    for start in range(0, total_inputs, chunk_size):
         batch = inputs[start : start + chunk_size]
         if differentials is not None:
             try:
@@ -543,34 +584,44 @@ def parameter_jacobian_rows(
                 n_ri = comps[0].shape[2]
                 is_c = n_ri == 2
                 dtype = torch.complex128 if is_c else torch.float64
-                jac_chunk = torch.empty(
-                    (mb * out_per, layout.n_parameters), dtype=dtype, device=device
-                )
+                if out is None:
+                    out = torch.empty(
+                        (total_inputs * out_per, layout.n_parameters), dtype=dtype, device=device
+                    )
+                jac_slice = out[row_pos : row_pos + mb * out_per]
                 offset = 0
                 for c, p in zip(comps, params, strict=True):
                     n_p = p.numel()
                     shaped = c.reshape(mb * out_per, n_ri, n_p)
                     if is_c:
-                        jac_chunk[:, offset : offset + n_p] = torch.complex(
+                        jac_slice[:, offset : offset + n_p] = torch.complex(
                             shaped[:, 0], shaped[:, 1]
                         )
                     else:
-                        jac_chunk[:, offset : offset + n_p] = shaped[:, 0]
+                        jac_slice[:, offset : offset + n_p] = shaped[:, 0]
                     offset += n_p
-                rows_list.append(jac_chunk)
+                row_pos += mb * out_per
                 continue
-            except torch.OutOfMemoryError:
-                raise
-            except (RuntimeError, NotImplementedError, ValueError):
+            except Exception as exc:
+                if not _is_ad_capability_error(exc):
+                    raise
                 differentials = None
 
         values = eval_chunk(batch)
         flat = values.reshape(-1)
         is_c = flat.is_complex()
         dtype = torch.complex128 if is_c else torch.float64
-        jac_chunk = torch.zeros((len(flat), layout.n_parameters), dtype=dtype, device=device)
+        out_per = len(flat) // max(1, len(batch))
+        if out is None:
+            out = torch.zeros(
+                (total_inputs * out_per, layout.n_parameters), dtype=dtype, device=device
+            )
+        elif out.dtype != dtype:
+            out = out.to(torch.promote_types(out.dtype, dtype))
+        jac_slice = out[row_pos : row_pos + len(flat)]
         if not flat.requires_grad or not params:
-            rows_list.append(jac_chunk)
+            jac_slice.zero_()
+            row_pos += len(flat)
             continue
         if is_c:
             for idx in range(len(flat)):
@@ -603,7 +654,7 @@ def parameter_jacobian_rows(
                         for g, p in zip(g_i, params, strict=True)
                     ]
                 )
-                jac_chunk[idx] = torch.complex(row_r, row_i)
+                jac_slice[idx] = torch.complex(row_r, row_i)
         else:
             for idx in range(len(flat)):
                 g_r = torch.autograd.grad(
@@ -612,7 +663,7 @@ def parameter_jacobian_rows(
                     retain_graph=(idx < len(flat) - 1),
                     allow_unused=True,
                 )
-                jac_chunk[idx] = torch.cat(
+                jac_slice[idx] = torch.cat(
                     [
                         (
                             g.detach().reshape(-1).to(torch.float64)
@@ -622,5 +673,6 @@ def parameter_jacobian_rows(
                         for g, p in zip(g_r, params, strict=True)
                     ]
                 )
-        rows_list.append(jac_chunk)
-    return torch.cat(rows_list, dim=0)
+        row_pos += len(flat)
+    assert out is not None
+    return out[:row_pos]
