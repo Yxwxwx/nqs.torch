@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import scale_amplitude, wavefunction_values
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert._configuration import bounded_dimension
@@ -655,10 +655,14 @@ class GuidedMixture:
                 fresh, fresh_r = guide.sample(n_chains, generator=generator)
                 x = torch.where(dead[:, None], fresh, x)
                 log_u = torch.where(dead, eval_log_u(x, fresh_r), log_u)
-            if not bool(torch.isfinite(log_u).all()):
-                raise NumericalValueError(
-                    "GuidedMixture(guide_strength=0) could not initialize chains away from nodes"
-                )
+
+            def _check_finite_init_gm():
+                if not bool(torch.isfinite(log_u).all()):
+                    raise NumericalValueError(
+                        "GuidedMixture(guide_strength=0) could not initialize chains away from nodes"
+                    )
+
+            before_collective(_check_finite_init_gm)
 
         accepted_total = 0
         attempts_total = 0
@@ -703,7 +707,9 @@ class GuidedMixture:
         lus = []
         cids = []
         tids = []
-        chain_range = torch.arange(n_chains, dtype=torch.int64, device=device)
+        chain_range = (
+            torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
+        )
         for t in range(steps_needed):
             x, log_u = one_sweep(x, log_u)
             xs.append(x.clone())
@@ -988,10 +994,14 @@ class NESMetropolis:
                 fresh = fresh_rows.reshape(n_chains, k, n_sites)
                 x = torch.where(dead[:, None, None], fresh, x)
                 init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
-            if not bool(torch.isfinite(init_det_log).all()):
-                raise NumericalValueError(
-                    "NESMetropolis(mode='born') could not initialize chains with nonzero determinant"
-                )
+
+            def _check_finite_init_born():
+                if not bool(torch.isfinite(init_det_log).all()):
+                    raise NumericalValueError(
+                        "NESMetropolis(mode='born') could not initialize chains with nonzero determinant"
+                    )
+
+            before_collective(_check_finite_init_born)
 
         # Anchor log|det| and guide log r(X) so guide_strength has a well-defined O(1) scale
         finite_det = torch.where(
@@ -1109,7 +1119,9 @@ class NESMetropolis:
         lus = []
         cids = []
         tids = []
-        chain_range = torch.arange(n_chains, dtype=torch.int64, device=device)
+        chain_range = (
+            torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
+        )
         for t in range(steps_needed):
             x, log_u, cur_phi, cur_lr_rows = one_sweep(x, log_u, cur_phi, cur_lr_rows)
             xs.append(x.clone())

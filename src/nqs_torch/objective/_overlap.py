@@ -289,32 +289,35 @@ class OverlapPenalty:
             s_psi = _global_peak_log_abs(model, x, chunk_size, parallel, col0=True)
             total_scale_psi = 0.5 * log_u + s_psi
 
-            # Evaluate f_detached [B] and h = exp(-s_psi) (H psi) / sqrt(u) [B]
-            f_parts = []
-            for start in range(0, len(x), chunk_size):
-                sub_x = x[start : start + chunk_size]
-                sub_s = total_scale_psi[start : start + len(sub_x)]
-                f_parts.append(_eval_single_amp_grad(model, sub_x, sub_s))
-            f_det = (
-                torch.cat(f_parts, dim=0)
-                if f_parts
-                else torch.empty(0, dtype=torch.complex128, device=device)
-            )
-            f_det = f_det.to(torch.complex128 if f_det.is_complex() else torch.float64)
+            # Evaluate f_detached [B] and h = exp(-s_psi) (H psi) / sqrt(u) [B] inside before_collective
+            def _local_forward_and_action():
+                f_parts = []
+                for start in range(0, len(x), chunk_size):
+                    sub_x = x[start : start + chunk_size]
+                    sub_s = total_scale_psi[start : start + len(sub_x)]
+                    f_parts.append(_eval_single_amp_grad(model, sub_x, sub_s))
+                f_loc = (
+                    torch.cat(f_parts, dim=0)
+                    if f_parts
+                    else torch.empty(0, dtype=torch.complex128, device=device)
+                )
+                f_loc = f_loc.to(torch.complex128 if f_loc.is_complex() else torch.float64)
+                single_view = model.state_view(0) if hasattr(model, "state_view") else model
+                h_loc = apply_operator(
+                    H,
+                    single_view,
+                    x,
+                    log_scale=total_scale_psi,
+                    chunk_size=chunk_size,
+                    execution=state.execution,
+                    method=state.action_method,
+                    threshold=state.action_threshold,
+                    n_draws=state.action_draws,
+                    generator=state.estimator_rng,
+                )
+                return f_loc, h_loc
 
-            single_view = model.state_view(0) if hasattr(model, "state_view") else model
-            h_raw = apply_operator(
-                H,
-                single_view,
-                x,
-                log_scale=total_scale_psi,
-                chunk_size=chunk_size,
-                execution=state.execution,
-                method=state.action_method,
-                threshold=state.action_threshold,
-                n_draws=state.action_draws,
-                generator=state.estimator_rng,
-            )
+            f_det, h_raw = before_collective(_local_forward_and_action)
             work_dtype = (
                 torch.complex128 if (f_det.is_complex() or h_raw.is_complex()) else torch.float64
             )
@@ -465,25 +468,26 @@ class OverlapPenalty:
             target_vec = realify_residual(euclid_res)
 
             def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-                if len(x) == 0:
-                    df = torch.empty(0, dtype=work_dtype, device=device)
-                else:
-                    df_parts = []
+                def _local_jvp():
+                    if len(x) == 0:
+                        return (
+                            torch.empty(0, dtype=work_dtype, device=device),
+                            torch.zeros((), dtype=work_dtype, device=device),
+                        )
+                    df_out = torch.empty(len(x), dtype=work_dtype, device=device)
                     for start in range(0, len(x), chunk_size):
-                        sub_x = x[start : start + chunk_size]
-                        sub_s = total_scale_psi[start : start + len(sub_x)]
+                        stop = min(len(x), start + chunk_size)
+                        sub_x = x[start:stop]
+                        sub_s = total_scale_psi[start:stop]
                         df_c = parameter_jvp_functional(
                             lambda m, sx=sub_x, ss=sub_s: _eval_single_amp_grad(m, sx, ss),
                             layout,
                             vec,
                         )
-                        df_parts.append(df_c.to(work_dtype))
-                    df = torch.cat(df_parts, dim=0)
-                local_dot = (
-                    (weights * f_det.conj() * df).sum()
-                    if len(x) > 0
-                    else torch.zeros((), dtype=work_dtype, device=device)
-                )
+                        df_out[start:stop] = df_c.to(work_dtype)
+                    return df_out, (weights * f_det.conj() * df_out).sum()
+
+                df, local_dot = before_collective(_local_jvp)
                 alpha = parallel.sum_(local_dot) / N
                 if len(x) == 0:
                     return df
@@ -513,15 +517,33 @@ class OverlapPenalty:
 
                 return parallel.sum_(before_collective(_local_adj))
 
+            n_b = len(x)
+            is_c_work = work_dtype.is_complex
+            design_rows = (2 * n_b) if is_c_work else n_b
+            chunk_eff = min(max(1, chunk_size), max(1, n_b)) if n_b > 0 else 0
+            design_peak = (
+                design_rows * layout.n_parameters * 8
+                + chunk_eff * layout.n_parameters * (16 if is_c_work else 8)
+                + layout.n_parameters * (16 if is_c_work else 8)
+            )
+
             def _design_fn() -> torch.Tensor:
-                if len(x) == 0:
-                    J = torch.empty((0, layout.n_parameters), dtype=work_dtype, device=device)
+                def _local_fill():
+                    if n_b == 0:
+                        return (
+                            torch.empty(
+                                (0, layout.n_parameters), dtype=torch.float64, device=device
+                            ),
+                            torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
+                        )
+                    out = torch.empty(
+                        (design_rows, layout.n_parameters), dtype=torch.float64, device=device
+                    )
                     local_ov = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
-                else:
-                    jac_parts = []
-                    for start in range(0, len(x), chunk_size):
-                        sub_x = x[start : start + chunk_size]
-                        sub_lu = log_u[start : start + len(sub_x)]
+                    for start in range(0, n_b, chunk_size):
+                        stop = min(n_b, start + chunk_size)
+                        sub_x = x[start:stop]
+                        sub_lu = log_u[start:stop]
                         j_raw = parameter_jacobian_rows(
                             lambda bx: _eval_single_amp_grad(model, bx, s_psi),
                             sub_x,
@@ -530,18 +552,40 @@ class OverlapPenalty:
                             functional_eval=lambda m, sx: _eval_single_amp_grad(m, sx, s_psi),
                         )
                         j_c = scale_amplitude(j_raw.to(work_dtype), -0.5 * sub_lu[:, None])
-                        jac_parts.append(j_c)
-                    J = torch.cat(jac_parts, dim=0)  # [B, P]
-                    local_ov = (weights[:, None] * f_det.conj()[:, None] * J).sum(dim=0)
+                        if is_c_work:
+                            out[start:stop] = j_c.real.to(torch.float64)
+                            out[n_b + start : n_b + stop] = j_c.imag.to(torch.float64)
+                        else:
+                            out[start:stop] = j_c.to(torch.float64)
+                        wf_sub = (weights[start:stop] * f_det[start:stop].conj())[:, None]
+                        local_ov.add_((wf_sub * j_c).sum(dim=0))
+                    return out, local_ov
+
+                out, local_ov = before_collective(_local_fill)
                 overlap_j = parallel.sum_(local_ov) / N
-                if len(x) == 0:
-                    return torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device)
-                A_tilde = (J - f_det[:, None] * overlap_j[None, :]) * (sqrt_w * inv_sqrt_N)[:, None]
-                if work_dtype.is_complex:
-                    return torch.cat(
-                        (A_tilde.real.to(torch.float64), A_tilde.imag.to(torch.float64)), dim=0
-                    )
-                return A_tilde.to(torch.float64)
+                if n_b == 0:
+                    return out
+                scale_row = (sqrt_w * inv_sqrt_N).to(torch.float64)
+                if is_c_work:
+                    ov_r = overlap_j.real.to(torch.float64)
+                    ov_i = overlap_j.imag.to(torch.float64)
+                    for start in range(0, n_b, chunk_size):
+                        stop = min(n_b, start + chunk_size)
+                        fr = f_det[start:stop].real.to(torch.float64)[:, None]
+                        fi = f_det[start:stop].imag.to(torch.float64)[:, None]
+                        sc = scale_row[start:stop, None]
+                        out[start:stop].sub_(fr * ov_r[None, :] - fi * ov_i[None, :]).mul_(sc)
+                        out[n_b + start : n_b + stop].sub_(
+                            fr * ov_i[None, :] + fi * ov_r[None, :]
+                        ).mul_(sc)
+                else:
+                    ov_r = overlap_j.to(torch.float64)
+                    for start in range(0, n_b, chunk_size):
+                        stop = min(n_b, start + chunk_size)
+                        fr = f_det[start:stop].to(torch.float64)[:, None]
+                        sc = scale_row[start:stop, None]
+                        out[start:stop].sub_(fr * ov_r[None, :]).mul_(sc)
+                return out
 
             tangent = AmplitudeTangentOperator(
                 layout=layout,
@@ -551,6 +595,8 @@ class OverlapPenalty:
                 adjoint_fn=_adjoint_fn,
                 design_fn=_design_fn,
                 metric_scale=1.0,
+                design_rows_local=design_rows,
+                design_construction_peak_bytes=design_peak,
             )
 
         if self.beta_schedule is not None and n_ref > 0:

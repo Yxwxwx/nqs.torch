@@ -110,23 +110,28 @@ class NES:
 
         with torch.no_grad():
             col_scales = _global_col_peaks(family, x, chunk_size, parallel)
-            psi_parts = [
-                _eval_family_amp_grad(family, sub, col_scales) for sub in x.split(chunk_size)
-            ]
-            psi_det = (
-                torch.cat(psi_parts, dim=0)
-                if psi_parts
-                else torch.empty((0, k), dtype=torch.complex128, device=device)
-            )
-            h_psi = apply_operator(
-                H,
-                family,
-                x,
-                log_scale=col_scales,
-                chunk_size=chunk_size,
-                execution=state.execution,
-                method="exact",
-            )
+
+            def _local_fullsum_fwd():
+                psi_parts = [
+                    _eval_family_amp_grad(family, sub, col_scales) for sub in x.split(chunk_size)
+                ]
+                psi_loc = (
+                    torch.cat(psi_parts, dim=0)
+                    if psi_parts
+                    else torch.empty((0, k), dtype=torch.complex128, device=device)
+                )
+                h_loc = apply_operator(
+                    H,
+                    family,
+                    x,
+                    log_scale=col_scales,
+                    chunk_size=chunk_size,
+                    execution=state.execution,
+                    method="exact",
+                )
+                return psi_loc, h_loc
+
+            psi_det, h_psi = before_collective(_local_fullsum_fwd)
             work_dtype = (
                 torch.complex128 if (psi_det.is_complex() or h_psi.is_complex()) else torch.float64
             )
@@ -205,19 +210,22 @@ class NES:
                 return mat - psi_det @ (S_inv @ proj)
 
             def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-                if len(x) == 0:
-                    dPsi = torch.empty((0, k), dtype=work_dtype, device=device)
-                else:
-                    parts = []
+                def _local_jvp():
+                    if len(x) == 0:
+                        return torch.empty((0, k), dtype=work_dtype, device=device)
+                    dpsi_out = torch.empty((len(x), k), dtype=work_dtype, device=device)
                     for start in range(0, len(x), chunk_size):
-                        sub_x = x[start : start + chunk_size]
+                        stop = min(len(x), start + chunk_size)
+                        sub_x = x[start:stop]
                         dpsi = parameter_jvp_functional(
                             lambda m, sx=sub_x: _eval_family_amp_grad(m, sx, col_scales),
                             layout,
                             vec,
                         )
-                        parts.append(dpsi.to(work_dtype))
-                    dPsi = torch.cat(parts, dim=0)
+                        dpsi_out[start:stop] = dpsi.to(work_dtype)
+                    return dpsi_out
+
+                dPsi = before_collective(_local_jvp)
                 return _apply_proj_perp(dPsi) @ S_inv_sqrt
 
             def _adjoint_fn(res: torch.Tensor) -> torch.Tensor:
@@ -238,35 +246,82 @@ class NES:
 
                 return parallel.sum_(before_collective(_local_adj))
 
+            n_d = len(x)
+            dk = n_d * k
+            is_c_fs = work_dtype.is_complex
+            design_rows_fs = (2 * dk) if is_c_fs else dk
+            chunk_fs = min(max(1, chunk_size), max(1, n_d)) if n_d > 0 else 0
+            design_peak_fs = (
+                design_rows_fs * layout.n_parameters * 8
+                + chunk_fs * k * layout.n_parameters * (16 if is_c_fs else 8)
+                + k * k * layout.n_parameters * (16 if is_c_fs else 8)
+            )
+
             def _design_fn() -> torch.Tensor:
-                if len(x) == 0:
+                def _local_fill_fs():
+                    if n_d == 0:
+                        return (
+                            torch.empty(
+                                (0, layout.n_parameters), dtype=torch.float64, device=device
+                            ),
+                            torch.zeros(
+                                (k, k * layout.n_parameters), dtype=work_dtype, device=device
+                            ),
+                        )
+                    out = torch.empty(
+                        (design_rows_fs, layout.n_parameters), dtype=torch.float64, device=device
+                    )
                     local_proj = torch.zeros(
                         (k, k * layout.n_parameters), dtype=work_dtype, device=device
                     )
-                    parallel.sum_(local_proj)
-                    return torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device)
-                # Build [D_local * K, P] Jacobian of Psi, apply (I - P_sub) (...) S^{-1/2}, then realify
-                J_flat = parameter_jacobian_rows(
-                    lambda bx: _eval_family_amp_grad(family, bx, col_scales),
-                    x,
-                    layout,
-                    chunk_size=chunk_size,
-                    functional_eval=lambda m, sx: _eval_family_amp_grad(m, sx, col_scales),
-                ).to(work_dtype)
-                # Reshape to [D_local, K, P]
-                J = J_flat.reshape(len(x), k, layout.n_parameters)
-                # Project out subspace: Psi^H J -> [K, K, P] via einsum
-                # Flatten (K, P) for fast GEMM: [K, D_local] @ [D_local, K*P] -> [K, K*P]
-                J_mat = J.reshape(len(x), k * layout.n_parameters)
-                proj = parallel.sum_(psi_det.mH @ J_mat)  # [K, K*P]
-                J_perp = (J_mat - psi_det @ (S_inv @ proj)).reshape(len(x), k, layout.n_parameters)
-                # Multiply right K-axis by S_inv_sqrt: T[d, a, p] = sum_b J_perp[d, b, p] S_inv_sqrt[b, a]
-                T = torch.einsum("dbp,ba->dap", J_perp, S_inv_sqrt).reshape(
-                    len(x) * k, layout.n_parameters
-                )
-                if work_dtype.is_complex:
-                    return torch.cat((T.real.to(torch.float64), T.imag.to(torch.float64)), dim=0)
-                return T.to(torch.float64)
+                    for start in range(0, n_d, chunk_size):
+                        stop = min(n_d, start + chunk_size)
+                        mb = stop - start
+                        sub_x = x[start:stop]
+                        j_sub = parameter_jacobian_rows(
+                            lambda bx: _eval_family_amp_grad(family, bx, col_scales),
+                            sub_x,
+                            layout,
+                            chunk_size=mb,
+                            functional_eval=lambda m, sx: _eval_family_amp_grad(m, sx, col_scales),
+                        ).to(work_dtype)  # [mb * K, P]
+                        r0, r1 = start * k, stop * k
+                        if is_c_fs:
+                            out[r0:r1] = j_sub.real.to(torch.float64)
+                            out[dk + r0 : dk + r1] = j_sub.imag.to(torch.float64)
+                        else:
+                            out[r0:r1] = j_sub.to(torch.float64)
+                        local_proj.add_(
+                            psi_det[start:stop].mH @ j_sub.reshape(mb, k * layout.n_parameters)
+                        )
+                    return out, local_proj
+
+                out, local_proj = before_collective(_local_fill_fs)
+                proj = parallel.sum_(local_proj)  # [K, K*P]
+                if n_d == 0:
+                    return out
+                coeff = S_inv @ proj  # [K, K*P]
+                for start in range(0, n_d, chunk_size):
+                    stop = min(n_d, start + chunk_size)
+                    mb = stop - start
+                    r0, r1 = start * k, stop * k
+                    if is_c_fs:
+                        j_sub = torch.complex(out[r0:r1], out[dk + r0 : dk + r1])
+                    else:
+                        j_sub = out[r0:r1]
+                    j_mat = j_sub.reshape(mb, k * layout.n_parameters)
+                    j_perp = (j_mat - psi_det[start:stop] @ coeff).reshape(
+                        mb, k, layout.n_parameters
+                    )
+                    t_sub = torch.einsum("dbp,ba->dap", j_perp, S_inv_sqrt).reshape(
+                        mb * k, layout.n_parameters
+                    )
+                    if is_c_fs:
+                        out[r0:r1] = t_sub.real.to(torch.float64)
+                        out[dk + r0 : dk + r1] = t_sub.imag.to(torch.float64)
+                    else:
+                        out[r0:r1] = t_sub.to(torch.float64)
+                return out
 
             tangent = AmplitudeTangentOperator(
                 layout=layout,
@@ -276,6 +331,8 @@ class NES:
                 adjoint_fn=_adjoint_fn,
                 design_fn=_design_fn,
                 metric_scale=scale_factor,
+                design_rows_local=design_rows_fs,
+                design_construction_peak_bytes=design_peak_fs,
             )
 
         diag: dict[str, Any] = {
@@ -324,28 +381,32 @@ class NES:
             col_scales = _global_col_peaks(family, flat_x, chunk_size, parallel)
             col_scale_sum = col_scales.sum()
 
-            # Evaluate Phi [B, K, K] (row=configuration replica i, col=state a)
-            phi_parts = [
-                _eval_family_amp_grad(family, sub, col_scales) for sub in flat_x.split(chunk_size)
-            ]
-            phi_flat = (
-                torch.cat(phi_parts, dim=0)
-                if phi_parts
-                else torch.empty((0, k), dtype=torch.complex128, device=device)
-            )
-            # Raw multi-column action B_{ia} = exp(-col_scales[a]) (H psi_a)(x_i)
-            act_flat = apply_operator(
-                H,
-                family,
-                flat_x,
-                log_scale=col_scales,
-                chunk_size=chunk_size,
-                execution=state.execution,
-                method=state.action_method,
-                threshold=state.action_threshold,
-                n_draws=state.action_draws,
-                generator=state.estimator_rng,
-            )
+            # Evaluate Phi [B, K, K] and raw multi-column action B_{ia} inside before_collective
+            def _local_mc_fwd_action():
+                phi_parts = [
+                    _eval_family_amp_grad(family, sub, col_scales)
+                    for sub in flat_x.split(chunk_size)
+                ]
+                phi_loc = (
+                    torch.cat(phi_parts, dim=0)
+                    if phi_parts
+                    else torch.empty((0, k), dtype=torch.complex128, device=device)
+                )
+                act_loc = apply_operator(
+                    H,
+                    family,
+                    flat_x,
+                    log_scale=col_scales,
+                    chunk_size=chunk_size,
+                    execution=state.execution,
+                    method=state.action_method,
+                    threshold=state.action_threshold,
+                    n_draws=state.action_draws,
+                    generator=state.estimator_rng,
+                )
+                return phi_loc, act_loc
+
+            phi_flat, act_flat = before_collective(_local_mc_fwd_action)
             work_dtype = (
                 torch.complex128
                 if (phi_flat.is_complex() or act_flat.is_complex())
@@ -481,11 +542,13 @@ class NES:
             target_vec = realify_residual((2.0 * rt_scale) * sqrt_w * delta_eps)
 
             def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-                if b == 0:
-                    ov = torch.empty(0, dtype=work_dtype, device=device)
-                    local_m = torch.zeros((), dtype=work_dtype, device=device)
-                else:
-                    ov_parts = []
+                def _local_jvp_b():
+                    if b == 0:
+                        return (
+                            torch.empty(0, dtype=work_dtype, device=device),
+                            torch.zeros((), dtype=work_dtype, device=device),
+                        )
+                    ov_out = torch.empty(b, dtype=work_dtype, device=device)
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
@@ -498,11 +561,12 @@ class NES:
                             .to(work_dtype)
                             .reshape(stop - start, k, k)
                         )
-                        ov_parts.append(
-                            (Phi_inv[start:stop].transpose(-1, -2) * dphi).sum(dim=(-1, -2))
+                        ov_out[start:stop] = (Phi_inv[start:stop].transpose(-1, -2) * dphi).sum(
+                            dim=(-1, -2)
                         )
-                    ov = torch.cat(ov_parts, dim=0)
-                    local_m = (weights * ov).sum()
+                    return ov_out, (weights * ov_out).sum()
+
+                ov, local_m = before_collective(_local_jvp_b)
                 mean_ov = parallel.sum_(local_m)
                 if b == 0:
                     return ov
@@ -519,84 +583,111 @@ class NES:
                 cot = sqrt_w * res_c - weights * alpha
                 return parallel.sum_(before_collective(_local_vjp, cot))
 
+            is_c_born = work_dtype.is_complex
+            design_rows_born = (2 * b) if is_c_born else b
+            chunk_born = min(max(1, tup_chunk), max(1, b)) if b > 0 else 0
+            design_peak_born = (
+                design_rows_born * layout.n_parameters * 8
+                + chunk_born * layout.n_parameters * (16 if is_c_born else 8)
+                + layout.n_parameters * (16 if is_c_born else 8)
+            )
+
             def _design_fn() -> torch.Tensor:
+                def _local_fill_born():
+                    if b == 0:
+                        return (
+                            torch.empty(
+                                (0, layout.n_parameters), dtype=torch.float64, device=device
+                            ),
+                            torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
+                        )
+                    out = torch.empty(
+                        (design_rows_born, layout.n_parameters), dtype=torch.float64, device=device
+                    )
+                    local_mean = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
+                    for start in range(0, b, tup_chunk):
+                        stop = min(b, start + tup_chunk)
+                        sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
+                        sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()
+                        phi_c = _eval_family_amp_grad(family, sub_x, col_scales).reshape(
+                            stop - start, k, k
+                        )
+                        surr = (sub_inv_t * phi_c.to(work_dtype)).sum(dim=(-1, -2))
+                        jac_c = torch.zeros(
+                            (stop - start, layout.n_parameters), dtype=work_dtype, device=device
+                        )
+                        if surr.requires_grad and layout.parameters:
+                            for idx in range(stop - start):
+                                if is_c_born:
+                                    gr = torch.autograd.grad(
+                                        surr[idx].real,
+                                        layout.parameters,
+                                        retain_graph=True,
+                                        allow_unused=True,
+                                    )
+                                    gi = torch.autograd.grad(
+                                        surr[idx].imag,
+                                        layout.parameters,
+                                        retain_graph=(idx < stop - start - 1),
+                                        allow_unused=True,
+                                    )
+                                    rr = torch.cat(
+                                        [
+                                            g.detach().reshape(-1).to(torch.float64)
+                                            if g is not None
+                                            else torch.zeros(
+                                                p.numel(), dtype=torch.float64, device=p.device
+                                            )
+                                            for g, p in zip(gr, layout.parameters, strict=True)
+                                        ]
+                                    )
+                                    ri = torch.cat(
+                                        [
+                                            g.detach().reshape(-1).to(torch.float64)
+                                            if g is not None
+                                            else torch.zeros(
+                                                p.numel(), dtype=torch.float64, device=p.device
+                                            )
+                                            for g, p in zip(gi, layout.parameters, strict=True)
+                                        ]
+                                    )
+                                    jac_c[idx] = torch.complex(rr, ri)
+                                else:
+                                    gr = torch.autograd.grad(
+                                        surr[idx],
+                                        layout.parameters,
+                                        retain_graph=(idx < stop - start - 1),
+                                        allow_unused=True,
+                                    )
+                                    jac_c[idx] = torch.cat(
+                                        [
+                                            g.detach().reshape(-1).to(torch.float64)
+                                            if g is not None
+                                            else torch.zeros(
+                                                p.numel(), dtype=torch.float64, device=p.device
+                                            )
+                                            for g, p in zip(gr, layout.parameters, strict=True)
+                                        ]
+                                    )
+                        if is_c_born:
+                            out[start:stop] = jac_c.real.to(torch.float64)
+                            out[b + start : b + stop] = jac_c.imag.to(torch.float64)
+                        else:
+                            out[start:stop] = jac_c.to(torch.float64)
+                        local_mean.add_((weights[start:stop, None] * jac_c).sum(dim=0))
+                    return out, local_mean
+
+                out, local_mean = before_collective(_local_fill_born)
+                mean_O = parallel.sum_(local_mean)
                 if b == 0:
-                    parallel.sum_(torch.zeros(layout.n_parameters, dtype=work_dtype, device=device))
-                    return torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device)
-                rows = []
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
-                    sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()
-                    phi_c = _eval_family_amp_grad(family, sub_x, col_scales).reshape(
-                        stop - start, k, k
-                    )
-                    surr = (sub_inv_t * phi_c.to(work_dtype)).sum(dim=(-1, -2))
-                    jac_c = torch.zeros(
-                        (stop - start, layout.n_parameters), dtype=work_dtype, device=device
-                    )
-                    if surr.requires_grad and layout.parameters:
-                        for idx in range(stop - start):
-                            if work_dtype.is_complex:
-                                gr = torch.autograd.grad(
-                                    surr[idx].real,
-                                    layout.parameters,
-                                    retain_graph=True,
-                                    allow_unused=True,
-                                )
-                                gi = torch.autograd.grad(
-                                    surr[idx].imag,
-                                    layout.parameters,
-                                    retain_graph=(idx < stop - start - 1),
-                                    allow_unused=True,
-                                )
-                                rr = torch.cat(
-                                    [
-                                        g.detach().reshape(-1).to(torch.float64)
-                                        if g is not None
-                                        else torch.zeros(
-                                            p.numel(), dtype=torch.float64, device=p.device
-                                        )
-                                        for g, p in zip(gr, layout.parameters, strict=True)
-                                    ]
-                                )
-                                ri = torch.cat(
-                                    [
-                                        g.detach().reshape(-1).to(torch.float64)
-                                        if g is not None
-                                        else torch.zeros(
-                                            p.numel(), dtype=torch.float64, device=p.device
-                                        )
-                                        for g, p in zip(gi, layout.parameters, strict=True)
-                                    ]
-                                )
-                                jac_c[idx] = torch.complex(rr, ri)
-                            else:
-                                gr = torch.autograd.grad(
-                                    surr[idx],
-                                    layout.parameters,
-                                    retain_graph=(idx < stop - start - 1),
-                                    allow_unused=True,
-                                )
-                                jac_c[idx] = torch.cat(
-                                    [
-                                        g.detach().reshape(-1).to(torch.float64)
-                                        if g is not None
-                                        else torch.zeros(
-                                            p.numel(), dtype=torch.float64, device=p.device
-                                        )
-                                        for g, p in zip(gr, layout.parameters, strict=True)
-                                    ]
-                                )
-                    rows.append(jac_c)
-                O_mat = torch.cat(rows, dim=0)
-                mean_O = parallel.sum_((weights[:, None] * O_mat).sum(dim=0))
-                A_tilde = (O_mat - mean_O[None, :]) * sqrt_w[:, None]
-                if work_dtype.is_complex:
-                    return torch.cat(
-                        (A_tilde.real.to(torch.float64), A_tilde.imag.to(torch.float64)), dim=0
-                    )
-                return A_tilde.to(torch.float64)
+                    return out
+                sw = sqrt_w.to(torch.float64)[:, None]
+                if is_c_born:
+                    out[:b].sub_(mean_O.real.to(torch.float64)[None, :]).mul_(sw)
+                    out[b:].sub_(mean_O.imag.to(torch.float64)[None, :]).mul_(sw)
+                else:
+                    out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
+                return out
 
             tangent = AmplitudeTangentOperator(
                 layout=layout,
@@ -606,6 +697,8 @@ class NES:
                 adjoint_fn=_adjoint_fn,
                 design_fn=_design_fn,
                 metric_scale=scale_factor,
+                design_rows_local=design_rows_born,
+                design_construction_peak_bytes=design_peak_born,
             )
 
         # Optional direct NES mean matrix <Phi^{-1} B> = S^{-1} H diagnostic (retaining complex eigenvalues!)
@@ -664,15 +757,21 @@ class NES:
         shift_u = 0.5 * log_u - col_scale_sum
 
         with torch.no_grad():
-            if b > 0:
-                omega_scaled = node_safe_det(Phi_det)
-                h_omega_scaled, act_diag = det_action(Phi_det, B_det, return_diagnostics=True)
-                z_det = scale_amplitude(omega_scaled, -shift_u).to(work_dtype)
-                k_det = scale_amplitude(h_omega_scaled, -shift_u).to(work_dtype)
-            else:
-                z_det = torch.empty(0, dtype=work_dtype, device=device)
-                k_det = torch.empty(0, dtype=work_dtype, device=device)
-                act_diag = {"n_singular_fallback": 0, "n_zero_det": 0}
+
+            def _local_guided_det():
+                if b > 0:
+                    omega_scaled = node_safe_det(Phi_det)
+                    h_omega_scaled, diag_d = det_action(Phi_det, B_det, return_diagnostics=True)
+                    z_loc = scale_amplitude(omega_scaled, -shift_u).to(work_dtype)
+                    k_loc = scale_amplitude(h_omega_scaled, -shift_u).to(work_dtype)
+                    return z_loc, k_loc, diag_d
+                return (
+                    torch.empty(0, dtype=work_dtype, device=device),
+                    torch.empty(0, dtype=work_dtype, device=device),
+                    {"n_singular_fallback": 0, "n_zero_det": 0},
+                )
+
+            z_det, k_det, act_diag = before_collective(_local_guided_det)
 
             N = parallel.sum_((weights * z_det.abs().square()).sum()).real
             if not torch.isfinite(N) or N <= 0:
@@ -725,11 +824,13 @@ class NES:
             target_vec = realify_residual(euclid_res)
 
             def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-                if b == 0:
-                    dz = torch.empty(0, dtype=work_dtype, device=device)
-                    local_a = torch.zeros((), dtype=work_dtype, device=device)
-                else:
-                    dz_parts = []
+                def _local_jvp_g():
+                    if b == 0:
+                        return (
+                            torch.empty(0, dtype=work_dtype, device=device),
+                            torch.zeros((), dtype=work_dtype, device=device),
+                        )
+                    dz_out = torch.empty(b, dtype=work_dtype, device=device)
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_t = x_tuples[start:stop]
@@ -739,9 +840,10 @@ class NES:
                             layout,
                             vec,
                         )
-                        dz_parts.append(dz_c.to(work_dtype))
-                    dz = torch.cat(dz_parts, dim=0)
-                    local_a = (weights * z_det.conj() * dz).sum()
+                        dz_out[start:stop] = dz_c.to(work_dtype)
+                    return dz_out, (weights * z_det.conj() * dz_out).sum()
+
+                dz, local_a = before_collective(_local_jvp_g)
                 alpha = parallel.sum_(local_a) / N
                 if b == 0:
                     return dz
@@ -758,40 +860,82 @@ class NES:
                 cot_all = (sqrt_w * res_c - weights * z_det * proj) * inv_sqrt_N
                 return parallel.sum_(before_collective(_local_vjp_z, cot_all))
 
+            is_c_g = work_dtype.is_complex
+            design_rows_g = (2 * b) if is_c_g else b
+            chunk_g = min(max(1, tup_chunk), max(1, b)) if b > 0 else 0
+            design_peak_g = (
+                design_rows_g * layout.n_parameters * 8
+                + chunk_g * layout.n_parameters * (16 if is_c_g else 8)
+                + layout.n_parameters * (16 if is_c_g else 8)
+            )
+
             def _design_fn() -> torch.Tensor:
+                def _local_fill_g():
+                    if b == 0:
+                        return (
+                            torch.empty(
+                                (0, layout.n_parameters), dtype=torch.float64, device=device
+                            ),
+                            torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
+                        )
+                    out = torch.empty(
+                        (design_rows_g, layout.n_parameters), dtype=torch.float64, device=device
+                    )
+                    local_ov = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
+                    for start in range(0, b, tup_chunk):
+                        stop = min(b, start + tup_chunk)
+                        sub_t = x_tuples[start:stop]
+                        sub_sh = shift_u[start:stop]
+                        j_raw = parameter_jacobian_rows(
+                            lambda bt: node_safe_det(
+                                _eval_family_amp_grad(
+                                    family, bt.reshape(len(bt) * k, n_sites), col_scales
+                                ).reshape(len(bt), k, k)
+                            ),
+                            sub_t,
+                            layout,
+                            chunk_size=len(sub_t),
+                            functional_eval=lambda m, st: node_safe_det(
+                                _eval_family_amp_grad(
+                                    m, st.reshape(k, n_sites), col_scales
+                                ).reshape(1, k, k)
+                            ),
+                        )
+                        j_c = scale_amplitude(j_raw.to(work_dtype), -sub_sh[:, None])
+                        if is_c_g:
+                            out[start:stop] = j_c.real.to(torch.float64)
+                            out[b + start : b + stop] = j_c.imag.to(torch.float64)
+                        else:
+                            out[start:stop] = j_c.to(torch.float64)
+                        wz_sub = (weights[start:stop] * z_det[start:stop].conj())[:, None]
+                        local_ov.add_((wz_sub * j_c).sum(dim=0))
+                    return out, local_ov
+
+                out, local_ov = before_collective(_local_fill_g)
+                ov = parallel.sum_(local_ov) / N
                 if b == 0:
-                    parallel.sum_(torch.zeros(layout.n_parameters, dtype=work_dtype, device=device))
-                    return torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device)
-                jac_parts = []
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    sub_t = x_tuples[start:stop]
-                    sub_sh = shift_u[start:stop]
-                    j_raw = parameter_jacobian_rows(
-                        lambda bt: node_safe_det(
-                            _eval_family_amp_grad(
-                                family, bt.reshape(len(bt) * k, n_sites), col_scales
-                            ).reshape(len(bt), k, k)
-                        ),
-                        sub_t,
-                        layout,
-                        chunk_size=len(sub_t),
-                        functional_eval=lambda m, st: node_safe_det(
-                            _eval_family_amp_grad(m, st.reshape(k, n_sites), col_scales).reshape(
-                                1, k, k
-                            )
-                        ),
-                    )
-                    j_c = scale_amplitude(j_raw.to(work_dtype), -sub_sh[:, None])
-                    jac_parts.append(j_c)
-                J = torch.cat(jac_parts, dim=0)
-                ov = parallel.sum_((weights[:, None] * z_det.conj()[:, None] * J).sum(dim=0)) / N
-                A_tilde = (J - z_det[:, None] * ov[None, :]) * (sqrt_w * inv_sqrt_N)[:, None]
-                if work_dtype.is_complex:
-                    return torch.cat(
-                        (A_tilde.real.to(torch.float64), A_tilde.imag.to(torch.float64)), dim=0
-                    )
-                return A_tilde.to(torch.float64)
+                    return out
+                scale_row = (sqrt_w * inv_sqrt_N).to(torch.float64)
+                if is_c_g:
+                    ov_r = ov.real.to(torch.float64)
+                    ov_i = ov.imag.to(torch.float64)
+                    for start in range(0, b, tup_chunk):
+                        stop = min(b, start + tup_chunk)
+                        zr = z_det[start:stop].real.to(torch.float64)[:, None]
+                        zi = z_det[start:stop].imag.to(torch.float64)[:, None]
+                        sc = scale_row[start:stop, None]
+                        out[start:stop].sub_(zr * ov_r[None, :] - zi * ov_i[None, :]).mul_(sc)
+                        out[b + start : b + stop].sub_(
+                            zr * ov_i[None, :] + zi * ov_r[None, :]
+                        ).mul_(sc)
+                else:
+                    ov_r = ov.to(torch.float64)
+                    for start in range(0, b, tup_chunk):
+                        stop = min(b, start + tup_chunk)
+                        zr = z_det[start:stop].to(torch.float64)[:, None]
+                        sc = scale_row[start:stop, None]
+                        out[start:stop].sub_(zr * ov_r[None, :]).mul_(sc)
+                return out
 
             tangent = AmplitudeTangentOperator(
                 layout=layout,
@@ -801,6 +945,8 @@ class NES:
                 adjoint_fn=_adjoint_fn,
                 design_fn=_design_fn,
                 metric_scale=scale_factor,
+                design_rows_local=design_rows_g,
+                design_construction_peak_bytes=design_peak_g,
             )
 
         diag = {

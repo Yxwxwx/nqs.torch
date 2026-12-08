@@ -502,6 +502,10 @@ def _excited_metadata(file):
 
 
 def _save_excited_checkpoint(driver, path, *, fingerprint):
+    if getattr(driver, "uncontinuable", False):
+        raise RuntimeError(
+            "cannot save checkpoint from an uncontinuable ExcitedVMC driver after rollback failure"
+        )
     parallel = getattr(driver.state, "parallel", SampleParallel())
     device = driver.state.device
     work = None
@@ -578,6 +582,10 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                         else {}
                     ),
                     "root_history": list(getattr(driver, "root_history", ())),
+                    "transaction": {
+                        "atomic_step": bool(getattr(driver, "atomic_step", True)),
+                        "max_retries": int(getattr(driver, "max_retries", 0)),
+                    },
                     "user_fingerprint": fingerprint,
                 }
                 ref_payloads = [
@@ -669,6 +677,16 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         refs = tuple(getattr(driver.objective, "references", ()))
         if len(refs) != len(shared["references"]):
             raise ValueError("checkpoint reference count does not match objective")
+        exc_meta = shared["excited"]
+        saved_tx = exc_meta.get("transaction")
+        if isinstance(saved_tx, dict) and "atomic_step" in saved_tx:
+            if bool(saved_tx["atomic_step"]) != bool(getattr(driver, "atomic_step", True)):
+                raise ValueError(
+                    "excited-state checkpoint atomic_step mode does not match current driver"
+                )
+        for ref, ref_saved in zip(refs, shared["references"], strict=True):
+            if hasattr(ref, "fingerprint") and ref_saved.get("fingerprint") != ref.fingerprint:
+                raise ValueError("checkpoint frozen reference fingerprint mismatch")
     except Exception as exc:
         error = exc
     _check_collective(error, parallel, device)
@@ -682,11 +700,6 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     sched = getattr(driver.objective, "beta_schedule", None)
     if sched is not None and exc_meta.get("beta_schedule") is not None:
         sched.load_state_dict(exc_meta["beta_schedule"])
-    for ref, ref_saved in zip(
-        getattr(driver.objective, "references", ()), shared["references"], strict=True
-    ):
-        if hasattr(ref, "fingerprint") and ref_saved.get("fingerprint") != ref.fingerprint:
-            raise ValueError("checkpoint frozen reference fingerprint mismatch")
 
     torch.set_rng_state(local["cpu_rng"])
     if device.type == "cuda":
@@ -697,6 +710,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         local.get("chains"), driver.state.sampler_state, device
     )
     driver.state.reset(chains=False)
+    if hasattr(driver, "_uncontinuable"):
+        driver._uncontinuable = False
+        driver._uncontinuable_reason = None
 
 
 def save_checkpoint(vmc, path, *, fingerprint):

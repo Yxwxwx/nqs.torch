@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from nqs_torch._precision.failure import before_collective
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.memory import (
@@ -142,24 +143,35 @@ class MultiState:
             "plan": None if self._memory_plan is None else dict(self._memory_plan),
         }
 
-    def plan_memory(
+    def prepare_memory_plan(
         self,
         H,
         *,
         references=(),
         optimizer=None,
         need_tangent: bool = False,
+        atomic_step: bool = True,
+        preconditioner=None,
+        objective=None,
     ) -> dict[str, Any] | None:
-        """Account for all live candidate states, frozen refs, optimizer, Phi/B, and derivative buffers."""
+        """Rank-local, strictly collective-free lifecycle memory plan (R1 + R4).
+
+        Computes stage-wise unique live storage peaks without mutating ``self`` or
+        invoking any distributed collective so callers can coordinate failures via
+        ``before_collective`` prior to ``finalize_memory_plan``.
+        """
         if self.memory is None:
             return None
         device = self.device
-        # Deduplicate ALL live backing storages across candidate states, frozen references, and chains
-        live_tensors: list[torch.Tensor | None] = list(_model_tensors(self.model))
+        # 1) Resident unique backing storage across candidate states, frozen refs, and sampler state
+        model_tensors = list(_model_tensors(self.model))
+        live_tensors: list[torch.Tensor | None] = list(model_tensors)
         for ref in references:
             live_tensors.extend(_model_tensors(ref))
+        sampler_bytes = 0
         if self.sampler_state is not None:
             live_tensors.append(self.sampler_state.configurations)
+            sampler_bytes = _storage_bytes(device, [self.sampler_state.configurations])
         resident = _storage_bytes(device, live_tensors)
 
         # Include TN plan fixed bytes if present on any submodule
@@ -170,37 +182,78 @@ class MultiState:
             for mod in ref.modules():
                 tn_fixed += int(getattr(mod, "_fixed_bytes", 0))
 
-        params = [
-            p
-            for p in _model_tensors(self.model)
-            if isinstance(p, torch.nn.Parameter) and p.requires_grad
-        ]
+        params = [p for p in model_tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
         opt_bytes, opt_unknown = _optimizer_storage(optimizer, params, device)
         param_bytes = _storage_bytes(device, params)
-        update_bytes = 2 * param_bytes + opt_bytes
+        model_bytes = _storage_bytes(device, model_tensors)
+        # Estimate initial optimizer state creation if state dict is currently empty
+        opt_initial_state_bytes = 0
+        if optimizer is not None and opt_bytes == 0 and param_bytes > 0:
+            opt_name = type(optimizer).__name__.lower()
+            if "adam" in opt_name or "rmsprop" in opt_name:
+                opt_initial_state_bytes = 2 * param_bytes
+            elif "sgd" in opt_name and any(
+                g.get("momentum", 0.0) != 0.0 for g in getattr(optimizer, "param_groups", ())
+            ):
+                opt_initial_state_bytes = param_bytes
+        effective_opt_bytes = opt_bytes + opt_initial_state_bytes
+        # Gradients + optimizer live buffers during update stage
+        update_bytes = param_bytes + effective_opt_bytes
+
+        # 2) Transaction snapshot unique clones when atomic_step is enabled
+        snapshot_bytes = (model_bytes + opt_bytes + sampler_bytes) if atomic_step else 0
 
         k = self.n_states
         n_sites = len(self.space.dims)
         is_exact = getattr(self.sampling, "is_exact_sum", False)
         n_params_scalar = sum(p.numel() * (2 if p.is_complex() else 1) for p in params)
+
+        # Detect real vs complex residual layout from H and model parameters/attributes
+        h_dtype = getattr(H, "dtype", torch.float64)
+        is_complex_design = bool(
+            getattr(h_dtype, "is_complex", False)
+            or any(p.is_complex() for p in params)
+            or any(
+                getattr(m, "complex_phase", False)
+                or getattr(m, "phase", None) is not None
+                or getattr(m, "phase_model", None) is not None
+                for m in self.model.modules()
+            )
+        )
+        ri_factor = 2 if is_complex_design else 1
+        is_nes_obj = (
+            (objective is not None and type(objective).__name__ == "NES")
+            or isinstance(self.sampling, NESMetropolis)
+            or k > 1
+        )
+
         if is_exact:
             dim = self.space.index.dimension
             _, local_rows = self.parallel.partition(dim)
-            # Physical D x K amplitude + H*Psi + S/H matrices
+            physical_eval_rows_local = local_rows
             sample_bytes = local_rows * (8 * n_sites + 32 * k) + 64 * k * k
-            design_rows_local = 2 * local_rows * k
+            design_rows_local = ri_factor * local_rows * (k if is_nes_obj else 1)
+            design_unit_rows = local_rows
+            design_cols_per_unit = k if is_nes_obj else 1
         elif isinstance(self.sampling, NESMetropolis):
             _, local_tuples = self.parallel.partition(self.n_samples)
-            # [B, K, L] int64 + simultaneous Phi, B, LU/cofactor [B, K, K] complex128 (4 copies x 16 B K^2)
+            physical_eval_rows_local = local_tuples * k
             sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
-            design_rows_local = 2 * local_tuples * k
+            # MC NES scalar determinant derivative produces B (real) or 2B (complex) residual rows,
+            # whereas physical forward evaluation visits B * K configurations.
+            design_rows_local = ri_factor * local_tuples
+            design_unit_rows = local_tuples
+            design_cols_per_unit = 1
         else:
             _, local_rows = self.parallel.partition(self.n_samples)
+            physical_eval_rows_local = local_rows
             n_ref = len(references)
             sample_bytes = local_rows * (8 * n_sites + 16 * (2 + n_ref) + 64)
-            design_rows_local = 2 * local_rows
+            design_rows_local = ri_factor * local_rows
+            design_unit_rows = local_rows
+            design_cols_per_unit = 1
 
-        # Account for Hamiltonian connection buffers and neighbor amplitudes per row
+        # Hamiltonian connection buffers & neighbor amplitudes per chunk row
         raw_cap = getattr(H, "row_capacity", None)
         try:
             row_cap = int(raw_cap) if raw_cap is not None else max(1, n_sites)
@@ -208,17 +261,10 @@ class MultiState:
             row_cap = max(1, n_sites)
         h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
 
-        persistent = resident + tn_fixed + update_bytes
+        persistent = resident + tn_fixed + snapshot_bytes + update_bytes
         limit = self.memory._limit(device, resident)
         workspace = limit - persistent - sample_bytes
 
-        # Propagate memory budget cap into ExactSum when ExactSum has no tighter explicit limit
-        if is_exact and hasattr(self.sampling, "memory_budget_bytes"):
-            cur_cap = getattr(self.sampling, "memory_budget_bytes", None)
-            if cur_cap is None or int(cur_cap) > limit:
-                self.sampling.memory_budget_bytes = limit
-
-        # Forward/derivative + Hamiltonian-action per-row workspace across K states
         row_bytes = max(1, 4 * k * _forward_row_bytes(self.model, n_sites) + h_conn_row_bytes)
         cap = _resource_limit(
             self.requested_chunk_size, 1024, name="chunk_size", memory=self.memory
@@ -226,34 +272,156 @@ class MultiState:
         if workspace < row_bytes:
             raise MemoryError(
                 f"MultiState memory budget {limit} bytes cannot hold resident models, "
-                f"references, optimizer, and sample buffers ({persistent + sample_bytes} bytes) "
-                f"plus one work row ({row_bytes} bytes)"
+                f"references, snapshot, optimizer, and sample buffers "
+                f"({persistent + sample_bytes} bytes) plus one work row ({row_bytes} bytes)"
             )
         chunk = max(1, min(cap, workspace // row_bytes))
-        self.chunk_size = chunk
-        estimated_design_bytes = design_rows_local * n_params_scalar * 8 if need_tangent else 0
-        solver_budget = max(0, workspace)
-        if self.parallel.group is not None:
-            neg = torch.tensor(-solver_budget, dtype=torch.int64, device=device)
-            solver_budget = -int(self.parallel.max_(neg).item())
 
-        self._memory_plan = {
+        # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
+        prec_name = None if preconditioner is None else type(preconditioner).__name__
+        materializes_design = bool(need_tangent and prec_name != "MatrixFreeSR")
+        estimated_design_bytes = (
+            design_rows_local * n_params_scalar * 8 if materializes_design else 0
+        )
+        chunk_units = min(max(1, chunk), max(1, design_unit_rows)) if materializes_design else 0
+        # Account for vmap(jacrev) comps + j_raw + scaled chunk temporary (~3x single chunk)
+        chunk_temp_bytes = (
+            3
+            * chunk_units
+            * design_cols_per_unit
+            * n_params_scalar
+            * (16 if is_complex_design else 8)
+            if materializes_design
+            else 0
+        )
+        proj_temp_bytes = (
+            (k * k * n_params_scalar * (16 if is_complex_design else 8))
+            if (materializes_design and is_exact and is_nes_obj)
+            else (n_params_scalar * (16 if is_complex_design else 8) if materializes_design else 0)
+        )
+        design_construction_peak_bytes = (
+            estimated_design_bytes + chunk_temp_bytes + proj_temp_bytes
+            if materializes_design
+            else 0
+        )
+        global_design_rows = design_rows_local * max(1, self.parallel.size)
+        solver_extra_bytes = 0
+        if prec_name == "SR":
+            solver_extra_bytes = 24 * n_params_scalar * n_params_scalar
+        elif prec_name == "MinSR":
+            gram_storage = getattr(preconditioner, "gram_storage", "auto")
+            solver_kind = getattr(preconditioner, "solver", "cholesky")
+            if gram_storage == "replicated" or (
+                gram_storage == "auto" and solver_kind == "cholesky"
+            ):
+                solver_extra_bytes = 24 * global_design_rows * global_design_rows
+            elif gram_storage == "sharded":
+                solver_extra_bytes = 24 * design_rows_local * global_design_rows
+            else:
+                # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
+                solver_extra_bytes = 0
+
+        stage_objective_bytes = (
+            resident + tn_fixed + snapshot_bytes + sample_bytes + chunk * row_bytes
+        )
+        stage_solver_bytes = (
+            resident
+            + tn_fixed
+            + snapshot_bytes
+            + sample_bytes
+            + design_construction_peak_bytes
+            + solver_extra_bytes
+        )
+        stage_update_bytes = persistent
+        planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
+
+        # Fail BEFORE allocation if an explicitly configured SR/MinSR design construction exceeds budget
+        if materializes_design and prec_name in ("SR", "MinSR"):
+            min_solver_req = design_construction_peak_bytes + solver_extra_bytes
+            if min_solver_req > workspace:
+                raise MemoryError(
+                    f"{prec_name} design construction and solver workspace requires about "
+                    f"{min_solver_req} bytes (X={estimated_design_bytes}, chunk_tmp={chunk_temp_bytes}, "
+                    f"proj_tmp={proj_temp_bytes}, solver={solver_extra_bytes}); "
+                    f"available workspace {workspace} bytes under budget {limit}"
+                )
+
+        return {
             "effective_budget_bytes": limit,
             "resident_bytes": resident,
             "tn_fixed_bytes": tn_fixed,
+            "snapshot_bytes": snapshot_bytes,
             "optimizer_bytes": opt_bytes,
+            "optimizer_initial_state_bytes": opt_initial_state_bytes,
             "optimizer_workspace_unknown": opt_unknown,
             "sample_and_matrix_bytes": sample_bytes,
             "hamiltonian_row_bytes": h_conn_row_bytes,
+            "physical_eval_rows_local": physical_eval_rows_local,
+            "design_rows_local": design_rows_local,
+            "is_complex_design": is_complex_design,
             "estimated_design_bytes": estimated_design_bytes,
+            "design_construction_peak_bytes": design_construction_peak_bytes,
+            "solver_extra_bytes": solver_extra_bytes,
+            "stage_peaks_bytes": {
+                "objective": stage_objective_bytes,
+                "design_and_solver": stage_solver_bytes,
+                "update": stage_update_bytes,
+            },
+            "planned_peak_bytes": planned_peak_bytes,
             "workspace_bytes": workspace,
-            "solver_budget_bytes": solver_budget,
+            "local_solver_budget_bytes": max(0, workspace),
+            "solver_budget_bytes": max(0, workspace),
             "chunk_size": chunk,
             "n_states": k,
             "n_references": len(references),
             "need_tangent": need_tangent,
+            "atomic_step": atomic_step,
+            "preconditioner": prec_name,
         }
+
+    def finalize_memory_plan(self, local_plan: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Reduce unified cross-rank solver budget and atomically install the memory plan."""
+        if local_plan is None:
+            return None
+        plan = dict(local_plan)
+        solver_budget = int(plan["local_solver_budget_bytes"])
+        if self.parallel.group is not None:
+            neg = torch.tensor(-solver_budget, dtype=torch.int64, device=self.device)
+            solver_budget = -int(self.parallel.max_(neg).item())
+        plan["solver_budget_bytes"] = solver_budget
+        self.chunk_size = int(plan["chunk_size"])
+        is_exact = getattr(self.sampling, "is_exact_sum", False)
+        if is_exact and hasattr(self.sampling, "memory_budget_bytes"):
+            limit = int(plan["effective_budget_bytes"])
+            cur_cap = getattr(self.sampling, "memory_budget_bytes", None)
+            if cur_cap is None or int(cur_cap) > limit:
+                self.sampling.memory_budget_bytes = limit
+        self._memory_plan = plan
         return self._memory_plan
+
+    def plan_memory(
+        self,
+        H,
+        *,
+        references=(),
+        optimizer=None,
+        need_tangent: bool = False,
+        atomic_step: bool = True,
+        preconditioner=None,
+        objective=None,
+    ) -> dict[str, Any] | None:
+        """Coordinated memory planning: rank-local check -> collective status -> unified install."""
+        local_plan = before_collective(
+            self.prepare_memory_plan,
+            H,
+            references=references,
+            optimizer=optimizer,
+            need_tangent=need_tangent,
+            atomic_step=atomic_step,
+            preconditioner=preconditioner,
+            objective=objective,
+        )
+        return self.finalize_memory_plan(local_plan)
 
     def draw_physical_batch(self, target_components) -> tuple[MeasureBatch, bool]:
         """Draw a physical [B, L] MeasureBatch from ExactSum, GuidedMixture, or fixed batch."""
