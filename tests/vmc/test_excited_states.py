@@ -54,6 +54,7 @@ from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR, solve_natural_gradient
 from nqs_torch.sampler import (
     ExactSum,
     GuidedMixture,
+    MeasureBatch,
     NESMetropolis,
     TupleBatch,
 )
@@ -330,6 +331,22 @@ def test_excited_objective_math():
     G_mean = ev_mean.tangent.design_matrix().T @ ev_mean.tangent.design_matrix()
     assert float((G_sum - 2.0 * G_mean).abs().max().item()) < 1e-12, "[U1.3] mean metric scaling"
 
+    # R4/§2.4: sum vs mean with scaled ridge (lambda_mean = lambda_sum / K) yields identical direction,
+    # whereas fixed absolute ridge yields a distinct direction
+    sol_sum = solve_natural_gradient(
+        SR(diag_shift=0.04), force=ev_sum_t.force, tangent=ev_sum_t.tangent, target=ev_sum_t.target
+    )
+    sol_mean_scaled = solve_natural_gradient(
+        SR(diag_shift=0.02), force=ev_mean.force, tangent=ev_mean.tangent, target=ev_mean.target
+    )
+    sol_mean_abs = solve_natural_gradient(
+        SR(diag_shift=0.04), force=ev_mean.force, tangent=ev_mean.tangent, target=ev_mean.target
+    )
+    torch.testing.assert_close(sol_sum.direction, sol_mean_scaled.direction, atol=1e-11, rtol=1e-11)
+    assert float((sol_sum.direction - sol_mean_abs.direction).abs().max().item()) > 1e-4, (
+        "[U1.3] fixed absolute ridge must differ between sum and mean reductions"
+    )
+
     # Tuple expectation identity E_det[Phi^{-1} B] == S^{-1} H
     x_all = space.index.unrank(torch.arange(4))
     with torch.no_grad():
@@ -529,6 +546,22 @@ def test_cross_state_action_and_nodes():
     st_noamp = MultiState(space3, model=StateCollection([_NoAmpNode()]), sampling=ExactSum())
     with pytest.raises(ValueError, match="amplitude"):
         OverlapPenalty().evaluate(H3, st_noamp)
+
+    # Subcase U2.5 (197a218 protection): scale_amplitude negative-exponent backward, JVP, and vmap
+    from nqs_torch._wavefunction import scale_amplitude
+
+    for exp_val in (-5.0, -50.0, 12.0):
+        x_in = torch.tensor([1.5 + 0.5j, -0.7 + 0.2j], dtype=torch.complex128, requires_grad=True)
+        sc_t = torch.tensor([exp_val, exp_val - 1.3], dtype=torch.float64)
+        y_sc = scale_amplitude(x_in, sc_t)
+        expected = x_in.detach() * sc_t.exp()
+        torch.testing.assert_close(y_sc.detach(), expected, atol=1e-14, rtol=1e-13)
+        cot = torch.tensor([0.3 - 0.4j, 0.8 + 0.1j], dtype=torch.complex128)
+        (g_x,) = torch.autograd.grad(y_sc, x_in, grad_outputs=cot)
+        torch.testing.assert_close(g_x, cot * sc_t.exp(), atol=1e-14, rtol=1e-13)
+        u_dir = torch.tensor([0.2 + 0.7j, -0.5 + 0.3j], dtype=torch.complex128)
+        _, jv_sc = torch.func.jvp(lambda z: scale_amplitude(z, sc_t), (x_in.detach(),), (u_dir,))
+        torch.testing.assert_close(jv_sc, u_dir * sc_t.exp(), atol=1e-14, rtol=1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -1028,6 +1061,161 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         except NumericalFailure:
             born_caught = True
 
+        # R1 regression 1: single-rank plan_memory budget failure via real ExcitedVMC.step (no hang!)
+        torch.manual_seed(620)
+        m_bud = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        bud_rank = 64 if rank == 0 else (64 << 20)
+        st_bud = MultiState(
+            space,
+            model=m_bud,
+            sampling=ExactSum(),
+            parallel=parallel,
+            memory=MemoryPolicy(budget_bytes=bud_rank),
+        )
+        drv_bud = ExcitedVMC(
+            H,
+            state=st_bud,
+            objective=OverlapPenalty(),
+            optimizer=torch.optim.SGD(m_bud.parameters(), lr=1e-2),
+        )
+        bud_exc = None
+        try:
+            drv_bud.step(diagnostics=False)
+        except MemoryError as exc:
+            bud_exc = type(exc).__name__
+
+        # R1 regression 2: single-rank snapshot creation failure coordinates cleanly across all ranks
+        torch.manual_seed(621)
+        m_snap = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        st_snap = MultiState(space, model=m_snap, sampling=ExactSum(), parallel=parallel)
+        drv_snap = ExcitedVMC(
+            H,
+            state=st_snap,
+            objective=OverlapPenalty(),
+            optimizer=torch.optim.SGD(m_snap.parameters(), lr=1e-2),
+        )
+        if rank == 0:
+
+            def _fail_snap():
+                raise MemoryError("injected snapshot OOM on rank 0")
+
+            drv_snap._snapshot_transaction = _fail_snap  # type: ignore[method-assign]
+        snap_exc = None
+        try:
+            drv_snap.step(diagnostics=False)
+        except MemoryError as exc:
+            snap_exc = type(exc).__name__
+
+        # R1 regression 3: single-rank ordinary exception during local design construction coordinates cleanly
+        torch.manual_seed(622)
+        m_des = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        orig_amp = m_des.amplitude
+        call_cnt = {"n": 0}
+        if rank == 0:
+
+            def _fail_in_design(x_in, *, log_scale=0.0):
+                call_cnt["n"] += 1
+                if call_cnt["n"] >= 3:
+                    raise RuntimeError("injected local design failure on rank 0")
+                return orig_amp(x_in, log_scale=log_scale)
+
+            m_des.amplitude = _fail_in_design  # type: ignore[method-assign]
+        st_des = MultiState(space, model=m_des, sampling=ExactSum(), parallel=parallel)
+        drv_des = ExcitedVMC(
+            H,
+            state=st_des,
+            objective=OverlapPenalty(),
+            optimizer=torch.optim.SGD(m_des.parameters(), lr=1e-2),
+            preconditioner=MinSR(diag_shift=1e-2, gram_storage="sharded", solver="cg"),
+        )
+        des_exc = None
+        try:
+            drv_des.step(diagnostics=False)
+        except RuntimeError as exc:
+            des_exc = type(exc).__name__
+
+        # R2 regression: single-rank partial update raise & nonfinite roll back ALL ranks atomically
+        class _RankFaultOpt(torch.optim.Optimizer):
+            def __init__(self, params, *, fail: bool, mode: str):
+                super().__init__(params, defaults={})
+                self.fail = fail
+                self.mode = mode
+
+            @torch.no_grad()
+            def step(self, closure=None):
+                p = self.param_groups[0]["params"][0]
+                self.state[p]["probe"] = torch.ones_like(p)
+                p.add_(1.0)
+                if self.fail:
+                    if self.mode == "raise":
+                        raise RuntimeError("injected partial update error on rank 0")
+                    if self.mode == "nonfinite":
+                        p.fill_(float("inf"))
+                return None
+
+        r2_rollbacks = {}
+        for mode_name, exp_exc in (("raise", RuntimeError), ("nonfinite", NumericalFailure)):
+            torch.manual_seed(623)
+            m_f = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+            p_orig = next(m_f.parameters()).detach().clone()
+            opt_f = _RankFaultOpt(m_f.parameters(), fail=(rank == 0), mode=mode_name)
+            st_f = MultiState(space, model=m_f, sampling=ExactSum(), parallel=parallel)
+            drv_f = ExcitedVMC(
+                H, state=st_f, objective=OverlapPenalty(), optimizer=opt_f, max_retries=0
+            )
+            caught_ok = False
+            try:
+                drv_f.step(diagnostics=False)
+            except exp_exc:
+                caught_ok = True
+            drift = float((next(m_f.parameters()).detach() - p_orig).abs().max().item())
+            r2_rollbacks[mode_name] = {
+                "caught": caught_ok,
+                "drift": drift,
+                "iter": drv_f.iteration,
+                "opt_state_empty": len(opt_f.state) == 0,
+            }
+
+        # P1-2 regression: single-rank NaN inside apply_operator coordinates cleanly across all ranks
+        torch.manual_seed(624)
+        m_nan_r = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        if rank == 0:
+            orig_fwd_nan = m_nan_r.forward
+            nan_cnt = {"n": 0}
+
+            def _nan_on_action(x_in):
+                nan_cnt["n"] += 1
+                if nan_cnt["n"] >= 2:
+                    return torch.full((len(x_in),), float("nan"), dtype=torch.float64)
+                return orig_fwd_nan(x_in)
+
+            m_nan_r.forward = _nan_on_action  # type: ignore[method-assign]
+        st_nan_r = MultiState(space, model=m_nan_r, sampling=ExactSum(), parallel=parallel)
+        drv_nan_r = ExcitedVMC(
+            H,
+            state=st_nan_r,
+            objective=OverlapPenalty(),
+            optimizer=torch.optim.SGD(m_nan_r.parameters(), lr=1e-2),
+        )
+        nan_action_caught = False
+        try:
+            drv_nan_r.step(diagnostics=False)
+        except NumericalFailure:
+            nan_action_caught = True
+
+        # R3 regression: distributed block jackknife matches 1-rank identically across uneven/empty ranks
+        # Use 12 global samples across 4 chains (3 each) split (7, 5, 0) -> rank 2 empty, chain 2 sharded across rank 0 & 1!
+        g_x = x_all[torch.arange(12) % len(x_all)]
+        g_lm = torch.linspace(-0.4, 0.4, 12, dtype=torch.float64)
+        g_cid = torch.tensor([0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3], dtype=torch.int64)
+        g_tid = torch.tensor([0, 1, 2] * 4, dtype=torch.int64)
+        jk_slices = [(0, 7), (7, 12), (12, 12)]
+        jlo, jhi = jk_slices[rank]
+        mb_dist_jk = MeasureBatch(
+            g_x[jlo:jhi], g_lm[jlo:jhi], chain_ids=g_cid[jlo:jhi], time_ids=g_tid[jlo:jhi]
+        )
+        est_jk_dist = estimate_subspace(H, states=fam, sampling=mb_dist_jk, parallel=parallel)
+
         if rank == 0:
             # Single-rank reference on the exact same global batch
             st_ref = MultiState(
@@ -1045,8 +1233,11 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                 target=ev_r.target,
             )
             est_r = estimate_subspace(H, states=fam, sampling=ExactSum())
+            mb_ref_jk = MeasureBatch(g_x, g_lm, chain_ids=g_cid, time_ids=g_tid)
+            est_jk_ref = estimate_subspace(H, states=fam, sampling=mb_ref_jk)
             out_queue.put(
                 {
+                    "rank": rank,
                     "loss_diff": abs(ev_d.loss.item() - ev_r.loss.item()),
                     "force_diff": float((ev_d.force - ev_r.force).abs().max().item()),
                     "dir_diff": float((sol_d.direction - sol_r.direction).abs().max().item()),
@@ -1055,6 +1246,48 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "real_obs_finite": bool(
                         torch.isfinite(est_real_empty.observables["diag"]).all()
                     ),
+                    "born_caught": born_caught,
+                    "bud_exc": bud_exc,
+                    "snap_exc": snap_exc,
+                    "des_exc": des_exc,
+                    "nan_action_caught": nan_action_caught,
+                    "r2_rollbacks": r2_rollbacks,
+                    "jk_status_dist": est_jk_dist.sampling_diagnostics["statistical_status"],
+                    "jk_status_ref": est_jk_ref.sampling_diagnostics["statistical_status"],
+                    "jk_e_diff": float(
+                        (est_jk_dist.energies - est_jk_ref.energies).abs().max().item()
+                    ),
+                    "jk_se_diff": (
+                        float(
+                            (est_jk_dist.energy_errors - est_jk_ref.energy_errors)
+                            .abs()
+                            .max()
+                            .item()
+                        )
+                        if (
+                            est_jk_dist.energy_errors is not None
+                            and est_jk_ref.energy_errors is not None
+                        )
+                        else 999.0
+                    ),
+                    "jk_gap_diff": (
+                        float((est_jk_dist.gap_errors - est_jk_ref.gap_errors).abs().max().item())
+                        if (
+                            est_jk_dist.gap_errors is not None and est_jk_ref.gap_errors is not None
+                        )
+                        else 999.0
+                    ),
+                }
+            )
+        else:
+            out_queue.put(
+                {
+                    "rank": rank,
+                    "bud_exc": bud_exc,
+                    "snap_exc": snap_exc,
+                    "des_exc": des_exc,
+                    "nan_action_caught": nan_action_caught,
+                    "r2_rollbacks": r2_rollbacks,
                     "born_caught": born_caught,
                 }
             )
@@ -1067,14 +1300,37 @@ def test_distributed_multistate(tmp_path: Path):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     mp.spawn(_dist_worker, args=(3, store_path, q), nprocs=3, join=True)
-    res = q.get(timeout=10)
+    records = {rec["rank"]: rec for rec in (q.get(timeout=15) for _ in range(3))}
+    res = records[0]
     assert res["loss_diff"] < 1e-12, f"[U6] distributed loss diff={res['loss_diff']}"
     assert res["force_diff"] < 1e-11, f"[U6] distributed force diff={res['force_diff']}"
     assert res["dir_diff"] < 1e-8, f"[U6] distributed sharded MinSR diff={res['dir_diff']}"
     assert res["ritz_diff"] < 1e-12, f"[U6] distributed Ritz diff={res['ritz_diff']}"
     assert res["empty_step_finite"], "[U6] empty-rank live ExcitedVMC.step failed"
     assert res["real_obs_finite"], "[U6] real observable with empty rank failed"
-    assert res["born_caught"], "[U6] single-rank singular Born failure not coordinated"
+    for r in range(3):
+        assert records[r]["born_caught"], f"[U6] rank {r} missed singular Born coordination"
+        assert records[r]["bud_exc"] == "MemoryError", (
+            f"[U6/R1] rank {r} budget exc={records[r]['bud_exc']}"
+        )
+        assert records[r]["snap_exc"] == "MemoryError", (
+            f"[U6/R1] rank {r} snap exc={records[r]['snap_exc']}"
+        )
+        assert records[r]["des_exc"] == "RuntimeError", (
+            f"[U6/R1] rank {r} design exc={records[r]['des_exc']}"
+        )
+        assert records[r]["nan_action_caught"], (
+            f"[U6/P1-2] rank {r} missed single-rank apply_operator NaN coordination"
+        )
+        for mode_name in ("raise", "nonfinite"):
+            rb = records[r]["r2_rollbacks"][mode_name]
+            assert (
+                rb["caught"] and rb["drift"] == 0.0 and rb["iter"] == 0 and rb["opt_state_empty"]
+            ), f"[U6/R2] rank {r} {mode_name} rollback incomplete: {rb}"
+    assert res["jk_status_dist"] == "valid" and res["jk_status_ref"] == "valid"
+    assert res["jk_e_diff"] < 1e-12 and res["jk_se_diff"] < 1e-12 and res["jk_gap_diff"] < 1e-12, (
+        f"[U6/R3] distributed jackknife mismatch: {res['jk_se_diff']}, {res['jk_gap_diff']}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1256,6 +1512,195 @@ def test_frozen_states_and_restart(tmp_path: Path):
         load_checkpoint(build_route_a(gs=5e-2), chk_a, fingerprint="hubbard3-route-a")
     drv_a_ok = build_route_a(seed=888)
     load_checkpoint(drv_a_ok, chk_a, fingerprint="hubbard3-route-a")
+    # R2 checkpoint atomic_step compatibility check + P1-3: failed load must NOT mutate live model/optimizer!
+    p_before_fail_load = [p.detach().clone() for p in drv_a_ok.state.model.parameters()]
+    with torch.no_grad():
+        next(drv_a_ok.state.model.parameters()).add_(1.0)
+    p_mutated_ref = [p.detach().clone() for p in drv_a_ok.state.model.parameters()]
+    drv_a_nonatom = ExcitedVMC(
+        H,
+        state=drv_a_ok.state,
+        objective=drv_a_ok.objective,
+        optimizer=drv_a_ok.optimizer,
+        atomic_step=False,
+    )
+    with pytest.raises(ValueError, match="atomic_step"):
+        load_checkpoint(drv_a_nonatom, chk_a, fingerprint="hubbard3-route-a")
+    for p_now, p_ref in zip(drv_a_ok.state.model.parameters(), p_mutated_ref, strict=True):
+        assert torch.equal(p_now.detach(), p_ref), (
+            "[U7.3/P1-3] failed load_checkpoint mutated model!"
+        )
+    with torch.no_grad():
+        for p_now, p_orig in zip(
+            drv_a_ok.state.model.parameters(), p_before_fail_load, strict=True
+        ):
+            p_now.copy_(p_orig)
+
+    # Subcase U7.4 (R2): Default atomic_step=True with max_retries=0 rolls back partial update & post-update inf,
+    # non-numerical errors do NOT retry, exhausted retries restore RNGs, post-commit callback does not rollback,
+    # and rollback failure marks driver uncontinuable
+    class _FaultOptimizer(torch.optim.Optimizer):
+        def __init__(self, params, mode="raise"):
+            super().__init__(params, defaults={})
+            self.mode = mode
+            self.calls = 0
+
+        @torch.no_grad()
+        def step(self, closure=None):
+            self.calls += 1
+            p = self.param_groups[0]["params"][0]
+            self.state[p]["probe"] = torch.ones_like(p)
+            p.add_(1.0)
+            if self.mode == "raise":
+                raise RuntimeError("injected failure after partial update")
+            if self.mode == "nonfinite":
+                p.fill_(float("inf"))
+            return None
+
+    for mode_name, exp_exc, max_r, exp_calls in (
+        ("raise", RuntimeError, 0, 1),
+        (
+            "raise",
+            RuntimeError,
+            2,
+            1,
+        ),  # ordinary RuntimeError must NOT retry even with max_retries=2!
+        ("nonfinite", NumericalFailure, 0, 1),
+    ):
+        torch.manual_seed(75)
+        m_ft = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        p_ids_before = [id(p) for p in m_ft.parameters()]
+        p_snap = [p.detach().clone() for p in m_ft.parameters()]
+        opt_ft = _FaultOptimizer(m_ft.parameters(), mode=mode_name)
+        st_ft = MultiState(space, model=m_ft, sampling=ExactSum(), seed=19)
+        srng_before = st_ft.sampler_rng.get_state().clone()
+        erng_before = st_ft.estimator_rng.get_state().clone()
+        drv_ft = ExcitedVMC(
+            H, state=st_ft, objective=OverlapPenalty(), optimizer=opt_ft, max_retries=max_r
+        )
+        with pytest.raises(exp_exc):
+            drv_ft.step(diagnostics=False)
+        assert opt_ft.calls == exp_calls, (
+            f"[U7.4] mode={mode_name} max_r={max_r} calls={opt_ft.calls}"
+        )
+        assert drv_ft.iteration == 0 and len(opt_ft.state) == 0
+        assert [id(p) for p in m_ft.parameters()] == p_ids_before
+        for p_now, p_old in zip(m_ft.parameters(), p_snap, strict=True):
+            assert torch.equal(p_now.detach(), p_old) and p_now.grad is None
+        assert torch.equal(st_ft.sampler_rng.get_state(), srng_before)
+        assert torch.equal(st_ft.estimator_rng.get_state(), erng_before)
+
+    # OOM does NOT retry even when max_retries=2
+    torch.manual_seed(76)
+    m_oom = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+    oom_calls = {"n": 0}
+
+    class _OomObj:
+        references = ()
+        beta_schedule = None
+
+        def evaluate(self, H_, st_, *, need_tangent=False):
+            oom_calls["n"] += 1
+            raise MemoryError("simulated OOM")
+
+    drv_oom = ExcitedVMC(
+        H,
+        state=MultiState(space, model=m_oom, sampling=ExactSum()),
+        objective=_OomObj(),
+        optimizer=torch.optim.SGD(m_oom.parameters(), lr=1e-2),
+        max_retries=2,
+    )
+    with pytest.raises(MemoryError):
+        drv_oom.step(diagnostics=False)
+    assert oom_calls["n"] == 1, "[U7.4] MemoryError must not enter numerical retry loop"
+
+    # Exhausted NumericalFailure retries restore BOTH sampler_rng and estimator_rng to exact entry state
+    torch.manual_seed(77)
+    m_exh = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+    st_exh = MultiState(space, model=m_exh, sampling=ExactSum(), seed=33)
+    s_rng0 = st_exh.sampler_rng.get_state().clone()
+    e_rng0 = st_exh.estimator_rng.get_state().clone()
+    seen_e_draws: list[float] = []
+
+    class _AlwaysNumFail:
+        references = ()
+        beta_schedule = None
+
+        def evaluate(self, H_, st_, *, need_tangent=False):
+            seen_e_draws.append(float(torch.rand(1, generator=st_.estimator_rng).item()))
+            raise NumericalValueError("always fails")
+
+    drv_exh = ExcitedVMC(
+        H,
+        state=st_exh,
+        objective=_AlwaysNumFail(),
+        optimizer=torch.optim.SGD(m_exh.parameters(), lr=1e-2),
+        max_retries=2,
+    )
+    with pytest.raises(NumericalValueError):
+        drv_exh.step(diagnostics=False)
+    assert len(set(seen_e_draws)) == 3, "[U7.4] estimator_rng must advance distinctly per retry"
+    assert torch.equal(st_exh.sampler_rng.get_state(), s_rng0)
+    assert torch.equal(st_exh.estimator_rng.get_state(), e_rng0)
+    assert drv_exh.iteration == 0
+
+    # Post-commit callback raising RuntimeError does NOT roll back committed step
+    torch.manual_seed(78)
+    m_cb = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+    p_cb0 = next(m_cb.parameters()).detach().clone()
+    drv_cb = ExcitedVMC(
+        H,
+        state=MultiState(space, model=m_cb, sampling=ExactSum()),
+        objective=OverlapPenalty(),
+        optimizer=torch.optim.SGD(m_cb.parameters(), lr=0.1),
+    )
+
+    def _boom_cb(_step):
+        raise RuntimeError("callback failure after commit")
+
+    with pytest.raises(RuntimeError, match="callback failure"):
+        drv_cb.run(n_steps=1, callback=_boom_cb)
+    assert drv_cb.iteration == 1 and not torch.equal(next(m_cb.parameters()).detach(), p_cb0)
+
+    # Non-transactional optimizer (no state_dict/load_state_dict) rejected BEFORE update
+    class _NonTxOpt:
+        def zero_grad(self, set_to_none=True):
+            pass
+
+        def step(self):
+            pass
+
+    drv_ntx = ExcitedVMC(
+        H,
+        state=MultiState(space, model=m_cb, sampling=ExactSum()),
+        objective=OverlapPenalty(),
+        optimizer=_NonTxOpt(),  # type: ignore[arg-type]
+        atomic_step=True,
+    )
+    with pytest.raises(TypeError, match="state_dict"):
+        drv_ntx.step(diagnostics=False)
+
+    # Rollback failure marks driver uncontinuable and blocks subsequent step & save_checkpoint
+    torch.manual_seed(79)
+    m_unc = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+
+    class _BadRestoreOpt(_FaultOptimizer):
+        def load_state_dict(self, state_dict):
+            raise RuntimeError("corrupted restore")
+
+    drv_unc = ExcitedVMC(
+        H,
+        state=MultiState(space, model=m_unc, sampling=ExactSum()),
+        objective=OverlapPenalty(),
+        optimizer=_BadRestoreOpt(m_unc.parameters(), mode="raise"),
+    )
+    with pytest.raises(RuntimeError, match="uncontinuable"):
+        drv_unc.step(diagnostics=False)
+    assert drv_unc.uncontinuable
+    with pytest.raises(RuntimeError, match="uncontinuable"):
+        drv_unc.step(diagnostics=False)
+    with pytest.raises(RuntimeError, match="uncontinuable"):
+        save_checkpoint(drv_unc, tmp_path / "blocked.chk", fingerprint="blocked")
 
 
 # ---------------------------------------------------------------------------
@@ -1320,6 +1765,118 @@ def test_ritz_transitions_and_degeneracy():
     U_rot = U_true @ rot
     angles, dist_p = subspace_principal_angles(U_true, U_rot)
     assert float(angles.max().item()) < 1e-12 and dist_p < 1e-12
+
+    # Subcase U8.5 (R3): Short-sample return contract (B=1,2,3), disabled jackknife,
+    # mandatory 2-state rank-dropping counterexample, unequal chains, coalesced batch, and valid SE dims
+    x_all_h = space.index.unrank(torch.arange(space.index.dimension))
+    m_short = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+    for b_short in (1, 2, 3):
+        mb_s = MeasureBatch(x_all_h[:b_short], torch.zeros(b_short, dtype=torch.float64))
+        est_s = estimate_subspace(H, states=[m_short], sampling=mb_s)
+        assert torch.isfinite(est_s.energies).all()
+        assert est_s.energy_errors is None and est_s.gap_errors is None
+        assert est_s.sampling_diagnostics["statistical_status"] == "insufficient_samples"
+
+    est_dis = estimate_subspace(
+        H,
+        states=[m_short],
+        sampling=MeasureBatch(x_all_h[:8], torch.zeros(8, dtype=torch.float64)),
+        n_jackknife_blocks=1,
+    )
+    assert est_dis.energy_errors is None
+    assert est_dis.sampling_diagnostics["statistical_status"] == "disabled"
+
+    # Mandatory 2-state rank-dropping counterexample: independent NumPy oracle + real _jackknife_ritz & estimate_subspace!
+    from nqs_torch.estimator._cross_state import _jackknife_ritz
+
+    H2_np = np.array([[0.0, 1.0], [1.0, 0.0]])
+    f_np = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
+    h_np = f_np @ H2_np
+    w_np = np.full(4, 0.25)
+    S_np = (w_np[:, None] * f_np).T @ f_np
+    H_sub_np = (w_np[:, None] * f_np).T @ h_np
+    assert np.allclose(np.linalg.eigvalsh(2.0 * H_sub_np), [-1.0, 1.0])
+    for blk_idx in (np.array([0, 1]), np.array([2, 3])):
+        S_loo_np = S_np - (w_np[blk_idx, None] * f_np[blk_idx]).T @ f_np[blk_idx]
+        assert np.linalg.matrix_rank(S_loo_np) == 1
+
+    jk_drop = _jackknife_ritz(
+        torch.tensor(w_np, dtype=torch.float64),
+        torch.tensor(f_np, dtype=torch.float64),
+        torch.tensor(h_np, dtype=torch.float64),
+        torch.tensor([0, 0, 1, 1], dtype=torch.int64),
+        rank_tol=1e-10,
+        n_blocks=2,
+        requested_rank=2,
+        target_rank=2,
+    )
+    assert jk_drop.energy_errors is None and jk_drop.gap_errors is None
+    assert jk_drop.status == "rank_unstable"
+    assert jk_drop.requested_rank == 2 and jk_drop.full_rank == 2 and jk_drop.min_replica_rank == 1
+    assert jk_drop.invalid_blocks == 2 and "replica_rank_drop" in jk_drop.invalid_reasons
+
+    # Same 2-state counterexample through real estimate_subspace()!
+    space2 = Space([[Q(groups=())] * 2])
+    H2_op = _DenseOp(space2, H2_np)
+    fam_2drop = StateCollection(
+        [_TableState(space2, np.array([1.0, 0.0])), _TableState(space2, np.array([0.0, 1.0]))]
+    )
+    mb_2drop = MeasureBatch(
+        torch.tensor([[0], [0], [1], [1]], dtype=torch.int64),
+        torch.zeros(4, dtype=torch.float64),
+        chain_ids=torch.tensor([0, 0, 1, 1], dtype=torch.int64),
+        time_ids=torch.tensor([0, 1, 0, 1], dtype=torch.int64),
+    )
+    est_2drop = estimate_subspace(H2_op, states=fam_2drop, sampling=mb_2drop, n_jackknife_blocks=2)
+    torch.testing.assert_close(
+        est_2drop.energies, torch.tensor([-1.0, 1.0], dtype=torch.float64), atol=1e-12, rtol=1e-12
+    )
+    assert est_2drop.energy_errors is None and est_2drop.gap_errors is None
+    assert est_2drop.sampling_diagnostics["statistical_status"] == "rank_unstable"
+    assert est_2drop.sampling_diagnostics["min_replica_rank"] == 1
+
+    # Unequal chain lengths, coalesced batch, and single-chain missing time_ids -> unavailable/invalid SE
+    mb_uneq = MeasureBatch(
+        x_all_h[:6],
+        torch.zeros(6, dtype=torch.float64),
+        chain_ids=torch.tensor([0, 0, 0, 0, 1, 1], dtype=torch.int64),
+    )
+    est_uneq = estimate_subspace(H, states=[m_short], sampling=mb_uneq)
+    assert est_uneq.energy_errors is None
+    assert est_uneq.sampling_diagnostics["statistical_status"] == "invalid_blocks"
+
+    mb_coal = MeasureBatch(
+        x_all_h[:4],
+        torch.zeros(4, dtype=torch.float64),
+        counts=torch.tensor([2, 2, 2, 2], dtype=torch.int64),
+    )
+    est_coal = estimate_subspace(H, states=[m_short], sampling=mb_coal)
+    assert est_coal.energy_errors is None
+    assert est_coal.sampling_diagnostics["statistical_status"] == "unavailable_metadata"
+
+    mb_1c_notime = MeasureBatch(
+        x_all_h[:8],
+        torch.zeros(8, dtype=torch.float64),
+        chain_ids=torch.zeros(8, dtype=torch.int64),
+        time_ids=None,
+    )
+    est_1c_notime = estimate_subspace(H, states=[m_short], sampling=mb_1c_notime)
+    assert est_1c_notime.energy_errors is None
+    assert est_1c_notime.sampling_diagnostics["statistical_status"] == "unavailable_metadata"
+
+    # Valid multi-state jackknife returns SE matching reported root & gap dimensions
+    mb_valid = MeasureBatch(
+        x_all_h[torch.arange(16) % len(x_all_h)],
+        torch.zeros(16, dtype=torch.float64),
+        chain_ids=torch.repeat_interleave(torch.arange(4, dtype=torch.int64), 4),
+        time_ids=torch.arange(4, dtype=torch.int64).repeat(4),
+    )
+    est_val = estimate_subspace(H, states=fam1, sampling=mb_valid)
+    assert est_val.sampling_diagnostics["statistical_status"] == "valid"
+    assert (
+        est_val.energy_errors is not None and est_val.energy_errors.shape == est_val.energies.shape
+    )
+    assert est_val.gap_errors is not None and len(est_val.gap_errors) == len(est_val.energies) - 1
 
 
 # ---------------------------------------------------------------------------
@@ -1441,3 +1998,110 @@ def test_memory_and_execution_paths():
         atol=1e-12,
         rtol=1e-12,
     )
+
+    # Subcase U9.5 (R4): Lifecycle stage-peak planning (snapshot, exact MC residual row count B/2B vs BK),
+    # MatrixFreeSR never calls design_matrix(), and JVP re-raises OOM & user RuntimeError without swallowing
+    plan_atomic = st_ok.prepare_memory_plan(
+        H,
+        optimizer=torch.optim.Adam(fam_dup.parameters(), lr=1e-2),
+        need_tangent=True,
+        atomic_step=True,
+    )
+    plan_nonatom = st_ok.prepare_memory_plan(
+        H,
+        optimizer=torch.optim.Adam(fam_dup.parameters(), lr=1e-2),
+        need_tangent=True,
+        atomic_step=False,
+    )
+    assert plan_atomic is not None and plan_nonatom is not None
+    assert plan_atomic["snapshot_bytes"] > 0 and plan_nonatom["snapshot_bytes"] == 0
+    assert plan_atomic["physical_eval_rows_local"] == 32  # 16 tuples * K=2
+    assert (
+        plan_atomic["design_rows_local"] == 32
+    )  # complex scalar det -> 2 * B (not 2 * B * K = 64!)
+    assert plan_atomic["design_construction_peak_bytes"] > plan_atomic["estimated_design_bytes"]
+
+    # P1-1 regression: real signed SpinAdaptedNNBF stays float64 in apply_operator AND matches plan design_rows_local == B
+    torch.manual_seed(951)
+    sa_real_0 = SpinAdaptedNNBF(
+        space, two_s=0, two_sz=0, hidden_sizes=(6,), n_orbital_sets=2, dtype=torch.float64
+    )
+    torch.manual_seed(952)
+    sa_real_1 = SpinAdaptedNNBF(
+        space, two_s=0, two_sz=0, hidden_sizes=(6,), n_orbital_sets=2, dtype=torch.float64
+    )
+    fam_sa_real = StateCollection([sa_real_0, sa_real_1])
+    st_sa_real = MultiState(
+        space,
+        model=fam_sa_real,
+        sampling=NESMetropolis(guide_strength=1e-2, mode="guided", n_chains=4, n_discard=0),
+        n_samples=8,
+        memory=MemoryPolicy(budget_bytes=64 << 20),
+    )
+    plan_sa = st_sa_real.prepare_memory_plan(H, need_tangent=True)
+    ev_sa = NES().evaluate(H, st_sa_real, need_tangent=True)
+    assert plan_sa is not None and ev_sa.tangent is not None
+    assert plan_sa["is_complex_design"] is False and plan_sa["design_rows_local"] == 8
+    assert ev_sa.tangent.design_rows_local == 8 and ev_sa.tangent.design_matrix().shape[0] == 8
+
+    # Budget that fits final X (R*P*8) but NOT construction peak must reject BEFORE allocating X
+    ev_v2 = OverlapPenalty().evaluate(H, st_v, need_tangent=True)
+    assert ev_v2.tangent is not None
+    final_x_bytes = int(len(ev_v2.target)) * ev_v2.tangent.n_parameters * 8
+    peak_x_bytes = int(ev_v2.tangent.design_construction_peak_bytes or final_x_bytes)
+    assert peak_x_bytes > final_x_bytes
+    with pytest.raises(MemoryError, match="design matrix construction"):
+        solve_natural_gradient(
+            MinSR(diag_shift=1e-2, memory_budget_bytes=final_x_bytes + 8),
+            force=ev_v2.force,
+            tangent=ev_v2.tangent,
+            target=ev_v2.target,
+        )
+
+    # MatrixFreeSR instrumentation: design_matrix() MUST NEVER be called
+    design_calls = {"n": 0}
+    orig_dm = ev_v2.tangent.design_matrix
+
+    def _counting_dm():
+        design_calls["n"] += 1
+        return orig_dm()
+
+    ev_v2.tangent.design_matrix = _counting_dm  # type: ignore[method-assign]
+    _ = solve_natural_gradient(
+        MatrixFreeSR(diag_shift=1e-2, tolerance=1e-10, max_steps=100),
+        force=ev_v2.force,
+        tangent=ev_v2.tangent,
+        target=ev_v2.target,
+    )
+    assert design_calls["n"] == 0, "[U9.5] MatrixFreeSR must never call design_matrix()"
+
+    # JVP fallback error classification: OOM & ordinary user RuntimeError re-raise; missing forward-AD falls back
+    from nqs_torch.gradient._amplitude import RealParameterLayout, parameter_jvp_functional
+
+    lay_j = RealParameterLayout(fam_v)
+    vec_j = torch.ones(lay_j.n_parameters, dtype=torch.float64)
+    x_j = space.index.unrank(torch.arange(2))
+
+    def _raise_oom(_m):
+        raise torch.OutOfMemoryError("injected OOM")
+
+    def _raise_user_err(_m):
+        raise RuntimeError("ordinary user error in model forward")
+
+    with pytest.raises(torch.OutOfMemoryError):
+        parameter_jvp_functional(_raise_oom, lay_j, vec_j)
+    with pytest.raises(RuntimeError, match="ordinary user error"):
+        parameter_jvp_functional(_raise_user_err, lay_j, vec_j)
+
+    ad_calls = {"n": 0}
+
+    def _missing_fwd_ad(mod):
+        ad_calls["n"] += 1
+        if ad_calls["n"] == 1:
+            raise RuntimeError("forward-mode AD is not implemented for custom op")
+        return mod(x_j)
+
+    jv_fallback = parameter_jvp_functional(_missing_fwd_ad, lay_j, vec_j)
+    jv_direct = parameter_jvp_functional(lambda m: m(x_j), lay_j, vec_j)
+    assert ad_calls["n"] == 2
+    torch.testing.assert_close(jv_fallback, jv_direct, atol=1e-12, rtol=1e-12)

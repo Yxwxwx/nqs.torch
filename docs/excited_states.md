@@ -7,7 +7,7 @@
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)**: sequential deflation against immutable, storage-disjoint frozen lower states.
 - **Route B (`NES`)**: Natural Excited States joint subspace optimization minimizing $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$ (or mean-reduced $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$ with matching force and metric scaling).
 
-Both routes share the same method-neutral containers (`StateCollection`, `SharedBackboneStates`), node-safe multi-column operator action (`apply_operator`), sampling measures (`ExactSum`, `GuidedMixture`, `NESMetropolis`), independent subspace Ritz and transition estimation (`estimate_subspace`, `SpinSquaredOperator`, `OneBodyOperator`), natural-gradient solvers (`SR`, `MinSR`, `MatrixFreeSR`), memory planning (`MemoryPolicy`), and atomic HDF5 checkpoints (`save_checkpoint` / `load_checkpoint`).
+Both routes share the same method-neutral containers (`StateCollection`, `SharedBackboneStates`), node-safe multi-column operator action (`apply_operator`), sampling measures (`ExactSum`, `GuidedMixture`, `NESMetropolis`), independent subspace Ritz and transition estimation (`estimate_subspace`, `SpinSquaredOperator`, `OneBodyOperator`), natural-gradient solvers (`SR`, `MinSR`, `MatrixFreeSR`), lifecycle memory planning (`MemoryPolicy`), atomic step transactions (`ExcitedVMC`), and versioned HDF5 checkpoints (`save_checkpoint` / `load_checkpoint`).
 
 ## Supported Wavefunction Families and Capabilities
 
@@ -32,7 +32,7 @@ Cross-state matrix elements and NES actions evaluate $B_{ia} = e^{-s_{ia}} (\hat
 
 - Single-entry zeros $\Phi_{ia} = 0$ remain exact even when $\Phi(X)$ is invertible.
 - Global determinant nodes $\Omega(X) = \det\Phi(X) = 0$ cannot be dropped in discrete Hilbert spaces. The default `NESMetropolis(mode="guided")` targets $u(X) = |\Omega(X)|^2 + \varepsilon \prod_{i=1}^K r(x_i)$ with a full-support guide $r(x)$ (default `H.space.constrained_proposal`), computes $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia} \operatorname{cof}_{ia}(\Phi) B_{ia}$ without jitter or pseudoinverse, and differentiates $\Omega(X)$ via exact polynomial cofactors (`node_safe_det`).
-- Pure determinant Born mode (`mode="born"`) is available only when the non-nodal support condition holds; singular $\Phi$ raises `NumericalValueError` rather than silently altering the objective.
+- Pure determinant Born mode (`mode="born"`) is an explicit fast path valid only when the non-nodal support condition holds; singular $\Phi$ raises a coordinated `NumericalFailure` across all ranks rather than silently altering the objective.
 
 ### Route A: Sequential Overlap Penalty and Freezing
 
@@ -44,34 +44,50 @@ under a frozen common measure $q(x) = u(x)/Z_u$. With $f = \psi/\sqrt{u}$, $f_j 
 
 $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j N} - \frac{p_j f(x)}{N}\right], \qquad g_\mu = 2\operatorname{Re}\langle(\partial_\mu f)^* v\rangle_q.$$
 
-- `state.freeze(index=0)` creates an immutable `FrozenState` with deep-copied, storage-disjoint parameters and buffers (including shared trunks, spin plans, and tensor-network leaves). Training subsequent roots never mutates any frozen lower state.
+- `state.freeze(index=0)` creates an immutable `FrozenState` (`eval()` mode, `requires_grad=False`) with deep-copied, storage-disjoint parameters and buffers (including shared trunks, spin plans, and tensor-network leaves). Plain unfrozen or storage-sharing `nn.Module` references are rejected.
 - `SubspaceProjectorPenalty` is an explicit, basis-invariant alternative using $\Phi_{\mathrm{low}} S_{\mathrm{low}}^{-1} \Phi_{\mathrm{low}}^\dagger$; it validates the Gram rank of the reference set and is never silently swapped with `OverlapPenalty(mode="state_sum")`.
 - `AdaptiveBetaSchedule` is an opt-in, checkpointable window schedule that never mutates $\beta$ on single-batch noise.
 
-### Route B: Natural Excited States (NES)
+### Route B: Natural Excited States (NES) and `sum` vs `mean` Ridge Scaling
 
 - **FullSum (`ExactSum`)** enumerates only the physical basis $\mathcal{D}$ ($\mathcal{D}\times K$ amplitudes, never $\mathcal{D}^K$ tuples), forms $S = \Psi^\dagger \Psi$ and $H_{\mathrm{sub}} = \Psi^\dagger (H\Psi)$, and computes the exact joint subspace tangent $T_\mu = (I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$ with $P_{\mathrm{sub}} v = \Psi\,\mathrm{solve}(S, \Psi^\dagger v)$ (never materializing a $\mathcal{D}\times\mathcal{D}$ projector).
-- **Monte Carlo (`NESMetropolis`)** operates on explicit `[B, K, L]` `TupleBatch` objects. Per-head independent autoregressive sampling $\prod_i |\psi_i(x_i)|^2$ is *not* NES Born sampling and can miss support where $\det\Phi(X) \ne 0$ (for example $\Phi = \begin{pmatrix}0&1\\1&0\end{pmatrix}$). For autoregressive models, `NESMetropolis(mode="ar_mh")` proposes replica rows from the full-support mixture $r_{\mathrm{mix}}(x) = \sum_a \alpha_a p_a(x) + \alpha_g r(x)$ with exact Metropolis–Hastings correction, and `mode="importance"` records explicit proposal densities and ESS diagnostics.
-- `NES(energy_reduction="sum")` (default) and `NES(energy_reduction="mean")` scale objective, force, and joint metric consistently by $1$ or $1/K$.
+- **Monte Carlo (`NESMetropolis`)** operates on explicit `[B, K, L]` `TupleBatch` objects (global sample unit is **tuples** $N$; each tuple evaluates $K$ physical configurations, for $NK$ total physical rows before deduplication). Per-head independent autoregressive sampling $\prod_i |\psi_i(x_i)|^2$ is *not* NES Born sampling and can miss support where $\det\Phi(X) \ne 0$. For autoregressive models, `NESMetropolis(mode="ar_mh")` requires `guide_strength > 0` and proposes replica rows from $r_{\mathrm{mix}}(x) = \sum_a \alpha_a p_a(x) + \alpha_g r(x)$ with exact Metropolis–Hastings correction.
+- **`energy_reduction="sum"` vs `"mean"`**: `mean` scales loss, force $g$, and joint metric $G$ consistently by $1/K$. With an absolute ridge $\lambda I$, obtaining the exact same natural-gradient direction $(G + \lambda I)^{-1} g$ requires scaling the ridge as $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}} / K$; keeping the same absolute $\lambda$ produces a different regularized step.
 
-### Natural-Gradient Solvers (`SR`, `MinSR`, `MatrixFreeSR`)
+### Natural-Gradient Solvers and Memory Lifecycle (`SR`, `MinSR`, `MatrixFreeSR`)
 
-`ExcitedVMC` passes explicit `(force, tangent, target)` payloads to `solve_natural_gradient`, reusing `QGT.from_design(X, parallel=parallel, complex_rows=False)` and `MinSR.solve_target(qgt, y, euclidean=True)` (including P3 row-sharded Gram overlap, block-checked CG, preconditioning, and implicit-dual fallback) with $X^\top X = G$ and $X^\top y = g$. It never reconstructs an implicit single-state energy RHS, so overlap penalties and NES cross-state couplings enter every solver identically.
+`ExcitedVMC` passes explicit `(force, tangent, target)` payloads to `solve_natural_gradient`, reusing `QGT.from_design(X, parallel=parallel, complex_rows=False)` and `MinSR.solve_target(qgt, y, euclidean=True)` with $X^\top X = G$ and $X^\top y = g$:
 
-### Independent Subspace Evaluation, Ritz Roots, and Transitions
+- **Dense `SR`**: materializes local realified $X$ (`[R_local, P]`) and a dense $P \times P$ Gram matrix ($\sim 24 P^2$ bytes plus $X$ construction peak).
+- **`MinSR`**: materializes local $X$ (`[R_local, P]`, where $R_{\mathrm{local}} = B$ for real or $2B$ for complex MC NES scalar determinant derivatives, and $DK$ or $2DK$ for FullSum NES). When `gram_storage="auto"` with a non-Cholesky solver falls back to the implicit-dual path under tight budgets, it avoids storing the $R \times R$ dual Gram matrix, **not** local $X$; `gram_storage="sharded"` shards the dual Gram across ranks to reduce per-card GPU memory while parameters and frozen references remain replicated.
+- **`MatrixFreeSR`**: computes $G v$ purely through `tangent.matvec(v)` (JVP/VJP) and **never calls `tangent.design_matrix()`**.
+- **`MultiState.prepare_memory_plan` / `plan_memory`**: splits rank-local collective-free stage-peak budgeting (resident storage, frozen references, transaction snapshot, objective buffers, design-matrix construction peak, and optimizer state) from cross-rank collective budget reduction, preventing single-rank budget mismatches from deadlocking other ranks. `MemoryPolicy` budgets plannable live backing storage; CUDA allocator reservation is reported separately (`peak_gpu_bytes` vs `peak_gpu_reserved_bytes`).
+
+### Atomic Steps, Retries, and Failure Coordination
+
+- **`atomic_step=True` (default, including when `max_retries=0`)**: every `ExcitedVMC.step()` takes a coordinated transaction snapshot of parameters, buffers, gradients, optimizer state, sampler state, sampler/estimator/CPU/CUDA RNGs, beta schedule, and driver history. Any failure during objective evaluation, natural-gradient solve, `optimizer.step()`, or post-update finite validation rolls back **all ranks** to the committed pre-step state before retrying or raising.
+- **Failure classification**: only `NumericalFailure` (non-finite objective/force/direction/post-update state, singular pure-Born $\Phi$, solver failure) enters bounded retries up to `max_retries` (advancing both `sampler_rng` and `estimator_rng` deterministically per attempt, and restoring original pre-step RNGs if all retries exhaust). `MemoryError`, `torch.OutOfMemoryError`, and ordinary Python/optimizer exceptions roll back immediately without retrying.
+- **Rollback failure & callbacks**: if rollback itself fails, the driver is marked `uncontinuable=True` and refuses further `step()` or `save_checkpoint()` calls (restart from the last valid persisted checkpoint). Callbacks in `run()` execute strictly post-commit so a callback exception never replays a committed step. `atomic_step=False` is an explicit non-transactional opt-in (forbidden with `max_retries > 0` and never auto-enabled on OOM).
+- **Optimizer contract**: `atomic_step=True` requires standard `state_dict()` / `load_state_dict()` support (validated before any update; custom optimizers with unserialized external side effects are out of scope).
+
+### Independent Subspace Evaluation, Statistical Error Bars, and Distributed Blocking
 
 Final energies, gaps, overlaps, residuals, spin diagnostics, and transition matrix elements are evaluated on frozen states via `estimate_subspace(H, states=..., sampling=...)`:
 
 - Computes globally reduced $\widetilde{S}_{ab}$, $\widetilde{H}_{ab}$, and $\widetilde{O}_{ab}$ under one common measure and column balancing so the unknown scale $Z_u$ cancels identically.
-- Solves the generalized Hermitian eigenproblem $W^\dagger \widetilde{H} W V = V \operatorname{diag}(E)$ with $C = W V$ satisfying $C^\dagger \widetilde{S} C = I$, explicitly reporting anti-Hermitian norms, Gram eigenvalues, effective rank, and rank deficiency without clamping negative Gram eigenvalues.
+- Solves the generalized Hermitian eigenproblem $W^\dagger \widetilde{H} W V = V \operatorname{diag}(E)$ with $C = W V$ satisfying $C^\dagger \widetilde{S} C = I$, explicitly reporting anti-Hermitian norms, Gram eigenvalues, effective rank, and rank deficiency without clamping negative Gram eigenvalues or negative MC variance estimates.
 - Retains non-Hermitian NES direct matrix eigenvalues of $\widetilde{S}^{-1}\widetilde{H}$ as complex diagnostics without silent `.real` truncation.
-- Transforms arbitrary transition observables via $O^{\mathrm{Ritz}} = C^\dagger \widetilde{O} C$ (with built-in `SpinSquaredOperator` and `OneBodyOperator` helpers) and provides `subspace_principal_angles` for degenerate clusters.
+- **Strict jackknife error-bar contract**:
+  - Leave-one-block-out jackknife uses composable global block sufficient statistics $S_b, H_b$ ($O(n_{\mathrm{blocks}} K^2)$ communication, supporting multi-rank and empty/uneven ranks identically to single-rank evaluation).
+  - Every replica must preserve the reported target rank; if **any** replica drops rank or fails, `energy_errors` and `gap_errors` return `None` with explicit `sampling_diagnostics["statistical_status"]` (`"rank_unstable"` / `"invalid_blocks"` / `"insufficient_samples"` / `"unavailable_metadata"` / `"disabled"`) along with `requested_rank`, `full_rank`, `min_replica_rank`, `n_blocks_used`, `invalid_blocks`, and `invalid_reasons`. Failed replicas are never silently dropped or truncated to `min_len`.
+  - Equal-length chains use chain-group blocking; a single chain requires contiguous `time_ids`; coalesced batches (`counts is not None`) or unequal chains report `energy_errors=None` rather than fabricating correlated SEs.
+  - Reports `quadrature_weight_ess`, per-state `state_importance_ess`, and chain-based `mcmc_tau_int` (positive-sequence lag on the local trace proxy) separately instead of conflating sample count with ESS.
 
 ## Spin-Adapted Multi-Orbital-Set Models (`n_orbital_sets`)
 
-`SpinAdaptedNNBF` accepts `n_orbital_sets=D` (default `1`, matching prior behavior and checkpoints). All $D$ spatial orbital sets share the fixed spin expansion (`R_spin` terms) and sum over $(d, r)$ with log-stabilized signs, complex phases, cancellations, and exact determinant polynomial derivatives at nodes. The spatial orbital-set count $D_{\mathrm{orb}}$, spin-expansion rank $R_{\mathrm{spin}}$, and NES root count $K$ are independent parameters.
+`SpinAdaptedNNBF` accepts `n_orbital_sets=D` (default `1`, preserving API, parameter/checkpoint layout, and forward behavior; commit `197a218` fixed pre-existing 2×2 cofactor transpose and negative-exponent `ldexp` backward bugs). All $D$ spatial orbital sets share the fixed spin expansion (`R_spin` terms) and sum over $(d, r)$ with log-stabilized signs, complex phases, cancellations, and exact determinant polynomial derivatives at nodes. $D_{\mathrm{orb}}$, $R_{\mathrm{spin}}$, and $K$ are independent parameters.
 
-Fixed $M_S$ does not imply pure total spin $S$: ordinary `Transformer` or spin-dependent neural correlators mix spin sectors, while exact Fourier `SpinAdaptedNNBF` constructs exact $S^2$ eigenstates ($r_S = \|(\hat{S}^2 - S(S+1))\psi\|/\|\psi\| \approx 0$). Projected-CP spin expansions are controlled approximations whose `spin_loss` is reported separately from measured wavefunction $\langle S^2\rangle$ and $\operatorname{Var}(S^2)$.
+Fixed $M_S$ does not imply pure total spin $S$: ordinary `Transformer` or spin-dependent neural correlators mix spin sectors, while exact Fourier `SpinAdaptedNNBF` constructs exact $S^2$ eigenstates ($r_S = \|(\hat{S}^2 - S(S+1))\psi\|/\|\psi\| \approx 0$).
 
 ## Quick Start
 
@@ -88,8 +104,9 @@ python examples/molecular_excited_states.py --two-s 0 --n-roots 2
 python examples/molecular_excited_states.py --two-s 2 --n-roots 2
 ```
 
-## Checkpoints, Memory Budgets, and Reproducibility Scope
+## Checkpoints, Hardware Qualification, and Benchmark Scope
 
-- `save_checkpoint` / `load_checkpoint` write atomic, versioned HDF5 payloads (`nqs-torch-excited` v1) containing model weights, parameter-sharing metadata, frozen reference fingerprints, optimizer state, solver/sampling settings, `AdaptiveBetaSchedule` state, `MeasureSamplerState` / `TupleSamplerState`, and per-rank CPU/CUDA/sampler/estimator RNG streams.
-- `MultiState(..., memory=MemoryPolicy(budget_bytes=...))` accounts for deduplicated backing storage across all candidate states, frozen references, optimizer state, TN fixed plans, and simultaneous `[B, K, K]` determinant/action buffers, shrinking chunks or raising `MemoryError` before allocation.
-- For large electronic benchmarks referencing arXiv:2611.22735v1 (O₂ 6-31G 16e/18o and Fe₂S₂ 30e/20o), public arXiv v1 omits its Supplementary Information (exact O₂ geometry, orbital ordering, training hyperparameters, and exact multi-root FCI/DMRG tables). Accordingly, `nqs.torch` distinguishes `unit_oracle`, `same_hamiltonian`, `adapted_protocol`, `short_prefix`, and `paper_protocol_pending` in benchmark manifests rather than guessing missing paper parameters.
+- `save_checkpoint` / `load_checkpoint` write atomic, versioned HDF5 payloads (`nqs-torch-excited` v1) containing model weights, parameter-sharing metadata, frozen reference fingerprints, optimizer state, solver/sampling/guide settings, transaction mode (`atomic_step`, `max_retries`), `AdaptiveBetaSchedule` state, `MeasureSamplerState` / `TupleSamplerState`, and per-rank CPU/CUDA/sampler/estimator RNG streams.
+- **Verified hardware**: CPU (local Slurm) and 1–2× owned NVIDIA RTX 4090 D (`float64`/`complex128`, CUDA 12.6, PyTorch 2.12.1+cu126). Portable SM70 (Volta V100) code paths are preserved, but Volta hardware qualification has not been executed in this release cycle.
+- **Training vs evaluation provenance**: from-scratch MC training initializes weights independently without loading FullSum-trained checkpoints; any FullSum-pretrained frozen snapshot or warm-start experiment is labeled separately (`fullsum_pretrain_frozen_snapshot`).
+- **Benchmark tags**: `unit_oracle` (exact small-space verification), `same_hamiltonian` (matched electronic Hamiltonian), `adapted_protocol` (reproducible local geometry/orbitals/hyperparameters where paper SI is missing), `short_prefix` (bounded qualification prefix), and `paper_protocol_pending` (missing arXiv:2611.22735v1 SI items are never guessed or labeled `paper_reproduction`).
