@@ -509,11 +509,14 @@ class GuidedMixture:
 
         if n_samples == 0:
             if effective_mode == "metropolis" and parallel.group is not None:
-                # Participate in all_reduce(max) collectives with -inf sentinels so empty ranks never deadlock
-                neg_inf_comp = torch.full((m,), -torch.inf, dtype=torch.float64, device=device)
+                # Participate in coordinated local-peak + all_reduce(max) schedule with -inf sentinels
+                def _empty_gm_peaks():
+                    return torch.full((m,), -torch.inf, dtype=torch.float64, device=device)
+
+                neg_inf_comp = before_collective(_empty_gm_peaks)
                 parallel.max_(neg_inf_comp)
-                neg_inf_r = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-                parallel.max_(neg_inf_r)
+                if self.guide_strength == 0.0:
+                    before_collective(lambda: None)
             empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
             empty_lm = torch.empty(0, dtype=torch.float64, device=device)
             self.diagnostics = {
@@ -603,26 +606,35 @@ class GuidedMixture:
             )
 
         # General Metropolis-Hastings on common unnormalized measure u(x)
+        # Freeze per-component log-scales s_a using current chain states (globally balanced).
+        # The guide r(x) is already normalized (sum_x r(x) = 1), so using eps * r(x) directly
+        # keeps the total guide mass bounded by pi_g <= eps / (sum_a w_a + eps) (<= eps / (1 + eps)
+        # for default unit or normalized weights sum_a w_a >= 1) regardless of Hilbert dimension D.
         n_chains = self.n_chains
-        if state is None or state.configurations.shape != (n_chains, len(space.dims)):
-            x, _ = guide.sample(n_chains, generator=generator)
-            burn_in = self.n_discard
-        else:
-            x = state.configurations.to(device=device, dtype=torch.int64).clone()
-            burn_in = 0
 
-        # Freeze per-component log-scales s_a and guide anchor using current chain states (globally balanced)
-        probe_log_abs = _eval_log_abs_components(components, x, chunk_size)
-        probe_log_r = guide.log_probability(x).to(torch.float64)
-        local_comp_peak = probe_log_abs.amax(dim=0)
-        global_comp_peak = parallel.max_(local_comp_peak.clone())
+        def _local_gm_peaks():
+            if state is None or state.configurations.shape != (n_chains, len(space.dims)):
+                x_loc, _ = guide.sample(n_chains, generator=generator)
+                burn_loc = self.n_discard
+            else:
+                x_loc = state.configurations.to(device=device, dtype=torch.int64).clone()
+                burn_loc = 0
+            probe_log_abs = _eval_log_abs_components(components, x_loc, chunk_size)
+            if bool(torch.isnan(probe_log_abs).any()) or bool(torch.isposinf(probe_log_abs).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) log-amplitude encountered in GuidedMixture peak probe"
+                )
+            probe_log_r = guide.log_probability(x_loc).to(torch.float64)
+            if bool(torch.isnan(probe_log_r).any()) or bool(torch.isposinf(probe_log_r).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) guide log-probability encountered in GuidedMixture"
+                )
+            return x_loc, burn_loc, probe_log_abs.amax(dim=0).clone(), probe_log_r
+
+        x, burn_in, local_comp_peak, probe_log_r = before_collective(_local_gm_peaks)
+        global_comp_peak = parallel.max_(local_comp_peak)
         comp_scales = torch.where(
             global_comp_peak.isfinite(), global_comp_peak, torch.zeros_like(global_comp_peak)
-        )
-        local_r_peak = probe_log_r.max()
-        global_r_peak = parallel.max_(local_r_peak.clone())
-        r_anchor = (
-            global_r_peak if torch.isfinite(global_r_peak) else torch.zeros_like(global_r_peak)
         )
 
         eps = self.guide_strength
@@ -639,8 +651,7 @@ class GuidedMixture:
                     if known_log_r is None
                     else known_log_r
                 )
-                # Anchor guide at r_anchor so guide_strength is on O(1) scale relative to balanced |psi_a|^2
-                g_term = (log_eps + lr - r_anchor)[:, None]
+                g_term = (log_eps + lr)[:, None]
                 all_terms = torch.cat((terms, g_term), dim=1)
             else:
                 all_terms = terms
@@ -736,7 +747,7 @@ class GuidedMixture:
             "acceptance_rate": new_state.acceptance_rate,
             "guide_identity": gid,
             "guide_strength": eps,
-            "guide_anchor_log_r": float(r_anchor.item()),
+            "guide_anchor_mode": "normalized_guide",
             "component_log_scales": comp_scales.tolist(),
         }
         return (
@@ -826,14 +837,19 @@ class NESMetropolis:
 
         if n_tuples == 0:
             if parallel.group is not None:
-                # Participate in global scale/anchor collectives with -inf sentinels so empty ranks never deadlock
-                neg_inf_col = torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
+                # Participate in coordinated local-peak + global scale/anchor collectives with -inf sentinels
+                def _empty_nes_col_peak():
+                    return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
+
+                neg_inf_col = before_collective(_empty_nes_col_peak)
                 parallel.max_(neg_inf_col)
                 if self.mode in ("guided", "born", "ar_mh"):
-                    neg_inf_det = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+
+                    def _empty_nes_anchors():
+                        return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+
+                    neg_inf_det = before_collective(_empty_nes_anchors)
                     parallel.max_(neg_inf_det)
-                    neg_inf_r = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-                    parallel.max_(neg_inf_r)
             empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
             empty_lm = torch.empty(0, dtype=torch.float64, device=device)
             self.diagnostics = {
@@ -919,14 +935,29 @@ class NESMetropolis:
                 return torch.logsumexp(torch.stack(terms, dim=1), dim=1)
             return guide.log_probability(rows).to(torch.float64)
 
+        def _chunked_family_peak(flat_x: torch.Tensor, label: str) -> torch.Tensor:
+            step = chunk_size if chunk_size is not None else max(1, len(flat_x))
+            peaks = []
+            for start in range(0, len(flat_x), step):
+                logs = family(flat_x[start : start + step]).real.to(torch.float64)
+                if bool(torch.isnan(logs).any()) or bool(torch.isposinf(logs).any()):
+                    raise NumericalValueError(
+                        f"nonfinite (NaN or +inf) log-amplitude encountered in {label}"
+                    )
+                peaks.append(logs.amax(dim=0))
+            return torch.stack(peaks, dim=0).amax(dim=0).clone()
+
         if self.mode == "importance":
-            flat_rows, flat_log_q = sample_row_proposal(n_tuples * k)
+            # Balance per-column log scales globally so |det Phi|^2 / q(X) ESS never overflows/underflows
+            def _local_imp_col_peak():
+                flat_rows_loc, flat_log_q_loc = sample_row_proposal(n_tuples * k)
+                peak = _chunked_family_peak(flat_rows_loc, "NESMetropolis(importance)")
+                return flat_rows_loc, flat_log_q_loc, peak
+
+            flat_rows, flat_log_q, local_col_peak = before_collective(_local_imp_col_peak)
             x_tup = flat_rows.reshape(n_tuples, k, n_sites)
             log_q_tup = flat_log_q.reshape(n_tuples, k).sum(dim=1)
-            # Balance per-column log scales globally so |det Phi|^2 / q(X) ESS never overflows/underflows
-            imp_logs = family(flat_rows).real.to(torch.float64)
-            local_col_peak = imp_logs.amax(dim=0)
-            global_col_peak = parallel.max_(local_col_peak.clone())
+            global_col_peak = parallel.max_(local_col_peak)
             col_scales = torch.where(
                 global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
             )
@@ -965,66 +996,71 @@ class NESMetropolis:
 
         # MCMC modes: 'guided', 'born', 'ar_mh'
         n_chains = self.n_chains
-        if state is None or state.configurations.shape != (n_chains, k, n_sites):
-            init_rows, _ = sample_row_proposal(n_chains * k)
-            x = init_rows.reshape(n_chains, k, n_sites)
-            burn_in = self.n_discard
-        else:
-            x = state.configurations.to(device=device, dtype=torch.int64).clone()
-            burn_in = 0
 
         # Freeze per-column log scales and determinant anchor across ranks
-        flat_init = x.reshape(n_chains * k, n_sites)
-        init_logs = family(flat_init).real.to(torch.float64)
-        local_col_peak = init_logs.amax(dim=0)
-        global_col_peak = parallel.max_(local_col_peak.clone())
+        def _local_nes_col_peak():
+            if state is None or state.configurations.shape != (n_chains, k, n_sites):
+                init_rows, _ = sample_row_proposal(n_chains * k)
+                x_loc = init_rows.reshape(n_chains, k, n_sites)
+                burn_loc = self.n_discard
+            else:
+                x_loc = state.configurations.to(device=device, dtype=torch.int64).clone()
+                burn_loc = 0
+            flat_init = x_loc.reshape(n_chains * k, n_sites)
+            peak = _chunked_family_peak(flat_init, "NESMetropolis peak probe")
+            return x_loc, burn_loc, peak
+
+        x, burn_in, local_col_peak = before_collective(_local_nes_col_peak)
+        global_col_peak = parallel.max_(local_col_peak)
         col_scales = torch.where(
             global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
         )
         col_scale_sum = col_scales.sum()
 
-        # In pure 'born' mode, ensure initial tuples have nonzero determinant
-        init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
-        if self.mode == "born":
-            for _ in range(64):
-                dead = ~torch.isfinite(init_det_log)
-                if not bool(dead.any()):
-                    break
-                fresh_rows, _ = sample_row_proposal(n_chains * k)
-                fresh = fresh_rows.reshape(n_chains, k, n_sites)
-                x = torch.where(dead[:, None, None], fresh, x)
-                init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
-
-            def _check_finite_init_born():
+        # In pure 'born' mode, ensure initial tuples have nonzero determinant, then compute anchors
+        def _local_nes_anchors():
+            x_cur = x
+            init_det_log = _eval_det_log_abs(family, x_cur, col_scales, chunk_size)
+            if self.mode == "born":
+                for _ in range(64):
+                    dead = ~torch.isfinite(init_det_log)
+                    if not bool(dead.any()):
+                        break
+                    fresh_rows, _ = sample_row_proposal(n_chains * k)
+                    fresh = fresh_rows.reshape(n_chains, k, n_sites)
+                    x_cur = torch.where(dead[:, None, None], fresh, x_cur)
+                    init_det_log = _eval_det_log_abs(family, x_cur, col_scales, chunk_size)
                 if not bool(torch.isfinite(init_det_log).all()):
                     raise NumericalValueError(
                         "NESMetropolis(mode='born') could not initialize chains with nonzero determinant"
                     )
+            if bool(torch.isnan(init_det_log).any()) or bool(torch.isposinf(init_det_log).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) log|det Phi| encountered in NESMetropolis anchor probe"
+                )
+            finite_det = torch.where(
+                torch.isfinite(init_det_log),
+                init_det_log,
+                torch.full_like(init_det_log, -torch.inf),
+            )
+            init_log_r = (
+                guide.log_probability(x_cur.reshape(n_chains * k, n_sites))
+                .to(torch.float64)
+                .reshape(n_chains, k)
+                .sum(dim=1)
+            )
+            if bool(torch.isnan(init_log_r).any()) or bool(torch.isposinf(init_log_r).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) guide log-probability encountered in NESMetropolis"
+                )
+            return x_cur, finite_det.max().clone()
 
-            before_collective(_check_finite_init_born)
-
-        # Anchor log|det| and guide log r(X) so guide_strength has a well-defined O(1) scale
-        finite_det = torch.where(
-            torch.isfinite(init_det_log), init_det_log, torch.full_like(init_det_log, -torch.inf)
-        )
-        local_det_peak = finite_det.max()
-        global_det_peak = parallel.max_(local_det_peak.clone())
+        x, local_det_peak = before_collective(_local_nes_anchors)
+        global_det_peak = parallel.max_(local_det_peak)
         det_anchor = (
             global_det_peak
             if torch.isfinite(global_det_peak)
             else torch.zeros_like(global_det_peak)
-        )
-
-        init_log_r = (
-            guide.log_probability(x.reshape(n_chains * k, n_sites))
-            .to(torch.float64)
-            .reshape(n_chains, k)
-            .sum(dim=1)
-        )
-        local_r_peak = init_log_r.max()
-        global_r_peak = parallel.max_(local_r_peak.clone())
-        r_anchor = (
-            global_r_peak if torch.isfinite(global_r_peak) else torch.zeros_like(global_r_peak)
         )
 
         eps = self.guide_strength if self.mode != "born" else 0.0
@@ -1035,7 +1071,10 @@ class NESMetropolis:
             log_det_sq = 2.0 * (dlog + col_scale_sum)
             if eps <= 0.0:
                 return log_det_sq
-            log_guide_term = log_eps + 2.0 * (det_anchor + col_scale_sum) + (lr_sum - r_anchor)
+            # r(X) = prod_i r(x_i) is already normalized (sum_X r(X) = 1), and Z_Omega >= K! |det_anchor|^2,
+            # so using eps * |det_anchor|^2 * r(X) directly guarantees guide mass pi_g <= eps / (K! + eps)
+            # without exploding by D^K on carried/peaked chains while preserving strict full support everywhere.
+            log_guide_term = log_eps + 2.0 * (det_anchor + col_scale_sum) + lr_sum
             return torch.logaddexp(log_det_sq, log_guide_term)
 
         # Maintain live Phi [n_chains, K, K] and per-replica guide log r [n_chains, K] so each
@@ -1150,7 +1189,9 @@ class NESMetropolis:
             "acceptance_rate": new_state.acceptance_rate,
             "guide_identity": gid,
             "guide_strength": eps,
+            "guide_anchor_mode": "normalized_guide",
             "det_anchor": float(det_anchor.item()),
+            "col_scales": col_scales.detach().cpu().tolist(),
             "col_scale_sum": float(col_scale_sum.item()),
         }
         return (

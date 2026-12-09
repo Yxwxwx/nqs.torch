@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.distributed as dist
 
+from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import apply_operator, apply_operator_pair
@@ -314,15 +315,22 @@ def _column_log_scales(
     """Compute a global detached per-column peak log scale [K] for numerical balancing."""
     k = int(getattr(family, "n_states", 1))
     device = x.device
-    if len(x) == 0:
-        local_peak = torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
-    else:
+
+    def _local_col_peak() -> torch.Tensor:
+        if len(x) == 0:
+            return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
         peaks = []
         for batch in x.split(chunk_size):
             logs = family(batch).real.to(torch.float64)
+            if bool(torch.isnan(logs).any()) or bool(torch.isposinf(logs).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) log-amplitude encountered during column scaling"
+                )
             peaks.append(logs.amax(dim=0))
-        local_peak = torch.stack(peaks, dim=0).amax(dim=0)
-    global_peak = parallel.max_(local_peak.clone())
+        return torch.stack(peaks, dim=0).amax(dim=0).clone()
+
+    local_peak = before_collective(_local_col_peak)
+    global_peak = parallel.max_(local_peak)
     return torch.where(global_peak.isfinite(), global_peak, torch.zeros_like(global_peak))
 
 
@@ -344,25 +352,59 @@ class _JackknifeStats:
     degenerate_clusters: tuple[tuple[int, ...], ...] = ()
 
 
+DEFAULT_DEGENERACY_GAP_TOL: float = 1e-5
+
+
 def _find_degenerate_clusters(
-    energies: torch.Tensor, rel_tol: float = 1e-5
+    energies: torch.Tensor,
+    gap_tol: float = DEFAULT_DEGENERACY_GAP_TOL,
 ) -> tuple[tuple[int, ...], ...]:
-    """Identify contiguous near-degenerate root clusters in the sorted Ritz spectrum."""
+    """Identify contiguous near-degenerate root clusters using a shift-invariant gap threshold.
+
+    Parameters
+    ----------
+    energies
+        Sorted 1-D Ritz energies in the Hamiltonian's energy units (e.g., Hartree).
+    gap_tol
+        Nonnegative absolute energy-gap threshold in the same energy units as ``energies``
+        (default ``1e-5``, i.e. 0.01 mEh when energies are in Hartree). Adjacent sorted roots
+        with ``|E_{i} - E_{i-1}| <= gap_tol`` are grouped into one physical near-degenerate
+        cluster. Because only energy differences are compared, the clustering is invariant to
+        constant energy shifts such as adding or removing core energy ``ecore``.
+    """
+    if gap_tol < 0.0 or not (gap_tol == gap_tol):
+        raise ValueError("gap_tol must be finite and nonnegative")
     n = len(energies)
     if n == 0:
         return ()
-    vals = energies.detach().cpu().tolist()
+    vals = energies.detach().to(dtype=torch.float64).cpu().tolist()
     clusters: list[tuple[int, ...]] = []
     cur = [0]
     for idx in range(1, n):
-        scale = max(1.0, abs(vals[idx - 1]), abs(vals[idx]))
-        if abs(vals[idx] - vals[idx - 1]) <= rel_tol * scale:
+        if abs(vals[idx] - vals[idx - 1]) <= gap_tol:
             cur.append(idx)
         else:
             clusters.append(tuple(cur))
             cur = [idx]
     clusters.append(tuple(cur))
     return tuple(clusters)
+
+
+def _find_mc_unresolved_adjacent_pairs(
+    energies: torch.Tensor,
+    energy_errors: torch.Tensor | None,
+    z_value: float = 1.96,
+) -> list[list[int]]:
+    """Adjacent sorted root pairs whose nominal MC intervals overlap (distinct from physical degeneracy)."""
+    if energy_errors is None or len(energies) < 2 or len(energy_errors) != len(energies):
+        return []
+    vals = energies.detach().to(dtype=torch.float64).cpu().tolist()
+    errs = energy_errors.detach().to(dtype=torch.float64).cpu().tolist()
+    pairs: list[list[int]] = []
+    for idx in range(1, len(vals)):
+        if abs(vals[idx] - vals[idx - 1]) <= z_value * (errs[idx - 1] + errs[idx]):
+            pairs.append([idx - 1, idx])
+    return pairs
 
 
 def _all_gather_small(obj: Any, parallel: SampleParallel) -> list[Any]:
@@ -396,6 +438,7 @@ def _jackknife_ritz(
     requested_rank: int | None = None,
     target_rank: int | None = None,
     main_energies: torch.Tensor | None = None,
+    degeneracy_gap_tol: float = DEFAULT_DEGENERACY_GAP_TOL,
 ) -> _JackknifeStats:
     """Rank-preserving, distributed-composable block jackknife over Ritz energies and gaps.
 
@@ -407,7 +450,11 @@ def _jackknife_ritz(
     k = f.shape[1]
     req_rank = k if requested_rank is None else int(requested_rank)
     tgt_rank = req_rank if target_rank is None else int(target_rank)
-    clusters = _find_degenerate_clusters(main_energies) if main_energies is not None else ()
+    clusters = (
+        _find_degenerate_clusters(main_energies, gap_tol=degeneracy_gap_tol)
+        if main_energies is not None
+        else ()
+    )
 
     def _invalid(
         status: str,
@@ -721,6 +768,7 @@ def estimate_subspace(
     rank_tol: float = 1e-10,
     require_full_rank: bool = False,
     n_jackknife_blocks: int = 16,
+    degeneracy_gap_tol: float = DEFAULT_DEGENERACY_GAP_TOL,
     execution: str = "auto",
 ) -> SubspaceEstimate:
     """Independently estimate physical S/H/O matrices and Ritz eigenstates on frozen states.
@@ -945,7 +993,13 @@ def estimate_subspace(
             "invalid_blocks": 0,
             "invalid_reasons": [],
             "blocking_scheme": "exact_sum",
-            "degenerate_clusters": [list(c) for c in _find_degenerate_clusters(ritz.energies)],
+            "degenerate_clusters": [
+                list(c)
+                for c in _find_degenerate_clusters(ritz.energies, gap_tol=degeneracy_gap_tol)
+            ],
+            "degeneracy_gap_tol": float(degeneracy_gap_tol),
+            "degeneracy_clustering_basis": "point_estimate_absolute_gap",
+            "mc_unresolved_adjacent_pairs": [],
             "skipped_jackknife_blocks": 0,
         }
     else:
@@ -962,6 +1016,7 @@ def estimate_subspace(
             requested_rank=k,
             target_rank=int(ritz.effective_rank),
             main_energies=ritz.energies,
+            degeneracy_gap_tol=degeneracy_gap_tol,
         )
         energy_se = jk.energy_errors
         gap_se = jk.gap_errors
@@ -976,6 +1031,11 @@ def estimate_subspace(
             "invalid_reasons": list(jk.invalid_reasons),
             "blocking_scheme": jk.blocking_scheme,
             "degenerate_clusters": [list(c) for c in jk.degenerate_clusters],
+            "degeneracy_gap_tol": float(degeneracy_gap_tol),
+            "degeneracy_clustering_basis": "point_estimate_absolute_gap",
+            "mc_unresolved_adjacent_pairs": _find_mc_unresolved_adjacent_pairs(
+                ritz.energies, energy_se
+            ),
             "skipped_jackknife_blocks": jk.invalid_blocks,
         }
 

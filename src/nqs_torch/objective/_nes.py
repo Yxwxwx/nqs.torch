@@ -52,14 +52,22 @@ def _global_col_peaks(
 ) -> torch.Tensor:
     k = int(getattr(family, "n_states", 1))
     device = x.device
-    if len(x) == 0:
-        local = torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
-    else:
+
+    def _local_col_peaks() -> torch.Tensor:
+        if len(x) == 0:
+            return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
         peaks = []
         for batch in x.split(chunk_size):
-            peaks.append(family(batch).real.to(torch.float64).amax(dim=0))
-        local = torch.stack(peaks, dim=0).amax(dim=0)
-    global_p = parallel.max_(local.clone())
+            lr = family(batch).real.to(torch.float64)
+            if bool(torch.isnan(lr).any()) or bool(torch.isposinf(lr).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) log-amplitude encountered during column peak scaling"
+                )
+            peaks.append(lr.amax(dim=0))
+        return torch.stack(peaks, dim=0).amax(dim=0).clone()
+
+    local = before_collective(_local_col_peaks)
+    global_p = parallel.max_(local)
     return torch.where(global_p.isfinite(), global_p, torch.zeros_like(global_p))
 
 

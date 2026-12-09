@@ -5,6 +5,8 @@ from __future__ import annotations
 import itertools
 import os
 from pathlib import Path
+from time import perf_counter
+from typing import Any
 
 import numpy as np
 import pytest
@@ -679,6 +681,39 @@ def test_sampling_measures():
     assert tb_coal.counts is not None and int(tb_coal.counts.sum().item()) == 8
     assert abs(float(tb_coal.normalized_weights().sum().item()) - 1.0) < 1e-14
 
+    # Subcase U3.4 (C4/C6): Dimension-free normalized guide mass bound on carried/peaked chains
+    # Ensures b*Z_r / (Z_Omega + b*Z_r) <= eps / (K! + eps) regardless of Hilbert dimension D^K.
+    fam_g = StateCollection(
+        [
+            NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+            NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+        ]
+    )
+    eps_g = 0.05
+    smp_g = NESMetropolis(
+        guide=guide, guide_strength=eps_g, mode="guided", n_chains=16, n_discard=8
+    )
+    gen_g = torch.Generator().manual_seed(304)
+    _, st_g1 = smp_g.sample_tuples(space, fam_g, n_tuples=64, generator=gen_g)
+    tb_g2, _ = smp_g.sample_tuples(space, fam_g, n_tuples=64, generator=gen_g, state=st_g1)
+    assert smp_g.diagnostics["guide_anchor_mode"] == "normalized_guide"
+    assert torch.isfinite(tb_g2.log_measure).all()
+    x_all_g = space.index.unrank(torch.arange(space.index.dimension))
+    with torch.no_grad():
+        col_sc = torch.tensor(smp_g.diagnostics["col_scales"], dtype=torch.float64)
+        psi_sc = fam_g.amplitude(x_all_g, log_scale=col_sc)
+        S_sc = psi_sc.mH @ psi_sc
+        _, logdet_s = torch.linalg.slogdet(0.5 * (S_sc + S_sc.mH))
+        log_z_omega = float(np.log(2.0) + 2.0 * col_sc.sum().item() + logdet_s.real.item())
+        det_anc = float(smp_g.diagnostics["det_anchor"])
+        log_sum_r = float(torch.logsumexp(guide.log_probability(x_all_g).to(torch.float64), 0))
+        log_bz_r = float(np.log(eps_g) + 2.0 * (det_anc + col_sc.sum().item()) + 2.0 * log_sum_r)
+        pi_g = float(np.exp(log_bz_r - np.logaddexp(log_z_omega, log_bz_r)))
+    assert pi_g <= eps_g / (2.0 + eps_g) + 1e-12, (
+        f"[U3.4] NESMetropolis normalized guide mass violated bound: pi_g={pi_g}"
+    )
+    assert est_mc.sampling_diagnostics.get("guide_anchor_mode") == "normalized_guide"
+
 
 # ---------------------------------------------------------------------------
 # U4: All three ansatz families + ordinary nn.Module + shared-head on same electronic H
@@ -1203,6 +1238,128 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         except NumericalFailure:
             nan_action_caught = True
 
+        # C1.1 regression: single-rank one-shot exception during peak forward (Route A _global_peak_log_abs
+        # and Route B _global_col_peaks), full rollback, subsequent step succeeds, and NaN/+inf peak raises
+        # NumericalFailure instead of silently mapping to zero.
+        c1_peak_results: dict[str, Any] = {}
+        for route_tag in ("overlap_peak", "nes_peak"):
+            torch.manual_seed(625 if route_tag == "overlap_peak" else 626)
+            if route_tag == "overlap_peak":
+                mod_pk = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+                obj_pk: Any = OverlapPenalty()
+            else:
+                mod_pk = StateCollection(
+                    [
+                        NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+                        NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+                    ]
+                )
+                obj_pk = NES()
+            params_before = [p.detach().clone() for p in mod_pk.parameters()]
+            grads_before = [torch.full_like(p, 0.25) for p in mod_pk.parameters()]
+            for p, g0 in zip(mod_pk.parameters(), grads_before, strict=True):
+                p.grad = g0.clone()
+            opt_pk = torch.optim.Adam(mod_pk.parameters(), lr=1e-2)
+            st_pk = MultiState(space, model=mod_pk, sampling=ExactSum(), parallel=parallel)
+            smp_rng_before = st_pk.sampler_rng.get_state().clone()
+            est_rng_before = st_pk.estimator_rng.get_state().clone()
+            drv_pk = ExcitedVMC(H, state=st_pk, objective=obj_pk, optimizer=opt_pk, max_retries=0)
+            fault_arm = {"armed": rank == 0}
+            orig_fwd_pk = mod_pk.forward
+
+            def _one_shot_peak_fault(x_in, _orig=orig_fwd_pk, _arm=fault_arm):
+                if _arm["armed"]:
+                    _arm["armed"] = False
+                    raise RuntimeError("injected rank-0 peak forward failure")
+                return _orig(x_in)
+
+            mod_pk.forward = _one_shot_peak_fault  # type: ignore[method-assign]
+            exc_name = None
+            try:
+                drv_pk.step(diagnostics=False)
+            except Exception as err:
+                exc_name = type(err).__name__
+
+            param_drift = max(
+                float((p.detach() - p0).abs().max().item())
+                for p, p0 in zip(mod_pk.parameters(), params_before, strict=True)
+            )
+            grad_drift = max(
+                float((p.grad.detach() - g0).abs().max().item()) if p.grad is not None else 999.0
+                for p, g0 in zip(mod_pk.parameters(), grads_before, strict=True)
+            )
+            rng_restored = bool(
+                torch.equal(st_pk.sampler_rng.get_state(), smp_rng_before)
+                and torch.equal(st_pk.estimator_rng.get_state(), est_rng_before)
+            )
+            iter_after_fail = drv_pk.iteration
+            opt_empty_after_fail = len(opt_pk.state) == 0
+
+            # One-shot fault is now disarmed: driver must continue cleanly and match fault-free reference
+            mod_pk.forward = orig_fwd_pk  # type: ignore[method-assign]
+            rec_ok = drv_pk.step(diagnostics=False)
+            c1_peak_results[route_tag] = {
+                "exc": exc_name,
+                "param_drift": param_drift,
+                "grad_drift": grad_drift,
+                "rng_restored": rng_restored,
+                "iter_after_fail": iter_after_fail,
+                "opt_empty_after_fail": opt_empty_after_fail,
+                "continued_ok": bool(np.isfinite(rec_ok.loss) and drv_pk.iteration == 1),
+                "continued_loss": float(rec_ok.loss),
+            }
+
+        # Single-rank +inf in peak forward must raise NumericalFailure (not silently map to 0 scale)
+        torch.manual_seed(627)
+        mod_inf = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+        if rank == 0:
+            orig_inf_fwd = mod_inf.forward
+
+            def _posinf_peak(x_in, _orig=orig_inf_fwd):
+                out = _orig(x_in).clone()
+                if len(out) > 0:
+                    out[0] = float("inf")
+                return out
+
+            mod_inf.forward = _posinf_peak  # type: ignore[method-assign]
+        st_inf = MultiState(space, model=mod_inf, sampling=ExactSum(), parallel=parallel)
+        drv_inf = ExcitedVMC(
+            H,
+            state=st_inf,
+            objective=OverlapPenalty(),
+            optimizer=torch.optim.SGD(mod_inf.parameters(), lr=1e-2),
+        )
+        posinf_peak_caught = False
+        try:
+            drv_inf.step(diagnostics=False)
+        except NumericalFailure:
+            posinf_peak_caught = True
+
+        # Fault-free single-rank reference for continued_loss consistency check (rank 0)
+        c1_ref_losses: dict[str, float] = {}
+        if rank == 0:
+            for route_tag in ("overlap_peak", "nes_peak"):
+                torch.manual_seed(625 if route_tag == "overlap_peak" else 626)
+                if route_tag == "overlap_peak":
+                    m_ref = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
+                    o_ref: Any = OverlapPenalty()
+                else:
+                    m_ref = StateCollection(
+                        [
+                            NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+                            NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64),
+                        ]
+                    )
+                    o_ref = NES()
+                s_ref = MultiState(space, model=m_ref, sampling=ExactSum())
+                d_ref = ExcitedVMC(
+                    H,
+                    state=s_ref,
+                    objective=o_ref,
+                    optimizer=torch.optim.Adam(m_ref.parameters(), lr=1e-2),
+                )
+                c1_ref_losses[route_tag] = float(d_ref.step(diagnostics=False).loss)
+
         # R3 regression: distributed block jackknife matches 1-rank identically across uneven/empty ranks
         # Use 12 global samples across 4 chains (3 each) split (7, 5, 0) -> rank 2 empty, chain 2 sharded across rank 0 & 1!
         g_x = x_all[torch.arange(12) % len(x_all)]
@@ -1252,6 +1409,9 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "des_exc": des_exc,
                     "nan_action_caught": nan_action_caught,
                     "r2_rollbacks": r2_rollbacks,
+                    "c1_peak_results": c1_peak_results,
+                    "c1_ref_losses": c1_ref_losses,
+                    "posinf_peak_caught": posinf_peak_caught,
                     "jk_status_dist": est_jk_dist.sampling_diagnostics["statistical_status"],
                     "jk_status_ref": est_jk_ref.sampling_diagnostics["statistical_status"],
                     "jk_e_diff": float(
@@ -1288,6 +1448,8 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "des_exc": des_exc,
                     "nan_action_caught": nan_action_caught,
                     "r2_rollbacks": r2_rollbacks,
+                    "c1_peak_results": c1_peak_results,
+                    "posinf_peak_caught": posinf_peak_caught,
                     "born_caught": born_caught,
                 }
             )
@@ -1299,7 +1461,19 @@ def test_distributed_multistate(tmp_path: Path):
     store_path = str(tmp_path / "gloo_store")
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    mp.spawn(_dist_worker, args=(3, store_path, q), nprocs=3, join=True)
+    proc_ctx = mp.spawn(_dist_worker, args=(3, store_path, q), nprocs=3, join=False)
+    try:
+        deadline = perf_counter() + 60.0
+        while not proc_ctx.join(timeout=max(0.1, deadline - perf_counter())):
+            if perf_counter() >= deadline:
+                raise AssertionError(
+                    "[U6] distributed worker processes timed out (potential collective deadlock)"
+                )
+    except Exception:
+        for proc in proc_ctx.processes:
+            if proc.is_alive():
+                proc.kill()
+        raise
     records = {rec["rank"]: rec for rec in (q.get(timeout=15) for _ in range(3))}
     res = records[0]
     assert res["loss_diff"] < 1e-12, f"[U6] distributed loss diff={res['loss_diff']}"
@@ -1327,6 +1501,23 @@ def test_distributed_multistate(tmp_path: Path):
             assert (
                 rb["caught"] and rb["drift"] == 0.0 and rb["iter"] == 0 and rb["opt_state_empty"]
             ), f"[U6/R2] rank {r} {mode_name} rollback incomplete: {rb}"
+        assert records[r]["posinf_peak_caught"], (
+            f"[U6/C1] rank {r} missed single-rank +inf peak NumericalFailure coordination"
+        )
+        for route_tag in ("overlap_peak", "nes_peak"):
+            pk = records[r]["c1_peak_results"][route_tag]
+            assert (
+                pk["exc"] == "RuntimeError"
+                and pk["param_drift"] == 0.0
+                and pk["grad_drift"] == 0.0
+                and pk["rng_restored"]
+                and pk["iter_after_fail"] == 0
+                and pk["opt_empty_after_fail"]
+                and pk["continued_ok"]
+            ), f"[U6/C1] rank {r} {route_tag} peak fault/rollback failed: {pk}"
+            assert abs(pk["continued_loss"] - res["c1_ref_losses"][route_tag]) < 1e-12, (
+                f"[U6/C1] rank {r} {route_tag} post-recovery loss mismatch"
+            )
     assert res["jk_status_dist"] == "valid" and res["jk_status_ref"] == "valid"
     assert res["jk_e_diff"] < 1e-12 and res["jk_se_diff"] < 1e-12 and res["jk_gap_diff"] < 1e-12, (
         f"[U6/R3] distributed jackknife mismatch: {res['jk_se_diff']}, {res['jk_gap_diff']}"
@@ -1877,6 +2068,46 @@ def test_ritz_transitions_and_degeneracy():
         est_val.energy_errors is not None and est_val.energy_errors.shape == est_val.energies.shape
     )
     assert est_val.gap_errors is not None and len(est_val.gap_errors) == len(est_val.energies) - 1
+
+    # Subcase U8.6 (C1.2): Shift-invariant degeneracy clustering under energy-zero shifts (e.g. ecore)
+    from nqs_torch.estimator._cross_state import _find_degenerate_clusters
+
+    e_pair = torch.tensor([-1.0, -0.9995], dtype=torch.float64)
+    for shift in (0.0, 1000.0, -1000.0):
+        assert _find_degenerate_clusters(e_pair + shift, gap_tol=1e-5) == ((0,), (1,))
+        assert _find_degenerate_clusters(e_pair + shift, gap_tol=1e-3) == ((0, 1),)
+    # Exact degeneracy and both sides of threshold
+    e_mixed = torch.tensor([-149.67, -149.453, -149.453, -149.4475], dtype=torch.float64)
+    for shift in (0.0, 128.9971992380356, -500.0):
+        assert _find_degenerate_clusters(e_mixed + shift, gap_tol=1e-5) == ((0,), (1, 2), (3,))
+    e_sides = torch.tensor([0.0, 5e-5, 2.5e-4], dtype=torch.float64)
+    assert _find_degenerate_clusters(e_sides, gap_tol=1e-4) == ((0, 1), (2,))
+    assert _find_degenerate_clusters(e_sides + 1000.0, gap_tol=1e-4) == ((0, 1), (2,))
+
+    # Adding/removing ecore in estimate_subspace leaves clusters & Ritz subspace invariant and shifts energies by ecore
+    drv_ec = HamiltonianDriver()
+    drv_ec.set_symmetry_groups("U1Fermi", "U1")
+    drv_ec.initialize_system(3, target=drv_ec.Q(2, 0))
+    h1_ec = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, -1.0], [0.0, -1.0, 0.0]])
+    g2_ec = np.zeros((3,) * 4)
+    for idx_i in range(3):
+        g2_ec[idx_i, idx_i, idx_i, idx_i] = 2.0
+    ecore_shift = -128.997
+    H_shifted = drv_ec.get_qc_hamiltonian(h1e=h1_ec, g2e=g2_ec, ecore=ecore_shift)
+    est_base = estimate_subspace(H, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
+    est_sh = estimate_subspace(H_shifted, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
+    torch.testing.assert_close(
+        est_sh.energies - ecore_shift, est_base.energies, atol=1e-11, rtol=1e-11
+    )
+    assert (
+        est_sh.sampling_diagnostics["degenerate_clusters"]
+        == est_base.sampling_diagnostics["degenerate_clusters"]
+    )
+    assert est_sh.sampling_diagnostics["degeneracy_gap_tol"] == 1e-5
+    assert (
+        est_sh.sampling_diagnostics["degeneracy_clustering_basis"] == "point_estimate_absolute_gap"
+    )
+    assert "mc_unresolved_adjacent_pairs" in est_val.sampling_diagnostics
 
 
 # ---------------------------------------------------------------------------

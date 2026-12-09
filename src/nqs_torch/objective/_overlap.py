@@ -97,16 +97,24 @@ def _global_peak_log_abs(
     module, x: torch.Tensor, chunk_size: int, parallel: SampleParallel, *, col0: bool = False
 ) -> torch.Tensor:
     device = x.device
-    if len(x) == 0:
-        local = torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-    else:
+
+    def _local_peak_log_abs() -> torch.Tensor:
+        if len(x) == 0:
+            return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
         peaks = []
         for batch in x.split(chunk_size):
             raw = module(batch)
             vals = raw[:, 0] if (col0 and raw.ndim == 2) else raw
-            peaks.append(vals.real.to(torch.float64).max())
-        local = torch.stack(peaks).max()
-    global_p = parallel.max_(local.clone())
+            lr = vals.real.to(torch.float64)
+            if bool(torch.isnan(lr).any()) or bool(torch.isposinf(lr).any()):
+                raise NumericalValueError(
+                    "nonfinite (NaN or +inf) log-amplitude encountered during peak scaling"
+                )
+            peaks.append(lr.max())
+        return torch.stack(peaks).max().clone()
+
+    local = before_collective(_local_peak_log_abs)
+    global_p = parallel.max_(local)
     return global_p if torch.isfinite(global_p) else torch.zeros_like(global_p)
 
 
@@ -341,7 +349,12 @@ class OverlapPenalty:
                 ref_cols = []
                 for ref in self.references:
                     s_j = _global_peak_log_abs(ref, x, chunk_size, parallel, col0=False)
-                    ref_cols.append(_eval_ref_amp_frozen(ref, x, 0.5 * log_u + s_j, chunk_size))
+                    ref_col = before_collective(
+                        lambda _ref=ref, _s=s_j: _eval_ref_amp_frozen(
+                            _ref, x, 0.5 * log_u + _s, chunk_size
+                        )
+                    )
+                    ref_cols.append(ref_col)
                 ref_dtype = work_dtype
                 for col in ref_cols:
                     if len(x) > 0:
