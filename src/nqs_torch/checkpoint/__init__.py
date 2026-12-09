@@ -22,7 +22,7 @@ from nqs_torch.sampler import (
 
 from . import _hdf5
 
-__all__ = ["load_checkpoint", "load_model_state", "save_checkpoint"]
+__all__ = ["load_checkpoint", "load_checkpoint_metadata", "load_model_state", "save_checkpoint"]
 
 _FORMAT = "nqs-torch-vmc"
 _VERSION = 2
@@ -35,6 +35,18 @@ _EXCITED_VERSION = 1
 def _digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def _module_identities(model) -> dict[str, Any]:
+    """Collect explicit semantic architecture identities declared by submodules (e.g. MLPPhase)."""
+    identities: dict[str, Any] = {}
+    if not isinstance(model, torch.nn.Module):
+        return identities
+    for mod_name, mod in model.named_modules():
+        fn = getattr(mod, "checkpoint_identity", None)
+        if callable(fn):
+            identities[mod_name] = fn()
+    return identities
 
 
 def _identity(vmc, fingerprint):
@@ -58,6 +70,9 @@ def _identity(vmc, fingerprint):
         "optimizer": name(optimizer),
         "state": name(vmc.state),
     }
+    mod_ids = _module_identities(model)
+    if mod_ids:
+        identity["module_identities"] = mod_ids
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -473,6 +488,15 @@ def _excited_identity(driver, fingerprint):
         "reference_fingerprints": [getattr(r, "fingerprint", None) for r in refs],
         "reference_log_scale_offsets": [float(getattr(r, "log_scale_offset", 0.0)) for r in refs],
     }
+    mod_ids = _module_identities(model)
+    if mod_ids:
+        identity["module_identities"] = mod_ids
+    anchor_batches = getattr(sampling, "anchor_probe_batches", None)
+    if anchor_batches is not None and int(anchor_batches) != 8:
+        identity["sampling_anchor_probe_batches"] = int(anchor_batches)
+    anchor_size = getattr(sampling, "anchor_probe_size", None)
+    if anchor_size is not None:
+        identity["sampling_anchor_probe_size"] = int(anchor_size)
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -562,10 +586,16 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     "type": type(sampling).__name__,
                     "mode": getattr(sampling, "mode", "exact"),
                     "guide_strength": getattr(sampling, "guide_strength", None),
-                    "n_samples": driver.state.n_samples,
+                    "n_samples": int(driver.state.n_samples),
+                    "n_chains": getattr(sampling, "n_chains", None),
+                    "sweep_size": getattr(sampling, "sweep_size", None),
+                    "n_discard": getattr(sampling, "n_discard", None),
+                    "anchor_probe_batches": getattr(sampling, "anchor_probe_batches", None),
+                    "anchor_probe_size": getattr(sampling, "anchor_probe_size", None),
                 }
                 excited_payload = {
                     "iteration": int(driver.iteration),
+                    "next_iteration": int(driver.iteration),
                     "objective": {
                         "type": type(driver.objective).__name__,
                         "mode": getattr(driver.objective, "mode", None),
@@ -650,7 +680,8 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     published = parallel.broadcast_object(metadata)
     assert published is not None
     target, expected = published
-    shared = local = None
+    shared = local = local_plan = None
+    saved_n_samples: int | None = None
     try:
         if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
             driver, fingerprint
@@ -687,11 +718,53 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         for ref, ref_saved in zip(refs, shared["references"], strict=True):
             if hasattr(ref, "fingerprint") and ref_saved.get("fingerprint") != ref.fingerprint:
                 raise ValueError("checkpoint frozen reference fingerprint mismatch")
+        saved_sampling = exc_meta.get("sampling")
+        if isinstance(saved_sampling, dict) and saved_sampling.get("n_samples") is not None:
+            saved_n_samples = int(saved_sampling["n_samples"])
+            if saved_n_samples < 1:
+                raise ValueError(
+                    f"excited-state checkpoint has invalid n_samples={saved_n_samples}"
+                )
+            if (
+                "anchor_probe_batches" in saved_sampling
+                and saved_sampling["anchor_probe_batches"] is not None
+                and hasattr(driver.state.sampling, "anchor_probe_batches")
+                and int(saved_sampling["anchor_probe_batches"])
+                != int(driver.state.sampling.anchor_probe_batches)
+            ):
+                raise ValueError("excited-state checkpoint anchor_probe_batches does not match")
+            if (
+                "anchor_probe_size" in saved_sampling
+                and hasattr(driver.state.sampling, "anchor_probe_size")
+                and saved_sampling["anchor_probe_size"] != driver.state.sampling.anchor_probe_size
+            ):
+                raise ValueError("excited-state checkpoint anchor_probe_size does not match")
+        # Atomic preflight memory check for restored n_samples BEFORE mutating any live state.
+        if (
+            saved_n_samples is not None
+            and getattr(driver.state, "memory", None) is not None
+            and hasattr(driver.state, "prepare_memory_plan")
+            and hasattr(driver, "H")
+        ):
+            local_plan = driver.state.prepare_memory_plan(
+                driver.H,
+                references=refs,
+                optimizer=driver.optimizer,
+                need_tangent=driver.preconditioner is not None,
+                atomic_step=bool(getattr(driver, "atomic_step", True)),
+                preconditioner=driver.preconditioner,
+                objective=driver.objective,
+                n_samples=saved_n_samples,
+            )
     except Exception as exc:
         error = exc
     _check_collective(error, parallel, device)
     assert shared is not None and isinstance(local, dict)
 
+    if saved_n_samples is not None:
+        driver.state.n_samples = saved_n_samples
+    if local_plan is not None and hasattr(driver.state, "finalize_memory_plan"):
+        driver.state.finalize_memory_plan(local_plan)
     driver.state.model.load_state_dict(shared["model"])
     driver.optimizer.load_state_dict(shared["optimizer"])
     exc_meta = shared["excited"]
@@ -824,6 +897,39 @@ def _dynamics_metadata(file):
     ):
         raise ValueError("incomplete or unsupported dynamics HDF5 checkpoint")
     return {key: attrs[key] for key in ("generation", "identity", "world_size")}
+
+
+def load_checkpoint_metadata(path) -> dict[str, Any]:
+    """Read complete HDF5 checkpoint header and excited/dynamics metadata without loading tensors."""
+    target = _checkpoint_file(Path(path))
+    with h5py.File(target, "r") as file:
+        fmt = file.attrs.get("format")
+        if fmt == _EXCITED_FORMAT:
+            meta = _excited_metadata(file)
+            excited = _hdf5.read(file["excited"])
+            return {
+                "format": fmt,
+                "version": int(cast(SupportsInt, file.attrs["version"])),
+                **meta,
+                "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
+                "excited": excited,
+            }
+        if fmt == _DYNAMICS_FORMAT:
+            meta = _dynamics_metadata(file)
+            return {
+                "format": fmt,
+                "version": int(cast(SupportsInt, file.attrs["version"])),
+                **meta,
+                "step_index": int(cast(SupportsInt, file.attrs["step_index"])),
+                "dynamics": _hdf5.read(file["dynamics"]),
+            }
+        meta = _metadata(file)
+        return {
+            "format": fmt,
+            "version": int(cast(SupportsInt, file.attrs["version"])),
+            **meta,
+            "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
+        }
 
 
 def load_model_state(path):

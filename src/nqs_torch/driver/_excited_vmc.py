@@ -146,6 +146,7 @@ class ExcitedVMC:
             "cpu_rng": torch.get_rng_state().clone(),
             "iteration": int(self.iteration),
             "root_history": deepcopy(self.root_history),
+            "n_samples": int(self.state.n_samples),
             "chunk_size": int(self.state.chunk_size),
             "memory_plan": (
                 None if self.state._memory_plan is None else dict(self.state._memory_plan)
@@ -188,6 +189,7 @@ class ExcitedVMC:
                 sched.load_state_dict(deepcopy(snap["beta_schedule"]))
             self.iteration = int(snap["iteration"])
             self.root_history = deepcopy(snap["root_history"])
+            self.state.n_samples = int(snap["n_samples"])
             self.state.chunk_size = int(snap["chunk_size"])
             self.state._memory_plan = (
                 None if snap["memory_plan"] is None else dict(snap["memory_plan"])

@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.memory import (
@@ -120,6 +120,63 @@ class MultiState:
         self._fixed_measure_batch = None
         self._fixed_tuple_batch = None
 
+    def warmup_chains(self, n_sweeps: int, *, target=None) -> dict[str, Any]:
+        """Explicitly warm up persistent MCMC chains by ``n_sweeps`` discarded sweeps.
+
+        Unlike mutating ``sampling.n_discard`` (which only applies to cold chain
+        initialization when ``sampler_state is None``), this method advances live
+        persistent chains under the current frozen guided measure and logs discarded
+        sweeps and acceptance diagnostics.
+        """
+        n_sweeps = index(n_sweeps)
+        if n_sweeps < 0:
+            raise ValueError("n_sweeps must be nonnegative")
+        if n_sweeps == 0 or getattr(self.sampling, "is_exact_sum", False):
+            return {
+                "mode": "exact"
+                if getattr(self.sampling, "is_exact_sum", False)
+                else getattr(self.sampling, "mode", "unknown"),
+                "sweeps_discarded": 0,
+                "rng_advanced": False,
+            }
+        with coordination_scope(self.parallel, self.device):
+            if isinstance(self.sampling, NESMetropolis) or hasattr(self.sampling, "warmup_tuples"):
+                st = (
+                    self.sampler_state
+                    if isinstance(self.sampler_state, TupleSamplerState)
+                    else None
+                )
+                new_st, info = self.sampling.warmup_tuples(
+                    self.space,
+                    self.model,
+                    n_sweeps=n_sweeps,
+                    generator=self.sampler_rng,
+                    state=st,
+                    parallel=self.parallel,
+                    chunk_size=self.chunk_size,
+                )
+                self.sampler_state = new_st
+                return info
+            if isinstance(self.sampling, GuidedMixture) or hasattr(self.sampling, "warmup_measure"):
+                st = (
+                    self.sampler_state
+                    if isinstance(self.sampler_state, MeasureSamplerState)
+                    else None
+                )
+                comps = self.model if target is None else target
+                new_st, info = self.sampling.warmup_measure(
+                    self.space,
+                    comps,
+                    n_sweeps=n_sweeps,
+                    generator=self.sampler_rng,
+                    state=st,
+                    parallel=self.parallel,
+                    chunk_size=self.chunk_size,
+                )
+                self.sampler_state = new_st
+                return info
+        raise TypeError(f"sampler {type(self.sampling).__name__} does not support warmup_chains()")
+
     def set_fixed_batch(self, batch: MeasureBatch | TupleBatch | None) -> None:
         """Bind a frozen batch for deterministic oracle or multi-rank math comparisons."""
         if isinstance(batch, MeasureBatch):
@@ -153,6 +210,7 @@ class MultiState:
         atomic_step: bool = True,
         preconditioner=None,
         objective=None,
+        n_samples: int | None = None,
     ) -> dict[str, Any] | None:
         """Rank-local, strictly collective-free lifecycle memory plan (R1 + R4).
 
@@ -227,6 +285,9 @@ class MultiState:
             or k > 1
         )
 
+        effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
+        if effective_n_samples < 1:
+            raise ValueError("n_samples must be positive")
         if is_exact:
             dim = self.space.index.dimension
             _, local_rows = self.parallel.partition(dim)
@@ -236,7 +297,7 @@ class MultiState:
             design_unit_rows = local_rows
             design_cols_per_unit = k if is_nes_obj else 1
         elif isinstance(self.sampling, NESMetropolis):
-            _, local_tuples = self.parallel.partition(self.n_samples)
+            _, local_tuples = self.parallel.partition(effective_n_samples)
             physical_eval_rows_local = local_tuples * k
             sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
             # MC NES scalar determinant derivative produces B (real) or 2B (complex) residual rows,
@@ -245,7 +306,7 @@ class MultiState:
             design_unit_rows = local_tuples
             design_cols_per_unit = 1
         else:
-            _, local_rows = self.parallel.partition(self.n_samples)
+            _, local_rows = self.parallel.partition(effective_n_samples)
             physical_eval_rows_local = local_rows
             n_ref = len(references)
             sample_bytes = local_rows * (8 * n_sites + 16 * (2 + n_ref) + 64)

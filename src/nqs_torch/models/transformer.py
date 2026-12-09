@@ -579,6 +579,14 @@ class Transformer(Autoregressive):
         )
         if phase_model is None and complex_phase:
             phase_model = _Phase(len(space.dims), dim, factory)
+        elif phase_model is not None:
+            expected_device = decoder.tokens.weight.device
+            for tensor in (*phase_model.parameters(), *phase_model.buffers()):
+                if tensor.device != expected_device:
+                    raise ValueError(
+                        f"phase_model resides on {tensor.device}, expected {expected_device} "
+                        "to match Transformer device"
+                    )
         super().__init__(space, decoder, phase_model, execution=execution)
         self.sample_log_reuse = type(self) is Transformer and (
             phase_model is None or type(phase_model) is _Phase
@@ -617,9 +625,19 @@ class Transformer(Autoregressive):
         return _DecodeSession(self, device, cache, memory_budget_bytes)
 
     def _memory_forward_workspace(self, sites):
+        total = 0
         if type(self) is Transformer and type(self.amplitude_model) is _Decoder:
-            return self.amplitude_model.full_sequence_workspace(sites)
-        return 0
+            total += self.amplitude_model.full_sequence_workspace(sites)
+        phase = self.phase_model
+        if phase is not None:
+            phase_ws = getattr(phase, "_memory_forward_workspace", None)
+            if phase_ws is not None:
+                total += int(phase_ws(sites))
+            else:
+                for layer in phase.modules():
+                    if type(layer) is nn.Linear:
+                        total += 3 * layer.out_features * layer.weight.element_size()
+        return total
 
     def precision_regions(self):
         """Lower feed-forward expansion to FP32 while protecting attention and logits."""

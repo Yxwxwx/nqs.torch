@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import itertools
+import math
 import os
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -17,7 +19,12 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch._precision.failure import NumericalFailure, NumericalValueError
-from nqs_torch.checkpoint import load_checkpoint, load_model_state, save_checkpoint
+from nqs_torch.checkpoint import (
+    load_checkpoint,
+    load_checkpoint_metadata,
+    load_model_state,
+    save_checkpoint,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import (
@@ -38,6 +45,7 @@ from nqs_torch.memory import MemoryPolicy
 from nqs_torch.models import (
     NNBF,
     FrozenState,
+    MLPPhase,
     ProductWavefunction,
     SharedBackboneStates,
     SpinAdaptedNNBF,
@@ -45,6 +53,7 @@ from nqs_torch.models import (
     TensorNetworkWavefunction,
     Transformer,
     multistate_capabilities,
+    phase_spread_diagnostics,
 )
 from nqs_torch.objective import (
     NES,
@@ -57,8 +66,10 @@ from nqs_torch.sampler import (
     ExactSum,
     GuidedMixture,
     MeasureBatch,
+    MeasureSamplerState,
     NESMetropolis,
     TupleBatch,
+    TupleSamplerState,
 )
 from nqs_torch.vqs import MultiState
 
@@ -713,6 +724,165 @@ def test_sampling_measures():
         f"[U3.4] NESMetropolis normalized guide mass violated bound: pi_g={pi_g}"
     )
     assert est_mc.sampling_diagnostics.get("guide_anchor_mode") == "normalized_guide"
+
+    # Subcase U3.5 (F1): Bounded anchor witness recovery on all-nodal/all-singular initial probes
+    # Mandatory counterexample: Psi = [[1, 1], [0, 0.01]], D=K=2, initial tuple X0=(0,0), eps=1e-3.
+    space2 = Space([[Q(groups=())] * 2])
+    fam_ce = StateCollection(
+        [
+            _TableState(space2, np.array([1.0, 0.0])),
+            _TableState(space2, np.array([1.0, 0.01])),
+        ]
+    )
+    eps_ce = 1e-3
+    smp_ce = NESMetropolis(
+        guide=space2.constrained_proposal,
+        guide_strength=eps_ce,
+        mode="guided",
+        n_chains=4,
+        n_discard=0,
+        anchor_probe_batches=4,
+        anchor_probe_size=32,
+    )
+    nodal_st = TupleSamplerState(configurations=torch.zeros((4, 2, 1), dtype=torch.int64))
+    tb_ce, _ = smp_ce.sample_tuples(
+        space2, fam_ce, n_tuples=16, generator=torch.Generator().manual_seed(351), state=nodal_st
+    )
+    assert smp_ce.diagnostics["anchor_status"] == "found"
+    assert smp_ce.diagnostics["anchor_witness_from_probe"] is True
+    assert smp_ce.diagnostics["anchor_probe_attempts"] >= 1
+    assert torch.isfinite(tb_ce.log_measure).all()
+    col_sc_ce = torch.tensor(smp_ce.diagnostics["col_scales"], dtype=torch.float64)
+    det_anc_ce = float(smp_ce.diagnostics["det_anchor"])
+    A_ce = math.exp(2.0 * (det_anc_ce + float(col_sc_ce.sum().item())))
+    Z_omega_ce = 2.0 * (0.01**2)
+    pi_g_ce = (eps_ce * A_ce) / (Z_omega_ce + eps_ce * A_ce)
+    assert abs(A_ce - 1e-4) < 1e-15, f"[U3.5] expected witness A=1e-4, got {A_ce}"
+    assert pi_g_ce <= eps_ce / (2.0 + eps_ce) + 1e-12, f"[U3.5] pi_g={pi_g_ce} violated bound"
+
+    # Single-state GuidedMixture counterexample: psi = (0, 0.01), all initial chains on node x=0
+    psi_1ce = _TableState(space2, np.array([0.0, 0.01]))
+    gm_ce = GuidedMixture(
+        guide=space2.constrained_proposal,
+        guide_strength=eps_ce,
+        mode="metropolis",
+        n_chains=4,
+        n_discard=0,
+        anchor_probe_batches=4,
+        anchor_probe_size=32,
+    )
+    gm_nodal = MeasureSamplerState(configurations=torch.zeros((4, 1), dtype=torch.int64))
+    mb_ce, _ = gm_ce.sample_measure(
+        space2, psi_1ce, n_samples=16, generator=torch.Generator().manual_seed(352), state=gm_nodal
+    )
+    assert gm_ce.diagnostics["anchor_status"] == "found"
+    assert gm_ce.diagnostics["anchor_witness_from_probe"] is True
+    assert abs(gm_ce.diagnostics["component_log_scales"][0] - math.log(0.01)) < 1e-12
+    assert torch.isfinite(mb_ce.log_measure).all()
+
+    # Extreme complex log amplitudes (+500 / -500) starting from all-nodal initial chains
+    class _ExtremeLogState(nn.Module):
+        def __init__(self, logs_re, logs_im):
+            super().__init__()
+            self.re = nn.Parameter(torch.tensor(logs_re, dtype=torch.float64))
+            self.im = nn.Parameter(torch.tensor(logs_im, dtype=torch.float64))
+
+        def forward(self, x):
+            idx = x[:, 0]
+            return torch.complex(self.re[idx], self.im[idx])
+
+    for mag_shift in (500.0, -500.0):
+        fam_ext = StateCollection(
+            [
+                _ExtremeLogState([-float("inf"), mag_shift], [0.0, 0.7]),
+                _ExtremeLogState([mag_shift, mag_shift - 2.0], [0.3, -1.1]),
+            ]
+        )
+        smp_ext = NESMetropolis(
+            guide=space2.constrained_proposal,
+            guide_strength=1e-2,
+            mode="guided",
+            n_chains=4,
+            n_discard=1,
+            anchor_probe_batches=4,
+            anchor_probe_size=32,
+        )
+        tb_ext, _ = smp_ext.sample_tuples(
+            space2,
+            fam_ext,
+            n_tuples=16,
+            generator=torch.Generator().manual_seed(353),
+            state=TupleSamplerState(configurations=torch.zeros((4, 2, 1), dtype=torch.int64)),
+        )
+        assert smp_ext.diagnostics["anchor_status"] == "found"
+        assert torch.isfinite(tb_ext.log_measure).all()
+        assert all(math.isfinite(v) for v in smp_ext.diagnostics["col_scales"])
+        assert math.isfinite(smp_ext.diagnostics["det_anchor"])
+
+    # Bounded probe failure raises explicit anchor_not_found NumericalValueError
+    fam_zero = StateCollection(
+        [
+            _TableState(space2, np.array([0.0, 0.0])),
+            _TableState(space2, np.array([1.0, 1.0])),
+        ]
+    )
+    smp_nf = NESMetropolis(
+        guide=space2.constrained_proposal,
+        guide_strength=1e-2,
+        mode="guided",
+        n_chains=4,
+        n_discard=0,
+        anchor_probe_batches=2,
+        anchor_probe_size=8,
+    )
+    with pytest.raises(NumericalValueError, match="anchor_not_found"):
+        smp_nf.sample_tuples(
+            space2, fam_zero, n_tuples=8, generator=torch.Generator().manual_seed(354)
+        )
+    assert smp_nf.diagnostics["anchor_status"] == "anchor_not_found"
+    assert smp_nf.diagnostics["anchor_probe_attempts"] == 2
+    assert smp_nf.diagnostics["failed_columns"] == [0]
+
+    gm_nf = GuidedMixture(
+        guide=space2.constrained_proposal,
+        guide_strength=1e-2,
+        mode="metropolis",
+        n_chains=4,
+        n_discard=0,
+        anchor_probe_batches=2,
+        anchor_probe_size=8,
+    )
+    with pytest.raises(NumericalValueError, match="anchor_not_found"):
+        gm_nf.sample_measure(
+            space2, fam_zero, n_samples=8, generator=torch.Generator().manual_seed(355)
+        )
+    assert gm_nf.diagnostics["anchor_status"] == "anchor_not_found"
+    assert gm_nf.diagnostics["failed_components"] == [0]
+
+    # Normal finite-witness path consumes ZERO extra RNG draws vs anchor_probe_batches=0
+    g_a = torch.Generator().manual_seed(356)
+    g_b = torch.Generator().manual_seed(356)
+    smp_norm_a = NESMetropolis(
+        guide=guide,
+        guide_strength=1e-2,
+        mode="guided",
+        n_chains=8,
+        n_discard=2,
+        anchor_probe_batches=8,
+    )
+    smp_norm_b = NESMetropolis(
+        guide=guide,
+        guide_strength=1e-2,
+        mode="guided",
+        n_chains=8,
+        n_discard=2,
+        anchor_probe_batches=0,
+    )
+    tb_na, _ = smp_norm_a.sample_tuples(space, fam_g, n_tuples=16, generator=g_a)
+    tb_nb, _ = smp_norm_b.sample_tuples(space, fam_g, n_tuples=16, generator=g_b)
+    assert smp_norm_a.diagnostics["anchor_probe_attempts"] == 0
+    assert torch.equal(tb_na.configurations, tb_nb.configurations)
+    assert torch.equal(g_a.get_state(), g_b.get_state())
 
 
 # ---------------------------------------------------------------------------
@@ -1373,6 +1543,111 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         )
         est_jk_dist = estimate_subspace(H, states=fam, sampling=mb_dist_jk, parallel=parallel)
 
+        # Subcase U6.7 (F1): Distributed anchor witness recovery across empty/nodal ranks,
+        # coordinated anchor_not_found, and single-rank witness probe fault.
+        from nqs_torch._precision.failure import coordination_scope as _coord_scope
+
+        space2_d = Space([[Q(groups=())] * 2])
+        fam_ce_d = StateCollection(
+            [
+                _TableState(space2_d, np.array([1.0, 0.0])),
+                _TableState(space2_d, np.array([1.0, 0.01])),
+            ]
+        )
+        smp_w_d = NESMetropolis(
+            guide=space2_d.constrained_proposal,
+            guide_strength=1e-3,
+            mode="guided",
+            n_chains=4,
+            n_discard=0,
+            anchor_probe_batches=4,
+            anchor_probe_size=32,
+        )
+        loc_n_w = 0 if rank == 2 else 8
+        st_nodal_d = (
+            None
+            if rank == 2
+            else TupleSamplerState(configurations=torch.zeros((4, 2, 1), dtype=torch.int64))
+        )
+        with _coord_scope(parallel, torch.device("cpu")):
+            tb_w_d, _ = smp_w_d.sample_tuples(
+                space2_d,
+                fam_ce_d,
+                n_tuples=loc_n_w,
+                generator=torch.Generator().manual_seed(670 + rank),
+                state=st_nodal_d,
+                parallel=parallel,
+            )
+        f1_witness_ok = bool(torch.isfinite(tb_w_d.log_measure).all()) and (
+            rank == 2 or smp_w_d.diagnostics.get("anchor_witness_from_probe") is True
+        )
+
+        st_mixed_d = None
+        if rank == 0:
+            st_mixed_d = TupleSamplerState(configurations=torch.zeros((4, 2, 1), dtype=torch.int64))
+        elif rank == 1:
+            cfg_ok = torch.tensor([[[0], [1]]] * 4, dtype=torch.int64)
+            st_mixed_d = TupleSamplerState(configurations=cfg_ok)
+        with _coord_scope(parallel, torch.device("cpu")):
+            tb_m_d, _ = smp_w_d.sample_tuples(
+                space2_d,
+                fam_ce_d,
+                n_tuples=loc_n_w,
+                generator=torch.Generator().manual_seed(680 + rank),
+                state=st_mixed_d,
+                parallel=parallel,
+            )
+        f1_mixed_ok = bool(torch.isfinite(tb_m_d.log_measure).all()) and (
+            rank == 2 or smp_w_d.diagnostics.get("anchor_probe_attempts") == 0
+        )
+
+        fam_zero_d = StateCollection(
+            [
+                _TableState(space2_d, np.array([0.0, 0.0])),
+                _TableState(space2_d, np.array([1.0, 1.0])),
+            ]
+        )
+        f1_not_found_caught = False
+        try:
+            with _coord_scope(parallel, torch.device("cpu")):
+                smp_w_d.sample_tuples(
+                    space2_d,
+                    fam_zero_d,
+                    n_tuples=loc_n_w,
+                    generator=torch.Generator().manual_seed(690 + rank),
+                    parallel=parallel,
+                )
+        except NumericalValueError as exc:
+            f1_not_found_caught = "anchor_not_found" in str(exc)
+
+        class _ProbeFaultState(nn.Module):
+            def __init__(self, fail_on_second_call: bool):
+                super().__init__()
+                self.fail = fail_on_second_call
+                self.calls = 0
+
+            def forward(self, x):
+                self.calls += 1
+                if self.fail and self.calls >= 2:
+                    raise RuntimeError("injected witness probe fault on rank 1")
+                return torch.full((len(x),), -float("inf"), dtype=torch.float64)
+
+        fam_pf_d = StateCollection(
+            [_ProbeFaultState(rank == 1), _TableState(space2_d, np.array([1.0, 1.0]))]
+        )
+        f1_probe_fault_caught = False
+        try:
+            with _coord_scope(parallel, torch.device("cpu")):
+                smp_w_d.sample_tuples(
+                    space2_d,
+                    fam_pf_d,
+                    n_tuples=loc_n_w,
+                    generator=torch.Generator().manual_seed(695 + rank),
+                    parallel=parallel,
+                )
+        except RuntimeError:
+            f1_probe_fault_caught = True
+
         if rank == 0:
             # Single-rank reference on the exact same global batch
             st_ref = MultiState(
@@ -1395,6 +1670,10 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             out_queue.put(
                 {
                     "rank": rank,
+                    "f1_witness_ok": f1_witness_ok,
+                    "f1_mixed_ok": f1_mixed_ok,
+                    "f1_not_found_caught": f1_not_found_caught,
+                    "f1_probe_fault_caught": f1_probe_fault_caught,
                     "loss_diff": abs(ev_d.loss.item() - ev_r.loss.item()),
                     "force_diff": float((ev_d.force - ev_r.force).abs().max().item()),
                     "dir_diff": float((sol_d.direction - sol_r.direction).abs().max().item()),
@@ -1443,6 +1722,10 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             out_queue.put(
                 {
                     "rank": rank,
+                    "f1_witness_ok": f1_witness_ok,
+                    "f1_mixed_ok": f1_mixed_ok,
+                    "f1_not_found_caught": f1_not_found_caught,
+                    "f1_probe_fault_caught": f1_probe_fault_caught,
                     "bud_exc": bud_exc,
                     "snap_exc": snap_exc,
                     "des_exc": des_exc,
@@ -1503,6 +1786,12 @@ def test_distributed_multistate(tmp_path: Path):
             ), f"[U6/R2] rank {r} {mode_name} rollback incomplete: {rb}"
         assert records[r]["posinf_peak_caught"], (
             f"[U6/C1] rank {r} missed single-rank +inf peak NumericalFailure coordination"
+        )
+        assert records[r]["f1_witness_ok"], f"[U6/F1] rank {r} distributed witness probe failed"
+        assert records[r]["f1_mixed_ok"], f"[U6/F1] rank {r} mixed nodal/witness path failed"
+        assert records[r]["f1_not_found_caught"], f"[U6/F1] rank {r} missed anchor_not_found"
+        assert records[r]["f1_probe_fault_caught"], (
+            f"[U6/F1] rank {r} missed probe fault coordination"
         )
         for route_tag in ("overlap_peak", "nes_peak"):
             pk = records[r]["c1_peak_results"][route_tag]
@@ -1892,6 +2181,181 @@ def test_frozen_states_and_restart(tmp_path: Path):
         drv_unc.step(diagnostics=False)
     with pytest.raises(RuntimeError, match="uncontinuable"):
         save_checkpoint(drv_unc, tmp_path / "blocked.chk", fingerprint="blocked")
+
+    # Subcase U7.5 (F2): Staged N/lr/diag_shift training with AdamW + MinSR + explicit warmup_chains,
+    # exact mid-stage & stage-boundary save/resume, atomic n_samples restore & OOM rollback,
+    # and boundary failure rollback without stage drift.
+    stages_f2 = (
+        {"until": 3, "n_tuples": 16, "lr": 1e-2, "diag_shift": 1e-2, "warmup": 0},
+        {"until": 6, "n_tuples": 32, "lr": 3e-3, "diag_shift": 2e-3, "warmup": 2},
+    )
+
+    def _stage_for(it: int) -> dict[str, Any]:
+        for stg in stages_f2:
+            if it < stg["until"]:
+                return stg
+        raise StopIteration
+
+    def _build_staged_driver(
+        *,
+        init_seed: int = 750,
+        n_samples: int = 16,
+        diag_shift: float = 1e-2,
+        budget_bytes: int = 2 << 30,
+    ):
+        torch.manual_seed(init_seed)
+        fam = StateCollection(
+            [
+                NNBF(
+                    space,
+                    hidden_sizes=(6,),
+                    n_determinants=1,
+                    complex_phase=True,
+                    dtype=torch.float64,
+                )
+                for _ in range(2)
+            ]
+        )
+        st = MultiState(
+            space,
+            model=fam,
+            sampling=NESMetropolis(
+                guide=space.constrained_proposal,
+                guide_strength=1e-2,
+                mode="guided",
+                n_chains=8,
+                n_discard=2,
+            ),
+            n_samples=n_samples,
+            seed=751,
+            memory=MemoryPolicy(budget_bytes=budget_bytes),
+        )
+        opt = torch.optim.AdamW(
+            fam.parameters(), lr=1e-2, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0
+        )
+        return ExcitedVMC(
+            H,
+            state=st,
+            objective=NES(energy_reduction="sum"),
+            optimizer=opt,
+            preconditioner=MinSR(diag_shift=diag_shift, solver="cholesky"),
+        )
+
+    def _apply_stage(drv: ExcitedVMC, stg: dict[str, Any], *, prev_until: int | None) -> None:
+        drv.state.n_samples = int(stg["n_tuples"])
+        drv.preconditioner = replace(drv.preconditioner, diag_shift=float(stg["diag_shift"]))
+        for g in drv.optimizer.param_groups:
+            g["lr"] = float(stg["lr"])
+        if prev_until is not None and drv.iteration == prev_until and stg["warmup"] > 0:
+            w_info = drv.state.warmup_chains(int(stg["warmup"]))
+            assert w_info["sweeps_discarded"] == int(stg["warmup"]) and w_info["rng_advanced"]
+
+    def _run_staged(drv: ExcitedVMC, target_iter: int) -> None:
+        while drv.iteration < target_iter:
+            stg = _stage_for(drv.iteration)
+            prev_until = None if drv.iteration < stages_f2[0]["until"] else stages_f2[0]["until"]
+            if drv.iteration == 0 or drv.iteration == stages_f2[0]["until"]:
+                _apply_stage(drv, stg, prev_until=prev_until)
+            drv.step(diagnostics=False)
+
+    sched_fp = f"f2-staged-schedule-{stages_f2}"
+    drv_cont = _build_staged_driver()
+    torch.manual_seed(755)
+    _run_staged(drv_cont, 6)
+    next_batch_cont = drv_cont.state.draw_tuple_batch()
+
+    for split_iter in (2, 3):
+        drv_part = _build_staged_driver()
+        torch.manual_seed(755)
+        _run_staged(drv_part, split_iter)
+        chk_p = tmp_path / f"staged_split_{split_iter}.chk"
+        save_checkpoint(drv_part, chk_p, fingerprint=sched_fp)
+
+        meta = load_checkpoint_metadata(chk_p)
+        assert meta["iteration"] == split_iter
+        assert meta["excited"]["next_iteration"] == split_iter
+        saved_ds = float(meta["excited"]["preconditioner"]["diag_shift"])
+        saved_n = int(meta["excited"]["sampling"]["n_samples"])
+
+        drv_res = _build_staged_driver(init_seed=999, n_samples=8, diag_shift=saved_ds)
+        load_checkpoint(drv_res, chk_p, fingerprint=sched_fp)
+        assert drv_res.iteration == split_iter and drv_res.state.n_samples == saved_n
+
+        _run_staged(drv_res, 6)
+        next_batch_res = drv_res.state.draw_tuple_batch()
+
+        assert drv_res.iteration == drv_cont.iteration == 6
+        assert drv_res.state.n_samples == drv_cont.state.n_samples == 32
+        assert drv_res.preconditioner.diag_shift == drv_cont.preconditioner.diag_shift == 2e-3
+        assert drv_res.optimizer.param_groups[0]["lr"] == 3e-3
+        for p_c, p_r in zip(
+            drv_cont.state.model.parameters(), drv_res.state.model.parameters(), strict=True
+        ):
+            assert torch.equal(p_c.detach(), p_r.detach()), (
+                f"[U7.5:split={split_iter}] param mismatch"
+            )
+        assert torch.equal(
+            drv_cont.state.sampler_rng.get_state(), drv_res.state.sampler_rng.get_state()
+        )
+        assert torch.equal(
+            drv_cont.state.estimator_rng.get_state(), drv_res.state.estimator_rng.get_state()
+        )
+        assert drv_cont.state.sampler_state is not None and drv_res.state.sampler_state is not None
+        assert torch.equal(
+            drv_cont.state.sampler_state.configurations, drv_res.state.sampler_state.configurations
+        )
+        assert torch.equal(next_batch_cont.configurations, next_batch_res.configurations)
+        sd_c = drv_cont.optimizer.state_dict()["state"]
+        sd_r = drv_res.optimizer.state_dict()["state"]
+        assert set(sd_c.keys()) == set(sd_r.keys())
+        for k_s in sd_c:
+            for field_k, val_c in sd_c[k_s].items():
+                val_r = sd_r[k_s][field_k]
+                if isinstance(val_c, torch.Tensor):
+                    assert torch.equal(val_c, val_r), f"[U7.5] AdamW {field_k} mismatch"
+
+    chk_s1 = tmp_path / "staged_s1_n32.chk"
+    save_checkpoint(drv_cont, chk_s1, fingerprint=sched_fp)
+    drv_tight = _build_staged_driver(init_seed=888, n_samples=8, diag_shift=2e-3, budget_bytes=64)
+    p_tight_before = [p.detach().clone() for p in drv_tight.state.model.parameters()]
+    rng_tight_before = drv_tight.state.sampler_rng.get_state().clone()
+    with pytest.raises(MemoryError):
+        load_checkpoint(drv_tight, chk_s1, fingerprint=sched_fp)
+    assert drv_tight.state.n_samples == 8 and drv_tight.iteration == 0
+    assert torch.equal(drv_tight.state.sampler_rng.get_state(), rng_tight_before)
+    for p_now, p_old in zip(drv_tight.state.model.parameters(), p_tight_before, strict=True):
+        assert torch.equal(p_now.detach(), p_old), "[U7.5] OOM load_checkpoint mutated parameters"
+
+    drv_bf = _build_staged_driver()
+    torch.manual_seed(755)
+    _run_staged(drv_bf, 3)
+    _apply_stage(drv_bf, stages_f2[1], prev_until=3)
+    p_bf0 = [p.detach().clone() for p in drv_bf.state.model.parameters()]
+    orig_obj = drv_bf.objective
+
+    class _FailOnceAtBoundary:
+        def __init__(self, inner):
+            self.inner = inner
+            self.references = ()
+            self.beta_schedule = None
+            self.calls = 0
+
+        def evaluate(self, H_, st_, *, need_tangent=False):
+            self.calls += 1
+            if self.calls == 1:
+                raise NumericalValueError("boundary failure")
+            return self.inner.evaluate(H_, st_, need_tangent=need_tangent)
+
+    drv_bf.objective = _FailOnceAtBoundary(orig_obj)
+    with pytest.raises(NumericalValueError):
+        drv_bf.step(diagnostics=False)
+    assert drv_bf.iteration == 3 and drv_bf.state.n_samples == 32
+    for p_now, p_old in zip(drv_bf.state.model.parameters(), p_bf0, strict=True):
+        assert torch.equal(p_now.detach(), p_old)
+    drv_bf.max_retries = 1
+    drv_bf.objective = _FailOnceAtBoundary(orig_obj)
+    rec_bf = drv_bf.step(diagnostics=False)
+    assert rec_bf.iteration == 4 and rec_bf.attempts_used == 2
 
 
 # ---------------------------------------------------------------------------
@@ -2336,3 +2800,112 @@ def test_memory_and_execution_paths():
     jv_direct = parameter_jvp_functional(lambda m: m(x_j), lay_j, vec_j)
     assert ad_calls["n"] == 2
     torch.testing.assert_close(jv_fallback, jv_direct, atol=1e-12, rtol=1e-12)
+
+    # Subcase U9.6 (F3): Public MLPPhase contract (heterogeneous local_dims, empty batch, vmap/JVP/VJP FD,
+    # Transformer integration + KV cache + prepare_neighbors + workspace + checkpoint identity + D_phi)
+    het_dims = (2, 4, 3)
+    torch.manual_seed(960)
+    pm_het = MLPPhase(
+        local_dims=het_dims,
+        hidden_sizes=(12, 8),
+        activation="tanh",
+        init_output_weight_scale=math.pi,
+        dtype=torch.float64,
+    )
+    x_het = torch.tensor([[0, 3, 2], [1, 0, 1], [1, 2, 0]], dtype=torch.int64)
+    out_het = pm_het(x_het)
+    assert (
+        out_het.shape == (3,) and out_het.dtype == torch.float64 and torch.isfinite(out_het).all()
+    )
+    out_empty = pm_het(torch.empty((0, 3), dtype=torch.int64))
+    assert out_empty.shape == (0,) and out_empty.dtype == torch.float64
+    with pytest.raises(ValueError, match="outside local_dims"):
+        pm_het(torch.tensor([[2, 0, 0]], dtype=torch.int64))
+    lay_ph = RealParameterLayout(pm_het)
+    v_ph = torch.randn(lay_ph.n_parameters, dtype=torch.float64)
+    jvp_ph = parameter_jvp_functional(lambda m: m(x_het), lay_ph, v_ph)
+    base_ph = lay_ph.pack_parameters()
+    eps_ph = 1e-6
+    with torch.no_grad():
+        for p, val in zip(
+            lay_ph.parameters, lay_ph.unflatten(base_ph + eps_ph * v_ph), strict=True
+        ):
+            p.copy_(val)
+        fp_ph = pm_het(x_het)
+        for p, val in zip(
+            lay_ph.parameters, lay_ph.unflatten(base_ph - eps_ph * v_ph), strict=True
+        ):
+            p.copy_(val)
+        fm_ph = pm_het(x_het)
+        for p, val in zip(lay_ph.parameters, lay_ph.unflatten(base_ph), strict=True):
+            p.copy_(val)
+    torch.testing.assert_close(jvp_ph, (fp_ph - fm_ph) / (2 * eps_ph), atol=1e-7, rtol=1e-7)
+
+    torch.manual_seed(961)
+    pm_tr = MLPPhase(
+        local_dims=space.dims,
+        hidden_sizes=(16,),
+        activation="tanh",
+        init_output_weight_scale=math.pi,
+        dtype=torch.float64,
+    )
+    tr_mlp = Transformer(
+        space,
+        d_model=8,
+        n_heads=2,
+        n_layers=1,
+        dim_feedforward=16,
+        complex_phase=True,
+        phase_model=pm_tr,
+        neighbor_cache_bytes=1 << 20,
+        dtype=torch.float64,
+    )
+    assert tr_mlp.sample_log_reuse is False
+    assert tr_mlp._memory_forward_workspace(len(space.dims)) > tr._memory_forward_workspace(
+        len(space.dims)
+    )
+    x_all_p = space.index.unrank(torch.arange(space.index.dimension))
+    prep = tr_mlp.prepare_neighbors(x_all_p[:4], n_neighbors=len(x_all_p))
+    assert prep is not None
+    torch.testing.assert_close(prep.logpsi, tr_mlp(x_all_p[:4]), atol=1e-12, rtol=1e-12)
+    parents = torch.zeros(len(x_all_p), dtype=torch.int64)
+    torch.testing.assert_close(
+        prep.evaluate(parents, x_all_p), tr_mlp(x_all_p), atol=1e-12, rtol=1e-12
+    )
+    pdiag = phase_spread_diagnostics(pm_tr, x_all_p)
+    assert 0.0 <= pdiag["circular_dispersion_D_phi"] <= 1.0 and pdiag["phase_std"] > 0.1
+
+    from nqs_torch.checkpoint import _excited_identity
+
+    pm_gelu = MLPPhase(
+        local_dims=space.dims,
+        hidden_sizes=(16,),
+        activation="gelu",
+        init_output_weight_scale=math.pi,
+        dtype=torch.float64,
+    )
+    tr_gelu = Transformer(
+        space,
+        d_model=8,
+        n_heads=2,
+        n_layers=1,
+        dim_feedforward=16,
+        complex_phase=True,
+        phase_model=pm_gelu,
+        dtype=torch.float64,
+    )
+    drv_id_tanh = ExcitedVMC(
+        H,
+        state=MultiState(space, model=tr_mlp, sampling=ExactSum()),
+        objective=OverlapPenalty(),
+        optimizer=torch.optim.SGD(tr_mlp.parameters(), lr=1e-2),
+    )
+    drv_id_gelu = ExcitedVMC(
+        H,
+        state=MultiState(space, model=tr_gelu, sampling=ExactSum()),
+        objective=OverlapPenalty(),
+        optimizer=torch.optim.SGD(tr_gelu.parameters(), lr=1e-2),
+    )
+    assert _excited_identity(drv_id_tanh, "same-fp") != _excited_identity(drv_id_gelu, "same-fp")
+    est_tr_mlp = estimate_subspace(H, states=[tr_mlp], sampling=ExactSum(), measure_spin=True)
+    assert est_tr_mlp.spin_squared[0].item() > 1e-3

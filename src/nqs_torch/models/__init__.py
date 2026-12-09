@@ -1,5 +1,6 @@
 """Built-in wavefunctions implementing the ordinary PyTorch module contract."""
 
+from ._phase import MLPPhase, phase_spread_diagnostics
 from .autoregressive import Autoregressive
 from .composite import ProductWavefunction
 from .jastrow import Jastrow
@@ -24,6 +25,7 @@ __all__ = [
     "FrozenState",
     "Jastrow",
     "LinearCombinationWavefunction",
+    "MLPPhase",
     "MultiSlater",
     "MultiStateCapabilities",
     "NNBF",
@@ -37,4 +39,5 @@ __all__ = [
     "Transformer",
     "as_multistate",
     "multistate_capabilities",
+    "phase_spread_diagnostics",
 ]

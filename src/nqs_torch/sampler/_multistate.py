@@ -435,6 +435,8 @@ class GuidedMixture:
         n_chains: int = 64,
         sweep_size: int = 1,
         n_discard: int = 16,
+        anchor_probe_batches: int = 8,
+        anchor_probe_size: int | None = None,
     ):
         if mode not in ("auto", "metropolis", "ar_mixture", "importance"):
             raise ValueError(
@@ -461,8 +463,14 @@ class GuidedMixture:
         self.n_chains = index(n_chains)
         self.sweep_size = index(sweep_size)
         self.n_discard = index(n_discard)
+        self.anchor_probe_batches = index(anchor_probe_batches)
+        self.anchor_probe_size = None if anchor_probe_size is None else index(anchor_probe_size)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
+        if self.anchor_probe_batches < 0:
+            raise ValueError("anchor_probe_batches must be nonnegative")
+        if self.anchor_probe_size is not None and self.anchor_probe_size < 1:
+            raise ValueError("anchor_probe_size must be positive when provided")
         self.diagnostics: dict[str, Any] = {}
 
     @torch.no_grad()
@@ -476,6 +484,7 @@ class GuidedMixture:
         state: MeasureSamplerState | None = None,
         parallel: SampleParallel = SampleParallel(),
         chunk_size: int = 4096,
+        _warmup_only_sweeps: int | None = None,
     ) -> tuple[MeasureBatch, MeasureSamplerState | None]:
         """Draw ``n_samples`` rank-local configurations with frozen log_measure."""
         n_samples = index(n_samples)
@@ -509,12 +518,37 @@ class GuidedMixture:
 
         if n_samples == 0:
             if effective_mode == "metropolis" and parallel.group is not None:
-                # Participate in coordinated local-peak + all_reduce(max) schedule with -inf sentinels
+                # Participate in coordinated local-peak + bounded witness probe collectives with -inf sentinels
                 def _empty_gm_peaks():
                     return torch.full((m,), -torch.inf, dtype=torch.float64, device=device)
 
                 neg_inf_comp = before_collective(_empty_gm_peaks)
-                parallel.max_(neg_inf_comp)
+                global_comp_peak = parallel.max_(neg_inf_comp)
+                probe_attempts = 0
+                while (
+                    bool((~global_comp_peak.isfinite()).any().item())
+                    and probe_attempts < self.anchor_probe_batches
+                ):
+                    probe_attempts += 1
+                    cand_peak = before_collective(lambda: global_comp_peak.clone())
+                    global_comp_peak = parallel.max_(cand_peak)
+                if bool((~global_comp_peak.isfinite()).any().item()):
+                    failed_comps = [
+                        i for i, bad in enumerate((~global_comp_peak.isfinite()).tolist()) if bad
+                    ]
+                    self.diagnostics = {
+                        "mode": "metropolis",
+                        "n_samples_local": 0,
+                        "anchor_status": "anchor_not_found",
+                        "anchor_probe_attempts": probe_attempts,
+                        "anchor_probes_evaluated": 0,
+                        "failed_components": failed_comps,
+                    }
+                    raise NumericalValueError(
+                        f"anchor_not_found: GuidedMixture could not find a nonzero amplitude witness "
+                        f"for component(s) {failed_comps} after {probe_attempts} bounded probe batch(es); "
+                        "bounded probe failure does not prove identically zero wavefunctions"
+                    )
                 if self.guide_strength == 0.0:
                     before_collective(lambda: None)
             empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
@@ -633,9 +667,56 @@ class GuidedMixture:
 
         x, burn_in, local_comp_peak, probe_log_r = before_collective(_local_gm_peaks)
         global_comp_peak = parallel.max_(local_comp_peak)
-        comp_scales = torch.where(
-            global_comp_peak.isfinite(), global_comp_peak, torch.zeros_like(global_comp_peak)
+
+        # Bounded witness recovery if any component had no finite nonzero amplitude on initial probe.
+        # Normal finite-witness paths skip this loop completely with zero extra RNG or collectives.
+        anchor_probe_attempts = 0
+        anchor_probes_evaluated = 0
+        probe_n = (
+            self.anchor_probe_size if self.anchor_probe_size is not None else max(64, n_chains)
         )
+        while (
+            bool((~global_comp_peak.isfinite()).any().item())
+            and anchor_probe_attempts < self.anchor_probe_batches
+        ):
+            anchor_probe_attempts += 1
+
+            def _local_gm_witness_probe():
+                px, _ = guide.sample(probe_n, generator=generator)
+                pla = _eval_log_abs_components(components, px, chunk_size)
+                if bool(torch.isnan(pla).any()) or bool(torch.isposinf(pla).any()):
+                    raise NumericalValueError(
+                        "nonfinite (NaN or +inf) log-amplitude encountered in GuidedMixture witness probe"
+                    )
+                return torch.maximum(global_comp_peak, pla.amax(dim=0)).clone()
+
+            cand_peak = before_collective(_local_gm_witness_probe)
+            global_comp_peak = parallel.max_(cand_peak)
+            anchor_probes_evaluated += probe_n
+
+        if bool((~global_comp_peak.isfinite()).any().item()):
+            failed_comps = [
+                i for i, bad in enumerate((~global_comp_peak.isfinite()).tolist()) if bad
+            ]
+            self.diagnostics = {
+                "mode": "metropolis",
+                "n_samples_local": n_samples,
+                "n_chains": n_chains,
+                "guide_identity": gid,
+                "guide_strength": self.guide_strength,
+                "guide_anchor_mode": "normalized_guide",
+                "anchor_status": "anchor_not_found",
+                "anchor_probe_attempts": anchor_probe_attempts,
+                "anchor_probes_evaluated": anchor_probes_evaluated,
+                "failed_components": failed_comps,
+            }
+            raise NumericalValueError(
+                f"anchor_not_found: GuidedMixture could not find a nonzero amplitude witness "
+                f"for component(s) {failed_comps} after {anchor_probe_attempts} bounded probe batch(es) "
+                f"({anchor_probes_evaluated} local probes); bounded probe failure does not prove "
+                "identically zero wavefunctions"
+            )
+        comp_scales = global_comp_peak
 
         eps = self.guide_strength
         log_eps = log(eps) if eps > 0.0 else -float("inf")
@@ -710,8 +791,37 @@ class GuidedMixture:
             sweeps_done += 1
             return cur_x, cur_lu
 
+        if _warmup_only_sweeps is not None:
+            burn_in = _warmup_only_sweeps
         for _ in range(burn_in):
             x, log_u = one_sweep(x, log_u)
+
+        if _warmup_only_sweeps is not None:
+            new_state = MeasureSamplerState(
+                configurations=x.detach().clone(),
+                sweeps=(state.sweeps if state is not None else 0) + sweeps_done,
+                accepted=accepted_total,
+                attempts=attempts_total,
+                guide_identity=gid,
+            )
+            self.diagnostics = {
+                "mode": "metropolis",
+                "n_samples_local": 0,
+                "n_chains": n_chains,
+                "sweeps_discarded": sweeps_done,
+                "acceptance_rate": new_state.acceptance_rate,
+                "guide_identity": gid,
+                "guide_strength": eps,
+                "guide_anchor_mode": "normalized_guide",
+                "anchor_status": "found",
+                "anchor_witness_from_probe": bool(anchor_probe_attempts > 0),
+                "anchor_probe_attempts": anchor_probe_attempts,
+                "anchor_probes_evaluated": anchor_probes_evaluated,
+                "component_log_scales": comp_scales.tolist(),
+            }
+            empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
+            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+            return MeasureBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), new_state
 
         steps_needed = (n_samples + n_chains - 1) // n_chains
         xs = []
@@ -748,6 +858,10 @@ class GuidedMixture:
             "guide_identity": gid,
             "guide_strength": eps,
             "guide_anchor_mode": "normalized_guide",
+            "anchor_status": "found",
+            "anchor_witness_from_probe": bool(anchor_probe_attempts > 0),
+            "anchor_probe_attempts": anchor_probe_attempts,
+            "anchor_probes_evaluated": anchor_probes_evaluated,
             "component_log_scales": comp_scales.tolist(),
         }
         return (
@@ -761,6 +875,57 @@ class GuidedMixture:
             ),
             new_state,
         )
+
+    @torch.no_grad()
+    def warmup_measure(
+        self,
+        space,
+        target,
+        *,
+        n_sweeps: int,
+        generator: torch.Generator,
+        state: MeasureSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[MeasureSamplerState | None, dict[str, Any]]:
+        """Explicitly advance persistent GuidedMixture MCMC chains by ``n_sweeps`` discarded sweeps."""
+        n_sweeps = index(n_sweeps)
+        if n_sweeps < 0:
+            raise ValueError("n_sweeps must be nonnegative")
+        components = _extract_components(target)
+        all_ar = all(_can_sample_ar(c) for c in components)
+        effective_mode = (
+            "ar_mixture"
+            if (self.mode == "auto" and all_ar)
+            else ("metropolis" if self.mode == "auto" else self.mode)
+        )
+        if n_sweeps == 0 or effective_mode != "metropolis":
+            return state, {
+                "mode": effective_mode,
+                "sweeps_discarded": 0,
+                "rng_advanced": False,
+            }
+        cold_init = state is None or state.configurations.shape != (
+            self.n_chains,
+            len(space.dims),
+        )
+        _, new_state = self.sample_measure(
+            space,
+            target,
+            n_samples=self.n_chains,
+            generator=generator,
+            state=state,
+            parallel=parallel,
+            chunk_size=chunk_size,
+            _warmup_only_sweeps=n_sweeps,
+        )
+        return new_state, {
+            "mode": "metropolis",
+            "sweeps_discarded": n_sweeps,
+            "initialized_cold_chains": cold_init,
+            "acceptance_rate": None if new_state is None else new_state.acceptance_rate,
+            "rng_advanced": True,
+        }
 
 
 class NESMetropolis:
@@ -788,6 +953,8 @@ class NESMetropolis:
         n_chains: int = 64,
         sweep_size: int = 1,
         n_discard: int = 16,
+        anchor_probe_batches: int = 8,
+        anchor_probe_size: int | None = None,
     ):
         if mode not in ("guided", "born", "ar_mh", "importance"):
             raise ValueError(
@@ -809,8 +976,14 @@ class NESMetropolis:
         self.n_chains = index(n_chains)
         self.sweep_size = index(sweep_size)
         self.n_discard = index(n_discard)
+        self.anchor_probe_batches = index(anchor_probe_batches)
+        self.anchor_probe_size = None if anchor_probe_size is None else index(anchor_probe_size)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
+        if self.anchor_probe_batches < 0:
+            raise ValueError("anchor_probe_batches must be nonnegative")
+        if self.anchor_probe_size is not None and self.anchor_probe_size < 1:
+            raise ValueError("anchor_probe_size must be positive when provided")
         self.diagnostics: dict[str, Any] = {}
 
     @torch.no_grad()
@@ -824,6 +997,7 @@ class NESMetropolis:
         state: TupleSamplerState | None = None,
         parallel: SampleParallel = SampleParallel(),
         chunk_size: int = 4096,
+        _warmup_only_sweeps: int | None = None,
     ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Draw ``n_tuples`` rank-local tuples [B, K, L] with frozen log_measure."""
         n_tuples = index(n_tuples)
@@ -837,19 +1011,54 @@ class NESMetropolis:
 
         if n_tuples == 0:
             if parallel.group is not None:
-                # Participate in coordinated local-peak + global scale/anchor collectives with -inf sentinels
+                # Participate in coordinated local-peak + global scale/anchor + witness probe collectives
                 def _empty_nes_col_peak():
                     return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
 
                 neg_inf_col = before_collective(_empty_nes_col_peak)
-                parallel.max_(neg_inf_col)
+                global_col_peak = parallel.max_(neg_inf_col)
                 if self.mode in ("guided", "born", "ar_mh"):
 
                     def _empty_nes_anchors():
                         return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
 
                     neg_inf_det = before_collective(_empty_nes_anchors)
-                    parallel.max_(neg_inf_det)
+                    global_det_peak = parallel.max_(neg_inf_det)
+                    has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
+                        global_col_peak.isfinite().all().item()
+                    )
+                    if not has_witness and self.mode != "born":
+                        probe_attempts = 0
+                        while not has_witness and probe_attempts < self.anchor_probe_batches:
+                            probe_attempts += 1
+                            cand_col = before_collective(lambda: global_col_peak.clone())
+                            global_col_peak = parallel.max_(cand_col)
+                            cand_det = before_collective(_empty_nes_anchors)
+                            global_det_peak = parallel.max_(cand_det)
+                            has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
+                                global_col_peak.isfinite().all().item()
+                            )
+                        if not has_witness:
+                            failed_cols = [
+                                i
+                                for i, bad in enumerate((~global_col_peak.isfinite()).tolist())
+                                if bad
+                            ]
+                            self.diagnostics = {
+                                "mode": self.mode,
+                                "n_tuples_local": 0,
+                                "n_states": k,
+                                "anchor_status": "anchor_not_found",
+                                "anchor_probe_attempts": probe_attempts,
+                                "anchor_probes_evaluated": 0,
+                                "failed_columns": failed_cols,
+                            }
+                            raise NumericalValueError(
+                                f"anchor_not_found: NESMetropolis could not find a nonzero determinant "
+                                f"witness after {probe_attempts} bounded probe batch(es) "
+                                f"(failed_columns={failed_cols}); bounded probe failure does not prove "
+                                "global subspace rank deficiency"
+                            )
             empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
             empty_lm = torch.empty(0, dtype=torch.float64, device=device)
             self.diagnostics = {
@@ -1057,11 +1266,81 @@ class NESMetropolis:
 
         x, local_det_peak = before_collective(_local_nes_anchors)
         global_det_peak = parallel.max_(local_det_peak)
-        det_anchor = (
-            global_det_peak
-            if torch.isfinite(global_det_peak)
-            else torch.zeros_like(global_det_peak)
+
+        # Bounded witness recovery if initial probe tuples had no finite nonzero determinant
+        # (or an all-zero column). Normal finite-witness paths skip this completely with zero
+        # extra RNG consumption or collectives.
+        has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
+            global_col_peak.isfinite().all().item()
         )
+        anchor_probe_attempts = 0
+        anchor_probes_evaluated = 0
+        if not has_witness and self.mode != "born":
+            probe_n = (
+                self.anchor_probe_size if self.anchor_probe_size is not None else max(64, n_chains)
+            )
+            while not has_witness and anchor_probe_attempts < self.anchor_probe_batches:
+                anchor_probe_attempts += 1
+
+                def _local_nes_witness_col_peak():
+                    prows, _ = guide.sample(probe_n * k, generator=generator)
+                    pcol = _chunked_family_peak(prows, "NESMetropolis anchor witness probe")
+                    return (
+                        prows.reshape(probe_n, k, n_sites),
+                        torch.maximum(global_col_peak, pcol).clone(),
+                    )
+
+                probe_x, cand_col_peak = before_collective(_local_nes_witness_col_peak)
+                global_col_peak = parallel.max_(cand_col_peak)
+                col_scales = torch.where(
+                    global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
+                )
+                col_scale_sum = col_scales.sum()
+
+                def _local_nes_witness_det_peak():
+                    if not bool(global_col_peak.isfinite().all().item()):
+                        return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
+                    pdet = _eval_det_log_abs(family, probe_x, col_scales, chunk_size)
+                    if bool(torch.isnan(pdet).any()) or bool(torch.isposinf(pdet).any()):
+                        raise NumericalValueError(
+                            "nonfinite (NaN or +inf) log|det Phi| encountered in NESMetropolis witness probe"
+                        )
+                    fdet = torch.where(
+                        torch.isfinite(pdet), pdet, torch.full_like(pdet, -torch.inf)
+                    )
+                    return fdet.max().clone()
+
+                local_pdet = before_collective(_local_nes_witness_det_peak)
+                global_det_peak = parallel.max_(local_pdet)
+                anchor_probes_evaluated += probe_n
+                has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
+                    global_col_peak.isfinite().all().item()
+                )
+
+            if not has_witness:
+                failed_cols = [
+                    i for i, bad in enumerate((~global_col_peak.isfinite()).tolist()) if bad
+                ]
+                self.diagnostics = {
+                    "mode": self.mode,
+                    "n_tuples_local": n_tuples,
+                    "n_states": k,
+                    "n_chains": n_chains,
+                    "guide_identity": gid,
+                    "guide_strength": self.guide_strength,
+                    "guide_anchor_mode": "normalized_guide",
+                    "anchor_status": "anchor_not_found",
+                    "anchor_probe_attempts": anchor_probe_attempts,
+                    "anchor_probes_evaluated": anchor_probes_evaluated,
+                    "failed_columns": failed_cols,
+                }
+                raise NumericalValueError(
+                    f"anchor_not_found: NESMetropolis could not find a nonzero determinant witness "
+                    f"after {anchor_probe_attempts} bounded probe batch(es) ({anchor_probes_evaluated} "
+                    f"local probe tuples, failed_columns={failed_cols}); bounded probe failure does "
+                    "not prove global subspace rank deficiency"
+                )
+        det_anchor = global_det_peak
 
         eps = self.guide_strength if self.mode != "born" else 0.0
         log_eps = log(eps) if eps > 0.0 else -float("inf")
@@ -1150,8 +1429,40 @@ class NESMetropolis:
             sweeps_done += 1
             return cur_x, cur_lu, phi_state, lr_rows
 
+        if _warmup_only_sweeps is not None:
+            burn_in = _warmup_only_sweeps
         for _ in range(burn_in):
             x, log_u, cur_phi, cur_lr_rows = one_sweep(x, log_u, cur_phi, cur_lr_rows)
+
+        if _warmup_only_sweeps is not None:
+            new_state = TupleSamplerState(
+                configurations=x.detach().clone(),
+                sweeps=(state.sweeps if state is not None else 0) + sweeps_done,
+                accepted=accepted_total,
+                attempts=attempts_total,
+                guide_identity=gid,
+            )
+            self.diagnostics = {
+                "mode": self.mode,
+                "n_tuples_local": 0,
+                "n_states": k,
+                "n_chains": n_chains,
+                "sweeps_discarded": sweeps_done,
+                "acceptance_rate": new_state.acceptance_rate,
+                "guide_identity": gid,
+                "guide_strength": eps,
+                "guide_anchor_mode": "normalized_guide",
+                "anchor_status": "found",
+                "anchor_witness_from_probe": bool(anchor_probe_attempts > 0),
+                "anchor_probe_attempts": anchor_probe_attempts,
+                "anchor_probes_evaluated": anchor_probes_evaluated,
+                "det_anchor": float(det_anchor.item()),
+                "col_scales": col_scales.detach().cpu().tolist(),
+                "col_scale_sum": float(col_scale_sum.item()),
+            }
+            empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
+            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+            return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), new_state
 
         steps_needed = (n_tuples + n_chains - 1) // n_chains
         xs = []
@@ -1190,6 +1501,10 @@ class NESMetropolis:
             "guide_identity": gid,
             "guide_strength": eps,
             "guide_anchor_mode": "normalized_guide",
+            "anchor_status": "found",
+            "anchor_witness_from_probe": bool(anchor_probe_attempts > 0),
+            "anchor_probe_attempts": anchor_probe_attempts,
+            "anchor_probes_evaluated": anchor_probes_evaluated,
             "det_anchor": float(det_anchor.item()),
             "col_scales": col_scales.detach().cpu().tolist(),
             "col_scale_sum": float(col_scale_sum.item()),
@@ -1205,3 +1520,49 @@ class NESMetropolis:
             ),
             new_state,
         )
+
+    @torch.no_grad()
+    def warmup_tuples(
+        self,
+        space,
+        family,
+        *,
+        n_sweeps: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[TupleSamplerState | None, dict[str, Any]]:
+        """Explicitly advance persistent NESMetropolis chains by ``n_sweeps`` discarded sweeps."""
+        n_sweeps = index(n_sweeps)
+        if n_sweeps < 0:
+            raise ValueError("n_sweeps must be nonnegative")
+        if n_sweeps == 0 or self.mode == "importance":
+            return state, {
+                "mode": self.mode,
+                "sweeps_discarded": 0,
+                "rng_advanced": False,
+            }
+        k = int(getattr(family, "n_states", 1))
+        cold_init = state is None or state.configurations.shape != (
+            self.n_chains,
+            k,
+            len(space.dims),
+        )
+        _, new_state = self.sample_tuples(
+            space,
+            family,
+            n_tuples=self.n_chains,
+            generator=generator,
+            state=state,
+            parallel=parallel,
+            chunk_size=chunk_size,
+            _warmup_only_sweeps=n_sweeps,
+        )
+        return new_state, {
+            "mode": self.mode,
+            "sweeps_discarded": n_sweeps,
+            "initialized_cold_chains": cold_init,
+            "acceptance_rate": None if new_state is None else new_state.acceptance_rate,
+            "rng_advanced": True,
+        }
