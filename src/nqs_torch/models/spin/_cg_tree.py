@@ -66,7 +66,7 @@ def compact(tree):
     return Couple(compact(tree.left), compact(tree.right), tree.two_s)
 
 
-def blocks(tree):
+def blocks(tree: Spin | Couple) -> tuple[int, ...]:
     if isinstance(tree, Spin):
         return (tree.slots,)
     return (*blocks(tree.left), *blocks(tree.right))

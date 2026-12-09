@@ -27,7 +27,9 @@ def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
     for left, right in zip(widths, widths[1:-1]):
         layers.extend((nn.Linear(left, right, dtype=dtype, device=device), nn.SiLU()))
     layers.append(nn.Linear(widths[-2], widths[-1], dtype=dtype, device=device))
-    return nn.Sequential(*layers, nn.Unflatten(-1, out_shape))
+    module = nn.Sequential(*layers, nn.Unflatten(-1, out_shape))
+    object.__setattr__(module, "real_orbitals", True)
+    return module
 
 
 class SpinAdaptedNNBF(nn.Module):
@@ -185,7 +187,6 @@ class SpinAdaptedNNBF(nn.Module):
             len(weights) if determinant_chunk_size is None else index(determinant_chunk_size)
         )
         self.execution = execution
-        self._default_backbone = backbone is None
         self.backbone = (
             _backbone(sites, effective - pairs, hidden_sizes, dtype, device, n_orbital_sets=n_sets)
             if backbone is None
@@ -240,7 +241,7 @@ class SpinAdaptedNNBF(nn.Module):
     @property
     def real_amplitudes(self) -> bool:
         real_orbitals = (
-            self._default_backbone or getattr(self.backbone, "real_orbitals", False) is True
+            self.backbone is None or getattr(self.backbone, "real_orbitals", False) is True
         )
         return real_orbitals and (
             self._identity["decomposition"] == "fourier" or self._spin_weights_imag is None
@@ -476,7 +477,7 @@ class SpinAdaptedNNBF(nn.Module):
         """Return [B] log amplitudes in the original electron Fock basis."""
         return self._evaluate(x, None)
 
-    def amplitude(self, x, *, log_scale=0.0):
+    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Evaluate scaled amplitudes with the determinant polynomial derivative at nodes."""
         scale = torch.as_tensor(log_scale, device=x.device, dtype=self._spin_weights.dtype).detach()
         if scale.ndim and scale.shape != (len(x),):

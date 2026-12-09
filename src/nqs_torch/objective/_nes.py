@@ -422,7 +422,6 @@ class NES:
             return self._mc_pure_born(
                 family,
                 x_tuples,
-                flat_x,
                 Phi_det,
                 B_det,
                 col_scales,
@@ -439,7 +438,6 @@ class NES:
         return self._mc_guided_amplitude(
             family,
             x_tuples,
-            flat_x,
             Phi_det,
             B_det,
             col_scales,
@@ -460,7 +458,6 @@ class NES:
         self,
         family,
         x_tuples: torch.Tensor,
-        flat_x: torch.Tensor,
         Phi_det: torch.Tensor,
         B_det: torch.Tensor,
         col_scales: torch.Tensor,
@@ -576,7 +573,7 @@ class NES:
             chunk_born = min(max(1, tup_chunk), max(1, b)) if b > 0 else 0
             design_peak_born = (
                 design_rows_born * layout.n_parameters * 8
-                + chunk_born * layout.n_parameters * (16 if is_c_born else 8)
+                + 2 * chunk_born * layout.n_parameters * (16 if is_c_born else 8)
                 + layout.n_parameters * (16 if is_c_born else 8)
             )
 
@@ -595,68 +592,27 @@ class NES:
                     local_mean = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
-                        sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
+                        sub_t = x_tuples[start:stop]
                         sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()
-                        phi_c = _eval_family_amp_grad(family, sub_x, col_scales).reshape(
-                            stop - start, k, k
-                        )
-                        surr = (sub_inv_t * phi_c.to(work_dtype)).sum(dim=(-1, -2))
-                        jac_c = torch.zeros(
-                            (stop - start, layout.n_parameters), dtype=work_dtype, device=device
-                        )
-                        if surr.requires_grad and layout.parameters:
-                            for idx in range(stop - start):
-                                if is_c_born:
-                                    gr = torch.autograd.grad(
-                                        surr[idx].real,
-                                        layout.parameters,
-                                        retain_graph=True,
-                                        allow_unused=True,
-                                    )
-                                    gi = torch.autograd.grad(
-                                        surr[idx].imag,
-                                        layout.parameters,
-                                        retain_graph=(idx < stop - start - 1),
-                                        allow_unused=True,
-                                    )
-                                    rr = torch.cat(
-                                        [
-                                            g.detach().reshape(-1).to(torch.float64)
-                                            if g is not None
-                                            else torch.zeros(
-                                                p.numel(), dtype=torch.float64, device=p.device
-                                            )
-                                            for g, p in zip(gr, layout.parameters, strict=True)
-                                        ]
-                                    )
-                                    ri = torch.cat(
-                                        [
-                                            g.detach().reshape(-1).to(torch.float64)
-                                            if g is not None
-                                            else torch.zeros(
-                                                p.numel(), dtype=torch.float64, device=p.device
-                                            )
-                                            for g, p in zip(gi, layout.parameters, strict=True)
-                                        ]
-                                    )
-                                    jac_c[idx] = torch.complex(rr, ri)
-                                else:
-                                    gr = torch.autograd.grad(
-                                        surr[idx],
-                                        layout.parameters,
-                                        retain_graph=(idx < stop - start - 1),
-                                        allow_unused=True,
-                                    )
-                                    jac_c[idx] = torch.cat(
-                                        [
-                                            g.detach().reshape(-1).to(torch.float64)
-                                            if g is not None
-                                            else torch.zeros(
-                                                p.numel(), dtype=torch.float64, device=p.device
-                                            )
-                                            for g, p in zip(gr, layout.parameters, strict=True)
-                                        ]
-                                    )
+
+                        def log_det_tangent(model, ids):
+                            # Freeze inverse action and differentiate only Phi.
+                            x = sub_t.index_select(0, ids)
+                            phi = (
+                                _eval_family_amp_grad(model, x.reshape(-1, n_sites), col_scales)
+                                .to(work_dtype)
+                                .reshape(len(ids), k, k)
+                            )
+                            return (sub_inv_t.index_select(0, ids) * phi).sum(dim=(-1, -2))
+
+                        ids = torch.arange(stop - start, device=device)
+                        jac_c = parameter_jacobian_rows(
+                            lambda indices: log_det_tangent(family, indices),
+                            ids,
+                            layout,
+                            chunk_size=len(ids),
+                            functional_eval=log_det_tangent,
+                        ).to(work_dtype)
                         if is_c_born:
                             out[start:stop] = jac_c.real.to(torch.float64)
                             out[b + start : b + stop] = jac_c.imag.to(torch.float64)
@@ -722,7 +678,6 @@ class NES:
         self,
         family,
         x_tuples: torch.Tensor,
-        flat_x: torch.Tensor,
         Phi_det: torch.Tensor,
         B_det: torch.Tensor,
         col_scales: torch.Tensor,

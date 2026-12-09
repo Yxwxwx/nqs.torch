@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from operator import index
+from typing import Literal
 
 import torch
 
@@ -42,7 +43,7 @@ def estimate_nes_matrix(
     seed: int = 0,
     parallel: SampleParallel = SampleParallel(),
     chunk_size: int = 4096,
-    action_method: str = "exact",
+    action_method: Literal["exact", "semistochastic"] = "exact",
     action_threshold: float = 0.0,
     action_draws: int = 100,
     execution: str = "auto",

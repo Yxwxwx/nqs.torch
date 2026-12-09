@@ -422,6 +422,18 @@ def test_excited_objective_math():
             )
             assert matrix.n_tuples == 12 and matrix.relative_eigen_residual < 1e-12
 
+    for chunk in (1, 2, 3, 32):
+        born_state = MultiState(
+            space, model=fam2, sampling=NESMetropolis(mode="born"), n_samples=12, chunk_size=chunk
+        )
+        born_state.set_fixed_batch(born)
+        actual = NES().evaluate(H, born_state, need_tangent=True)
+        design = actual.tangent.design_matrix()
+        torch.testing.assert_close(actual.loss, ev_sum_t.loss, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(actual.force, ev_sum_t.force, atol=1e-9, rtol=1e-9)
+        torch.testing.assert_close(design.T @ actual.target, actual.force, atol=1e-9, rtol=1e-9)
+        torch.testing.assert_close(design.T @ design, G_sum, atol=1e-9, rtol=1e-9)
+
 
 # ---------------------------------------------------------------------------
 # U2: Cross-state raw H action, semistochastic unbiasedness, and discrete nodes
@@ -462,6 +474,8 @@ def test_cross_state_action_and_nodes():
     )
 
     class _ScalarScale(nn.Module):
+        base: torch.Tensor
+
         def __init__(self):
             super().__init__()
             self.offset = nn.Parameter(torch.zeros(2, dtype=torch.float64))
@@ -1158,9 +1172,16 @@ def test_spin_and_orbital_sets():
         (3, 5, 2, 0),
     ):
         tree = Couple(Spin(left), Spin(right), two_s)
-        args = dict(two_s=two_s, two_sz=ms2, spin_tree=tree)
-        real = prepare_spin_expansion(left + right, decomposition="real_interpolation", **args)
-        fourier = prepare_spin_expansion(left + right, decomposition="fourier", **args)
+        real = prepare_spin_expansion(
+            left + right,
+            two_s=two_s,
+            two_sz=ms2,
+            spin_tree=tree,
+            decomposition="real_interpolation",
+        )
+        fourier = prepare_spin_expansion(
+            left + right, two_s=two_s, two_sz=ms2, spin_tree=tree, decomposition="fourier"
+        )
         assert not real.coefficients.is_complex() and real.factors.shape[0] <= min(left, right) + 1
         beta = (left + right - ms2) // 2
         coeff = np.zeros(right + 2)
