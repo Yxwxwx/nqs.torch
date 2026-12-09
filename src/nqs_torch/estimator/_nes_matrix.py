@@ -116,7 +116,9 @@ def estimate_nes_matrix(
                 )
                 rate = getattr(sampling, "diagnostics", {}).get("acceptance_rate")
 
-            def validate_batch():
+            weights = batch.normalized_weights(parallel)
+
+            def prepare_batch():
                 if batch.n_states != m:
                     raise ValueError("Born tuple order does not match state count")
                 n_local = batch.n_draws_local
@@ -126,18 +128,25 @@ def estimate_nes_matrix(
                         if batch.counts is None
                         else int(batch.counts.sum())
                     )
-                return batch.configurations.to(device=device), torch.as_tensor(
-                    n_local, device=device
+                configs = batch.configurations
+                active_weights = weights
+                if batch.weights is not None or batch.counts is not None:
+                    # A zero-mass tuple can be a node and has no local matrix energy.
+                    active = weights > 0
+                    configs, active_weights = configs[active], weights[active]
+                return (
+                    configs.to(device),
+                    active_weights.to(device),
+                    torch.as_tensor(n_local, device=device),
                 )
 
-            configs, n_local = before_collective(validate_batch)
+            configs, active_weights, n_local = before_collective(prepare_batch)
             block_sizes.append(int(parallel.sum_(n_local).item()))
             rates.append(rate)
-            weights = batch.normalized_weights(parallel).to(device)
             scales = _column_log_scales(family, configs.flatten(0, 1), chunk_size, parallel)
             block_scales.append(scales)
             block_means.append(
-                parallel.sum_(before_collective(local_mean, configs, scales, weights))
+                parallel.sum_(before_collective(local_mean, configs, scales, active_weights))
             )
 
     block_scale = torch.stack(block_scales)

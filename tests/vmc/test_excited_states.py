@@ -407,6 +407,8 @@ def test_excited_objective_math():
             torch.tensor(np.log(weights_np[keep])),
             weights=torch.tensor(weights_np[keep]),
         )
+        full_weights = torch.tensor(weights_np).masked_fill(~keep, 0.0)
+        padded_born = TupleBatch(x_all[all_t], full_weights.log(), weights=full_weights)
         expected = np.linalg.eigvals(
             np.linalg.solve(
                 Psi.numpy().conj().T @ Psi.numpy(), Psi.numpy().conj().T @ H_np @ Psi.numpy()
@@ -421,6 +423,12 @@ def test_excited_objective_math():
                 rtol=1e-11,
             )
             assert matrix.n_tuples == 12 and matrix.relative_eigen_residual < 1e-12
+        padded = estimate_nes_matrix(H, states=fam2, sampling=padded_born, chunk_size=3)
+        torch.testing.assert_close(padded.matrix, matrix.matrix, atol=1e-11, rtol=1e-11)
+        bad_weights = full_weights.clone()
+        bad_weights[0] = 1.0
+        with pytest.raises(NumericalValueError, match="singular Phi"):
+            estimate_nes_matrix(H, states=fam2, sampling=replace(padded_born, weights=bad_weights))
 
     for chunk in (1, 2, 3, 32):
         born_state = MultiState(
@@ -428,11 +436,18 @@ def test_excited_objective_math():
         )
         born_state.set_fixed_batch(born)
         actual = NES().evaluate(H, born_state, need_tangent=True)
+        assert actual.tangent is not None and actual.target is not None
         design = actual.tangent.design_matrix()
         torch.testing.assert_close(actual.loss, ev_sum_t.loss, atol=1e-11, rtol=1e-11)
         torch.testing.assert_close(actual.force, ev_sum_t.force, atol=1e-9, rtol=1e-9)
         torch.testing.assert_close(design.T @ actual.target, actual.force, atol=1e-9, rtol=1e-9)
         torch.testing.assert_close(design.T @ design, G_sum, atol=1e-9, rtol=1e-9)
+
+    born_state.set_fixed_batch(padded_born)
+    padded_objective = NES().evaluate(H, born_state, need_tangent=True)
+    assert padded_objective.tangent is not None
+    torch.testing.assert_close(padded_objective.force, actual.force, atol=1e-9, rtol=1e-9)
+    torch.testing.assert_close(padded_objective.tangent.design_matrix(), design)
 
 
 # ---------------------------------------------------------------------------
@@ -500,6 +515,16 @@ def test_cross_state_action_and_nodes():
     torch.testing.assert_close(extreme_action[:, 0].real, expected)
     (grad_scalar,) = torch.autograd.grad(extreme_action.real.sum(), scalar_model.offset)
     torch.testing.assert_close(grad_scalar, expected)
+
+    coefficient = torch.tensor([-1e-300], dtype=torch.float64)
+    combination = StateCollection([scalar_model]).linear_combination(coefficient)
+    expected_amp = -(800.0 + coefficient.abs().log()).exp()
+    mixed_amp = combination.amplitude(x_axis[1:])
+    torch.testing.assert_close(mixed_amp, expected_amp)
+    (mixed_grad,) = torch.autograd.grad(mixed_amp.sum(), scalar_model.offset)
+    torch.testing.assert_close(
+        mixed_grad, torch.cat((torch.zeros_like(expected_amp), expected_amp))
+    )
 
     class _TinyPhase(nn.Module):
         def forward(self, x):
@@ -697,15 +722,27 @@ def test_cross_state_action_and_nodes():
     # Subcase U2.5 (197a218 protection): scale_amplitude negative-exponent backward, JVP, and vmap
     from nqs_torch._wavefunction import scale_amplitude
 
+    limits = torch.tensor([torch.finfo(torch.float64).max, 5e-324, 0.0], dtype=torch.float64)
+    shrink = torch.tensor(-0.6, dtype=torch.float64)
+    expected_limits = limits * math.exp(-0.6)
+    at_limits = scale_amplitude(limits.clone().requires_grad_(), shrink)
+    torch.testing.assert_close(at_limits, expected_limits, atol=0, rtol=2e-15)
+    zero = torch.zeros_like(limits, requires_grad=True)
+    (cotangent,) = torch.autograd.grad(scale_amplitude(zero, shrink), zero, grad_outputs=limits)
+    torch.testing.assert_close(cotangent, expected_limits, atol=0, rtol=2e-15)
+    tangent = torch.func.jvp(lambda z: scale_amplitude(z, shrink), (zero.detach(),), (limits,))[1]
+    torch.testing.assert_close(tangent, expected_limits, atol=0, rtol=2e-15)
+
     for exp_val in (-5.0, -50.0, 12.0):
         x_in = torch.tensor([1.5 + 0.5j, -0.7 + 0.2j], dtype=torch.complex128, requires_grad=True)
-        sc_t = torch.tensor([exp_val, exp_val - 1.3], dtype=torch.float64)
+        sc_t = torch.tensor([exp_val, exp_val - 1.3], dtype=torch.float64, requires_grad=True)
         y_sc = scale_amplitude(x_in, sc_t)
         expected = x_in.detach() * sc_t.exp()
         torch.testing.assert_close(y_sc.detach(), expected, atol=1e-14, rtol=1e-13)
         cot = torch.tensor([0.3 - 0.4j, 0.8 + 0.1j], dtype=torch.complex128)
-        (g_x,) = torch.autograd.grad(y_sc, x_in, grad_outputs=cot)
+        g_x, g_scale = torch.autograd.grad(y_sc, (x_in, sc_t), grad_outputs=cot)
         torch.testing.assert_close(g_x, cot * sc_t.exp(), atol=1e-14, rtol=1e-13)
+        torch.testing.assert_close(g_scale, (expected.conj() * cot).real, atol=1e-14, rtol=1e-13)
         u_dir = torch.tensor([0.2 + 0.7j, -0.5 + 0.3j], dtype=torch.complex128)
         _, jv_sc = torch.func.jvp(lambda z: scale_amplitude(z, sc_t), (x_in.detach(),), (u_dir,))
         torch.testing.assert_close(jv_sc, u_dir * sc_t.exp(), atol=1e-14, rtol=1e-13)
@@ -1930,7 +1967,20 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     raise RuntimeError("injected frozen evaluator row fault")
                 return self.operator.connections(x, execution=execution)
 
+        # Rank 1 has only padding nodes and rank 2 has no tuples.
+        weights_d = torch.tensor([float(rank == 0)], dtype=torch.float64)[: int(rank != 2)]
+        cfg_d = torch.tensor([[[0], [int(rank == 0)]]], dtype=torch.int64)[: len(weights_d)]
+        born_d = TupleBatch(cfg_d, weights_d.log(), weights=weights_d)
+        measured_d = estimate_nes_matrix(
+            _DenseOp(space2_d, np.diag([-2.0, 3.0])),
+            states=fam_ce_d,
+            sampling=born_d,
+            parallel=parallel,
+        )
         review_u68 = {
+            "zero_born_mass": torch.allclose(
+                measured_d.eigenvalues, torch.tensor([-2.0, 3.0], dtype=torch.complex128)
+            ),
             "frozen_action": caught(
                 lambda: estimate_subspace(
                     LocalActionFault(H), states=fam, sampling=ExactSum(), parallel=parallel

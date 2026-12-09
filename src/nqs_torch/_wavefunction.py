@@ -18,47 +18,47 @@ def _require(condition, message):
             torch._assert_async(condition, message)  # pyright: ignore[reportPrivateImportUsage]
 
 
-class _Ldexp(torch.autograd.Function):
-    """Exact ldexp(x, int_power) with linear JVP and VJP for both positive and negative exponents.
-
-    Works around PyTorch's LdexpBackward0 evaluating integer ``2 ** power == 0`` for ``power < 0``.
-    """
+class _ScaleAmplitude(torch.autograd.Function):
+    """Multiply by a real exponential without intermediate overflow or underflow."""
 
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(x, power):
-        return torch.ldexp(x, power)
+    def forward(x, log_multiplier):
+        power = (log_multiplier / math.log(2)).round()
+        fraction = (log_multiplier - power * math.log(2)).exp()
+        mantissa, exponent = torch.frexp(x)
+        # Apply the fractional factor before rounding the entire result at its final exponent.
+        return torch.ldexp(mantissa * fraction, exponent + power.to(exponent.dtype))
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        _, power = inputs
-        ctx.save_for_backward(power)
-        ctx.save_for_forward(power)
+        x, log_multiplier = inputs
+        ctx.input_shape = x.shape
+        ctx.save_for_backward(log_multiplier, output if ctx.needs_input_grad[1] else None)
+        ctx.save_for_forward(log_multiplier, output)
 
     @staticmethod
     def backward(ctx, grad):  # pyright: ignore[reportIncompatibleMethodOverride]
-        (power,) = ctx.saved_tensors
-        return torch.ldexp(grad, power), None
+        log_multiplier, output = ctx.saved_tensors
+        grad_x = _ScaleAmplitude.apply(grad, log_multiplier).sum_to_size(ctx.input_shape)
+        grad_scale = None if output is None else (grad * output).sum_to_size(log_multiplier.shape)
+        return grad_x, grad_scale
 
     @staticmethod
-    def jvp(ctx, d_x, _d_power):  # pyright: ignore[reportIncompatibleMethodOverride]
-        (power,) = ctx.saved_tensors
-        return torch.ldexp(d_x, power)
+    def jvp(ctx, d_x, d_log_multiplier):  # pyright: ignore[reportIncompatibleMethodOverride]
+        log_multiplier, output = ctx.saved_tensors
+        return _ScaleAmplitude.apply(d_x, log_multiplier) + output * d_log_multiplier
 
 
 def scale_amplitude(value, log_multiplier):
     """Apply a real exponential scale without overflowing the multiplier at a node."""
     # Beyond this interval every nonzero FP64 component already over/underflows.
-    # ldexp scales its mantissa directly, retaining exact zero and representable products.
     bounded = log_multiplier.clamp(-2048.0, 2048.0)
-    power = (bounded / math.log(2)).round().detach()
-    fraction = (bounded - power * math.log(2)).exp()
-    power = power.to(torch.int32)
     if value.is_complex():
         parts = torch.view_as_real(value.resolve_conj())
-        return torch.view_as_complex(_Ldexp.apply(parts * fraction[..., None], power[..., None]))
-    return _Ldexp.apply(value * fraction, power)
+        return torch.view_as_complex(_ScaleAmplitude.apply(parts, bounded[..., None]))
+    return _ScaleAmplitude.apply(value, bounded)
 
 
 def log_scale_axes(log_scale, batch: int, n_states: int, device: torch.device) -> torch.Tensor:

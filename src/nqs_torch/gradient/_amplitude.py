@@ -358,7 +358,7 @@ class AmplitudeTangentOperator:
     design_rows_local: int | None = None
     design_construction_peak_bytes: int | None = None
     _design_cache: torch.Tensor | None = None
-    _revision: tuple[int, ...] = ()
+    _revision: tuple[tuple[int, int], ...] = ()
 
     def __post_init__(self) -> None:
         self._revision = self.layout.version_signature()
@@ -400,12 +400,14 @@ class AmplitudeTangentOperator:
     def design_matrix(self) -> torch.Tensor:
         """Return realified FP64 [R_local, P] design matrix X with global X^T X = G."""
         self._check_revision()
-        if self._design_cache is None:
-            design = self.design_fn()
-            if self.metric_scale != 1.0:
-                design = design * (self.metric_scale**0.5)
-            self._design_cache = design
-        return self._design_cache
+        design = self._design_cache
+        if design is not None:
+            return design
+        design = self.design_fn()
+        if self.metric_scale != 1.0:
+            design = design * (self.metric_scale**0.5)
+        self._design_cache = design
+        return design
 
     def release_cache(self) -> None:
         self._design_cache = None

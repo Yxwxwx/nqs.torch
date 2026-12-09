@@ -361,13 +361,21 @@ class NES:
         scale_factor = self._reduction_factor(k)
 
         batch = state.draw_tuple_batch()
-        x_tuples = batch.configurations  # [B, K, L]
-        b, k_batch, n_sites = x_tuples.shape
-        if k_batch != k:
-            raise ValueError(f"TupleBatch has K={k_batch}, expected model n_states={k}")
-        device = x_tuples.device
         weights = batch.normalized_weights(parallel)
-        log_u = batch.log_measure.to(dtype=torch.float64, device=device)
+
+        def prepare_batch():
+            if batch.n_states != k:
+                raise ValueError(f"TupleBatch has K={batch.n_states}, expected model n_states={k}")
+            if batch.weights is None and batch.counts is None:
+                return batch.configurations, weights, batch.log_measure
+            # Exclude zero-mass rows before scale probes and determinant evaluation.
+            active = weights > 0
+            return batch.configurations[active], weights[active], batch.log_measure[active]
+
+        x_tuples, weights, log_u = before_collective(prepare_batch)
+        b, _, n_sites = x_tuples.shape
+        device = x_tuples.device
+        log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
         sampling_mode = getattr(state.sampling, "mode", "guided")
 

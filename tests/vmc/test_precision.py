@@ -515,6 +515,7 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
     # Exercise live operands in the existing graph implementations on Ada.
     monkeypatch.setattr(vjp_graph, "is_volta", lambda device: True)
     monkeypatch.setattr(wavefunction_graph, "is_volta", lambda device: True)
+    capture_supported = "2.14" <= torch.__version__ < "2.15"
 
     configs = x[:256]
     cotangent = torch.randn(len(configs), dtype=torch.complex128, device=x.device)
@@ -524,22 +525,26 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
 
     with precision_scope(model, "mixed", role="derivative"):
         replayed = replay_vjp(model, configs, cotangent, 256, covector)
-        assert replayed is not None
-        saved = replayed.clone()
-        torch.testing.assert_close(replayed, covector(configs, cotangent), atol=2e-12, rtol=0)
-        with torch.no_grad():
-            output = model.layers[4]
-            assert isinstance(output, nn.Linear) and output.bias is not None
-            output.bias.add_(0.01)
-        changed = replay_vjp(model, configs, cotangent * 0.5, 256, covector)
-        torch.testing.assert_close(changed, covector(configs, cotangent * 0.5), atol=2e-12, rtol=0)
-        assert torch.equal(saved, replayed)
+        assert (replayed is not None) == capture_supported
+        if replayed is not None:
+            saved = replayed.clone()
+            torch.testing.assert_close(replayed, covector(configs, cotangent), atol=2e-12, rtol=0)
+            with torch.no_grad():
+                output = model.layers[4]
+                assert isinstance(output, nn.Linear) and output.bias is not None
+                output.bias.add_(0.01)
+            changed = replay_vjp(model, configs, cotangent * 0.5, 256, covector)
+            torch.testing.assert_close(
+                changed, covector(configs, cotangent * 0.5), atol=2e-12, rtol=0
+            )
+            assert torch.equal(saved, replayed)
 
     states = x.repeat((3, 1))
     with torch.no_grad(), precision_scope(model, "mixed"):
         logs = _api._evaluate_states(model, states, 256, None, "auto")
         identity = precision_identity()
-        assert identity is not None and identity[0].neighbor_graph is not None
+        assert identity is not None
+        assert (identity[0].neighbor_graph is not None) == capture_supported
         expected_logs = _api._evaluate_states(model, states, 256, None, "torch")
         torch.testing.assert_close(logs, expected_logs, atol=2e-12, rtol=0)
 

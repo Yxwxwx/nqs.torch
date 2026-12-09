@@ -186,7 +186,8 @@ class _ColumnStateView(nn.Module):
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         scale = log_scale_axes(log_scale, len(x), 1, x.device)
-        return self._parent.amplitude(x, log_scale=scale)[:, self._col]
+        amplitude = getattr(self._parent, "amplitude")
+        return amplitude(x, log_scale=scale)[:, self._col]
 
 
 class LinearCombinationWavefunction(nn.Module):
@@ -196,6 +197,8 @@ class LinearCombinationWavefunction(nn.Module):
     """
 
     sample_log_reuse = False
+    coefficients: torch.Tensor
+    log_scales: torch.Tensor
 
     amplitude_supports_row_scale = True
 
@@ -241,8 +244,8 @@ class LinearCombinationWavefunction(nn.Module):
             c = self.coefficients[idx]
             if c == 0:
                 continue
-            amp = scaled_wavefunction(state, x, log_scale=scale + self.log_scales[idx])
-            term = c * amp
+            offset = scale + self.log_scales[idx] - c.abs().log()
+            term = c.sgn() * scaled_wavefunction(state, x, log_scale=offset)
             total = term if total is None else total + term
         if total is None:
             return x.new_zeros(len(x), dtype=self.coefficients.dtype)
