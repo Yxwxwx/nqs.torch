@@ -819,6 +819,28 @@ def test_sampling_measures():
         assert all(math.isfinite(v) for v in smp_ext.diagnostics["col_scales"])
         assert math.isfinite(smp_ext.diagnostics["det_anchor"])
 
+    # Born retries must refresh scales for both wholly nodal and finite-but-singular probes.
+    born_space = Space([[Q(), Q(), Q()]])
+    born = NESMetropolis(mode="born", n_chains=4, n_discard=0)
+    for initial in (-math.inf, 0.0):
+        family = StateCollection(
+            [
+                _ExtremeLogState([initial, 800.0, -math.inf], [0.0] * 3),
+                _ExtremeLogState([initial, -math.inf, 800.0], [0.0] * 3),
+            ]
+        )
+        batch, _ = born.sample_tuples(
+            born_space,
+            family,
+            n_tuples=16,
+            generator=torch.Generator().manual_seed(356),
+            state=nodal_st,
+        )
+        torch.testing.assert_close(batch.log_measure, torch.full_like(batch.log_measure, 3200.0))
+        assert born.diagnostics["col_scales"] == [800.0, 800.0]
+        assert born.diagnostics["guide_anchor_mode"] == "born_unweighted"
+        assert born.diagnostics["det_anchor"] is None
+
     # Bounded probe failure raises explicit anchor_not_found NumericalValueError
     fam_zero = StateCollection(
         [
@@ -1648,6 +1670,92 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         except RuntimeError:
             f1_probe_fault_caught = True
 
+        # U6.8: Direct sampler calls coordinate faults, even when rank 2 owns no samples.
+        def caught(call, error_type):
+            try:
+                call()
+            except error_type:
+                return (
+                    float(parallel.sum_(torch.ones((), dtype=torch.float64)).item()) == world_size
+                )
+            parallel.sum_(torch.zeros((), dtype=torch.float64))
+            return False
+
+        def nes_call(sampler):
+            sampler.sample_tuples(
+                space2_d,
+                fam_ce_d,
+                n_tuples=loc_n_w,
+                generator=torch.Generator().manual_seed(700 + rank),
+                parallel=parallel,
+            )
+
+        def fail_sweep(space, x, *, generator):
+            if rank == 1:
+                raise RuntimeError("injected rank-local sweep fault")
+            return x, None
+
+        class RetryGuide:
+            log_probability = space2_d.constrained_proposal.log_probability
+
+            def sample(self, n, *, generator):
+                raise RuntimeError("injected rank-local init retry fault")
+
+        def gm_call(sampler, *, state=None, model: nn.Module = fam_ce_d):
+            sampler.sample_measure(
+                space2_d,
+                model,
+                n_samples=loc_n_w,
+                generator=torch.Generator().manual_seed(710 + rank),
+                parallel=parallel,
+                state=state,
+            )
+
+        gm_nodal_model = _TableState(space2_d, np.array([0.0, 0.1]))
+        gm_state = MeasureSamplerState(torch.full((4, 1), int(rank != 1), dtype=torch.int64))
+        review_u68 = {
+            "arm": caught(lambda: nes_call(NESMetropolis(mode="ar_mh", n_chains=4)), TypeError),
+            "nes_sweep": caught(
+                lambda: nes_call(
+                    NESMetropolis(
+                        mode="guided",
+                        rule=fail_sweep,
+                        guide_jump_prob=0.0,
+                        n_chains=4,
+                        n_discard=0,
+                    )
+                ),
+                RuntimeError,
+            ),
+            "gm_sweep": caught(
+                lambda: gm_call(
+                    GuidedMixture(
+                        guide_strength=0.0,
+                        mode="metropolis",
+                        rule=fail_sweep,
+                        guide_jump_prob=0.0,
+                        n_chains=4,
+                        n_discard=0,
+                    )
+                ),
+                RuntimeError,
+            ),
+            "gm_init_retry": caught(
+                lambda: gm_call(
+                    GuidedMixture(
+                        guide=RetryGuide(),
+                        guide_strength=0.0,
+                        mode="metropolis",
+                        n_chains=4,
+                        n_discard=0,
+                    ),
+                    state=gm_state,
+                    model=gm_nodal_model,
+                ),
+                RuntimeError,
+            ),
+        }
+
         if rank == 0:
             # Single-rank reference on the exact same global batch
             st_ref = MultiState(
@@ -1674,6 +1782,7 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "f1_mixed_ok": f1_mixed_ok,
                     "f1_not_found_caught": f1_not_found_caught,
                     "f1_probe_fault_caught": f1_probe_fault_caught,
+                    "review_u68": review_u68,
                     "loss_diff": abs(ev_d.loss.item() - ev_r.loss.item()),
                     "force_diff": float((ev_d.force - ev_r.force).abs().max().item()),
                     "dir_diff": float((sol_d.direction - sol_r.direction).abs().max().item()),
@@ -1726,6 +1835,7 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "f1_mixed_ok": f1_mixed_ok,
                     "f1_not_found_caught": f1_not_found_caught,
                     "f1_probe_fault_caught": f1_probe_fault_caught,
+                    "review_u68": review_u68,
                     "bud_exc": bud_exc,
                     "snap_exc": snap_exc,
                     "des_exc": des_exc,
@@ -1766,6 +1876,7 @@ def test_distributed_multistate(tmp_path: Path):
     assert res["empty_step_finite"], "[U6] empty-rank live ExcitedVMC.step failed"
     assert res["real_obs_finite"], "[U6] real observable with empty rank failed"
     for r in range(3):
+        assert all(records[r]["review_u68"].values()), records[r]["review_u68"]
         assert records[r]["born_caught"], f"[U6] rank {r} missed singular Born coordination"
         assert records[r]["bud_exc"] == "MemoryError", (
             f"[U6/R1] rank {r} budget exc={records[r]['bud_exc']}"
@@ -1992,6 +2103,17 @@ def test_frozen_states_and_restart(tmp_path: Path):
         load_checkpoint(build_route_a(gs=5e-2), chk_a, fingerprint="hubbard3-route-a")
     drv_a_ok = build_route_a(seed=888)
     load_checkpoint(drv_a_ok, chk_a, fingerprint="hubbard3-route-a")
+    for split_groups in (False, True):
+        mismatch = build_route_a(seed=889)
+        params = list(mismatch.state.model.parameters())
+        groups = [{"params": params[:1]}, {"params": params[1:]}] if split_groups else params[:-1]
+        mismatch.optimizer = torch.optim.Adam(groups, lr=0.004)
+        mismatch.state.n_samples = 19
+        before = [p.detach().clone() for p in params]
+        with pytest.raises(ValueError, match="optimizer parameter groups"):
+            load_checkpoint(mismatch, chk_a, fingerprint="hubbard3-route-a")
+        assert mismatch.state.n_samples == 19 and mismatch.iteration == 0
+        assert all(torch.equal(p, old) for p, old in zip(params, before, strict=True))
     # R2 checkpoint atomic_step compatibility check + P1-3: failed load must NOT mutate live model/optimizer!
     p_before_fail_load = [p.detach().clone() for p in drv_a_ok.state.model.parameters()]
     with torch.no_grad():

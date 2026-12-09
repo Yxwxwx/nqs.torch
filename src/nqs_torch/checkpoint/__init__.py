@@ -27,7 +27,7 @@ __all__ = ["load_checkpoint", "load_checkpoint_metadata", "load_model_state", "s
 _FORMAT = "nqs-torch-vmc"
 _VERSION = 2
 _DYNAMICS_FORMAT = "nqs-torch-tdvp"
-_DYNAMICS_VERSION = 1
+_DYNAMICS_VERSION = 2
 _EXCITED_FORMAT = "nqs-torch-excited"
 _EXCITED_VERSION = 1
 
@@ -183,7 +183,7 @@ def _deserialize_sampler_state(payload, existing, device):
     raise ValueError(f"unknown checkpoint sampler state kind: {kind!r}")
 
 
-def _tdvp_identity(tdvp, fingerprint):
+def _tdvp_identity(tdvp, fingerprint, *, version=_DYNAMICS_VERSION):
     if not fingerprint:
         raise ValueError("supply a stable fingerprint for the operator and dynamics inputs")
     model = tdvp.state.model
@@ -207,6 +207,10 @@ def _tdvp_identity(tdvp, fingerprint):
         "adaptive": tdvp.integrator.adaptive,
         "active_layout": tdvp.layout.metadata()["active_entries"],
     }
+    if version >= 2:
+        mod_ids = _module_identities(model)
+        if mod_ids:
+            identity["module_identities"] = mod_ids
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -352,9 +356,9 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
     target, expected = published
     shared = local = None
     try:
-        if expected["world_size"] != parallel.size or expected["identity"] != _tdvp_identity(
-            tdvp, fingerprint
-        ):
+        version = int(cast(SupportsInt, expected["version"]))
+        identity = _tdvp_identity(tdvp, fingerprint, version=version)
+        if expected["world_size"] != parallel.size or expected["identity"] != identity:
             raise ValueError("dynamics checkpoint fingerprint or world size does not match")
         with h5py.File(target, "r") as file:
             if _dynamics_metadata(file) != expected:
@@ -739,6 +743,14 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
                 and saved_sampling["anchor_probe_size"] != driver.state.sampling.anchor_probe_size
             ):
                 raise ValueError("excited-state checkpoint anchor_probe_size does not match")
+        saved_groups = shared["optimizer"].get("param_groups", ())
+        live_groups = driver.optimizer.param_groups
+        if len(saved_groups) != len(live_groups) or any(
+            len(saved["params"]) != len(live["params"])
+            for saved, live in zip(saved_groups, live_groups, strict=True)
+        ):
+            raise ValueError("excited-state checkpoint optimizer parameter groups do not match")
+
         # Atomic preflight memory check for restored n_samples BEFORE mutating any live state.
         if (
             saved_n_samples is not None
@@ -892,11 +904,11 @@ def _dynamics_metadata(file):
     attrs = file.attrs
     if (
         attrs.get("format") != _DYNAMICS_FORMAT
-        or attrs.get("version") != _DYNAMICS_VERSION
+        or attrs.get("version") not in (1, _DYNAMICS_VERSION)
         or not attrs.get("complete")
     ):
         raise ValueError("incomplete or unsupported dynamics HDF5 checkpoint")
-    return {key: attrs[key] for key in ("generation", "identity", "world_size")}
+    return {key: attrs[key] for key in ("generation", "identity", "world_size", "version")}
 
 
 def load_checkpoint_metadata(path) -> dict[str, Any]:
@@ -918,8 +930,8 @@ def load_checkpoint_metadata(path) -> dict[str, Any]:
             meta = _dynamics_metadata(file)
             return {
                 "format": fmt,
-                "version": int(cast(SupportsInt, file.attrs["version"])),
                 **meta,
+                "version": int(cast(SupportsInt, meta["version"])),
                 "step_index": int(cast(SupportsInt, file.attrs["step_index"])),
                 "dynamics": _hdf5.read(file["dynamics"]),
             }

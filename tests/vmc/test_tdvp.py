@@ -3,8 +3,10 @@
 from copy import deepcopy
 from multiprocessing.process import BaseProcess
 from pathlib import Path
+from shutil import copyfile
 from typing import cast
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -14,7 +16,7 @@ from torch import nn
 from torch.multiprocessing.spawn import start_processes
 
 from nqs_torch import HamiltonianDriver, Q
-from nqs_torch.checkpoint import load_checkpoint, load_model_state, save_checkpoint
+from nqs_torch.checkpoint import _tdvp_identity, load_checkpoint, load_model_state, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import TDVP, VMC
 from nqs_torch.dynamics import (
@@ -2012,7 +2014,13 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
 
     # Part 3: Dynamics checkpoint round-trip (continuous 4 steps == 2 steps + save/load + 2 steps)
     # Also tests frozen parameters and mismatch rejection!
-    m_cont = FrozenBackboneAnsatz(2, hidden=4, seed=703)
+    class IdentifiedBackbone(FrozenBackboneAnsatz):
+        activation = "tanh"
+
+        def checkpoint_identity(self):
+            return {"activation": self.activation}
+
+    m_cont = IdentifiedBackbone(2, hidden=4, seed=703)
     for p in m_cont.trunk.parameters():
         p.requires_grad_(False)
     m_split = deepcopy(m_cont)
@@ -2065,6 +2073,18 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
     # Mismatched fingerprint is rejected
     with pytest.raises(ValueError, match="fingerprint"):
         load_checkpoint(d_res, chk, fingerprint="wrong-fp")
+    m_resume.activation = "different"
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_checkpoint(d_res, chk, fingerprint="u7-tdvp-test")
+    m_resume.activation = "tanh"
+
+    legacy = tmp_path / "tdvp-v1.chk"
+    copyfile(chk, legacy)
+    with h5py.File(legacy, "r+") as file:
+        file.attrs["version"] = 1
+        file.attrs["identity"] = _tdvp_identity(d_split, "u7-tdvp-test", version=1)
+    load_checkpoint(d_res, legacy, fingerprint="u7-tdvp-test")
+    assert d_res.step_index == d_split.step_index and d_res.time == d_split.time
     load_checkpoint(d_res, chk, fingerprint="u7-tdvp-test")
     d_res.run(n_steps=2, observe={"Mx": Mx})
     for p1, p2 in zip(m_cont.parameters(), m_resume.parameters(), strict=True):
