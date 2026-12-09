@@ -30,7 +30,12 @@ from nqs_torch.models.spin import Couple, Spin, prepare_spin_expansion
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import GuidedMixture, NESMetropolis
-from nqs_torch.sampler.rules import CompositeRule, ConstrainedRule, UniformExcitationRule
+from nqs_torch.sampler.rules import (
+    CompositeRule,
+    ConstrainedRule,
+    FermionHopRule,
+    UniformExcitationRule,
+)
 from nqs_torch.vqs import MultiState
 
 
@@ -80,8 +85,10 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
             )
         )
     family = StateCollection(heads)
+    rules = {"single": FermionHopRule, "uniform": UniformExcitationRule, "global": ConstrainedRule}
+    proposal_names = cfg.get("proposal_rules", ("uniform", "global"))
     rule = CompositeRule(
-        (UniformExcitationRule(), ConstrainedRule()),
+        tuple(rules[name]() for name in proposal_names),
         probabilities=tuple(cfg["proposal_probabilities"]),
     )
     sampler = NESMetropolis(guide=H.space.constrained_proposal, rule=rule, **cfg["sampler"])
@@ -114,6 +121,14 @@ def configure_stage(engine, stage):
     engine.preconditioner = replace(engine.preconditioner, diag_shift=stage["diag_shift"])
     for group in engine.optimizer.param_groups:
         group["lr"] = stage["learning_rate"]
+
+
+def parameter_sha256(model):
+    digest = hashlib.sha256()
+    for name, tensor in model.named_parameters():
+        digest.update(name.encode())
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def evaluate(engine, rule, settings):
@@ -195,6 +210,7 @@ def run(args, device, parallel):
     if checkpoint.exists() and not args.resume:
         raise FileExistsError(f"checkpoint already exists at {checkpoint}; use --resume")
     engine, rule = build_run(cfg, manifest, integrals, device=device, parallel=parallel)
+    initial_sha256 = parameter_sha256(engine.state.model)
 
     def log(payload):
         with (output / f"rank-{parallel.rank}.jsonl").open("a") as file:
@@ -226,6 +242,7 @@ def run(args, device, parallel):
             torch_version=torch.__version__,
             cuda_version=torch.version.cuda,
             parameters=sum(p.numel() for p in engine.state.model.parameters()),
+            initialized_parameters_sha256=initial_sha256,
             seconds=perf_counter() - started,
         )
     )

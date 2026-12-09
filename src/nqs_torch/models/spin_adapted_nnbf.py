@@ -463,6 +463,7 @@ class SpinAdaptedNNBF(nn.Module):
                         self.execution,
                         real_projection,
                         phase,
+                        self._operator_budget // (64 * max(1, occupied.shape[1] ** 2) + 128),
                     )
                 )
         return result[0] if len(result) == 1 else torch.cat(result)

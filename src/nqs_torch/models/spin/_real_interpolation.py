@@ -4,21 +4,21 @@ from math import comb, sqrt
 
 import numpy as np
 
-from ._cg_tree import blocks, compact, string_coefficient
+from ._cg_tree import Spin, compact, string_coefficient
 
 
 def real_interpolation(tree, two_sz, max_terms, budget):
     tree = compact(tree)
-    sizes = blocks(tree)
-    if len(sizes) > 2:
-        raise ValueError("real_interpolation requires at most two symmetric spin leaves")
     n_beta = (tree.slots - two_sz) // 2
-    if len(sizes) == 1:
+    if isinstance(tree, Spin):
         if 32 * tree.slots + 96 > budget:
             raise MemoryError("real interpolation needs one term; increase its spin plan budget")
         _, coefficient = string_coefficient(tree, iter((n_beta,)))
         return np.ones((1, tree.slots, 2)), np.asarray([coefficient]), 0.0
+    if not isinstance(tree.left, Spin) or not isinstance(tree.right, Spin):
+        raise ValueError("real_interpolation requires at most two symmetric spin leaves")
 
+    sizes = (tree.left.slots, tree.right.slots)
     axis = 0 if sizes[0] < sizes[1] else 1
     count = sizes[axis] + 1
     if count > max_terms or count * (32 * tree.slots + 64 + 32 * count) > budget:

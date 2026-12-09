@@ -4,6 +4,7 @@ from functools import partial
 
 import torch
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_triton_cofactors
 
 from ._determinant import _cofactors, accumulate_terms, finish_sum, signed_log
@@ -104,7 +105,16 @@ class _SpinSum(torch.autograd.Function):
 
 
 def spin_slater(
-    spatial, spins, factors, weights, log_scale, chunk, execution, real_projection, basis_phase
+    spatial,
+    spins,
+    factors,
+    weights,
+    log_scale,
+    chunk,
+    execution,
+    real_projection,
+    basis_phase,
+    inference_capacity,
 ):
     """Evaluate on gathered rows; factors [R,2,N] and weights [R] are fixed."""
     dtype = torch.promote_types(factors.dtype, weights.dtype)
@@ -121,9 +131,33 @@ def spin_slater(
         accelerator = cofactors
     if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
         execution = "torch"
-    value, peak = _SpinSum.apply(
-        spatial, spins, factors, weights, scale, chunk, execution, real_projection, accelerator
-    )
+    group_sets = inference_capacity // max(1, len(spatial) * min(len(weights), chunk))
+    if (
+        spatial.ndim == 4
+        and len(spatial) > 0
+        and group_sets >= 2
+        and execution == "auto"
+        and nvidia_arch(spatial.device) == (8, 9)
+        and spatial.dtype == factors.dtype == torch.float64
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+    ):
+        # Share the occupied spin factors and one batched LU launch across orbital sets.
+        peak = spatial.new_full((len(spatial), 1), -torch.inf)
+        total = spatial.new_zeros(len(spatial))
+        for orbitals in spatial.split(group_sets, dim=1):
+            sets = orbitals.shape[1]
+            for group, w in zip(factors.split(chunk), weights.split(chunk), strict=True):
+                ids = torch.arange(len(group), device=spins.device)
+                spin = group[ids[None, :, None], spins[:, None, :]]
+                matrices = (orbitals[:, :, None] * spin[:, None]).flatten(1, 2)
+                total, peak = accumulate_terms(total, peak, matrices, w.repeat(sets), execution)
+        value, peak = finish_sum(total, peak, scale)
+    else:
+        value, peak = _SpinSum.apply(
+            spatial, spins, factors, weights, scale, chunk, execution, real_projection, accelerator
+        )
     if basis_phase is not None:
         value = value * basis_phase
     return signed_log(value, peak[:, 0]) if log_scale is None else value
