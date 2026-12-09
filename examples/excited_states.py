@@ -26,7 +26,7 @@ from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import OneBodyOperator, estimate_subspace
 from nqs_torch.memory import MemoryPolicy
-from nqs_torch.models import NNBF, StateCollection, Transformer
+from nqs_torch.models import NNBF, MLPPhase, StateCollection, Transformer
 from nqs_torch.objective import NES, OverlapPenalty
 from nqs_torch.sampler import ExactSum, GuidedMixture, NESMetropolis
 from nqs_torch.vqs import MultiState
@@ -56,27 +56,6 @@ class Correlator(nn.Module):
         return torch.complex(logabs, phase)
 
 
-class NonlinearPhaseMLP(nn.Module):
-    """Many-body phase network for autoregressive Transformer wavefunctions.
-
-    The default 1-body additive phase cannot represent multi-site fermionic sign
-    structure, and tiny initial phases sit near a real-Hamiltonian saddle point.
-    Passing a small nonlinear phase head with O(pi) initial spread keeps the
-    solver and driver completely ansatz-agnostic.
-    """
-
-    def __init__(self, n_sites: int, hidden: int = 16, init_phase_std: float = math.pi):
-        super().__init__()
-        self.fc1 = nn.Linear(4 * n_sites, hidden, dtype=torch.float64)
-        self.fc2 = nn.Linear(hidden, 1, dtype=torch.float64)
-        nn.init.normal_(self.fc2.weight, mean=0.0, std=init_phase_std / math.sqrt(hidden))
-        nn.init.zeros_(self.fc2.bias)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features = torch.nn.functional.one_hot(x.long(), 4).to(self.fc1.weight.dtype).flatten(1)
-        return self.fc2(torch.tanh(self.fc1(features))).squeeze(-1)
-
-
 def make_model(H, kind: str, seed: int) -> nn.Module:
     torch.manual_seed(seed)
     if kind == "physical":
@@ -88,6 +67,9 @@ def make_model(H, kind: str, seed: int) -> nn.Module:
             dtype=torch.float64,
         )
     if kind == "transformer":
+        # The default 1-body additive phase cannot represent multi-site fermionic signs,
+        # and tiny initial phases sit near a real-Hamiltonian saddle point. Passing the
+        # public full-configuration MLPPhase keeps the solver and driver ansatz-agnostic.
         return Transformer(
             H.space,
             d_model=16,
@@ -95,7 +77,13 @@ def make_model(H, kind: str, seed: int) -> nn.Module:
             n_layers=1,
             dim_feedforward=32,
             complex_phase=True,
-            phase_model=NonlinearPhaseMLP(len(H.space.dims), hidden=16, init_phase_std=math.pi),
+            phase_model=MLPPhase(
+                local_dims=H.space.dims,
+                hidden_sizes=(16,),
+                activation="tanh",
+                init_output_weight_scale=math.pi,
+                dtype=torch.float64,
+            ),
             dtype=torch.float64,
         )
     if kind == "tn_hybrid":

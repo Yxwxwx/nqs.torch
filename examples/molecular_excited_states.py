@@ -1,22 +1,33 @@
-"""Molecular excited-state VMC with frozen integrals, SpinAdaptedNNBF (D>1), and S^2 checks.
+"""Molecular excited-state VMC with frozen integrals, SpinAdaptedNNBF (D>1), and staged save/resume.
 
 PySCF is imported only at the integral-extraction boundary to produce frozen
 molecular integrals and an independent FCI reference for a small active space
 (linear H4 / STO-3G, 4e/4o). The core excited-state solvers (OverlapPenalty and
 NES) consume only the resulting Hamiltonian and spin-adapted models.
 
+Supports deterministic staged (N, lr, diag_shift, warmup) training and strict
+checkpoint save/resume across stage boundaries via ``--protocol``, ``--resume``,
+and ``--output``.
+
 Run:
     .venv/bin/python examples/molecular_excited_states.py --two-s 0 --n-roots 2
+    .venv/bin/python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
+    .venv/bin/python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import torch
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch.checkpoint import load_checkpoint, load_checkpoint_metadata, save_checkpoint
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import OneBodyOperator, estimate_subspace
 from nqs_torch.memory import MemoryPolicy
@@ -24,7 +35,96 @@ from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.objective import NES, OverlapPenalty
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import ExactSum, NESMetropolis
+from nqs_torch.sampler.rules import CompositeRule, ConstrainedRule, UniformExcitationRule
 from nqs_torch.vqs import MultiState
+
+
+@dataclass(frozen=True)
+class Stage:
+    """One fixed training stage indexed by committed ``engine.iteration``."""
+
+    until: int
+    n_tuples: int
+    learning_rate: float
+    diag_shift: float
+    warmup_sweeps: int = 0
+
+
+def default_stages(n_steps: int) -> tuple[Stage, ...]:
+    mid = max(1, n_steps // 2)
+    if mid >= n_steps:
+        return (
+            Stage(
+                until=n_steps, n_tuples=256, learning_rate=0.15, diag_shift=2e-3, warmup_sweeps=0
+            ),
+        )
+    return (
+        Stage(until=mid, n_tuples=256, learning_rate=0.15, diag_shift=2e-3, warmup_sweeps=0),
+        Stage(until=n_steps, n_tuples=512, learning_rate=0.05, diag_shift=1e-3, warmup_sweeps=4),
+    )
+
+
+def load_stages(protocol_path: str | None, n_steps: int) -> tuple[Stage, ...]:
+    if protocol_path is None:
+        return default_stages(n_steps)
+    p = Path(protocol_path)
+    if not p.is_file():
+        raise FileNotFoundError(
+            f"protocol file not found: {p}. Provide a JSON file with a 'stages' list of "
+            "{until, n_tuples, learning_rate, diag_shift, warmup_sweeps}."
+        )
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if "stages" not in raw or not raw["stages"]:
+        raise ValueError("protocol JSON must define a non-empty 'stages' list")
+    return tuple(
+        Stage(
+            until=int(s["until"]),
+            n_tuples=int(s["n_tuples"]),
+            learning_rate=float(s["learning_rate"]),
+            diag_shift=float(s["diag_shift"]),
+            warmup_sweeps=int(s.get("warmup_sweeps", 0)),
+        )
+        for s in raw["stages"]
+    )
+
+
+def stage_at(iteration: int, stages: tuple[Stage, ...]) -> tuple[int, Stage]:
+    for idx, stg in enumerate(stages):
+        if iteration < stg.until:
+            return idx, stg
+    raise StopIteration
+
+
+def schedule_fingerprint(
+    *,
+    bond: float,
+    two_s: int,
+    n_roots: int,
+    n_orbital_sets: int,
+    use_mc: bool,
+    stages: tuple[Stage, ...],
+) -> str:
+    payload = {
+        "system": "H4_STO3G",
+        "bond": float(bond),
+        "two_s": int(two_s),
+        "n_roots": int(n_roots),
+        "n_orbital_sets": int(n_orbital_sets),
+        "mc": bool(use_mc),
+        "stages": [
+            {
+                "until": s.until,
+                "n_tuples": s.n_tuples,
+                "learning_rate": s.learning_rate,
+                "diag_shift": s.diag_shift,
+                "warmup_sweeps": s.warmup_sweeps,
+            }
+            for s in stages
+        ],
+    }
+    return (
+        "h4-staged-" + hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+    )
 
 
 def extract_h4_integrals(bond_angstrom: float = 1.2):
@@ -59,8 +159,17 @@ def main():
     )
     parser.add_argument("--n-steps", type=int, default=150)
     parser.add_argument(
+        "--stop-at",
+        type=int,
+        default=None,
+        help="Optional earlier iteration to pause and save checkpoint under the same full schedule.",
+    )
+    parser.add_argument(
         "--mc", action="store_true", help="Use guided NESMetropolis instead of ExactSum."
     )
+    parser.add_argument("--protocol", type=str, default=None, help="Optional JSON stage schedule.")
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path to resume from.")
+    parser.add_argument("--output", type=str, default=None, help="Checkpoint path to save on exit.")
     args = parser.parse_args()
 
     h1, g2, ecore, fci_e, fci_s2 = extract_h4_integrals(args.bond)
@@ -73,12 +182,35 @@ def main():
     driver.initialize_system(4, target=driver.Q(4, two_sz))
     H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
 
+    stages = load_stages(args.protocol, args.n_steps)
+    fp = schedule_fingerprint(
+        bond=args.bond,
+        two_s=args.two_s,
+        n_roots=args.n_roots,
+        n_orbital_sets=args.n_orbital_sets,
+        use_mc=args.mc,
+        stages=stages,
+    )
+
     print(
         f"H4 (R={args.bond} A, STO-3G) | 2S={args.two_s}, 2Sz={two_sz} | "
         f"PySCF FCI target roots (Eh): {np.round(sector_ref, 6)}"
     )
 
-    # Route B: Spin-adapted NES with D_orb = n_orbital_sets
+    # Determine initial (or saved) preconditioner diag_shift so checkpoint identity matches strictly
+    init_diag_shift = stages[0].diag_shift
+    init_n_tuples = stages[0].n_tuples
+    if args.resume is not None:
+        resume_path = Path(args.resume)
+        if not resume_path.is_file():
+            raise FileNotFoundError(
+                f"resume checkpoint not found: {resume_path}. Run once with --output to create it."
+            )
+        meta = load_checkpoint_metadata(resume_path)
+        saved_prec = meta.get("excited", {}).get("preconditioner") or {}
+        if saved_prec.get("diag_shift") is not None:
+            init_diag_shift = float(saved_prec["diag_shift"])
+
     states = []
     for root in range(args.n_roots):
         torch.manual_seed(400 + root)
@@ -93,10 +225,13 @@ def main():
             )
         )
     family = StateCollection(states)
+    rule = CompositeRule((UniformExcitationRule(), ConstrainedRule()), probabilities=(0.8, 0.2))
     sampling = (
         NESMetropolis(
             guide=H.space.constrained_proposal,
             guide_strength=1e-2,
+            rule=rule,
+            guide_jump_prob=0.1,
             mode="guided",
             n_chains=32,
             n_discard=16,
@@ -108,7 +243,7 @@ def main():
         H.space,
         model=family,
         sampling=sampling,
-        n_samples=512,
+        n_samples=init_n_tuples,
         seed=42,
         memory=MemoryPolicy(budget_bytes=2 << 30),
     )
@@ -116,10 +251,39 @@ def main():
         H,
         state=state,
         objective=NES(energy_reduction="sum"),
-        optimizer=torch.optim.SGD(family.parameters(), lr=0.15),
-        preconditioner=MinSR(diag_shift=1e-3),
+        optimizer=torch.optim.SGD(family.parameters(), lr=stages[0].learning_rate),
+        preconditioner=MinSR(diag_shift=init_diag_shift, solver="cholesky"),
     )
-    engine.run(n_steps=args.n_steps)
+
+    if args.resume is not None:
+        load_checkpoint(engine, args.resume, fingerprint=fp)
+        print(
+            f"Resumed from {args.resume} at iteration={engine.iteration}, "
+            f"n_samples={engine.state.n_samples}, diag_shift={engine.preconditioner.diag_shift}"
+        )
+
+    stage_boundaries = {0} | {s.until for s in stages[:-1]}
+    target_iter = min(args.n_steps, stages[-1].until)
+    if args.stop_at is not None:
+        target_iter = min(target_iter, args.stop_at)
+    while engine.iteration < target_iter:
+        stg_idx, stg = stage_at(engine.iteration, stages)
+        if engine.iteration in stage_boundaries:
+            engine.state.n_samples = stg.n_tuples
+            engine.preconditioner = replace(engine.preconditioner, diag_shift=stg.diag_shift)
+            for g in engine.optimizer.param_groups:
+                g["lr"] = stg.learning_rate
+            if engine.iteration > 0 and stg.warmup_sweeps > 0 and args.mc:
+                w_info = engine.state.warmup_chains(stg.warmup_sweeps)
+                print(
+                    f"Stage {stg_idx} boundary warmup at iter={engine.iteration}: "
+                    f"sweeps={w_info['sweeps_discarded']}, acc={w_info.get('acceptance_rate')}"
+                )
+        engine.step(diagnostics=(engine.iteration % 25 == 0 or engine.iteration + 1 == target_iter))
+
+    if args.output is not None:
+        save_checkpoint(engine, args.output, fingerprint=fp)
+        print(f"Saved checkpoint to {args.output} at iteration={engine.iteration}")
 
     # Independent frozen evaluation with S^2 and one-body transition observable
     z_op = OneBodyOperator(H.space, np.diag([-1.5, -0.5, 0.5, 1.5]))
@@ -138,7 +302,7 @@ def main():
     print(f"Transition |<i|z|j>|: {np.round(est.observables['z_dipole'].abs().numpy(), 4)}")
 
     # Route A sequential check for the first two roots
-    if not args.mc and args.n_roots >= 2:
+    if not args.mc and args.n_roots >= 2 and args.resume is None:
         beta = float(sector_ref[-1] - sector_ref[0]) + 1.0
         refs = []
         for root in range(args.n_roots):

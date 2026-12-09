@@ -31,7 +31,7 @@
 跨态矩阵元与 NES 局域作用统一通过 `nqs_torch.local_energy.apply_operator` 计算 $B_{ia} = e^{-s_{ia}} (\hat{H}\psi_a)(x_i)$。系统对每个唯一物理组态 $x_i$ 只生成一次 Hamiltonian bra 行连接并复用到全部 $K$ 个候选列，绝不通过 $E_{\mathrm{loc},a}(x_i)\psi_a(x_i)$ 恢复，避免节点处的 $0\times\infty$。
 
 - 当单个矩阵元 $\Phi_{ia} = 0$ 而 $\Phi(X)$ 仍可逆时，原始作用与幅值导数完全精确。
-- 在离散 Hilbert 空间中，整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处的导数不能直接忽略。默认 `NESMetropolis(mode="guided")` 直接使用归一化全支持 guide $r(x)$（`guide_anchor_mode="normalized_guide"`，默认 `H.space.constrained_proposal`）构造目标测度 $u(X) = e^{-2 s_\Omega}|\Omega(X)|^2 + \varepsilon \prod_{i=1}^K r(x_i)$，其中 $s_\Omega$ 为活跃链上全局同步的行列式对数锚点。不再减去参考组态的 `log r` 锚点，保证跨步延续链上的真实 guide 质量具备与 Hilbert 空间维度无关的上界 $\pi_g \le \varepsilon / (K! + \varepsilon)$（`GuidedMixture` 在默认单位权重或归一化权重 $\sum_a w_a \ge 1$ 下满足 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon) \le \varepsilon / (1 + \varepsilon)$），同时保持整体节点处的全支持；梯度与 metric 仍通过无 jitter、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia} \operatorname{cof}_{ia}(\Phi) B_{ia}$ 及多项式导数 `node_safe_det` 计算。
+- 在离散 Hilbert 空间中，整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处的导数不能直接忽略。默认 `NESMetropolis(mode="guided")` 直接使用归一化全支持 guide $r(x)$（`guide_anchor_mode="normalized_guide"`，默认 `H.space.constrained_proposal`）构造目标测度 $u(X) = e^{-2 s_\Omega}|\Omega(X)|^2 + \varepsilon \prod_{i=1}^K r(x_i)$，其中 $s_\Omega$ 来自实际非零 witness 元组的全局同步对数锚点。在离散有序元组上存在有效非零 witness（$A = |\Omega(X_*)|^2 \le \det S$）时，真实 guide 质量具备与 Hilbert 空间维度无关的上界 $\pi_g \le \varepsilon / (K! + \varepsilon)$（`GuidedMixture` 在每个分量均具非零 witness 时满足 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$），同时保持整体节点处的全支持。若初始探针在所有 rank 上全为节点/奇异，采样器会从归一化全支持 guide 执行有界独立探测（`anchor_probe_batches`、`anchor_probe_size`），先跨 rank 安全更新统一列缩放再评估行列式，并在最终冻结的同一 $u$ 下重算初末概率；达到探测上限仍无 witness 时全 rank 协调抛出 `NumericalValueError`（`anchor_not_found`，不宣称证明全局秩亏）。正常有限 witness 路径完全跳过探测，不增加任何 RNG 消耗或 collective。梯度与 metric 仍通过无 jitter、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia} \operatorname{cof}_{ia}(\Phi) B_{ia}$ 及多项式导数 `node_safe_det` 计算。
 - 纯行列式 Born 路径（`mode="born"`）是具有明确支持条件的显式快路径；遇到奇异 $\Phi$ 时在所有 rank 协调抛出 `NumericalFailure`，不会静默修改目标。
 
 ### 路线 A：顺序 Overlap Penalty 与冻结低态
@@ -47,7 +47,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - `state.freeze(index=0)` 生成完全不可变（`eval()` 且 `requires_grad=False`）、与活跃模型存储隔离的 `FrozenState`（完整深拷贝参数、buffer、共享主干、自旋展开与 TN 张量）。传入未冻结或共享存储的普通 `nn.Module` 会被显式拒绝。
 - `SubspaceProjectorPenalty` 提供对参考态基变换不变的子空间投影罚项 $\Phi_{\mathrm{low}} S_{\mathrm{low}}^{-1} \Phi_{\mathrm{low}}^\dagger$，显式检查参考 Gram 秩，不与 `OverlapPenalty(mode="state_sum")` 静默互换。
 - `AdaptiveBetaSchedule` 为显式可选的窗口自适应调度器，可写入 checkpoint，不会因单批噪声随意修改 $\beta$。
-- **自回归 `Transformer` 相位表达**：在存在符号阻挫的电子 Hamiltonian 上，默认一体加性相位无法表达多体符号关联，且极小初始相位位于实 Hamiltonian 驻点附近。建议通过组合式 `phase_model` 参数传入带 $O(\pi)$ 初始散布的多体非线性相位网络（参见 `examples/excited_states.py`），并配合 `GuidedMixture(mode="auto")` 自动启用精确 `ar_mixture` 抽样。
+- **自回归 `Transformer` 相位表达（`MLPPhase`）**：在存在符号阻挫的电子 Hamiltonian 上，默认一体加性相位无法表达多体符号关联，且极小初始相位位于实 Hamiltonian 驻点附近。可通过 `Transformer(..., phase_model=MLPPhase(local_dims=space.dims, hidden_sizes=(16,), activation="tanh", init_output_weight_scale=math.pi))` 注入公共全组态非线性相位网络，并配合 `GuidedMixture(mode="auto")` 自动启用精确 `ar_mixture` 抽样。`init_output_weight_scale` 控制输出线性层权重标准差（`scale / sqrt(last_hidden)`），不等同于输出相位 $\phi(x)$ 的精确标准差；可使用 `phase_spread_diagnostics(phase_model, probe_x)` 在无 ED 探针批次上测量实际相位散布与圆周色散 $D_\phi = 1 - |\mathbb{E}_{q_0} e^{i\phi(x)}|^2$。`MLPPhase` 支持异构 `local_dims`、空 batch、`vmap`/JVP/VJP、`Transformer` 设备一致性校验、`MemoryPolicy` 工作区计费以及包含激活/编码/初始化语义的 checkpoint 身份；为波函数附加任意相位不保持总自旋 $S^2$ 纯度。
 
 ### 路线 B：Natural Excited States（NES）与 `sum`/`mean` 正则化尺度
 
@@ -83,7 +83,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
   - 每个副本必须保持主估计的目标秩；只要**任一**副本降秩或求解失败，`energy_errors` 与 `gap_errors` 均返回 `None`，并在 `sampling_diagnostics` 中显式给出 `statistical_status`（`"rank_unstable"` / `"invalid_blocks"` / `"insufficient_samples"` / `"unavailable_metadata"` / `"disabled"`）、`requested_rank`、`full_rank`、`min_replica_rank`、`n_blocks_used`、`invalid_blocks` 与 `invalid_reasons`，绝不删副本或按 `min_len` 截断后继续输出普通 SE。
   - 等长多链按整链分块；单链需提供连续 `time_ids`；经 `.coalesce()` 去重丢失链/时间结构或链长不等时返回 `energy_errors=None`。
   - 分别报告 `quadrature_weight_ess`、逐态 `state_importance_ess` 与基于链的 `mcmc_tau_int`（局域 trace 代理的正序列自相关时间），不将相关样本数混报为 ESS。
-  - **能量平移不变的简并聚类**：`degenerate_clusters` 采用绝对能量间隔阈值 `degeneracy_gap_tol`（默认 `1e-5`，Hamiltonian 能量单位，对核排斥能 / `ecore` 常数平移严格不变），记录为 `degeneracy_clustering_basis="point_estimate_absolute_gap"`；MC 误差棒区间重叠则单独报告于 `mc_unresolved_adjacent_pairs`，不与物理近简并标签混用。
+  - **能量平移不变的简并聚类与简并统计边界**：`degenerate_clusters` 采用绝对能量间隔阈值 `degeneracy_gap_tol`（默认 `1e-5`，Hamiltonian 能量单位，对核排斥能 / `ecore` 常数平移严格不变），记录为 `degeneracy_clustering_basis="point_estimate_absolute_gap"`；MC 误差棒区间重叠则单独报告于 `mc_unresolved_adjacent_pairs`，不与物理近简并标签混用。逐根 Bonferroni jackknife 区间适用于间隔充分的非简并根；对精确简并或统计未分辨简并簇，应基于公共测度链块充分统计量 $(S_b, H_b - E_c S_b)$ 构造矩阵层联合名义置信集合并做广义谱确定性传播，不对物理 $S$ 添加正则化也不删根。
 
 ## 自旋适配模型的多空间轨道组扩展（`n_orbital_sets`）
 
@@ -99,16 +99,19 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 python examples/excited_states.py --ansatz all --route both
 ```
 
-运行冻结积分 H₄ 分子示例（`SpinAdaptedNNBF` $D=2$、PySCF FCI 参考、$\langle S^2\rangle$ 与跃迁偶极矩）：
+运行冻结积分 H₄ 分子示例（`SpinAdaptedNNBF` $D=2$、PySCF FCI 参考、$\langle S^2\rangle$、跃迁偶极矩以及跨阶段保存/恢复）：
 
 ```bash
 python examples/molecular_excited_states.py --two-s 0 --n-roots 2
 python examples/molecular_excited_states.py --two-s 2 --n-roots 2
+python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
+python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 ```
 
-## Checkpoint、硬件资格与论文复现边界
+## Checkpoint、分阶段调度、硬件资格与论文复现边界
 
-- `save_checkpoint` / `load_checkpoint` 支持版本化原子 HDF5 格式（`nqs-torch-excited` v1），保存模型权重、参数共享映射、冻结参考态指纹、优化器状态、求解器/采样/guide 配置、事务选项（`atomic_step`、`max_retries`）、`AdaptiveBetaSchedule` 状态、`MeasureSamplerState` / `TupleSamplerState` 及各 rank 的 CPU/CUDA/sampler/estimator 随机流。
+- `save_checkpoint` / `load_checkpoint` 支持版本化原子 HDF5 格式（`nqs-torch-excited` v1），保存模型权重、子模块语义身份（如 `MLPPhase`）、参数共享映射、冻结参考态指纹、优化器状态、求解器/采样/guide 配置（含 `n_samples`、`anchor_probe_batches`、`anchor_probe_size`）、事务选项（`atomic_step`、`max_retries`）、`AdaptiveBetaSchedule` 状态、`MeasureSamplerState` / `TupleSamplerState`、`iteration` / `next_iteration` 及各 rank 的 CPU/CUDA/sampler/estimator 随机流。
+- **分阶段 `N / lr / diag_shift` 续算与显式链预热**：checkpoint 保存已完成 `iteration` 步后实际应用的配置（`next_iteration == iteration`）。恢复时先通过 `load_checkpoint_metadata(path)` 读取保存阶段的 `diag_shift`/`n_samples` 构造匹配的 `MinSR`，再调用严格校验身份的 `load_checkpoint(engine, path, fingerprint=...)`；后者在修改任何活跃状态前先按待恢复的 `n_samples` 完成内存预检（预算不足时抛出 `MemoryError` 且保持模型、优化器、RNG 与链零污染）。跨阶段切换冻结 `MinSR` 请使用 `dataclasses.replace`；持续链在阶段边界需要额外混合时，调用显式 `state.warmup_chains(n_sweeps)`（或 `state.reset(chains=True)` 重置冷链），仅修改 `n_discard` 不会对已有持续链重新热化。
 - **已验证硬件**：本地 Slurm CPU 与自有 1–2× NVIDIA RTX 4090 D（`float64`/`complex128`，CUDA 12.6，PyTorch 2.12.1+cu126）。保留 SM70（Volta V100）可移植路径，但本轮未运行 Volta 硬件资格验证。
 - **从头 MC 训练与冻结快照分离**：从头 MC 训练使用独立随机初始化并记录初态哈希，不读取 FullSum 预训练参数冒充从头 MC；任何 FullSum 预训练快照均单独标注 `fullsum_pretrain_frozen_snapshot`。
 - **基准标签**：严格区分 `unit_oracle`、`same_hamiltonian`、`adapted_protocol`、`short_prefix` 与 `paper_protocol_pending`，公开 arXiv:2611.22735v1 缺失的 SI 项绝不猜测或误标 `paper_reproduction`。对于 Fe₂S₂（`CAS(30e,20o)`、$2M_S=0$、`ECORE=0.0`），公开 Li–Chan FCIDUMP 提供单重态基态 DMRG 参考值（`-116.6056091 Eh`，不含核能量偏置），而 $S_0$–$S_2$ 多态论文精确复现仍保持 `paper_protocol_pending`。
