@@ -5,6 +5,19 @@ import torch
 from ._dispatch import use_cublas_slogdet, use_warp_slogdet
 
 
+def repeated_rows(matrix: torch.Tensor, *, signed: bool = False) -> torch.Tensor:
+    """Mark exactly equal rows, optionally treating an overall sign as equivalent."""
+    n_rows = matrix.shape[-2]
+    if n_rows < 2:
+        return torch.zeros(matrix.shape[:-2], device=matrix.device, dtype=torch.bool)
+    i, j = torch.tril_indices(n_rows, n_rows, offset=-1, device=matrix.device)
+    left, right = matrix[..., i, :], matrix[..., j, :]
+    same = (left == right).all(dim=-1)
+    if signed:
+        same = same | (left == -right).all(dim=-1)
+    return same.any(dim=-1)
+
+
 def slogdet(matrix):
     """Return (sign or unit phase, logabsdet) for batches of square matrices.
 

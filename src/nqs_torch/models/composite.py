@@ -5,7 +5,12 @@ from typing import cast
 import torch
 from torch import nn
 
-from nqs_torch._wavefunction import _require, scale_amplitude, wavefunction_values
+from nqs_torch._wavefunction import (
+    _require,
+    scale_amplitude,
+    scaled_wavefunction,
+    wavefunction_values,
+)
 from nqs_torch.wavefunction import PreparedNeighbors, prepare_neighbors
 
 from ._ops._neighbors import has_plain_forward
@@ -15,6 +20,8 @@ class ProductWavefunction(nn.Module):
     """Multiply amplitudes in the same ordered physical space, adding their raw logs."""
 
     sample_log_reuse = False
+
+    amplitude_supports_row_scale = True
 
     def __init__(self, *factors):
         super().__init__()
@@ -85,7 +92,7 @@ class ProductWavefunction(nn.Module):
                 with torch.no_grad():
                     logabs = wavefunction_values(factor, x).real
                     shift = torch.where(logabs.isfinite(), logabs, 0.0)
-                value = amplitude(x, log_scale=shift)
+                value = scaled_wavefunction(factor, x, shift)
             total = total + shift
             product = product * value
         return scale_amplitude(product, total)

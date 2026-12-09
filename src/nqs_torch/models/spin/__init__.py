@@ -11,6 +11,7 @@ import torch
 from ._cg_tree import Couple, Spin, tree_from_data, validate_tree
 from ._fourier import fourier
 from ._projected_cp import check_cp_budget, projected_cp, projected_loss
+from ._real_interpolation import real_interpolation
 
 __all__ = ["Couple", "Spin", "SpinExpansion", "prepare_spin_expansion"]
 
@@ -90,10 +91,13 @@ def prepare_spin_expansion(
     tree = validate_tree(n_active, two_s, two_sz, spin_tree)
     rank_cap, term_cap, budget = map(index, (max_spin_rank, max_spin_terms, memory_budget_bytes))
     _validate_options(decomposition, representation, spin_tol, rank_cap, term_cap, budget)
-    if decomposition == "fourier":
+    if decomposition != "projected_cp":
         if spin_rank is not None:
             raise ValueError("spin_rank applies only to projected_cp")
-        factors, weights, _, _ = fourier(tree, two_sz, term_cap, budget)
+        if decomposition == "fourier":
+            factors, weights, _, _ = fourier(tree, two_sz, term_cap, budget)
+        else:
+            factors, weights, _ = real_interpolation(tree, two_sz, term_cap, budget)
     else:
         rank_cap = min(rank_cap, term_cap)
         if spin_rank is not None:
@@ -123,8 +127,8 @@ def _ranks(cap):
 
 
 def _validate_options(decomposition, representation, tol, rank_cap, term_cap, budget):
-    if decomposition not in ("fourier", "projected_cp"):
-        raise ValueError("decomposition must be 'fourier' or 'projected_cp'")
+    if decomposition not in ("fourier", "real_interpolation", "projected_cp"):
+        raise ValueError("decomposition must be 'fourier', 'real_interpolation', or 'projected_cp'")
     if representation not in ("electron", "hole"):
         raise ValueError("the spin expansion representation must be 'electron' or 'hole'")
     if min(rank_cap, term_cap, budget) < 1:
@@ -161,8 +165,12 @@ def verify_expansion(plan, tree, two_sz, method, representation, tol, rank_cap, 
     a, c = factors.numpy(), weights.numpy()
     if not np.isfinite(a).all() or not np.isfinite(c).all():
         raise ValueError("spin expansion contains nonfinite coefficients")
-    if method == "fourier":
-        exact_a, exact_c, loss, partners = fourier(tree, two_sz, term_cap, budget)
+    if method != "projected_cp":
+        if method == "fourier":
+            exact_a, exact_c, loss, partners = fourier(tree, two_sz, term_cap, budget)
+        else:
+            exact_a, exact_c, loss = real_interpolation(tree, two_sz, term_cap, budget)
+            partners = None
         # The exact label is reserved for the canonical factorization, including
         # a round-trip through the model's lower-precision buffers.
         if not (
@@ -171,7 +179,7 @@ def verify_expansion(plan, tree, two_sz, method, representation, tol, rank_cap, 
             and (not np.iscomplexobj(exact_a) or factors.is_complex())
             and (not np.iscomplexobj(exact_c) or weights.is_complex())
         ):
-            raise ValueError("exact spin expansion differs from the canonical Fourier plan")
+            raise ValueError(f"exact spin expansion differs from the canonical {method} plan")
     else:
         check_cp_budget(tree.slots, (tree.slots - two_sz) // 2, len(weights), budget)
         loss, partners = projected_loss(tree, two_sz, a, c), None

@@ -57,6 +57,8 @@ class Slater(nn.Module):
 
     _modes: torch.Tensor
 
+    amplitude_supports_row_scale = True
+
     def __init__(
         self,
         space,
@@ -83,6 +85,10 @@ class Slater(nn.Module):
         rows = occupied_rows(x, self._modes, self._bits, self.n_electrons)
         orbitals = _spectral_input(self.orbitals, self.orbitals_imag)
         return orbitals[rows]
+
+    @property
+    def real_amplitudes(self) -> bool:
+        return self.orbitals_imag is None
 
     def forward(self, x):
         """Return [B] complex log amplitude in ascending spin-orbital order."""
@@ -156,6 +162,8 @@ class Slater(nn.Module):
 class MultiSlater(nn.Module):
     """A trainable weighted sum of determinants and independent orbital sets."""
 
+    amplitude_supports_row_scale = True
+
     def __init__(
         self,
         space,
@@ -218,6 +226,10 @@ class MultiSlater(nn.Module):
             self._operator_budget,
             self.execution,
         )
+
+    @property
+    def real_amplitudes(self) -> bool:
+        return self.orbitals_imag is None and self.coefficients_imag is None
 
     def forward(self, x):
         """Return [B] complex log amplitude, with real part -inf at a node."""

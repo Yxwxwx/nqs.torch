@@ -29,7 +29,7 @@ _VERSION = 2
 _DYNAMICS_FORMAT = "nqs-torch-tdvp"
 _DYNAMICS_VERSION = 2
 _EXCITED_FORMAT = "nqs-torch-excited"
-_EXCITED_VERSION = 1
+_EXCITED_VERSION = 2
 
 
 def _digest(path):
@@ -522,11 +522,11 @@ def _excited_metadata(file):
     attrs = file.attrs
     if (
         attrs.get("format") != _EXCITED_FORMAT
-        or attrs.get("version") != _EXCITED_VERSION
+        or attrs.get("version") not in (1, _EXCITED_VERSION)
         or not attrs.get("complete")
     ):
         raise ValueError("incomplete or unsupported excited-state HDF5 checkpoint")
-    return {key: attrs[key] for key in ("generation", "identity", "world_size")}
+    return {key: attrs[key] for key in ("generation", "identity", "world_size", "version")}
 
 
 def _save_excited_checkpoint(driver, path, *, fingerprint):
@@ -706,6 +706,16 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
             local = _hdf5.read(ranks[str(parallel.rank)])
         if not isinstance(local, dict):
             raise ValueError("checkpoint rank state must be a mapping")
+        old_chain = local.get("chains")
+        if (
+            expected["version"] == 1
+            and isinstance(old_chain, dict)
+            and old_chain.get("kind") == "TupleSamplerState"
+        ):
+            raise ValueError(
+                "NES v1 chains used the old amplitude scaling contract; "
+                "restore weights with load_model_state and warm up new chains"
+            )
         has_device_rng = "device_rng" in local
         if (device.type == "cuda") != has_device_rng:
             raise ValueError("excited-state checkpoint device type must match for restart")
@@ -921,8 +931,8 @@ def load_checkpoint_metadata(path) -> dict[str, Any]:
             excited = _hdf5.read(file["excited"])
             return {
                 "format": fmt,
-                "version": int(cast(SupportsInt, file.attrs["version"])),
                 **meta,
+                "version": int(cast(SupportsInt, meta["version"])),
                 "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
                 "excited": excited,
             }

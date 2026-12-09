@@ -10,7 +10,13 @@ import torch
 from nqs_torch._backend import is_nvidia
 from nqs_torch._dispatch import validate_execution
 from nqs_torch._precision.failure import NumericalValueError
-from nqs_torch._wavefunction import check_wavefunction_values, scale_amplitude, wavefunction_values
+from nqs_torch._wavefunction import (
+    amplitude_from_logs,
+    log_scale_axes,
+    scale_amplitude,
+    scaled_wavefunction,
+    wavefunction_values,
+)
 from nqs_torch.hamiltonian import PackedRows
 from nqs_torch.hamiltonian._local_rows import (
     configurations_for_rows,
@@ -18,8 +24,22 @@ from nqs_torch.hamiltonian._local_rows import (
     semistochastic_rows,
 )
 from nqs_torch.hamiltonian._packed import unpack
+from nqs_torch.linalg import repeated_rows
 
 from ._api import _unique_state_rows
+
+
+def born_local_matrix(phi, action):
+    """Factor the same nonsingular Born tuple matrices used for action and derivatives."""
+    dtype = torch.promote_types(phi.dtype, action.dtype)
+    phi, action = phi.to(dtype), action.to(dtype)
+    lu, pivots, info = torch.linalg.lu_factor_ex(phi)
+    if bool(((info != 0) | repeated_rows(phi, signed=True)).any()):
+        raise NumericalValueError("NES Born measure contains a singular Phi matrix")
+    matrix = torch.linalg.lu_solve(lu, pivots, action)
+    if not bool(matrix.isfinite().all()):
+        raise NumericalValueError("NES Born matrix local energy is nonfinite")
+    return matrix, lu, pivots
 
 
 def _eval_family_polar_no_grad(
@@ -70,7 +90,7 @@ def _eval_family_polar_no_grad(
                 )
             mag = raw.abs()
             nz = mag > 0
-            shift = torch.where(nz, mag.clamp_min(1e-300).log(), torch.zeros_like(mag))
+            shift = torch.where(nz, mag.log(), torch.zeros_like(mag))
             unit = torch.where(
                 nz, raw / torch.where(nz, mag, torch.ones_like(mag)), torch.zeros_like(raw)
             )
@@ -82,9 +102,7 @@ def _eval_family_polar_no_grad(
             safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag).to(
                 torch.float64
             )
-            # Keep signed real wavefunctions (e.g. SpinAdaptedNNBF(dtype=float64), where imag is 0 or +-pi)
-            # strictly float64 rather than inflating downstream design matrices and Grams by 2x-4x.
-            if bool((torch.sin(safe_imag).abs() <= 1e-12).all()):
+            if getattr(family, "real_amplitudes", False) is True:
                 unit = torch.where(is_node, torch.zeros_like(shift), torch.cos(safe_imag))
             else:
                 unit = torch.polar(
@@ -111,71 +129,28 @@ def _eval_family_scaled_grad(
     n = len(states)
     if n == 0:
         return torch.empty((0, n_states), dtype=torch.complex128, device=states.device)
+    log_scale = log_scale_axes(log_scale, n, n_states, states.device)
     amp_fn = getattr(family, "amplitude", None)
     chunks: list[torch.Tensor] = []
     for start in range(0, n, chunk_size):
         batch = states[start : start + chunk_size]
-        if log_scale.ndim == 0:
-            s_chunk = log_scale
-        elif log_scale.ndim == 1 and len(log_scale) == n:
-            s_chunk = log_scale[start : start + len(batch)]
-        elif log_scale.ndim == 2 and log_scale.shape[0] == n:
-            s_chunk = log_scale[start : start + len(batch)]
-        else:
-            s_chunk = log_scale
-        if amp_fn is not None:
+        s_chunk = (
+            log_scale[start : start + len(batch)]
+            if log_scale.ndim and log_scale.shape[0] != 1
+            else log_scale
+        )
+        if not is_multi:
+            shift = s_chunk.reshape(()) if s_chunk.numel() == 1 else s_chunk[:, 0]
+            val = scaled_wavefunction(family, batch, shift).unsqueeze(1)
+        elif amp_fn is not None:
             val = amp_fn(batch, log_scale=s_chunk)
-            if not is_multi:
-                val = check_wavefunction_values(val, batch).unsqueeze(1)
         else:
-            logs = family(batch) if is_multi else wavefunction_values(family, batch).unsqueeze(1)
-            log_real = logs.real
-            is_node = log_real.isneginf()
-            if torch.is_grad_enabled() and logs.requires_grad and bool(is_node.any()):
-                raise ValueError(
-                    "differentiating apply_operator at a wavefunction node requires model.amplitude"
-                )
-            safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
-            shift = safe_real.detach()
-            if logs.is_complex():
-                safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
-                unit = torch.complex(safe_real - shift, safe_imag).exp()
-            else:
-                unit = (safe_real - shift).exp()
-            unit = torch.where(is_node, torch.zeros_like(unit), unit)
-            if s_chunk.ndim == 1 and len(s_chunk) == len(batch):
-                s_b = s_chunk[:, None]
-            elif s_chunk.ndim == 1 and len(s_chunk) == n_states:
-                s_b = s_chunk[None, :]
-            else:
-                s_b = s_chunk
-            val = scale_amplitude(unit, shift - s_b)
+            val = amplitude_from_logs(family(batch), s_chunk)
         chunks.append(val)
     dtype = chunks[0].dtype
     for c in chunks[1:]:
         dtype = torch.promote_types(dtype, c.dtype)
     return torch.cat([c.to(dtype) for c in chunks], dim=0)
-
-
-def _broadcast_log_scale(
-    log_scale: float | torch.Tensor, batch: int, n_states: int, device: torch.device
-) -> torch.Tensor:
-    s = (
-        log_scale
-        if isinstance(log_scale, torch.Tensor)
-        else torch.as_tensor(log_scale, dtype=torch.float64, device=device)
-    )
-    s = s.detach().to(device=device, dtype=torch.float64)
-    if s.ndim == 0:
-        return s.expand(batch, n_states)
-    if s.ndim == 1:
-        if len(s) == batch:
-            return s[:, None].expand(batch, n_states)
-        if len(s) == n_states:
-            return s[None, :].expand(batch, n_states)
-    if s.ndim == 2 and s.shape == (batch, n_states):
-        return s
-    raise ValueError(f"log_scale must be scalar, [{batch}], [{n_states}], or [{batch}, {n_states}]")
 
 
 def _unpack_rows(result, n_sites: int):
@@ -254,16 +229,16 @@ def _reduce_polar_rows(
     diag_nonzero = (diag_c != 0)[:, None] & (c_amp != 0)
     diag_log = torch.where(
         diag_nonzero,
-        diag_c.abs().clamp_min(1e-300).log()[:, None] + center_scale,
+        diag_c.abs().log()[:, None] + center_scale,
         torch.full_like(center_scale, -torch.inf),
     )
 
     if len(val_c) == 0:
-        out = diag_c[:, None] * c_amp
+        unit = diag_c.sgn()[:, None] * c_amp
         if return_polar:
-            return out, center_scale
+            return unit, diag_log
         assert target_log_scale is not None
-        return scale_amplitude(out, center_scale - target_log_scale)
+        return scale_amplitude(unit, diag_log - target_log_scale)
 
     bra = torch.repeat_interleave(
         torch.arange(b, device=diagonal.device),
@@ -273,7 +248,7 @@ def _reduce_polar_rows(
     edge_nonzero = (val_c != 0)[:, None] & (n_amp != 0)
     edge_log = torch.where(
         edge_nonzero,
-        val_c.abs().clamp_min(1e-300).log()[:, None] + nbr_scale,
+        val_c.abs().log()[:, None] + nbr_scale,
         torch.full_like(nbr_scale, -torch.inf),
     )
 
@@ -414,11 +389,11 @@ def apply_operator(
     is_multi = hasattr(family, "n_states")
     n_states = int(getattr(family, "n_states", 1))
     b = len(x)
+    target_scale = log_scale_axes(log_scale, b, n_states, x.device).expand(b, n_states)
     if b == 0:
         empty = torch.empty((0, n_states), dtype=torch.complex128, device=x.device)
         return empty if is_multi else empty[:, 0]
 
-    target_scale = _broadcast_log_scale(log_scale, b, n_states, x.device)
     nvidia = is_nvidia(x.device)
     grad_enabled = torch.is_grad_enabled()
     if method == "exact" or threshold <= 0.0:
@@ -505,29 +480,46 @@ def apply_operator(
                 )
         else:
             assert scale_chunk is not None
-            # Differentiable path: use a common detached scale per column for the chunk
             with torch.no_grad():
                 combined = torch.cat((centers, nbr_states), dim=0) if len(nbr_states) else centers
                 uniq, inv = _unique_state_rows(combined, dims, execution)
-                _, uniq_s = _eval_family_polar_no_grad(family, uniq, chunk_size)
-                col_ref = uniq_s.amax(dim=0)
-                col_ref = torch.where(col_ref.isfinite(), col_ref, torch.zeros_like(col_ref))
-            uniq_amps = _eval_family_scaled_grad(family, uniq, col_ref, chunk_size)
-            dtype = torch.promote_types(
-                torch.promote_types(diagonal.dtype, values.dtype), uniq_amps.dtype
+                units, uniq_s = _eval_family_polar_no_grad(family, uniq, chunk_size)
+                floor = torch.where(units != 0, uniq_s, torch.inf).amin(0)
+                col_ref = uniq_s.amax(0)
+                common_scale_safe = ((col_ref - floor) < 70).all() and (
+                    (col_ref - scale_chunk).abs() < 70
+                ).all()
+            bra = torch.repeat_interleave(
+                torch.arange(len(centers), device=centers.device),
+                offsets.diff(),
+                output_size=len(values),
             )
-            uniq_amps = uniq_amps.to(dtype)
-            c_amps = uniq_amps[inv[: len(centers)]]
-            res = diagonal.to(dtype)[:, None] * c_amps
-            if len(values):
-                bra = torch.repeat_interleave(
-                    torch.arange(len(centers), device=centers.device),
-                    offsets.diff(),
-                    output_size=len(values),
+            if common_scale_safe:
+                amp = _eval_family_scaled_grad(family, uniq, col_ref[None, :], chunk_size)[inv]
+                coefficients = torch.cat((diagonal, values))
+                terms = coefficients[:, None] * amp
+                res = scale_amplitude(
+                    terms[: len(centers)].index_add(0, bra, terms[len(centers) :]),
+                    col_ref[None, :] - scale_chunk,
                 )
-                n_amps = uniq_amps[inv[len(centers) :]]
-                res = res.index_add(0, bra, values.to(dtype)[:, None] * n_amps)
-            res = scale_amplitude(res, col_ref[None, :] - scale_chunk)
+            else:
+                # Fold each edge's magnitude into its target scale before evaluating the amplitude.
+                # This also preserves a finite diagonal contribution when another row is much larger.
+                shifts = torch.cat((scale_chunk, scale_chunk[bra]))
+                coefficients = torch.cat((diagonal, values))
+                destination = torch.cat((torch.arange(len(centers), device=x.device), bra))
+                active = coefficients != 0
+                coeff = coefficients[active]
+                amp = _eval_family_scaled_grad(
+                    family,
+                    combined[active],
+                    shifts[active] - coeff.abs().log()[:, None],
+                    chunk_size,
+                )
+                terms = coeff.sgn()[:, None] * amp
+                res = terms.new_zeros((len(centers), n_states)).index_add(
+                    0, destination[active], terms
+                )
         outputs.append(res)
 
     out_dtype = outputs[0].dtype

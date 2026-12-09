@@ -50,6 +50,8 @@ class SpinAdaptedNNBF(nn.Module):
     _representatives: torch.Tensor | None
     _multiplicities: torch.Tensor | None
 
+    amplitude_supports_row_scale = True
+
     def __init__(
         self,
         space,
@@ -183,6 +185,7 @@ class SpinAdaptedNNBF(nn.Module):
             len(weights) if determinant_chunk_size is None else index(determinant_chunk_size)
         )
         self.execution = execution
+        self._default_backbone = backbone is None
         self.backbone = (
             _backbone(sites, effective - pairs, hidden_sizes, dtype, device, n_orbital_sets=n_sets)
             if backbone is None
@@ -233,6 +236,15 @@ class SpinAdaptedNNBF(nn.Module):
             )
         self.register_buffer("_representatives", representatives, persistent=False)
         self.register_buffer("_multiplicities", multiplicities, persistent=False)
+
+    @property
+    def real_amplitudes(self) -> bool:
+        real_orbitals = (
+            self._default_backbone or getattr(self.backbone, "real_orbitals", False) is True
+        )
+        return real_orbitals and (
+            self._identity["decomposition"] == "fourier" or self._spin_weights_imag is None
+        )
 
     @property
     def representation(self):
@@ -351,7 +363,27 @@ class SpinAdaptedNNBF(nn.Module):
         inference_chunk = self._inference_chunk(sample_chunk, term_chunk, factors, weights)
         columns = self.n_spatial_columns
         result = []
-        for batch in x.split(inference_chunk):
+        scales = (
+            log_scale.split(inference_chunk)
+            if isinstance(log_scale, torch.Tensor) and log_scale.ndim
+            else None
+        )
+        for ib, batch in enumerate(x.split(inference_chunk)):
+            spin_flip_phase = None
+            if (
+                self._identity["two_sz"] == 0
+                and self._identity["decomposition"] != "projected_cp"
+                and batch.shape[1] > 0
+            ):
+                # A pi spin rotation identifies opposite spin assignments at M_s=0.
+                # Evaluating their common representative prevents spurious weight at NES nodes.
+                singly = (batch == 1) | (batch == 2)
+                first = singly.to(torch.int64).argmax(dim=1, keepdim=True)
+                flip = batch.gather(1, first)[:, 0] == 2
+                n_beta = (batch >> 1).sum(dim=1)
+                sign = (n_beta + (batch == 3).sum(dim=1) + self.two_s // 2) & 1
+                spin_flip_phase = 1 - 2 * (flip & sign.bool()).to(torch.int64)
+                batch = torch.where(flip[:, None], ((batch & 1) << 1) | (batch >> 1), batch)
             local = 3 - batch if self.representation == "hole" else batch
             rows = occupied_rows(local, self._modes, 2, self.n_effective_electrons)
             spatial = (
@@ -399,7 +431,11 @@ class SpinAdaptedNNBF(nn.Module):
             # A user backbone may produce complex orbitals with a real spin
             # plan. Only real tiles qualify for the smaller warp workspace.
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
-            for orbitals, occupied in zip(spatial.split(chunk), rows.split(chunk), strict=True):
+            batch_scale = log_scale if scales is None else scales[ib]
+            for start in range(0, max(1, len(rows)), chunk):
+                orbitals = spatial[start : start + chunk]
+                occupied = rows[start : start + chunk]
+                shift = batch_scale if scales is None else batch_scale[start : start + chunk]
                 if orbitals.ndim == 4:
                     orb_idx = (occupied // 2)[:, None, :, None].expand(
                         -1, self._n_orbital_sets, -1, columns
@@ -412,13 +448,16 @@ class SpinAdaptedNNBF(nn.Module):
                 if len(self._core_spin):
                     gathered = gathered.index_select(-1, self._columns)
                 phase = hole_phase(occupied) if self.representation == "hole" else None
+                if spin_flip_phase is not None:
+                    correction = spin_flip_phase[start : start + chunk]
+                    phase = correction if phase is None else phase * correction
                 result.append(
                     spin_slater(
                         gathered,
                         occupied & 1,
                         term_factors,
                         term_weights,
-                        log_scale,
+                        shift,
                         term_chunk,
                         self.execution,
                         real_projection,
@@ -439,4 +478,7 @@ class SpinAdaptedNNBF(nn.Module):
 
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes with the determinant polynomial derivative at nodes."""
-        return self._evaluate(x, log_scale)
+        scale = torch.as_tensor(log_scale, device=x.device, dtype=self._spin_weights.dtype).detach()
+        if scale.ndim and scale.shape != (len(x),):
+            raise ValueError("log_scale must be a scalar or one value per configuration")
+        return self._evaluate(x, scale)

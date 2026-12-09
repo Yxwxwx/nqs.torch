@@ -61,6 +61,57 @@ def scale_amplitude(value, log_multiplier):
     return _Ldexp.apply(value * fraction, power)
 
 
+def log_scale_axes(log_scale, batch: int, n_states: int, device: torch.device) -> torch.Tensor:
+    """Normalize a frozen scale to a scalar or explicit, broadcastable [row, state] axes."""
+    scale = torch.as_tensor(log_scale, device=device, dtype=torch.float64).detach()
+    if scale.ndim == 0:
+        return scale
+    if scale.ndim == 1:
+        size = len(scale)
+        if size == batch == n_states and size > 1:
+            raise ValueError("ambiguous 1D log_scale; use [B, 1] for rows or [1, M] for states")
+        if size == batch:
+            return scale[:, None]
+        if size == n_states:
+            return scale[None, :]
+    if scale.ndim == 2 and scale.shape[0] in (1, batch) and scale.shape[1] in (1, n_states):
+        return scale
+    raise ValueError("log_scale must be scalar, [B, 1], [1, M], or [B, M]")
+
+
+def amplitude_from_logs(logs, log_scale):
+    """Apply the requested scale before exponentiating a log-only wavefunction."""
+    real = logs.real
+    nonzero = ~real.isneginf()
+    if torch.is_grad_enabled() and logs.requires_grad:
+        _require(nonzero.all(), "differentiation at a wavefunction node requires model.amplitude")
+    shifted = torch.where(nonzero, real - log_scale, -torch.inf)
+    if logs.is_complex():
+        phase = torch.where(nonzero, logs.imag, 0.0).to(shifted.dtype)
+        # Exponentiate at the requested scale, preserving phase even when it is small.
+        return torch.complex(shifted, phase).exp()
+    return shifted.exp()
+
+
+def scaled_wavefunction(model, states, log_scale):
+    """Evaluate a single state at a frozen scalar or per-row scale, including nodal AD."""
+    scale = torch.as_tensor(log_scale, device=states.device, dtype=torch.float64).detach()
+    amp_fn = getattr(model, "amplitude", None)
+    if amp_fn is None:
+        return amplitude_from_logs(wavefunction_values(model, states), scale)
+    if scale.ndim == 0 or getattr(model, "amplitude_supports_row_scale", False):
+        return check_wavefunction_values(amp_fn(states, log_scale=scale), states)
+    if len(states) == 0:
+        return check_wavefunction_values(amp_fn(states, log_scale=0.0), states)
+    # The scalar extension point needs the target scale before evaluating each row.
+    return torch.cat(
+        [
+            check_wavefunction_values(amp_fn(row, log_scale=shift), row)
+            for row, shift in zip(states.split(1), scale.unbind(), strict=True)
+        ]
+    )
+
+
 def wavefunction_values(model, states, *, parameters=None):
     """Read one model batch while retaining its autograd history and dtype."""
     return check_wavefunction_values(forward(model, states, parameters), states)

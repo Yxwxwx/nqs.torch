@@ -8,8 +8,13 @@ from typing import Any, Mapping, Sequence
 import torch
 import torch.distributed as dist
 
-from nqs_torch._precision.failure import NumericalValueError, before_collective
-from nqs_torch._wavefunction import model_device
+from nqs_torch._precision.failure import (
+    NumericalValueError,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
+from nqs_torch._wavefunction import amplitude_from_logs, log_scale_axes, model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import apply_operator, apply_operator_pair
 
@@ -182,82 +187,18 @@ def subspace_principal_angles(U: torch.Tensor, V: torch.Tensor) -> tuple[torch.T
 
 
 def _wrap_states(states) -> tuple[Any, int]:
-    """Accept a multi-state container or a sequence of single-state nn.Modules without importing models."""
+    """Accept a multi-state family or wrap a sequence in the public state container."""
     if hasattr(states, "n_states") and callable(states):
         return states, int(states.n_states)
+    if isinstance(states, torch.nn.Module):
+        states = [states]
     if isinstance(states, Sequence) and not isinstance(states, (str, bytes)):
         if not states:
             raise ValueError("states sequence must be nonempty")
 
-        class _SeqFamily(torch.nn.Module):
-            def __init__(self, items):
-                super().__init__()
-                self.states = torch.nn.ModuleList(items)
+        from nqs_torch.models.multistate import StateCollection
 
-            @property
-            def n_states(self):
-                return len(self.states)
-
-            def forward(self, x):
-                cols = [s(x) for s in self.states]
-                dt = cols[0].dtype
-                for c in cols[1:]:
-                    dt = torch.promote_types(dt, c.dtype)
-                return torch.stack([c.to(dt) for c in cols], dim=1)
-
-            def amplitude(self, x, *, log_scale=0.0):
-                cols = []
-                for idx, s in enumerate(self.states):
-                    if isinstance(log_scale, torch.Tensor):
-                        if log_scale.ndim == 0:
-                            sc = log_scale
-                        elif log_scale.ndim == 1 and len(log_scale) == len(self.states):
-                            sc = log_scale[idx]
-                        elif log_scale.ndim == 1 and len(log_scale) == len(x):
-                            sc = log_scale
-                        else:
-                            sc = log_scale[:, idx]
-                    else:
-                        sc = log_scale
-                    amp_fn = getattr(s, "amplitude", None)
-                    if amp_fn is not None:
-                        from nqs_torch._wavefunction import scale_amplitude
-
-                        sc_t = (
-                            sc.to(device=x.device, dtype=torch.float64)
-                            if isinstance(sc, torch.Tensor)
-                            else torch.as_tensor(sc, dtype=torch.float64, device=x.device)
-                        )
-                        if sc_t.ndim > 0 and len(x) > 0:
-                            fin = torch.isfinite(sc_t)
-                            base = sc_t[fin].amax() if bool(fin.any()) else sc_t.new_zeros(())
-                            cols.append(scale_amplitude(amp_fn(x, log_scale=base), base - sc_t))
-                        else:
-                            cols.append(amp_fn(x, log_scale=0.0 if sc_t.ndim > 0 else sc_t))
-                    else:
-                        logs = s(x)
-                        lr = logs.real
-                        is_n = lr.isneginf()
-                        sr = torch.where(is_n, torch.zeros_like(lr), lr)
-                        sh = sr.detach()
-                        if logs.is_complex():
-                            si = torch.where(is_n, torch.zeros_like(logs.imag), logs.imag)
-                            u = torch.complex(sr - sh, si).exp()
-                        else:
-                            u = (sr - sh).exp()
-                        u = torch.where(is_n, torch.zeros_like(u), u)
-                        from nqs_torch._wavefunction import scale_amplitude
-
-                        cols.append(scale_amplitude(u, sh - sc))
-                dt = cols[0].dtype
-                for c in cols[1:]:
-                    dt = torch.promote_types(dt, c.dtype)
-                return torch.stack([c.to(dt) for c in cols], dim=1)
-
-        fam = _SeqFamily(states)
-        return fam, len(states)
-    if isinstance(states, torch.nn.Module):
-        return _wrap_states([states])
+        return StateCollection(states), len(states)
     raise TypeError("states must be a multi-state container or sequence of nn.Module states")
 
 
@@ -269,39 +210,23 @@ def _eval_family_amplitudes_frozen(
     k = int(getattr(family, "n_states", 1))
     if n == 0:
         return torch.empty((0, k), dtype=torch.complex128, device=x.device)
+    log_scale = log_scale_axes(log_scale, n, k, x.device)
     parts: list[torch.Tensor] = []
     amp_fn = getattr(family, "amplitude", None)
     for start in range(0, n, chunk_size):
         batch = x[start : start + chunk_size]
-        if log_scale.ndim == 0:
-            sc = log_scale
-        elif log_scale.ndim == 1 and len(log_scale) == n:
-            sc = log_scale[start : start + len(batch)]
-        elif log_scale.ndim == 2 and len(log_scale) == n:
-            sc = log_scale[start : start + len(batch)]
-        else:
-            sc = log_scale
+        sc = (
+            log_scale[start : start + len(batch)]
+            if log_scale.ndim and log_scale.shape[0] != 1
+            else log_scale
+        )
         if amp_fn is not None:
             val = amp_fn(batch, log_scale=sc)
         else:
             logs = family(batch)
-            lr = logs.real.to(torch.float64)
-            is_n = lr.isneginf()
-            sr = torch.where(is_n, torch.zeros_like(lr), lr)
-            if logs.is_complex():
-                si = torch.where(is_n, torch.zeros_like(logs.imag), logs.imag).to(torch.float64)
-                u = torch.polar(torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr)), si)
-            else:
-                u = torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr))
-            if sc.ndim == 1 and len(sc) == len(batch):
-                sb = sc[:, None]
-            elif sc.ndim == 1 and len(sc) == k:
-                sb = sc[None, :]
-            else:
-                sb = sc
-            from nqs_torch._wavefunction import scale_amplitude
-
-            val = scale_amplitude(u, sr - sb)
+            val = amplitude_from_logs(
+                logs.to(torch.complex128 if logs.is_complex() else torch.float64), sc
+            )
         parts.append(val.to(torch.complex128 if val.is_complex() else torch.float64))
     dt = parts[0].dtype
     for p in parts[1:]:
@@ -781,6 +706,28 @@ def estimate_subspace(
     """
     family, k = _wrap_states(states)
     device = model_device(family)
+    if parallel.group is not None and not coordinated():
+        with coordination_scope(parallel, device):
+            return estimate_subspace(
+                H,
+                states=family,
+                sampling=sampling,
+                observables=observables,
+                spin_operator=spin_operator,
+                measure_spin=measure_spin,
+                n_samples=n_samples,
+                seed=seed,
+                parallel=parallel,
+                chunk_size=chunk_size,
+                action_method=action_method,
+                action_threshold=action_threshold,
+                action_draws=action_draws,
+                rank_tol=rank_tol,
+                require_full_rank=require_full_rank,
+                n_jackknife_blocks=n_jackknife_blocks,
+                degeneracy_gap_tol=degeneracy_gap_tol,
+                execution=execution,
+            )
     space = getattr(H, "space", getattr(family, "space", None))
     if space is None:
         raise ValueError("Hamiltonian or states must expose a Hilbert Space")
@@ -804,7 +751,7 @@ def estimate_subspace(
         is_exact = False
         sampling_diag = {"mode": "measure_batch", "n_rows_local": len(x)}
     elif getattr(sampling, "is_exact_sum", False):
-        x = sampling.configurations(space, device=device, parallel=parallel)
+        x = before_collective(sampling.configurations, space, device=device, parallel=parallel)
         weights = torch.ones(len(x), dtype=torch.float64, device=device)
         log_u = torch.zeros(len(x), dtype=torch.float64, device=device)
         chain_ids = None
@@ -850,31 +797,35 @@ def estimate_subspace(
     #      h_{ia} = exp(-col_scales[a]) (H psi_a)(x_i) / sqrt(u(x_i))
     total_scale = 0.5 * log_u[:, None] + col_scales[None, :]
 
-    f = _eval_family_amplitudes_frozen(family, x, total_scale, chunk_size)
-    use_semi = action_method == "semistochastic" and action_threshold > 0.0
-    if use_semi:
-        h, h_pair = apply_operator_pair(
-            H,
-            family,
-            x,
-            log_scale=total_scale,
-            chunk_size=chunk_size,
-            execution=execution,
-            threshold=action_threshold,
-            n_draws=action_draws,
-            generator=est_gen,
-        )
-    else:
-        h = apply_operator(
-            H,
-            family,
-            x,
-            log_scale=total_scale,
-            chunk_size=chunk_size,
-            execution=execution,
-            method="exact",
-        )
-        h_pair = h
+    def local_amplitude_and_action():
+        f = _eval_family_amplitudes_frozen(family, x, total_scale, chunk_size)
+        use_semi = action_method == "semistochastic" and action_threshold > 0.0
+        if use_semi:
+            h, h_pair = apply_operator_pair(
+                H,
+                family,
+                x,
+                log_scale=total_scale,
+                chunk_size=chunk_size,
+                execution=execution,
+                threshold=action_threshold,
+                n_draws=action_draws,
+                generator=est_gen,
+            )
+        else:
+            h = apply_operator(
+                H,
+                family,
+                x,
+                log_scale=total_scale,
+                chunk_size=chunk_size,
+                execution=execution,
+                method="exact",
+            )
+            h_pair = h
+        return f, h, h_pair
+
+    f, h, h_pair = before_collective(local_amplitude_and_action)
 
     mat_dtype = torch.complex128 if (f.is_complex() or h.is_complex()) else torch.float64
     if parallel.group is not None:
@@ -929,7 +880,8 @@ def estimate_subspace(
     spin_var = None
     if measure_spin or spin_operator is not None:
         s2_op = spin_operator if spin_operator is not None else SpinSquaredOperator(space)
-        s2_act = apply_operator(
+        s2_act = before_collective(
+            apply_operator,
             s2_op,
             family,
             x,
@@ -954,7 +906,8 @@ def estimate_subspace(
     raw_obs: dict[str, torch.Tensor] = {}
     if observables:
         for name, op in observables.items():
-            o_act = apply_operator(
+            o_act = before_collective(
+                apply_operator,
                 op,
                 family,
                 x,

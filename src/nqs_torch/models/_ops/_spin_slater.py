@@ -51,7 +51,7 @@ class _SpinSum(torch.autograd.Function):
         spatial, spins, factors, weights, log_scale, chunk, _, real_projection, accelerator = inputs
         _, peak = output
         ctx.mark_non_differentiable(peak)
-        scale = peak if log_scale is None else log_scale
+        scale = peak if log_scale is None else log_scale.reshape(-1, 1)
         ctx.save_for_backward(spatial, spins, factors, weights, scale)
         ctx.save_for_forward(spatial, spins, factors, weights, scale)
         ctx.chunk = chunk

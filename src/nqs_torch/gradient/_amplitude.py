@@ -10,6 +10,7 @@ from torch.func import jvp as func_jvp
 
 from nqs_torch._precision.failure import NumericalFailure
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.linalg import repeated_rows
 
 from . import trainable_parameters
 from ._log_derivatives import flatten, unflatten
@@ -116,12 +117,8 @@ class FrozenSnapshot:
                 dst.copy_(src)
 
 
-def _svd_det_and_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute exact det(M) and cofactor(M) = d(det M)/dM for arbitrary (including singular) M.
-
-    For M = U diag(s) Vh, cofactor(M) = det(U Vh) * conj(U diag(prod_{j!=i} s_j) Vh).
-    Works identically for real float64 and complex128 without jitter or pseudoinverse.
-    """
+def _minor_det_and_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Evaluate the determinant and its signed minors, including singular matrices."""
     order = matrix.shape[-1]
     if order == 0:
         det = matrix.new_ones(matrix.shape[:-2])
@@ -161,23 +158,29 @@ def _svd_det_and_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Te
         )
         return det, cof
 
-    u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
-    phase = torch.linalg.det(u) * torch.linalg.det(vh)
-    det = phase * s.prod(dim=-1)
-    # Exclusive products prod_{j != i} s_j without log(0) or division by zero:
-    ones = torch.ones_like(s[..., :1])
-    prefix = torch.cat((ones, s[..., :-1]), dim=-1).cumprod(dim=-1)
-    suffix = torch.cat((ones, s.flip((-1,))[..., :-1]), dim=-1).cumprod(dim=-1).flip((-1,))
-    excl = prefix * suffix
-    cof = phase[..., None, None] * ((u.conj() * excl[..., None, :]) @ vh.conj())
-    return det, cof
+    indices = torch.arange(order, device=matrix.device)
+    kept = (indices[:-1] + (indices[:-1] >= indices[:, None])).to(torch.int64)
+    parity = 1 - 2 * ((indices[:, None] + indices) % 2)
+    cof = (
+        torch.stack(
+            [
+                torch.linalg.det(matrix[..., row, :][..., kept].transpose(-3, -2))
+                for row in kept.unbind()
+            ],
+            dim=-2,
+        )
+        * parity
+    )
+    # Use the same LU log determinant as the sampler, while minors retain the nodal derivative.
+    phase, logabs = torch.linalg.slogdet(matrix)
+    return phase * logabs.exp(), cof
 
 
 def _regular_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute (det, cofactor, used_singular_fallback) using LU on regular matrices and SVD on singular ones."""
+    """Compute (det, cofactor, used_singular_fallback) using LU on regular matrices and signed minors on suspect ones."""
     order = matrix.shape[-1]
     if order <= 3:
-        det, cof = _svd_det_and_cofactors(matrix)
+        det, cof = _minor_det_and_cofactors(matrix)
         return det, cof, torch.zeros(matrix.shape[:-2], dtype=torch.bool, device=matrix.device)
 
     flat = matrix.reshape(-1, order, order)
@@ -196,11 +199,14 @@ def _regular_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
         d = lu_b.diagonal(dim1=-2, dim2=-1)
         swaps = (piv_b != torch.arange(1, order + 1, device=lu_b.device)).sum(dim=-1)
         sign = 1 - 2 * (swaps % 2)
-        det_b = sign * d.prod(dim=-1)
+        phase = sign * d.sgn().prod(-1)
+        logabs = d.abs().log().sum(-1)
         eye = torch.eye(order, dtype=lu_b.dtype, device=lu_b.device).expand_as(lu_b)
         inv_t = torch.linalg.lu_solve(lu_b, piv_b, eye, adjoint=True).conj()
-        cof_b = det_b[:, None, None] * inv_t
-        return det_b, cof_b
+        cof_b = (
+            phase[:, None, None] * inv_t.sgn() * (logabs[:, None, None] + inv_t.abs().log()).exp()
+        )
+        return phase * logabs.exp(), cof_b
 
     if bool(regular.all()):
         det_f, cof_f = _from_lu(lu, pivots)
@@ -214,7 +220,7 @@ def _regular_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     if bool(regular.any()):
         det_f[regular], cof_f[regular] = _from_lu(lu[regular], pivots[regular])
     suspect = ~regular
-    det_f[suspect], cof_f[suspect] = _svd_det_and_cofactors(flat[suspect])
+    det_f[suspect], cof_f[suspect] = _minor_det_and_cofactors(flat[suspect])
     return (
         det_f.reshape(matrix.shape[:-2]),
         cof_f.reshape(matrix.shape),
@@ -229,7 +235,8 @@ def node_safe_det_and_cofactors(
     if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
         raise ValueError("node_safe_det_and_cofactors expects square matrices [..., K, K]")
     with torch.no_grad():
-        return _regular_cofactors(matrix.detach())
+        det, cof, suspect = _regular_cofactors(matrix.detach())
+        return det.masked_fill(repeated_rows(matrix, signed=True), 0), cof, suspect
 
 
 class _NodeSafeDet(torch.autograd.Function):
@@ -244,8 +251,12 @@ class _NodeSafeDet(torch.autograd.Function):
 
     @staticmethod
     def forward(matrix: torch.Tensor) -> torch.Tensor:
-        det, _ = _svd_det_and_cofactors(matrix)
-        return det
+        if matrix.shape[-1] <= 3:
+            det, _ = _minor_det_and_cofactors(matrix)
+        else:
+            phase, logabs = torch.linalg.slogdet(matrix)
+            det = phase * logabs.exp()
+        return det.masked_fill(repeated_rows(matrix, signed=True), 0)
 
     @staticmethod
     def setup_context(ctx, inputs, output):
@@ -256,13 +267,19 @@ class _NodeSafeDet(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):  # pyright: ignore[reportIncompatibleMethodOverride]
         (matrix,) = ctx.saved_tensors
-        _, cof = _svd_det_and_cofactors(matrix)
+        if torch._C._are_functorch_transforms_active():
+            _, cof = _minor_det_and_cofactors(matrix)
+        else:
+            _, cof, _ = _regular_cofactors(matrix)
         return grad_output[..., None, None] * cof.conj()
 
     @staticmethod
     def jvp(ctx, d_matrix):  # pyright: ignore[reportIncompatibleMethodOverride]
         (matrix,) = ctx.saved_tensors
-        _, cof = _svd_det_and_cofactors(matrix)
+        if torch._C._are_functorch_transforms_active():
+            _, cof = _minor_det_and_cofactors(matrix)
+        else:
+            _, cof, _ = _regular_cofactors(matrix)
         return (cof * d_matrix).sum(dim=(-1, -2))
 
 
@@ -284,25 +301,28 @@ def det_action(
     Uses fast solve(Phi, B) on well-conditioned matrices and exact cofactor contraction
     on singular/ill-conditioned matrices without jitter or pseudoinverse.
     """
+    _, result, diagnostics = det_and_action(phi, action, return_diagnostics=return_diagnostics)
+    return (result, diagnostics) if return_diagnostics else result
+
+
+def det_and_action(phi, action, *, structural_nodes=None, return_diagnostics=False):
+    """Evaluate the determinant and its action from the same factorization."""
     if phi.shape != action.shape or phi.ndim < 2 or phi.shape[-1] != phi.shape[-2]:
-        raise ValueError("det_action expects matching [..., K, K] tensors Phi and B")
+        raise ValueError("det_and_action expects matching [..., M, M] tensors")
     dtype = torch.promote_types(phi.dtype, action.dtype)
-    phi_c = phi.to(dtype)
-    act_c = action.to(dtype)
-    order = phi_c.shape[-1]
-    if order == 1:
-        res = act_c[..., 0, 0]
-        if return_diagnostics:
-            return res, {"n_singular_fallback": 0, "max_cond_estimate": 1.0}
-        return res
-    det, cof, singular = _regular_cofactors(phi_c)
-    res = (cof * act_c).sum(dim=(-1, -2))
+    phi, action = phi.to(dtype), action.to(dtype)
+    det, cof, suspect = node_safe_det_and_cofactors(phi)
+    result = (cof * action).sum(dim=(-1, -2))
+    if structural_nodes is not None:
+        det = det.masked_fill(structural_nodes, 0)
+        result = result.masked_fill(structural_nodes, 0)
+    diagnostics = {}
     if return_diagnostics:
-        return res, {
-            "n_singular_fallback": int(singular.sum().item()),
-            "n_zero_det": int((det.abs() == 0).sum().item()),
+        diagnostics = {
+            "n_singular_fallback": int(suspect.sum().item()),
+            "n_zero_det": int((det == 0).sum().item()),
         }
-    return res
+    return det, result, diagnostics
 
 
 def row_replacement_det_action(phi: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
@@ -315,8 +335,7 @@ def row_replacement_det_action(phi: torch.Tensor, action: torch.Tensor) -> torch
     for i in range(order):
         replaced = phi_c.clone()
         replaced[..., i, :] = act_c[..., i, :]
-        det_i, _ = _svd_det_and_cofactors(replaced)
-        total = total + det_i
+        total = total + torch.linalg.det(replaced)
     return total
 
 

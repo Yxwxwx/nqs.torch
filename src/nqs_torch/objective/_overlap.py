@@ -9,7 +9,11 @@ from typing import Any, Literal, Sequence
 import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective
-from nqs_torch._wavefunction import scale_amplitude, wavefunction_values
+from nqs_torch._wavefunction import (
+    amplitude_from_logs,
+    scale_amplitude,
+    scaled_wavefunction,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
@@ -26,27 +30,13 @@ from ._protocols import ObjectiveEvaluation
 
 def _eval_single_amp_grad(model, x: torch.Tensor, log_scale: torch.Tensor) -> torch.Tensor:
     """Differentiable exp(-log_scale) * psi(x) [B] for a single state (state 0 of family)."""
-    is_multi = hasattr(model, "n_states")
+    if not hasattr(model, "n_states"):
+        return scaled_wavefunction(model, x, log_scale)
     amp_fn = getattr(model, "amplitude", None)
     if amp_fn is not None:
-        val = amp_fn(x, log_scale=log_scale)
-        return val[:, 0] if is_multi else val
-    logs = model(x)[:, 0] if is_multi else wavefunction_values(model, x)
-    lr = logs.real
-    is_node = lr.isneginf()
-    if torch.is_grad_enabled() and logs.requires_grad and bool(is_node.any()):
-        raise ValueError(
-            "differentiation at a wavefunction node requires model.amplitude(x, log_scale=...)"
-        )
-    safe_r = torch.where(is_node, torch.zeros_like(lr), lr)
-    shift = safe_r.detach()
-    if logs.is_complex():
-        safe_i = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
-        unit = torch.complex(safe_r - shift, safe_i).exp()
-    else:
-        unit = (safe_r - shift).exp()
-    unit = torch.where(is_node, torch.zeros_like(unit), unit)
-    return scale_amplitude(unit, shift - log_scale)
+        shift = log_scale if log_scale.ndim == 0 else log_scale[:, None]
+        return amp_fn(x, log_scale=shift)[:, 0]
+    return amplitude_from_logs(model(x)[:, 0], log_scale)
 
 
 def _eval_ref_amp_frozen(
@@ -59,33 +49,10 @@ def _eval_ref_amp_frozen(
     if n == 0:
         return torch.empty(0, dtype=torch.complex128, device=x.device)
     parts = []
-    amp_fn = getattr(ref, "amplitude", None)
     for start in range(0, n, chunk_size):
         batch = x[start : start + chunk_size]
         sc = log_scale[start : start + len(batch)] if log_scale.ndim else log_scale
-        if amp_fn is not None:
-            sc_t = (
-                sc.to(device=batch.device, dtype=torch.float64)
-                if isinstance(sc, torch.Tensor)
-                else torch.as_tensor(sc, dtype=torch.float64, device=batch.device)
-            )
-            if sc_t.ndim > 0:
-                fin = torch.isfinite(sc_t)
-                base = sc_t[fin].amax() if bool(fin.any()) else sc_t.new_zeros(())
-                val = scale_amplitude(amp_fn(batch, log_scale=base), base - sc_t)
-            else:
-                val = amp_fn(batch, log_scale=sc_t)
-        else:
-            logs = wavefunction_values(ref, batch)
-            lr = logs.real.to(torch.float64)
-            is_n = lr.isneginf()
-            sr = torch.where(is_n, torch.zeros_like(lr), lr)
-            if logs.is_complex():
-                si = torch.where(is_n, torch.zeros_like(logs.imag), logs.imag).to(torch.float64)
-                u = torch.polar(torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr)), si)
-            else:
-                u = torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr))
-            val = scale_amplitude(u, sr - sc)
+        val = scaled_wavefunction(ref, batch, sc)
         parts.append(val.to(torch.complex128 if val.is_complex() else torch.float64))
     dt = parts[0].dtype
     for p in parts[1:]:

@@ -23,6 +23,8 @@ class TensorNetworkWavefunction(nn.Module):
 
     sample_log_reuse = False
 
+    amplitude_supports_row_scale = True
+
     def __init__(
         self,
         space,

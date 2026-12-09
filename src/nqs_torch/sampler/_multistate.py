@@ -15,9 +15,10 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
-from nqs_torch._wavefunction import scale_amplitude, wavefunction_values
+from nqs_torch._wavefunction import amplitude_from_logs, wavefunction_values
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert._configuration import bounded_dimension
+from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
 
 from ._autoregressive import AutoregressiveSampler
@@ -379,18 +380,13 @@ def _eval_family_rows_scaled(
     for start in range(0, n, chunk_size):
         sub = rows[start : start + chunk_size]
         if amp_fn is not None:
-            val = amp_fn(sub, log_scale=col_scales)
+            val = amp_fn(sub, log_scale=col_scales[None, :])
         else:
             logs = family(sub)
-            lr = logs.real.to(torch.float64)
-            is_n = lr.isneginf()
-            sr = torch.where(is_n, torch.zeros_like(lr), lr)
-            if logs.is_complex():
-                si = torch.where(is_n, torch.zeros_like(logs.imag), logs.imag).to(torch.float64)
-                u = torch.polar(torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr)), si)
-            else:
-                u = torch.where(is_n, torch.zeros_like(sr), torch.ones_like(sr))
-            val = scale_amplitude(u, sr - col_scales[None, :])
+            val = amplitude_from_logs(
+                logs.to(torch.complex128 if logs.is_complex() else torch.float64),
+                col_scales[None, :],
+            )
         chunks.append(val.to(torch.complex128 if val.is_complex() else torch.float64))
     dt = chunks[0].dtype
     for c in chunks[1:]:
@@ -404,7 +400,7 @@ def _det_log_abs_from_phi(phi: torch.Tensor) -> torch.Tensor:
     if phi.shape[-1] == 1:
         return phi[:, 0, 0].abs().log().to(torch.float64)
     _, logabsdet = torch.linalg.slogdet(phi)
-    return logabsdet.to(torch.float64)
+    return logabsdet.masked_fill(repeated_rows(phi, signed=True), -torch.inf).to(torch.float64)
 
 
 def _eval_det_log_abs(

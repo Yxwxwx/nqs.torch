@@ -13,9 +13,10 @@ from torch import nn
 
 from nqs_torch._wavefunction import (
     _require,
-    check_wavefunction_values,
+    amplitude_from_logs,
+    log_scale_axes,
     model_device,
-    scale_amplitude,
+    scaled_wavefunction,
     wavefunction_values,
 )
 from nqs_torch.wavefunction import conditional_log_probs
@@ -47,56 +48,6 @@ def _tensor_fingerprint(tensors: Sequence[torch.Tensor]) -> str:
     return digest.hexdigest()
 
 
-def _eval_single_amplitude(
-    model: nn.Module, x: torch.Tensor, log_scale: float | torch.Tensor = 0.0
-) -> torch.Tensor:
-    """Evaluate exp(-log_scale) * psi(x) for a single-state model without masking node errors.
-
-    When ``log_scale`` is per-sample [B], decomposes into a scalar base scale passed to
-    ``model.amplitude(x, log_scale=base)`` followed by exact ``scale_amplitude`` rescaling,
-    so built-in models expecting scalar ``log_scale`` (e.g. NNBF, Slater, SpinAdaptedNNBF)
-    all support arbitrary per-sample common-measure scales cleanly.
-    """
-    scale = (
-        log_scale.to(device=x.device, dtype=torch.float64)
-        if isinstance(log_scale, torch.Tensor)
-        else torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
-    )
-    amp_fn = getattr(model, "amplitude", None)
-    if amp_fn is not None:
-        if scale.ndim > 0:
-            if len(x) == 0:
-                val = amp_fn(x, log_scale=0.0)
-                return check_wavefunction_values(val, x)
-            finite_s = scale.detach()
-            finite_mask = torch.isfinite(finite_s)
-            base = finite_s[finite_mask].amax() if bool(finite_mask.any()) else scale.new_zeros(())
-            val = check_wavefunction_values(amp_fn(x, log_scale=base), x)
-            return scale_amplitude(val, base - scale)
-        val = amp_fn(x, log_scale=scale)
-        return check_wavefunction_values(val, x)
-    logs = wavefunction_values(model, x)
-    log_real = logs.real
-    is_node = log_real.isneginf()
-    if torch.is_grad_enabled() and logs.requires_grad:
-        _require(
-            (~is_node).all(),
-            "differentiation at a wavefunction node requires model.amplitude(x, log_scale=...)",
-        )
-    if logs.is_complex():
-        safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
-        safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
-        shift = safe_real.detach()
-        unit = torch.complex(safe_real - shift, safe_imag).exp()
-        unit = torch.where(is_node, torch.zeros_like(unit), unit)
-        return scale_amplitude(unit, shift - scale)
-    safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
-    shift = safe_real.detach()
-    unit = (safe_real - shift).exp()
-    unit = torch.where(is_node, torch.zeros_like(unit), unit)
-    return scale_amplitude(unit, shift - scale)
-
-
 def _check_multistate_values(
     values: torch.Tensor, states: torch.Tensor, n_states: int
 ) -> torch.Tensor:
@@ -119,24 +70,6 @@ def _promote_stack(columns: list[torch.Tensor]) -> torch.Tensor:
     return torch.stack([col.to(dtype) for col in columns], dim=1)
 
 
-def _select_column_scale(
-    log_scale: float | torch.Tensor, col: int, n_states: int, batch: int, device: torch.device
-) -> torch.Tensor:
-    if not isinstance(log_scale, torch.Tensor):
-        return torch.as_tensor(log_scale, dtype=torch.float64, device=device)
-    if log_scale.ndim == 0:
-        return log_scale
-    if log_scale.ndim == 1:
-        if len(log_scale) == batch:
-            return log_scale
-        if len(log_scale) == n_states:
-            return log_scale[col]
-        raise ValueError("1D log_scale must have length B or K")
-    if log_scale.ndim == 2 and log_scale.shape == (batch, n_states):
-        return log_scale[:, col]
-    raise ValueError("log_scale must be scalar, [B], [K], or [B, K]")
-
-
 class FrozenState(nn.Module):
     """Deep-copied, immutable single-state wavefunction snapshot for deflation or evaluation.
 
@@ -145,6 +78,8 @@ class FrozenState(nn.Module):
     trunks, spin expansions, and tensor-network leaves) and rejects any subsequent
     in-place mutation.
     """
+
+    amplitude_supports_row_scale = True
 
     def __init__(
         self,
@@ -209,6 +144,10 @@ class FrozenState(nn.Module):
     def has_amplitude(self) -> bool:
         return getattr(self.model, "amplitude", None) is not None
 
+    @property
+    def real_amplitudes(self) -> bool:
+        return getattr(self.model, "real_amplitudes", False) is True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         self.verify_immutable()
         with torch.no_grad():
@@ -223,11 +162,13 @@ class FrozenState(nn.Module):
             total_scale = (
                 log_scale + self.log_scale_offset if self.log_scale_offset != 0.0 else log_scale
             )
-            return _eval_single_amplitude(self.model, x, log_scale=total_scale)
+            return scaled_wavefunction(self.model, x, log_scale=total_scale)
 
 
 class _ColumnStateView(nn.Module):
     """Single-state nn.Module view selecting one column of a multi-state container."""
+
+    amplitude_supports_row_scale = True
 
     def __init__(self, parent: nn.Module, col: int):
         super().__init__()
@@ -236,11 +177,16 @@ class _ColumnStateView(nn.Module):
         if getattr(parent, "space", None) is not None:
             self.space = parent.space
 
+    @property
+    def real_amplitudes(self) -> bool:
+        return getattr(self._parent, "real_amplitudes", False) is True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self._parent(x)[:, self._col]
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
-        return self._parent.amplitude(x, log_scale=log_scale)[:, self._col]
+        scale = log_scale_axes(log_scale, len(x), 1, x.device)
+        return self._parent.amplitude(x, log_scale=scale)[:, self._col]
 
 
 class LinearCombinationWavefunction(nn.Module):
@@ -250,6 +196,8 @@ class LinearCombinationWavefunction(nn.Module):
     """
 
     sample_log_reuse = False
+
+    amplitude_supports_row_scale = True
 
     def __init__(
         self,
@@ -293,12 +241,18 @@ class LinearCombinationWavefunction(nn.Module):
             c = self.coefficients[idx]
             if c == 0:
                 continue
-            amp = _eval_single_amplitude(state, x, log_scale=scale + self.log_scales[idx])
+            amp = scaled_wavefunction(state, x, log_scale=scale + self.log_scales[idx])
             term = c * amp
             total = term if total is None else total + term
         if total is None:
             return x.new_zeros(len(x), dtype=self.coefficients.dtype)
         return total
+
+    @property
+    def real_amplitudes(self) -> bool:
+        return not self.coefficients.is_complex() and all(
+            getattr(s, "real_amplitudes", False) is True for s in self.states
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
@@ -352,6 +306,10 @@ class StateCollection(nn.Module):
         """Return the single-state module at ``state_index``."""
         return self.states[index(state_index)]
 
+    @property
+    def real_amplitudes(self) -> bool:
+        return all(getattr(s, "real_amplitudes", False) is True for s in self.states)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate raw log amplitudes [B, K] for all K candidate states."""
         cols = [wavefunction_values(state, x) for state in self.states]
@@ -359,14 +317,16 @@ class StateCollection(nn.Module):
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Evaluate scaled amplitudes [B, K], preserving node derivatives where supported."""
-        cols = [
-            _eval_single_amplitude(
-                state,
-                x,
-                log_scale=_select_column_scale(log_scale, idx, self.n_states, len(x), x.device),
-            )
-            for idx, state in enumerate(self.states)
-        ]
+        scale = log_scale_axes(log_scale, len(x), self.n_states, x.device)
+        if scale.ndim == 0:
+            cols = [scaled_wavefunction(state, x, log_scale=scale) for state in self.states]
+        else:
+            cols = [
+                scaled_wavefunction(state, x, log_scale=col[0] if len(col) == 1 else col)
+                for state, col in zip(
+                    self.states, scale.expand(scale.shape[0], self.n_states).unbind(1), strict=True
+                )
+            ]
         return _check_multistate_values(_promote_stack(cols), x, self.n_states)
 
     def linear_combination(
@@ -449,52 +409,46 @@ class SharedBackboneStates(nn.Module):
             raise IndexError("state_index out of range")
         return _ColumnStateView(self, idx)
 
+    @property
+    def real_amplitudes(self) -> bool:
+        return getattr(self.module, "real_amplitudes", False) is True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         values = self.module(x)
         return _check_multistate_values(values, x, self._n_states)
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         amp_fn = getattr(self.module, "amplitude", None)
-        if isinstance(log_scale, torch.Tensor):
-            if log_scale.ndim == 0:
-                scale = log_scale
-            elif log_scale.ndim == 1 and len(log_scale) == len(x):
-                scale = log_scale[:, None]
-            elif log_scale.ndim == 1 and len(log_scale) == self._n_states:
-                scale = log_scale[None, :]
-            elif log_scale.shape == (len(x), self._n_states):
-                scale = log_scale
+        scale = log_scale_axes(log_scale, len(x), self._n_states, x.device)
+        if amp_fn is None:
+            return amplitude_from_logs(self.forward(x), scale)
+        if scale.ndim == 0 or getattr(self.module, "amplitude_supports_matrix_scale", False):
+            return _check_multistate_values(amp_fn(x, log_scale=scale), x, self._n_states)
+        if not len(x):
+            return _check_multistate_values(amp_fn(x, log_scale=0.0), x, self._n_states)
+
+        def at_scale(rows, shift):
+            values = _check_multistate_values(amp_fn(rows, log_scale=shift), rows, self._n_states)
+            _require(values.isfinite().all(), "shared amplitude overflows at a scalar log_scale")
+            return values
+
+        pieces = []
+        for rows, shifts in (
+            [(x, scale[0])] if scale.shape[0] == 1 else zip(x.split(1), scale.unbind(), strict=True)
+        ):
+            if shifts.numel() == 1:
+                pieces.append(at_scale(rows, shifts[0]))
             else:
-                raise ValueError("log_scale must be scalar, [B], [K], or [B, K]")
-        else:
-            scale = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
-        if amp_fn is not None:
-            if scale.ndim == 0:
-                values = amp_fn(x, log_scale=scale)
-                return _check_multistate_values(values, x, self._n_states)
-            # Decompose per-sample/per-column scale into a scalar base so custom multi-head
-            # modules accepting only scalar log_scale work seamlessly without overflow.
-            finite = scale[torch.isfinite(scale)]
-            base = float(finite.mean().item()) if finite.numel() else 0.0
-            values = _check_multistate_values(amp_fn(x, log_scale=base), x, self._n_states)
-            return scale_amplitude(values, base - scale)
-        logs = self.forward(x)
-        log_real = logs.real
-        is_node = log_real.isneginf()
-        if torch.is_grad_enabled() and logs.requires_grad:
-            _require(
-                (~is_node).all(),
-                "differentiation at a wavefunction node requires module.amplitude(x, log_scale=...)",
-            )
-        safe_real = torch.where(is_node, torch.zeros_like(log_real), log_real)
-        shift = safe_real.detach()
-        if logs.is_complex():
-            safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
-            unit = torch.complex(safe_real - shift, safe_imag).exp()
-        else:
-            unit = (safe_real - shift).exp()
-        unit = torch.where(is_node, torch.zeros_like(unit), unit)
-        return scale_amplitude(unit, shift - scale)
+                pieces.append(
+                    torch.stack(
+                        [
+                            at_scale(rows, shift)[:, col]
+                            for col, shift in enumerate(shifts.unbind())
+                        ],
+                        dim=1,
+                    )
+                )
+        return torch.cat(pieces, dim=0)
 
     def linear_combination(
         self,

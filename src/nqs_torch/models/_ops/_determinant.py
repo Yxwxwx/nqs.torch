@@ -207,7 +207,7 @@ def determinant_sum(matrix, coefficients, *, log_scale=None, execution="auto"):
     polar = term_polar(matrix, coefficients, execution)
     if log_scale is not None:
         scale = torch.as_tensor(log_scale, dtype=matrix.real.dtype, device=matrix.device).detach()
-        return scaled_terms(matrix, coefficients, scale, polar).sum(dim=1)
+        return scaled_terms(matrix, coefficients, scale.reshape(-1, 1), polar).sum(dim=1)
     scale = polar[-1].amax(dim=1, keepdim=True)
     scale = torch.where(scale.isneginf(), 0.0, scale)
     return signed_log(scaled_terms(matrix, coefficients, scale, polar).sum(dim=1), scale[:, 0])

@@ -7,19 +7,20 @@ from typing import Any, Literal
 import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective
-from nqs_torch._wavefunction import scale_amplitude
+from nqs_torch._wavefunction import amplitude_from_logs, scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
     RealParameterLayout,
-    det_action,
+    det_and_action,
     node_safe_det,
     parameter_jacobian_rows,
     parameter_jvp_functional,
     parameter_vjp_from_output,
     realify_residual,
 )
-from nqs_torch.local_energy._action import apply_operator
+from nqs_torch.linalg import repeated_rows
+from nqs_torch.local_energy._action import apply_operator, born_local_matrix
 
 from ._protocols import ObjectiveEvaluation
 
@@ -28,23 +29,8 @@ def _eval_family_amp_grad(family, x: torch.Tensor, col_scales: torch.Tensor) -> 
     """Differentiable [B, K] scaled amplitudes exp(-col_scales) * psi_a(x)."""
     amp_fn = getattr(family, "amplitude", None)
     if amp_fn is not None:
-        return amp_fn(x, log_scale=col_scales)
-    logs = family(x)
-    lr = logs.real
-    is_node = lr.isneginf()
-    if torch.is_grad_enabled() and logs.requires_grad and bool(is_node.any()):
-        raise ValueError(
-            "differentiation at a wavefunction node requires model.amplitude(x, log_scale=...)"
-        )
-    safe_r = torch.where(is_node, torch.zeros_like(lr), lr)
-    shift = safe_r.detach()
-    if logs.is_complex():
-        safe_i = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag)
-        unit = torch.complex(safe_r - shift, safe_i).exp()
-    else:
-        unit = (safe_r - shift).exp()
-    unit = torch.where(is_node, torch.zeros_like(unit), unit)
-    return scale_amplitude(unit, shift - col_scales[None, :])
+        return amp_fn(x, log_scale=col_scales[None, :])
+    return amplitude_from_logs(family(x), col_scales[None, :])
 
 
 def _global_col_peaks(
@@ -132,7 +118,7 @@ class NES:
                     H,
                     family,
                     x,
-                    log_scale=col_scales,
+                    log_scale=col_scales[None, :],
                     chunk_size=chunk_size,
                     execution=state.execution,
                     method="exact",
@@ -404,7 +390,7 @@ class NES:
                     H,
                     family,
                     flat_x,
-                    log_scale=col_scales,
+                    log_scale=col_scales[None, :],
                     chunk_size=chunk_size,
                     execution=state.execution,
                     method=state.action_method,
@@ -498,13 +484,7 @@ class NES:
                         torch.empty((0, k, k), dtype=work_dtype, device=device),
                         torch.empty(0, dtype=work_dtype, device=device),
                     )
-                lu, pivots, info = torch.linalg.lu_factor_ex(Phi_det)
-                if bool((info != 0).any()):
-                    raise NumericalValueError(
-                        "NES pure Born mode encountered a singular Phi matrix; "
-                        "use mode='guided' for node-safe cofactor evaluation"
-                    )
-                L_loc_i = torch.linalg.lu_solve(lu, pivots, B_det)
+                L_loc_i, lu, pivots = born_local_matrix(Phi_det, B_det)
                 eye = torch.eye(k, dtype=work_dtype, device=device).expand(b, k, k)
                 # Phi^{-1}: shape [B, K, K] where (Phi^{-1})_{a, i} satisfies Tr(Phi^{-1} dPhi) = sum_{i,a} (Phi^{-1})_{a,i} dPhi_{i,a}
                 Phi_inv_i = torch.linalg.lu_solve(lu, pivots, eye)
@@ -768,8 +748,12 @@ class NES:
 
             def _local_guided_det():
                 if b > 0:
-                    omega_scaled = node_safe_det(Phi_det)
-                    h_omega_scaled, diag_d = det_action(Phi_det, B_det, return_diagnostics=True)
+                    omega_scaled, h_omega_scaled, diag_d = det_and_action(
+                        Phi_det,
+                        B_det,
+                        structural_nodes=repeated_rows(x_tuples),
+                        return_diagnostics=True,
+                    )
                     z_loc = scale_amplitude(omega_scaled, -shift_u).to(work_dtype)
                     k_loc = scale_amplitude(h_omega_scaled, -shift_u).to(work_dtype)
                     return z_loc, k_loc, diag_d
@@ -798,15 +782,18 @@ class NES:
 
         tup_chunk = max(1, chunk_size // max(1, k))
 
+        def _tuple_det(model, tuples: torch.Tensor) -> torch.Tensor:
+            n = len(tuples)
+            phi = _eval_family_amp_grad(model, tuples.reshape(n * k, n_sites), col_scales).reshape(
+                n, k, k
+            )
+            # Only repeated configurations are identically zero under parameter changes.
+            return node_safe_det(phi).masked_fill(repeated_rows(tuples), 0)
+
         def _eval_z_chunk(
             model_obj, sub_tuples: torch.Tensor, sub_shift: torch.Tensor
         ) -> torch.Tensor:
-            mb = len(sub_tuples)
-            phi_c = _eval_family_amp_grad(
-                model_obj, sub_tuples.reshape(mb * k, n_sites), col_scales
-            ).reshape(mb, k, k)
-            om = node_safe_det(phi_c)
-            return scale_amplitude(om, -sub_shift)
+            return scale_amplitude(_tuple_det(model_obj, sub_tuples), -sub_shift)
 
         def _local_vjp_z(cot_all: torch.Tensor) -> torch.Tensor:
             if layout.n_parameters == 0 or b == 0:
@@ -895,19 +882,11 @@ class NES:
                         sub_t = x_tuples[start:stop]
                         sub_sh = shift_u[start:stop]
                         j_raw = parameter_jacobian_rows(
-                            lambda bt: node_safe_det(
-                                _eval_family_amp_grad(
-                                    family, bt.reshape(len(bt) * k, n_sites), col_scales
-                                ).reshape(len(bt), k, k)
-                            ),
+                            lambda bt: _tuple_det(family, bt),
                             sub_t,
                             layout,
                             chunk_size=len(sub_t),
-                            functional_eval=lambda m, st: node_safe_det(
-                                _eval_family_amp_grad(
-                                    m, st.reshape(k, n_sites), col_scales
-                                ).reshape(1, k, k)
-                            ),
+                            functional_eval=lambda m, st: _tuple_det(m, st[None]),
                         )
                         j_c = scale_amplitude(j_raw.to(work_dtype), -sub_sh[:, None])
                         if is_c_g:

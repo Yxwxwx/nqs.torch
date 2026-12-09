@@ -37,7 +37,7 @@ class _TiledSum(torch.autograd.Function):
         orbitals, weights, rows, log_scale, chunk, _ = inputs
         _, peak = output
         ctx.mark_non_differentiable(peak)
-        scale = peak if log_scale is None else log_scale
+        scale = peak if log_scale is None else log_scale.reshape(-1, 1)
         ctx.save_for_backward(orbitals, weights, rows, scale)
         ctx.save_for_forward(orbitals, weights, rows, scale)
         ctx.chunk = chunk
@@ -106,7 +106,11 @@ def multislater(orbitals, weights, rows, log_scale, chunk, memory_budget_bytes, 
         else torch.as_tensor(log_scale, dtype=orbitals.real.dtype, device=orbitals.device).detach()
     )
     result = []
-    for batch in rows.split(capacity // chunk):
-        total, peak = _TiledSum.apply(orbitals, weights, batch, scale, chunk, execution)
+    batch_size = capacity // chunk
+    for start, batch in enumerate(rows.split(batch_size)):
+        shift = scale
+        if scale is not None and scale.ndim:
+            shift = scale[start * batch_size : (start + 1) * batch_size]
+        total, peak = _TiledSum.apply(orbitals, weights, batch, shift, chunk, execution)
         result.append(signed_log(total, peak[:, 0]) if scale is None else total)
     return result[0] if len(result) == 1 else torch.cat(result)

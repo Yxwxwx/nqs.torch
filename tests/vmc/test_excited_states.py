@@ -5,11 +5,13 @@ from __future__ import annotations
 import itertools
 import math
 import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -29,6 +31,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import (
     OneBodyOperator,
+    estimate_nes_matrix,
     estimate_subspace,
     solve_generalized_ritz,
     subspace_principal_angles,
@@ -55,6 +58,7 @@ from nqs_torch.models import (
     multistate_capabilities,
     phase_spread_diagnostics,
 )
+from nqs_torch.models.spin import Couple, Spin, SpinExpansion, prepare_spin_expansion
 from nqs_torch.objective import (
     NES,
     AdaptiveBetaSchedule,
@@ -327,6 +331,23 @@ def test_excited_objective_math():
     G_b1 = ev_b1.tangent.design_matrix().T @ ev_b1.tangent.design_matrix()
     assert float((G_a0 - G_b1).abs().max().item()) < 1e-12, "[U1.2] K=1 metric mismatch"
 
+    one_state = MultiState(
+        space,
+        model=st_a.model,
+        sampling=NESMetropolis(mode="guided", n_chains=4, n_discard=2),
+        n_samples=12,
+        seed=184,
+    )
+    guided = ExcitedVMC(
+        H,
+        state=one_state,
+        objective=NES(),
+        optimizer=torch.optim.SGD(one_state.model.parameters(), lr=1e-3),
+        preconditioner=MinSR(diag_shift=1e-2),
+    )
+    guided.step()
+    assert guided.iteration == 1
+
     # Subcase U1.3: NES K=2,3 sum vs mean scaling, FD, and tuple expectation identity E[Phi^{-1} B] = S^{-1} H
     fam2 = StateCollection(
         [_TableState(space, rng.normal(size=4), rng.normal(size=4)) for _ in range(2)]
@@ -377,6 +398,29 @@ def test_excited_objective_math():
         assert float((mean_L - torch.linalg.solve(S_ex, H_ex)).abs().max().item()) < 1e-12, (
             "[U1.3] tuple expectation identity failed"
         )
+        # Independent NumPy matrix mean and Born weights, with no training derivatives.
+        phi_np = Psi.numpy()[all_t.numpy()]
+        weights_np = np.abs(np.linalg.det(phi_np)) ** 2
+        keep = all_t[:, 0] != all_t[:, 1]
+        born = TupleBatch(
+            x_all[all_t[keep]],
+            torch.tensor(np.log(weights_np[keep])),
+            weights=torch.tensor(weights_np[keep]),
+        )
+        expected = np.linalg.eigvals(
+            np.linalg.solve(
+                Psi.numpy().conj().T @ Psi.numpy(), Psi.numpy().conj().T @ H_np @ Psi.numpy()
+            )
+        )
+        for chunk in (1, 2, 3, 32):
+            matrix = estimate_nes_matrix(H, states=fam2, sampling=born, chunk_size=chunk)
+            np.testing.assert_allclose(
+                matrix.eigenvalues.numpy(),
+                expected[np.argsort(expected.real)],
+                atol=1e-11,
+                rtol=1e-11,
+            )
+            assert matrix.n_tuples == 12 and matrix.relative_eigen_residual < 1e-12
 
 
 # ---------------------------------------------------------------------------
@@ -388,6 +432,71 @@ def test_cross_state_action_and_nodes():
     space = H.space
     x_all = space.index.unrank(torch.arange(space.index.dimension))
     d = len(x_all)
+
+    space_axis = Space([[Q(groups=())] * 2])
+    x_axis = torch.tensor([[0], [1]], dtype=torch.int64)
+    phase = 3e-13
+    raw = np.array([[2.0, np.exp(1j * phase)], [1.0j, -4.0 + 0j]])
+    family_axis = StateCollection([_TableState(space_axis, col.real, col.imag) for col in raw.T])
+    scales = torch.tensor(np.log([2.0, 4.0]))
+    with pytest.raises(ValueError, match="ambiguous"):
+        family_axis.amplitude(x_axis, log_scale=scales)
+    with pytest.raises(ValueError, match="ambiguous"):
+        apply_operator(_DenseOp(space_axis, np.eye(2)), family_axis, x_axis, log_scale=scales)
+    h_axis = np.array([[1.0, 0.5], [0.5, 2.0]])
+    for chunk in (1, 2, 3, 32):
+        with torch.no_grad():
+            got = apply_operator(
+                _DenseOp(space_axis, h_axis),
+                family_axis,
+                x_axis,
+                log_scale=scales[None],
+                chunk_size=chunk,
+            )
+        np.testing.assert_allclose(got.numpy(), (h_axis @ raw) / [2.0, 4.0], rtol=1e-14, atol=1e-15)
+        duplicate = family_axis.amplitude(x_axis[:1].expand(2, 1), log_scale=scales[None])
+        torch.testing.assert_close(duplicate[0], duplicate[1], atol=0, rtol=0)
+    torch.testing.assert_close(
+        family_axis.amplitude(x_axis, log_scale=scales[:, None]),
+        torch.tensor(raw / np.array([[2.0], [4.0]])),
+    )
+
+    class _ScalarScale(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.offset = nn.Parameter(torch.zeros(2, dtype=torch.float64))
+            self.register_buffer("base", torch.tensor([-800.0, 800.0], dtype=torch.float64))
+
+        def forward(self, x):
+            return (self.base + self.offset)[x[:, 0]]
+
+        def amplitude(self, x, *, log_scale=0.0):
+            assert torch.as_tensor(log_scale).ndim == 0
+            return (self(x) - log_scale).exp()
+
+    scalar_model = _ScalarScale()
+    extreme_action = apply_operator(
+        _DenseOp(space_axis, np.diag([-1.0, 2.0])),
+        StateCollection([scalar_model]),
+        x_axis,
+        log_scale=scalar_model.base[:, None],
+        chunk_size=2,
+    )
+    expected = torch.tensor([-1.0, 2.0], dtype=torch.float64)
+    torch.testing.assert_close(extreme_action[:, 0].real, expected)
+    (grad_scalar,) = torch.autograd.grad(extreme_action.real.sum(), scalar_model.offset)
+    torch.testing.assert_close(grad_scalar, expected)
+
+    class _TinyPhase(nn.Module):
+        def forward(self, x):
+            imag = x.to(torch.float64)[:, 0] * 3e-13
+            return torch.complex(torch.zeros_like(imag), imag)
+
+    with torch.no_grad():
+        actual = apply_operator(_DenseOp(space_axis, np.eye(2)), _TinyPhase(), x_axis)
+    torch.testing.assert_close(
+        actual.imag, torch.tensor([0.0, 3e-13], dtype=torch.float64), atol=1e-25, rtol=1e-14
+    )
 
     # Subcase U2.1: Raw multi-column action with single-entry zero (Phi_{0,0}=0) vs independent H.to_dense()
     c_re = rng.normal(size=(d, 3))
@@ -455,7 +564,7 @@ def test_cross_state_action_and_nodes():
             B_np = rng.normal(size=(2, k, k)) + 1j * rng.normal(size=(2, k, k))
             M = torch.tensor(M_np, dtype=torch.complex128, requires_grad=True)
             B = torch.tensor(B_np, dtype=torch.complex128)
-            # Independent NumPy np.linalg.det row-replacement reference (not sharing _svd_det_and_cofactors)
+            # Independent NumPy row replacements give the directional action.
             np_ref = np.zeros(2, dtype=np.complex128)
             for bi in range(2):
                 for ri in range(k):
@@ -489,6 +598,17 @@ def test_cross_state_action_and_nodes():
                 )
                 < 1e-11
             ), f"[U2.2] complex cofactor adjoint mismatch K={k} {kind}"
+
+    dup = torch.tensor(
+        [[1, 1, 1, 1], [1, 1, 1, 1], [1, 2, 3, 4], [5, 2, 1, 7]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    value = node_safe_det(dup)
+    assert value == 0
+    (gradient,) = torch.autograd.grad(value, dup)
+    assert gradient[0].norm() > 0
+    torch.testing.assert_close(gradient[0], -gradient[1], atol=1e-13, rtol=1e-13)
 
     # Subcase U2.3: Appendix A global determinant node counterexample
     space3 = Space([[Q(groups=())] * 3])
@@ -1029,6 +1149,49 @@ def test_spin_and_orbital_sets():
     x_all = space.index.unrank(torch.arange(space.index.dimension))
     s2_ref = _independent_spin_square(x_all, 3)
 
+    for left, right, two_s, ms2 in (
+        (8, 8, 2, 2),
+        (5, 5, 0, 0),
+        (4, 4, 2, 2),
+        (2, 2, 4, 0),
+        (5, 3, 2, 0),
+        (3, 5, 2, 0),
+    ):
+        tree = Couple(Spin(left), Spin(right), two_s)
+        args = dict(two_s=two_s, two_sz=ms2, spin_tree=tree)
+        real = prepare_spin_expansion(left + right, decomposition="real_interpolation", **args)
+        fourier = prepare_spin_expansion(left + right, decomposition="fourier", **args)
+        assert not real.coefficients.is_complex() and real.factors.shape[0] <= min(left, right) + 1
+        beta = (left + right - ms2) // 2
+        coeff = np.zeros(right + 2)
+        mult = np.zeros_like(coeff)
+        for k in range(right + 1):
+            j = beta - k
+            if not 0 <= j <= left:
+                continue
+            spins = np.array([1] * j + [0] * (left - j) + [1] * k + [0] * (right - k))
+            values = [
+                (
+                    exp.factors.numpy()[:, np.arange(left + right), spins].prod(1)
+                    @ exp.coefficients.numpy()
+                )
+                for exp in (real, fourier)
+            ]
+            np.testing.assert_allclose(values[0], values[1], atol=1e-12, rtol=1e-12)
+            mult[k] = math.comb(left, j) * math.comb(right, k)
+            coeff[k] = values[0]
+        residual = np.zeros_like(coeff)
+        for k in range(right + 1):
+            if mult[k] == 0:
+                continue
+            j = beta - k
+            # S² at fixed projection flips unlike spins in the same or opposite leaves.
+            diagonal = (ms2 / 2) ** 2 + (left + right) / 2 + j * (left - j) + k * (right - k)
+            residual[k] = (diagonal - two_s * (two_s + 2) / 4) * coeff[k]
+            residual[k] += j * (right - k) * coeff[k + 1] + (left - j) * k * coeff[k - 1]
+        assert abs(float(mult @ coeff**2) - 1) < 1e-11
+        assert np.linalg.norm(mult**0.5 * residual) < 1e-11
+
     # Subcase U5.1: D=1 compatibility & D=2,3 exact sum + complex phase + FD + exact S^2 residual
     torch.manual_seed(51)
     sa_d1 = SpinAdaptedNNBF(
@@ -1050,6 +1213,28 @@ def test_spin_and_orbital_sets():
     bb = _ComplexMultiSetBackbone(3, 2, 3)
     sa_d3 = SpinAdaptedNNBF(space, two_s=0, n_orbital_sets=3, backbone=bb, dtype=torch.float64)
     assert sa_d3.n_orbital_sets == 3 and sa_d3._identity["n_orbital_sets"] == 3
+
+    sa_real_spin = SpinAdaptedNNBF(
+        space,
+        two_s=0,
+        n_orbital_sets=3,
+        backbone=bb,
+        dtype=torch.float64,
+        decomposition="real_interpolation",
+        determinant_chunk_size=1,
+    )
+    scales = torch.linspace(-3, 3, len(x_all), dtype=torch.float64)
+    val_fourier = sa_d3.amplitude(x_all, log_scale=scales)
+    val_real = sa_real_spin.amplitude(x_all, log_scale=scales)
+    torch.testing.assert_close(val_real, val_fourier, atol=1e-11, rtol=1e-11)
+    assert (
+        SpinExpansion.from_state_dict(sa_real_spin.state_dict()).decomposition
+        == "real_interpolation"
+    )
+    cotangent = val_fourier.detach() * (0.15 - 0.2j)
+    g_fourier = torch.autograd.grad(val_fourier, (bb.re, bb.im), grad_outputs=cotangent)
+    g_real = torch.autograd.grad(val_real, (bb.re, bb.im), grad_outputs=cotangent)
+    torch.testing.assert_close(g_fourier, g_real, atol=1e-9, rtol=1e-9)
 
     # Verify sum of 3 individual D=1 models equals sa_d3 to machine precision
     amps_d3 = sa_d3.amplitude(x_all, log_scale=0.0)
@@ -1713,7 +1898,24 @@ def _dist_worker(rank, world_size, store_path, out_queue):
 
         gm_nodal_model = _TableState(space2_d, np.array([0.0, 0.1]))
         gm_state = MeasureSamplerState(torch.full((4, 1), int(rank != 1), dtype=torch.int64))
+
+        class LocalActionFault:
+            def __init__(self, operator):
+                self.space = operator.space
+                self.operator = operator
+
+            def connections(self, x, *, execution="auto"):
+                if rank == 1:
+                    raise RuntimeError("injected frozen evaluator row fault")
+                return self.operator.connections(x, execution=execution)
+
         review_u68 = {
+            "frozen_action": caught(
+                lambda: estimate_subspace(
+                    LocalActionFault(H), states=fam, sampling=ExactSum(), parallel=parallel
+                ),
+                RuntimeError,
+            ),
             "arm": caught(lambda: nes_call(NESMetropolis(mode="ar_mh", n_chains=4)), TypeError),
             "nes_sweep": caught(
                 lambda: nes_call(
@@ -2051,6 +2253,17 @@ def test_frozen_states_and_restart(tmp_path: Path):
     chk_path = tmp_path / "excited_nes.chk"
     save_checkpoint(drv_split, chk_path, fingerprint="hubbard3-nes-v1")
     assert isinstance(load_model_state(chk_path), dict)
+    assert load_checkpoint_metadata(chk_path)["version"] == 2
+    legacy = tmp_path / "excited_legacy.chk"
+    shutil.copyfile(chk_path, legacy)
+    with h5py.File(legacy, "r+") as file:
+        file.attrs["version"] = 1
+    migrated = build_nes_run(seed=999)
+    with pytest.raises(ValueError, match="warm up new chains"):
+        load_checkpoint(migrated, legacy, fingerprint="hubbard3-nes-v1")
+    assert migrated.iteration == 0 and migrated.state.sampler_state is None
+    migrated.state.model.load_state_dict(load_model_state(legacy))
+    torch.testing.assert_close(migrated.state.model(x_probe), drv_split.state.model(x_probe))
 
     drv_resumed = build_nes_run(seed=999)  # intentionally different initial weights!
     with pytest.raises(ValueError, match="fingerprint"):

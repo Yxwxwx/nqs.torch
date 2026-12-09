@@ -302,6 +302,10 @@ class NNBF(nn.Module):
             for tensor in (*self.parameters(), *self.buffers())
         )
 
+    @property
+    def real_amplitudes(self) -> bool:
+        return self.phase is None and not self.orbitals.is_complex()
+
     def amplitude(self, x, *, log_scale=0.0):
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""
         slaters, angle = self._slaters(x)

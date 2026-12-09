@@ -18,16 +18,19 @@ from ._cross_state import (
     solve_generalized_ritz,
     subspace_principal_angles,
 )
+from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
 from ._observations import Observations, observe_counts
 from ._spin import OneBodyOperator, SpinSquaredOperator
 
 __all__ = [
     "GeneralizedRitzResult",
     "LocalEnergyEstimator",
+    "NESMatrixEstimate",
     "Observations",
     "OneBodyOperator",
     "SpinSquaredOperator",
     "SubspaceEstimate",
+    "estimate_nes_matrix",
     "estimate_subspace",
     "observe_counts",
     "solve_generalized_ritz",
