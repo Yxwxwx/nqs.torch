@@ -16,6 +16,7 @@ Run:
 from __future__ import annotations
 
 import argparse
+import math
 
 import numpy as np
 import torch
@@ -55,6 +56,27 @@ class Correlator(nn.Module):
         return torch.complex(logabs, phase)
 
 
+class NonlinearPhaseMLP(nn.Module):
+    """Many-body phase network for autoregressive Transformer wavefunctions.
+
+    The default 1-body additive phase cannot represent multi-site fermionic sign
+    structure, and tiny initial phases sit near a real-Hamiltonian saddle point.
+    Passing a small nonlinear phase head with O(pi) initial spread keeps the
+    solver and driver completely ansatz-agnostic.
+    """
+
+    def __init__(self, n_sites: int, hidden: int = 16, init_phase_std: float = math.pi):
+        super().__init__()
+        self.fc1 = nn.Linear(4 * n_sites, hidden, dtype=torch.float64)
+        self.fc2 = nn.Linear(hidden, 1, dtype=torch.float64)
+        nn.init.normal_(self.fc2.weight, mean=0.0, std=init_phase_std / math.sqrt(hidden))
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        features = torch.nn.functional.one_hot(x.long(), 4).to(self.fc1.weight.dtype).flatten(1)
+        return self.fc2(torch.tanh(self.fc1(features))).squeeze(-1)
+
+
 def make_model(H, kind: str, seed: int) -> nn.Module:
     torch.manual_seed(seed)
     if kind == "physical":
@@ -73,6 +95,7 @@ def make_model(H, kind: str, seed: int) -> nn.Module:
             n_layers=1,
             dim_feedforward=32,
             complex_phase=True,
+            phase_model=NonlinearPhaseMLP(len(H.space.dims), hidden=16, init_phase_std=math.pi),
             dtype=torch.float64,
         )
     if kind == "tn_hybrid":
@@ -109,6 +132,7 @@ def run_route_a(H, kind: str, *, n_roots: int, n_steps: int, ed_vals, use_mc: bo
             GuidedMixture(
                 guide=H.space.constrained_proposal,
                 guide_strength=1e-2,
+                mode="auto",
                 n_chains=32,
                 n_discard=16,
             )
