@@ -116,6 +116,8 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 
 [冻结积分 NES 示例](../../examples/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform`、`global`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
 
+从此示例的 checkpoint 续跑时，使用原来的输入 manifest 和运行配置。
+
 ```bash
 python examples/nes_sa_nnbf.py --config run.json --output results --device cpu
 torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.json --output multi --device cuda

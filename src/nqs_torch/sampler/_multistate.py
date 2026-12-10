@@ -1081,8 +1081,7 @@ class NESMetropolis:
                                 f"(failed_columns={failed_cols}); bounded probe failure does not prove "
                                 "global subspace rank deficiency"
                             )
-                if self.mode != "importance":
-                    before_collective(lambda: None)
+                before_collective(lambda: None)
             empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
             empty_lm = torch.empty(0, dtype=torch.float64, device=device)
             self.diagnostics = {
@@ -1178,44 +1177,45 @@ class NESMetropolis:
                 return flat_rows_loc, flat_log_q_loc, peak
 
             flat_rows, flat_log_q, local_col_peak = before_collective(_local_imp_col_peak)
-            x_tup = flat_rows.reshape(n_tuples, k, n_sites)
-            log_q_tup = flat_log_q.reshape(n_tuples, k).sum(dim=1)
             global_col_peak = parallel.max_(local_col_peak)
-            col_scales = torch.where(
-                global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
-            )
-            log_det = _eval_det_log_abs(family, x_tup, col_scales, chunk_size)
-            log_iw = 2.0 * log_det - log_q_tup
-            finite_iw = torch.isfinite(log_iw)
-            if bool(finite_iw.any()):
-                peak_iw = log_iw[finite_iw].max()
-                iw = torch.where(finite_iw, (log_iw - peak_iw).exp(), torch.zeros_like(log_iw))
-                iw_norm = iw / iw.sum().clamp_min(1e-300)
-                ess = float((1.0 / iw_norm.square().sum()).item())
-                max_iw = float(iw_norm.max().item())
-            else:
-                ess, max_iw = 0.0, 0.0
-            self.diagnostics = {
-                "mode": "importance",
-                "n_tuples_local": n_tuples,
-                "n_states": k,
-                "n_physical_evals_local": n_tuples * k,
-                "acceptance_rate": None,
-                "proposal_is_ar_mixture": bool(all_ar),
-                "importance_ess": ess,
-                "importance_max_weight": max_iw,
-                "guide_identity": gid,
-            }
-            return (
-                TupleBatch(
+
+            def _finish_importance():
+                x_tup = flat_rows.reshape(n_tuples, k, n_sites)
+                log_q_tup = flat_log_q.reshape(n_tuples, k).sum(dim=1)
+                col_scales = torch.where(
+                    global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
+                )
+                log_det = _eval_det_log_abs(family, x_tup, col_scales, chunk_size)
+                log_iw = 2.0 * log_det - log_q_tup
+                finite_iw = torch.isfinite(log_iw)
+                if bool(finite_iw.any()):
+                    peak_iw = log_iw[finite_iw].max()
+                    iw = torch.where(finite_iw, (log_iw - peak_iw).exp(), torch.zeros_like(log_iw))
+                    iw_norm = iw / iw.sum().clamp_min(1e-300)
+                    ess = float((1.0 / iw_norm.square().sum()).item())
+                    max_iw = float(iw_norm.max().item())
+                else:
+                    ess, max_iw = 0.0, 0.0
+                self.diagnostics = {
+                    "mode": "importance",
+                    "n_tuples_local": n_tuples,
+                    "n_states": k,
+                    "n_physical_evals_local": n_tuples * k,
+                    "acceptance_rate": None,
+                    "proposal_is_ar_mixture": bool(all_ar),
+                    "importance_ess": ess,
+                    "importance_max_weight": max_iw,
+                    "guide_identity": gid,
+                }
+                return TupleBatch(
                     configurations=x_tup,
                     log_measure=log_q_tup,
                     proposal_log_prob=log_q_tup,
                     guide_identity=gid,
                     n_draws_local=n_tuples,
-                ),
-                None,
-            )
+                )
+
+            return before_collective(_finish_importance), None
 
         # MCMC modes: 'guided', 'born', 'ar_mh'
         n_chains = self.n_chains

@@ -396,18 +396,16 @@ class SpinAdaptedNNBF(nn.Module):
                 if self.backbone is None
                 else precision_forward(self.backbone, (local & 1) + (local >> 1))
             )
-            valid_shape = (
-                spatial.shape == (len(batch), batch.shape[1], columns)
-                or (
-                    self._n_orbital_sets == 1
-                    and spatial.shape == (len(batch), 1, batch.shape[1], columns)
-                )
-                if self._n_orbital_sets == 1
-                else spatial.shape == (len(batch), self._n_orbital_sets, batch.shape[1], columns)
-            )
+            grouped_shape = (len(batch), self._n_orbital_sets, batch.shape[1], columns)
             if (
                 not isinstance(spatial, torch.Tensor)
-                or not valid_shape
+                or (
+                    spatial.shape != grouped_shape
+                    and not (
+                        self._n_orbital_sets == 1
+                        and spatial.shape == (len(batch), batch.shape[1], columns)
+                    )
+                )
                 or spatial.device != batch.device
                 or spatial.real.dtype != self._spin_weights.dtype
             ):

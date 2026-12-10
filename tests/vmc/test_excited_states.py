@@ -1200,6 +1200,14 @@ def test_spin_and_orbital_sets():
     x_all = space.index.unrank(torch.arange(space.index.dimension))
     s2_ref = _independent_spin_square(x_all, 3)
 
+    class InvalidBackbone(nn.Module):
+        def forward(self, x):
+            return (x,)
+
+    invalid = SpinAdaptedNNBF(space, two_s=0, two_sz=0, backbone=InvalidBackbone())
+    with pytest.raises(ValueError, match="backbone must return"):
+        invalid(x_all[:1])
+
     for left, right, two_s, ms2 in (
         (8, 8, 2, 2),
         (5, 5, 0, 0),
@@ -1924,10 +1932,10 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             parallel.sum_(torch.zeros((), dtype=torch.float64))
             return False
 
-        def nes_call(sampler):
+        def nes_call(sampler, *, model=fam_ce_d):
             sampler.sample_tuples(
                 space2_d,
-                fam_ce_d,
+                model,
                 n_tuples=loc_n_w,
                 generator=torch.Generator().manual_seed(700 + rank),
                 parallel=parallel,
@@ -1943,6 +1951,16 @@ def _dist_worker(rank, world_size, store_path, out_queue):
 
             def sample(self, n, *, generator):
                 raise RuntimeError("injected rank-local init retry fault")
+
+        class ImportanceFaultState(_TableState):
+            def amplitude(self, x, *, log_scale=0.0):
+                if rank == 1:
+                    raise RuntimeError("injected rank-local importance amplitude fault")
+                return super().amplitude(x, log_scale=log_scale)
+
+        fam_importance = StateCollection(
+            [ImportanceFaultState(space2_d, [1.0, 0.0]), _TableState(space2_d, [0.0, 1.0])]
+        )
 
         def gm_call(sampler, *, state=None, model: nn.Module = fam_ce_d):
             sampler.sample_measure(
@@ -1988,6 +2006,10 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                 RuntimeError,
             ),
             "arm": caught(lambda: nes_call(NESMetropolis(mode="ar_mh", n_chains=4)), TypeError),
+            "nes_importance": caught(
+                lambda: nes_call(NESMetropolis(mode="importance"), model=fam_importance),
+                RuntimeError,
+            ),
             "nes_sweep": caught(
                 lambda: nes_call(
                     NESMetropolis(

@@ -116,6 +116,8 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 
 The [frozen-integral NES example](../examples/nes_sa_nnbf.py) trains either sampler from a JSON config and evaluates Born matrix and physical Ritz energies with independent random streams. Supply an NPZ with `h1e`, `g2e`, and scalar `ecore` in the electron convention. The input manifest records its SHA-256, the electron sector, spin tree, and model dimensions. The run config fixes the seeds, stages, action, sampler, solver and evaluation counts. Tuple and physical-row counts are separate. Select the proposal mixture with `proposal_rules` (`single`, `uniform`, `global`) and `proposal_probabilities`. The log records the initial trainable parameter hash for paired runs.
 
+Use the same input manifest and run config when resuming a checkpoint from this example.
+
 ```bash
 python examples/nes_sa_nnbf.py --config run.json --output results --device cpu
 torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.json --output multi --device cuda

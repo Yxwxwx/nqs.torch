@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch import HamiltonianDriver
-from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+from nqs_torch.checkpoint import load_checkpoint, load_checkpoint_metadata, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import estimate_nes_matrix, estimate_subspace
@@ -201,9 +201,7 @@ def run(args, device, parallel):
         raise ValueError("training stages must have positive, increasing end steps")
     if cfg["checkpoint_interval"] < 1:
         raise ValueError("checkpoint_interval must be positive")
-    fingerprint = hashlib.sha256(
-        (manifest["npz_sha256"] + json.dumps(cfg, sort_keys=True)).encode()
-    ).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps((manifest, cfg), sort_keys=True).encode()).hexdigest()
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     checkpoint = output / "state.chk"
@@ -223,8 +221,6 @@ def run(args, device, parallel):
         return next(s for s in stages if it < s["until"])
 
     if args.resume:
-        from nqs_torch.checkpoint import load_checkpoint_metadata
-
         saved = load_checkpoint_metadata(checkpoint)
         configure_stage(engine, stage_at(max(0, saved["iteration"] - 1)))
         load_checkpoint(engine, checkpoint, fingerprint=fingerprint)
