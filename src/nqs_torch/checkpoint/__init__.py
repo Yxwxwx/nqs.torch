@@ -501,6 +501,12 @@ def _excited_identity(driver, fingerprint):
     anchor_size = getattr(sampling, "anchor_probe_size", None)
     if anchor_size is not None:
         identity["sampling_anchor_probe_size"] = int(anchor_size)
+    n_rethermalize = getattr(sampling, "n_rethermalize", 0)
+    if n_rethermalize:
+        identity["sampling_n_rethermalize"] = int(n_rethermalize)
+    fixed_scales = getattr(sampling, "fixed_component_log_scales", None)
+    if fixed_scales is not None:
+        identity["sampling_fixed_component_log_scales"] = list(fixed_scales)
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
@@ -594,6 +600,10 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     "n_chains": getattr(sampling, "n_chains", None),
                     "sweep_size": getattr(sampling, "sweep_size", None),
                     "n_discard": getattr(sampling, "n_discard", None),
+                    "n_rethermalize": getattr(sampling, "n_rethermalize", 0),
+                    "fixed_component_log_scales": getattr(
+                        sampling, "fixed_component_log_scales", None
+                    ),
                     "anchor_probe_batches": getattr(sampling, "anchor_probe_batches", None),
                     "anchor_probe_size": getattr(sampling, "anchor_probe_size", None),
                 }

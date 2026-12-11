@@ -464,6 +464,7 @@ class GuidedMixture:
         guide=None,
         guide_strength: float = 1e-3,
         component_weights: tuple[float, ...] | list[float] | None = None,
+        fixed_component_log_scales: tuple[float, ...] | list[float] | None = None,
         mode: Literal["auto", "metropolis", "ar_mixture", "importance"] = "auto",
         rule=None,
         guide_jump_prob: float = 0.25,
@@ -490,6 +491,18 @@ class GuidedMixture:
             not isfinite(w) or w <= 0 for w in self.component_weights
         ):
             raise ValueError("component_weights must be finite and strictly positive")
+        self.fixed_component_log_scales = (
+            None
+            if fixed_component_log_scales is None
+            else tuple(float(s) for s in fixed_component_log_scales)
+        )
+        if self.fixed_component_log_scales is not None and (
+            mode not in ("auto", "metropolis")
+            or not self.fixed_component_log_scales
+            or not all(isfinite(s) for s in self.fixed_component_log_scales)
+        ):
+            raise ValueError("fixed component log scales must be finite and used with Metropolis")
+        self._fixed_measure_revision = None
         self.mode = mode
         self.rule = ConstrainedRule() if rule is None else rule
         self.guide_jump_prob = float(guide_jump_prob)
@@ -543,6 +556,9 @@ class GuidedMixture:
         gid = _guide_identity(guide)
         components = _extract_components(target)
         m = len(components)
+        fixed_scales = self.fixed_component_log_scales
+        if fixed_scales is not None and len(fixed_scales) != m:
+            raise ValueError(f"expected {m} fixed component log scales, got {len(fixed_scales)}")
         if self.component_weights is not None:
             if len(self.component_weights) != m:
                 raise ValueError(
@@ -560,9 +576,32 @@ class GuidedMixture:
             )
         effective_mode = (
             "ar_mixture"
-            if (self.mode == "auto" and all_ar)
+            if (self.mode == "auto" and all_ar and fixed_scales is None)
             else ("metropolis" if self.mode == "auto" else self.mode)
         )
+
+        if fixed_scales is not None:
+
+            def bind_fixed_measure():
+                roots = (target,) if isinstance(target, torch.nn.Module) else components
+                revision = (
+                    tuple((id(mod), mod.training) for root in roots for mod in root.modules()),
+                    tuple(
+                        (id(t), t._version)
+                        for root in roots
+                        for t in (*root.parameters(), *root.buffers())
+                    ),
+                    fixed_scales,
+                    self.component_weights,
+                    self.guide_strength,
+                    gid,
+                )
+                if self._fixed_measure_revision is None:
+                    self._fixed_measure_revision = revision
+                elif revision != self._fixed_measure_revision:
+                    raise ValueError("fixed mixture is stale; rebuild it for the changed target")
+
+            before_collective(bind_fixed_measure)
 
         if n_samples == 0:
             if effective_mode == "metropolis" and parallel.group is not None:
@@ -758,7 +797,11 @@ class GuidedMixture:
                 f"({anchor_probes_evaluated} local probes); bounded probe failure does not prove "
                 "identically zero wavefunctions"
             )
-        comp_scales = global_comp_peak
+        comp_scales = (
+            global_comp_peak
+            if fixed_scales is None
+            else torch.tensor(fixed_scales, dtype=torch.float64, device=device)
+        )
 
         eps = self.guide_strength
         log_eps = log(eps) if eps > 0.0 else -float("inf")
@@ -878,6 +921,7 @@ class GuidedMixture:
                 "anchor_probe_attempts": anchor_probe_attempts,
                 "anchor_probes_evaluated": anchor_probes_evaluated,
                 "component_log_scales": comp_scales.tolist(),
+                "fixed_component_log_scales": fixed_scales is not None,
             }
             if _warmup_only_sweeps is not None:
                 self.diagnostics["sweeps_discarded"] = sweeps_done
@@ -926,7 +970,7 @@ class GuidedMixture:
         all_ar = all(_can_sample_ar(c) for c in components)
         effective_mode = (
             "ar_mixture"
-            if (self.mode == "auto" and all_ar)
+            if (self.mode == "auto" and all_ar and self.fixed_component_log_scales is None)
             else ("metropolis" if self.mode == "auto" else self.mode)
         )
         if n_sweeps == 0 or effective_mode != "metropolis":
@@ -970,6 +1014,9 @@ class NESMetropolis:
       correction (never mistakes independent per-head AR sampling for NES Born).
     - ``'importance'``: IID product proposal q(X) = prod_i r_mix(x_i) (or prod_i r(x_i))
       with exact log proposal density and ESS/tail diagnostics.
+
+    Cold MCMC chains discard ``n_discard`` sweeps. Persistent chains instead
+    discard ``n_rethermalize`` sweeps under the same measure as the retained draws.
     """
 
     def __init__(
@@ -983,6 +1030,7 @@ class NESMetropolis:
         n_chains: int = 64,
         sweep_size: int = 1,
         n_discard: int = 16,
+        n_rethermalize: int = 0,
         anchor_probe_batches: int = 8,
         anchor_probe_size: int | None = None,
     ):
@@ -1006,10 +1054,13 @@ class NESMetropolis:
         self.n_chains = index(n_chains)
         self.sweep_size = index(sweep_size)
         self.n_discard = index(n_discard)
+        self.n_rethermalize = index(n_rethermalize)
         self.anchor_probe_batches = index(anchor_probe_batches)
         self.anchor_probe_size = None if anchor_probe_size is None else index(anchor_probe_size)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
+        if self.n_rethermalize < 0:
+            raise ValueError("n_rethermalize must be nonnegative")
         if self.anchor_probe_batches < 0:
             raise ValueError("anchor_probe_batches must be nonnegative")
         if self.anchor_probe_size is not None and self.anchor_probe_size < 1:
@@ -1117,6 +1168,11 @@ class NESMetropolis:
                 "mode": self.mode,
                 "n_tuples_local": 0,
                 "n_states": k,
+                "active_chains_local": 0,
+                "sweeps_discarded": 0,
+                "sweeps_retained": 0,
+                "row_proposals_local": 0,
+                "retained_physical_rows_local": 0,
                 "acceptance_rate": None,
             }
             return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
@@ -1258,7 +1314,7 @@ class NESMetropolis:
                 burn_loc = self.n_discard
             else:
                 x_loc = state.configurations.to(device=device, dtype=torch.int64).clone()
-                burn_loc = 0
+                burn_loc = self.n_rethermalize
             peak = _chunked_family_peak(x_loc.flatten(0, 1), "NESMetropolis peak probe")
             if self.mode == "born":
                 for attempt in range(65):
@@ -1559,6 +1615,11 @@ class NESMetropolis:
                 "n_tuples_local": 0 if _warmup_only_sweeps is not None else n_tuples,
                 "n_states": k,
                 "n_chains": n_chains,
+                "active_chains_local": n_chains,
+                "sweeps_discarded": burn_in,
+                "sweeps_retained": steps_needed,
+                "row_proposals_local": attempts_total,
+                "retained_physical_rows_local": 0 if not steps_needed else n_tuples * k,
                 "acceptance_rate": new_state.acceptance_rate,
                 "guide_identity": gid,
                 "guide_strength": eps,
@@ -1573,7 +1634,6 @@ class NESMetropolis:
                 "col_scale_sum": float(col_scale_sum.item()),
             }
             if _warmup_only_sweeps is not None:
-                self.diagnostics["sweeps_discarded"] = sweeps_done
                 empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
                 empty_lm = torch.empty(0, dtype=torch.float64, device=device)
                 return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), new_state

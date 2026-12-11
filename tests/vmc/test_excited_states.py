@@ -89,6 +89,72 @@ def _make_hubbard_3orb():
     return driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
 
 
+def test_fixed_physical_mixture_ritz_counts():
+    H = _make_hubbard_3orb()
+    space = H.space
+    x = space.index.unrank(torch.arange(space.index.dimension))
+    family = StateCollection(
+        [
+            _TableState(space, torch.arange(1.0, 10.0)),
+            _TableState(space, torch.arange(1.0, 10.0).roll(2)),
+        ]
+    )
+    scales, coefficients, epsilon = (1.4, 2.1), (0.2, 0.8), 0.07
+
+    def log_measure(rows):
+        return (
+            (family(rows).real * 2 - 2 * torch.tensor(scales, dtype=torch.float64)).exp()
+            @ torch.tensor(coefficients, dtype=torch.float64)
+            + epsilon * space.constrained_proposal.log_probability(rows).exp()
+        ).log()
+
+    sampler = GuidedMixture(
+        mode="metropolis",
+        fixed_component_log_scales=scales,
+        component_weights=coefficients,
+        guide_strength=epsilon,
+        n_discard=3,
+        n_chains=4,
+    )
+    generator = torch.Generator().manual_seed(721)
+    state, _ = sampler.warmup_measure(space, family, n_sweeps=3, generator=generator)
+    draws, _ = sampler.sample_measure(space, family, n_samples=24, generator=generator, state=state)
+    torch.testing.assert_close(draws.log_measure, log_measure(draws.configurations))
+
+    counts = torch.arange(1, len(x) + 1)
+    coalesced = MeasureBatch(
+        x, log_measure(x), weights=log_measure(x).exp() / counts, counts=counts
+    )
+    ordered = torch.repeat_interleave(x, counts, dim=0)
+    expanded = MeasureBatch(
+        ordered,
+        log_measure(ordered),
+        weights=torch.repeat_interleave(coalesced.weights, counts),
+    )
+    raw = estimate_subspace(H, states=family, sampling=expanded)
+    packed = estimate_subspace(H, states=family, sampling=coalesced)
+    exact = estimate_subspace(H, states=family, sampling=ExactSum())
+    torch.testing.assert_close(packed.energies, exact.energies)
+    torch.testing.assert_close(packed.overlap, raw.overlap)
+    torch.testing.assert_close(packed.hamiltonian, raw.hamiltonian)
+    for key in ("ritz_importance_ess", "ritz_max_importance_weight", "state_importance_ess"):
+        np.testing.assert_allclose(packed.sampling_diagnostics[key], raw.sampling_diagnostics[key])
+    timed = replace(expanded, time_ids=torch.zeros(len(ordered), dtype=torch.int64))
+    ordered_twice = MeasureBatch(
+        torch.cat((ordered, ordered)),
+        torch.cat((timed.log_measure, timed.log_measure)),
+        weights=torch.cat((expanded.weights, expanded.weights)),
+        time_ids=torch.cat((timed.time_ids, timed.time_ids + 1)),
+    )
+    drift = estimate_subspace(H, states=family, sampling=ordered_twice).sampling_diagnostics
+    np.testing.assert_allclose(drift["ritz_time_halves"]["root_drift"], 0.0, atol=1e-12)
+
+    with torch.no_grad():
+        next(family.parameters()).add_(1.0)
+    with pytest.raises(ValueError, match="fixed mixture is stale"):
+        sampler.sample_measure(space, family, n_samples=4, generator=generator, state=state)
+
+
 class _TableState(nn.Module):
     """Complete finite-space complex amplitude table for independent math oracles."""
 
@@ -3313,7 +3379,7 @@ def test_frozen_states_and_restart(tmp_path: Path):
     )
 
     # Subcase U7.3: Checkpoint save/load exact continuation for Route B (NES + TupleSamplerState)
-    def build_nes_run(seed=73):
+    def build_nes_run(seed=73, n_rethermalize=2):
         torch.manual_seed(seed)
         fam = StateCollection(
             [
@@ -3336,6 +3402,7 @@ def test_frozen_states_and_restart(tmp_path: Path):
                 mode="guided",
                 n_chains=8,
                 n_discard=4,
+                n_rethermalize=n_rethermalize,
             ),
             n_samples=32,
             seed=99,
@@ -3349,11 +3416,19 @@ def test_frozen_states_and_restart(tmp_path: Path):
 
     drv_split = build_nes_run()
     torch.manual_seed(555)
-    drv_split.run(n_steps=3)
+    cold, carried, _ = (drv_split.step() for _ in range(3))
+    assert cold.sampling["sweeps_discarded"] == 4
+    assert carried.sampling["sweeps_discarded"] == 2
+    assert carried.sampling["sweeps_retained"] == 4
+    assert carried.sampling["row_proposals_local"] == 96
     chk_path = tmp_path / "excited_nes.chk"
     save_checkpoint(drv_split, chk_path, fingerprint="hubbard3-nes-v1")
     assert isinstance(load_model_state(chk_path), dict)
-    assert load_checkpoint_metadata(chk_path)["version"] == 2
+    metadata = load_checkpoint_metadata(chk_path)
+    assert metadata["version"] == 2
+    assert metadata["excited"]["sampling"]["n_rethermalize"] == 2
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_checkpoint(build_nes_run(n_rethermalize=0), chk_path, fingerprint="hubbard3-nes-v1")
     legacy = tmp_path / "excited_legacy.chk"
     shutil.copyfile(chk_path, legacy)
     with h5py.File(legacy, "r+") as file:
@@ -3369,6 +3444,23 @@ def test_frozen_states_and_restart(tmp_path: Path):
     with pytest.raises(ValueError, match="fingerprint"):
         load_checkpoint(drv_resumed, chk_path, fingerprint="wrong-fp")
     load_checkpoint(drv_resumed, chk_path, fingerprint="hubbard3-nes-v1")
+    state_before_failure = drv_resumed.state.sampler_state.clone()
+    rng_before_failure = drv_resumed.state.sampler_rng.get_state()
+
+    def fail_after_rethermalization(*_args):
+        assert drv_resumed.state.sampling.diagnostics["sweeps_discarded"] == 2
+        raise RuntimeError("injected failure after NES rethermalization")
+
+    handle = drv_resumed.optimizer.register_step_post_hook(fail_after_rethermalization)
+    with pytest.raises(RuntimeError, match="after NES rethermalization"):
+        drv_resumed.step()
+    handle.remove()
+    assert drv_resumed.iteration == 3
+    assert torch.equal(drv_resumed.state.sampler_rng.get_state(), rng_before_failure)
+    assert drv_resumed.state.sampler_state.sweeps == state_before_failure.sweeps
+    assert torch.equal(
+        drv_resumed.state.sampler_state.configurations, state_before_failure.configurations
+    )
     drv_resumed.run(n_steps=3)
 
     for p_full, p_res in zip(

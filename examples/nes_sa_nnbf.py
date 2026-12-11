@@ -21,7 +21,12 @@ import torch.distributed as dist
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch._precision.failure import before_collective, coordination_scope
-from nqs_torch.checkpoint import load_checkpoint, load_checkpoint_metadata, save_checkpoint
+from nqs_torch.checkpoint import (
+    load_checkpoint,
+    load_checkpoint_metadata,
+    load_model_state,
+    save_checkpoint,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import estimate_nes_matrix, estimate_subspace
@@ -44,6 +49,7 @@ class SpatialMLP(torch.nn.Module):
     """Build real backflow orbitals directly from centered spatial occupations."""
 
     real_orbitals = True
+    rowwise_occupations = True
 
     def __init__(self, n_sites, columns, n_sets, hidden_sizes):
         super().__init__()
@@ -175,7 +181,211 @@ def parameter_sha256(model):
     return digest.hexdigest()
 
 
+def extend_measure(batch, more, offset):
+    if batch.time_ids is None or more.time_ids is None:
+        raise ValueError("balanced Ritz continuation requires ordered Metropolis samples")
+    return replace(
+        batch,
+        configurations=torch.cat((batch.configurations, more.configurations)),
+        log_measure=torch.cat((batch.log_measure, more.log_measure)),
+        chain_ids=torch.cat((batch.chain_ids, more.chain_ids)),
+        time_ids=torch.cat((batch.time_ids, more.time_ids + offset)),
+        n_draws_local=len(batch.configurations) + len(more.configurations),
+    )
+
+
+def balanced_component_weights(family, batch, scales, parallel, chunk_size):
+    weights = batch.normalized_weights(parallel)
+    device = batch.configurations.device
+
+    def terms():
+        rows = [
+            family(x).real.to(torch.float64)
+            for x in batch.configurations.split(chunk_size)
+            if len(x)
+        ]
+        logs = torch.cat(rows) if rows else weights.new_empty((0, len(scales)))
+        return (
+            2 * (logs - torch.tensor(scales, device=device, dtype=torch.float64))
+            + (weights.log() - batch.log_measure)[:, None]
+        )
+
+    values = before_collective(terms)
+    peaks = parallel.max_(
+        values.amax(dim=0) if len(values) else values.new_full((len(scales),), -torch.inf)
+    )
+    if not bool(torch.isfinite(peaks).all()):
+        return None, None
+    unit = (values - peaks).exp()
+    sums = parallel.sum_(unit.sum(dim=0))
+    squares = parallel.sum_(unit.square().sum(dim=0))
+    importance_ess = (sums.square() / squares).tolist()
+    log_mass = peaks + sums.log()
+    coefficients = (-log_mass).softmax(dim=0)
+    if not bool((coefficients.isfinite() & (coefficients > 0)).all()):
+        return None, importance_ess
+    return coefficients.tolist(), importance_ess
+
+
+@torch.no_grad()
+def evaluate_balanced(engine, rule, settings):
+    H, family = engine.H, engine.state.model
+    parallel = engine.state.parallel
+    device = engine.state.device
+    chunk_size = engine.state.chunk_size
+    seed = settings["seed"]
+    options = dict(
+        mode="metropolis", guide=H.space.constrained_proposal, rule=rule, **settings["sampler"]
+    )
+    chain_count = settings["sampler"]["n_chains"]
+    n_pilot = settings["pilot_rows"]
+    n_production = settings["n_physical_rows"]
+    supplement = settings.get("supplement_rows", 0)
+    min_pilot_ess = settings["min_pilot_ess"]
+    if (
+        min(n_pilot, n_production) <= 0
+        or supplement < 0
+        or any(n % (chain_count * parallel.size) for n in (n_pilot, n_production, supplement))
+    ):
+        raise ValueError("balanced Ritz sample budgets must contain whole sweeps on all ranks")
+
+    def draw(sampler, n_rows, generator, state=None):
+        _, local = parallel.partition(n_rows)
+        return sampler.sample_measure(
+            H.space,
+            family,
+            n_samples=local,
+            generator=generator,
+            state=state,
+            parallel=parallel,
+            chunk_size=chunk_size,
+        )
+
+    started = perf_counter()
+    pilot_rng = torch.Generator(device=device).manual_seed((seed + 2 * parallel.rank) % (1 << 64))
+    production_rng = torch.Generator(device=device).manual_seed(
+        (seed + 1_000_019 + 2 * parallel.rank) % (1 << 64)
+    )
+    pilot = GuidedMixture(**options)
+    used_supplement = None
+    with coordination_scope(parallel, device):
+        pilot_batch, pilot_state = draw(pilot, n_pilot, pilot_rng)
+        scales = pilot.diagnostics["component_log_scales"]
+        coefficients, pilot_ess = balanced_component_weights(
+            family, pilot_batch, scales, parallel, chunk_size
+        )
+        if supplement and (coefficients is None or min(pilot_ess) < min_pilot_ess):
+            fixed_pilot = GuidedMixture(fixed_component_log_scales=scales, **options)
+            more, _ = draw(fixed_pilot, supplement, pilot_rng, pilot_state)
+            pilot_batch = extend_measure(
+                pilot_batch, more, n_pilot // (chain_count * parallel.size)
+            )
+            coefficients, pilot_ess = balanced_component_weights(
+                family, pilot_batch, scales, parallel, chunk_size
+            )
+            n_pilot += supplement
+            used_supplement = "pilot"
+        report = {
+            "pilot_rows": n_pilot,
+            "pilot_importance_ess": pilot_ess,
+            "component_log_scales": scales,
+            "component_weights": coefficients,
+            "guide_strength": pilot.guide_strength,
+            "supplement_used": used_supplement,
+        }
+        if coefficients is None or min(pilot_ess) < min_pilot_ess:
+            return {
+                **report,
+                "evaluation_status": "underresolved_coverage",
+                "seconds": perf_counter() - started,
+            }
+        sampler = GuidedMixture(
+            component_weights=coefficients, fixed_component_log_scales=scales, **options
+        )
+        production, production_state = draw(sampler, n_production, production_rng)
+        action = settings.get("action", {})
+
+        def score(batch):
+            return estimate_subspace(
+                H,
+                states=family,
+                sampling=batch,
+                measure_spin=True,
+                seed=seed + 2_000_039,
+                parallel=parallel,
+                chunk_size=chunk_size,
+                n_jackknife_blocks=settings["n_blocks"],
+                **action,
+            )
+
+        def status(ritz):
+            info = ritz.sampling_diagnostics
+            halves = info["ritz_time_halves"]
+            if ritz.rank_deficient:
+                return "rank_deficient"
+            if (
+                min(info["ritz_importance_ess"]) < settings["min_ritz_ess"]
+                or max(info["ritz_max_importance_weight"]) > settings["max_ritz_weight"]
+            ):
+                return "underresolved_coverage"
+            if (
+                halves is None
+                or halves["root_drift"] is None
+                or max(map(abs, halves["root_drift"])) > settings["max_ritz_drift_eh"]
+            ):
+                return "underresolved_drift"
+            return "resolved"
+
+        ritz = score(production)
+        evaluation_status = status(ritz)
+        reference = settings.get("reference_energies_eh")
+        if (
+            supplement
+            and used_supplement is None
+            and reference is not None
+            and evaluation_status == "resolved"
+            and ritz.energy_errors is not None
+        ):
+            thresholds = torch.tensor(reference, device=device, dtype=ritz.energies.dtype)
+            margin = (ritz.energies - thresholds).abs() - settings["accuracy_gate_eh"]
+            if bool(
+                (margin.abs() <= 2 * ritz.energy_errors).any()
+                and (margin <= 2 * ritz.energy_errors).all()
+            ):
+                more, _ = draw(sampler, supplement, production_rng, production_state)
+                production = extend_measure(
+                    production, more, n_production // (chain_count * parallel.size)
+                )
+                n_production += supplement
+                ritz = score(production)
+                evaluation_status = status(ritz)
+                used_supplement = "production"
+    return {
+        **report,
+        "supplement_used": used_supplement,
+        "evaluation_status": evaluation_status,
+        "production_rows": n_production,
+        "action": action,
+        "ritz_roots_eh": ritz.energies.tolist(),
+        "ritz_se_eh": None if ritz.energy_errors is None else ritz.energy_errors.tolist(),
+        "ritz_rank": ritz.effective_rank,
+        "ritz_spin_squared": ritz.spin_squared.tolist(),
+        "ritz_spin_variances": ritz.spin_variances.tolist(),
+        "ritz_variances": ritz.variances.tolist(),
+        "ritz_nes_direct_real_eh": None
+        if ritz.nes_direct_eigenvalues is None
+        else ritz.nes_direct_eigenvalues.real.tolist(),
+        "ritz_nes_direct_imag_eh": None
+        if ritz.nes_direct_eigenvalues is None
+        else ritz.nes_direct_eigenvalues.imag.tolist(),
+        "ritz_sampling": ritz.sampling_diagnostics,
+        "seconds": perf_counter() - started,
+    }
+
+
 def evaluate(engine, rule, settings):
+    if "pilot_rows" in settings:
+        return evaluate_balanced(engine, rule, settings)
     H, family = engine.H, engine.state.model
     guide = H.space.constrained_proposal
     sampler_settings = settings["sampler"]
@@ -252,6 +462,12 @@ def run(args, device, parallel, *, monitor_updates=False):
     if checkpoint.exists() and not args.resume:
         raise FileExistsError(f"checkpoint already exists at {checkpoint}; use --resume")
     engine, rule = build_run(cfg, manifest, integrals, device=device, parallel=parallel)
+    origin = cfg.get("initialize_from")
+    if origin is not None and not args.resume:
+        source = (config_path.parent / origin["path"]).resolve()
+        if hashlib.sha256(source.read_bytes()).hexdigest() != origin["sha256"]:
+            raise ValueError("recovery checkpoint SHA256 mismatch")
+        engine.state.model.load_state_dict(load_model_state(source))
     initial_sha256 = parameter_sha256(engine.state.model)
 
     def log(payload):
@@ -271,16 +487,17 @@ def run(args, device, parallel, *, monitor_updates=False):
         )
         if monitored is not None:
             previous_iteration, previous_hash = monitored
+            stalled = current_hash == previous_hash
             log(
                 dict(
-                    event="no_parameter_progress"
-                    if current_hash == previous_hash
-                    else "parameter_progress",
+                    event="no_parameter_progress" if stalled else "parameter_progress",
                     from_iteration=previous_iteration,
                     iteration=engine.iteration,
                     parameters_sha256=current_hash,
                 )
             )
+            if stalled and cfg.get("stop_on_no_parameter_progress", False):
+                raise RuntimeError("parameters unchanged since the previous checkpoint")
         monitored = engine.iteration, current_hash
 
     def check_progress():
@@ -315,6 +532,7 @@ def run(args, device, parallel, *, monitor_updates=False):
             cuda_version=torch.version.cuda,
             parameters=sum(p.numel() for p in engine.state.model.parameters()),
             initialized_parameters_sha256=initial_sha256,
+            recovery_origin=origin,
             seconds=perf_counter() - started,
         )
     )
@@ -355,6 +573,8 @@ def run(args, device, parallel, *, monitor_updates=False):
             record = engine.step(diagnostics=True)
             event = "step"
         payload: dict[str, object] = dict(event=event, **asdict(record))
+        payload["raw_tuples_global"] = engine.state.n_samples
+        payload["retained_physical_rows_global"] = engine.state.n_samples * manifest["n_states"]
         if isinstance(engine.optimizer, BoundedSGD):
             payload["sgd_displacement"] = engine.optimizer.last_displacement
         log(payload)

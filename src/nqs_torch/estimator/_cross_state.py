@@ -745,6 +745,72 @@ def _estimate_mcmc_tau_int(
 
 
 @torch.no_grad()
+@torch.no_grad()
+def _importance_coverage(weights, amplitudes, counts, parallel):
+    repeats = torch.ones_like(weights) if counts is None else counts
+    # Coalesced weights include the count, but squared contributions are per draw.
+    per_draw = (weights / repeats.clamp_min(1))[:, None] * amplitudes.abs().square()
+    local_max = per_draw.amax(dim=0) if len(weights) else weights.new_zeros(amplitudes.shape[1])
+    peak = parallel.max_(local_max)
+    unit = per_draw / peak.masked_fill(peak == 0, 1)
+    total = parallel.sum_((repeats[:, None] * unit).sum(dim=0))
+    square = parallel.sum_((repeats[:, None] * unit.square()).sum(dim=0))
+    ess = total.square() / square.masked_fill(square == 0, 1)
+    max_weight = (peak != 0) / total.masked_fill(total == 0, 1)
+    return ess.tolist(), max_weight.tolist()
+
+
+@torch.no_grad()
+def _physical_ritz_time_halves(weights, f, h, time_ids, rank_tol, parallel):
+    if time_ids is None:
+        bounds = [0, 0, bool(len(weights))]
+    elif len(time_ids):
+        bounds = [int(-time_ids.min()), int(time_ids.max()), 0]
+    else:
+        bounds = [-(1 << 62), -(1 << 62), 0]
+    if not len(weights):
+        bounds = [-(1 << 62), -(1 << 62), 0]
+    neg_first, last, missing = parallel.max_(
+        torch.tensor(bounds, dtype=torch.int64, device=f.device)
+    ).tolist()
+    first = -neg_first
+    if missing or first >= last:
+        return None
+    if time_ids is None:
+        time_ids = torch.empty(0, dtype=torch.int64, device=f.device)
+    early = time_ids <= (first + last) // 2
+    matrices = []
+    energies = []
+    ranks = []
+    for mask in (early, ~early):
+        w = weights * mask
+        mass = parallel.sum_(w.sum())
+        weighted = (w[:, None] * f).mH
+        overlap = parallel.sum_(weighted @ f)
+        operator = parallel.sum_(weighted @ h)
+        if mass <= 0 or not bool(overlap.diagonal().real.gt(0).any()):
+            return None
+        overlap, operator = overlap / mass, operator / mass
+        matrices.append((overlap, operator))
+        result = solve_generalized_ritz(
+            overlap, operator, rank_tol=rank_tol, compute_nes_direct=False
+        )
+        energies.append(result.energies)
+        ranks.append(result.effective_rank)
+    return {
+        "first_time": first,
+        "last_time": last,
+        "ranks": ranks,
+        "early_energies": energies[0].tolist(),
+        "late_energies": energies[1].tolist(),
+        "root_drift": (energies[1] - energies[0]).tolist() if ranks == [f.shape[1]] * 2 else None,
+        "overlap_difference_norm": float(torch.linalg.matrix_norm(matrices[1][0] - matrices[0][0])),
+        "hamiltonian_difference_norm": float(
+            torch.linalg.matrix_norm(matrices[1][1] - matrices[0][1])
+        ),
+    }
+
+
 def estimate_subspace(
     H,
     *,
@@ -1067,25 +1133,13 @@ def estimate_subspace(
     w_sq_sum = float(parallel.sum_(weights.square().sum()).item())
     quad_ess = 1.0 / w_sq_sum if w_sq_sum > 0 else 0.0
     max_w = float(parallel.max_(weights.max() if len(weights) else weights.new_zeros(())).item())
-    state_imp_weights = weights[:, None] * f_c.abs().square()  # [B_local, K]
-    imp_sum = parallel.sum_(state_imp_weights.sum(dim=0))
-    imp_sq_sum = parallel.sum_(state_imp_weights.square().sum(dim=0))
-    imp_max_local = (
-        state_imp_weights.amax(dim=0)
-        if len(weights)
-        else torch.zeros(k, dtype=torch.float64, device=device)
+    state_imp_ess, state_max_imp_w = _importance_coverage(weights, f_c, batch_counts, parallel)
+    root_imp_ess, root_max_imp_w = _importance_coverage(weights, f_c @ C, batch_counts, parallel)
+    time_halves = (
+        None
+        if is_exact
+        else _physical_ritz_time_halves(weights, f_c, h_c, time_ids, rank_tol, parallel)
     )
-    imp_max = parallel.max_(imp_max_local)
-    state_imp_ess = [
-        float((imp_sum[a].square() / imp_sq_sum[a]).item())
-        if float(imp_sq_sum[a].item()) > 0
-        else 0.0
-        for a in range(k)
-    ]
-    state_max_imp_w = [
-        float((imp_max[a] / imp_sum[a]).item()) if float(imp_sum[a].item()) > 0 else 0.0
-        for a in range(k)
-    ]
     tau_int = None
     if not is_exact and len(x) > 0 and batch_counts is None:
         # Use local trace observable Re(sum_a conj(f_a) h_a) as scalar autocorrelation proxy
@@ -1096,6 +1150,9 @@ def estimate_subspace(
         max_quadrature_weight=max_w,
         state_importance_ess=state_imp_ess,
         state_max_importance_weight=state_max_imp_w,
+        ritz_importance_ess=root_imp_ess,
+        ritz_max_importance_weight=root_max_imp_w,
+        ritz_time_halves=time_halves,
         mcmc_tau_int=tau_int,
         mcmc_tau_int_convention="positive_sequence_lag_on_local_trace_Re_sum_conj_f_h",
         has_negative_variance=bool((variances < 0).any()),
