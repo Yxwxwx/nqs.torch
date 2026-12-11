@@ -35,6 +35,13 @@ class ExactRows(NamedTuple):
     compiled: bool = False
 
 
+def _row_capacity(h):
+    """Return the declared bound on non-diagonal entries, when available."""
+    if _uses_compiled_rows(h):
+        return h._plan.row_capacity
+    return getattr(h, "row_capacity", None)
+
+
 def configurations_for_rows(h, x, execution):
     space = getattr(h, "space", None)
     if isinstance(h, Hamiltonian):

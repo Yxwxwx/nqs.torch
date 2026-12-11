@@ -30,9 +30,11 @@ preconditioner = MinSR(memory_budget_bytes="auto")
 ## 分块、缓存与前向 Tile 校准
 
 - **显式上限与默认行为。** 数值型 `chunk_size` 与 `amplitude_cache_bytes` 始终作为硬上限生效（设 `amplitude_cache_bytes=0` 可关闭可选的邻居振幅缓存表）。设 `memory=None` 沿用原有的非托管执行路径；设 `tune=False` 时，exact local energy 仅使用单块窗口，并跳过由预算管理的邻居 CUDA Graph。
-- **Exact 与随机 local energy。** Exact 路径可将多个有界行块合并到同一去重窗口中求值；随机估计器则保持原有的随机抽样块布局，仅调整后续确定性求值的分块。所有资源规划均不改变用户指定的计算精度、Hamiltonian、样本数及 local energy 方法。
+- **行窗口。** Exact 路径对多个有界行块合并去重。位压缩分子随机估计器先逐行抽样，再跨行块共享确定性的邻居求值。更换后端或抽样分块尺寸可能改变同一种子产生的样本。重放需使用相同的后端、资源设置及 generator 状态。
+- **GPU 推理工作区。** 自动 forward tile 根据当前阶段的可用预算独立于 Hamiltonian row tile 定大小。多态算符先对 CUDA 压缩行的编码去重，再逐个 forward tile 解码。Ada 上的分组 FP64 spin-adapted determinant 最多可借用 4 GiB 当前阶段工作区，用户显式设置的 determinant 预算仍生效。用 `MultiState.memory_report()` 查看 `neighbor_chunk_size` 和 `neighbor_workspace_bytes`。
 - **前向 Tile 校准。** 在符合条件的位压缩求值中，`MCState` 可利用当前估计中去重后的真实组态，对两个有界前向 tile 尺寸做一次对比计时与数值一致性校验，随后复用更快的 tile 并报告一次性校准耗时，全程不改变 sampler 或 optimizer 状态。
 - **内置 `Transformer` 规划。** 前向 tile 尺寸会结合序列长度与注意力缓冲区计算；自回归解码会话在抽样结束后立即释放 KV cache，供后续阶段复用显存。在受支持的 NVIDIA 设备上，大批量原生 `float64` Transformer 推理会自动启用融合 LayerNorm。
+- **Full-sum 和 TDVP。** 组装新 CSR 算符前计入仍缓存的算符。采样 TDVP 的 MinSR 同时受显式 solver 上限和 state 剩余工作区约束。solver 预算设为 `"auto"` 时继承 state 剩余工作区。
 
 ## 分布式行分片 MinSR
 

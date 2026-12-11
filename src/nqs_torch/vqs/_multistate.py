@@ -8,10 +8,10 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._backend import nvidia_arch
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hamiltonian._local_rows import _row_capacity
 from nqs_torch.memory import (
     MemoryPolicy,
     _forward_row_bytes,
@@ -105,6 +105,11 @@ class MultiState:
         if plan is not None and plan["chunk_size"] == self.chunk_size:
             return plan.get("neighbor_chunk_size")
         return None
+
+    @property
+    def _neighbor_workspace(self) -> int | None:
+        plan = self._memory_plan
+        return None if plan is None else plan["neighbor_workspace_bytes"]
 
     def freeze(
         self,
@@ -325,7 +330,7 @@ class MultiState:
             design_cols_per_unit = 1
 
         # Hamiltonian connection buffers & neighbor amplitudes per chunk row
-        raw_cap = getattr(H, "row_capacity", None)
+        raw_cap = _row_capacity(H)
         try:
             row_cap = int(raw_cap) if raw_cap is not None else max(1, n_sites)
         except (TypeError, ValueError):
@@ -336,7 +341,9 @@ class MultiState:
         limit = self.memory._limit(device, resident)
         workspace = limit - persistent - sample_bytes
 
-        row_bytes = max(1, 4 * k * _forward_row_bytes(self.model, n_sites) + h_conn_row_bytes)
+        # The module walk already accounts for every head's forward layers.
+        forward_row_bytes = 4 * _forward_row_bytes(self.model, n_sites) + 64 * k
+        row_bytes = k * forward_row_bytes + h_conn_row_bytes
         cap = _resource_limit(
             self.requested_chunk_size, 1024, name="chunk_size", memory=self.memory
         )
@@ -348,21 +355,19 @@ class MultiState:
             )
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
-        if (
-            self.requested_chunk_size == "auto"
-            and self.memory.tune
-            and self.execution == "auto"
-            and self.action_method == "exact"
-            and isinstance(self.sampling, NESMetropolis)
-            and self.sampling.mode == "born"
-            and 0 < physical_eval_rows_local <= cap
-            and getattr(H, "dtype", None) == torch.float64
-            and self.model.real_amplitudes
-            and params
-            and all(p.dtype == torch.float64 for p in params)
-            and nvidia_arch(device) == (8, 9)
-        ):
-            neighbor_chunk = min(8192, workspace // row_bytes)
+        action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
+        tuned_inference = self.memory.tune and self.execution == "auto" and device.type == "cuda"
+        if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
+            # Connections scale with bra rows, while forward scratch scales with
+            # unique kets. Keep their overlapping workspaces separate.
+            neighbor_chunk = max(
+                chunk,
+                min(
+                    8192,
+                    min(chunk, physical_eval_rows_local) * (1 + row_cap),
+                    (workspace - action_row_bytes) // forward_row_bytes,
+                ),
+            )
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
@@ -408,8 +413,21 @@ class MultiState:
                 # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
                 solver_extra_bytes = 0
 
+        action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
+        neighbor_workspace = None
+        if tuned_inference:
+            exact = self.action_method == "exact" or self.action_threshold <= 0
+            neighbor_workspace = min(
+                4 << 30 if exact else 8 << 30,
+                max(0, workspace - action_bytes) // (3 if exact else 2),
+            )
         stage_objective_bytes = (
-            resident + tn_fixed + snapshot_bytes + sample_bytes + neighbor_chunk * row_bytes
+            resident
+            + tn_fixed
+            + snapshot_bytes
+            + sample_bytes
+            + action_bytes
+            + (neighbor_workspace or 0)
         )
         stage_solver_bytes = (
             resident
@@ -460,6 +478,7 @@ class MultiState:
             "solver_budget_bytes": max(0, workspace),
             "chunk_size": chunk,
             "neighbor_chunk_size": neighbor_chunk,
+            "neighbor_workspace_bytes": neighbor_workspace,
             "n_states": k,
             "n_references": len(references),
             "need_tangent": need_tangent,

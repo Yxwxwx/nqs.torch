@@ -34,6 +34,7 @@ from nqs_torch.local_energy._action import (
     nes_operator_rows,
     weight_nes_matrix,
 )
+from nqs_torch.memory import _inference_workspace
 
 from ._protocols import ObjectiveEvaluation
 
@@ -159,15 +160,16 @@ class NES:
                     if psi_parts
                     else torch.empty((0, k), dtype=torch.complex128, device=device)
                 )
-                h_loc = apply_operator(
-                    H,
-                    family,
-                    x,
-                    log_scale=col_scales[None, :],
-                    chunk_size=chunk_size,
-                    execution=state.execution,
-                    method="exact",
-                )
+                with _inference_workspace(getattr(state, "_neighbor_workspace", None)):
+                    h_loc = apply_operator(
+                        H,
+                        family,
+                        x,
+                        log_scale=col_scales[None, :],
+                        chunk_size=chunk_size,
+                        execution=state.execution,
+                        method="exact",
+                    )
                 return psi_loc, h_loc
 
             psi_det, h_psi = before_collective(_local_fullsum_fwd)
@@ -452,6 +454,7 @@ class NES:
                     n_draws=state.action_draws,
                     generator=state.estimator_rng,
                     neighbor_chunk_size=getattr(state, "_neighbor_chunk_size", None),
+                    neighbor_workspace=getattr(state, "_neighbor_workspace", None),
                 )
                 if row_offsets is None:
                     return phi_loc, act_loc, col_scales, col_scale_sum, None

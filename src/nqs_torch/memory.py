@@ -1,5 +1,7 @@
 """Opt-in limits for memory used by VMC and independent estimators."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import index
 from time import perf_counter
@@ -8,6 +10,18 @@ from typing import Literal
 import torch
 
 from ._backend import available_memory
+
+_inference_budget = ContextVar[int | None]("inference_budget", default=None)
+
+
+@contextmanager
+def _inference_workspace(budget):
+    """Lend deterministic model inference scratch for the lifetime of a value pass."""
+    token = _inference_budget.set(budget)
+    try:
+        yield
+    finally:
+        _inference_budget.reset(token)
 
 
 @dataclass(frozen=True)
@@ -149,3 +163,13 @@ def _forward_row_bytes(model, sites):
             if type(layer) is torch.nn.Linear:
                 width += 3 * layer.out_features * layer.weight.element_size()
     return width
+
+
+def _forward_chunk(model, device, sites, workspace, cap, *, tune):
+    """Size a deterministic forward independently of the connection and RNG blocks."""
+    chunk = min(cap, workspace // (4 * _forward_row_bytes(model, sites)))
+    if chunk > 0 and tune:
+        select = getattr(model, "_memory_forward_chunk", None)
+        if select is not None:
+            chunk = min(chunk, select(device, chunk))
+    return chunk

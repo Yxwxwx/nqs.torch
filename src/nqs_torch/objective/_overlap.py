@@ -24,6 +24,7 @@ from nqs_torch.gradient._amplitude import (
     realify_residual,
 )
 from nqs_torch.local_energy._action import apply_operator
+from nqs_torch.memory import _inference_workspace
 
 from ._protocols import ObjectiveEvaluation
 
@@ -213,8 +214,9 @@ class OverlapPenalty:
             if t.numel() > 0
         }
         for idx, ref in enumerate(self.references):
-            if hasattr(ref, "verify_immutable"):
-                ref.verify_immutable()
+            verify = getattr(ref, "verify_immutable", None)
+            if callable(verify):
+                verify()
             if ref.training or any(p.requires_grad for p in ref.parameters()):
                 raise ValueError(
                     f"reference state {idx} is not frozen (requires_grad=True or training=True); "
@@ -225,11 +227,8 @@ class OverlapPenalty:
                 for t in (*ref.parameters(), *ref.buffers())
                 if t.numel() > 0
             }
-            shares = (
-                ref.shares_storage_with(live_model)
-                if hasattr(ref, "shares_storage_with")
-                else bool(live_ptrs & ref_ptrs)
-            )
+            check_sharing = getattr(ref, "shares_storage_with", None)
+            shares = callable(check_sharing) and check_sharing(live_model)
             if shares or bool(live_ptrs & ref_ptrs):
                 raise ValueError(
                     f"reference state {idx} shares mutable storage with the live trainable model; "
@@ -278,18 +277,19 @@ class OverlapPenalty:
                 )
                 f_loc = f_loc.to(torch.complex128 if f_loc.is_complex() else torch.float64)
                 single_view = model.state_view(0) if hasattr(model, "state_view") else model
-                h_loc = apply_operator(
-                    H,
-                    single_view,
-                    x,
-                    log_scale=total_scale_psi,
-                    chunk_size=chunk_size,
-                    execution=state.execution,
-                    method=state.action_method,
-                    threshold=state.action_threshold,
-                    n_draws=state.action_draws,
-                    generator=state.estimator_rng,
-                )
+                with _inference_workspace(getattr(state, "_neighbor_workspace", None)):
+                    h_loc = apply_operator(
+                        H,
+                        single_view,
+                        x,
+                        log_scale=total_scale_psi,
+                        chunk_size=chunk_size,
+                        execution=state.execution,
+                        method=state.action_method,
+                        threshold=state.action_threshold,
+                        n_draws=state.action_draws,
+                        generator=state.estimator_rng,
+                    )
                 return f_loc, h_loc
 
             f_det, h_raw = before_collective(_local_forward_and_action)

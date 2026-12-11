@@ -28,6 +28,8 @@ print(result.eigenvalues, result.residuals, result.selection_reason)
 | `matrix_free` | 每次矩阵–向量乘都直接由行计划或算符实时施加，大幅降低矩阵存储占用。 |
 | `dense` | 构造稠密矩阵并调用 `torch.linalg.eigh`，适合极小扇区或需要全谱的场景（默认上限 `dense_max_dimension=256`）。 |
 
+传入 `memory_budget_bytes="auto"` 可根据当前可用 CUDA 显存规划。默认上限为 1 GiB，也可以指定数值，同时约束 CPU 上的 CSR 组装和 GPU 显存。
+
 如需直接接入自定义 CPU 流程，可用 `H.to_scipy_csr()` 分块组装 SciPy CSR 矩阵，或用 `H.as_linear_operator()` 获取 CPU `LinearOperator`。两者底层均调用 `H.connections`，因此自定义行提供者必须返回已合并的精确矩阵元。完整目标量子数与部分对称扇区共用同一接口。
 
 ### 求解器与硬件后端

@@ -62,18 +62,19 @@ class LocalEnergyEstimator:
         return self._evaluate(H, model, x, generator=generator)
 
     def _evaluate(self, H, model, x, *, generator=None, known=None):
-        chunk_size = _resource_limit(
-            self.chunk_size, 4096, name="estimator chunk_size", memory=self._memory
-        )
+        chunk_size = self.chunk_size
         if (
             self.method == "direct"
             and self.threshold != 0
             and self.execution == "auto"
             and isinstance(x, torch.Tensor)
         ):
-            suggestion = inference_chunk_size(model, device=x.device, chunk_size=chunk_size)
-            if suggestion is not None:
-                chunk_size = min(index(chunk_size), index(suggestion))
+            rows = _resource_limit(
+                chunk_size, 4096, name="estimator chunk_size", memory=self._memory
+            )
+            suggestion = inference_chunk_size(model, device=x.device, chunk_size=rows)
+            if suggestion is not None and suggestion < rows:
+                chunk_size = index(suggestion)
         inverse = None
         dims = None
         if (

@@ -4174,39 +4174,21 @@ def test_memory_and_execution_paths(monkeypatch):
     assert plan_sa["is_complex_design"] is False and plan_sa["design_rows_local"] == 8
     assert ev_sa.tangent.design_rows_local == 8 and ev_sa.tangent.design_matrix().shape[0] == 8
 
-    # Ada's exact Born inference limit may grow while all center rows fit the original tile.
-    with monkeypatch.context() as context:
-        context.setattr("nqs_torch.vqs._multistate.nvidia_arch", lambda _: (8, 9))
-        born = NESMetropolis(mode="born", n_chains=4, n_discard=0)
-        base: dict[str, Any] = dict(model=fam_sa_real, sampling=born, n_samples=8)
-        roomy = MemoryPolicy(budget_bytes=256 << 20)
-        wide_state = MultiState(space, **base, memory=roomy)
-        wide = wide_state.plan_memory(H)
-        explicit = MultiState(space, **base, memory=roomy, chunk_size=1024).plan_memory(H)
-        untuned = MultiState(space, **base, memory=replace(roomy, tune=False)).plan_memory(H)
-        small = MultiState(space, **base, memory=replace(roomy, budget_bytes=1 << 20)).plan_memory(
-            H
-        )
-        assert (
-            wide is not None and explicit is not None and untuned is not None and small is not None
-        )
-        assert wide["chunk_size"] == 1024 and wide["neighbor_chunk_size"] == 8192
-        assert wide_state._neighbor_chunk_size == 8192
-        wide_state.chunk_size = 512
-        assert wide_state._neighbor_chunk_size is None
-        assert 0 < small["neighbor_chunk_size"] < 8192
-        assert explicit["chunk_size"] == untuned["chunk_size"] == 1024
-        assert explicit["neighbor_chunk_size"] == untuned["neighbor_chunk_size"] == 1024
-        assert wide["physical_eval_rows_local"] == explicit["physical_eval_rows_local"] == 16
-        assert wide["design_rows_local"] == explicit["design_rows_local"] == 8
-        large_fixed = MultiState(space, **base, memory=roomy)
-        pair = space.index.unrank(torch.arange(2))
-        large_fixed.set_fixed_batch(
-            TupleBatch(pair.expand(513, -1, -1).clone(), torch.zeros(513, dtype=torch.float64))
-        )
-        fixed_plan = large_fixed.plan_memory(H)
-        assert fixed_plan is not None and fixed_plan["physical_eval_rows_local"] == 1026
-        assert fixed_plan["neighbor_chunk_size"] == 1024
+    # CPU keeps its bounded forward tile and explicit caps are preserved.
+    born = NESMetropolis(mode="born", n_chains=4, n_discard=0)
+    base: dict[str, Any] = dict(model=fam_sa_real, sampling=born, n_samples=8)
+    roomy = MemoryPolicy(budget_bytes=256 << 20)
+    wide_state = MultiState(space, **base, memory=roomy)
+    wide = wide_state.plan_memory(H)
+    explicit = MultiState(space, **base, memory=roomy, chunk_size=32).plan_memory(H)
+    assert wide is not None and explicit is not None
+    assert wide["neighbor_chunk_size"] == wide["chunk_size"] == 1024
+    assert wide["neighbor_workspace_bytes"] is None
+    assert explicit["neighbor_chunk_size"] == explicit["chunk_size"] == 32
+    assert wide["physical_eval_rows_local"] == explicit["physical_eval_rows_local"] == 16
+    assert wide["design_rows_local"] == explicit["design_rows_local"] == 8
+    wide_state.chunk_size = 512
+    assert wide_state._neighbor_chunk_size is None
 
     # Budget that fits final X (R*P*8) but NOT construction peak must reject BEFORE allocating X
     ev_v2 = OverlapPenalty().evaluate(H, st_v, need_tangent=True)

@@ -735,13 +735,14 @@ class MinSR:
 
             if isinstance(tangent, MCTangentMap):
                 budget = self.memory_budget_bytes
-                if budget == "auto":
-                    plan = getattr(tangent.state, "_memory_plan", None)
-                    if plan is None:
-                        raise ValueError(
-                            "memory_budget_bytes='auto' requires a MemoryPolicy on MCState"
-                        )
-                    budget = plan["derivative_budget_bytes"]
+                plan = getattr(tangent.state, "_memory_plan", None)
+                if plan is not None:
+                    available = plan["derivative_budget_bytes"]
+                    budget = available if budget == "auto" else min(budget, available)
+                elif budget == "auto":
+                    raise ValueError(
+                        "memory_budget_bytes='auto' requires a MemoryPolicy on MCState"
+                    )
                 base = self._base(budget)
                 return base.direction_target(
                     tangent.model,

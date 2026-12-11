@@ -11,6 +11,7 @@ from nqs_torch.hamiltonian import (
     PreparedRows,
     prepare_rows,
 )
+from nqs_torch.local_energy import apply_operator
 
 devices = pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 
@@ -102,6 +103,27 @@ def test_registered_packed_rows_and_portable_fallback(device):
             expected,
         )
         assert h.calls == ["prepare", "packed", "packed", "packed"]
+
+    h.calls.clear()
+    with torch.no_grad():
+        psi = model(x).exp()
+        torch.testing.assert_close(apply_operator(h, model, x, chunk_size=2), expected * psi)
+        rngs = [torch.Generator(device=device).manual_seed(401) for _ in range(2)]
+        for execution, rng in zip(("auto", "torch"), rngs, strict=True):
+            result = apply_operator(
+                h,
+                model,
+                x,
+                chunk_size=2,
+                method="semistochastic",
+                threshold=0.7,
+                n_draws=8,
+                generator=rng,
+                execution=execution,
+            )
+            torch.testing.assert_close(result, expected * psi)
+        assert torch.equal(rngs[0].get_state(), rngs[1].get_state())
+    assert "packed" in h.calls and "connections" in h.calls
 
 
 @devices

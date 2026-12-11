@@ -369,6 +369,33 @@ def test_full_sum_complex_rayleigh_and_gradient():
     assert last is not None and last.energy.real < first
 
 
+def test_full_sum_evicts_csr_before_assembling_another_operator(monkeypatch):
+    from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
+    from nqs_torch.vqs import _full_sum_state
+
+    a = single_site(torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64))
+    b = single_site(torch.tensor([[0.0, 2.0], [2.0, 0.0]], dtype=torch.float64))
+    assembly = _csr_budget(a) + _bytes_per_row(a)
+    budget = assembly + 2 * (8 + 128)
+    state = FullSumState(
+        a.space, lambda x: x[:, 0].to(torch.float64) * 0, memory_budget_bytes=budget
+    )
+    build = _full_sum_state.build_csr
+    builds = []
+
+    def checked(H, start, count, device, available, chunk):
+        assert state._csr_bytes + available <= assembly
+        assert available >= _csr_budget(H, count) + _bytes_per_row(H)
+        builds.append(H)
+        return build(H, start, count, device, available, chunk)
+
+    monkeypatch.setattr(_full_sum_state, "build_csr", checked)
+    assert state.expect(a).item() == state.expect(a).item() == 1.0
+    assert state.expect(b).item() == 2.0
+    assert state.expect(a).item() == 1.0
+    assert builds == [a, b, a]
+
+
 def test_full_sum_amplitude_vjp_includes_moving_nodes():
     H = single_site(torch.tensor([[0, -2.0], [-2.0, 0.0]], dtype=torch.float64))
 

@@ -11,6 +11,16 @@ from ..hamiltonian._proposal import (
 )
 
 
+def check_generator(generator, device):
+    if generator is None:
+        return
+    if not isinstance(generator, torch.Generator):
+        raise ValueError("generator must be a torch.Generator on the input device")
+    source = generator.device
+    if source.type != device.type or (source.index is not None and source.index != device.index):
+        raise ValueError("generator must be a torch.Generator on the input device")
+
+
 def row_events(connections, threshold, n_draws, generator):
     """Sample only the weak elements of already coalesced bra rows."""
     diagonal, offsets, states, values = connections

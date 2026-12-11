@@ -30,7 +30,7 @@ from nqs_torch.estimator._observations import Observations, observe_counts
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.memory import (
     MemoryPolicy,
-    _forward_row_bytes,
+    _forward_chunk,
     _model_tensors,
     _optimizer_storage,
     _resource_limit,
@@ -213,7 +213,7 @@ class MCState:
         cap = _resource_limit(
             self.requested_chunk_size, 4096, name="chunk_size", memory=self.memory
         )
-        chunk = min(cap, workspace // (4 * _forward_row_bytes(self.model, sites)))
+        chunk = _forward_chunk(self.model, device, sites, workspace, cap, tune=False)
         if chunk < 1:
             raise MemoryError(
                 f"VMC budget {limit} bytes cannot hold model, optimizer and "
@@ -251,11 +251,11 @@ class MCState:
             tuning = self._value_tuning
         return replace(
             estimator,
-            chunk_size=_resource_limit(
-                estimator.chunk_size,
-                self.chunk_size,
-                name="estimator chunk_size",
-                memory=self.memory,
+            chunk_size=(
+                self.chunk_size
+                if estimator.chunk_size == "auto"
+                and (self.requested_chunk_size != "auto" or estimator.method != "exact")
+                else estimator.chunk_size
             ),
             _memory=MemoryPolicy(budget, self.memory.tune),
             _neighbor_graph=self._neighbor_graph,
@@ -527,7 +527,11 @@ class MCState:
     def estimate(self, H, *, estimator=None, samples=None) -> MonteCarloEstimate:
         """Evaluate one observable with globally normalized sample weights."""
         if estimator is None:
-            estimator = LocalEnergyEstimator(chunk_size=self.chunk_size)
+            estimator = LocalEnergyEstimator(
+                chunk_size="auto"
+                if self.memory is not None and self.requested_chunk_size == "auto"
+                else self.chunk_size
+            )
         center_index = []
         if self.memory is not None:
             if self._memory_plan is None or self._memory_h_id != id(H):

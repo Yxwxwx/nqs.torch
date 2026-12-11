@@ -28,6 +28,8 @@ Before returning, the solver independently recomputes relative and absolute eige
 | `matrix_free` | Applies $H$ directly from its row or operator plan on every matvec to minimize stored matrix memory. |
 | `dense` | Forms a dense matrix and calls `torch.linalg.eigh`. Intended for tiny sectors or full spectra (default cap: `dense_max_dimension=256`). |
 
+Pass `memory_budget_bytes="auto"` to plan from currently available CUDA memory. The default 1 GiB cap and any explicit numeric cap remain available for controlling host CSR assembly and device memory together.
+
 For custom CPU workflows, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bounded chunks and `H.as_linear_operator()` exposes a CPU `LinearOperator`. Both paths consume `H.connections`, so any custom row provider must return exact, merged matrix elements. Full targets and partial symmetry sectors use the exact same interface.
 
 ### Solvers and hardware backends

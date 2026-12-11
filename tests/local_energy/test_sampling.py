@@ -248,7 +248,7 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_packed_sampling_threshold_empty_rows_and_multiple_tiles():
+def test_packed_sampling_threshold_empty_rows_and_multiple_tiles(monkeypatch):
     from math import nextafter
 
     from nqs_torch._kernels.triton.local_energy.sample import sample_rows
@@ -272,6 +272,24 @@ def test_packed_sampling_threshold_empty_rows_and_multiple_tiles():
     weighted = weights * multiplier.exp()
     shifted = torch.stack(tuple(weighted[a:b].sum() for a, b in zip([0, 34, 66], [34, 66, 98])))
     torch.testing.assert_close(shifted, values.sum(1), atol=1e-13, rtol=1e-13)
+
+    tiny = 2.0**-900
+    values = values.new_zeros((1, 2051))
+    values[0, 0], values[0, 1], values[0, 2050] = 1.0, tiny, tiny
+    levels = torch.tensor([[[0, 0, RNG_STEPS - 1], [0, RNG_STEPS - 1, 0]]], device=values.device)
+
+    def levels_at(grid, shape, *, device, generator):
+        assert grid == RNG_STEPS and shape == levels.shape and device == values.device
+        return levels
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "randint", levels_at)
+        _, slots, _, reweight, _ = sample_rows(values, 2.0, 3, rng(11, values.device), RNG_STEPS)
+    # The small events get one tick, including the small tile in the row CDF.
+    large, tick = 1 - 1 / RNG_STEPS, 1 / RNG_STEPS
+    q = values.new_tensor([large * large, large * tick, tick])
+    assert slots.tolist() == [0, 1, 2050]
+    torch.testing.assert_close(reweight, -(3 * q).log(), rtol=1e-14, atol=1e-14)
 
 
 def rhf(n, h1, g2, *, sector=None, labels=None):
@@ -437,3 +455,113 @@ def test_zero_axis_mixed_parity_direct_and_concurrent_generators():
     # The spectator at site 1 reverses the hopping sign only in its odd state.
     oracle = torch.tensor([0.2 - 0.08, 0.4 + 0.08], dtype=torch.float64)
     assert ((y.mean(1) - oracle).abs() < 5 * y.std(1) / y.shape[1] ** 0.5).all()
+
+
+def test_action_weak_sum_overflow_and_nodal_gradient():
+    from nqs_torch.local_energy import apply_operator
+
+    h = one_site(np.array([[1, 1.2e308, 1.1e308], [1.2e308, 0, 0], [1.1e308, 0, 0]]))
+    x = torch.zeros((4, 1), dtype=torch.int64)
+
+    class NodalModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gain = torch.nn.Parameter(torch.tensor(0.0, dtype=torch.float64))
+
+        def forward(self, y):
+            return torch.where(y[:, 0] == 0, -torch.inf, self.gain - 710)
+
+        def amplitude(self, y, *, log_scale):
+            return (self(y) - log_scale).exp()
+
+    model = NodalModel()
+    expected = x.new_full((len(x),), 2.3 * np.exp(np.log(1e308) - 710), dtype=torch.float64)
+    options = {"threshold": 1.6e308, "n_draws": 3}
+    action = apply_operator(h, model, x, method="semistochastic", generator=rng(), **options)
+    torch.testing.assert_close(action, expected, rtol=1e-12, atol=0)
+    torch.testing.assert_close(torch.autograd.grad(action.sum(), model.gain)[0], expected.sum())
+    with torch.no_grad():
+        sampled = apply_operator(h, model, x, method="semistochastic", generator=rng(), **options)
+        torch.testing.assert_close(sampled, action, rtol=1e-12, atol=0)
+        with pytest.raises(ValueError, match="weak tail"):
+            apply_operator(h, model, x, method="semistochastic", threshold=1.6e308, n_draws=0)
+        with pytest.raises(ValueError, match="finite and nonnegative"):
+            apply_operator(h, model, x, method="semistochastic", threshold=np.nan)
+
+
+@pytest.mark.gpu
+def test_packed_action_complex_moments_and_rng_replay(monkeypatch):
+    from nqs_torch._dispatch import use_nvidia_triton
+    from nqs_torch.hamiltonian._qc_occupations import OccupationTemplates
+    from nqs_torch.local_energy import apply_operator, apply_operator_pair
+
+    if not use_nvidia_triton(torch.device("cuda")):
+        pytest.skip("packed molecular action requires NVIDIA Triton")
+    random = np.random.default_rng(119)
+    g = random.uniform(-0.1, 0.1, size=(10, 10))
+    h = rhf(4, np.diag([0.3, 0.7, 1.0, 1.4]), g + g.T)
+    x = torch.tensor([[3, 0, 1, 2]], device="cuda").repeat(4096, 1)
+    powers = torch.arange(1, 5, device=x.device, dtype=torch.float64)
+
+    def model(y):
+        phase = (y * powers).sum(dim=-1) * 0.11
+        logabs = 0.07 * phase
+        return torch.complex(logabs.masked_fill((x[0] == y).all(1), -torch.inf), phase)
+
+    calls = []
+    sample_data = OccupationTemplates.sample_data
+
+    def counted(self, rows):
+        calls.append(len(rows))
+        return sample_data(self, rows)
+
+    monkeypatch.setattr(OccupationTemplates, "sample_data", counted)
+    generator = rng(seed=117, device=x.device)
+    with torch.no_grad():
+        exact = apply_operator(h, model, x[:1], execution="torch")
+        assert exact.abs().item() > 0
+        options = {"threshold": 0.4, "n_draws": 4, "generator": generator, "chunk_size": 512}
+        a, b = apply_operator_pair(h, model, x, **options)
+        assert len(calls) > 1 and sum(calls) == 2 * len(x)
+        final_state = generator.get_state()
+        generator.manual_seed(117)
+        a_replay = apply_operator(h, model, x, method="semistochastic", **options)
+        b_replay = apply_operator(h, model, x, method="semistochastic", **options)
+        assert torch.equal(generator.get_state(), final_state)
+        torch.testing.assert_close(a, a_replay)
+        torch.testing.assert_close(b, b_replay)
+        assert not torch.equal(a, b)
+        for result, expected in ((a, exact), (b, exact), (a.conj() * b, exact.abs().square())):
+            assert (result.real.mean() - expected.real).abs() <= 6 * result.real.std() / len(
+                x
+            ) ** 0.5 + 1e-12
+            if expected.is_complex():
+                assert (result.imag.mean() - expected.imag).abs() <= 6 * result.imag.std() / len(
+                    x
+                ) ** 0.5 + 1e-12
+        generator.manual_seed(117)
+        initial = generator.get_state()
+        torch.testing.assert_close(
+            apply_operator(
+                h, model, x[:4], method="semistochastic", threshold=0, generator=generator
+            ),
+            exact.expand(4),
+        )
+        assert torch.equal(generator.get_state(), initial)
+
+        single = rhf(2, np.array([[0, 0.2], [0.2, 0]]), np.zeros((3, 3)), sector={0: 1, 1: 1})
+        center = torch.tensor([[1, 0]], device=x.device)
+        exact = apply_operator(single, constant_log, center, execution="torch")
+        for draws, uses_packed in ((4096, True), (4097, False)):
+            calls.clear()
+            sampled = apply_operator(
+                single,
+                constant_log,
+                center,
+                method="semistochastic",
+                threshold=0.3,
+                n_draws=draws,
+                generator=generator,
+            )
+            torch.testing.assert_close(sampled, exact)
+            assert bool(calls) is uses_packed

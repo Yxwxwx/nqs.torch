@@ -71,7 +71,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - **`MinSR`**：显式构造本地 $X$（MC NES 标量行列式导数实数为 $B$ 行、复数为 $2B$ 行，FullSum NES 为 $DK$ 或 $2DK$ 行）。当 `gram_storage="auto"` 配合非 Cholesky 求解器在紧预算下回退到隐式对偶路径时，仅避免存储 $R \times R$ 对偶 Gram，**不等于**无本地 $X$；`gram_storage="sharded"` 跨 rank 分片对偶 Gram 以降低每卡峰值显存，而参数与冻结参考态仍按卡复制。
 - **`MatrixFreeSR`**：完全通过 `tangent.matvec(v)`（JVP/VJP）求解，**绝不调用 `tangent.design_matrix()`**。
 - **`MultiState.prepare_memory_plan` / `plan_memory`**：将无 collective 的本地阶段峰值预检（常驻存储、冻结参考态、事务快照、objective 缓冲、预分配 $X$ 构造峰值与优化器状态）与跨 rank 预算归约分离，避免单 rank 预算不足导致其他 rank 挂起。`MemoryPolicy` 约束可规划 live storage，CUDA allocator 保留显存单独报告（`peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
-- 启用自动分块和内存调优时，Ada 上的实数 FP64 Born NES 精确作用在本地中心组态不超过 1024 行时，可对邻居波函数使用最多 8192 行的前向分块。`memory_report()` 给出实际 `neighbor_chunk_size` 和工作区估计。采样、Hamiltonian 行查询和求导继续使用 `chunk_size`。显式分块上限对两条路径都生效。
+- 数值型 `chunk_size` 限制每次前向的批量。使用 `chunk_size="auto"` 和 `MemoryPolicy()` 时，CUDA 邻居前向、采样和求导分别规划批量。分子 `action_method="semistochastic"` 在冻结波函数上通过 GPU 整数 CDF 抽取弱连接，按实际抽取概率重加权，并在显存预算允许的窗口内只计算一次同一目标组态的振幅。重复出现的样本行各自独立抽取。可在 `memory_report()` 中查看 `neighbor_chunk_size` 和 `neighbor_workspace_bytes`。
 
 ### 完整原子 Step、有界重试与多卡失败协调
 

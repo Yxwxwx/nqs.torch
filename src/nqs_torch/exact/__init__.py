@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
-from typing import Callable
+from typing import Callable, Literal
 
 import numpy as np
 import torch
@@ -12,6 +12,7 @@ from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator
 from nqs_torch._backend import available_memory, resolve_device
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
+from nqs_torch.memory import MemoryPolicy
 
 from ._block import solve_block
 from ._operator import (
@@ -206,7 +207,7 @@ def diagonalize(
     which="SA",
     device="cpu",
     representation="auto",
-    memory_budget_bytes=DEFAULT_BUDGET,
+    memory_budget_bytes: int | Literal["auto"] = DEFAULT_BUDGET,
     seed=0,
     chunk_size=4096,
     dense_max_dimension=256,
@@ -227,7 +228,7 @@ def diagonalize(
         raise ValueError(f"unsupported representation {representation!r}")
     if not isfinite(tol) or tol <= 0:
         raise ValueError("tol must be finite and positive")
-    k, budget = index(k), index(memory_budget_bytes)
+    k = index(k)
     d = h.index.dimension
     h.index.require_int64()
     if d == 0:
@@ -246,7 +247,10 @@ def diagonalize(
             raise ValueError("distributed ED requires csr, matrix_free or auto")
         shard = SectorShard(process_group, d)
     on_cpu = device.type == "cpu" and shard is None
-    budget = available_memory(device, budget)
+    if memory_budget_bytes == "auto":
+        budget = MemoryPolicy()._limit(device, 0) if device.type == "cuda" else DEFAULT_BUDGET
+    else:
+        budget = available_memory(device, index(memory_budget_bytes))
     if shard is not None:
         budget = shard.minimum_budget(min(budget, 2**63 - 1), device)
     maxiter = index(maxiter) if maxiter is not None else (10 * d if on_cpu else 300)

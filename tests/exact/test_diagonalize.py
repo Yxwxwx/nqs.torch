@@ -106,7 +106,9 @@ def test_cuda_sparse_hermitian(complex_case):
         assert a.device.type == "cuda"
         torch.testing.assert_close(a.cpu(), b)
     for representation in ("csr", "matrix_free"):
-        sol = h.diagonalize(k=3, device="cuda", representation=representation)
+        sol = h.diagonalize(
+            k=3, device="cuda", representation=representation, memory_budget_bytes="auto"
+        )
         assert sol.eigenvectors.is_cuda and sol.eigenvalues.is_cuda and sol.residuals.is_cuda
         _verify(sol, matrix, spec, q, 3)
         print(representation, sol.eigenvalues.tolist(), sol.residuals.tolist(), sol.orthogonality)

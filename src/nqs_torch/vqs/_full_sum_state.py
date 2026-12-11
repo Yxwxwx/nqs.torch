@@ -11,6 +11,7 @@ from nqs_torch._dispatch import use_nvidia_csr, validate_execution
 from nqs_torch._precision.failure import before_collective
 from nqs_torch._wavefunction import check_wavefunction_values, model_device, wavefunction_logs
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
@@ -235,10 +236,21 @@ class FullSumState:
         padding = max(0, max(self._counts) * len(self._counts) - self._dimension)
         return self.memory_budget_bytes - self._dimension * self._state_bytes - 16 * padding
 
+    def _evict_csr(self, keep_bytes, keep_entries):
+        while self._csr_cache and (
+            self._csr_bytes > keep_bytes or len(self._csr_cache) > keep_entries
+        ):
+            _, entry = self._csr_cache.popitem(last=False)
+            self._csr_bytes -= entry[2][1]
+
     def _row_workspace(self):
-        budget = self._available()
-        # An external row provider may return up to D coalesced coefficients per bra.
+        # A bra has at most one coalesced coefficient per ket in the sector.
         per_row = self._dimension * (8 * len(self.space.dims) + 72)
+        budget = self._available() - self._csr_bytes
+        if budget < per_row:
+            self._csr = None
+            self._evict_csr(self._available() - per_row, self._csr_max_entries)
+            budget = self._available() - self._csr_bytes
         chunk = min(self.chunk_size, budget // per_row)
         if not chunk:
             raise MemoryError("full sum budget cannot hold one complete matrix row")
@@ -252,7 +264,6 @@ class FullSumState:
             self.space.target,
         ):
             raise ValueError("operator and variational space differ")
-        self._row_workspace()
         if (
             self.execution != "auto"
             or not _uses_compiled_rows(H)
@@ -268,22 +279,24 @@ class FullSumState:
             self._csr_cache.move_to_end(key)
             self._csr = cached
             return cached[2]
+        self._csr = None
         if cached is not None:
             self._csr_cache.pop(key)
-            self._csr_bytes = max(0, self._csr_bytes - cached[2][1])
+            self._csr_bytes -= cached[2][1]
+            del cached
         available = self._available()
-        csr = build_csr(H, self._offset, self._count, device, available, self.chunk_size)
+        assembly = _csr_budget(H, self._count) * (1 if device.type == "cpu" else 2)
+        assembly += _bytes_per_row(H)
+        if not self._count or assembly > available:
+            return None, 0
+        self._evict_csr(available - assembly, self._csr_max_entries - 1)
+        csr = build_csr(
+            H, self._offset, self._count, device, available - self._csr_bytes, self.chunk_size
+        )
         entry = (H, settings, csr)
         self._csr = entry
-        if csr[1] <= available:
-            while self._csr_cache and (
-                len(self._csr_cache) >= self._csr_max_entries
-                or self._csr_bytes + csr[1] > available
-            ):
-                _, evicted = self._csr_cache.popitem(last=False)
-                self._csr_bytes = max(0, self._csr_bytes - evicted[2][1])
-            self._csr_cache[key] = entry
-            self._csr_bytes += csr[1]
+        self._csr_cache[key] = entry
+        self._csr_bytes += csr[1]
         return csr
 
     def _apply(self, H, states, amplitude):
@@ -375,9 +388,13 @@ class FullSumState:
             self._gradient_states = None
             return None
         device = model_device(self.model)
-        matrix, size = self._matrix(H, device)
+        matrix, _ = self._matrix(H, device)
         available = (
-            (self._available() - size if matrix is not None else self._row_workspace()[1])
+            (
+                self._available() - self._csr_bytes
+                if matrix is not None
+                else self._row_workspace()[1]
+            )
             if self._count
             else 0
         )

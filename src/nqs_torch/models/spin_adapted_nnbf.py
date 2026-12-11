@@ -5,9 +5,11 @@ from operator import index
 import torch
 from torch import nn
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_warp_slogdet_shape, validate_execution
 from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
+from nqs_torch.memory import _inference_budget
 
 from ._ops._determinant import tile_capacity
 from ._ops._occupation import check_shape, hole_phase, occupied_rows
@@ -79,7 +81,7 @@ class SpinAdaptedNNBF(nn.Module):
         n_core_pairs=0,
         spin_expansion=None,
         determinant_chunk_size=None,
-        memory_budget_bytes=256 << 20,
+        memory_budget_bytes=None,
         execution="auto",
         dtype=torch.float64,
         device=None,
@@ -121,9 +123,8 @@ class SpinAdaptedNNBF(nn.Module):
             if spin_tree is None:
                 spin_tree = spin_expansion.tree
         tree = validate_tree(active, two_s, projection, spin_tree)
-        budget, rank_cap, term_cap = map(
-            index, (memory_budget_bytes, max_spin_rank, max_spin_terms)
-        )
+        budget = 256 << 20 if memory_budget_bytes is None else index(memory_budget_bytes)
+        rank_cap, term_cap = map(index, (max_spin_rank, max_spin_terms))
         if determinant_chunk_size is not None and index(determinant_chunk_size) < 1:
             raise ValueError("determinant_chunk_size must be positive")
         if spin_expansion is None:
@@ -188,6 +189,7 @@ class SpinAdaptedNNBF(nn.Module):
         self._spin_loss = loss
         self._spin_tree = tree
         self._operator_budget = budget
+        self._adaptive_operator_budget = memory_budget_bytes is None
         self._term_cap = (
             len(weights) if determinant_chunk_size is None else index(determinant_chunk_size)
         )
@@ -328,18 +330,21 @@ class SpinAdaptedNNBF(nn.Module):
             factors = torch.cat((factors, self._core_spin.expand(self.n_spin_terms, -1, -1)), dim=1)
         return factors.transpose(1, 2), weights
 
-    def _tile_sizes(self, batch):
+    def _tile_sizes(self, batch, budget=None):
         order = self.n_effective_electrons
+        budget = self._operator_budget if budget is None else budget
         # Bound explicit matrix/cofactor scratch and the gathered rows saved for
         # differentiation. A user backbone's activations are outside this budget.
         saved = (
             16 * batch * self._n_orbital_sets * max(1, order**2) if torch.is_grad_enabled() else 0
         )
-        capacity = tile_capacity(order, self._operator_budget - saved)
+        capacity = tile_capacity(order, budget - saved)
         terms = min(self._term_cap, self.n_spin_terms, capacity)
         return max(1, capacity // terms), terms
 
-    def _inference_chunk(self, batch, sample_chunk, term_chunk, factors, weights, can_group):
+    def _inference_chunk(
+        self, batch, sample_chunk, term_chunk, factors, weights, can_group, budget
+    ):
         from nqs_torch._native import native_operator
 
         order = self.n_effective_electrons
@@ -358,7 +363,7 @@ class SpinAdaptedNNBF(nn.Module):
             # One tile of real FP64 terms: the warp LU keeps its factors in
             # registers. Budget gathered rows, spin values, the matrix tile
             # and small indexing/polar tensors; no cofactor buffers are live.
-            capacity = self._operator_budget // (40 * order**2 + 128)
+            capacity = budget // (40 * order**2 + 128)
             return max(sample_chunk, capacity // term_chunk)
         if can_group:
             return grouped_spin_row_tile(
@@ -367,39 +372,44 @@ class SpinAdaptedNNBF(nn.Module):
                 term_chunk,
                 self._n_orbital_sets,
                 order,
-                self._operator_budget,
+                budget,
             )
         return sample_chunk
 
     def _evaluate(self, x, log_scale):
         check_shape(x, self._identity["sites"])
-        sample_chunk, term_chunk = self._tile_sizes(len(x))
         factors, weights = self._spin_tensors()
         can_group = (
             self._n_orbital_sets > 1
             and self.real_amplitudes
             and grouped_spin_inference(factors.device, factors.dtype, self.execution)
         )
+        budget = self._operator_budget
+        if can_group and (available := _inference_budget.get()) is not None:
+            if self._adaptive_operator_budget and nvidia_arch(x.device) == (8, 9):
+                budget = 4 << 30
+            budget = min(available, budget)
+        sample_chunk, term_chunk = self._tile_sizes(len(x), budget)
         columns = self.n_spatial_columns
         core_row_cap = None
         if can_group and len(x):
             order = self.n_effective_electrons
             gathered_one = 8 * self._n_orbital_sets * order**2
-            per_row_capacity = grouped_spin_capacity(order, self._operator_budget, gathered_one)
+            per_row_capacity = grouped_spin_capacity(order, budget, gathered_one)
             can_group = per_row_capacity > 0
             if can_group:
                 term_chunk = min(term_chunk, per_row_capacity)
             if len(self._core_spin):
                 # Core expansion holds the gathered columns and expanded result together.
                 expansion_row = 8 * self._n_orbital_sets * order * (columns + order)
-                core_row_cap = self._operator_budget // max(1, expansion_row)
+                core_row_cap = budget // max(1, expansion_row)
                 if core_row_cap == 0:
                     raise MemoryError(
                         "the determinant workspace cannot expand one gathered core row"
                     )
                 sample_chunk = min(sample_chunk, core_row_cap)
         inference_chunk = self._inference_chunk(
-            len(x), sample_chunk, term_chunk, factors, weights, can_group
+            len(x), sample_chunk, term_chunk, factors, weights, can_group, budget
         )
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
@@ -503,7 +513,7 @@ class SpinAdaptedNNBF(nn.Module):
                         phase,
                         grouped_spin_capacity(
                             occupied.shape[1],
-                            self._operator_budget,
+                            budget,
                             gathered.numel() * gathered.element_size(),
                         ),
                     )
