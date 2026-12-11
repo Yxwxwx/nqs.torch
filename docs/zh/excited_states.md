@@ -96,7 +96,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 
 `NESMetropolis(n_rethermalize=2)` 用当前模型更新持续链，并丢弃两个 sweep。每个 sweep 在每条链上尝试 `K * sweep_size` 次单行移动。冷链使用 `n_discard`，默认 `n_rethermalize=0` 保持原有抽样序列。`ExcitedVMC` 把丢弃和保留的 sweep 放在同一个 step 事务中。相同协议可直接续算。改变协议时可导入模型权重并重新初始化链。
 
-独立物理 Ritz 评价可参考[分子示例](../../examples/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
+独立物理 Ritz 评价可参考[分子示例](../../examples/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。有训练链时，用已保存的组态初始化独立的 pilot 链和正式评价链。两条抽样流各用独立随机数，在各自冻结的测度下完成热化后才保留样本。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
 
 冻结末态后，可用 `estimate_nes_matrix(H, states=..., sampling=NESMetropolis(mode="born"))` 配合独立 seed，分块累积 `solve(Phi, H_Phi)` 的 Born 均值。结果保留复特征值和各块矩阵。极端块值采用有界二进制缩放求谱，缩放无法保留矩阵动态范围时会报告数值错误。逐根分块误差按实部排序，近简并时根标签可能交换。`estimate_subspace` 独立检查物理 Gram、Ritz 谱和自旋。Born 训练要求行列式支持集覆盖非零的一阶贡献。可移动节点即使对 Born 能量的贡献为零，仍可能影响 force 和 metric，此时使用 guided sampling。
 

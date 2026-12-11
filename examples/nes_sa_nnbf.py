@@ -35,7 +35,7 @@ from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin, prepare_spin_expansion
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import BoundedSGD, MinSR
-from nqs_torch.sampler import GuidedMixture, NESMetropolis
+from nqs_torch.sampler import GuidedMixture, MeasureSamplerState, NESMetropolis, TupleSamplerState
 from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
@@ -266,10 +266,48 @@ def evaluate_balanced(engine, rule, settings):
     production_rng = torch.Generator(device=device).manual_seed(
         (seed + 1_000_019 + 2 * parallel.rank) % (1 << 64)
     )
-    pilot = GuidedMixture(**options)
     used_supplement = None
     with coordination_scope(parallel, device):
-        pilot_batch, pilot_state = draw(pilot, n_pilot, pilot_rng)
+        training_chains = engine.state.sampler_state
+        has_chains = isinstance(training_chains, TupleSamplerState) and bool(
+            len(training_chains.configurations)
+        )
+        start_state = None
+        fixed_options = {}
+        if int(parallel.sum_(torch.tensor(int(has_chains), device=device))) == parallel.size:
+            assert isinstance(training_chains, TupleSamplerState)
+            rows = training_chains.configurations.flatten(0, 1)
+            starts = rows[torch.arange(chain_count, device=device) % len(rows)]
+
+            def start_peaks():
+                peaks = [
+                    family(x).real.to(torch.float64).amax(dim=0) for x in starts.split(chunk_size)
+                ]
+                return torch.stack(peaks).amax(dim=0)
+
+            peaks = before_collective(start_peaks)
+            peaks = parallel.max_(peaks)
+            if bool(peaks.isfinite().all()):
+                start_state = MeasureSamplerState(configurations=starts)
+                fixed_options["fixed_component_log_scales"] = peaks.tolist()
+
+        def start_measure(sampler, n_rows, generator):
+            state = start_state
+            if state is not None:
+                # The archived rows provide starts. Only new draws after burn-in enter the estimate.
+                state, _ = sampler.warmup_measure(
+                    H.space,
+                    family,
+                    n_sweeps=sampler.n_discard,
+                    generator=generator,
+                    state=state,
+                    parallel=parallel,
+                    chunk_size=chunk_size,
+                )
+            return draw(sampler, n_rows, generator, state)
+
+        pilot = GuidedMixture(**options, **fixed_options)
+        pilot_batch, pilot_state = start_measure(pilot, n_pilot, pilot_rng)
         scales = pilot.diagnostics["component_log_scales"]
         coefficients, pilot_ess = balanced_component_weights(
             family, pilot_batch, scales, parallel, chunk_size
@@ -291,6 +329,7 @@ def evaluate_balanced(engine, rule, settings):
             "component_log_scales": scales,
             "component_weights": coefficients,
             "guide_strength": pilot.guide_strength,
+            "chain_initialization": "training_rows" if start_state is not None else "guide",
             "supplement_used": used_supplement,
         }
         if coefficients is None or min(pilot_ess) < min_pilot_ess:
@@ -302,7 +341,7 @@ def evaluate_balanced(engine, rule, settings):
         sampler = GuidedMixture(
             component_weights=coefficients, fixed_component_log_scales=scales, **options
         )
-        production, production_state = draw(sampler, n_production, production_rng)
+        production, production_state = start_measure(sampler, n_production, production_rng)
         action = settings.get("action", {})
 
         def score(batch):
