@@ -65,7 +65,7 @@ from nqs_torch.objective import (
     OverlapPenalty,
     SubspaceProjectorPenalty,
 )
-from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR, solve_natural_gradient
+from nqs_torch.optimizer import QGT, SR, BoundedSGD, MatrixFreeSR, MinSR, solve_natural_gradient
 from nqs_torch.sampler import (
     ExactSum,
     GuidedMixture,
@@ -252,6 +252,8 @@ def _independent_spin_square(x, n_sites):
 # U1: Objective math, gauge invariance, K=1, and explicit SR/MinSR/MatrixFree
 # ---------------------------------------------------------------------------
 def test_excited_objective_math():
+    from nqs_torch.gradient._amplitude import scaled_det_and_action
+
     rng = np.random.default_rng(101)
     space = Space([[Q(groups=())] * 4])
     A = rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4))
@@ -448,6 +450,230 @@ def test_excited_objective_math():
     assert padded_objective.tangent is not None
     torch.testing.assert_close(padded_objective.force, actual.force, atol=1e-9, rtol=1e-9)
     torch.testing.assert_close(padded_objective.tangent.design_matrix(), design)
+
+    class _LogPair(nn.Module):
+        def __init__(self, column):
+            super().__init__()
+            self.column = column
+            self.theta = nn.Parameter(torch.tensor([0.0, -200.0], dtype=torch.float64))
+
+        def forward(self, x):
+            i = x[:, 0]
+            vals = self.theta[i // 4]
+            return vals.masked_fill(i % 4 != self.column, -torch.inf)
+
+        def amplitude(self, x, *, log_scale=0.0):
+            return (self(x) - log_scale).exp()
+
+    scaled_space = Space([[Q(groups=())] * 8])
+    scaled_h = _DenseOp(scaled_space, np.diag([1.0, 2.0, 3.0, 4.0, 2.0, 3.0, 4.0, 5.0]))
+    heads = [_LogPair(i) for i in range(4)]
+    family = StateCollection(heads)
+    scaled = MultiState(
+        scaled_space, model=family, sampling=NESMetropolis(mode="guided"), n_samples=2
+    )
+    scaled.set_fixed_batch(
+        TupleBatch(
+            torch.arange(8).reshape(2, 4, 1),
+            torch.tensor([0.0, -1600.0], dtype=torch.float64),
+        )
+    )
+    result = NES().evaluate(scaled_h, scaled, need_tangent=True)
+    assert result.tangent is not None and result.target is not None
+    # Both measure-normalized determinants equal one; the action is 10 and 14.
+    expected = torch.tensor([-2.0, 2.0] * 4, dtype=torch.float64)
+    torch.testing.assert_close(result.loss, expected.new_tensor(12.0), atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(result.force, expected, atol=1e-12, rtol=1e-12)
+    x_design = result.tangent.design_matrix()
+    assert x_design.square().sum() > 0
+    torch.testing.assert_close(x_design.T @ result.target, expected, atol=1e-12, rtol=1e-12)
+
+    # A finite weak row can underflow before the determinant and still carry an exact action.
+    with torch.no_grad():
+        for head in heads:
+            head.theta[1] = -800.0
+    weak = TupleBatch(
+        torch.arange(8).reshape(2, 4, 1),
+        torch.tensor([0.0, -6400.0], dtype=torch.float64),
+    )
+    for mode in ("born", "guided"):
+        run = MultiState(
+            scaled_space, model=family, sampling=NESMetropolis(mode=mode), n_samples=2, chunk_size=4
+        )
+        run.set_fixed_batch(weak)
+        result = NES().evaluate(scaled_h, run, need_tangent=True)
+        assert result.tangent is not None and result.target is not None
+        design = result.tangent.design_matrix()
+        torch.testing.assert_close(result.loss, expected.new_tensor(12.0), atol=1e-12, rtol=0)
+        torch.testing.assert_close(result.force, expected, atol=1e-12, rtol=0)
+        torch.testing.assert_close(design.T @ result.target, expected, atol=1e-12, rtol=0)
+    matrix = estimate_nes_matrix(scaled_h, states=family, sampling=weak, chunk_size=4)
+    torch.testing.assert_close(
+        matrix.eigenvalues.real, expected.new_tensor([1.5, 2.5, 3.5, 4.5]), atol=1e-12, rtol=0
+    )
+
+    class _WidePair(nn.Module):
+        def __init__(self, column):
+            super().__init__()
+            self.column = column
+            self.theta = nn.Parameter(torch.tensor([0.0, -800.0], dtype=torch.float64))
+
+        def forward(self, x):
+            index = x[:, 0]
+            diagonal = index % 2 == self.column
+            log_values = self.theta[index // 2]
+            return torch.where(
+                diagonal, log_values, (log_values - 1400).masked_fill(index < 2, -torch.inf)
+            )
+
+        def amplitude(self, x, *, log_scale=0.0):
+            return (self(x) - log_scale).exp()
+
+    # Keeping both finite entries in each weak row gives a raw product above FP64.
+    # The guide-normalized determinant and its first derivative are both finite.
+    wide_space = Space([[Q(groups=())] * 4])
+    wide_h = _DenseOp(wide_space, np.diag([1.0, 2.0, 4.0, 5.0]))
+    wide = MultiState(
+        wide_space,
+        model=StateCollection([_WidePair(0), _WidePair(1)]),
+        sampling=NESMetropolis(mode="guided"),
+        n_samples=2,
+    )
+    wide.set_fixed_batch(
+        TupleBatch(torch.arange(4).reshape(2, 2, 1), expected.new_tensor([0.0, -3200.0]))
+    )
+    result = NES().evaluate(wide_h, wide, need_tangent=True)
+    assert result.tangent is not None and result.target is not None
+    assert result.diagnostics["n_scaled_det_fallback"] == 1
+    wide_force = expected.new_tensor([-3.0, 3.0] * 2)
+    torch.testing.assert_close(result.loss, expected.new_tensor(6.0), atol=2e-12, rtol=0)
+    torch.testing.assert_close(result.force, wide_force, atol=2e-12, rtol=0)
+    design = result.tangent.design_matrix()
+    torch.testing.assert_close(design.T @ result.target, wide_force, atol=2e-12, rtol=0)
+    direction = expected.new_tensor([1.0, 2.0, -1.0, 3.0])
+    torch.testing.assert_close(
+        result.tangent.jvp(direction), design @ direction, atol=2e-12, rtol=0
+    )
+    torch.testing.assert_close(
+        result.tangent.adjoint(result.target), wide_force, atol=2e-12, rtol=0
+    )
+
+    # A moving node retains a finite action after out-of-range terms cancel.
+    pole = math.exp(400.0)
+    nodal_phi = expected.new_full((2, 2), pole)
+    nodal_action = expected.new_tensor([[math.exp(500), math.exp(500)], [1 / pole, 0.0]])
+    det, action = scaled_det_and_action(nodal_phi, nodal_action, expected.new_tensor(0.0))
+    torch.testing.assert_close(det, expected.new_tensor(0.0))
+    torch.testing.assert_close(action, expected.new_tensor(-1.0))
+
+    # Shrink before rotating a cotangent or tangent with finite FP64 components.
+    size = math.exp(550.0)
+    phase = complex(1, 1) / math.sqrt(2)
+    complex_phi = torch.diag(torch.tensor([size, size * phase], dtype=torch.complex128))
+    complex_direction = torch.zeros_like(complex_phi)
+    huge_cotangent = complex_phi.new_tensor(complex(1.5e308, 1.5e308))
+    complex_direction[0, 0] = huge_cotangent
+    log_multiplier = expected.new_tensor(-1100.0)
+
+    def normalized_det(matrix):
+        return node_safe_det(matrix, log_multiplier=log_multiplier)
+
+    jvp = torch.func.jvp(normalized_det, (complex_phi,), (complex_direction,))[1]
+    vjp = torch.autograd.grad(
+        normalized_det(complex_phi.requires_grad_()), complex_phi, huge_cotangent
+    )[0]
+    shrunk = 1.5e308 * math.exp(-550.0)
+    torch.testing.assert_close(
+        jvp, complex_phi.new_tensor(complex(shrunk, shrunk) * phase), rtol=1e-12, atol=0
+    )
+    torch.testing.assert_close(
+        vjp[0, 0],
+        complex_phi.new_tensor(complex(shrunk, shrunk) * phase.conjugate()),
+        rtol=1e-12,
+        atol=0,
+    )
+
+    two_state_space = Space([[Q(groups=())] * 5])
+    high = math.exp(600.0)
+    high_action = np.diag([1.0, 2.0, 0.0, 0.0, 0.0])
+    high_action[2, 4] = high_action[4, 2] = 1.0
+    strong_action = _DenseOp(two_state_space, high_action)
+    strong_family = StateCollection(
+        [
+            _TableState(two_state_space, [1.0, 0.0, 1.0, 0.0, high]),
+            _TableState(two_state_space, [0.0, 1.0, 0.0, math.exp(-400.0), 0.0]),
+        ]
+    )
+    strong_family.requires_grad_(False)
+    strong = MultiState(
+        two_state_space, model=strong_family, sampling=NESMetropolis(mode="guided"), n_samples=2
+    )
+    strong.set_fixed_batch(
+        TupleBatch(
+            torch.arange(4).reshape(2, 2, 1),
+            torch.tensor([0.0, -800.0], dtype=torch.float64),
+        )
+    )
+    result = NES().evaluate(strong_action, strong)
+    # The large raw action is multiplied by one small cofactor. Scaling each
+    # matrix entry by exp(200) would overflow before forming that product.
+    torch.testing.assert_close(
+        result.loss, expected.new_tensor((3.0 + high) / 2), rtol=1e-12, atol=0
+    )
+
+    diagonal = _DenseOp(two_state_space, np.diag([1.0, 2.0, 3.0, 4.0, 0.0]))
+    nodal_family = StateCollection(
+        [
+            _TableState(two_state_space, [1.0, 0.0, 0.0, 0.0, 0.0]),
+            _TableState(two_state_space, [0.0, 1.0, 1.0, 1.0, 0.0]),
+        ]
+    )
+    nodal = MultiState(
+        two_state_space, model=nodal_family, sampling=NESMetropolis(mode="guided"), n_samples=2
+    )
+    nodal.set_fixed_batch(
+        TupleBatch(
+            torch.arange(4).reshape(2, 2, 1), torch.tensor([0.0, -3200.0], dtype=torch.float64)
+        )
+    )
+    result = NES().evaluate(diagonal, nodal, need_tangent=True)
+    torch.testing.assert_close(result.loss, expected.new_tensor(3.0))
+    torch.testing.assert_close(result.force, torch.zeros_like(result.force))
+
+    class _WideTangent(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros((), dtype=torch.float64))
+
+        def amplitude(self, x, *, log_scale=0.0):
+            label = x[:, 0]
+            primal = ((label == 0) | (label == 2)).to(torch.float64)
+            slope = (label == 2).to(torch.float64) * math.exp(350.0)
+            return (primal + self.weight * slope) * (-torch.as_tensor(log_scale)).exp()
+
+        def forward(self, x):
+            return self.amplitude(x).abs().log()
+
+    frozen_tail = _TableState(two_state_space, [0.0, 1.0, 0.0, math.exp(-720.0), 0.0])
+    frozen_tail.requires_grad_(False)
+    wide = MultiState(
+        two_state_space,
+        model=StateCollection([_WideTangent(), frozen_tail]),
+        sampling=NESMetropolis(mode="guided"),
+        n_samples=2,
+    )
+    wide.set_fixed_batch(
+        TupleBatch(
+            torch.arange(4).reshape(2, 2, 1), torch.tensor([0.0, -1440.0], dtype=torch.float64)
+        )
+    )
+    result = NES().evaluate(diagonal, wide, need_tangent=True)
+    assert result.tangent is not None
+    design = result.tangent.design_matrix()
+    jvp = result.tangent.jvp(torch.ones((1,), dtype=torch.float64))
+    realified = torch.cat((jvp.real, jvp.imag)) if jvp.is_complex() else jvp
+    torch.testing.assert_close(realified, design[:, 0], rtol=1e-10, atol=0)
+    assert bool(jvp.square().isfinite().all())
 
 
 # ---------------------------------------------------------------------------
@@ -751,6 +977,485 @@ def test_cross_state_action_and_nodes():
 # ---------------------------------------------------------------------------
 # U3: Sampling measures, non-uniform guide, AR support counterexample, MH balance
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypatch):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device is unavailable")
+
+    class LogRows(nn.Module):
+        values: torch.Tensor
+
+        def __init__(self, values):
+            super().__init__()
+            self.register_buffer("values", torch.tensor(values, device=device, dtype=torch.float64))
+
+        def forward(self, x):
+            return self.values[x[:, 0]]
+
+    from nqs_torch.local_energy._action import _eval_family_polar_no_grad
+
+    class RecoveredLogRows(LogRows):
+        def amplitude(self, x, *, log_scale=0.0):
+            assert len(x) == 1 and x[0, 0].item() == 1
+            return torch.full_like(self(x), -5.0)
+
+    class RecoveredPhase(LogRows):
+        def forward(self, x):
+            real = super().forward(x)
+            phase = real.new_full(real.shape, math.inf)
+            return torch.complex(real, phase)
+
+        def amplitude(self, x, *, log_scale=0.0):
+            part = self.values.new_full((len(x),), 1.5e308)
+            return torch.complex(part, part)
+
+    class FailsAfterNaN(LogRows):
+        def forward(self, x):
+            if x[0, 0].item() != 0:
+                raise RuntimeError("later forward failure")
+            return super().forward(x)
+
+    repair = RecoveredLogRows([math.log(2.0), math.inf, -math.inf])
+    rows = torch.arange(3, device=device).reshape(-1, 1)
+    with torch.no_grad():
+        units, shifts = _eval_family_polar_no_grad(repair, rows, 1)
+        torch.testing.assert_close((units * shifts.exp())[:, 0], shifts.new_tensor([2, -5, 0]))
+        repair.values[2] = math.nan
+        with pytest.raises(NumericalValueError, match="NaN log amplitudes"):
+            _eval_family_polar_no_grad(repair, rows, 1)
+        units, shifts = _eval_family_polar_no_grad(RecoveredPhase([0.0]), rows[:1], 1)
+        torch.testing.assert_close(
+            units * (shifts - math.log(1.5e308)).exp(),
+            units.new_full((1, 1), 1 + 1j),
+            atol=1e-14,
+            rtol=2e-13,
+        )
+        with pytest.raises(NumericalValueError, match="NaN log amplitudes"):
+            _eval_family_polar_no_grad(FailsAfterNaN([math.nan]), rows[:2], 1)
+
+    def identity(_, rows, *, generator):
+        return rows, None
+
+    delta = math.ldexp(1.0, -30)
+    space = Space([[Q()] * 7])
+    family = StateCollection(
+        [
+            LogRows([0.0, -math.inf, -800.0, -math.inf, -math.inf, 0.0, 0.0]),
+            LogRows([-math.inf, 0.0, -1600.0, -800.0, -math.inf, math.log1p(-delta), 0.0]),
+        ]
+    )
+    configs = torch.tensor([[[0], [1]], [[2], [3]], [[5], [6]]], device=device)
+    born_log_measure = torch.tensor(
+        [0.0, -3200.0, 2 * math.log(delta)], device=device, dtype=torch.float64
+    )
+    for mode in ("born", "guided"):
+        starting, physical = configs, born_log_measure
+        if mode == "guided":
+            # A true zero row stays in the guided support with only the guide term.
+            starting = torch.cat([starting, configs.new_tensor([[[4], [1]]])])
+            physical = torch.cat([physical, born_log_measure.new_full((1,), -torch.inf)])
+        sampler = NESMetropolis(
+            mode=mode, rule=identity, guide_jump_prob=0.0, n_chains=len(starting), n_discard=0
+        )
+        batch, carried = sampler.sample_tuples(
+            space,
+            family,
+            n_tuples=len(starting),
+            generator=torch.Generator(device=device).manual_seed(901),
+            state=TupleSamplerState(configurations=starting),
+        )
+        torch.testing.assert_close(batch.configurations, starting, atol=0, rtol=0)
+        expected = physical
+        if mode == "guided":
+            guide_log_measure = expected.new_full(
+                expected.shape, math.log(sampler.guide_strength / 49)
+            )
+            expected = torch.logaddexp(expected, guide_log_measure)
+        regular = [0, 1, 3] if mode == "guided" else [0, 1]
+        torch.testing.assert_close(
+            batch.log_measure[regular], expected[regular], atol=1e-12, rtol=0
+        )
+        # Near cancellation amplifies entry rounding by the reciprocal determinant.
+        near_node_tol = 8 * torch.finfo(torch.float64).eps / delta
+        torch.testing.assert_close(batch.log_measure[2], expected[2], atol=near_node_tol, rtol=0)
+        assert carried is not None and carried.accepted == carried.attempts == 2 * len(starting)
+
+    def swap_to_node(_, rows, *, generator):
+        return rows.new_tensor([4, 1, 2, 3, 0, 5, 6])[rows], None
+
+    born = NESMetropolis(
+        mode="born", rule=swap_to_node, guide_jump_prob=0.0, n_chains=3, n_discard=0
+    )
+    batch, carried = born.sample_tuples(
+        space,
+        family,
+        n_tuples=3,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    torch.testing.assert_close(batch.configurations, configs, atol=0, rtol=0)
+    assert carried is not None and (carried.accepted, carried.attempts) == (5, 6)
+
+    from nqs_torch.sampler import _multistate
+
+    equilibrate = _multistate.equilibrate_nes_tuples
+    recovered_proposals = []
+
+    def observe_gauge(phi, recovered):
+        recovered_proposals.append(recovered.tolist())
+        return equilibrate(phi, recovered)
+
+    def propose_weak(_, rows, *, generator):
+        return torch.where(rows == 0, 2, rows), None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_multistate, "equilibrate_nes_tuples", observe_gauge)
+        starting = configs[:1]
+        batch, _ = NESMetropolis(
+            mode="born", rule=propose_weak, guide_jump_prob=0.0, n_chains=1, n_discard=0
+        ).sample_tuples(
+            space,
+            family,
+            n_tuples=1,
+            generator=torch.Generator(device=device).manual_seed(901),
+            state=TupleSamplerState(configurations=starting),
+        )
+    torch.testing.assert_close(batch.configurations, starting, atol=0, rtol=0)
+    assert recovered_proposals == [[True]]
+
+    # The three-column determinant has one nonzero term. Column scaling alone
+    # lets LU round its weak row's pivot to zero.
+    space = Space([[Q()] * 6])
+    family = StateCollection(
+        [
+            LogRows([0.0, -math.inf, -math.inf, -800.0, -800.0, -math.inf]),
+            LogRows([-math.inf, 0.0, -math.inf, -1550.0, -math.inf, 0.0]),
+            LogRows([-math.inf, -math.inf, 0.0, -math.inf, -math.inf, 0.0]),
+        ]
+    )
+    configs = torch.arange(6, device=device).reshape(2, 3, 1)
+    born = NESMetropolis(mode="born", rule=identity, guide_jump_prob=0.0, n_chains=2, n_discard=0)
+    batch, _ = born.sample_tuples(
+        space,
+        family,
+        n_tuples=2,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    torch.testing.assert_close(batch.configurations, configs, atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch.log_measure, batch.log_measure.new_tensor([0.0, -4700.0]), atol=2e-12, rtol=0
+    )
+
+    # Partial cancellation uses an initially underflowed entry in a normal row.
+    space = Space([[Q()] * 5])
+    family = StateCollection(
+        [
+            LogRows([0.0, -math.inf, 0.0, -800.0, -math.inf]),
+            LogRows([-math.inf, 0.0, -800.0, math.log(2) - 1600.0, -800.0]),
+        ]
+    )
+    configs = torch.arange(4, device=device).reshape(2, 2, 1)
+    batch, _ = born.sample_tuples(
+        space,
+        family,
+        n_tuples=2,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    torch.testing.assert_close(batch.configurations, configs, atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch.log_measure, batch.log_measure.new_tensor([0.0, -3200.0]), atol=2e-12, rtol=0
+    )
+
+    class CrossAction:
+        dtype = torch.float64
+
+        def __init__(self, space):
+            self.space = space
+
+        def connections(self, rows, *, execution="auto"):
+            indices = rows[:, 0]
+            connected = (indices == 2) | (indices == 4)
+            neighbors = (6 - indices[connected])[:, None]
+            offsets = torch.cat((rows.new_zeros(1), connected.cumsum(0)))
+            diag = torch.zeros(len(rows), dtype=self.dtype, device=rows.device)
+            return Connections(diag, offsets, neighbors, diag.new_ones(len(neighbors)))
+
+    # The bright tuple has zero action. The recovered tuple's trace is -1.
+    operator = CrossAction(space)
+    matrix = estimate_nes_matrix(operator, states=family, sampling=batch)
+    torch.testing.assert_close(matrix.matrix.trace().real, batch.log_measure.new_tensor(-0.5))
+    for mode in ("born", "guided"):
+        state = MultiState(
+            space, model=family, sampling=NESMetropolis(mode=mode), n_samples=2, device=device
+        )
+        state.set_fixed_batch(batch)
+        result = NES().evaluate(operator, state)
+        torch.testing.assert_close(result.loss, batch.log_measure.new_tensor(-0.5))
+
+    # Both rows survive the common scale. Their weak column carries a finite determinant.
+    family = StateCollection(
+        [
+            LogRows([0.0, -math.inf, 0.0, 0.0, 0.0]),
+            LogRows([-math.inf, 0.0, -800.0, math.log(2) - 800.0, -800.0]),
+        ]
+    )
+    batch, _ = born.sample_tuples(
+        space,
+        family,
+        n_tuples=2,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    torch.testing.assert_close(batch.configurations, configs, atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch.log_measure, batch.log_measure.new_tensor([0.0, -1600.0]), atol=2e-12, rtol=0
+    )
+    # In the original column gauge this off-diagonal action is larger than FP64.
+    with pytest.raises(
+        NumericalValueError, match="cannot be represented in the common column gauge"
+    ):
+        estimate_nes_matrix(operator, states=family, sampling=batch)
+
+    class IdentityAction(CrossAction):
+        def connections(self, rows, *, execution="auto"):
+            diag = torch.ones(len(rows), dtype=self.dtype, device=rows.device)
+            return Connections(diag, rows.new_zeros(len(rows) + 1), rows[:0], diag[:0])
+
+    operator = IdentityAction(space)
+    triangular = StateCollection(
+        [
+            LogRows([0.0, -math.inf, 0.0, 0.0, 0.0]),
+            LogRows([-math.inf, 0.0, -math.inf, -800.0, -800.0]),
+        ]
+    )
+    matrix = estimate_nes_matrix(operator, states=triangular, sampling=batch)
+    torch.testing.assert_close(matrix.matrix.trace().real, batch.log_measure.new_tensor(2.0))
+
+    from nqs_torch.estimator._nes_matrix import _matrix_statistics
+
+    # Finite complex components can still overflow the eigensolver's modulus.
+    large = torch.tensor([[[1, 1.4e308 + 1.4e308j], [0, 2]]], dtype=torch.complex128, device=device)
+    _, spectrum, errors, _, residual = _matrix_statistics(large, large.real.new_ones(1))
+    torch.testing.assert_close(spectrum, large[0].diagonal(), atol=0, rtol=5e-14)
+    assert errors is None and residual < 1e-13
+    two_blocks = large.new_tensor([1e200, 3e200]).reshape(2, 1, 1)
+    _, spectrum, errors, _, _ = _matrix_statistics(two_blocks, large.real.new_full((2,), 0.5))
+    torch.testing.assert_close(spectrum, large.new_tensor([2e200]), atol=0, rtol=5e-14)
+    torch.testing.assert_close(errors, large.real.new_tensor([1e200]), atol=0, rtol=5e-14)
+    mixed = large.repeat(2, 1, 1)
+    mixed[1].diagonal().add_(2)
+    _, spectrum, errors, _, _ = _matrix_statistics(mixed, large.real.new_full((2,), 0.5))
+    torch.testing.assert_close(spectrum, large.new_tensor([2, 3]), atol=0, rtol=5e-14)
+    torch.testing.assert_close(errors, large.real.new_ones(2), atol=0, rtol=5e-14)
+    large[0, 0, 0] = 1e-15
+    _, spectrum, errors, _, _ = _matrix_statistics(
+        large.repeat(2, 1, 1), large.real.new_full((2,), 0.5)
+    )
+    torch.testing.assert_close(spectrum, large[0].diagonal(), atol=0, rtol=5e-14)
+    torch.testing.assert_close(errors, large.real.new_zeros(2), atol=0, rtol=0)
+    large[0, 0, 0] = 1e-300
+    with pytest.raises(NumericalValueError, match="cannot retain the block matrix range"):
+        _matrix_statistics(large, large.real.new_ones(1))
+
+    for mode in ("born", "guided"):
+        state = MultiState(
+            space, model=triangular, sampling=NESMetropolis(mode=mode), n_samples=2, device=device
+        )
+        state.set_fixed_batch(batch)
+        torch.testing.assert_close(
+            NES().evaluate(operator, state).loss, batch.log_measure.new_tensor(2.0)
+        )
+
+    evaluate_tuple = _multistate._eval_tuple_phi
+    visited = []
+
+    def capture(family, x, scales, chunk_size):
+        phi, offsets = evaluate_tuple(family, x, scales, chunk_size)
+        if offsets is not None:
+            visited.extend(x.tolist())
+        return phi, offsets
+
+    def replace_bright(_, rows, *, generator):
+        return torch.where(rows == 1, 3, rows), None
+
+    starting = configs.new_tensor([[[0], [1]], [[2], [1]]])
+    with monkeypatch.context() as patch:
+        patch.setattr(_multistate, "_eval_tuple_phi", capture)
+        batch, _ = NESMetropolis(
+            mode="born", rule=replace_bright, guide_jump_prob=0.0, n_chains=2, n_discard=0
+        ).sample_tuples(
+            space,
+            family,
+            n_tuples=2,
+            generator=torch.Generator(device=device).manual_seed(901),
+            state=TupleSamplerState(configurations=starting),
+        )
+    torch.testing.assert_close(batch.configurations, starting, atol=0, rtol=0)
+    assert [[2], [3]] in visited
+
+    # A retained weak row and its proposed partner need to be restored together.
+    family = StateCollection(
+        [
+            LogRows([0.0, -math.inf, -800.0, 0.0, 0.0]),
+            LogRows([-math.inf, 0.0, -1000.0, -800.0, -1000.0]),
+        ]
+    )
+
+    def swap_weak_partner(_, rows, *, generator):
+        return rows.new_tensor([0, 1, 2, 4, 3])[rows], None
+
+    sampler = NESMetropolis(
+        mode="born",
+        rule=swap_weak_partner,
+        guide_jump_prob=0.0,
+        n_chains=2,
+        n_discard=0,
+        sweep_size=1,
+    )
+    batch, carried = sampler.sample_tuples(
+        space,
+        family,
+        n_tuples=4,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    assert carried is not None and carried.accepted == carried.attempts == 8
+    first = configs.clone()
+    first[1, 1, 0] = 4
+    torch.testing.assert_close(batch.configurations, torch.cat((first, configs)), atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch.log_measure, batch.log_measure.new_tensor([0.0, -2000.0] * 2), atol=2e-12, rtol=0
+    )
+
+    # Every row and column has a bright entry. A hidden finite pivot controls rank.
+    space = Space([[Q()] * 8])
+    alpha = [0.0, -math.inf, -math.inf, 0.0, 0.0, -math.inf, 0.0, -math.inf]
+    beta = [-math.inf, 0.0, -math.inf, -800.0, -math.inf, 0.0, -800.0, -700.0]
+    gamma = [-math.inf, -math.inf, 0.0, -math.inf, -math.inf, 0.0, -math.inf, -math.inf]
+    family = StateCollection([LogRows(alpha), LogRows(beta), LogRows(gamma)])
+    configs = torch.arange(6, device=device).reshape(2, 3, 1)
+
+    def swap_hidden_pivot(_, rows, *, generator):
+        return rows.new_tensor([0, 1, 2, 6, 4, 5, 3, 7])[rows], None
+
+    sampler = NESMetropolis(
+        mode="born", rule=swap_hidden_pivot, guide_jump_prob=0.0, n_chains=2, n_discard=0
+    )
+    batch, carried = sampler.sample_tuples(
+        space,
+        family,
+        n_tuples=4,
+        generator=torch.Generator(device=device).manual_seed(901),
+        state=TupleSamplerState(configurations=configs),
+    )
+    assert carried is not None and carried.accepted == carried.attempts == 12
+    first = configs.clone()
+    first[1, 0, 0] = 6
+    torch.testing.assert_close(batch.configurations, torch.cat((first, configs)), atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch.log_measure, batch.log_measure.new_tensor([0.0, -1600.0] * 2), atol=2e-12, rtol=0
+    )
+    operator = IdentityAction(space)
+    matrix = estimate_nes_matrix(operator, states=family, sampling=batch)
+    torch.testing.assert_close(matrix.matrix.trace().real, batch.log_measure.new_tensor(3.0))
+    for mode in ("born", "guided"):
+        state = MultiState(
+            space, model=family, sampling=NESMetropolis(mode=mode), n_samples=4, device=device
+        )
+        state.set_fixed_batch(batch)
+        torch.testing.assert_close(
+            NES().evaluate(operator, state).loss, batch.log_measure.new_tensor(3.0)
+        )
+
+    class OffDiagonalAction(CrossAction):
+        def connections(self, rows, *, execution="auto"):
+            src = rows[:, 0]
+            active = (src == 4) | (src == 7)
+            neighbors = (11 - src[active])[:, None]
+            offsets = torch.cat((rows.new_zeros(1), active.cumsum(0)))
+            diagonal = torch.zeros(len(rows), dtype=self.dtype, device=rows.device)
+            return Connections(diagonal, offsets, neighbors, diagonal.new_ones(len(neighbors)))
+
+    matrix = estimate_nes_matrix(OffDiagonalAction(space), states=family, sampling=batch)
+    torch.testing.assert_close(
+        matrix.matrix[0, 1].real,
+        batch.log_measure.new_tensor(math.exp(-700) / 2),
+        atol=0,
+        rtol=1e-10,
+    )
+
+    class TunablePivot(LogRows):
+        amplitude_supports_row_scale = True
+
+        def __init__(self):
+            super().__init__(beta)
+            self.offset = nn.Parameter(self.values.new_zeros(()))
+
+        def forward(self, x):
+            return super().forward(x) + self.offset * (x[:, 0] == 3)
+
+        def amplitude(self, x, *, log_scale=0.0):
+            return (self(x) - log_scale).exp()
+
+    class WeakDiagonal(CrossAction):
+        def connections(self, rows, *, execution="auto"):
+            diagonal = (rows[:, 0] >= 3).to(self.dtype)
+            return Connections(diagonal, rows.new_zeros(len(rows) + 1), rows[:0], diagonal[:0])
+
+    # With equal frozen weights the tuple energies are 0 and 3. Only the weak
+    # tuple has a nonzero log determinant derivative, equal to one.
+    trainable = StateCollection([LogRows(alpha), TunablePivot(), LogRows(gamma)])
+    fixed = TupleBatch(configs, batch.log_measure.new_tensor([0.0, -1600.0]))
+    for mode in ("born", "guided"):
+        state = MultiState(
+            space, model=trainable, sampling=NESMetropolis(mode=mode), n_samples=2, device=device
+        )
+        state.set_fixed_batch(fixed)
+        result = NES().evaluate(WeakDiagonal(space), state, need_tangent=True)
+        assert result.tangent is not None and result.target is not None
+        design = result.tangent.design_matrix()
+        expected = result.force.new_tensor([1.5])
+        torch.testing.assert_close(result.loss, expected[0], atol=1e-12, rtol=0)
+        torch.testing.assert_close(result.force, expected, atol=1e-12, rtol=0)
+        torch.testing.assert_close(design.T @ result.target, expected, atol=1e-12, rtol=0)
+        torch.testing.assert_close(design.square().sum(), expected.new_tensor(0.25))
+        direction = torch.ones_like(expected)
+        torch.testing.assert_close(result.tangent.jvp(direction), design @ direction)
+        torch.testing.assert_close(result.tangent.adjoint(result.target), expected)
+
+    class PhaseRows(LogRows):
+        def forward(self, x):
+            return torch.complex(super().forward(x), x[:, 0].to(torch.float64) * 0.17)
+
+    # A second, much smaller entry requires a lower bound on the new log scale.
+    family = StateCollection(
+        [
+            PhaseRows(alpha),
+            PhaseRows(beta),
+            PhaseRows([-math.inf, -math.inf, 0.0, -1600.0, -math.inf, 0.0, -1600.0, -math.inf]),
+        ]
+    )
+    scales = batch.log_measure.new_zeros(3)
+    with torch.no_grad():
+        phi, _ = _multistate._eval_tuple_phi(family, configs, scales, 16)
+        from nqs_torch._wavefunction import recover_nes_pivots
+
+        recovered = recover_nes_pivots(family, configs, phi, scales, 16)
+        assert recovered is not None
+        indices, balanced, rows, columns = recovered
+        sign, logarithm = torch.linalg.slogdet(balanced)
+    torch.testing.assert_close(indices, indices.new_tensor([1]))
+    torch.testing.assert_close(
+        logarithm + rows.sum(1) + columns.sum(1), scales.new_tensor([-800.0])
+    )
+    phase = scales.new_tensor([0.17 * (3 + 4 + 5)])
+    torch.testing.assert_close(
+        sign, -torch.polar(torch.ones_like(phase), phase), atol=1e-12, rtol=0
+    )
+
+
 def test_sampling_measures():
     H = _make_hubbard_3orb()
     space = H.space
@@ -1007,10 +1712,61 @@ def test_sampling_measures():
             generator=torch.Generator().manual_seed(356),
             state=nodal_st,
         )
-        torch.testing.assert_close(batch.log_measure, torch.full_like(batch.log_measure, 3200.0))
+        rows = batch.configurations[..., 0]
+        assert bool((rows[:, 0] != rows[:, 1]).all())
+        uses_weak_row = rows.eq(0).any(dim=1)
+        if not math.isfinite(initial):
+            assert not bool(uses_weak_row.any())
+        expected = torch.full_like(batch.log_measure, 3200.0)
+        expected[uses_weak_row] = 1600.0
+        torch.testing.assert_close(batch.log_measure, expected)
         assert born.diagnostics["col_scales"] == [800.0, 800.0]
         assert born.diagnostics["guide_anchor_mode"] == "born_unweighted"
         assert born.diagnostics["det_anchor"] is None
+
+    def swap_high_row(_space, rows, generator):
+        del generator
+        return rows.new_tensor([2, 1, 0])[rows], None
+
+    class _ScalarOnlyHeadFamily(nn.Module):
+        def __init__(self, family):
+            super().__init__()
+            self.family = family
+
+        def forward(self, x):
+            return self.family(x)
+
+        def amplitude(self, x, *, log_scale=0.0):
+            assert torch.as_tensor(log_scale).ndim == 0
+            return self.family.amplitude(x, log_scale=log_scale)
+
+    carry = TupleSamplerState(configurations=torch.tensor([[[0], [1]]], dtype=torch.int64))
+    extreme_family = StateCollection(
+        [
+            _ExtremeLogState([0.0, -math.inf, 800.0], [0.0, 0.0, 0.7]),
+            _ExtremeLogState([-math.inf, 0.0, -math.inf], [0.0, 0.0, 0.0]),
+        ]
+    )
+    shared_extreme = SharedBackboneStates(
+        _ScalarOnlyHeadFamily(extreme_family), n_states=2, space=born_space
+    )
+    for family in (extreme_family, shared_extreme):
+        for mode in ("born", "guided"):
+            sampler = NESMetropolis(
+                mode=mode, rule=swap_high_row, guide_jump_prob=0.0, n_chains=1, n_discard=0
+            )
+            batch, _ = sampler.sample_tuples(
+                born_space,
+                family,
+                n_tuples=2,
+                generator=torch.Generator().manual_seed(358),
+                state=carry,
+            )
+            # The first symmetric swap has log acceptance ratio 1600. The
+            # reverse swap on the second sweep has log acceptance ratio -1600.
+            torch.testing.assert_close(batch.configurations[:, 0, 0], torch.full((2,), 2))
+            torch.testing.assert_close(batch.log_measure, torch.full_like(batch.log_measure, 1600))
+            assert sampler.diagnostics["rebalanced_proposals"] == 1
 
     # Bounded probe failure raises explicit anchor_not_found NumericalValueError
     fam_zero = StateCollection(
@@ -1194,11 +1950,43 @@ def test_three_ansatz_excited_workflows():
 # ---------------------------------------------------------------------------
 # U5: SpinAdaptedNNBF n_orbital_sets=D, S^2 diagnostics, Fourier vs CP, spin purity
 # ---------------------------------------------------------------------------
-def test_spin_and_orbital_sets():
+def test_spin_and_orbital_sets(monkeypatch):
+    from nqs_torch.models._ops._spin_slater import grouped_spin_capacity, grouped_spin_row_tile
+
+    # All three sets fit at 48 rows. Two sets fit at 49 under the same cap.
+    matrix_bytes = 64 * 4**2 + 128
+    gathered_row = 8 * 3 * 4**2
+    budget = 48 * (3 * 5 * matrix_bytes + gathered_row)
+    assert grouped_spin_row_tile(137, 49, 5, 3, 4, budget) == 48
+    assert grouped_spin_row_tile(47, 49, 5, 3, 4, budget) == 49
+    assert grouped_spin_row_tile(3, 1, 5, 3, 4, 10 * matrix_bytes + gathered_row) == 1
+    assert grouped_spin_capacity(4, budget, 48 * gathered_row) >= 48 * 3 * 5
+    assert grouped_spin_capacity(4, budget, 49 * gathered_row) < 49 * 3 * 5
+    many_sets_budget = 256 << 20
+    rows = grouped_spin_row_tile(21672, 5461, 1, 18, 16, many_sets_budget)
+    gathered_many = 8 * rows * 18 * 16**2
+    matrix_batch = grouped_spin_capacity(16, many_sets_budget, gathered_many)
+    assert gathered_many + matrix_batch * (64 * 16**2 + 128) <= many_sets_budget
+    assert matrix_batch >= rows
+
     H = _make_hubbard_3orb()
     space = H.space
     x_all = space.index.unrank(torch.arange(space.index.dimension))
     s2_ref = _independent_spin_square(x_all, 3)
+
+    tight = SpinAdaptedNNBF(
+        space,
+        two_s=0,
+        n_orbital_sets=18,
+        decomposition="real_interpolation",
+        determinant_chunk_size=1,
+        memory_budget_bytes=800,
+    )
+    with monkeypatch.context() as patch, torch.no_grad():
+        patch.setattr("nqs_torch.models._ops._spin_slater.nvidia_arch", lambda device: (7, 0))
+        actual = tight.amplitude(x_all)
+        tight.execution = "torch"
+        torch.testing.assert_close(actual, tight.amplitude(x_all), atol=1e-13, rtol=1e-13)
 
     class InvalidBackbone(nn.Module):
         def forward(self, x):
@@ -1445,6 +2233,15 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         slices = [(0, 4), (4, 6), (6, 6)]  # rank 2 is EMPTY!
         lo, hi = slices[rank]
         local_tb = TupleBatch(global_tuples[lo:hi], global_lm[lo:hi])
+        complex_weights = global_lm[lo:hi].to(torch.complex128) if rank == 2 else None
+        for malformed in (
+            replace(local_tb, weights=complex_weights),
+            MeasureBatch(
+                local_tb.configurations[:, 0], local_tb.log_measure, counts=complex_weights
+            ),
+        ):
+            with pytest.raises(ValueError, match="finite nonnegative weights"):
+                malformed.normalized_weights(parallel)
 
         st_dist = MultiState(
             space,
@@ -1455,6 +2252,37 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         )
         st_dist.set_fixed_batch(local_tb)
         ev_d = NES().evaluate(H, st_dist, need_tangent=True)
+        assert ev_d.target is not None
+        for local_tangent, local_target, error in (
+            (ev_d.tangent, None if rank == 2 else ev_d.target, "MinSR requires"),
+            (None if rank == 2 else ev_d.tangent, ev_d.target, "requires tangent"),
+            (ev_d.tangent, ev_d.force.new_ones(1) if rank == 2 else ev_d.target, "size mismatch"),
+            (ev_d.tangent, ev_d.target[:, None] if rank == 2 else ev_d.target, "vector"),
+        ):
+            with pytest.raises((RuntimeError, ValueError), match=f"{error}|failed on another rank"):
+                solve_natural_gradient(
+                    MinSR(diag_shift=1e-2),
+                    force=ev_d.force,
+                    tangent=local_tangent,
+                    target=local_target,
+                    parallel=parallel,
+                )
+        with pytest.raises(MemoryError, match="MinSR design matrix|exceeded memory"):
+            solve_natural_gradient(
+                MinSR(diag_shift=1e-2, memory_budget_bytes="auto"),
+                force=ev_d.force,
+                tangent=ev_d.tangent,
+                target=ev_d.target,
+                parallel=parallel,
+                memory_budget_bytes=1 if rank == 1 else 1 << 26,
+            )
+        tiny_design = torch.ones((int(rank < 2), 1), dtype=torch.float64)
+        with pytest.raises(MemoryError, match="limit 64"):
+            MinSR(memory_budget_bytes=64 if rank == 1 else 1 << 20).solve_target(
+                QGT.from_design(tiny_design, parallel=parallel, complex_rows=False),
+                tiny_design[:, 0],
+                euclidean=True,
+            )
         sol_d = solve_natural_gradient(
             MinSR(
                 diag_shift=1e-2, gram_storage="sharded", solver="cg", tolerance=1e-11, max_steps=200
@@ -1464,6 +2292,18 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             target=ev_d.target,
             parallel=parallel,
         )
+        if rank == 2:
+            with torch.no_grad():
+                next(fam.parameters()).add_(0)
+        for solver in (MinSR(diag_shift=1e-2), MatrixFreeSR(diag_shift=1e-2)):
+            with pytest.raises(RuntimeError, match="stale tangent|failed on another rank"):
+                solve_natural_gradient(
+                    solver,
+                    force=ev_d.force,
+                    tangent=ev_d.tangent,
+                    target=ev_d.target,
+                    parallel=parallel,
+                )
 
         # Distributed FullSum subspace estimation across ranks (including uneven partition)
         est_d = estimate_subspace(H, states=fam, sampling=ExactSum(), parallel=parallel)
@@ -1821,6 +2661,32 @@ def _dist_worker(rank, world_size, store_path, out_queue):
         from nqs_torch._precision.failure import coordination_scope as _coord_scope
 
         space2_d = Space([[Q(groups=())] * 2])
+        weak_x = torch.tensor([[0], [1], [0], [1]], dtype=torch.int64)
+        weak_measure = torch.tensor([0, 0, 0, -2 * math.log(1e-9)], dtype=torch.float64)
+        weak_chains = torch.tensor([0, 0, 1, 1], dtype=torch.int64)
+        weak_times = torch.tensor([0, 1, 0, 1], dtype=torch.int64)
+        weak_slice = (slice(0, 1), slice(1, 4), slice(4, 4))[rank]
+        weak_estimate = estimate_subspace(
+            _DenseOp(space2_d, np.diag([1.0, 3.0])),
+            states=StateCollection(
+                [_TableState(space2_d, col) for col in np.eye(2, dtype=np.float64)]
+            ),
+            sampling=MeasureBatch(
+                weak_x[weak_slice],
+                weak_measure[weak_slice],
+                chain_ids=weak_chains[weak_slice],
+                time_ids=weak_times[weak_slice],
+            ),
+            n_jackknife_blocks=2,
+            require_full_rank=True,
+            parallel=parallel,
+        )
+        assert weak_estimate.sampling_diagnostics["min_replica_rank"] == 2
+        assert weak_estimate.sampling_diagnostics["statistical_status"] == "valid"
+        torch.testing.assert_close(weak_estimate.energies, weak_measure.new_tensor([1.0, 3.0]))
+        torch.testing.assert_close(
+            weak_estimate.energy_errors, weak_measure.new_zeros(2), atol=1e-13, rtol=0
+        )
         fam_ce_d = StateCollection(
             [
                 _TableState(space2_d, np.array([1.0, 0.0])),
@@ -1996,6 +2862,10 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             parallel=parallel,
         )
         review_u68 = {
+            "direct_nes_action": caught(
+                lambda: NES().evaluate(LocalActionFault(H), st_dist, need_tangent=True),
+                RuntimeError,
+            ),
             "zero_born_mass": torch.allclose(
                 measured_d.eigenvalues, torch.tensor([-2.0, 3.0], dtype=torch.complex128)
             ),
@@ -2097,6 +2967,12 @@ def _dist_worker(rank, world_size, store_path, out_queue):
                     "posinf_peak_caught": posinf_peak_caught,
                     "jk_status_dist": est_jk_dist.sampling_diagnostics["statistical_status"],
                     "jk_status_ref": est_jk_ref.sampling_diagnostics["statistical_status"],
+                    "jk_chain_ess_dist": est_jk_dist.sampling_diagnostics[
+                        "state_chain_importance_ess"
+                    ],
+                    "jk_chain_ess_ref": est_jk_ref.sampling_diagnostics[
+                        "state_chain_importance_ess"
+                    ],
                     "jk_e_diff": float(
                         (est_jk_dist.energies - est_jk_ref.energies).abs().max().item()
                     ),
@@ -2214,6 +3090,7 @@ def test_distributed_multistate(tmp_path: Path):
                 f"[U6/C1] rank {r} {route_tag} post-recovery loss mismatch"
             )
     assert res["jk_status_dist"] == "valid" and res["jk_status_ref"] == "valid"
+    np.testing.assert_allclose(res["jk_chain_ess_dist"], res["jk_chain_ess_ref"], atol=1e-12)
     assert res["jk_e_diff"] < 1e-12 and res["jk_se_diff"] < 1e-12 and res["jk_gap_diff"] < 1e-12, (
         f"[U6/R3] distributed jackknife mismatch: {res['jk_se_diff']}, {res['jk_gap_diff']}"
     )
@@ -2226,6 +3103,65 @@ def test_frozen_states_and_restart(tmp_path: Path):
     H = _make_hubbard_3orb()
     space = H.space
     x_probe = space.index.unrank(torch.arange(space.index.dimension))
+
+    def capped_driver():
+        torch.manual_seed(8071)
+        family = StateCollection([NNBF(space, hidden_sizes=(6,), dtype=torch.float64)])
+        opt = BoundedSGD(family.parameters(), lr=0.1, max_displacement=1e-3)
+        return (
+            ExcitedVMC(
+                H,
+                state=MultiState(space, model=family, sampling=ExactSum()),
+                objective=NES(),
+                preconditioner=MinSR(diag_shift=0.01),
+                optimizer=opt,
+            ),
+            opt,
+        )
+
+    capped, bounded = capped_driver()
+    capa = [p.detach().clone() for p in capped.state.model.parameters()]
+    capped.step(diagnostics=False)
+    delta = torch.cat(
+        [
+            (p.detach() - before).flatten()
+            for p, before in zip(capped.state.model.parameters(), capa, strict=True)
+        ]
+    )
+    torch.testing.assert_close(delta.norm(), delta.new_tensor(1e-3), atol=1e-14, rtol=0)
+    assert bounded.last_displacement is not None
+    assert bounded.last_displacement["clipped_steps"] == 1
+    path = tmp_path / "capped_sgd.chk"
+    save_checkpoint(capped, path, fingerprint="bounded_sgd")
+    resumed, resumed_optimizer = capped_driver()
+    load_checkpoint(resumed, path, fingerprint="bounded_sgd")
+    assert resumed_optimizer.last_displacement == bounded.last_displacement
+    capped.step(diagnostics=False)
+    resumed.step(diagnostics=False)
+    for actual, expected in zip(
+        resumed.state.model.parameters(), capped.state.model.parameters(), strict=True
+    ):
+        assert torch.equal(actual, expected)
+    assert resumed_optimizer.last_displacement == bounded.last_displacement
+
+    failed_displacements = []
+
+    def fail_after_bounded_step(*_args):
+        failed_displacements.append(resumed_optimizer.last_displacement)
+        raise RuntimeError("injected failure after the bounded SGD update")
+
+    handle = resumed_optimizer.register_step_post_hook(fail_after_bounded_step)
+    with pytest.raises(RuntimeError, match="after the bounded SGD update"):
+        resumed.step(diagnostics=False)
+    handle.remove()
+    assert resumed.iteration == capped.iteration
+    assert len(failed_displacements) == 1
+    assert failed_displacements[0] != bounded.last_displacement
+    assert resumed_optimizer.last_displacement == bounded.last_displacement
+    for actual, expected in zip(
+        resumed.state.model.parameters(), capped.state.model.parameters(), strict=True
+    ):
+        assert torch.equal(actual, expected)
 
     # Subcase U7.1: Shared-trunk freezing produces disjoint storage & invariant probe values
     shared_net = _SharedMultiHead(space, n_states=2, seed=71)
@@ -2806,6 +3742,58 @@ def test_ritz_transitions_and_degeneracy():
     with pytest.raises(ValueError, match="negative eigenvalue"):
         solve_generalized_ritz(S_neg, torch.eye(2, dtype=torch.float64))
 
+    # A diagonal reweighting leaves the physical span and complex pencil unchanged.
+    devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+    for device in devices:
+        bare = torch.tensor([[2, 1j], [-1j, 3]], dtype=torch.complex128, device=device)
+        scales = torch.tensor([1.0, 1e-80], dtype=torch.float64, device=device)
+        overlap = torch.diag(scales.square()).to(torch.complex128)
+        pencil = bare * scales[:, None] * scales[None, :]
+        scaled = solve_generalized_ritz(overlap, pencil.conj(), require_full_rank=True)
+        golden = bare.real.new_tensor([(5 - np.sqrt(5)) / 2, (5 + np.sqrt(5)) / 2])
+        torch.testing.assert_close(scaled.energies, golden, atol=1e-12, rtol=0)
+        C = scaled.eigenvectors
+        torch.testing.assert_close(C.mH @ overlap @ C, torch.eye(2, dtype=C.dtype, device=device))
+        torch.testing.assert_close(scaled.gram_eigenvalues, scales.square().flip((0,)))
+
+        unit = float.fromhex("0x0.0000000000001p-1022")
+        subnormal = torch.tensor(
+            [[unit, unit], [unit, 2 * unit]], dtype=torch.float64, device=device
+        )
+        resolved = solve_generalized_ritz(subnormal, 2 * subnormal, require_full_rank=True)
+        torch.testing.assert_close(resolved.energies, subnormal.new_tensor([2, 2]))
+        with pytest.raises(ValueError, match="negative eigenvalue"):
+            indefinite = subnormal.new_tensor([[0, 1], [1, 1]])
+            solve_generalized_ritz(indefinite, indefinite)
+        subnormal_skew = subnormal.new_full((3, 3), unit).triu(1)
+        with pytest.raises(ValueError, match="Hamiltonian matrix anti-Hermitian"):
+            identity = torch.eye(3, dtype=subnormal.dtype, device=device)
+            solve_generalized_ritz(identity, subnormal_skew, hermitian_tol=unit)
+        large = subnormal.new_tensor([[1e308]])
+        root = solve_generalized_ritz(torch.ones_like(large), large, compute_nes_direct=False)
+        torch.testing.assert_close(root.energies, large.flatten())
+
+        for dtype, off_diagonal in ((torch.float64, 2), (torch.complex128, 2j)):
+            eye = 1e200 * torch.eye(2, dtype=dtype, device=device)
+            asymmetric = 1e200 * torch.tensor(
+                [[1, off_diagonal], [0, 3]], dtype=dtype, device=device
+            )
+            with pytest.raises(ValueError, match="Hamiltonian matrix anti-Hermitian"):
+                solve_generalized_ritz(eye, asymmetric, hermitian_tol=1e-5)
+            with pytest.raises(ValueError, match="overlap matrix anti-Hermitian"):
+                solve_generalized_ritz(asymmetric, eye, hermitian_tol=1e-5)
+            ritz = solve_generalized_ritz(eye, asymmetric, hermitian_tol=0.4)
+            assert ritz.anti_hermitian_H_norm == pytest.approx(np.sqrt(2) * 1e200)
+
+            tiny_defect = torch.tensor(
+                [[1e150, 0.5e-20 * off_diagonal], [0, 1e150]], dtype=dtype, device=device
+            )
+            for tolerance in (0, 1e-200):
+                with pytest.raises(ValueError, match="Hamiltonian matrix anti-Hermitian"):
+                    solve_generalized_ritz(eye, tiny_defect, hermitian_tol=tolerance)
+            ritz = solve_generalized_ritz(eye, tiny_defect, hermitian_tol=1e-100)
+            assert ritz.anti_hermitian_H_norm == pytest.approx(1e-20 / np.sqrt(2), abs=0)
+
     # Subcase U8.2: Non-Hermitian NES direct matrix preserves complex eigenvalues (no silent .real)
     S_nh = torch.eye(2, dtype=torch.complex128)
     H_nh = torch.tensor([[1.0, 1.0], [-1.0, 1.0]], dtype=torch.complex128)
@@ -2898,6 +3886,22 @@ def test_ritz_transitions_and_degeneracy():
     assert jk_drop.requested_rank == 2 and jk_drop.full_rank == 2 and jk_drop.min_replica_rank == 1
     assert jk_drop.invalid_blocks == 2 and "replica_rank_drop" in jk_drop.invalid_reasons
 
+    # Remove a dominant chain without rounding away a genuinely present weak direction.
+    weak_f = torch.tensor([[1, 0], [0, 1], [1, 0], [0, 1e-9]], dtype=torch.float64)
+    weak_h = weak_f * weak_f.new_tensor([1, 3])
+    jk_weak = _jackknife_ritz(
+        weak_f.new_full((4,), 0.25),
+        weak_f,
+        weak_h,
+        torch.tensor([0, 0, 1, 1]),
+        rank_tol=1e-10,
+        n_blocks=2,
+        requested_rank=2,
+        target_rank=2,
+    )
+    assert jk_weak.status == "valid" and jk_weak.min_replica_rank == 2
+    torch.testing.assert_close(jk_weak.energy_errors, weak_f.new_zeros(2), atol=1e-13, rtol=0)
+
     # Same 2-state counterexample through real estimate_subspace()!
     space2 = Space([[Q(groups=())] * 2])
     H2_op = _DenseOp(space2, H2_np)
@@ -2917,6 +3921,8 @@ def test_ritz_transitions_and_degeneracy():
     assert est_2drop.energy_errors is None and est_2drop.gap_errors is None
     assert est_2drop.sampling_diagnostics["statistical_status"] == "rank_unstable"
     assert est_2drop.sampling_diagnostics["min_replica_rank"] == 1
+    assert est_2drop.sampling_diagnostics["state_importance_ess"] == [2.0, 2.0]
+    assert est_2drop.sampling_diagnostics["state_chain_importance_ess"] == [1.0, 1.0]
 
     # Unequal chain lengths, coalesced batch, and single-chain missing time_ids -> unavailable/invalid SE
     mb_uneq = MeasureBatch(
@@ -2927,6 +3933,7 @@ def test_ritz_transitions_and_degeneracy():
     est_uneq = estimate_subspace(H, states=[m_short], sampling=mb_uneq)
     assert est_uneq.energy_errors is None
     assert est_uneq.sampling_diagnostics["statistical_status"] == "invalid_blocks"
+    assert est_uneq.sampling_diagnostics["state_chain_importance_ess"] is None
 
     mb_coal = MeasureBatch(
         x_all_h[:4],
@@ -3005,7 +4012,7 @@ def test_ritz_transitions_and_degeneracy():
 # ---------------------------------------------------------------------------
 # U9: MemoryPolicy pre-planning, early OOM guard, fallback capabilities, cache invalidation
 # ---------------------------------------------------------------------------
-def test_memory_and_execution_paths():
+def test_memory_and_execution_paths(monkeypatch):
     H = _make_hubbard_3orb()
     space = H.space
 
@@ -3166,6 +4173,40 @@ def test_memory_and_execution_paths():
     assert plan_sa is not None and ev_sa.tangent is not None
     assert plan_sa["is_complex_design"] is False and plan_sa["design_rows_local"] == 8
     assert ev_sa.tangent.design_rows_local == 8 and ev_sa.tangent.design_matrix().shape[0] == 8
+
+    # Ada's exact Born inference limit may grow while all center rows fit the original tile.
+    with monkeypatch.context() as context:
+        context.setattr("nqs_torch.vqs._multistate.nvidia_arch", lambda _: (8, 9))
+        born = NESMetropolis(mode="born", n_chains=4, n_discard=0)
+        base: dict[str, Any] = dict(model=fam_sa_real, sampling=born, n_samples=8)
+        roomy = MemoryPolicy(budget_bytes=256 << 20)
+        wide_state = MultiState(space, **base, memory=roomy)
+        wide = wide_state.plan_memory(H)
+        explicit = MultiState(space, **base, memory=roomy, chunk_size=1024).plan_memory(H)
+        untuned = MultiState(space, **base, memory=replace(roomy, tune=False)).plan_memory(H)
+        small = MultiState(space, **base, memory=replace(roomy, budget_bytes=1 << 20)).plan_memory(
+            H
+        )
+        assert (
+            wide is not None and explicit is not None and untuned is not None and small is not None
+        )
+        assert wide["chunk_size"] == 1024 and wide["neighbor_chunk_size"] == 8192
+        assert wide_state._neighbor_chunk_size == 8192
+        wide_state.chunk_size = 512
+        assert wide_state._neighbor_chunk_size is None
+        assert 0 < small["neighbor_chunk_size"] < 8192
+        assert explicit["chunk_size"] == untuned["chunk_size"] == 1024
+        assert explicit["neighbor_chunk_size"] == untuned["neighbor_chunk_size"] == 1024
+        assert wide["physical_eval_rows_local"] == explicit["physical_eval_rows_local"] == 16
+        assert wide["design_rows_local"] == explicit["design_rows_local"] == 8
+        large_fixed = MultiState(space, **base, memory=roomy)
+        pair = space.index.unrank(torch.arange(2))
+        large_fixed.set_fixed_batch(
+            TupleBatch(pair.expand(513, -1, -1).clone(), torch.zeros(513, dtype=torch.float64))
+        )
+        fixed_plan = large_fixed.plan_memory(H)
+        assert fixed_plan is not None and fixed_plan["physical_eval_rows_local"] == 1026
+        assert fixed_plan["neighbor_chunk_size"] == 1024
 
     # Budget that fits final X (R*P*8) but NOT construction peak must reject BEFORE allocating X
     ev_v2 = OverlapPenalty().evaluate(H, st_v, need_tangent=True)

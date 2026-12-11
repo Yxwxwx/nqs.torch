@@ -4,7 +4,9 @@ import math
 
 import torch
 
+from ._precision.failure import NumericalValueError
 from ._precision.runtime import forward
+from .linalg import repeated_rows
 
 
 def _require(condition, message):
@@ -91,6 +93,176 @@ def amplitude_from_logs(logs, log_scale):
         # Exponentiate at the requested scale, preserving phase even when it is small.
         return torch.complex(shifted, phase).exp()
     return shifted.exp()
+
+
+def _rebalance_amplitude_rows(logs, col_scales):
+    """Evaluate extreme rows in a frozen FP64 gauge with room for their finite entries."""
+    relative = logs.real.to(torch.float64) - col_scales
+    peak = relative.amax(dim=1)
+    weakest = relative.masked_fill(relative.isneginf(), torch.inf).amin(dim=1)
+    offsets = torch.minimum(peak, weakest + 700.0).maximum(peak - 700.0)
+    offsets = offsets.masked_fill(offsets.isneginf(), 0)
+    shifted = (
+        torch.complex(relative, logs.imag.to(torch.float64)) if logs.is_complex() else relative
+    )
+    phi = amplitude_from_logs(shifted, offsets[:, None])
+    if not bool(
+        offsets.isfinite().all()
+        & phi.isfinite().all()
+        & (~(relative.isfinite() & (phi == 0))).all()
+    ):
+        raise NumericalValueError("NES amplitude row cannot be represented after scaling")
+    return phi, offsets
+
+
+def recover_amplitude_rows(family, states, phi, col_scales, chunk_size):
+    """Recover rows or columns lost at the common gauge, preserving structural nodes."""
+    if len(states) == 0:
+        return phi, None
+    k = phi.shape[-1]
+    zero = phi.eq(0)
+    lost_columns = zero.reshape(-1, k, k).all(dim=1).any(dim=1)
+    nonfinite = ~phi.isfinite().all(dim=1)
+    candidates = zero.all(dim=1) | lost_columns.repeat_interleave(k) | nonfinite
+    if not bool(candidates.any()):
+        return phi, None
+    indices = candidates.nonzero().flatten()
+    logs = torch.cat([family(chunk) for chunk in states[indices].split(chunk_size)])
+    missing = (zero[indices] & logs.real.isfinite()).any(dim=1) | nonfinite[indices]
+    if not bool(missing.any()):
+        return phi, None
+    indices = indices[missing]
+    recovered, offsets = _rebalance_amplitude_rows(logs[missing], col_scales)
+    phi[indices] = (recovered if phi.is_complex() else recovered.real).to(phi.dtype)
+    if not bool(offsets.ne(0).any()):
+        return phi, None
+    row_scales = phi.real.new_zeros(len(states))
+    row_scales[indices] = offsets
+    return phi, row_scales
+
+
+def recover_nes_pivots(family, configurations, phi, col_scales, chunk_size, singular=None):
+    """Restore hidden finite pivots in apparently singular tuple matrices."""
+    if not len(phi) or phi.shape[-1] == 1:
+        return None
+    zeros = phi.eq(0)
+    candidates = zeros.flatten(1).any(dim=1)
+    if singular is not None:
+        candidates &= singular
+    indices = candidates.nonzero().flatten()
+    if not len(indices):
+        return None
+    indices = indices[~repeated_rows(configurations[indices])]
+    if singular is None and len(indices):
+        indices = indices[torch.linalg.slogdet(phi[indices]).logabsdet.isneginf()]
+    if not len(indices):
+        return None
+
+    states = configurations[indices].flatten(0, 1)
+    logs = torch.cat([family(chunk) for chunk in states.split(chunk_size)])
+    logs = logs.reshape(-1, phi.shape[-1], phi.shape[-1])
+    missing = (zeros[indices] & logs.real.isfinite()).flatten(1).any(dim=1)
+    if not bool(missing.any()):
+        return None
+    indices, logs = indices[missing], logs[missing]
+    relative = logs.real.to(torch.float64) - col_scales
+    if bool((relative.isnan() | relative.isposinf()).any()):
+        raise NumericalValueError("nonfinite log amplitudes during NES pivot recovery")
+
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+
+    k = phi.shape[-1]
+    row_offsets, column_offsets, matched = [], [], []
+    for i, matrix in enumerate(relative.detach().cpu().numpy()):
+        try:
+            row_index, permutation = linear_sum_assignment(matrix, maximize=True)
+        except ValueError:
+            # A sparse finite support can have no full permutation.
+            continue
+        pivot = matrix[row_index, permutation]
+        differences = matrix - pivot[:, None]
+        finite = np.isfinite(matrix)
+        if not np.isfinite(differences[finite]).all():
+            raise NumericalValueError("NES pivot differences exceed the FP64 log range")
+        reverse = np.where(finite, -700.0 - differences, -np.inf)
+        column = np.zeros(k, dtype=matrix.dtype)
+        # Forward constraints cap nonmatched entries. Reverse constraints retain their magnitude.
+        for _ in range(k - 1):
+            forward_bound = (column[permutation, None] + differences).max(axis=0)
+            reverse_bound = (column[None, :] + reverse).max(axis=1)
+            column = np.maximum(column, forward_bound)
+            column[permutation] = np.maximum(column[permutation], reverse_bound)
+        residual = (differences + column[permutation, None] - column[None, :])[finite]
+        if (
+            not np.isfinite(residual).all()
+            or residual.min() < -700.000000001
+            or residual.max() > 1e-9
+        ):
+            raise NumericalValueError("NES pivot scales cannot retain every finite entry in FP64")
+        row_offsets.append(pivot - column[permutation])
+        column_offsets.append(column)
+        matched.append(i)
+    if not matched:
+        return None
+    row = torch.as_tensor(np.stack(row_offsets), device=phi.device)
+    column = torch.as_tensor(np.stack(column_offsets), device=phi.device)
+    logs = logs[matched].to(torch.complex128 if logs.is_complex() else torch.float64)
+    values = amplitude_from_logs(logs, col_scales + row[:, :, None] + column[:, None, :])
+    if not phi.is_complex():
+        values = values.real
+    if bool(~values.isfinite().all() | (logs.real.isfinite() & values.eq(0)).any()):
+        raise NumericalValueError("NES pivots cannot share an FP64 gauge with all finite entries")
+    return indices[matched], values.to(phi.dtype), row, column
+
+
+def _nes_axis_gauges(phi, action, dim):
+    sizes = phi.abs()
+    peaks = sizes.amax(dim=dim)
+    gauges = torch.where(peaks > 0, peaks.log(), 0)
+    floor = sizes.masked_fill(sizes.eq(0), torch.inf).amin(dim=dim)
+    if action is not None:
+        action_sizes = action.abs()
+        gauges = torch.maximum(gauges, action_sizes.amax(dim=dim).log() - 700.0)
+        floor = torch.minimum(
+            floor, action_sizes.masked_fill(action_sizes.eq(0), torch.inf).amin(dim=dim)
+        )
+    # Leave room for finite subnormal entries already present in the current gauge.
+    return torch.minimum(gauges, (floor.log() + 740.0).clamp_min(0))
+
+
+def equilibrate_nes_tuples(phi, recovered, action=None):
+    """Balance columns and restore row pivot scale only in recovered tuples."""
+    col_gauges = _nes_axis_gauges(phi, action, -2).masked_fill(~recovered[:, None], 0)
+    col_phi = scale_amplitude(phi, -col_gauges[:, None, :])
+    col_action = None if action is None else scale_amplitude(action, -col_gauges[:, None, :])
+    # Column equilibration can leave weak pivot rows even though each column peaks near one.
+    row_gauges = _nes_axis_gauges(col_phi, col_action, -1).masked_fill(~recovered[:, None], 0)
+    shift = -row_gauges[:, :, None] - col_gauges[:, None, :]
+    scaled_phi = scale_amplitude(phi, shift)
+    lost = (phi.ne(0) & scaled_phi.eq(0)).any() | ~scaled_phi.isfinite().all()
+    if bool(lost):
+        raise NumericalValueError("NES tuple cannot retain finite entries after equilibration")
+    return scaled_phi, row_gauges, col_gauges
+
+
+def fill_nes_amplitudes(family, rows, phi, gauges, recovered, chunk_size):
+    """Restore entries lost before a recovered tuple had its final gauge."""
+    selected = recovered[:, None].expand_as(phi[..., 0])
+    configs = rows[selected.flatten()]
+    if len(configs) == 0:
+        return phi
+    scales = gauges[selected]
+    logs = torch.cat([family(batch) for batch in configs.split(chunk_size)])
+    logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
+    values = amplitude_from_logs(logs, scales)
+    if not phi.is_complex():
+        values = values.real
+    values = values.to(phi.dtype)
+    if bool(~values.isfinite().all() | (logs.real.isfinite() & values.eq(0)).any()):
+        raise NumericalValueError("NES tuple amplitudes cannot share an FP64 gauge")
+    phi[selected] = values
+    return phi
 
 
 def scaled_wavefunction(model, states, log_scale):

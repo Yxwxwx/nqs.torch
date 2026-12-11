@@ -2,15 +2,25 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from math import frexp, ldexp
 from operator import index
 from typing import Literal
 
 import torch
 
-from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
+from nqs_torch._precision.failure import (
+    NumericalValueError,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
 from nqs_torch._wavefunction import model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.local_energy._action import apply_operator, born_local_matrix
+from nqs_torch.local_energy._action import (
+    born_local_matrix,
+    nes_operator_rows,
+    weight_nes_matrix,
+)
 from nqs_torch.sampler import TupleBatch
 
 from ._cross_state import _column_log_scales, _eval_family_amplitudes_frozen, _wrap_states
@@ -30,6 +40,55 @@ class NESMatrixEstimate:
     block_matrices: torch.Tensor
     log_scales: torch.Tensor
     acceptance_rates: tuple[float | None, ...]
+
+
+def _matrix_statistics(means, masses):
+    parts = torch.view_as_real(means)
+    peak = float(parts.abs().amax())
+    limits = torch.finfo(parts.dtype)
+    limit = limits.max**0.5
+    scale = None
+    # A large complex entry can overflow in GEEV or in a squared jackknife deviation.
+    if peak > limit:
+        scale = ldexp(1.0, frexp(peak / limit)[1])
+        scaled = parts / scale
+        if bool(((parts != 0) & (scaled.abs() < limits.tiny)).any()):
+            raise NumericalValueError("Born NES spectrum cannot retain the block matrix range")
+        means = torch.view_as_complex(scaled)
+
+    mean = (means * masses[:, None, None]).sum(0)
+    vals, vecs = torch.linalg.eig(mean)
+    peak = torch.view_as_real(mean).abs().amax().clamp_min(1.0)
+    scaled_mean = torch.view_as_complex(torch.view_as_real(mean) / peak)
+    scaled_vals = torch.view_as_complex(torch.view_as_real(vals) / peak)
+    floor = peak.reciprocal() if scale is None else peak.reciprocal() / scale
+    residual = (scaled_mean @ vecs - vecs * scaled_vals).norm()
+    residual = residual / scaled_mean.norm().clamp_min(floor)
+
+    vals = vals[vals.real.argsort()]
+    errors = None
+    if len(means) > 1:
+        omit = (mean - masses[:, None, None] * means) / (1 - masses[:, None, None])
+        leave_one = torch.linalg.eigvals(omit).real.sort(dim=-1).values
+        pseudo = (vals.real - (1 - masses[:, None]) * leave_one) / masses[:, None]
+        centered = pseudo - (masses[:, None] * pseudo).sum(0)
+        deviation = centered.abs().amax(0)
+        safe = deviation.masked_fill(deviation == 0, 1)
+        variance = (masses[:, None] * (centered / safe).square()).sum(0) / (len(means) - 1)
+        errors = variance.sqrt() * deviation
+
+    if scale is not None:
+        mean = torch.view_as_complex(torch.view_as_real(mean) * scale)
+        vals = torch.view_as_complex(torch.view_as_real(vals) * scale)
+        if errors is not None:
+            errors = errors * scale
+        if not bool(vals.isfinite().all()) or (
+            errors is not None and not bool(errors.isfinite().all())
+        ):
+            raise NumericalValueError(
+                "Born NES spectrum or block errors exceed the floating-point range"
+            )
+    return mean, vals, errors, float(torch.linalg.cond(vecs)), float(residual)
 
 
 @torch.no_grad()
@@ -81,12 +140,13 @@ def estimate_nes_matrix(
         for start in range(0, len(configs), tuple_chunk):
             sub = configs[start : start + tuple_chunk].reshape(-1, n_sites)
             phi = _eval_family_amplitudes_frozen(family, sub, scales[None, :], chunk_size)
-            action = apply_operator(
+            phi, action, _, col_offsets = nes_operator_rows(
                 H,
                 family,
                 sub,
-                log_scale=scales[None, :],
-                chunk_size=chunk_size,
+                phi,
+                scales,
+                chunk_size,
                 method=action_method,
                 threshold=action_threshold,
                 n_draws=action_draws,
@@ -94,7 +154,8 @@ def estimate_nes_matrix(
                 execution=execution,
             )
             matrix, _, _ = born_local_matrix(phi.reshape(-1, m, m), action.reshape(-1, m, m))
-            result.add_((matrix * weights[start : start + len(matrix), None, None]).sum(0))
+            weighted = weight_nes_matrix(matrix, weights[start : start + len(matrix)], col_offsets)
+            result.add_(weighted.sum(0))
         return result
 
     with scope:
@@ -155,25 +216,13 @@ def estimate_nes_matrix(
     means = scale_amplitude(torch.stack(block_means), shift[:, :, None] - shift[:, None, :])
     masses = torch.tensor(block_sizes, device=device, dtype=torch.float64)
     masses /= masses.sum()
-    mean = (means * masses[:, None, None]).sum(0)
-    vals, vecs = torch.linalg.eig(mean)
-    residual = (mean @ vecs - vecs * vals).norm() / mean.norm().clamp_min(1.0)
-    cond = torch.linalg.cond(vecs)
-    vals = vals[vals.real.argsort()]
-
-    errors = None
-    if len(means) > 1:
-        omit = (mean - masses[:, None, None] * means) / (1 - masses[:, None, None])
-        leave_one = torch.linalg.eigvals(omit).real.sort(dim=-1).values
-        pseudo = (vals.real - (1 - masses[:, None]) * leave_one) / masses[:, None]
-        centered = pseudo - (masses[:, None] * pseudo).sum(0)
-        errors = ((masses[:, None] * centered.square()).sum(0) / (len(means) - 1)).sqrt()
+    mean, vals, errors, cond, residual = _matrix_statistics(means, masses)
     return NESMatrixEstimate(
         mean,
         vals,
         errors,
-        float(cond),
-        float(residual),
+        cond,
+        residual,
         sum(block_sizes),
         tuple(block_sizes),
         means,

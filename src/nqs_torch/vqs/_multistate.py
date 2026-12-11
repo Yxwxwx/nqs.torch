@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
@@ -98,6 +99,13 @@ class MultiState:
     def n_states(self) -> int:
         return self.model.n_states
 
+    @property
+    def _neighbor_chunk_size(self) -> int | None:
+        plan = self._memory_plan
+        if plan is not None and plan["chunk_size"] == self.chunk_size:
+            return plan.get("neighbor_chunk_size")
+        return None
+
     def freeze(
         self,
         index: int = 0,
@@ -123,10 +131,9 @@ class MultiState:
     def warmup_chains(self, n_sweeps: int, *, target=None) -> dict[str, Any]:
         """Explicitly warm up persistent MCMC chains by ``n_sweeps`` discarded sweeps.
 
-        Unlike mutating ``sampling.n_discard`` (which only applies to cold chain
-        initialization when ``sampler_state is None``), this method advances live
-        persistent chains under the current frozen guided measure and logs discarded
-        sweeps and acceptance diagnostics.
+        ``sampling.n_discard`` controls cold initialization. Call this method to
+        advance existing walkers under the current sampling measure with the model
+        held fixed. It returns the sampler's warmup diagnostics.
         """
         n_sweeps = index(n_sweeps)
         if n_sweeps < 0:
@@ -297,7 +304,10 @@ class MultiState:
             design_unit_rows = local_rows
             design_cols_per_unit = k if is_nes_obj else 1
         elif isinstance(self.sampling, NESMetropolis):
-            _, local_tuples = self.parallel.partition(effective_n_samples)
+            if self._fixed_tuple_batch is None:
+                _, local_tuples = self.parallel.partition(effective_n_samples)
+            else:
+                local_tuples = len(self._fixed_tuple_batch.configurations)
             physical_eval_rows_local = local_tuples * k
             sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
             # MC NES scalar determinant derivative produces B (real) or 2B (complex) residual rows,
@@ -336,7 +346,23 @@ class MultiState:
                 f"references, snapshot, optimizer, and sample buffers "
                 f"({persistent + sample_bytes} bytes) plus one work row ({row_bytes} bytes)"
             )
-        chunk = max(1, min(cap, workspace // row_bytes))
+        chunk = min(cap, workspace // row_bytes)
+        neighbor_chunk = chunk
+        if (
+            self.requested_chunk_size == "auto"
+            and self.memory.tune
+            and self.execution == "auto"
+            and self.action_method == "exact"
+            and isinstance(self.sampling, NESMetropolis)
+            and self.sampling.mode == "born"
+            and 0 < physical_eval_rows_local <= cap
+            and getattr(H, "dtype", None) == torch.float64
+            and self.model.real_amplitudes
+            and params
+            and all(p.dtype == torch.float64 for p in params)
+            and nvidia_arch(device) == (8, 9)
+        ):
+            neighbor_chunk = min(8192, workspace // row_bytes)
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
@@ -383,7 +409,7 @@ class MultiState:
                 solver_extra_bytes = 0
 
         stage_objective_bytes = (
-            resident + tn_fixed + snapshot_bytes + sample_bytes + chunk * row_bytes
+            resident + tn_fixed + snapshot_bytes + sample_bytes + neighbor_chunk * row_bytes
         )
         stage_solver_bytes = (
             resident
@@ -433,6 +459,7 @@ class MultiState:
             "local_solver_budget_bytes": max(0, workspace),
             "solver_budget_bytes": max(0, workspace),
             "chunk_size": chunk,
+            "neighbor_chunk_size": neighbor_chunk,
             "n_states": k,
             "n_references": len(references),
             "need_tangent": need_tangent,

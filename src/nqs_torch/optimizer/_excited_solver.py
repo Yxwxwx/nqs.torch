@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import torch
 
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
 from nqs_torch.distributed import SampleParallel
 
 from . import SR, MatrixFreeSR, MinSR
@@ -25,6 +25,14 @@ def _design_peak_bytes(tangent, target: torch.Tensor | None) -> int:
     return int(rows) * int(tangent.n_parameters) * 8
 
 
+def _check_tangent(tangent) -> None:
+    if tangent is None:
+        raise ValueError("natural-gradient solve requires tangent=AmplitudeTangentOperator")
+    check_revision = getattr(tangent, "_check_revision", None)
+    if check_revision is not None:
+        check_revision()
+
+
 def solve_natural_gradient(
     preconditioner,
     *,
@@ -41,10 +49,18 @@ def solve_natural_gradient(
     dense Cholesky on ``QGT.from_design`` for SR, and true matrix-free CG with ``tangent.matvec``
     (never calling ``tangent.design_matrix()``) for MatrixFreeSR.
     """
-    if tangent is None:
-        raise ValueError("natural-gradient solve requires tangent=AmplitudeTangentOperator")
-
+    if parallel.group is not None and not coordinated():
+        with coordination_scope(parallel, force.device):
+            return solve_natural_gradient(
+                preconditioner,
+                force=force,
+                tangent=tangent,
+                target=target,
+                parallel=parallel,
+                memory_budget_bytes=memory_budget_bytes,
+            )
     if isinstance(preconditioner, MatrixFreeSR):
+        before_collective(_check_tangent, tangent)
         shift = diagonal_shift(preconditioner.diag_shift)
 
         def matvec(v: torch.Tensor) -> torch.Tensor:
@@ -64,6 +80,7 @@ def solve_natural_gradient(
     if isinstance(preconditioner, SR):
 
         def _check_sr_budget() -> int:
+            _check_tangent(tangent)
             budget = (
                 preconditioner.memory_budget_bytes
                 if memory_budget_bytes is None
@@ -88,12 +105,13 @@ def solve_natural_gradient(
         )
 
     if isinstance(preconditioner, MinSR):
-        if target is None:
-            raise ValueError(
-                "MinSR requires an explicit realified Euclidean target y with X^T y = force"
-            )
 
-        def _check_minsr_budget():
+        def _check_minsr_inputs():
+            _check_tangent(tangent)
+            if target is None:
+                raise ValueError(
+                    "MinSR requires an explicit realified Euclidean target y with X^T y = force"
+                )
             solver = preconditioner
             if solver.memory_budget_bytes == "auto":
                 if memory_budget_bytes is None:
@@ -113,12 +131,12 @@ def solve_natural_gradient(
                     f"MinSR design matrix construction requires about {peak_design} bytes; "
                     f"limit {eff_budget}"
                 )
-            return solver
+            return solver, target
 
-        solver = before_collective(_check_minsr_budget)
+        solver, local_target = before_collective(_check_minsr_inputs)
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
-        return solver.solve_target(qgt, target.to(torch.float64), euclidean=True)
+        return solver.solve_target(qgt, local_target.to(torch.float64), euclidean=True)
 
     raise TypeError(
         f"unsupported natural-gradient preconditioner {type(preconditioner).__name__}; "

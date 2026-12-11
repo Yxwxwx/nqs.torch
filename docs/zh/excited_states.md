@@ -34,6 +34,12 @@
 - 在离散 Hilbert 空间中，整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处的导数不能直接忽略。默认 `NESMetropolis(mode="guided")` 直接使用归一化全支持 guide $r(x)$（`guide_anchor_mode="normalized_guide"`，默认 `H.space.constrained_proposal`）构造目标测度 $u(X) = e^{-2 s_\Omega}|\Omega(X)|^2 + \varepsilon \prod_{i=1}^K r(x_i)$，其中 $s_\Omega$ 来自实际非零 witness 元组的全局同步对数锚点。在离散有序元组上存在有效非零 witness（$A = |\Omega(X_*)|^2 \le \det S$）时，真实 guide 质量具备与 Hilbert 空间维度无关的上界 $\pi_g \le \varepsilon / (K! + \varepsilon)$（`GuidedMixture` 在每个分量均具非零 witness 时满足 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$），同时保持整体节点处的全支持。若初始探针在所有 rank 上全为节点/奇异，采样器会从归一化全支持 guide 执行有界独立探测（`anchor_probe_batches`、`anchor_probe_size`），先跨 rank 安全更新统一列缩放再评估行列式，并在最终冻结的同一 $u$ 下重算初末概率；达到探测上限仍无 witness 时全 rank 协调抛出 `NumericalValueError`（`anchor_not_found`，不宣称证明全局秩亏）。正常有限 witness 路径完全跳过探测，不增加任何 RNG 消耗或 collective。梯度与 metric 仍通过无 jitter、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia} \operatorname{cof}_{ia}(\Phi) B_{ia}$ 及多项式导数 `node_safe_det` 计算。
 - 纯行列式 Born 路径（`mode="born"`）是具有明确支持条件的显式快路径；遇到奇异 $\Phi$ 时在所有 rank 协调抛出 `NumericalFailure`，不会静默修改目标。
 
+当统一缩放使 tuple 的整行或整列舍入为零时，NES 检查对数振幅，并在与 Hamiltonian action 共用的尺度下恢复有限项。采样器在行列式概率中还原尺度，沿用原来的提议随机数。训练与冻结评价共用 action 约定，半随机路径保留原有抽样。
+
+当 tuple 因有限主元下溢而表现为奇异时，NES 在对数域通过主元匹配选择行和列尺度。恢复过程保留复相位。如果匹配得到的尺度无法在 FP64 中保留有限项，会抛出 `NumericalValueError`。
+
+恢复后的 tuple 若仍出现行列式乘积溢出，guided NES 会先应用测度归一化，再生成结果。该路径保留复相位，并通过带符号余子式计算节点处的导数。
+
 `log_scale` 接收标量、`[B, 1]`（物理行）、`[1, M]`（态）或 `[B, M]`（两轴）。含义明确的一维输入仍可用。`B == M > 1` 时必须显式写出轴。单态模型可用 `amplitude_supports_row_scale = True` 声明直接接收逐行 scale。用 log phase 编码符号的实波函数可声明 `real_amplitudes = True`，任意复波函数的相位则完整保留。
 
 ### 路线 A：顺序 Overlap Penalty 与冻结低态
@@ -65,6 +71,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - **`MinSR`**：显式构造本地 $X$（MC NES 标量行列式导数实数为 $B$ 行、复数为 $2B$ 行，FullSum NES 为 $DK$ 或 $2DK$ 行）。当 `gram_storage="auto"` 配合非 Cholesky 求解器在紧预算下回退到隐式对偶路径时，仅避免存储 $R \times R$ 对偶 Gram，**不等于**无本地 $X$；`gram_storage="sharded"` 跨 rank 分片对偶 Gram 以降低每卡峰值显存，而参数与冻结参考态仍按卡复制。
 - **`MatrixFreeSR`**：完全通过 `tangent.matvec(v)`（JVP/VJP）求解，**绝不调用 `tangent.design_matrix()`**。
 - **`MultiState.prepare_memory_plan` / `plan_memory`**：将无 collective 的本地阶段峰值预检（常驻存储、冻结参考态、事务快照、objective 缓冲、预分配 $X$ 构造峰值与优化器状态）与跨 rank 预算归约分离，避免单 rank 预算不足导致其他 rank 挂起。`MemoryPolicy` 约束可规划 live storage，CUDA allocator 保留显存单独报告（`peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
+- 启用自动分块和内存调优时，Ada 上的实数 FP64 Born NES 精确作用在本地中心组态不超过 1024 行时，可对邻居波函数使用最多 8192 行的前向分块。`memory_report()` 给出实际 `neighbor_chunk_size` 和工作区估计。采样、Hamiltonian 行查询和求导继续使用 `chunk_size`。显式分块上限对两条路径都生效。
 
 ### 完整原子 Step、有界重试与多卡失败协调
 
@@ -78,20 +85,22 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 训练结束后使用 `estimate_subspace(H, states=..., sampling=...)` 在冻结参数和独立随机流上计算最终物理结果：
 
 - 在同一公共测度与列平衡尺度下全局归约 $\widetilde{S}_{ab}$、$\widetilde{H}_{ab}$ 与 $\widetilde{O}_{ab}$，公共未知比例 $Z_u$ 精确消去。
-- 通过 Hermitian 白化求解广义特征值问题 $W^\dagger \widetilde{H} W V = V \operatorname{diag}(E)$，$C = W V$ 满足 $C^\dagger \widetilde{S} C = I$；显式报告反 Hermitian 分量、Gram 谱、有效秩与秩不足标志，绝不对负 Gram 特征值或负 MC 方差估计做静默 clamp。
+- 通过 Hermitian 白化求解广义特征值问题。秩在单位范数的波函数列坐标中判定，返回的系数在原坐标中满足 $C^\dagger \widetilde{S} C = I$。结果保留原始 Gram 谱、反 Hermitian 分量范数、有效秩和采样诊断。分块 jackknife 直接对保留的块求和，避免删除主导块时因减法舍入丢失弱方向。
 - 非 Hermitian 直接矩阵 $\widetilde{S}^{-1}\widetilde{H}$ 的特征值保留完整复数诊断，不做静默 `.real` 截断。
 - **严格的 Jackknife 误差棒合同**：
   - 留一块 jackknife 使用可组合全局块充分统计量 $S_b, H_b$（仅 $O(n_{\mathrm{blocks}} K^2)$ 通信，多 rank 及空/不均 rank 与单 rank 结果一致）。
   - 每个副本必须保持主估计的目标秩；只要**任一**副本降秩或求解失败，`energy_errors` 与 `gap_errors` 均返回 `None`，并在 `sampling_diagnostics` 中显式给出 `statistical_status`（`"rank_unstable"` / `"invalid_blocks"` / `"insufficient_samples"` / `"unavailable_metadata"` / `"disabled"`）、`requested_rank`、`full_rank`、`min_replica_rank`、`n_blocks_used`、`invalid_blocks` 与 `invalid_reasons`，绝不删副本或按 `min_len` 截断后继续输出普通 SE。
   - 等长多链按整链分块；单链需提供连续 `time_ids`；经 `.coalesce()` 去重丢失链/时间结构或链长不等时返回 `energy_errors=None`。
-  - 分别报告 `quadrature_weight_ess`、逐态 `state_importance_ess` 与基于链的 `mcmc_tau_int`（局域 trace 代理的正序列自相关时间），不将相关样本数混报为 ESS。
+  - 分别报告求积权重 ESS、逐态重要性 ESS 和局域 trace 的自相关时间。使用按链分块的 jackknife 时，`state_chain_importance_ess` 衡量每个输入态的范数由多少条链有效支撑，重采样掉秩时仍会报告。 `statistical_status="valid"` 表示分块统计可计算，精度仍须结合误差棒和目标容差判定。
   - **能量平移不变的简并聚类与简并统计边界**：`degenerate_clusters` 采用绝对能量间隔阈值 `degeneracy_gap_tol`（默认 `1e-5`，Hamiltonian 能量单位，对核排斥能 / `ecore` 常数平移严格不变），记录为 `degeneracy_clustering_basis="point_estimate_absolute_gap"`；MC 误差棒区间重叠则单独报告于 `mc_unresolved_adjacent_pairs`，不与物理近简并标签混用。逐根 Bonferroni jackknife 区间适用于间隔充分的非简并根；对精确简并或统计未分辨简并簇，应基于公共测度链块充分统计量 $(S_b, H_b - E_c S_b)$ 构造矩阵层联合名义置信集合并做广义谱确定性传播，不对物理 $S$ 添加正则化也不删根。
 
-冻结末态后，可用 `estimate_nes_matrix(H, states=..., sampling=NESMetropolis(mode="born"))` 配合独立 seed，分块累积 `solve(Phi, H_Phi)` 的 Born 均值。结果保留复特征值和各块矩阵，逐根分块误差按实部排序，近简并时根标签可能交换。`estimate_subspace` 独立检查物理 Gram、Ritz 谱和自旋。Born 训练要求行列式支持集覆盖非零的一阶贡献。可移动节点即使对 Born 能量的贡献为零，仍可能影响 force 和 metric，此时使用 guided sampling。
+冻结末态后，可用 `estimate_nes_matrix(H, states=..., sampling=NESMetropolis(mode="born"))` 配合独立 seed，分块累积 `solve(Phi, H_Phi)` 的 Born 均值。结果保留复特征值和各块矩阵。极端块值采用有界二进制缩放求谱，缩放无法保留矩阵动态范围时会报告数值错误。逐根分块误差按实部排序，近简并时根标签可能交换。`estimate_subspace` 独立检查物理 Gram、Ritz 谱和自旋。Born 训练要求行列式支持集覆盖非零的一阶贡献。可移动节点即使对 Born 能量的贡献为零，仍可能影响 force 和 metric，此时使用 guided sampling。
 
 ## 自旋适配模型的多空间轨道组扩展（`n_orbital_sets`）
 
 `SpinAdaptedNNBF` 新增 `n_orbital_sets=D` 参数（默认 `1`，保持既有 API、参数/checkpoint 布局与正确前向行为；提交 `197a218` 修复了历史 2×2 余子式转置与负指数 `ldexp` 反向导数缺陷）。全部 $D$ 组空间轨道共享同一固定自旋展开（$R_{\mathrm{spin}}$ 项），对 $(d, r)$ 的求和保留符号、复相位、抵消与节点多项式导数。$D_{\mathrm{orb}}$、$R_{\mathrm{spin}}$ 与 $K$ 彼此独立。
+
+在 NVIDIA V100 和 RTX 4090 D 上，行列式工作区满足内存预算时，实数 FP64 前向会自动合并多个轨道集合的计算。行块规划计入仍在使用的已收集轨道与芯轨道列展开，在保持 backbone 调用次数的前提下，缩小行块可减少行列式调用时才调整。Ansatz 和 sampler 的用法相同。
 
 固定 $M_S$ 不等于固定总自旋 $S$：普通 `Transformer` 或依赖自旋占据的神经乘子一般混合不同自旋扇区；精确 Fourier `SpinAdaptedNNBF` 构造上保持精确 $S^2$（$r_S = \|(\hat{S}^2 - S(S+1))\psi\|/\|\psi\| \approx 0$）。
 
@@ -115,6 +124,12 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 ```
 
 [冻结积分 NES 示例](../../examples/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform`、`global`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
+
+对拍 PyNQS 的 SA-NNBF 时，在 manifest 的 `ansatz` 中设置 `"backbone": "spatial_mlp"`。每个态将电子或空穴占据数变换为 `2 * (n - 1)`，经过实数 SiLU MLP，用线性输出生成全部空间轨道集合。示例按 `seed + root` 在 CPU 上初始化 FP64 线性层，再将各态移到计算设备。跨库比较时要对齐电子或空穴表示、自旋树、隐藏层宽度、轨道集合数和初始权重。固定自旋函数允许相差一个整体相位。旧 manifest 省略 `backbone` 时仍使用 embedding 模型。
+
+使用 `--monitor-updates` 比较 checkpoint 边界的可训练参数哈希。`no_parameter_progress` 表示所记录区间两端的参数逐位相同。训练会继续，可通过独立的 Ritz 评价区分停滞与收敛。
+
+在示例配置中显式设置 `max_sgd_displacement` 可启用 `nqs_torch.optimizer.BoundedSGD`。它在自然梯度求解后对各参数组乘以学习率得到的 SGD 位移统一限幅，保留更新方向。上限和触发次数随 SGD 参数组写入 checkpoint，日志记录参数舍入前的原始和限幅位移范数。
 
 从此示例的 checkpoint 续跑时，使用原来的输入 manifest 和运行配置。
 

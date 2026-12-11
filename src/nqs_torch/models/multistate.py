@@ -406,6 +406,10 @@ class SharedBackboneStates(nn.Module):
     def has_amplitude(self) -> bool:
         return getattr(self.module, "amplitude", None) is not None
 
+    @property
+    def amplitude_supports_matrix_scale(self) -> bool:
+        return getattr(self.module, "amplitude_supports_matrix_scale", False) is True
+
     def state_view(self, state_index: int) -> nn.Module:
         idx = index(state_index)
         if not 0 <= idx < self._n_states:
@@ -425,7 +429,7 @@ class SharedBackboneStates(nn.Module):
         scale = log_scale_axes(log_scale, len(x), self._n_states, x.device)
         if amp_fn is None:
             return amplitude_from_logs(self.forward(x), scale)
-        if scale.ndim == 0 or getattr(self.module, "amplitude_supports_matrix_scale", False):
+        if scale.ndim == 0 or self.amplitude_supports_matrix_scale:
             return _check_multistate_values(amp_fn(x, log_scale=scale), x, self._n_states)
         if not len(x):
             return _check_multistate_values(amp_fn(x, log_scale=0.0), x, self._n_states)

@@ -1,6 +1,6 @@
 """Synchronous failure boundaries for precision-aware sample-parallel work."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Callable, cast
 
@@ -36,7 +36,10 @@ def coordination_scope(parallel, device):
             if device.type == "cuda" and dist.get_backend(parallel.group) == "nccl"
             else None
         )
-        context = parallel, torch.empty((), dtype=torch.int32, device=device), stream
+        # The caching allocator can reuse storage still in flight on its allocation stream.
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            flag = torch.empty((), dtype=torch.int32, device=device)
+        context = parallel, flag, stream
     token = _COORDINATE.set(context)
     try:
         yield

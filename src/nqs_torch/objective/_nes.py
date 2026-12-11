@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from math import log
 from typing import Any, Literal
 
 import torch
 
-from nqs_torch._precision.failure import NumericalValueError, before_collective
+from nqs_torch._precision.failure import (
+    NumericalValueError,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
 from nqs_torch._wavefunction import amplitude_from_logs, scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
@@ -18,19 +25,51 @@ from nqs_torch.gradient._amplitude import (
     parameter_jvp_functional,
     parameter_vjp_from_output,
     realify_residual,
+    scaled_det_and_action,
 )
 from nqs_torch.linalg import repeated_rows
-from nqs_torch.local_energy._action import apply_operator, born_local_matrix
+from nqs_torch.local_energy._action import (
+    apply_operator,
+    born_local_matrix,
+    nes_operator_rows,
+    weight_nes_matrix,
+)
 
 from ._protocols import ObjectiveEvaluation
 
 
-def _eval_family_amp_grad(family, x: torch.Tensor, col_scales: torch.Tensor) -> torch.Tensor:
-    """Differentiable [B, K] scaled amplitudes exp(-col_scales) * psi_a(x)."""
+def _eval_family_amp_grad(family, x: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Differentiable amplitudes at shared column or explicit row-and-column scales."""
+    scale = scales[None, :] if scales.ndim == 1 else scales.reshape(-1, scales.shape[-1])
     amp_fn = getattr(family, "amplitude", None)
     if amp_fn is not None:
-        return amp_fn(x, log_scale=col_scales[None, :])
-    return amplitude_from_logs(family(x), col_scales[None, :])
+        return amp_fn(x, log_scale=scale)
+    return amplitude_from_logs(family(x), scale)
+
+
+def _tuple_scale_slice(scales, key):
+    return scales if scales.ndim == 1 else scales[key]
+
+
+def _safe_tuple_boost(
+    phi: torch.Tensor, action: torch.Tensor, desired: torch.Tensor
+) -> torch.Tensor:
+    """Bound a common entry-scale increase using determinant and cofactor volume bounds."""
+    k = phi.shape[-1]
+    info = torch.finfo(phi.real.dtype)
+    # Leave room for rounding, LU growth, and contractions at the final scale.
+    limit = log(info.max) - 32.0
+    phi_cols = phi.abs().amax(dim=-2).clamp_min(info.tiny).log()
+    act_cols = action.abs().amax(dim=-2).clamp_min(info.tiny).log()
+    det_bound = phi_cols.sum(-1)
+    action_bound = det_bound + (act_cols - phi_cols).amax(-1) + log(k)
+    cofactor_bound = det_bound - phi_cols.amin(-1)
+    order_cofactor = max(k - 1, 1)
+    entry_room = limit - torch.maximum(phi_cols, act_cols).amax(-1)
+    product_room = (limit - torch.maximum(det_bound, action_bound)) / k - 0.5 * log(k)
+    cofactor_room = (limit - cofactor_bound) / order_cofactor - 0.5 * log(order_cofactor)
+    available = torch.minimum(entry_room, torch.minimum(product_room, cofactor_room)).clamp_min(0)
+    return torch.minimum(desired.clamp_min(0) / k, available)
 
 
 def _global_col_peaks(
@@ -86,9 +125,15 @@ class NES:
 
     def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation:
         """Evaluate NES objective, joint force, and optional joint Grassmann/wedge metric."""
-        if getattr(state.sampling, "is_exact_sum", False):
-            return self._evaluate_fullsum(H, state, need_tangent=need_tangent)
-        return self._evaluate_mc(H, state, need_tangent=need_tangent)
+        scope = (
+            coordination_scope(state.parallel, state.device)
+            if state.parallel.group is not None and not coordinated()
+            else nullcontext()
+        )
+        with scope:
+            if getattr(state.sampling, "is_exact_sum", False):
+                return self._evaluate_fullsum(H, state, need_tangent=need_tangent)
+            return self._evaluate_mc(H, state, need_tangent=need_tangent)
 
     def _evaluate_fullsum(self, H, state, *, need_tangent: bool) -> ObjectiveEvaluation:
         family = state.model
@@ -394,21 +439,35 @@ class NES:
                     if phi_parts
                     else torch.empty((0, k), dtype=torch.complex128, device=device)
                 )
-                act_loc = apply_operator(
+                phi_loc, act_loc, row_offsets, col_offsets = nes_operator_rows(
                     H,
                     family,
                     flat_x,
-                    log_scale=col_scales[None, :],
-                    chunk_size=chunk_size,
+                    phi_loc,
+                    col_scales,
+                    chunk_size,
                     execution=state.execution,
                     method=state.action_method,
                     threshold=state.action_threshold,
                     n_draws=state.action_draws,
                     generator=state.estimator_rng,
+                    neighbor_chunk_size=getattr(state, "_neighbor_chunk_size", None),
                 )
-                return phi_loc, act_loc
+                if row_offsets is None:
+                    return phi_loc, act_loc, col_scales, col_scale_sum, None
+                assert col_offsets is not None
+                row_offsets = row_offsets.reshape(b, k)
+                return (
+                    phi_loc,
+                    act_loc,
+                    col_scales + row_offsets[:, :, None] + col_offsets[:, None, :],
+                    col_scale_sum + row_offsets.sum(dim=1) + col_offsets.sum(dim=1),
+                    col_offsets,
+                )
 
-            phi_flat, act_flat = before_collective(_local_mc_fwd_action)
+            phi_flat, act_flat, tuple_scales, col_scale_sum, col_offsets = before_collective(
+                _local_mc_fwd_action
+            )
             work_dtype = (
                 torch.complex128
                 if (phi_flat.is_complex() or act_flat.is_complex())
@@ -432,7 +491,8 @@ class NES:
                 x_tuples,
                 Phi_det,
                 B_det,
-                col_scales,
+                tuple_scales,
+                col_offsets,
                 weights,
                 batch,
                 layout,
@@ -448,7 +508,7 @@ class NES:
             x_tuples,
             Phi_det,
             B_det,
-            col_scales,
+            tuple_scales,
             col_scale_sum,
             log_u,
             weights,
@@ -468,7 +528,8 @@ class NES:
         x_tuples: torch.Tensor,
         Phi_det: torch.Tensor,
         B_det: torch.Tensor,
-        col_scales: torch.Tensor,
+        tuple_scales: torch.Tensor,
+        col_offsets: torch.Tensor | None,
         weights: torch.Tensor,
         batch,
         layout: RealParameterLayout,
@@ -494,9 +555,9 @@ class NES:
                 # Phi^{-1}: shape [B, K, K] where (Phi^{-1})_{a, i} satisfies Tr(Phi^{-1} dPhi) = sum_{i,a} (Phi^{-1})_{a,i} dPhi_{i,a}
                 Phi_inv_i = torch.linalg.lu_solve(lu, pivots, eye)
                 eps_loc_i = L_loc_i.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # [B]
-                return L_loc_i, Phi_inv_i, eps_loc_i
+                return weight_nes_matrix(L_loc_i, weights, col_offsets), Phi_inv_i, eps_loc_i
 
-            L_loc, Phi_inv, eps_loc = before_collective(_factor_and_solve)
+            weighted_local, Phi_inv, eps_loc = before_collective(_factor_and_solve)
 
             E_mean = parallel.sum_((weights * eps_loc).sum())
             delta_eps = eps_loc - E_mean
@@ -519,7 +580,8 @@ class NES:
                 sub_mat_cot = (sub_c[:, None, None] * Phi_inv_mH[start:stop]).reshape(
                     (stop - start) * k, k
                 )
-                phi_c = _eval_family_amp_grad(family, sub_x, col_scales)
+                sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
+                phi_c = _eval_family_amp_grad(family, sub_x, sub_scales)
                 acc.add_(parameter_vjp_from_output(phi_c, layout, sub_mat_cot))
             return acc
 
@@ -545,9 +607,10 @@ class NES:
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
+                        sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
                         dphi = (
                             parameter_jvp_functional(
-                                lambda m, sx=sub_x: _eval_family_amp_grad(m, sx, col_scales),
+                                lambda m: _eval_family_amp_grad(m, sub_x, sub_scales),
                                 layout,
                                 vec,
                             )
@@ -601,13 +664,15 @@ class NES:
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_t = x_tuples[start:stop]
+                        sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
                         sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()
 
                         def log_det_tangent(model, ids):
                             # Freeze inverse action and differentiate only Phi.
                             x = sub_t.index_select(0, ids)
+                            scale = _tuple_scale_slice(sub_scales, ids)
                             phi = (
-                                _eval_family_amp_grad(model, x.reshape(-1, n_sites), col_scales)
+                                _eval_family_amp_grad(model, x.reshape(-1, n_sites), scale)
                                 .to(work_dtype)
                                 .reshape(len(ids), k, k)
                             )
@@ -654,7 +719,7 @@ class NES:
             )
 
         # Optional direct NES mean matrix <Phi^{-1} B> = S^{-1} H diagnostic (retaining complex eigenvalues!)
-        L_mean = parallel.sum_((weights[:, None, None] * L_loc).sum(dim=0))
+        L_mean = parallel.sum_(weighted_local.sum(dim=0))
         nes_direct_eigs = (
             torch.linalg.eigvals(L_mean) if k > 0 else torch.empty(0, dtype=torch.complex128)
         )
@@ -688,7 +753,7 @@ class NES:
         x_tuples: torch.Tensor,
         Phi_det: torch.Tensor,
         B_det: torch.Tensor,
-        col_scales: torch.Tensor,
+        tuple_scales: torch.Tensor,
         col_scale_sum: torch.Tensor,
         log_u: torch.Tensor,
         weights: torch.Tensor,
@@ -704,29 +769,63 @@ class NES:
         """General node-safe guided amplitude NES path: z = Omega / sqrt(u), k = H_ext Omega / sqrt(u)."""
         b, k, n_sites = x_tuples.shape
         device = x_tuples.device
-        # shift_u = 0.5 * log_u - sum_a col_scales[a], so exp(-shift_u) * det(Phi_scaled) = det(Phi) / sqrt(u)
-        shift_u = 0.5 * log_u - col_scale_sum
-
         with torch.no_grad():
 
             def _local_guided_det():
+                original = col_scale_sum - 0.5 * log_u
+                multiplier, entry_boost = original, None
+                range_scale = None
+                if bool((multiplier > 0.5 * log(torch.finfo(torch.float64).max)).any()):
+                    entry_boost = _safe_tuple_boost(Phi_det, B_det, multiplier)
+                    multiplier = multiplier - k * entry_boost
                 if b > 0:
+                    phi, action = Phi_det, B_det
+                    if entry_boost is not None:
+                        phi = scale_amplitude(phi, entry_boost[:, None, None])
+                        action = scale_amplitude(action, entry_boost[:, None, None])
                     omega_scaled, h_omega_scaled, diag_d = det_and_action(
-                        Phi_det,
-                        B_det,
+                        phi,
+                        action,
                         structural_nodes=repeated_rows(x_tuples),
                         return_diagnostics=True,
                     )
-                    z_loc = scale_amplitude(omega_scaled, -shift_u).to(work_dtype)
-                    k_loc = scale_amplitude(h_omega_scaled, -shift_u).to(work_dtype)
-                    return z_loc, k_loc, diag_d
+                    z_loc = scale_amplitude(omega_scaled, multiplier).to(work_dtype)
+                    k_loc = scale_amplitude(h_omega_scaled, multiplier).to(work_dtype)
+                    if tuple_scales.ndim > 1:
+                        retry = ~z_loc.isfinite() | ~k_loc.isfinite()
+                        if bool(retry.any()):
+                            affected = retry.nonzero().flatten()
+                            z_fixed, k_fixed = scaled_det_and_action(
+                                Phi_det[affected], B_det[affected], original[affected]
+                            )
+                            z_loc[affected], k_loc[affected] = z_fixed, k_fixed
+                            diag_d["n_scaled_det_fallback"] = len(affected)
+                            diag_d["n_zero_det"] += int(
+                                z_fixed.eq(0).sum() - omega_scaled[affected].eq(0).sum()
+                            )
+                            range_scale = original.masked_fill(~retry, torch.nan)
+                            original = original.masked_fill(retry, 0)
+                            multiplier = multiplier.masked_fill(retry, 0)
+                            if entry_boost is not None:
+                                entry_boost = entry_boost.masked_fill(retry, 0)
+                            if not bool((z_loc.isfinite() & k_loc.isfinite()).all()):
+                                raise NumericalValueError(
+                                    "normalized NES determinant action exceeds FP64 range"
+                                )
+                    return z_loc, k_loc, diag_d, original, multiplier, entry_boost, range_scale
                 return (
                     torch.empty(0, dtype=work_dtype, device=device),
                     torch.empty(0, dtype=work_dtype, device=device),
                     {"n_singular_fallback": 0, "n_zero_det": 0},
+                    original,
+                    multiplier,
+                    entry_boost,
+                    range_scale,
                 )
 
-            z_det, k_det, act_diag = before_collective(_local_guided_det)
+            z_det, k_det, act_diag, original_multiplier, log_multiplier, boost, range_scale = (
+                before_collective(_local_guided_det)
+            )
 
             N = parallel.sum_((weights * z_det.abs().square()).sum()).real
             if not torch.isfinite(N) or N <= 0:
@@ -745,27 +844,87 @@ class NES:
 
         tup_chunk = max(1, chunk_size // max(1, k))
 
-        def _tuple_det(model, tuples: torch.Tensor) -> torch.Tensor:
+        def _range_slice(key):
+            return None if range_scale is None else range_scale[key]
+
+        def _tuple_det(
+            model, tuples: torch.Tensor, gauges: torch.Tensor, entry_boost=None, guarded=None
+        ):
             n = len(tuples)
-            phi = _eval_family_amp_grad(model, tuples.reshape(n * k, n_sites), col_scales).reshape(
+            phi = _eval_family_amp_grad(model, tuples.reshape(n * k, n_sites), gauges).reshape(
                 n, k, k
             )
+            recovered = None
+            if guarded is not None:
+                special = ~guarded.isnan()
+                selector = special[:, None, None]
+                eye = torch.eye(k, dtype=phi.dtype, device=phi.device)
+                stable = node_safe_det(
+                    torch.where(selector, phi, eye), log_multiplier=guarded.masked_fill(~special, 0)
+                )
+                recovered = special, stable
+                phi = torch.where(selector, eye, phi)
+            if entry_boost is not None:
+                phi = scale_amplitude(phi, entry_boost[:, None, None])
+            det = node_safe_det(phi)
+            if recovered is not None:
+                special, stable = recovered
+                det = torch.where(special, stable, det)
             # Only repeated configurations are identically zero under parameter changes.
-            return node_safe_det(phi).masked_fill(repeated_rows(tuples), 0)
+            return det.masked_fill(repeated_rows(tuples), 0)
 
         def _eval_z_chunk(
-            model_obj, sub_tuples: torch.Tensor, sub_shift: torch.Tensor
+            model_obj, sub_tuples: torch.Tensor, sub_scale: torch.Tensor, sub_boost, gauges, guarded
         ) -> torch.Tensor:
-            return scale_amplitude(_tuple_det(model_obj, sub_tuples), -sub_shift)
+            return scale_amplitude(
+                _tuple_det(model_obj, sub_tuples, gauges, sub_boost, guarded), sub_scale
+            )
 
         def _local_vjp_z(cot_all: torch.Tensor) -> torch.Tensor:
             if layout.n_parameters == 0 or b == 0:
                 return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
+
+            def pullback(tuples, multiplier, entry_boost, cotangent, gauges, guarded):
+                z = _eval_z_chunk(family, tuples, multiplier, entry_boost, gauges, guarded)
+                return parameter_vjp_from_output(z, layout, cotangent)
+
             acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
             for start in range(0, b, tup_chunk):
                 stop = min(b, start + tup_chunk)
-                z_c = _eval_z_chunk(family, x_tuples[start:stop], shift_u[start:stop])
-                acc.add_(parameter_vjp_from_output(z_c, layout, cot_all[start:stop]))
+                vjp = pullback(
+                    x_tuples[start:stop],
+                    log_multiplier[start:stop],
+                    None if boost is None else boost[start:stop],
+                    cot_all[start:stop],
+                    _tuple_scale_slice(tuple_scales, slice(start, stop)),
+                    _range_slice(slice(start, stop)),
+                )
+                if boost is not None and not bool(vjp.isfinite().all()):
+                    vjp = torch.zeros_like(acc)
+                    for row in range(start, stop):
+                        src = slice(row, row + 1)
+                        gauges = _tuple_scale_slice(tuple_scales, src)
+                        part = pullback(
+                            x_tuples[src],
+                            log_multiplier[src],
+                            boost[src],
+                            cot_all[src],
+                            gauges,
+                            _range_slice(src),
+                        )
+                        if not bool(part.isfinite().all()):
+                            part = pullback(
+                                x_tuples[src],
+                                original_multiplier[src],
+                                None,
+                                cot_all[src],
+                                gauges,
+                                _range_slice(src),
+                            )
+                        vjp.add_(part)
+                    if not bool(vjp.isfinite().all()):
+                        raise NumericalValueError("NES guided pullback exceeds FP64 range")
+                acc.add_(vjp)
             return acc
 
         force = parallel.sum_(
@@ -792,12 +951,30 @@ class NES:
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_t = x_tuples[start:stop]
-                        sub_sh = shift_u[start:stop]
+                        sub_scale = log_multiplier[start:stop]
+                        sub_boost = None if boost is None else boost[start:stop]
+                        gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
+                        guarded = _range_slice(slice(start, stop))
                         dz_c = parameter_jvp_functional(
-                            lambda m, st=sub_t, sh=sub_sh: _eval_z_chunk(m, st, sh),
+                            lambda m: _eval_z_chunk(
+                                m, sub_t, sub_scale, sub_boost, gauges, guarded
+                            ),
                             layout,
                             vec,
                         )
+                        if sub_boost is not None and not bool(dz_c.isfinite().all()):
+                            unboosted = parameter_jvp_functional(
+                                lambda m: _eval_z_chunk(
+                                    m, sub_t, original_multiplier[start:stop], None, gauges, guarded
+                                ),
+                                layout,
+                                vec,
+                            )
+                            dz_c = torch.where(dz_c.isfinite(), dz_c, unboosted)
+                            if not bool(dz_c.isfinite().all()):
+                                raise NumericalValueError(
+                                    "NES guided directional derivative exceeds FP64 range"
+                                )
                         dz_out[start:stop] = dz_c.to(work_dtype)
                     return dz_out, (weights * z_det.conj() * dz_out).sum()
 
@@ -843,15 +1020,40 @@ class NES:
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_t = x_tuples[start:stop]
-                        sub_sh = shift_u[start:stop]
-                        j_raw = parameter_jacobian_rows(
-                            lambda bt: _tuple_det(family, bt),
-                            sub_t,
-                            layout,
-                            chunk_size=len(sub_t),
-                            functional_eval=lambda m, st: _tuple_det(m, st[None]),
+                        gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
+                        guarded = _range_slice(slice(start, stop))
+                        if boost is None and guarded is None and gauges.ndim == 1:
+                            j_raw = parameter_jacobian_rows(
+                                lambda bt: _tuple_det(family, bt, gauges),
+                                sub_t,
+                                layout,
+                                chunk_size=len(sub_t),
+                                functional_eval=lambda m, st: _tuple_det(m, st[None], gauges),
+                            )
+                        else:
+                            sub_boost = None if boost is None else boost[start:stop]
+
+                            def eval_indices(model, indices):
+                                return _tuple_det(
+                                    model,
+                                    sub_t.index_select(0, indices),
+                                    _tuple_scale_slice(gauges, indices),
+                                    None
+                                    if sub_boost is None
+                                    else sub_boost.index_select(0, indices),
+                                    None if guarded is None else guarded.index_select(0, indices),
+                                )
+
+                            j_raw = parameter_jacobian_rows(
+                                lambda idx: eval_indices(family, idx),
+                                torch.arange(len(sub_t), device=device),
+                                layout,
+                                chunk_size=len(sub_t),
+                                functional_eval=eval_indices,
+                            )
+                        j_c = scale_amplitude(
+                            j_raw.to(work_dtype), log_multiplier[start:stop, None]
                         )
-                        j_c = scale_amplitude(j_raw.to(work_dtype), -sub_sh[:, None])
                         if is_c_g:
                             out[start:stop] = j_c.real.to(torch.float64)
                             out[b + start : b + stop] = j_c.imag.to(torch.float64)
@@ -908,8 +1110,7 @@ class NES:
             "state_norm": float(N.item()),
             "energy_sum_real": float(energy_real.item()),
             "energy_sum_imag": float(energy_imag.item()),
-            "n_singular_fallback": act_diag["n_singular_fallback"],
-            "n_zero_det": act_diag["n_zero_det"],
+            **act_diag,
         }
         return ObjectiveEvaluation(
             loss=loss.detach(),

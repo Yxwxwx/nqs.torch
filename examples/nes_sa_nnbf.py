@@ -20,6 +20,7 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch.checkpoint import load_checkpoint, load_checkpoint_metadata, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
@@ -28,7 +29,7 @@ from nqs_torch.memory import MemoryPolicy
 from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin, prepare_spin_expansion
 from nqs_torch.objective import NES
-from nqs_torch.optimizer import MinSR
+from nqs_torch.optimizer import BoundedSGD, MinSR
 from nqs_torch.sampler import GuidedMixture, NESMetropolis
 from nqs_torch.sampler.rules import (
     CompositeRule,
@@ -39,22 +40,39 @@ from nqs_torch.sampler.rules import (
 from nqs_torch.vqs import MultiState
 
 
-def build_run(cfg, manifest, integrals, *, device, parallel):
-    driver = HamiltonianDriver()
-    driver.set_symmetry_groups("U1Fermi", "U1")
-    ne, ms2 = manifest["n_electrons"], manifest["two_sz"]
-    driver.initialize_system(manifest["n_sites"], target=driver.Q(ne, ms2))
-    with np.load(integrals, allow_pickle=False) as arrays:
-        ecore = float(arrays["ecore"])
-        if ecore != float(manifest["ecore"]):
-            raise ValueError(f"unexpected Hamiltonian constant {ecore}")
-        H = driver.get_qc_hamiltonian(h1e=arrays["h1e"], g2e=arrays["g2e"], ecore=ecore)
+class SpatialMLP(torch.nn.Module):
+    """Build real backflow orbitals directly from centered spatial occupations."""
+
+    real_orbitals = True
+
+    def __init__(self, n_sites, columns, n_sets, hidden_sizes):
+        super().__init__()
+        shape = (n_sets, n_sites, columns)
+        widths = (n_sites, *hidden_sizes, n_sets * n_sites * columns)
+        layers = []
+        for left, right in zip(widths[:-1], widths[1:], strict=True):
+            layers.extend(
+                (torch.nn.Linear(left, right, dtype=torch.float64, device="cpu"), torch.nn.SiLU())
+            )
+        self.net = torch.nn.Sequential(*layers[:-1], torch.nn.Unflatten(-1, shape))
+
+    def forward(self, occupations):
+        return self.net(2 * (occupations.to(torch.float64) - 1))
+
+
+def build_states(space, cfg, manifest, device):
     model_cfg = manifest["ansatz"]
+    ms2 = manifest["two_sz"]
+    backbone = model_cfg.get("backbone", "embedding")
+    if backbone not in {"embedding", "spatial_mlp"}:
+        raise ValueError(f"unknown SA-NNBF backbone {backbone!r}")
     left, right, two_s = model_cfg["spin_tree"]
     tree = Couple(Spin(left), Spin(right), two_s)
     if two_s != manifest["two_s"]:
         raise ValueError("spin tree target does not match the manifest")
     representation = model_cfg["representation"]
+    if representation == "auto":
+        representation = "hole" if manifest["n_electrons"] > len(space.dims) else "electron"
     active_ms2 = -ms2 if representation == "hole" else ms2
     plan = prepare_spin_expansion(
         tree.slots,
@@ -68,9 +86,16 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
     heads = []
     for root in range(manifest["n_states"]):
         torch.manual_seed(cfg["seed"] + root)
+        orbital_net = None
+        if backbone == "spatial_mlp":
+            columns = tree.slots + model_cfg.get("n_core_pairs", 0)
+            orbital_net = SpatialMLP(
+                len(space.dims), columns, model_cfg["n_orbital_sets"], model_cfg["hidden_sizes"]
+            )
         heads.append(
             SpinAdaptedNNBF(
-                H.space,
+                space,
+                backbone=orbital_net,
                 two_s=two_s,
                 two_sz=ms2,
                 spin_tree=tree,
@@ -84,7 +109,20 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
                 device=device,
             )
         )
-    family = StateCollection(heads)
+    return StateCollection(heads)
+
+
+def build_run(cfg, manifest, integrals, *, device, parallel):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    ne, ms2 = manifest["n_electrons"], manifest["two_sz"]
+    driver.initialize_system(manifest["n_sites"], target=driver.Q(ne, ms2))
+    with np.load(integrals, allow_pickle=False) as arrays:
+        ecore = float(arrays["ecore"])
+        if ecore != float(manifest["ecore"]):
+            raise ValueError(f"unexpected Hamiltonian constant {ecore}")
+        H = driver.get_qc_hamiltonian(h1e=arrays["h1e"], g2e=arrays["g2e"], ecore=ecore)
+    family = build_states(H.space, cfg, manifest, device)
     rules = {"single": FermionHopRule, "uniform": UniformExcitationRule, "global": ConstrainedRule}
     proposal_names = cfg.get("proposal_rules", ("uniform", "global"))
     rule = CompositeRule(
@@ -93,6 +131,12 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
     )
     sampler = NESMetropolis(guide=H.space.constrained_proposal, rule=rule, **cfg["sampler"])
     first = cfg["stages"][0]
+    cap = cfg.get("max_sgd_displacement")
+    optimizer = (
+        torch.optim.SGD(family.parameters(), lr=first["learning_rate"])
+        if cap is None
+        else BoundedSGD(family.parameters(), lr=first["learning_rate"], max_displacement=cap)
+    )
     state = MultiState(
         H.space,
         model=family,
@@ -109,7 +153,7 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
         H,
         state=state,
         objective=NES(energy_reduction="sum"),
-        optimizer=torch.optim.SGD(family.parameters(), lr=first["learning_rate"]),
+        optimizer=optimizer,
         preconditioner=MinSR(diag_shift=first["diag_shift"], **cfg["solver"]),
         atomic_step=True,
     )
@@ -181,7 +225,7 @@ def evaluate(engine, rule, settings):
     }
 
 
-def run(args, device, parallel):
+def run(args, device, parallel, *, monitor_updates=False):
     started = perf_counter()
     config_path = Path(args.config).resolve()
     cfg = json.loads(config_path.read_text())
@@ -214,8 +258,39 @@ def run(args, device, parallel):
         with (output / f"rank-{parallel.rank}.jsonl").open("a") as file:
             print(json.dumps(payload), file=file, flush=True)
 
+    monitored: tuple[int, str] | None = None
+
+    def record_parameter_progress():
+        nonlocal monitored
+        if parallel.rank != 0 or (monitored is not None and monitored[0] == engine.iteration):
+            return
+        current_hash = (
+            initial_sha256
+            if monitored is None and not args.resume
+            else parameter_sha256(engine.state.model)
+        )
+        if monitored is not None:
+            previous_iteration, previous_hash = monitored
+            log(
+                dict(
+                    event="no_parameter_progress"
+                    if current_hash == previous_hash
+                    else "parameter_progress",
+                    from_iteration=previous_iteration,
+                    iteration=engine.iteration,
+                    parameters_sha256=current_hash,
+                )
+            )
+        monitored = engine.iteration, current_hash
+
+    def check_progress():
+        if monitor_updates:
+            with coordination_scope(parallel, device):
+                before_collective(record_parameter_progress)
+
     def save():
         save_checkpoint(engine, checkpoint, fingerprint=fingerprint)
+        check_progress()
 
     def stage_at(it):
         return next(s for s in stages if it < s["until"])
@@ -224,6 +299,7 @@ def run(args, device, parallel):
         saved = load_checkpoint_metadata(checkpoint)
         configure_stage(engine, stage_at(max(0, saved["iteration"] - 1)))
         load_checkpoint(engine, checkpoint, fingerprint=fingerprint)
+    check_progress()
 
     log(
         dict(
@@ -274,10 +350,14 @@ def run(args, device, parallel):
             with torch.profiler.profile(activities=activities, profile_memory=True) as profile:
                 record = engine.step()
             profile.export_chrome_trace(str(output / f"profile-rank-{parallel.rank}.json"))
-            log(dict(event="profiled_step", **asdict(record)))
+            event = "profiled_step"
         else:
             record = engine.step(diagnostics=True)
-            log(dict(event="step", **asdict(record)))
+            event = "step"
+        payload: dict[str, object] = dict(event=event, **asdict(record))
+        if isinstance(engine.optimizer, BoundedSGD):
+            payload["sgd_displacement"] = engine.optimizer.last_displacement
+        log(payload)
         if engine.iteration % cfg["checkpoint_interval"] == 0:
             save()
     save()
@@ -295,6 +375,11 @@ def main():
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stop-at", type=int)
     parser.add_argument("--evaluate", action="store_true", help="Evaluate even at a partial stop.")
+    parser.add_argument(
+        "--monitor-updates",
+        action="store_true",
+        help="Log whether trainable parameters changed between saved checkpoints.",
+    )
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()
     rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -306,7 +391,12 @@ def main():
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         dist.init_process_group("nccl" if use_cuda else "gloo")
     try:
-        run(args, device, SampleParallel(dist.group.WORLD if dist.is_initialized() else None))
+        run(
+            args,
+            device,
+            SampleParallel(dist.group.WORLD if dist.is_initialized() else None),
+            monitor_updates=args.monitor_updates,
+        )
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

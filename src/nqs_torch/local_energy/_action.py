@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from operator import index
-from typing import Literal
+from typing import Literal, cast
 
 import torch
 
@@ -12,7 +12,11 @@ from nqs_torch._dispatch import validate_execution
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
+    equilibrate_nes_tuples,
+    fill_nes_amplitudes,
     log_scale_axes,
+    recover_amplitude_rows,
+    recover_nes_pivots,
     scale_amplitude,
     scaled_wavefunction,
     wavefunction_values,
@@ -60,48 +64,28 @@ def _eval_family_polar_no_grad(
     amp_chunks: list[torch.Tensor] = []
     scale_chunks: list[torch.Tensor] = []
     amp_fn = getattr(family, "amplitude", None)
-    for batch in states.split(chunk_size):
-        if is_multi:
-            logs = family(batch)
-        else:
-            logs = wavefunction_values(family, batch).unsqueeze(1)
+    batches = states.split(chunk_size)
+    checks = torch.empty(len(batches), dtype=torch.int8, device=states.device)
+    forward_error = None
+    for i, batch in enumerate(batches):
+        try:
+            logs = family(batch) if is_multi else wavefunction_values(family, batch).unsqueeze(1)
+        except (MemoryError, torch.OutOfMemoryError):
+            raise
+        except Exception as error:
+            forward_error = error
+            break
         log_real = logs.real.to(torch.float64)
         is_node = log_real.isneginf()
-        has_nan = log_real.isnan() | (
-            logs.imag.isnan() if logs.is_complex() else torch.zeros_like(is_node)
-        )
-        if bool(has_nan.any()):
-            raise NumericalValueError("wavefunction returned NaN log amplitudes in apply_operator")
+        has_nan = log_real.isnan()
         bad = log_real.isposinf()
-        if logs.is_complex():
-            bad = bad | (~logs.imag.isfinite() & ~is_node)
-        if bool(bad.any()):
-            if amp_fn is None:
-                raise NumericalValueError(
-                    "wavefunction returned nonfinite log amplitudes in apply_operator"
-                )
-            raw = amp_fn(batch, log_scale=0.0)
-            if not is_multi:
-                raw = raw.unsqueeze(1)
-            raw = raw.to(torch.complex128 if raw.is_complex() else torch.float64)
-            if not bool(torch.isfinite(raw).all()):
-                raise NumericalValueError(
-                    "wavefunction amplitude returned nonfinite values in apply_operator"
-                )
-            mag = raw.abs()
-            nz = mag > 0
-            shift = torch.where(nz, mag.log(), torch.zeros_like(mag))
-            unit = torch.where(
-                nz, raw / torch.where(nz, mag, torch.ones_like(mag)), torch.zeros_like(raw)
-            )
-            amp_chunks.append(unit)
-            scale_chunks.append(shift.to(torch.float64))
-            continue
         shift = torch.where(is_node, torch.zeros_like(log_real), log_real)
         if logs.is_complex():
-            safe_imag = torch.where(is_node, torch.zeros_like(logs.imag), logs.imag).to(
-                torch.float64
-            )
+            imag = logs.imag
+            nonfinite_phase = ~imag.isfinite()
+            has_nan |= imag.isnan()
+            bad |= nonfinite_phase & ~is_node
+            safe_imag = imag.masked_fill(is_node | nonfinite_phase, 0).to(torch.float64)
             if getattr(family, "real_amplitudes", False) is True:
                 unit = torch.where(is_node, torch.zeros_like(shift), torch.cos(safe_imag))
             else:
@@ -110,8 +94,44 @@ def _eval_family_polar_no_grad(
                 )
         else:
             unit = torch.where(is_node, torch.zeros_like(shift), torch.ones_like(shift))
+        torch.amax(torch.where(has_nan, 2, bad.to(torch.int8)), dim=(0, 1), out=checks[i])
         amp_chunks.append(unit)
         scale_chunks.append(shift)
+
+    # Read the flags together so every inference tile can stay on the device stream.
+    for i, status in enumerate(checks[: len(amp_chunks)].tolist()):
+        if status == 0:
+            continue
+        if status == 2:
+            raise NumericalValueError("wavefunction returned NaN log amplitudes in apply_operator")
+        if amp_fn is None:
+            raise NumericalValueError(
+                "wavefunction returned nonfinite log amplitudes in apply_operator"
+            )
+        raw = amp_fn(batches[i], log_scale=0.0)
+        if not is_multi:
+            raw = raw.unsqueeze(1)
+        raw = raw.to(torch.complex128 if raw.is_complex() else torch.float64)
+        if not bool(torch.isfinite(raw).all()):
+            raise NumericalValueError(
+                "wavefunction amplitude returned nonfinite values in apply_operator"
+            )
+        if raw.is_complex():
+            component = torch.maximum(raw.real.abs(), raw.imag.abs())
+            bound = component.masked_fill(component == 0, 1)
+            raw = torch.complex(raw.real / bound, raw.imag / bound)
+            component_log = bound.log()
+        else:
+            component_log = 0.0
+        mag = raw.abs()
+        nz = mag > 0
+        scale_chunks[i] = (mag.log() + component_log).masked_fill(~nz, 0)
+        amp_chunks[i] = torch.where(
+            nz, raw / torch.where(nz, mag, torch.ones_like(mag)), torch.zeros_like(raw)
+        )
+
+    if forward_error is not None:
+        raise forward_error
     dtype = amp_chunks[0].dtype
     for c in amp_chunks[1:]:
         dtype = torch.promote_types(dtype, c.dtype)
@@ -379,12 +399,46 @@ def apply_operator(
     Returns shape ``[B, K]`` for a multi-state family (having ``.n_states``) or
     ``[B]`` for an ordinary single-state ``nn.Module``.
     """
+    return cast(
+        torch.Tensor,
+        _apply_operator(
+            H,
+            family,
+            x,
+            log_scale=log_scale,
+            chunk_size=chunk_size,
+            execution=execution,
+            method=method,
+            threshold=threshold,
+            n_draws=n_draws,
+            generator=generator,
+        ),
+    )
+
+
+def _apply_operator(
+    H,
+    family,
+    x,
+    *,
+    log_scale: float | torch.Tensor = 0.0,
+    chunk_size=4096,
+    execution="auto",
+    method="exact",
+    threshold=0.0,
+    n_draws=100,
+    generator=None,
+    return_polar=False,
+    neighbor_chunk_size=None,
+):
     validate_execution(execution)
     if method not in ("exact", "semistochastic"):
         raise ValueError("apply_operator method must be 'exact' or 'semistochastic'")
     chunk_size = index(chunk_size)
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
+    if neighbor_chunk_size is None:
+        neighbor_chunk_size = chunk_size
     x, dims = configurations_for_rows(H, x, execution)
     is_multi = hasattr(family, "n_states")
     n_states = int(getattr(family, "n_states", 1))
@@ -392,10 +446,14 @@ def apply_operator(
     target_scale = log_scale_axes(log_scale, b, n_states, x.device).expand(b, n_states)
     if b == 0:
         empty = torch.empty((0, n_states), dtype=torch.complex128, device=x.device)
+        if return_polar:
+            return empty, empty.real
         return empty if is_multi else empty[:, 0]
 
     nvidia = is_nvidia(x.device)
     grad_enabled = torch.is_grad_enabled()
+    if return_polar and grad_enabled:
+        raise ValueError("polar operator action requires a frozen wavefunction evaluation")
     if method == "exact" or threshold <= 0.0:
         row_plan = exact_rows(H, x, chunk_size, execution, nvidia)
         row_eval = row_plan.evaluate
@@ -443,7 +501,7 @@ def apply_operator(
             if len(nbr_states):
                 combined = torch.cat((centers, nbr_states), dim=0)
                 uniq, inv = _unique_state_rows(combined, dims, execution)
-                uniq_amp, uniq_scale = _eval_family_polar_no_grad(family, uniq, chunk_size)
+                uniq_amp, uniq_scale = _eval_family_polar_no_grad(family, uniq, neighbor_chunk_size)
                 c_inv = inv[: len(centers)]
                 n_inv = inv[len(centers) :]
                 center_amp, center_scale = uniq_amp[c_inv], uniq_scale[c_inv]
@@ -454,7 +512,7 @@ def apply_operator(
                 center_amp, center_scale = uniq_amp[inv], uniq_scale[inv]
                 nbr_amp = center_amp.new_empty((0, n_states))
                 nbr_scale = center_scale.new_empty((0, n_states))
-            if center_inverse is not None:
+            if center_inverse is not None or return_polar:
                 res, peak_part = _reduce_polar_rows(
                     diagonal,
                     offsets,
@@ -468,15 +526,18 @@ def apply_operator(
                 )
                 peak_outputs.append(peak_part)
             else:
-                res = _reduce_polar_rows(
-                    diagonal,
-                    offsets,
-                    values,
-                    center_amp,
-                    center_scale,
-                    nbr_amp,
-                    nbr_scale,
-                    scale_chunk,
+                res = cast(
+                    torch.Tensor,
+                    _reduce_polar_rows(
+                        diagonal,
+                        offsets,
+                        values,
+                        center_amp,
+                        center_scale,
+                        nbr_amp,
+                        nbr_scale,
+                        scale_chunk,
+                    ),
                 )
         else:
             assert scale_chunk is not None
@@ -526,12 +587,96 @@ def apply_operator(
     for part in outputs[1:]:
         out_dtype = torch.promote_types(out_dtype, part.dtype)
     result = torch.cat([part.to(out_dtype) for part in outputs], dim=0)
-    if center_inverse is not None:
-        uniq_peak = torch.cat(peak_outputs, dim=0)
-        result = scale_amplitude(
-            result[center_inverse], uniq_peak[center_inverse] - orig_target_scale
-        )
+    if peak_outputs:
+        peak = torch.cat(peak_outputs, dim=0)
+        if center_inverse is not None:
+            result, peak = result[center_inverse], peak[center_inverse]
+        if return_polar:
+            return result, peak
+        result = scale_amplitude(result, peak - orig_target_scale)
     return result if is_multi else result[:, 0]
+
+
+def nes_operator_rows(H, family, rows, phi, col_scales, chunk_size, **action_options):
+    """Evaluate amplitudes and a single sampled action in the same frozen row gauge."""
+    phi, row_offsets = recover_amplitude_rows(family, rows, phi, col_scales, chunk_size)
+    k = phi.shape[-1]
+    tuples = rows.reshape(len(rows) // k, k, rows.shape[-1])
+    pivots = recover_nes_pivots(family, tuples, phi.reshape(-1, k, k), col_scales, chunk_size)
+    if row_offsets is None and pivots is None:
+        action = cast(
+            torch.Tensor,
+            _apply_operator(
+                H,
+                family,
+                rows,
+                log_scale=col_scales[None, :],
+                chunk_size=chunk_size,
+                **action_options,
+            ),
+        )
+        return phi, action, None, None
+
+    units, peak = _apply_operator(
+        H, family, rows, chunk_size=chunk_size, return_polar=True, **action_options
+    )
+    if row_offsets is None:
+        row_offsets = phi.real.new_zeros(len(rows))
+    column_offsets = phi.real.new_zeros((len(tuples), k))
+    if pivots is not None:
+        indices, balanced, pivot_rows, pivot_columns = pivots
+        phi.reshape(-1, k, k)[indices] = balanced
+        row_offsets.reshape(-1, k)[indices] = pivot_rows
+        column_offsets[indices] = pivot_columns
+    gauges = col_scales + row_offsets[:, None]
+    if pivots is not None:
+        gauges = gauges + column_offsets[:, None, :].expand(-1, k, -1).reshape_as(phi)
+    action_log = units.abs().log() + peak - gauges
+    # When a row shift would erase a finite amplitude, move the excess into its action column.
+    recovered = row_offsets.ne(0)
+    if pivots is not None:
+        recovered = recovered | column_offsets.ne(0).any(dim=1).repeat_interleave(k)
+    phi_sizes = phi.abs()
+    floor = phi_sizes.masked_fill(phi_sizes.eq(0), torch.inf).amin(dim=-1).log()
+    shift = torch.minimum(
+        (action_log.amax(dim=-1) - 700.0).clamp_min(0), (floor + 740.0).clamp_min(0)
+    )
+    shift = torch.where(recovered, shift, 0)
+    recover_tuple = recovered.reshape(-1, k).any(dim=1)
+    excess = (action_log - shift[:, None]).reshape(-1, k, k).amax(dim=1) - 700.0
+    pre_columns = torch.where(recover_tuple[:, None], excess.clamp_min(0), 0)
+    flat_columns = pre_columns[:, None, :].expand(-1, k, k).reshape_as(phi)
+    balanced_phi = scale_amplitude(phi, -shift[:, None] - flat_columns)
+    row_offsets = row_offsets + shift
+    action = scale_amplitude(units, peak - (gauges + shift[:, None] + flat_columns))
+    underflow = (phi.ne(0) & balanced_phi.eq(0)).any()
+    if bool(underflow | ~balanced_phi.isfinite().all() | ~action.isfinite().all()):
+        raise NumericalValueError("NES amplitude and action cannot share an FP64 row gauge")
+    phi_bal, row_rebalance, col_offsets = equilibrate_nes_tuples(
+        balanced_phi.reshape(-1, k, k), recover_tuple, action.reshape(-1, k, k)
+    )
+    row_offsets = row_offsets.reshape(-1, k) + row_rebalance
+    col_offsets = col_offsets + pre_columns + column_offsets
+    gauges = col_scales + row_offsets[:, :, None] + col_offsets[:, None, :]
+    phi_bal = fill_nes_amplitudes(family, rows, phi_bal, gauges, recover_tuple, chunk_size)
+    action = scale_amplitude(units, peak - gauges.reshape_as(action))
+    action_loss = (recover_tuple.repeat_interleave(k)[:, None] & units.ne(0) & action.eq(0)).any()
+    if bool(action_loss | ~action.isfinite().all()):
+        raise NumericalValueError("NES tuple action cannot share an FP64 gauge")
+    return phi_bal.reshape_as(phi), action, row_offsets.flatten(), col_offsets
+
+
+def weight_nes_matrix(matrix, weights, col_offsets):
+    if col_offsets is None:
+        return matrix * weights[:, None, None]
+    # Phi and B were both scaled on the right, so the solve changed by similarity.
+    shift = col_offsets[:, None, :] - col_offsets[:, :, None] + weights.log()[:, None, None]
+    restored = scale_amplitude(matrix, shift)
+    if not bool(restored.isfinite().all()):
+        raise NumericalValueError(
+            "weighted NES matrix cannot be represented in the common column gauge"
+        )
+    return restored
 
 
 def apply_operator_pair(

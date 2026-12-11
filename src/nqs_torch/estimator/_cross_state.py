@@ -23,7 +23,7 @@ from ._spin import SpinSquaredOperator
 
 @dataclass(frozen=True)
 class GeneralizedRitzResult:
-    """Physical whitening and generalized Ritz eigenproblem solution."""
+    """Generalized Ritz result with the supplied Gram spectrum and equilibrated rank."""
 
     energies: torch.Tensor
     eigenvectors: torch.Tensor
@@ -65,6 +65,63 @@ class SubspaceEstimate:
     sampling_diagnostics: dict[str, Any] = field(default_factory=dict)
 
 
+def _gram_column_norms(overlap: torch.Tensor) -> torch.Tensor:
+    diagonal = overlap.diagonal().real
+    return diagonal.abs().sqrt().masked_fill(diagonal == 0, 1.0)
+
+
+def _divide_ritz_coordinates(matrix: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    if matrix.is_complex():
+        return torch.view_as_complex(torch.view_as_real(matrix.resolve_conj()) / scale[..., None])
+    return matrix / scale
+
+
+def _equilibrate_ritz(matrix: torch.Tensor, norms: torch.Tensor) -> torch.Tensor:
+    rows, columns = norms[:, None], norms[None, :]
+    products = rows * columns
+    subnormal = products < torch.finfo(norms.dtype).tiny
+    # Both norms are below one for subnormal products, so divide by them separately.
+    first = torch.where(subnormal, rows, 1.0)
+    last = torch.where(subnormal, columns, products)
+    return _divide_ritz_coordinates(_divide_ritz_coordinates(matrix, first), last)
+
+
+def _hermitian_part(matrix: torch.Tensor) -> torch.Tensor:
+    summed = matrix + matrix.mH
+    return torch.where(summed.isfinite(), 0.5 * summed, 0.5 * matrix + 0.5 * matrix.mH)
+
+
+def _scaled_frobenius(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    components = torch.view_as_real(matrix.resolve_conj()) if matrix.is_complex() else matrix
+    peak = components.abs().amax()
+    scale = peak.masked_fill(peak == 0, 1.0)
+    return scale, torch.linalg.vector_norm(_divide_ritz_coordinates(matrix, scale))
+
+
+def _antihermitian_norm(matrix: torch.Tensor, tolerance: float | None, name: str) -> float:
+    difference = matrix - matrix.mH
+    finite_difference = difference.isfinite().all()
+    skew = torch.where(finite_difference, difference, 0.5 * matrix - 0.5 * matrix.mH)
+    scale, defect = _scaled_frobenius(skew)
+    defect = defect * torch.where(finite_difference, 0.5, 1.0)
+    norm = float(defect * scale)
+    if tolerance is None:
+        return norm
+    if tolerance == 0:
+        exceeds = not torch.equal(matrix, matrix.mH)
+    else:
+        matrix_scale, matrix_norm = _scaled_frobenius(matrix)
+        common = torch.maximum(scale, matrix_scale)
+        limit = torch.maximum(
+            common.new_tensor(tolerance) / common,
+            tolerance * (matrix_norm * (matrix_scale / common)),
+        )
+        exceeds = bool(defect * (scale / common) > limit)
+    if exceeds:
+        raise ValueError(f"{name} matrix anti-Hermitian component {norm:.3e} exceeds tolerance")
+    return norm
+
+
 def solve_generalized_ritz(
     overlap: torch.Tensor,
     hamiltonian: torch.Tensor,
@@ -74,11 +131,11 @@ def solve_generalized_ritz(
     hermitian_tol: float | None = None,
     compute_nes_direct: bool = True,
 ) -> GeneralizedRitzResult:
-    """Solve H C = S C diag(E) via Hermitian whitening with explicit rank and Hermiticity diagnostics.
+    """Solve H C = S C diag(E) with rank tested in unit-norm column coordinates.
 
-    Never clamps negative Gram eigenvalues or silently takes ``.real`` of non-Hermitian
-    eigenvectors. Inspects anti-Hermitian norms first and retains complex eigenvalues
-    of ``S^{-1} H`` separately as ``nes_direct_eigenvalues``.
+    The eigenvectors are returned in the supplied coordinates, as are the Gram
+    spectrum and anti-Hermitian norms. The complex spectrum of ``S^{-1} H`` is
+    retained separately as ``nes_direct_eigenvalues`` when available.
     """
     if (
         overlap.ndim != 2
@@ -96,24 +153,16 @@ def solve_generalized_ritz(
     if not torch.isfinite(S_raw).all() or not torch.isfinite(H_raw).all():
         raise ValueError("overlap and hamiltonian matrices must be finite")
 
-    S_ah = 0.5 * (S_raw - S_raw.mH)
-    H_ah = 0.5 * (H_raw - H_raw.mH)
-    s_norm = float(torch.linalg.norm(S_raw).item())
-    h_norm = float(torch.linalg.norm(H_raw).item())
-    ah_s = float(torch.linalg.norm(S_ah).item())
-    ah_h = float(torch.linalg.norm(H_ah).item())
-    if hermitian_tol is not None:
-        if ah_s > hermitian_tol * max(1.0, s_norm):
-            raise ValueError(
-                f"overlap matrix anti-Hermitian component {ah_s:.3e} exceeds tolerance"
-            )
-        if ah_h > hermitian_tol * max(1.0, h_norm):
-            raise ValueError(
-                f"Hamiltonian matrix anti-Hermitian component {ah_h:.3e} exceeds tolerance"
-            )
+    ah_s = _antihermitian_norm(S_raw, hermitian_tol, "overlap")
+    ah_h = _antihermitian_norm(H_raw, hermitian_tol, "Hamiltonian")
 
-    S_herm = 0.5 * (S_raw + S_raw.mH)
-    H_herm = 0.5 * (H_raw + H_raw.mH)
+    norms = _gram_column_norms(S_raw)
+    S_balanced = _equilibrate_ritz(S_raw, norms)
+    H_balanced = _equilibrate_ritz(H_raw, norms)
+    if not torch.isfinite(S_balanced).all() or not torch.isfinite(H_balanced).all():
+        raise ValueError("overlap and Hamiltonian must remain finite after column equilibration")
+    S_herm = _hermitian_part(S_balanced)
+    H_herm = _hermitian_part(H_balanced)
 
     gram_eigs, U = torch.linalg.eigh(S_herm)
     min_eig = float(gram_eigs[0].item())
@@ -141,31 +190,34 @@ def solve_generalized_ritz(
     s_keep = gram_eigs[keep]
     W = U_keep * s_keep.rsqrt()[None, :]
     H_white = W.mH @ H_herm @ W
-    H_white = 0.5 * (H_white + H_white.mH)
+    H_white = _hermitian_part(H_white)
     energies, V = torch.linalg.eigh(H_white)
-    C = W @ V
+    balanced_vectors = W @ V
 
-    ident = torch.eye(eff_rank, dtype=dtype, device=C.device)
-    ortho_err = float(torch.linalg.norm(C.mH @ S_herm @ C - ident).item())
+    ident = torch.eye(eff_rank, dtype=dtype, device=balanced_vectors.device)
+    ortho_err = float(
+        torch.linalg.norm(balanced_vectors.mH @ S_herm @ balanced_vectors - ident).item()
+    )
 
     nes_direct = None
     if compute_nes_direct and not rank_deficient:
         try:
-            nes_mat = torch.linalg.solve(S_raw, H_raw)
+            nes_mat = torch.linalg.solve(S_balanced, H_balanced)
             nes_direct = torch.linalg.eigvals(nes_mat)
         except RuntimeError:
             nes_direct = None
 
+    supplied_gram_eigs = torch.linalg.eigvalsh(_hermitian_part(S_raw))
     return GeneralizedRitzResult(
         energies=energies.to(torch.float64),
-        eigenvectors=C,
-        gram_eigenvalues=gram_eigs.to(torch.float64),
+        eigenvectors=_divide_ritz_coordinates(balanced_vectors, norms[:, None]),
+        gram_eigenvalues=supplied_gram_eigs,
         effective_rank=eff_rank,
         rank_deficient=rank_deficient,
         orthonormality_error=ortho_err,
         anti_hermitian_S_norm=ah_s,
         anti_hermitian_H_norm=ah_h,
-        min_gram_eigenvalue=min_eig,
+        min_gram_eigenvalue=float(supplied_gram_eigs[0].item()),
         nes_direct_eigenvalues=nes_direct,
     )
 
@@ -275,6 +327,7 @@ class _JackknifeStats:
     invalid_reasons: tuple[str, ...]
     blocking_scheme: str
     degenerate_clusters: tuple[tuple[int, ...], ...] = ()
+    state_chain_importance_ess: list[float] | None = None
 
 
 DEFAULT_DEGENERACY_GAP_TOL: float = 1e-5
@@ -349,6 +402,13 @@ def _largest_equal_blocks(total: int, max_blocks: int) -> int | None:
     return None
 
 
+def _leave_one_block_sum(blocks: torch.Tensor) -> torch.Tensor:
+    zero = torch.zeros_like(blocks[:1])
+    left = torch.cat((zero, blocks[:-1].cumsum(0)))
+    right = torch.cat((blocks[1:].flip((0,)).cumsum(0).flip((0,)), zero))
+    return left + right
+
+
 def _jackknife_ritz(
     weights: torch.Tensor,
     f: torch.Tensor,
@@ -388,6 +448,7 @@ def _jackknife_ritz(
         scheme: str = "none",
         min_rep_rank: int | None = None,
         inv_blocks: int = 0,
+        chain_ess: list[float] | None = None,
     ) -> _JackknifeStats:
         return _JackknifeStats(
             energy_errors=None,
@@ -402,6 +463,7 @@ def _jackknife_ritz(
             invalid_reasons=reasons,
             blocking_scheme=scheme,
             degenerate_clusters=clusters,
+            state_chain_importance_ess=chain_ess,
         )
 
     if n_blocks < 2:
@@ -566,7 +628,15 @@ def _jackknife_ritz(
     S_blocks = parallel.sum_(S_blocks_local)
     H_blocks = parallel.sum_(H_blocks_local)
     S_tot = S_blocks.sum(dim=0)
-    H_tot = H_blocks.sum(dim=0)
+    S_omit = _leave_one_block_sum(S_blocks)
+    H_omit = _leave_one_block_sum(H_blocks)
+    chain_ess = None
+    if scheme == "chain_groups":
+        chain_mass = S_blocks.diagonal(dim1=-2, dim2=-1).real
+        total_mass = S_tot.diagonal().real
+        fractions = chain_mass / total_mass.masked_fill(total_mass == 0, 1.0)
+        sum_squares = fractions.square().sum(dim=0)
+        chain_ess = sum_squares.masked_fill(sum_squares == 0, torch.inf).reciprocal().tolist()
 
     eigs_list: list[torch.Tensor] = []
     gaps_list: list[torch.Tensor] = []
@@ -574,9 +644,7 @@ def _jackknife_ritz(
     invalid_reasons: list[str] = []
     min_rep_rank: int | None = None
 
-    for blk in range(m_blocks):
-        S_loo = S_tot - S_blocks[blk]
-        H_loo = H_tot - H_blocks[blk]
+    for S_loo, H_loo in zip(S_omit, H_omit, strict=True):
         try:
             res = solve_generalized_ritz(
                 S_loo, H_loo, rank_tol=rank_tol, require_full_rank=False, compute_nes_direct=False
@@ -608,6 +676,7 @@ def _jackknife_ritz(
             scheme=scheme,
             min_rep_rank=min_rep_rank,
             inv_blocks=invalid_blocks,
+            chain_ess=chain_ess,
         )
 
     stacked = torch.stack(eigs_list, dim=0)  # [m_blocks, tgt_rank]
@@ -632,6 +701,7 @@ def _jackknife_ritz(
         invalid_reasons=(),
         blocking_scheme=scheme,
         degenerate_clusters=clusters,
+        state_chain_importance_ess=chain_ess,
     )
 
 
@@ -847,9 +917,7 @@ def estimate_subspace(
     # Cross-estimated <H psi_a | H psi_b> (exact when action is exact; avoids action variance bias in semi!)
     H2_sub = parallel.sum_((weights[:, None] * h_c).mH @ h2_c)
 
-    diag_s = S.diagonal().real.clamp_min(1e-300)
-    inv_sqrt_d = diag_s.rsqrt()
-    norm_S = S * (inv_sqrt_d[:, None] * inv_sqrt_d[None, :])
+    norm_S = _equilibrate_ritz(S, _gram_column_norms(S))
 
     ritz = solve_generalized_ritz(
         S,
@@ -946,6 +1014,7 @@ def estimate_subspace(
             "invalid_blocks": 0,
             "invalid_reasons": [],
             "blocking_scheme": "exact_sum",
+            "state_chain_importance_ess": None,
             "degenerate_clusters": [
                 list(c)
                 for c in _find_degenerate_clusters(ritz.energies, gap_tol=degeneracy_gap_tol)
@@ -983,6 +1052,7 @@ def estimate_subspace(
             "invalid_blocks": jk.invalid_blocks,
             "invalid_reasons": list(jk.invalid_reasons),
             "blocking_scheme": jk.blocking_scheme,
+            "state_chain_importance_ess": jk.state_chain_importance_ess,
             "degenerate_clusters": [list(c) for c in jk.degenerate_clusters],
             "degeneracy_gap_tol": float(degeneracy_gap_tol),
             "degeneracy_clustering_basis": "point_estimate_absolute_gap",

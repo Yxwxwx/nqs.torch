@@ -8,7 +8,8 @@ from typing import Callable
 import torch
 from torch.func import jvp as func_jvp
 
-from nqs_torch._precision.failure import NumericalFailure
+from nqs_torch._precision.failure import NumericalFailure, NumericalValueError
+from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.linalg import repeated_rows
 
@@ -239,6 +240,55 @@ def node_safe_det_and_cofactors(
         return det.masked_fill(repeated_rows(matrix, signed=True), 0), cof, suspect
 
 
+def _log_cofactors(matrix):
+    order = matrix.shape[-1]
+    if order == 1:
+        return torch.ones_like(matrix), torch.zeros_like(matrix.real)
+    indices = torch.arange(order, device=matrix.device)
+    kept = indices[:-1] + (indices[:-1] >= indices[:, None])
+    parity = 1 - 2 * ((indices[:, None] + indices) % 2)
+    factors = [
+        torch.linalg.slogdet(matrix[..., row, :][..., kept].transpose(-3, -2))
+        for row in kept.unbind()
+    ]
+    return torch.stack([part.sign for part in factors], -2) * parity, torch.stack(
+        [part.logabsdet for part in factors], -2
+    )
+
+
+def scaled_det_and_action(phi, action, log_multiplier):
+    """Apply a common scale before materializing the determinant and cofactor action."""
+    phase, logs = torch.linalg.slogdet(phi)
+    det = phase * (logs + log_multiplier).exp()
+    signs, magnitudes = _log_cofactors(phi)
+    term_logs = magnitudes + action.abs().log()
+    if not bool((term_logs.isfinite() | term_logs.isneginf()).all()):
+        raise NumericalValueError("NES logarithmic cofactor action is nonfinite")
+    signs = signs * action.sgn()
+    total = torch.zeros_like(det)
+    total_peak = torch.full_like(log_multiplier, -torch.inf)
+    # Sum nearby exponents before moving down, so cancellations expose weaker terms.
+    while bool(term_logs.isfinite().any()):
+        peak = term_logs.amax(dim=(-1, -2))
+        safe_peak = peak.masked_fill(peak.isneginf(), 0)
+        relative = term_logs - safe_peak[..., None, None]
+        band = relative >= -16.0
+        subtotal = (signs * relative.masked_fill(~band, -torch.inf).exp()).sum((-1, -2))
+        term_logs = term_logs.masked_fill(band, -torch.inf)
+        peak = peak.masked_fill(subtotal.eq(0), -torch.inf)
+        combined = torch.maximum(total_peak, peak)
+        safe_combined = combined.masked_fill(combined.isneginf(), 0)
+        total = total * (total_peak - safe_combined).exp() + subtotal * (peak - safe_combined).exp()
+        total_peak = combined.masked_fill(total.eq(0), -torch.inf)
+    return det, scale_amplitude(total, total_peak + log_multiplier)
+
+
+def _rotate_scaled(value, phase, log_multiplier):
+    # A complex unit rotation can overflow even when both input components are finite.
+    shrunk = scale_amplitude(value, log_multiplier.clamp_max(0))
+    return scale_amplitude(shrunk * phase, log_multiplier.clamp_min(0))
+
+
 class _NodeSafeDet(torch.autograd.Function):
     """Polynomial determinant with exact JVP and VJP at both regular and singular matrices.
 
@@ -250,32 +300,42 @@ class _NodeSafeDet(torch.autograd.Function):
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(matrix: torch.Tensor) -> torch.Tensor:
-        if matrix.shape[-1] <= 3:
+    def forward(matrix: torch.Tensor, log_multiplier: torch.Tensor | None) -> torch.Tensor:
+        if matrix.shape[-1] <= 3 and log_multiplier is None:
             det, _ = _minor_det_and_cofactors(matrix)
         else:
             phase, logabs = torch.linalg.slogdet(matrix)
+            if log_multiplier is not None:
+                logabs = logabs + log_multiplier
             det = phase * logabs.exp()
         return det.masked_fill(repeated_rows(matrix, signed=True), 0)
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        (matrix,) = inputs
-        ctx.save_for_backward(matrix)
-        ctx.save_for_forward(matrix)
+        matrix, log_multiplier = inputs
+        ctx.save_for_backward(matrix, log_multiplier)
+        ctx.save_for_forward(matrix, log_multiplier)
 
     @staticmethod
     def backward(ctx, grad_output):  # pyright: ignore[reportIncompatibleMethodOverride]
-        (matrix,) = ctx.saved_tensors
+        matrix, log_multiplier = ctx.saved_tensors
+        cot = grad_output[..., None, None]
+        if log_multiplier is not None:
+            phase, logs = _log_cofactors(matrix)
+            return _rotate_scaled(cot, phase.conj(), logs + log_multiplier[..., None, None]), None
         if torch._C._are_functorch_transforms_active():
             _, cof = _minor_det_and_cofactors(matrix)
         else:
             _, cof, _ = _regular_cofactors(matrix)
-        return grad_output[..., None, None] * cof.conj()
+        return cot * cof.conj(), None
 
     @staticmethod
-    def jvp(ctx, d_matrix):  # pyright: ignore[reportIncompatibleMethodOverride]
-        (matrix,) = ctx.saved_tensors
+    def jvp(ctx, d_matrix, _d_multiplier):  # pyright: ignore[reportIncompatibleMethodOverride]
+        matrix, log_multiplier = ctx.saved_tensors
+        if log_multiplier is not None:
+            phase, logs = _log_cofactors(matrix)
+            differential = _rotate_scaled(d_matrix, phase, logs + log_multiplier[..., None, None])
+            return differential.sum(dim=(-1, -2))
         if torch._C._are_functorch_transforms_active():
             _, cof = _minor_det_and_cofactors(matrix)
         else:
@@ -283,11 +343,14 @@ class _NodeSafeDet(torch.autograd.Function):
         return (cof * d_matrix).sum(dim=(-1, -2))
 
 
-def node_safe_det(matrix: torch.Tensor) -> torch.Tensor:
+def node_safe_det(
+    matrix: torch.Tensor, *, log_multiplier: torch.Tensor | None = None
+) -> torch.Tensor:
     """Differentiable det(M) preserving polynomial JVP/VJP even when det(M) = 0."""
     if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
         raise ValueError("node_safe_det expects square matrices [..., K, K]")
-    return _NodeSafeDet.apply(matrix)
+    scale = None if log_multiplier is None else log_multiplier.detach()
+    return _NodeSafeDet.apply(matrix, scale)
 
 
 def det_action(

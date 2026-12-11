@@ -1,6 +1,7 @@
 """Tiled spin-factor multiplication and determinant sum on occupied spatial rows."""
 
 from functools import partial
+from math import ceil
 
 import torch
 
@@ -8,6 +9,61 @@ from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_triton_cofactors
 
 from ._determinant import _cofactors, accumulate_terms, finish_sum, signed_log
+
+
+def grouped_spin_inference(device, dtype, execution):
+    return (
+        execution == "auto"
+        and dtype == torch.float64
+        and not torch.is_grad_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and nvidia_arch(device) in {(7, 0), (8, 9)}
+    )
+
+
+def _grouped_matrix_bytes(order):
+    return 64 * max(1, order**2) + 128
+
+
+def grouped_spin_capacity(order, budget, gathered_bytes):
+    return max(0, budget - gathered_bytes) // _grouped_matrix_bytes(order)
+
+
+def grouped_spin_row_tile(batch, row_tile, terms, orbital_sets, order, budget, *, align=True):
+    """Reduce LU launches within the same matrix capacity and row limit."""
+    if batch == 0 or orbital_sets < 2:
+        return row_tile
+    gathered_row = 8 * orbital_sets * order**2
+    term_tile_row = terms * _grouped_matrix_bytes(order)
+    max_rows = budget // (gathered_row + term_tile_row)
+    if max_rows == 0:
+        raise MemoryError(
+            "the determinant workspace cannot hold the gathered orbitals and one term tile"
+        )
+    row_tile = min(row_tile, max_rows)
+    if not align:
+        return row_tile
+    rows = min(batch, row_tile)
+
+    def sets_at(rows):
+        return (budget // rows - gathered_row) // term_tile_row
+
+    groups = sets_at(rows)
+    if groups < 2 or groups >= orbital_sets:
+        return row_tile
+    wider_group = ceil(orbital_sets / (ceil(orbital_sets / groups) - 1))
+    candidate = budget // (gathered_row + term_tile_row * wider_group)
+    if candidate == 0 or ceil(batch / candidate) > ceil(batch / rows):
+        return row_tile
+
+    def launches(tile):
+        full, tail = divmod(batch, tile)
+        full_count = ceil(orbital_sets / sets_at(tile))
+        tail_count = ceil(orbital_sets / sets_at(tail)) if tail else 0
+        return full * full_count + tail_count
+
+    return candidate if launches(candidate) < launches(rows) else row_tile
 
 
 def _tiles(spatial, spins, factors, weights, chunk):
@@ -136,12 +192,8 @@ def spin_slater(
         spatial.ndim == 4
         and len(spatial) > 0
         and group_sets >= 2
-        and execution == "auto"
-        and nvidia_arch(spatial.device) == (8, 9)
-        and spatial.dtype == factors.dtype == torch.float64
-        and not torch.is_grad_enabled()
-        and not torch.compiler.is_compiling()
-        and not torch._C._are_functorch_transforms_active()
+        and spatial.dtype == factors.dtype
+        and grouped_spin_inference(spatial.device, spatial.dtype, execution)
     ):
         # Share the occupied spin factors and one batched LU launch across orbital sets.
         peak = spatial.new_full((len(spatial), 1), -torch.inf)
@@ -153,6 +205,7 @@ def spin_slater(
                 spin = group[ids[None, :, None], spins[:, None, :]]
                 matrices = (orbitals[:, :, None] * spin[:, None]).flatten(1, 2)
                 total, peak = accumulate_terms(total, peak, matrices, w.repeat(sets), execution)
+                del matrices, spin
         value, peak = finish_sum(total, peak, scale)
     else:
         value, peak = _SpinSum.apply(

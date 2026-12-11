@@ -11,7 +11,12 @@ from nqs_torch.hilbert._configuration import spin_exchange_invariant
 
 from ._ops._determinant import tile_capacity
 from ._ops._occupation import check_shape, hole_phase, occupied_rows
-from ._ops._spin_slater import spin_slater
+from ._ops._spin_slater import (
+    grouped_spin_capacity,
+    grouped_spin_inference,
+    grouped_spin_row_tile,
+    spin_slater,
+)
 from .spin import SpinExpansion, prepare_spin_expansion, projected_loss, verify_expansion
 from .spin._cg_tree import tree_data, validate_tree
 
@@ -334,7 +339,7 @@ class SpinAdaptedNNBF(nn.Module):
         terms = min(self._term_cap, self.n_spin_terms, capacity)
         return max(1, capacity // terms), terms
 
-    def _inference_chunk(self, sample_chunk, term_chunk, factors, weights):
+    def _inference_chunk(self, batch, sample_chunk, term_chunk, factors, weights, can_group):
         from nqs_torch._native import native_operator
 
         order = self.n_effective_electrons
@@ -355,14 +360,49 @@ class SpinAdaptedNNBF(nn.Module):
             # and small indexing/polar tensors; no cofactor buffers are live.
             capacity = self._operator_budget // (40 * order**2 + 128)
             return max(sample_chunk, capacity // term_chunk)
+        if can_group:
+            return grouped_spin_row_tile(
+                batch,
+                sample_chunk,
+                term_chunk,
+                self._n_orbital_sets,
+                order,
+                self._operator_budget,
+            )
         return sample_chunk
 
     def _evaluate(self, x, log_scale):
         check_shape(x, self._identity["sites"])
         sample_chunk, term_chunk = self._tile_sizes(len(x))
         factors, weights = self._spin_tensors()
-        inference_chunk = self._inference_chunk(sample_chunk, term_chunk, factors, weights)
+        can_group = (
+            self._n_orbital_sets > 1
+            and self.real_amplitudes
+            and grouped_spin_inference(factors.device, factors.dtype, self.execution)
+        )
         columns = self.n_spatial_columns
+        core_row_cap = None
+        if can_group and len(x):
+            order = self.n_effective_electrons
+            gathered_one = 8 * self._n_orbital_sets * order**2
+            per_row_capacity = grouped_spin_capacity(order, self._operator_budget, gathered_one)
+            can_group = per_row_capacity > 0
+            if can_group:
+                term_chunk = min(term_chunk, per_row_capacity)
+            if len(self._core_spin):
+                # Core expansion holds the gathered columns and expanded result together.
+                expansion_row = 8 * self._n_orbital_sets * order * (columns + order)
+                core_row_cap = self._operator_budget // max(1, expansion_row)
+                if core_row_cap == 0:
+                    raise MemoryError(
+                        "the determinant workspace cannot expand one gathered core row"
+                    )
+                sample_chunk = min(sample_chunk, core_row_cap)
+        inference_chunk = self._inference_chunk(
+            len(x), sample_chunk, term_chunk, factors, weights, can_group
+        )
+        if core_row_cap is not None:
+            inference_chunk = min(inference_chunk, core_row_cap)
         result = []
         scales = (
             log_scale.split(inference_chunk)
@@ -461,9 +501,14 @@ class SpinAdaptedNNBF(nn.Module):
                         self.execution,
                         real_projection,
                         phase,
-                        self._operator_budget // (64 * max(1, occupied.shape[1] ** 2) + 128),
+                        grouped_spin_capacity(
+                            occupied.shape[1],
+                            self._operator_budget,
+                            gathered.numel() * gathered.element_size(),
+                        ),
                     )
                 )
+                del gathered
         return result[0] if len(result) == 1 else torch.cat(result)
 
     def precision_components(self):

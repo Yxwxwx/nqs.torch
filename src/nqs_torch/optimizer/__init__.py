@@ -17,6 +17,7 @@ from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors
 
+from ._bounded_sgd import BoundedSGD
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
@@ -214,9 +215,12 @@ class MinSR:
         budget = self.memory_budget_bytes
         if budget == "auto":
             raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
-        # Use the worst input-rank allocation in the shared storage decision.
+        # All ranks need the same storage layout and collective tiling.
         if parallel.group is not None:
-            replicated = parallel.max_(rows.new_tensor(replicated, dtype=torch.int64)).item()
+            replicated, neg_budget = parallel.max_(
+                rows.new_tensor([replicated, -budget], dtype=torch.int64)
+            ).tolist()
+            budget = -neg_budget
         layout = self._layout(counts, parallel, replicated, budget, device=rows.device)
         row_bytes = rows.element_size() * global_rows
         retained = replicated
@@ -245,9 +249,14 @@ class MinSR:
                 raise MemoryError(
                     f"dense log derivatives and solve require about {minimum} bytes; limit {budget}"
                 )
-        whitened = rows if inv_sqrt is None else before_collective(torch.mul, rows, inv_sqrt)
-        local_epsilon = qgt.realify_euclidean(target) if euclidean else qgt.realify(target)
-        rhs_force = parallel.sum_(rows.T @ local_epsilon)
+
+        def _local_rhs():
+            whitened_rows = rows if inv_sqrt is None else rows * inv_sqrt
+            epsilon = qgt.realify_euclidean(target) if euclidean else qgt.realify(target)
+            return whitened_rows, epsilon, torch.mv(rows.T, epsilon)
+
+        whitened, local_epsilon, local_force = before_collective(_local_rhs)
+        rhs_force = parallel.sum_(local_force)
         if use_implicit_dual:
             force_norm = rhs_force.norm()
             scale = torch.where(force_norm == 0, 1, force_norm)
@@ -568,4 +577,4 @@ class MatrixFreeSR:
 
 from ._excited_solver import solve_natural_gradient  # noqa: E402
 
-__all__ = ["MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]
+__all__ = ["BoundedSGD", "MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]

@@ -15,7 +15,14 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
-from nqs_torch._wavefunction import amplitude_from_logs, wavefunction_values
+from nqs_torch._wavefunction import (
+    amplitude_from_logs,
+    equilibrate_nes_tuples,
+    fill_nes_amplitudes,
+    recover_amplitude_rows,
+    recover_nes_pivots,
+    wavefunction_values,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert._configuration import bounded_dimension
 from nqs_torch.linalg import repeated_rows
@@ -23,6 +30,32 @@ from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
 
 from ._autoregressive import AutoregressiveSampler
 from .rules import ConstrainedRule
+
+
+def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
+    x, weights, counts = batch.configurations, batch.weights, batch.counts
+    w = torch.ones(len(x), dtype=torch.float64, device=x.device)
+    if (weights is not None and weights.is_complex()) or (
+        counts is not None and counts.is_complex()
+    ):
+        statistics = w.new_tensor([0.0, 1.0])
+    else:
+        if weights is not None:
+            w.mul_(weights.detach().to(torch.float64))
+        if counts is not None:
+            w.mul_(counts.to(torch.float64))
+        valid = torch.isfinite(w) & (w >= 0)
+        if weights is not None:
+            valid &= (weights >= 0) & torch.isfinite(weights)
+        if counts is not None:
+            valid &= counts >= 0
+        statistics = torch.stack((w.sum(), (~valid).sum().to(torch.float64)))
+    mass, invalid = parallel.sum_(statistics)
+    if invalid > 0 or not torch.isfinite(mass) or mass <= 0:
+        raise ValueError(
+            f"{type(batch).__name__} needs finite nonnegative weights with positive global mass"
+        )
+    return w / mass
 
 
 @dataclass(frozen=True)
@@ -70,23 +103,7 @@ class MeasureBatch:
 
     def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
         """Return local FP64 weights whose global sum over ``parallel`` equals 1."""
-        x = self.configurations
-        w = torch.ones(len(x), dtype=torch.float64, device=x.device)
-        if self.weights is not None:
-            w.mul_(self.weights.detach().to(torch.float64))
-        if self.counts is not None:
-            w.mul_(self.counts.to(torch.float64))
-        valid = torch.isfinite(w) & (w >= 0)
-        if self.weights is not None:
-            valid &= (self.weights >= 0) & torch.isfinite(self.weights)
-        if self.counts is not None:
-            valid &= self.counts >= 0
-        mass, invalid = parallel.sum_(torch.stack((w.sum(), (~valid).sum().to(torch.float64))))
-        if invalid > 0 or not torch.isfinite(mass) or mass <= 0:
-            raise ValueError(
-                "MeasureBatch needs finite nonnegative weights with positive global mass"
-            )
-        return w / mass
+        return _normalized_batch_weights(self, parallel)
 
 
 @dataclass(frozen=True)
@@ -144,23 +161,7 @@ class TupleBatch:
 
     def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
         """Return local FP64 tuple weights whose global sum over ``parallel`` equals 1."""
-        x = self.configurations
-        w = torch.ones(len(x), dtype=torch.float64, device=x.device)
-        if self.weights is not None:
-            w.mul_(self.weights.detach().to(torch.float64))
-        if self.counts is not None:
-            w.mul_(self.counts.to(torch.float64))
-        valid = torch.isfinite(w) & (w >= 0)
-        if self.weights is not None:
-            valid &= (self.weights >= 0) & torch.isfinite(self.weights)
-        if self.counts is not None:
-            valid &= self.counts >= 0
-        mass, invalid = parallel.sum_(torch.stack((w.sum(), (~valid).sum().to(torch.float64))))
-        if invalid > 0 or not torch.isfinite(mass) or mass <= 0:
-            raise ValueError(
-                "TupleBatch needs finite nonnegative weights with positive global mass"
-            )
-        return w / mass
+        return _normalized_batch_weights(self, parallel)
 
     def coalesce(self) -> "TupleBatch":
         """Coalesce identical complete [K, L] tuples into unique tuples with integer counts."""
@@ -376,16 +377,19 @@ def _eval_family_rows_scaled(
     if n == 0:
         return torch.empty((0, k), dtype=torch.complex128, device=rows.device)
     amp_fn = getattr(family, "amplitude", None)
+    if not getattr(family, "amplitude_supports_matrix_scale", True):
+        amp_fn = None
+    scale = col_scales[None, :]
     chunks = []
     for start in range(0, n, chunk_size):
         sub = rows[start : start + chunk_size]
         if amp_fn is not None:
-            val = amp_fn(sub, log_scale=col_scales[None, :])
+            val = amp_fn(sub, log_scale=scale)
         else:
             logs = family(sub)
             val = amplitude_from_logs(
                 logs.to(torch.complex128 if logs.is_complex() else torch.float64),
-                col_scales[None, :],
+                scale,
             )
         chunks.append(val.to(torch.complex128 if val.is_complex() else torch.float64))
     dt = chunks[0].dtype
@@ -394,27 +398,52 @@ def _eval_family_rows_scaled(
     return torch.cat([c.to(dt) for c in chunks], dim=0)
 
 
-def _det_log_abs_from_phi(phi: torch.Tensor) -> torch.Tensor:
+def _det_log_abs_from_phi(phi, row_scales, family, x, col_scales, chunk_size) -> torch.Tensor:
     if len(phi) == 0:
         return torch.empty(0, dtype=torch.float64, device=phi.device)
     if phi.shape[-1] == 1:
-        return phi[:, 0, 0].abs().log().to(torch.float64)
+        result = phi[:, 0, 0].abs().log().to(torch.float64)
+        return result if row_scales is None else result + row_scales[:, 0]
+    gauge = None
+    if row_scales is not None:
+        recovered = row_scales.ne(0).any(dim=1)
+        phi, row_gauges, col_gauges = equilibrate_nes_tuples(phi, recovered)
+        row_gauges = row_scales + row_gauges
+        gauges = col_scales + row_gauges[:, :, None] + col_gauges[:, None, :]
+        phi = fill_nes_amplitudes(family, x.flatten(0, 1), phi, gauges, recovered, chunk_size)
+        gauge = (row_gauges + col_gauges).sum(dim=1)
     _, logabsdet = torch.linalg.slogdet(phi)
-    return logabsdet.masked_fill(repeated_rows(phi, signed=True), -torch.inf).to(torch.float64)
+    result = logabsdet.masked_fill(repeated_rows(phi, signed=True), -torch.inf).to(torch.float64)
+    if gauge is not None:
+        result = result + gauge
+    if x is not None:
+        pivots = recover_nes_pivots(family, x, phi, col_scales, chunk_size, result.isneginf())
+        if pivots is not None:
+            indices, balanced, row, column = pivots
+            corrected = torch.linalg.slogdet(balanced).logabsdet
+            result[indices] = corrected + row.sum(dim=1) + column.sum(dim=1)
+    return result
+
+
+def _eval_tuple_phi(
+    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return tuple matrices and optional row gauges relative to the common column gauges."""
+    b, k, length = x_tuples.shape
+    flat = x_tuples.reshape(b * k, length)
+    phi = _eval_family_rows_scaled(family, flat, col_scales, max(1, (chunk_size // max(1, k)) * k))
+    phi, row_scales = recover_amplitude_rows(family, flat, phi, col_scales, chunk_size)
+    return phi.reshape(b, k, k), None if row_scales is None else row_scales.reshape(b, k)
 
 
 def _eval_det_log_abs(
     family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
 ) -> torch.Tensor:
-    """Evaluate log |det(exp(-col_scales) * Phi(X))| [B] for tuples [B, K, L] in FP64."""
-    b, k, length = x_tuples.shape
-    if b == 0:
-        return torch.empty(0, dtype=torch.float64, device=x_tuples.device)
-    flat = x_tuples.reshape(b * k, length)
-    phi = _eval_family_rows_scaled(
-        family, flat, col_scales, max(1, (chunk_size // max(1, k)) * k)
-    ).reshape(b, k, k)
-    return _det_log_abs_from_phi(phi)
+    """Evaluate log |det(exp(-col_scales) * Phi(X))| with a restored row gauge."""
+    if len(x_tuples) == 0:
+        return col_scales.new_empty(0)
+    phi, row_scales = _eval_tuple_phi(family, x_tuples, col_scales, chunk_size)
+    return _det_log_abs_from_phi(phi, row_scales, family, x_tuples, col_scales, chunk_size)
 
 
 class GuidedMixture:
@@ -1344,8 +1373,7 @@ class NESMetropolis:
         eps = self.guide_strength if self.mode != "born" else 0.0
         log_eps = log(eps) if eps > 0.0 else -float("inf")
 
-        def log_u_from_phi_and_lr(phi_mat: torch.Tensor, lr_sum: torch.Tensor) -> torch.Tensor:
-            dlog = _det_log_abs_from_phi(phi_mat)
+        def log_u_from_det(dlog: torch.Tensor, lr_sum: torch.Tensor) -> torch.Tensor:
             log_det_sq = 2.0 * (dlog + col_scale_sum)
             if eps <= 0.0:
                 return log_det_sq
@@ -1359,14 +1387,16 @@ class NESMetropolis:
         accepted_total = 0
         attempts_total = 0
         sweeps_done = 0
+        rebalanced_total = 0
 
         def one_sweep(
             cur_x: torch.Tensor,
             cur_lu: torch.Tensor,
             phi_state: torch.Tensor,
             lr_rows: torch.Tensor,
+            row_scales: torch.Tensor | None,
         ):
-            nonlocal accepted_total, attempts_total, sweeps_done
+            nonlocal accepted_total, attempts_total, sweeps_done, rebalanced_total
             for _ in range(self.sweep_size):
                 for replica in range(k):
                     cur_row = cur_x[:, replica, :]
@@ -1394,29 +1424,91 @@ class NESMetropolis:
                     new_phi_row = _eval_family_rows_scaled(
                         family, prop_row, col_scales, chunk_size
                     ).to(phi_state.dtype)
+                    row_peak = new_phi_row.abs().amax(dim=1)
+                    row_finite = row_peak.isfinite()
                     prop_phi = phi_state.clone()
-                    prop_phi[:, replica, :] = new_phi_row
+                    prop_phi[:, replica, :] = torch.where(row_finite[:, None], new_phi_row, 0)
+                    prop_scales = None
+                    if row_scales is not None:
+                        prop_scales = row_scales.clone()
+                        prop_scales[:, replica] = 0
                     prop_lr_sum = lr_rows.sum(dim=1) - lr_rows[:, replica] + prop_row_lr
-                    prop_lu = log_u_from_phi_and_lr(prop_phi, prop_lr_sum)
-                    log_acc = prop_lu - cur_lu
-                    if corr is not None:
-                        log_acc = log_acc + corr.to(torch.float64)
-                    legal = legal & torch.isfinite(prop_lu)
+                    prop_det_log = _det_log_abs_from_phi(
+                        prop_phi, None, family, None, col_scales, chunk_size
+                    )
+                    prop_lu = log_u_from_det(prop_det_log, prop_lr_sum)
                     u = torch.rand(
                         n_chains, dtype=torch.float64, device=device, generator=generator
                     )
-                    accept = legal & (u.clamp_min(1e-300).log() < log_acc)
-                    if bool(accept.any()):
+                    log_u_rand = u.clamp_min(1e-300).log()
+
+                    def acceptance(log_measure):
+                        log_acc = log_measure - cur_lu
+                        if corr is not None:
+                            log_acc = log_acc + corr.to(torch.float64)
+                        return legal & log_measure.isfinite() & (log_u_rand < log_acc)
+
+                    accept = acceptance(prop_lu)
+                    lost_entry = prop_det_log.isneginf() & prop_phi.eq(0).flatten(1).any(dim=1)
+                    row_retry = ~row_finite | row_peak.eq(0) | prop_lu.isnan() | prop_lu.isposinf()
+                    new_range_risk = row_retry | lost_entry
+                    retry = new_range_risk
+                    if prop_scales is not None:
+                        carried_scale = prop_scales.ne(0).any(dim=1)
+                        row_retry |= carried_scale
+                        retry = retry | carried_scale
+                    retry = legal & retry
+                    accepted = int(
+                        torch.where(retry, n_chains + 1, accept.to(torch.int64)).sum().item()
+                    )
+                    if accepted > n_chains:
+                        # A lost column can require recovering an unchanged row.
+                        indices = retry.nonzero().flatten()
+                        retry_x = cur_x[indices]
+                        retry_x[:, replica, :] = prop_row[indices]
+                        recover = row_retry[indices] | ~repeated_rows(retry_x)
+                        indices, retry_x = indices[recover], retry_x[recover]
+                        if len(indices):
+                            retry_phi, offsets = _eval_tuple_phi(
+                                family, retry_x, col_scales, chunk_size
+                            )
+                            prop_phi[indices] = retry_phi.to(prop_phi.dtype)
+                            if prop_scales is None and offsets is not None:
+                                prop_scales = phi_state.real.new_zeros(phi_state.shape[:2])
+                            if prop_scales is not None:
+                                prop_scales[indices] = 0 if offsets is None else offsets
+                            retry_det_log = _det_log_abs_from_phi(
+                                retry_phi, offsets, family, retry_x, col_scales, chunk_size
+                            )
+                            retry_lu = log_u_from_det(retry_det_log, prop_lr_sum[indices])
+                            if bool((retry_lu.isnan() | retry_lu.isposinf()).any()):
+                                raise NumericalValueError(
+                                    "NESMetropolis proposal has nonfinite log measure"
+                                )
+                            prop_lu[indices] = retry_lu
+                        accept = acceptance(prop_lu)
+                        accepted, newly_rebalanced = torch.stack(
+                            (accept.sum(), new_range_risk[indices].sum())
+                        ).tolist()
+                        rebalanced_total += newly_rebalanced
+                    if accepted:
                         cur_x = cur_x.clone()
                         cur_x[:, replica, :] = torch.where(accept[:, None], prop_row, cur_row)
                         phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
                         lr_rows = lr_rows.clone()
                         lr_rows[:, replica] = torch.where(accept, prop_row_lr, lr_rows[:, replica])
                         cur_lu = torch.where(accept, prop_lu, cur_lu)
-                    accepted_total += int(accept.sum().item())
+                        if prop_scales is not None:
+                            merged = (
+                                prop_scales.masked_fill(~accept[:, None], 0)
+                                if row_scales is None
+                                else torch.where(accept[:, None], prop_scales, row_scales)
+                            )
+                            row_scales = merged if bool(merged.ne(0).any()) else None
+                    accepted_total += accepted
                     attempts_total += n_chains
             sweeps_done += 1
-            return cur_x, cur_lu, phi_state, lr_rows
+            return cur_x, cur_lu, phi_state, lr_rows, row_scales
 
         if _warmup_only_sweeps is not None:
             burn_in = _warmup_only_sweeps
@@ -1429,26 +1521,25 @@ class NESMetropolis:
             # Cache each replica row so a proposal evaluates only the changed row.
             cx = x
             rows = cx.flatten(0, 1)
-            cphi = _eval_family_rows_scaled(family, rows, col_scales, chunk_size).reshape(
-                n_chains, k, k
-            )
+            cphi, row_scales = _eval_tuple_phi(family, cx, col_scales, chunk_size)
             clr = guide.log_probability(rows).to(torch.float64).reshape(n_chains, k)
             if bool(torch.isnan(clr).any()) or bool(torch.isposinf(clr).any()):
                 raise NumericalValueError(
                     "nonfinite (NaN or +inf) guide log-probability encountered in NESMetropolis"
                 )
-            clu = log_u_from_phi_and_lr(cphi, clr.sum(dim=1))
+            dlog = _det_log_abs_from_phi(cphi, row_scales, family, cx, col_scales, chunk_size)
+            clu = log_u_from_det(dlog, clr.sum(dim=1))
             if self.mode == "born" and not bool(torch.isfinite(clu).all()):
                 raise NumericalValueError("NESMetropolis Born chains are nodal at the shared scale")
             for _ in range(burn_in):
-                cx, clu, cphi, clr = one_sweep(cx, clu, cphi, clr)
+                cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
             chain_range = (
                 torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
             )
 
             xs, lus, cids, tids = [], [], [], []
             for t in range(steps_needed):
-                cx, clu, cphi, clr = one_sweep(cx, clu, cphi, clr)
+                cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
                 xs.append(cx.clone())
                 lus.append(clu.clone())
                 cids.append(chain_range)
@@ -1473,6 +1564,7 @@ class NESMetropolis:
                 "guide_strength": eps,
                 "guide_anchor_mode": anchor_mode,
                 "anchor_status": anchor_status,
+                "rebalanced_proposals": rebalanced_total,
                 "anchor_witness_from_probe": bool(anchor_probe_attempts > 0),
                 "anchor_probe_attempts": anchor_probe_attempts,
                 "anchor_probes_evaluated": anchor_probes_evaluated,

@@ -11,10 +11,59 @@ from nqs_torch.driver import VMC
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import NNBF
-from nqs_torch.optimizer import QGT, SR, MatrixFreeSR, MinSR
+from nqs_torch.optimizer import QGT, SR, BoundedSGD, MatrixFreeSR, MinSR
 from nqs_torch.sampler import ExactSampler, SampleBatch
 from nqs_torch.vqs import MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_bounded_sgd_preserves_direction_and_restores_cap(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA device is unavailable")
+    p = torch.nn.Parameter(torch.zeros(1, dtype=torch.complex128, device=device))
+    q = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64, device=device))
+    opt = BoundedSGD([{"params": [p]}, {"params": [q], "lr": 0.5}], lr=1.0, max_displacement=1.0)
+    p.grad = p.new_tensor([3e200 + 4e200j])
+    q.grad = q.new_tensor([4e200])
+    scale = 1.0 / np.sqrt(29)
+    opt.step()
+    torch.testing.assert_close(p, p.new_tensor([-(3 + 4j) * scale]), atol=1e-14, rtol=0)
+    torch.testing.assert_close(q, q.new_tensor([-2 * scale]), atol=1e-14, rtol=0)
+    assert torch.equal(p.grad, p.new_tensor([3e200 + 4e200j]))
+    assert torch.equal(q.grad, q.new_tensor([4e200]))
+    assert opt.last_displacement is not None
+    assert opt.last_displacement["clipped_steps"] == 1
+    restored = BoundedSGD([{"params": [p]}, {"params": [q]}], lr=0.1, max_displacement=2.0)
+    restored.load_state_dict(deepcopy(opt.state_dict()))
+    assert restored.last_displacement == opt.last_displacement
+    assert [group["lr"] for group in restored.param_groups] == [1.0, 0.5]
+    assert restored.param_groups[0]["max_displacement"] == 1.0
+    empty = torch.nn.Parameter(q.new_empty(0))
+    empty.grad = empty.new_empty(0)
+    restored.add_param_group({"params": [empty]})
+
+    p.grad = p.new_tensor([0.25j])
+    q.grad = q.new_tensor([0.5])
+    p_ref, q_ref = (torch.nn.Parameter(t.detach().clone()) for t in (p, q))
+    p_ref.grad, q_ref.grad = p.grad.clone(), q.grad.clone()
+    torch.optim.SGD([{"params": [p_ref]}, {"params": [q_ref], "lr": 0.5}], lr=1.0).step()
+    restored.step()
+    assert torch.equal(p, p_ref) and torch.equal(q, q_ref)
+    assert restored.last_displacement is not None
+    assert restored.last_displacement["clipped_steps"] == 1
+
+    q.grad = q.new_tensor([1e200])
+    too_small = BoundedSGD([q], lr=1.0, max_displacement=1e-300)
+    before = q.detach().clone()
+    with pytest.raises(RuntimeError, match="unrepresentable scale"):
+        too_small.step()
+    assert torch.equal(q, before) and too_small.last_displacement is None
+    q.grad = q.new_tensor([1e300])
+    too_small_rate = BoundedSGD([q], lr=1e-100, max_displacement=1e-100)
+    with pytest.raises(RuntimeError, match="unrepresentable scale or learning rate"):
+        too_small_rate.step()
+    assert torch.equal(q, before) and too_small_rate.last_displacement is None
 
 
 def test_dense_solvers_against_complex_numpy_covariance():
