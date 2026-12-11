@@ -7,6 +7,43 @@ import torch
 from nqs_torch import HamiltonianDriver, local_energy
 
 
+@pytest.mark.gpu
+def test_segmented_qc_sampling_preserves_integer_draws():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.local_energy.sample import sample_rows, sample_segments
+    from nqs_torch.hamiltonian._proposal import RNG_STEPS
+
+    sites, electrons = 42, 20
+    rng = np.random.default_rng(318)
+    labels = np.arange(sites) % 4
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
+    driver.initialize_system(sites, sector={0: electrons * 2, 1: 0}, orb_sym=labels)
+    rows, cols = np.tril_indices(sites)
+    charges = labels[rows] ^ labels[cols]
+    p, q = np.tril_indices(len(rows))
+    integrals = 0.01 * rng.normal(size=len(p)) * (charges[p] == charges[q])
+    h = driver.get_qc_hamiltonian(h1e=np.diag(rng.random(sites)), g2e=integrals)
+    x = np.zeros((3, sites), dtype=np.int64)
+    for row in x:
+        row[rng.choice(sites, electrons, replace=False)] |= 1
+        row[rng.choice(sites, electrons, replace=False)] |= 2
+    batch = torch.as_tensor(x, device="cuda")
+    provider = h._plan.logical
+    centers, diagonal, orbital, values = provider.sample_data(batch)
+    codes, dtype_source, diag, orb, fill = provider.sample_segments(batch)
+    torch.testing.assert_close((codes, diag, orb), (centers, diagonal, orbital))
+    assert provider.slots > 131072
+    seed = torch.Generator(device="cuda").manual_seed(19)
+    expected = sample_rows(values, 0.04, 257, seed, RNG_STEPS)
+    actual = sample_segments(
+        dtype_source, len(batch), provider.slots, fill, 0.04, 257, seed.manual_seed(19), RNG_STEPS
+    )
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def molecular_driver(n, irrep=None, *, labels=None):
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
@@ -202,7 +239,7 @@ def test_qc_cuda_rows_and_local_energy():
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
-@pytest.mark.parametrize("sites", [32, 33])
+@pytest.mark.parametrize("sites", [32, 33, 65])
 def test_qc_wide_word(device, sites):
     labels, h1, _, s4, _ = data()
     active = np.array([0, 16, sites - 1])
@@ -227,7 +264,7 @@ def test_qc_wide_word(device, sites):
     elif device == "cuda":
         assert packed is not None
         codes, _, _ = packed
-        torch.testing.assert_close(codes[1], x[:, -1])
+        torch.testing.assert_close(codes[-1], x[:, -1])
     else:
         assert packed is None
     expected, actual = h.connections(x, execution="torch"), h.connections(x)

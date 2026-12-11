@@ -40,9 +40,11 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 
 - **Spin expansion.** The default `decomposition="fourier"` represents the fixed-magnetization spin eigenfunction exactly up to floating-point roundoff. Setting `decomposition="projected_cp"` fits a compact CP tensor decomposition to tolerance (`spin_tol`). Keep in mind that the spin-tensor fitting error and the final wavefunction's $S^2$ residual are distinct quantities and should be verified separately. Use `max_spin_terms`, `max_spin_rank`, and `memory_budget_bytes` to bound expansion size.
 - **Electron–hole duality and precision.** `representation="auto"` switches between electrons and holes based on the smaller effective particle count while restoring the exact electronic Fock phase. High-order determinant sums can experience significant cancellation, so train in `float64` and check the $S^2$ residual.
-- **Reuse and gradients.** Build a reusable plan with `prepare_spin_expansion`, and restore it from checkpoints via `SpinExpansion.from_state_dict`. First derivatives reuse LU factorizations where applicable (including Triton cofactor kernels on eligible V100 `float64` batches) and preserve the exact cofactor gradient at determinant nodes.
+- **Reuse and gradients.** Build a reusable plan with `prepare_spin_expansion`, and restore it from checkpoints via `SpinExpansion.from_state_dict`. Frozen CUDA inference groups equal spatial occupations within each tile and evaluates the backbone once per group. Each electronic configuration retains its own occupied rows, spin factors, and phase. A custom deterministic backbone with batch-independent outputs and no forward side effects can opt in with `rowwise_occupations = True`. Qualified V100 and RTX 4090 D FP64 batches use Triton cofactors with the determinant polynomial derivative at nodes.
 
 See [examples/spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) for both decomposition modes and a custom spin-coupling tree.
+
+With the optional native kernels installed, determinant inference can use a multi-warp panel LU for large real FP64 matrices. On RTX 4090 D, qualified large complex128 batches use batched cuBLAS LU with a Triton phase and log-magnitude reduction. Selection uses the matrix order, batch size, layout, dtype, and GPU architecture.
 
 ## Optimizing a custom ansatz
 

@@ -30,7 +30,10 @@ def _occupied(
     for spin in tl.static_range(bits):
         k = na if spin == 0 else nb
         mode = bits * col + spin
-        if bits * n > 64:
+        if bits * n > 128:
+            source = tl.load(words + (mode[None, :] // 64) * batch + row[:, None], valid, 0)
+            active = ((source.to(tl.uint64) >> (mode[None, :] & 63)) & 1).to(tl.int32)
+        elif bits * n > 64:
             high = tl.load(words + batch + row, row < batch, 0).to(tl.uint64)
             source = tl.where(mode[None, :] < 64, w[:, None], high[:, None])
             active = ((source >> (mode[None, :] & 63)) & 1).to(tl.int32)
@@ -70,6 +73,13 @@ def _double_parity(state, high, i, j, a, b, WORD: tl.constexpr, WIDE: tl.constex
 
 
 @triton.jit
+def _below_word(i, word: tl.constexpr, offset: tl.constexpr):
+    local = i - 64 * offset
+    mask = _bit(i & 63, word) - 1
+    return tl.where(local < 0, 0, tl.where(local >= 64, ~tl.full((), 0, word), mask))
+
+
+@triton.jit
 def _single(
     words,
     orb,
@@ -97,7 +107,6 @@ def _single(
     state = tl.load(words + row)
     onv = state.to(WORD)
     modes: tl.constexpr = bits * n
-    wide: tl.constexpr = modes > 64
     data = orb + row * modes
     i = tl.load(data + tl.load(templates + 2 * slot, slot < n_single, 0))
     a = tl.load(data + tl.load(templates + 2 * slot + 1, slot < n_single, 0))
@@ -112,12 +121,11 @@ def _single(
     )
     real = hr + tl.sum(fr, axis=1)
     imag = hi + tl.sum(fi, axis=1) if COMPLEX else hi
-    mi, qi = _below(i, WORD, wide)
-    ma, qa = _below(a, WORD, wide)
-    parity = libdevice.popc((onv & (mi ^ ma)).to(state.dtype)) + (i < a).to(tl.int32)
-    if wide:
-        high = tl.load(words + batch + row).to(WORD)
-        parity += libdevice.popc((high & (qi ^ qa)).to(state.dtype))
+    parity = (i < a).to(tl.int32)
+    for w in tl.static_range((modes + 63) // 64):
+        code = tl.load(words + w * batch + row).to(WORD)
+        mask = _below_word(i, WORD, w) ^ _below_word(a, WORD, w)
+        parity += libdevice.popc((code & mask).to(state.dtype))
     idx = row * n_slots + slot
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(a, WORD)
@@ -126,11 +134,13 @@ def _single(
     store_parts(values, idx, real * sign, imag * sign, slot < n_single, COMPLEX)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["first"])
 def _double(
     words,
     orb,
     pair_ids,
+    pair_rank,
+    pair_base,
     templates,
     v,
     keys,
@@ -138,16 +148,19 @@ def _double(
     batch,
     modes: tl.constexpr,
     n_double: tl.constexpr,
-    n_single: tl.constexpr,
     n_slots: tl.constexpr,
+    first,
+    out_column: tl.constexpr,
     B: tl.constexpr,
     WRITE_KEYS: tl.constexpr,
     FILTER_CHARGES: tl.constexpr,
     COMPLEX: tl.constexpr,
 ):
     row = tl.program_id(0)
-    slot = tl.program_id(1) * B + tl.arange(0, B)
-    ok = slot < n_double
+    offset = tl.program_id(1) * B + tl.arange(0, B)
+    slot = first + offset
+    valid = (slot < n_double) & (out_column + offset < n_slots)
+    ok = valid
     WORD: tl.constexpr = tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
     state = tl.load(words + row)
     onv = state.to(WORD)
@@ -156,34 +169,37 @@ def _double(
     j = tl.load(data + tl.load(templates + 4 * slot + 1, ok, 0))
     a = tl.load(data + tl.load(templates + 4 * slot + 2, ok, 0))
     b = tl.load(data + tl.load(templates + 4 * slot + 3, ok, 0))
+    source, target = i * modes + j, a * modes + b
+    charge = tl.load(pair_ids + source, valid, 0)
     if FILTER_CHARGES:
-        ok &= tl.load(pair_ids + i * modes + j) == tl.load(pair_ids + a * modes + b)
-    hi, lo = tl.maximum(i, j), tl.minimum(i, j)
-    ij = hi * (hi - 1) // 2 + lo
-    hi, lo = tl.maximum(a, b), tl.minimum(a, b)
-    ab = hi * (hi - 1) // 2 + lo
+        ok &= charge == tl.load(pair_ids + target, valid, -1)
+    ij = tl.load(pair_rank + source, ok, 0)
+    ab = tl.load(pair_rank + target, ok, 0)
     hi, lo = tl.maximum(ij, ab), tl.minimum(ij, ab)
-    real, imag = load_parts(v, hi * (hi + 1) // 2 + lo, ok, COMPLEX)
+    base = tl.load(pair_base + charge, ok, 0)
+    real, imag = load_parts(v, base + hi * (hi + 1) // 2 + lo, ok, COMPLEX)
     if COMPLEX:
         # The stored half always has the ket pair at the larger index.
         imag = tl.where(ab >= ij, imag, -imag)
-    high = state
-    if modes > 64:
-        high = tl.load(words + batch + row)
     # The pair lookup uses ascending pairs. Combine this conversion with
     # annihilating i,j and creating b,a, starting from this bra word.
-    parity = _double_parity(state, high, i, j, a, b, WORD, modes > 64)
-    idx = row * n_slots + n_single + slot
+    parity = 1 + (i < a).to(tl.int32) + (i < b) + (j < a) + (j < b)
+    for w in tl.static_range((modes + 63) // 64):
+        code = tl.load(words + w * batch + row).to(WORD)
+        mask = _below_word(i, WORD, w) ^ _below_word(j, WORD, w)
+        mask ^= _below_word(a, WORD, w) ^ _below_word(b, WORD, w)
+        parity += libdevice.popc((code & mask).to(state.dtype))
+    idx = row * n_slots + out_column + offset
     if WRITE_KEYS:
         ket = onv ^ _bit(i, WORD) ^ _bit(j, WORD) ^ _bit(a, WORD) ^ _bit(b, WORD)
-        tl.store(keys + idx, tl.where((real != 0) | (imag != 0), ket, onv), slot < n_double)
+        tl.store(keys + idx, tl.where((real != 0) | (imag != 0), ket, onv), valid)
     sign = 1 - 2 * (parity & 1)
-    store_parts(values, idx, real * sign, imag * sign, slot < n_double, COMPLEX)
+    store_parts(values, idx, real * sign, imag * sign, valid, COMPLEX)
 
 
 def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=False):
     doubles_n = len(tables[1])
-    singles, doubles, h, f, v, mode_ids, pair_ids, d, jk, ecore = tables
+    singles, doubles, h, f, v, mode_ids, pair_ids, d, jk, ecore, pair_rank, pair_base = tables
     batch, k = codes.shape[-1], len(singles)
     slots = k + doubles_n
     packed = codes if values_only else codes.new_empty((batch, slots))
@@ -210,6 +226,8 @@ def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=
                 codes,
                 orb,
                 pair_ids,
+                pair_rank,
+                pair_base,
                 doubles,
                 torch.view_as_real(v) if v.is_complex() else v,
                 packed,
@@ -217,14 +235,56 @@ def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=
                 batch,
                 bits * n,
                 doubles_n,
-                k,
                 slots,
+                0,
+                k,
                 block,
                 not values_only,
                 filter_charges,
                 values.is_complex(),
             )
     return diag, orb if values_only else packed, values
+
+
+def segmented_values(codes, tables, n, na, nb, bits, filter_charges):
+    """Evaluate any contiguous slot range without materializing the rest of the row."""
+    singles, doubles, h, f, v, mode_ids, pair_ids, d, jk, ecore, pair_rank, pair_base = tables
+    diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb, bits)
+    batch, n_single = codes.shape[-1], len(singles)
+    head = h.new_empty((batch, n_single))
+    fill_singles(codes, orb, mode_ids, singles, h, f, head, n, na, nb, bits)
+    interactions = torch.view_as_real(v) if v.is_complex() else v
+
+    def fill(first, width):
+        values = h.new_empty((batch, width))
+        n_head = max(0, min(width, n_single - first))
+        if n_head:
+            values[:, :n_head].copy_(head[:, first : first + n_head])
+        if n_head < width:
+            _double[(batch, triton.cdiv(width - n_head, 256))](
+                codes,
+                orb,
+                pair_ids,
+                pair_rank,
+                pair_base,
+                doubles,
+                interactions,
+                codes,
+                torch.view_as_real(values) if v.is_complex() else values,
+                batch,
+                n * bits,
+                len(doubles),
+                width,
+                max(0, first - n_single),
+                n_head,
+                256,
+                False,
+                filter_charges,
+                v.is_complex(),
+            )
+        return values
+
+    return diag, orb, fill
 
 
 def occupied_rows(codes, d, jk, ecore, n, na, nb, bits):
@@ -267,9 +327,9 @@ def fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, bits, keys
 
 
 @triton.jit
-def _flip_mask(i, high: tl.constexpr, word: tl.constexpr, wide: tl.constexpr):
+def _flip_mask(i, which: tl.constexpr, word: tl.constexpr, wide: tl.constexpr):
     if wide:
-        return tl.where((i >= 64) == high, _bit(i & 63, word), 0)
+        return tl.where(i // 64 == which, _bit(i & 63, word), 0)
     return _bit(i, word)
 
 
@@ -307,11 +367,10 @@ def _materialize(
     j = tl.load(o + j, two, 0)
     b = tl.load(o + b, two, 0)
     WORD: tl.constexpr = tl.uint32 if codes.dtype.element_ty == tl.int32 else tl.uint64
-    WIDE: tl.constexpr = MODES > 64
-    for w in tl.static_range(2 if WIDE else 1):
+    for w in tl.static_range((MODES + 63) // 64):
         code = tl.load(codes + w * batch + row, k < count, 0).to(WORD)
-        single = _flip_mask(i, w == 1, WORD, WIDE) ^ _flip_mask(a, w == 1, WORD, WIDE)
-        double = _flip_mask(j, w == 1, WORD, WIDE) ^ _flip_mask(b, w == 1, WORD, WIDE)
+        single = _flip_mask(i, w, WORD, MODES > 64) ^ _flip_mask(a, w, WORD, MODES > 64)
+        double = _flip_mask(j, w, WORD, MODES > 64) ^ _flip_mask(b, w, WORD, MODES > 64)
         ket = code ^ tl.where(active, single ^ tl.where(two, double, 0), 0)
         tl.store(result + w * count + k, ket, k < count)
 

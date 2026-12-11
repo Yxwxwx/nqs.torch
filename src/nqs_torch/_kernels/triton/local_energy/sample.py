@@ -26,18 +26,21 @@ def _integer_prefix(w, valid, index, GRID: tl.constexpr):
     return tl.cumsum(ticks), total
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tile_start"])
 def _scan(
     values,
     cdf,
     mass,
     counts,
     threshold: tl.float64,
+    tile_start,
     S: tl.constexpr,
+    T: tl.constexpr,
     B: tl.constexpr,
     GRID: tl.constexpr,
     SOURCES: tl.constexpr,
     COMPLEX: tl.constexpr,
+    STORE_CDF: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
     q = tl.arange(0, B)
@@ -56,13 +59,14 @@ def _scan(
     maximum = tl.max(weights, 0)
     w = libdevice.div_rn(weights, tl.where(maximum > 0, maximum, 1.0))
     level, total = _integer_prefix(w, weak, q, GRID)
-    tl.store(cdf + row * S + i, level, i < S)
-    index = row * tl.num_programs(1) + tile
+    if STORE_CDF:
+        tl.store(cdf + row * S + i, level, i < S)
+    index = row * T + tile_start + tile
     tl.store(mass + index, libdevice.log(maximum) + libdevice.log(total))
     tl.store(counts + index + 1, tl.sum(((v >= threshold) & ~source).to(tl.int32), 0))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tile_start"])
 def _strong(
     values,
     prefix,
@@ -70,7 +74,10 @@ def _strong(
     out_v,
     out_m,
     threshold: tl.float64,
+    tile_start,
     S: tl.constexpr,
+    FULL_S: tl.constexpr,
+    T: tl.constexpr,
     B: tl.constexpr,
     M: tl.constexpr,
     SOURCES: tl.constexpr,
@@ -81,9 +88,9 @@ def _strong(
     idx = row * S + i
     real, imag = load_parts(values, idx, i < S, COMPLEX)
     use = (_abs(real, imag, COMPLEX) >= threshold) & (i < S - SOURCES)
-    start = tl.load(prefix + row * tl.num_programs(1) + tile) + row * M
+    start = tl.load(prefix + row * T + tile_start + tile) + row * M
     end = start + tl.cumsum(use.to(tl.int32)) - 1
-    tl.store(selected + end, idx, use)
+    tl.store(selected + end, row * FULL_S + tile_start * B + i, use)
     store_parts(out_v, end, real, imag, use, COMPLEX)
     tl.store(out_m + end, 0.0, use)
 
@@ -101,7 +108,7 @@ def _tile_cdf(mass, tile_cdf, T: tl.constexpr, P: tl.constexpr, GRID: tl.constex
     tl.store(tile_cdf + row * T + q, level, q < T)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["tile_start"])
 def _draw(
     values,
     cdf,
@@ -111,7 +118,9 @@ def _draw(
     selected,
     out_v,
     out_m,
+    tile_start,
     S: tl.constexpr,
+    FULL_S: tl.constexpr,
     B: tl.constexpr,
     T: tl.constexpr,
     M: tl.constexpr,
@@ -132,10 +141,11 @@ def _draw(
         lo = tl.where(below, mid + 1, lo)
         hi = tl.where(below, hi, mid)
     tile = lo
+    use &= (tile >= tile_start) & (tile < tile_start + (S + B - 1) // B)
     tile_end = tl.load(tile_cdf + row * T + tile, use, GRID)
     tile_before = tl.load(tile_cdf + row * T + tile - 1, use & (tile > 0), 0)
     u = tl.load(levels + row * (2 * M) + M + d, use, 0)
-    begin = tile * B
+    begin = (tile - tile_start) * B
     lo = begin
     hi = tl.minimum(begin + B, S) - 1
     for _ in tl.static_range(B.bit_length() - 1):
@@ -150,62 +160,160 @@ def _draw(
     multiplier = -libdevice.log(probability * (M / (GRID * GRID)))
     real, imag = load_parts(values, idx, use, COMPLEX)
     end = tl.load(prefix + (row + 1) * T) + row * M + d
-    tl.store(selected + end, tl.where(active, idx, -row - 1), d < M)
-    store_parts(out_v, end, real, imag, d < M, COMPLEX)
-    tl.store(out_m + end, tl.where(active, multiplier, 0.0), d < M)
+    emit = use | (~active & (d < M) & (tile_start == 0))
+    selected_slot = row * FULL_S + tile_start * B + lo
+    tl.store(selected + end, tl.where(active, selected_slot, -row - 1), emit)
+    store_parts(out_v, end, real, imag, emit, COMPLEX)
+    tl.store(out_m + end, tl.where(active, multiplier, 0.0), emit)
 
 
-def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=0):
+def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=0, max_events=None):
     """Return row offsets, selected slots, actual coefficients and log reweights."""
-    batch, slots = values.shape
-    complex_values = values.is_complex()
-    flat = torch.view_as_real(values) if complex_values else values
+    return _sample(
+        values,
+        *values.shape,
+        threshold,
+        draws,
+        generator,
+        rng_steps,
+        source_count,
+        max_events=max_events,
+    )
+
+
+def sample_segments(
+    prototype, batch, slots, fill, threshold, draws, generator, rng_steps, *, max_events=None
+):
+    """Use the same tile CDF and RNG while keeping only one slot range live."""
+    return _sample(
+        prototype,
+        batch,
+        slots,
+        threshold,
+        draws,
+        generator,
+        rng_steps,
+        0,
+        fill,
+        max_events=max_events,
+    )
+
+
+def _sample(
+    prototype,
+    batch,
+    slots,
+    threshold,
+    draws,
+    generator,
+    rng_steps,
+    sources,
+    fill=None,
+    *,
+    max_events=None,
+):
+    complex_values = prototype.is_complex()
     block = 1024
     tiles = triton.cdiv(slots, block)
-    cdf = torch.empty_like(values, dtype=torch.int64)
-    mass = values.real.new_empty((batch, tiles))
-    counts = values.new_zeros(batch * tiles + 1, dtype=torch.int32)
-    _scan[(batch, tiles)](
-        flat, cdf, mass, counts, threshold, slots, block, rng_steps, source_count, complex_values
-    )
+    tile_chunk = tiles if fill is None else min(tiles, 128)
+    mass = prototype.real.new_empty((batch, tiles))
+    counts = prototype.new_zeros(batch * tiles + 1, dtype=torch.int32)
+    cdf = prototype.new_empty((batch, min(slots, tile_chunk * block)), dtype=torch.int64)
+
+    def segments():
+        for tile in range(0, tiles, tile_chunk):
+            start = tile * block
+            values = (
+                prototype if fill is None else fill(start, min(slots - start, tile_chunk * block))
+            )
+            yield tile, values.shape[1], torch.view_as_real(values) if complex_values else values
+            del values
+
+    for tile, width, flat in segments():
+        _scan[(batch, triton.cdiv(width, block))](
+            flat,
+            cdf,
+            mass,
+            counts,
+            threshold,
+            tile,
+            width,
+            tiles,
+            block,
+            rng_steps,
+            sources,
+            complex_values,
+            fill is None,
+        )
+        del flat
     prefix = counts.cumsum(0, dtype=torch.int32)
-    offsets = prefix[::tiles] + torch.arange(batch + 1, device=values.device) * draws
+    offsets = prefix[::tiles] + torch.arange(batch + 1, device=prototype.device) * draws
     n, max_row = torch.stack((offsets[-1], offsets.diff().max())).tolist()
-    selected = values.new_empty(n, dtype=torch.int32)
-    out_v, out_m = values.new_empty(n), mass.new_empty(n)
+    if max_events is not None and n > max_events:
+        raise MemoryError(
+            f"stochastic block needs {n} retained events; workspace holds {max_events}"
+        )
+    selected = prototype.new_empty(n, dtype=torch.int32)
+    out_v, out_m = prototype.new_empty(n), mass.new_empty(n)
     flat_out = torch.view_as_real(out_v) if complex_values else out_v
-    _strong[(batch, tiles)](
-        flat,
-        prefix,
-        selected,
-        flat_out,
-        out_m,
-        threshold,
-        slots,
-        block,
-        draws,
-        source_count,
-        complex_values,
+    levels = torch.randint(
+        rng_steps, (batch, 2, draws), device=prototype.device, generator=generator
     )
-    levels = torch.randint(rng_steps, (batch, 2, draws), device=values.device, generator=generator)
     tile_cdf = torch.empty_like(mass, dtype=torch.int64)
     _tile_cdf[(batch,)](mass, tile_cdf, tiles, triton.next_power_of_2(tiles), rng_steps)
     width = min(128, triton.next_power_of_2(draws))
-    _draw[(batch, triton.cdiv(draws, width))](
-        flat,
-        cdf,
-        tile_cdf,
-        prefix,
-        levels,
-        selected,
-        flat_out,
-        out_m,
-        slots,
-        block,
-        tiles,
-        draws,
-        width,
-        rng_steps,
-        complex_values,
-    )
+    for tile, segment, flat in segments():
+        tile_count = triton.cdiv(segment, block)
+        if fill is not None:
+            _scan[(batch, tile_count)](
+                flat,
+                cdf,
+                mass,
+                counts,
+                threshold,
+                tile,
+                segment,
+                tiles,
+                block,
+                rng_steps,
+                0,
+                complex_values,
+                True,
+            )
+        _strong[(batch, tile_count)](
+            flat,
+            prefix,
+            selected,
+            flat_out,
+            out_m,
+            threshold,
+            tile,
+            segment,
+            slots,
+            tiles,
+            block,
+            draws,
+            sources,
+            complex_values,
+        )
+        _draw[(batch, triton.cdiv(draws, width))](
+            flat,
+            cdf,
+            tile_cdf,
+            prefix,
+            levels,
+            selected,
+            flat_out,
+            out_m,
+            tile,
+            segment,
+            slots,
+            block,
+            tiles,
+            draws,
+            width,
+            rng_steps,
+            complex_values,
+        )
+        del flat
     return offsets, selected, out_v, out_m, max_row

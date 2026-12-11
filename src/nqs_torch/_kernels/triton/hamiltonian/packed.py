@@ -99,7 +99,10 @@ def _diagonal(words, h, interaction, out, modes: tl.constexpr, K: tl.constexpr, 
     row = tl.program_id(0)
     word = tl.load(words + row).to(tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64)
     i = tl.arange(0, K)
-    if modes > 64:
+    if modes > 128:
+        word = tl.load(words + (i // 64) * batch + row, i < modes, 0).to(tl.uint64)
+        occ = (word >> (i & 63)) & 1
+    elif modes > 64:
         high = tl.load(words + batch + row).to(tl.uint64)
         word = tl.where(i < 64, word, high)
         occ = (word >> (i & 63)) & 1

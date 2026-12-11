@@ -32,6 +32,7 @@ from ..hamiltonian._local_rows import (
 )
 from ..hamiltonian._packed import pack_cpu, unpack
 from ..hamiltonian._proposal import RNG_STEPS, log_magnitude
+from ..hilbert._configuration import unique_word_indices
 from ..memory import (
     MemoryPolicy,
     _forward_chunk,
@@ -47,6 +48,7 @@ from ._amplitudes import AmplitudeCache
 from ._sampling import check_generator, row_events
 
 _PACKED_STOCHASTIC_EVENTS = 1 << 20
+_STOCHASTIC_CANDIDATE_BYTES = 128 << 20
 
 
 class _Values(NamedTuple):
@@ -210,21 +212,8 @@ def _unique_state_rows(states, dims, execution):
             (part << (bits * torch.arange(part.shape[1], device=states.device))).sum(1)
             for part in words
         ]
-    unique, inverse = _unique_word_indices(keys)
+    unique, inverse = unique_word_indices(keys)
     return states[unique], inverse
-
-
-def _unique_word_indices(keys):
-    order = keys[-1].argsort(stable=True)
-    for key in reversed(keys[:-1]):
-        order = order[key[order].argsort(stable=True)]
-    heads = torch.ones(len(order), dtype=torch.bool, device=order.device)
-    heads[1:] = keys[0][order[1:]] != keys[0][order[:-1]]
-    for key in keys[1:]:
-        heads[1:] |= key[order[1:]] != key[order[:-1]]
-    inverse = torch.empty_like(order)
-    inverse[order] = heads.cumsum(0) - 1
-    return order[heads], inverse
 
 
 def _distinct_packed_states(centers, neighbors, sites, bits, triton):
@@ -242,7 +231,7 @@ def _distinct_packed_states(centers, neighbors, sites, bits, triton):
 def _distinct_packed_codes(centers, neighbors, triton):
     codes = torch.cat((centers, neighbors), dim=-1)
     if codes.ndim == 2:
-        unique, inverse = _unique_word_indices(codes.unbind(0))
+        unique, inverse = unique_word_indices(codes.unbind(0))
         return codes[:, unique], inverse
     if triton:
         from .._kernels.native.cuda.local_energy.unique import try_unique_codes
@@ -556,18 +545,50 @@ def _exact_windows(query, x, blocks_per_window):
         del result, joined
 
 
-def _sample_packed_block(provider, batch, threshold, n_draws, generator, *, direct=False):
-    from .._kernels.triton.local_energy.sample import sample_rows
+def _sample_packed_block(
+    provider,
+    batch,
+    threshold,
+    n_draws,
+    generator,
+    *,
+    direct=False,
+    max_events=None,
+    candidate_budget=None,
+):
+    from .._kernels.triton.local_energy.sample import sample_rows, sample_segments
 
-    centers, diagonal, orbital, dense_values = provider.sample_data(batch)
-    offsets, selected, values, reweight, capacity = sample_rows(
-        dense_values,
-        threshold,
-        n_draws,
-        generator,
-        RNG_STEPS,
-        source_count=len(provider.occupied_pairs) if direct else 0,
-    )
+    limit = _STOCHASTIC_CANDIDATE_BYTES
+    if candidate_budget is not None:
+        limit = min(limit, candidate_budget)
+    # The coefficient and CDF buffers hold up to 24 bytes per slot.
+    segmented = None
+    if not direct and len(batch) * provider.slots * 24 > limit:
+        segmented = getattr(provider, "sample_segments", None)
+    if segmented is None:
+        centers, diagonal, orbital, dense_values = provider.sample_data(batch)
+        offsets, selected, values, reweight, capacity = sample_rows(
+            dense_values,
+            threshold,
+            n_draws,
+            generator,
+            RNG_STEPS,
+            source_count=len(provider.occupied_pairs) if direct else 0,
+            max_events=max_events,
+        )
+    else:
+        centers, prototype, diagonal, orbital, fill = segmented(batch)
+        offsets, selected, values, reweight, capacity = sample_segments(
+            prototype,
+            len(batch),
+            provider.slots,
+            fill,
+            threshold,
+            n_draws,
+            generator,
+            RNG_STEPS,
+            max_events=max_events,
+        )
     if direct:
         keys = provider.sample_states(centers, orbital, selected, values, reweight, generator)
     else:
@@ -614,7 +635,13 @@ def _packed_stochastic(
         with record("local_energy.connections"):
             batch = x[start : start + row_chunk]
             block = _sample_packed_block(
-                provider, batch, threshold, n_draws, generator, direct=direct
+                provider,
+                batch,
+                threshold,
+                n_draws,
+                generator,
+                direct=direct,
+                candidate_budget=None if workspace is None else workspace // 4,
             )
             blocks.append(block)
             retained += len(block[4])

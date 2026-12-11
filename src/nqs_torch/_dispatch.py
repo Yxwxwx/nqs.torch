@@ -296,13 +296,15 @@ def use_triton_nnbf_occupations(x, width, mixed):
 
 
 def use_triton_cofactors(spatial, factors, execution):
-    """Select the real FP64 determinant path measured on Volta."""
+    """Select qualified real FP64 paths with rank-deficient derivatives."""
+    arch = nvidia_arch(spatial.device)
+    order = spatial.shape[-1]
     return (
         not torch.compiler.is_compiling()
-        and 8 <= spatial.shape[-1] <= 64
+        and 8 <= order <= (64 if arch == (7, 0) else 32)
         and spatial.dtype == factors.dtype == torch.float64
+        and arch in {(7, 0), (8, 9)}
         and use_nvidia_triton(spatial.device, execution)
-        and is_volta(spatial.device)
     )
 
 
@@ -367,6 +369,24 @@ def use_warp_slogdet(matrix):
     )
 
 
+def use_panel_slogdet(matrix):
+    if matrix.ndim < 2 or matrix.dtype != torch.float64:
+        return False
+    width = matrix.shape[-1]
+    arch = nvidia_arch(matrix.device)
+    count = matrix.numel() // max(1, width * width)
+    suitable = (arch == (7, 0) and 65 <= width <= 128 and 128 <= count <= 4096) or (
+        arch == (8, 9) and 65 <= width <= 96 and 128 <= count <= 512
+    )
+    return (
+        suitable
+        and matrix.shape[-2] == width
+        and not (matrix.requires_grad or matrix.is_neg())
+        and matrix.layout == torch.strided
+        and (matrix.is_contiguous() or matrix.mT.is_contiguous())
+    )
+
+
 def use_cublas_slogdet(matrix):
     """Select the private batched LU and device reduction within measured ranges."""
     if matrix.ndim < 2 or matrix.shape[-2] != matrix.shape[-1] or matrix.layout != torch.strided:
@@ -389,12 +409,13 @@ def use_cublas_slogdet(matrix):
         return False
     arch = nvidia_arch(matrix.device)
     if arch in {(8, 0), (8, 9)}:
-        return (
-            matrix.dtype == torch.float64
-            and modern_fp64_lu_shape(n, count)
-            and (matrix.is_contiguous() or matrix.mT.is_contiguous())
-            and has_triton()
+        supported = (matrix.dtype == torch.float64 and modern_fp64_lu_shape(n, count)) or (
+            arch == (8, 9)
+            and matrix.dtype == torch.complex128
+            and 65 <= n <= 128
+            and 128 <= count <= 512
         )
+        return supported and (matrix.is_contiguous() or matrix.mT.is_contiguous()) and has_triton()
     return arch == (7, 0) and suitable and 1 <= count <= 2**31 - 1 and has_triton()
 
 

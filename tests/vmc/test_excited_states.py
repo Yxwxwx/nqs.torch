@@ -679,6 +679,77 @@ def test_excited_objective_math():
 # ---------------------------------------------------------------------------
 # U2: Cross-state raw H action, semistochastic unbiasedness, and discrete nodes
 # ---------------------------------------------------------------------------
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_direct_multicolumn_action_uses_node_safe_complex_weights(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(3, target=driver.Q(1, 1))
+    h1 = np.array([[0.3, 0.05, 0], [0.05, -0.2, 0], [0, 0, 0.1]])
+    H = driver.get_qc_hamiltonian(h1e=h1, g2e=np.zeros((3,) * 4), ecore=0.7)
+    configs = H.space.index.unrank(torch.arange(3)).to(device)
+    raw = np.array([[0, 1j], [1, -2j], [-0.5j, 1]])
+    family = StateCollection([_TableState(H.space, col.real, col.imag) for col in raw.T]).to(device)
+    scales = torch.tensor([[0.0, 0.5], [0.1, -0.3], [-0.2, 0.2]], device=device)
+    # Each connected row has only one weak event. Importance sampling is exact even for one draw.
+    with torch.no_grad():
+        expected = apply_operator(H, family, configs, log_scale=scales, execution="torch")
+        got = apply_operator(
+            H,
+            family,
+            configs,
+            log_scale=scales,
+            method="direct",
+            threshold=0.1,
+            n_draws=3,
+            generator=torch.Generator(device=device).manual_seed(17),
+        )
+    torch.testing.assert_close(got, expected, atol=1e-14, rtol=1e-13)
+
+
+def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch):
+    rng = np.random.default_rng(92)
+    dimension, n_tuples, n_states = 128, 32, 4
+    space = Space([[Q(groups=())] * dimension])
+    x = space.index.unrank(torch.arange(dimension)).reshape(n_tuples, n_states, 1)
+    H = _DenseOp(space, np.diag(rng.normal(size=dimension)))
+    models = [
+        _TableState(space, rng.normal(size=dimension), rng.normal(size=dimension))
+        for _ in range(n_states)
+    ]
+    state = MultiState(
+        space,
+        model=StateCollection(models),
+        sampling=NESMetropolis(mode="born"),
+        chunk_size=n_states * 2,
+        n_samples=n_tuples,
+    )
+    state.set_fixed_batch(TupleBatch(x, torch.zeros(n_tuples, dtype=torch.float64)))
+    evaluation = NES(energy_reduction="mean").evaluate(H, state, need_tangent=True)
+    tangent = evaluation.tangent
+    assert tangent is not None and tangent.design_blocks_fn is not None
+    assert evaluation.target is not None
+    design = tangent.design_matrix()
+    torch.testing.assert_close(torch.cat(tuple(tangent.design_blocks_fn()), dim=1), design)
+    args = dict(tangent=tangent, force=evaluation.force, target=evaluation.target)
+    expected = solve_natural_gradient(MinSR(diag_shift=0.1), **args)
+    tangent.release_cache()
+
+    def unexpected_design():
+        pytest.fail("bounded MinSR materialized the complete design")
+
+    monkeypatch.setattr(tangent, "design_fn", unexpected_design)
+    for solver in (
+        MinSR(diag_shift=0.1, memory_budget_bytes=500_000),
+        MinSR(diag_shift=0.1, memory_budget_bytes=160_000),
+        MinSR(diag_shift=0.1, memory_budget_bytes=100_000, solver="cg", tolerance=1e-10),
+    ):
+        actual = solve_natural_gradient(solver, **args)
+        torch.testing.assert_close(actual.direction, expected.direction, atol=1e-9, rtol=1e-9)
+        assert actual.residual < 1e-9
+
+
 def test_cross_state_action_and_nodes():
     rng = np.random.default_rng(202)
     H = _make_hubbard_3orb()

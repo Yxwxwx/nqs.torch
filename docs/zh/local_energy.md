@@ -35,6 +35,8 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 固定电子数的 RHF、UHF、GHF 与 DHF Hamiltonian 均支持分子 direct proposal（含兼容的对称扇区）。若自定义算符串依赖不同路径相消后才满足对称性守恒，请改用 `semistochastic`。[examples/semistochastic_local_energy.py](../../examples/semistochastic_local_energy.py)（需安装 `pyscf` 可选依赖）展示了逐行估计值与误差的直接对比。
 
+`apply_operator` 和 `MultiState.action_method` 的多列作用支持同样三种模式。Packed 分子 semistochastic 按守恒的轨道对电荷存储双电子矩阵元，可分段扫描大候选行，沿用原整数 CDF 和抽取概率。Direct 在各列共享 Hamiltonian 的提议。
+
 ## 性能控制与去重机制
 
 - **执行后端分发。** 保持默认的 `execution="auto"`，系统会依据设备、dtype、内存布局与行宽自动选用压缩核函数与融合归约；传入 `execution="torch"` 可运行可移植的 PyTorch 张量路径作数值对照。

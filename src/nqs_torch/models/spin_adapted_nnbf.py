@@ -6,9 +6,9 @@ import torch
 from torch import nn
 
 from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_warp_slogdet_shape, validate_execution
+from nqs_torch._dispatch import use_nvidia_triton, use_warp_slogdet_shape, validate_execution
 from nqs_torch._precision.runtime import forward as precision_forward
-from nqs_torch.hilbert._configuration import spin_exchange_invariant
+from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
 from nqs_torch.memory import _inference_budget
 
 from ._ops._determinant import tile_capacity
@@ -36,6 +36,7 @@ def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
     layers.append(nn.Linear(widths[-2], widths[-1], dtype=dtype, device=device))
     module = nn.Sequential(*layers, nn.Unflatten(-1, out_shape))
     object.__setattr__(module, "real_orbitals", True)
+    object.__setattr__(module, "rowwise_occupations", True)
     return module
 
 
@@ -47,6 +48,10 @@ class SpinAdaptedNNBF(nn.Module):
     [B,D,K,columns] (for arbitrary ``n_orbital_sets=D >= 1``). All D orbital sets
     share the same fixed spin function while preserving signs, complex phases,
     cancellations, and determinant polynomial node derivatives.
+
+    A deterministic backbone with batch-independent forward results and no
+    forward side effects may declare ``rowwise_occupations = True``. Inference
+    may then evaluate repeated total occupations once per tile.
     """
 
     _spin_factors: torch.Tensor
@@ -411,6 +416,20 @@ class SpinAdaptedNNBF(nn.Module):
         inference_chunk = self._inference_chunk(
             len(x), sample_chunk, term_chunk, factors, weights, can_group, budget
         )
+        backbone = self.backbone
+        reuse = (
+            backbone is not None
+            and getattr(backbone, "rowwise_occupations", False) is True
+            and len(x) >= 1024
+            and x.shape[1] > 0
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and use_nvidia_triton(x.device, self.execution)
+        )
+        if reuse:
+            with torch.cuda.device(x.device):
+                reuse = not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
         result = []
@@ -437,23 +456,36 @@ class SpinAdaptedNNBF(nn.Module):
                 batch = torch.where(flip[:, None], ((batch & 1) << 1) | (batch >> 1), batch)
             local = 3 - batch if self.representation == "hole" else batch
             rows = occupied_rows(local, self._modes, 2, self.n_effective_electrons)
+            inverse = None
+            occupations = (local & 1) + (local >> 1) if backbone is not None else None
+            if reuse and occupations is not None and len(batch) >= 1024:
+                from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
+
+                codes = pack_cuda(occupations, 2)
+                if codes.ndim == 1:
+                    codes, inverse = torch.unique(codes, return_inverse=True)
+                else:
+                    selected, inverse = unique_word_indices(codes.unbind(0))
+                    codes = codes[:, selected]
+                occupations = unpack_cuda(codes, batch.shape[1], 2)
+            count = len(batch) if occupations is None else len(occupations)
             spatial = (
                 self._spin_weights.new_empty(
                     (len(batch), batch.shape[1], 0)
                     if self._n_orbital_sets == 1
                     else (len(batch), self._n_orbital_sets, batch.shape[1], 0)
                 )
-                if self.backbone is None
-                else precision_forward(self.backbone, (local & 1) + (local >> 1))
+                if backbone is None
+                else precision_forward(backbone, occupations)
             )
-            grouped_shape = (len(batch), self._n_orbital_sets, batch.shape[1], columns)
+            grouped_shape = (count, self._n_orbital_sets, batch.shape[1], columns)
             if (
                 not isinstance(spatial, torch.Tensor)
                 or (
                     spatial.shape != grouped_shape
                     and not (
                         self._n_orbital_sets == 1
-                        and spatial.shape == (len(batch), batch.shape[1], columns)
+                        and spatial.shape == (count, batch.shape[1], columns)
                     )
                 )
                 or spatial.device != batch.device
@@ -482,16 +514,24 @@ class SpinAdaptedNNBF(nn.Module):
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
             batch_scale = log_scale if scales is None else scales[ib]
             for start in range(0, max(1, len(rows)), chunk):
-                orbitals = spatial[start : start + chunk]
                 occupied = rows[start : start + chunk]
                 shift = batch_scale if scales is None else batch_scale[start : start + chunk]
-                if orbitals.ndim == 4:
+                if inverse is not None:
+                    source = inverse[start : start + chunk]
+                    if spatial.ndim == 4:
+                        sets = torch.arange(self._n_orbital_sets, device=source.device)
+                        gathered = spatial[
+                            source[:, None, None], sets[None, :, None], (occupied // 2)[:, None]
+                        ]
+                    else:
+                        gathered = spatial[source[:, None], occupied // 2]
+                elif spatial.ndim == 4:
                     orb_idx = (occupied // 2)[:, None, :, None].expand(
                         -1, self._n_orbital_sets, -1, columns
                     )
-                    gathered = orbitals.gather(2, orb_idx)
+                    gathered = spatial[start : start + chunk].gather(2, orb_idx)
                 else:
-                    gathered = orbitals.gather(
+                    gathered = spatial[start : start + chunk].gather(
                         1, (occupied // 2)[..., None].expand(-1, -1, columns)
                     )
                 if len(self._core_spin):

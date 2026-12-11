@@ -35,6 +35,8 @@ Null attempts (such as Pauli-blocked excitations in `direct` mode) still count t
 
 Fixed-electron RHF, UHF, GHF, and DHF Hamiltonians support molecular direct proposals, including compatible symmetry sectors. For a custom operator string whose symmetry conservation relies on cancellation between distinct paths, use `semistochastic` instead of `direct`. See [examples/semistochastic_local_energy.py](../examples/semistochastic_local_energy.py) (requires `--extra pyscf`) for a side-by-side comparison of per-row estimates and errors.
 
+The same three modes are available for multi-column `apply_operator` and `MultiState.action_method`. Packed molecular semistochastic rows store two-electron interactions by conserved pair charge and can scan large candidate rows in bounded segments. The segmented path uses the original integer CDF and draw probabilities. Direct mode uses the Hamiltonian's proposal across all columns.
+
 ## Performance controls and deduplication
 
 - **Execution dispatch.** Leave `execution="auto"` to select packed kernels and fused reductions based on device, dtype, layout, and row width. Pass `execution="torch"` to run the portable PyTorch tensor path as a numerical reference.

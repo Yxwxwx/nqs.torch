@@ -68,7 +68,7 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 `ExcitedVMC` 通过 `solve_natural_gradient` 显式传递 `(force, tangent, target)`，复用 `QGT.from_design(X, parallel=parallel, complex_rows=False)` 与 `MinSR.solve_target(qgt, y, euclidean=True)`，满足 $X^\top X = G$ 与 $X^\top y = g$：
 
 - **稠密 `SR`**：显式构造本地实化设计矩阵 $X$（`[R_local, P]`）与 $P \times P$ Gram 矩阵（约 $24 P^2$ 字节加 $X$ 构造峰值）。
-- **`MinSR`**：显式构造本地 $X$（MC NES 标量行列式导数实数为 $B$ 行、复数为 $2B$ 行，FullSum NES 为 $DK$ 或 $2DK$ 行）。当 `gram_storage="auto"` 配合非 Cholesky 求解器在紧预算下回退到隐式对偶路径时，仅避免存储 $R \times R$ 对偶 Gram，**不等于**无本地 $X$；`gram_storage="sharded"` 跨 rank 分片对偶 Gram 以降低每卡峰值显存，而参数与冻结参考态仍按卡复制。
+- **`MinSR`** 通常构造本地实化设计矩阵。预算较紧且各 Born NES 态的参数互不共享时，replicated Cholesky 可按参数块累计 Gram。预算进一步收紧时按参数张量继续拆分。允许 CG 的求解器可直接使用 tangent 的 JVP/VJP 计算对偶系统，省去完整设计矩阵和 Gram。显式 Gram 能放下时，`gram_storage="sharded"` 可跨 rank 分片。
 - **`MatrixFreeSR`**：完全通过 `tangent.matvec(v)`（JVP/VJP）求解，**绝不调用 `tangent.design_matrix()`**。
 - **`MultiState.prepare_memory_plan` / `plan_memory`**：将无 collective 的本地阶段峰值预检（常驻存储、冻结参考态、事务快照、objective 缓冲、预分配 $X$ 构造峰值与优化器状态）与跨 rank 预算归约分离，避免单 rank 预算不足导致其他 rank 挂起。`MemoryPolicy` 约束可规划 live storage，CUDA allocator 保留显存单独报告（`peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
 - 数值型 `chunk_size` 限制每次前向的批量。使用 `chunk_size="auto"` 和 `MemoryPolicy()` 时，CUDA 邻居前向、采样和求导分别规划批量。分子 `action_method="semistochastic"` 在冻结波函数上通过 GPU 整数 CDF 抽取弱连接，按实际抽取概率重加权，并在显存预算允许的窗口内只计算一次同一目标组态的振幅。重复出现的样本行各自独立抽取。可在 `memory_report()` 中查看 `neighbor_chunk_size` 和 `neighbor_workspace_bytes`。

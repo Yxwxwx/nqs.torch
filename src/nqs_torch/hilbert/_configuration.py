@@ -105,6 +105,20 @@ def pack_ids(x, bits):
     )
 
 
+def unique_word_indices(keys):
+    """Return representatives and inverse indices for a batch of packed words."""
+    order = keys[-1].argsort(stable=True)
+    for key in reversed(keys[:-1]):
+        order = order[key[order].argsort(stable=True)]
+    heads = torch.ones(len(order), dtype=torch.bool, device=order.device)
+    heads[1:] = keys[0][order[1:]] != keys[0][order[:-1]]
+    for key in keys[1:]:
+        heads[1:] |= key[order[1:]] != key[order[:-1]]
+    inverse = torch.empty_like(order)
+    inverse[order] = heads.cumsum(0) - 1
+    return order[heads], inverse
+
+
 def unpack_configurations(space, words):
     """Decode a signed-word representation created by pack_configurations."""
     bits = max(1, (max(space.dims) - 1).bit_length())

@@ -48,6 +48,7 @@ where = ["src"]
 "share/nqs-torch/csrc/cuda/linalg" = [
     "csrc/cuda/linalg/batched_lu.cu",
     "csrc/cuda/linalg/cublas_lu.cu",
+    "csrc/cuda/linalg/panel_slogdet.cu",
     "csrc/cuda/linalg/batched_lu.h",
     "csrc/cuda/linalg/batched_lu_bindings.cpp",
 ]

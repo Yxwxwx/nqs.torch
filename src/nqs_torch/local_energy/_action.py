@@ -9,7 +9,7 @@ from typing import Literal, cast
 import torch
 
 from nqs_torch._backend import is_nvidia
-from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._dispatch import packed_direct_value_budget, use_nvidia_triton, validate_execution
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
@@ -25,6 +25,7 @@ from nqs_torch._wavefunction import (
 from nqs_torch.hamiltonian import Connections, PackedRows
 from nqs_torch.hamiltonian._local_rows import (
     configurations_for_rows,
+    direct_plan,
     exact_rows,
     semistochastic_rows,
 )
@@ -40,6 +41,8 @@ from ._api import (
     _unique_state_rows,
 )
 from ._sampling import check_generator, row_events
+
+ActionMethod = Literal["exact", "semistochastic", "direct"]
 
 
 def born_local_matrix(phi, action):
@@ -353,6 +356,10 @@ def _sample_semistochastic_edges(diagonal, offsets, states, values, threshold, d
     _, strong, weak = row_events(
         Connections(diagonal, offsets, states, values), threshold, draws, generator
     )
+    return _event_rows(diagonal, strong, weak, draws)
+
+
+def _event_rows(diagonal, strong, weak, draws):
     rows, states, values = strong.rows, strong.states, strong.values
     multiplier = None
     if weak is not None:
@@ -367,19 +374,30 @@ def _sample_semistochastic_edges(diagonal, offsets, states, values, threshold, d
     return torch.searchsorted(rows, boundaries), states, values, multiplier
 
 
-def _packed_action_blocks(provider, x, row_chunk, threshold, draws, generator, n_states, budget):
+def _packed_action_blocks(
+    provider, x, row_chunk, threshold, draws, generator, n_states, budget, *, direct=False
+):
     # A pending block retains packed codes, coefficients, weights and offsets.
     # Only the current window needs inverse maps and polar intermediates.
     event_bytes = 128 + 64 * n_states
     pending_bytes = 80
     budget = 192 << 20 if budget is None else budget
-    slots = provider.slots + draws
+    slots = (provider.packed_slots if direct else provider.slots) + draws
     row_chunk = min(row_chunk, max(1, budget // ((event_bytes + pending_bytes) * slots)))
     retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
     blocks = []
     count = start = stop = 0
     for batch in x.split(row_chunk):
-        block = _sample_packed_block(provider, batch, threshold, draws, generator)
+        block = _sample_packed_block(
+            provider,
+            batch,
+            threshold,
+            draws,
+            generator,
+            direct=direct,
+            max_events=budget // (event_bytes + pending_bytes),
+            candidate_budget=budget // 4,
+        )
         size = len(block[4])
         if blocks and count + size > retained_limit:
             window = _join_sampled_rows(blocks)
@@ -409,7 +427,7 @@ def apply_operator(
     log_scale: float | torch.Tensor = 0.0,
     chunk_size: int = 4096,
     execution: str = "auto",
-    method: Literal["exact", "semistochastic"] = "exact",
+    method: ActionMethod = "exact",
     threshold: float = 0.0,
     n_draws: int = 100,
     generator: torch.Generator | None = None,
@@ -456,14 +474,14 @@ def _apply_operator(
     neighbor_chunk_size=None,
 ):
     validate_execution(execution)
-    if method not in ("exact", "semistochastic"):
-        raise ValueError("apply_operator method must be 'exact' or 'semistochastic'")
+    if method not in ("exact", "semistochastic", "direct"):
+        raise ValueError("apply_operator method must be 'exact', 'semistochastic' or 'direct'")
     chunk_size = index(chunk_size)
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     if neighbor_chunk_size is None:
         neighbor_chunk_size = chunk_size
-    if method == "semistochastic":
+    if method != "exact":
         threshold = float(threshold)
         n_draws = index(n_draws)
         if not isfinite(threshold) or threshold < 0:
@@ -471,7 +489,7 @@ def _apply_operator(
         if n_draws < 0:
             raise ValueError("n_draws must be nonnegative")
     x, dims = configurations_for_rows(H, x, execution)
-    if method == "semistochastic" and threshold > 0:
+    if method != "exact" and threshold > 0:
         check_generator(generator, x.device)
     is_multi = hasattr(family, "n_states")
     n_states = int(getattr(family, "n_states", 1))
@@ -488,6 +506,9 @@ def _apply_operator(
     if return_polar and grad_enabled:
         raise ValueError("polar operator action requires a frozen wavefunction evaluation")
     logical = None
+    proposal = None
+    row_eval = None
+    direct = method == "direct" and threshold > 0
     if method == "exact" or threshold <= 0.0:
         row_plan = exact_rows(H, x, chunk_size, execution, nvidia)
         row_eval = row_plan.evaluate
@@ -497,14 +518,25 @@ def _apply_operator(
         packed_sampling = (
             not grad_enabled and 0 < n_draws <= 4096 and use_nvidia_triton(x.device, execution)
         )
-        row_eval, capacity, logical = semistochastic_rows(H, x, execution, packed_sampling)
-        if logical is not None and not logical.slots:
-            logical = None
-        limit = (
-            (1 << 24) // max(logical.slots, n_draws)
-            if logical is not None
-            else (1 << 20) // max(1, capacity or 64, n_draws)
-        )
+        if direct:
+            proposal, packed = direct_plan(
+                H, threshold=threshold, device=x.device, execution=execution
+            )
+            logical = proposal if packed and packed_sampling else None
+            limit = (
+                packed_direct_value_budget(x.device) // max(logical.packed_slots, n_draws)
+                if logical is not None
+                else min(getattr(proposal, "row_chunk", 64), (1 << 17) // max(1, n_draws))
+            )
+        else:
+            row_eval, capacity, logical = semistochastic_rows(H, x, execution, packed_sampling)
+            if logical is not None and not logical.slots:
+                logical = None
+            limit = (
+                (1 << 24) // max(logical.slots, n_draws)
+                if logical is not None
+                else (1 << 20) // max(1, capacity or 64, n_draws)
+            )
         row_chunk = min(chunk_size, max(1, limit))
         use_semi = True
 
@@ -535,6 +567,7 @@ def _apply_operator(
             generator,
             n_states,
             None if budget is None else budget // 2,
+            direct=direct,
         )
     else:
         blocks = ((start, min(b, start + row_chunk), None) for start in range(0, b, row_chunk))
@@ -547,7 +580,14 @@ def _apply_operator(
             assert logical is not None
             codes, diagonal, offsets, nbr_states, values, log_multiplier, _ = block
             packed = codes, logical.bits
+        elif proposal is not None:
+            diagonal, strong = proposal.deterministic(centers)
+            weak = proposal.draw(centers, n_draws=n_draws, generator=generator)
+            offsets, nbr_states, values, log_multiplier = _event_rows(
+                diagonal, strong, weak, n_draws
+            )
         else:
+            assert row_eval is not None
             raw_rows = row_eval(centers)
             connections = raw_rows.connections if isinstance(raw_rows, PackedRows) else None
             if (
@@ -755,8 +795,9 @@ def apply_operator_pair(
     threshold: float = 0.0,
     n_draws: int = 100,
     generator: torch.Generator | None = None,
+    method: Literal["semistochastic", "direct"] = "semistochastic",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw two independent semistochastic action estimates for unbiased cross-variance."""
+    """Draw two independent stochastic action estimates for unbiased cross-variance."""
     if threshold == 0.0:
         exact = apply_operator(
             H, family, x, log_scale=log_scale, chunk_size=chunk_size, execution=execution
@@ -769,7 +810,7 @@ def apply_operator_pair(
         log_scale=log_scale,
         chunk_size=chunk_size,
         execution=execution,
-        method="semistochastic",
+        method=method,
         threshold=threshold,
         n_draws=n_draws,
         generator=generator,
@@ -781,7 +822,7 @@ def apply_operator_pair(
         log_scale=log_scale,
         chunk_size=chunk_size,
         execution=execution,
-        method="semistochastic",
+        method=method,
         threshold=threshold,
         n_draws=n_draws,
         generator=generator,

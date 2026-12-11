@@ -533,6 +533,83 @@ def test_cuda_batched_lu_on_current_stream(monkeypatch, native_namespace):
 
 
 @pytest.mark.gpu
+def test_panel_slogdet_layout_singular_pivots_and_dispatch(monkeypatch, native_namespace):
+    from nqs_torch._dispatch import use_panel_slogdet
+    from nqs_torch.linalg import slogdet
+
+    panel = getattr(native_namespace, "panel_slogdet", None)
+    if panel is None:
+        pytest.skip("requires the native panel operator")
+    calls = []
+
+    def observe(matrix):
+        calls.append(torch.cuda.current_stream())
+        return panel(matrix)
+
+    monkeypatch.setattr(native_namespace, "panel_slogdet", observe)
+    stream = torch.cuda.Stream()
+    rng = torch.Generator().manual_seed(81)
+    with torch.cuda.stream(stream):
+        for order in (65, 80, 96, 127, 128):
+            host = torch.randn((2, 64, order, order), generator=rng, dtype=torch.float64)
+            host[0, 0, :, 0] = 0
+            host[0, 1, 0] *= 1e-95
+            host[0, 2, :, 1] += host[0, 2, :, 2] * 1e4
+            matrix = host.cuda()
+            expected = torch.linalg.slogdet(host)
+            logs, signs = panel(matrix.mT).unbind(-1)
+            torch.testing.assert_close(
+                (signs.cpu(), logs.cpu()), tuple(expected), atol=1e-9, rtol=1e-10
+            )
+            for layout in (matrix, matrix.mT.contiguous().mT):
+                count = len(calls)
+                qualified = use_panel_slogdet(layout)
+                reference = expected if qualified else torch.linalg.slogdet(layout)
+                actual = slogdet(layout)
+                torch.testing.assert_close(
+                    tuple(x.cpu() for x in actual),
+                    tuple(x.cpu() for x in reference),
+                    atol=1e-9,
+                    rtol=1e-10,
+                    equal_nan=not qualified,
+                )
+                assert len(calls) == count + int(qualified)
+                torch.testing.assert_close(layout.cpu(), host, atol=0, rtol=0)
+    assert all(call == stream for call in calls)
+
+
+@pytest.mark.gpu
+def test_ada_complex128_large_slogdet_dispatch(monkeypatch, native_namespace):
+    from nqs_torch.linalg import slogdet
+
+    if native_namespace is None or torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires native Ada operators")
+    lu = native_namespace.cublas_lu
+    calls = []
+
+    def observe(matrix):
+        calls.append(matrix.shape)
+        return lu(matrix)
+
+    monkeypatch.setattr(native_namespace, "cublas_lu", observe)
+    rng = torch.Generator().manual_seed(134)
+    for order in (65, 96, 128):
+        host = torch.randn((128, order, order), dtype=torch.complex128, generator=rng)
+        host[0, :, 0] = 0
+        host[1, 0] *= 1e-85
+        matrix = host.cuda()
+        expected = torch.linalg.slogdet(host[1:])
+        for layout in (matrix, matrix.mT.contiguous().mT):
+            actual = slogdet(layout)
+            assert actual.sign[0] == 0 and actual.logabsdet[0].isneginf()
+            torch.testing.assert_close(
+                tuple(t[1:].cpu() for t in actual), tuple(expected), atol=1e-9, rtol=1e-9
+            )
+        assert calls[-2:] == [matrix.shape] * 2
+    assert len(calls) == 6
+
+
+@pytest.mark.gpu
 def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch, native_namespace):
     from nqs_torch.linalg import slogdet
 

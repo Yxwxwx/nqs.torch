@@ -91,29 +91,33 @@ class SampleParallel:
             [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
         )
 
-    def shard_columns(self, rows: torch.Tensor, counts) -> torch.Tensor:
+    def shard_columns(self, rows: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
         """Transpose distributed row ownership into parameter-column ownership."""
         if self.group is None:
             return rows
         q, r = divmod(rows.shape[1], self.size)
         widths = [q + (rank < r) for rank in range(self.size)]
         local_width = widths[self.rank]
-        if r == 0:
-            send = rows.reshape(len(rows), len(widths), q).transpose(0, 1).contiguous().reshape(-1)
-        else:
-            send = rows.new_empty(rows.numel())
+
+        def buffers():
             n_rows = len(rows)
-            col_off = 0
-            buf_off = 0
-            for width in widths:
-                span = n_rows * width
-                if span:
-                    send[buf_off : buf_off + span].view(n_rows, width).copy_(
-                        rows[:, col_off : col_off + width]
-                    )
-                col_off += width
-                buf_off += span
-        receive = rows.new_empty(sum(counts) * local_width)
+            if r == 0:
+                send = rows.reshape(n_rows, len(widths), q).transpose(0, 1).contiguous().reshape(-1)
+            else:
+                send = rows.new_empty(rows.numel())
+                col_off = 0
+                buf_off = 0
+                for width in widths:
+                    span = n_rows * width
+                    if span:
+                        send[buf_off : buf_off + span].view(n_rows, width).copy_(
+                            rows[:, col_off : col_off + width]
+                        )
+                    col_off += width
+                    buf_off += span
+            return send, rows.new_empty(sum(counts) * local_width)
+
+        send, receive = buffers() if prepare is None else prepare(buffers)
         with torch.profiler.record_function("vmc::communication"):
             dist.all_to_all_single(
                 receive,

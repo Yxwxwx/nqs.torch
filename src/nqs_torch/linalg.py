@@ -2,7 +2,7 @@
 
 import torch
 
-from ._dispatch import use_cublas_slogdet, use_warp_slogdet
+from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet
 
 
 def repeated_rows(matrix: torch.Tensor, *, signed: bool = False) -> torch.Tensor:
@@ -32,7 +32,10 @@ def slogdet(matrix):
     ):
         from ._native import native_operator
 
-        if (
+        determinant = None
+        if use_panel_slogdet(matrix):
+            determinant = native_operator(matrix.device, "panel_slogdet")
+        if determinant is None and (
             use_cublas_slogdet(matrix)
             and (lu := native_operator(matrix.device, "cublas_lu")) is not None
         ):
@@ -40,14 +43,15 @@ def slogdet(matrix):
 
             source = matrix.mT if matrix.mT.is_contiguous() else matrix.contiguous()
             return reduce_lu(source, *lu(source))
-        if (
+        if determinant is None and (
             (matrix.dtype != torch.float64 or (matrix.ndim >= 2 and matrix.shape[-1] > 16))
             and use_warp_slogdet(matrix)
-            and (warp := native_operator(matrix.device, "warp_slogdet")) is not None
         ):
+            determinant = native_operator(matrix.device, "warp_slogdet")
+        if determinant is not None:
             # For contiguous row-major input, factor its transpose without a copy.
             column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT
-            logabsdet, sign = warp(column_major).unbind(-1)
+            logabsdet, sign = determinant(column_major).unbind(-1)
             # PyTorch generates this named return type at runtime.
             return torch.return_types.linalg_slogdet((sign, logabsdet.real))  # pyright: ignore[reportAttributeAccessIssue]
     return torch.linalg.slogdet(matrix)

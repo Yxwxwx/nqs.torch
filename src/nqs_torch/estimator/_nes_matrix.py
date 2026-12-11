@@ -4,7 +4,6 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from math import frexp, ldexp
 from operator import index
-from typing import Literal
 
 import torch
 
@@ -17,6 +16,7 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction import model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import (
+    ActionMethod,
     born_local_matrix,
     nes_operator_rows,
     weight_nes_matrix,
@@ -102,7 +102,7 @@ def estimate_nes_matrix(
     seed: int = 0,
     parallel: SampleParallel = SampleParallel(),
     chunk_size: int = 4096,
-    action_method: Literal["exact", "semistochastic"] = "exact",
+    action_method: ActionMethod = "exact",
     action_threshold: float = 0.0,
     action_draws: int = 100,
     execution: str = "auto",

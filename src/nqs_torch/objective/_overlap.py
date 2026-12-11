@@ -577,6 +577,8 @@ class OverlapPenalty:
                 metric_scale=1.0,
                 design_rows_local=design_rows,
                 design_construction_peak_bytes=design_peak,
+                residual_shape=(n_b,),
+                complex_residual=is_c_work,
             )
 
         if self.beta_schedule is not None and n_ref > 0:

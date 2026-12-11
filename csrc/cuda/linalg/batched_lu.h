@@ -23,4 +23,5 @@ std::tuple<at::Tensor, at::Tensor> batched_lu_(at::Tensor matrix);
 std::tuple<at::Tensor, at::Tensor, at::Tensor> cublas_lu(const at::Tensor& matrix);
 // Result [..., 2] holds the log magnitude and real sign or complex unit phase.
 at::Tensor warp_slogdet(const at::Tensor& matrix);
+at::Tensor panel_slogdet(const at::Tensor& matrix);
 } // namespace nqs_torch

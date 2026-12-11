@@ -272,8 +272,8 @@ def _packed_targets(
     a = tl.where(one, tl.load(orb + row * MODES + sa, one, 0), a)
     for w in tl.static_range(2 if wide else 1):
         code = (high if w == 1 else low).to(WORD)
-        first = _flip_mask(i, w == 1, WORD, wide) ^ _flip_mask(a, w == 1, WORD, wide)
-        second = _flip_mask(j, w == 1, WORD, wide) ^ _flip_mask(b, w == 1, WORD, wide)
+        first = _flip_mask(i, w, WORD, wide) ^ _flip_mask(a, w, WORD, wide)
+        second = _flip_mask(j, w, WORD, wide) ^ _flip_mask(b, w, WORD, wide)
         flips = tl.where(legal, first ^ second, tl.where(one, first, 0))
         tl.store(states + w * count + t, code ^ flips, t < count)
 

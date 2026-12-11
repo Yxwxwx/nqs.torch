@@ -12,6 +12,7 @@ from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hamiltonian._local_rows import _row_capacity
+from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.memory import (
     MemoryPolicy,
     _forward_row_bytes,
@@ -55,7 +56,7 @@ class MultiState:
         parallel: SampleParallel = SampleParallel(),
         device=None,
         memory: MemoryPolicy | None = None,
-        action_method: Literal["exact", "semistochastic"] = "exact",
+        action_method: ActionMethod = "exact",
         action_threshold: float = 0.0,
         action_draws: int = 100,
         execution: str = "auto",
@@ -75,8 +76,8 @@ class MultiState:
         self.n_samples = index(n_samples)
         if self.n_samples < 1:
             raise ValueError("n_samples must be positive")
-        if action_method not in ("exact", "semistochastic"):
-            raise ValueError("action_method must be 'exact' or 'semistochastic'")
+        if action_method not in ("exact", "semistochastic", "direct"):
+            raise ValueError("action_method must be 'exact', 'semistochastic' or 'direct'")
         self.action_method = action_method
         self.action_threshold = float(action_threshold)
         self.action_draws = index(action_draws)
@@ -417,10 +418,7 @@ class MultiState:
         neighbor_workspace = None
         if tuned_inference:
             exact = self.action_method == "exact" or self.action_threshold <= 0
-            neighbor_workspace = min(
-                4 << 30 if exact else 8 << 30,
-                max(0, workspace - action_bytes) // (3 if exact else 2),
-            )
+            neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
         stage_objective_bytes = (
             resident
             + tn_fixed
@@ -437,11 +435,15 @@ class MultiState:
             + design_construction_peak_bytes
             + solver_extra_bytes
         )
+        minsr_bounded = prec_name == "MinSR" and stage_solver_bytes > limit
+        if minsr_bounded:
+            # The tangent solver selects a rank-consistent block or implicit solve
+            # using the actual realified rows and its live budget.
+            stage_solver_bytes = limit
         stage_update_bytes = persistent
         planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
 
-        # Fail BEFORE allocation if an explicitly configured SR/MinSR design construction exceeds budget
-        if materializes_design and prec_name in ("SR", "MinSR"):
+        if materializes_design and prec_name == "SR":
             min_solver_req = design_construction_peak_bytes + solver_extra_bytes
             if min_solver_req > workspace:
                 raise MemoryError(
@@ -467,6 +469,7 @@ class MultiState:
             "estimated_design_bytes": estimated_design_bytes,
             "design_construction_peak_bytes": design_construction_peak_bytes,
             "solver_extra_bytes": solver_extra_bytes,
+            "minsr_bounded_planning": minsr_bounded,
             "stage_peaks_bytes": {
                 "objective": stage_objective_bytes,
                 "design_and_solver": stage_solver_bytes,

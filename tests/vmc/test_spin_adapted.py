@@ -33,6 +33,32 @@ def _sector(space):
     return space.index.unrank(torch.arange(space.index.dimension))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("sites", [7, 37])
+def test_frozen_charge_reuse_preserves_spin_and_row_scales(sites):
+    pytest.importorskip("triton")
+    torch.manual_seed(19)
+    space = _sz(sites, 3, 1)
+    configs = torch.nn.functional.pad(_sector(_sz(7, 3, 1)), (sites - 7, 0))
+    configs = configs.repeat((11, 1)).cuda()
+    scales = torch.linspace(-0.5, 0.5, len(configs), device=configs.device, dtype=torch.float64)
+    for sets in (1, 3):
+        model = SpinAdaptedNNBF(space, two_s=1, n_orbital_sets=sets, device=configs.device)
+        backbone = model.backbone
+        assert backbone is not None
+        counts = []
+        hook = backbone.register_forward_pre_hook(lambda _, inputs: counts.append(len(inputs[0])))
+        with torch.no_grad():
+            actual = model.amplitude(configs, log_scale=scales)
+            reused = sum(counts)
+            counts.clear()
+            backbone.rowwise_occupations = False
+            expected = model.amplitude(configs, log_scale=scales)
+        hook.remove()
+        assert reused < sum(counts) == len(configs)
+        torch.testing.assert_close(actual, expected, atol=1e-13, rtol=1e-10)
+
+
 def _spin_tensor(plan):
     slots = plan.tree.slots
     beta = (slots - plan.two_sz) // 2
@@ -424,17 +450,17 @@ def test_volta_spin_inference_uses_the_warp_workspace(monkeypatch, native_namesp
 
 
 @pytest.mark.gpu
-def test_volta_real_spin_cofactors_and_custom_hamiltonian(monkeypatch):
+def test_gpu_real_spin_cofactors_and_custom_hamiltonian(monkeypatch):
     from nqs_torch._backend import has_triton, is_nvidia
 
     device = torch.device("cuda")
     if (
         not is_nvidia(device)
         or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (7, 0)
+        or torch.cuda.get_device_capability() not in {(7, 0), (8, 9)}
         or not has_triton()
     ):
-        pytest.skip("requires Volta and Triton")
+        pytest.skip("requires qualified NVIDIA hardware and Triton")
     from nqs_torch._kernels.triton.models import cofactors as kernel
 
     rng = np.random.default_rng(72)

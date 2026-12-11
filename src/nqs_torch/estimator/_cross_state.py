@@ -16,7 +16,7 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import amplitude_from_logs, log_scale_axes, model_device
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.local_energy._action import apply_operator, apply_operator_pair
+from nqs_torch.local_energy._action import ActionMethod, apply_operator, apply_operator_pair
 
 from ._spin import SpinSquaredOperator
 
@@ -757,7 +757,7 @@ def estimate_subspace(
     seed: int = 0,
     parallel: SampleParallel = SampleParallel(),
     chunk_size: int = 4096,
-    action_method: str = "exact",
+    action_method: ActionMethod = "exact",
     action_threshold: float = 0.0,
     action_draws: int = 100,
     rank_tol: float = 1e-10,
@@ -869,8 +869,7 @@ def estimate_subspace(
 
     def local_amplitude_and_action():
         f = _eval_family_amplitudes_frozen(family, x, total_scale, chunk_size)
-        use_semi = action_method == "semistochastic" and action_threshold > 0.0
-        if use_semi:
+        if action_method != "exact" and action_threshold > 0.0:
             h, h_pair = apply_operator_pair(
                 H,
                 family,
@@ -881,6 +880,7 @@ def estimate_subspace(
                 threshold=action_threshold,
                 n_draws=action_draws,
                 generator=est_gen,
+                method=action_method,
             )
         else:
             h = apply_operator(

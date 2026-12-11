@@ -8,10 +8,12 @@ import torch
 
 from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.gradient._amplitude import realify_residual
 
 from . import SR, MatrixFreeSR, MinSR
+from ._gram import symmetric_gram
 from ._qgt import QGT, diagonal_shift
-from .solver import SolveResult, conjugate_gradient
+from .solver import SolveResult, conjugate_gradient, positive_definite, relative_residual
 
 
 def _design_peak_bytes(tangent, target: torch.Tensor | None) -> int:
@@ -31,6 +33,60 @@ def _check_tangent(tangent) -> None:
     check_revision = getattr(tangent, "_check_revision", None)
     if check_revision is not None:
         check_revision()
+
+
+def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, block_columns=None):
+    """Exact dual algebra using parameter blocks or tangent products."""
+    shift = diagonal_shift(solver.diag_shift)
+    rhs = parallel.gather_vector(local_target, counts)
+    first = sum(counts[: parallel.rank])
+
+    def lift(vector):
+        return tangent.adjoint_euclidean(vector[first : first + len(local_target)])
+
+    def primal(vector):
+        return tangent.matvec(vector) + shift * vector
+
+    if block_columns is not None:
+        gram = before_collective(rhs.new_zeros, (len(rhs), len(rhs)))
+        for block in tangent.design_blocks_fn(block_columns):
+            columns = parallel.shard_columns(block, counts, prepare=before_collective)
+            before_collective(symmetric_gram, columns, out=gram, accumulate=True)
+            del columns, block
+        parallel.sum_(gram)
+        gram.diagonal().add_(shift)
+        coefficients = before_collective(positive_definite, gram, rhs)
+        # The primal residual is Xᵀ times the dual residual. Its squared
+        # norm needs only the unshifted Gram and no second derivative pass.
+        error = gram @ coefficients - rhs
+        gram.diagonal().sub_(shift)
+        norm = force.norm()
+        residual = (
+            error.dot(gram @ error).clamp_min(0).sqrt() / torch.where(norm == 0, 1, norm)
+        ).item()
+        del gram
+        return SolveResult(lift(coefficients), residual, 1)
+
+    def dual_matvec(vector):
+        rows = realify_residual(tangent.jvp(lift(vector)))
+        return parallel.gather_vector(rows, counts).add_(vector, alpha=shift)
+
+    force = tangent.adjoint_euclidean(local_target)
+    threshold = 0.9 * min(solver.tolerance, 1e-6) * force.norm()
+    if threshold == 0:
+        return SolveResult(torch.zeros_like(force), 0.0, 0)
+    solution = conjugate_gradient(
+        dual_matvec,
+        rhs,
+        tolerance=solver.tolerance,
+        max_steps=solver.max_steps,
+        accept_residual=lambda residual: lift(residual).norm() <= threshold,
+        reuse_workspace=rhs.is_cuda,
+    )
+    vector = lift(solution.direction)
+    residual = relative_residual(primal, vector, force)
+    solver._check_primal(residual)
+    return SolveResult(vector, residual, solution.iterations, solution.residual)
 
 
 def solve_natural_gradient(
@@ -125,18 +181,76 @@ def solve_natural_gradient(
                     memory_budget_bytes=min(solver.memory_budget_bytes, memory_budget_bytes),
                 )
             eff_budget = int(solver.memory_budget_bytes)
-            peak_design = _design_peak_bytes(tangent, target)
-            if peak_design > eff_budget:
-                raise MemoryError(
-                    f"MinSR design matrix construction requires about {peak_design} bytes; "
-                    f"limit {eff_budget}"
-                )
-            return solver, target
+            return solver, target.to(torch.float64), eff_budget
 
-        solver, local_target = before_collective(_check_minsr_inputs)
+        solver, local_target, budget = before_collective(_check_minsr_inputs)
+        counts = parallel.row_counts(len(local_target), local_target.device)
+        rows = sum(counts)
+        peak_design = _design_peak_bytes(tangent, local_target)
+        gram_bytes = 24 * rows**2
+        parameters = tangent.n_parameters
+        cross_shard = rows * ((parameters + parallel.size - 1) // parallel.size)
+        dense_operands = 8 * (2 * len(local_target) * parameters + cross_shard)
+        block_peak = getattr(tangent, "design_block_peak_bytes", None)
+        block_columns = getattr(tangent, "design_block_columns", 0)
+        build_per_column = 0
+        blocked_peak = budget + 1
+        if block_peak is not None:
+            build_per_column = block_peak // block_columns
+            shard_width = (block_columns + parallel.size - 1) // parallel.size
+            exchange = 8 * (2 * len(local_target) * block_columns + rows * shard_width)
+            # Only one parameter block and one Gram are live during the accumulation.
+            blocked_peak = (
+                max(gram_bytes, 8 * rows**2 + max(block_peak, exchange)) + 32 * parameters
+            )
+        if parallel.group is not None:
+            peak_design, dense_operands, blocked_peak, build_per_column, neg_budget = parallel.max_(
+                local_target.new_tensor(
+                    [peak_design, dense_operands, blocked_peak, build_per_column, -budget],
+                    dtype=torch.int64,
+                )
+            ).tolist()
+            budget = -neg_budget
+        layout = solver._layout(
+            counts, parallel, dense_operands + gram_bytes, budget, device=local_target.device
+        )
+        gram_storage = 8 * rows * (max(layout.counts) + 11) if layout.sharded else gram_bytes
+        dense_peak = max(peak_design, dense_operands + gram_storage)
+        if getattr(tangent, "residual_shape", None) is not None and dense_peak > budget:
+            if solver._legacy_solver and block_columns and gram_bytes + 32 * parameters <= budget:
+                if blocked_peak > budget:
+                    available = budget - 32 * parameters - 8 * rows**2
+                    block_columns = min(block_columns, available // max(1, build_per_column))
+                    if parallel.size > 1:
+                        exchange_per_column = 8 * (
+                            2 * max(counts) + (rows + parallel.size - 1) // parallel.size
+                        )
+                        block_columns = min(
+                            block_columns, (available - 8 * rows) // max(1, exchange_per_column)
+                        )
+                if block_columns >= tangent.design_block_min_columns:
+                    return _bounded_minsr(
+                        solver,
+                        tangent,
+                        local_target,
+                        force,
+                        parallel,
+                        counts,
+                        block_columns=block_columns,
+                    )
+            if (
+                solver.solver != "cholesky"
+                and solver.preconditioner in ("auto", "none")
+                and 8 * (10 * rows + 8 * parameters) <= budget
+            ):
+                return _bounded_minsr(solver, tangent, local_target, force, parallel, counts)
+        if peak_design > budget:
+            raise MemoryError(
+                f"MinSR design matrix construction requires about {peak_design} bytes; limit {budget}"
+            )
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
-        return solver.solve_target(qgt, local_target.to(torch.float64), euclidean=True)
+        return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
 
     raise TypeError(
         f"unsupported natural-gradient preconditioner {type(preconditioner).__name__}; "

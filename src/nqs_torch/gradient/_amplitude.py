@@ -54,13 +54,16 @@ def _is_ad_capability_error(exc: Exception) -> bool:
 class RealParameterLayout:
     """Deduplicated real floating-point parameter layout in deterministic module order."""
 
-    def __init__(self, model: torch.nn.Module):
+    def __init__(self, model: torch.nn.Module, *, parameter_names=None):
         self.model = model
+        self._selected_names = None if parameter_names is None else frozenset(parameter_names)
         params: list[torch.nn.Parameter] = []
         names: list[str] = []
         seen: set[int] = set()
         for name, param in model.named_parameters():
-            if not param.requires_grad:
+            if not param.requires_grad or (
+                self._selected_names is not None and name not in self._selected_names
+            ):
                 continue
             pid = id(param)
             if pid in seen:
@@ -94,7 +97,14 @@ class RealParameterLayout:
         return torch.cat([p.detach().reshape(-1).to(torch.float64) for p in self.parameters])
 
     def verify(self) -> None:
-        current = tuple(id(p) for p in trainable_parameters(self.model))
+        if self._selected_names is None:
+            current = tuple(id(p) for p in trainable_parameters(self.model))
+        else:
+            current = tuple(
+                id(p)
+                for name, p in self.model.named_parameters()
+                if p.requires_grad and name in self._selected_names
+            )
         if current != self._ids:
             raise RuntimeError("model active parameter set changed after layout construction")
 
@@ -420,6 +430,12 @@ class AmplitudeTangentOperator:
     metric_scale: float = 1.0
     design_rows_local: int | None = None
     design_construction_peak_bytes: int | None = None
+    design_blocks_fn: Callable | None = None
+    design_block_peak_bytes: int | None = None
+    design_block_columns: int = 0
+    design_block_min_columns: int = 0
+    residual_shape: tuple[int, ...] | None = None
+    complex_residual: bool = False
     _design_cache: torch.Tensor | None = None
     _revision: tuple[tuple[int, int], ...] = ()
 
@@ -474,6 +490,15 @@ class AmplitudeTangentOperator:
 
     def release_cache(self) -> None:
         self._design_cache = None
+
+    def adjoint_euclidean(self, vector: torch.Tensor) -> torch.Tensor:
+        """Lift a realified cotangent with the same row order as the design."""
+        if self.residual_shape is None:
+            raise ValueError("tangent does not describe its realified residual")
+        if self.complex_residual:
+            half = vector.numel() // 2
+            vector = torch.complex(vector[:half], vector[half:])
+        return self.adjoint(vector.reshape(self.residual_shape))
 
 
 def realify_residual(residual: torch.Tensor) -> torch.Tensor:

@@ -1,7 +1,7 @@
 """Occupied/virtual templates for packed SZ and SGF molecular rows."""
 
 from functools import cached_property
-from itertools import combinations, product
+from itertools import product
 
 import numpy as np
 import torch
@@ -42,32 +42,52 @@ class OccupationTemplates:
     def __init__(self, n, na, nb, bits, h, direct, mode_ids, pair_ids, ecore):
         self.n, self.na, self.nb, self.bits = n, na, nb, bits
         occupied, vacant = _orbital_ranges(n, na, nb, bits)
-        double = [
-            (*i, *a)
-            for p, q in zip(occupied, vacant, strict=True)
-            for i in combinations(p, 2)
-            for a in combinations(q, 2)
-        ]
-        if bits == 2:
-            double += [(i, j, a, b) for i, j in product(*occupied) for a, b in product(*vacant)]
-        doubles = np.asarray(double, dtype=np.int32).reshape(-1, 4)
+
+        def pairs(groups):
+            tables = [
+                (np.stack(np.triu_indices(len(group), k=1), axis=-1) + group.start).astype(np.int32)
+                for group in groups
+            ]
+            if bits == 2:
+                tables.append(np.asarray(list(product(*groups)), dtype=np.int32).reshape(-1, 2))
+            return tables
+
+        groups = tuple(zip(pairs(occupied), pairs(vacant), strict=True))
+        doubles = np.empty((sum(len(src) * len(dst) for src, dst in groups), 4), dtype=np.int32)
+        start = 0
+        for src, dst in groups:
+            end = start + len(src) * len(dst)
+            block = doubles[start:end].reshape(len(src), len(dst), 4)
+            block[:, :, :2] = src[:, None, :]
+            block[:, :, 2:] = dst[None, :, :]
+            start = end
         singles, h, f, mode_ids, d, jk, ecore = single_tables(
             n, na, nb, bits, h, direct, mode_ids, ecore
         )
         self.slots = len(singles) + len(doubles)
         self.filter_charges = any(np.any(mode_ids[s::bits] != mode_ids[s]) for s in range(bits))
-        # s8 of oriented spin-orbital pairs. The kernel supplies the two pair signs.
+        # Pack each conserved pair charge separately. Rank within the bucket
+        # preserves physical pair order, including the conjugate half.
         hi, lo = np.tril_indices(bits * n, k=-1)
-        pairs = len(lo)
-        v = np.empty(pairs * (pairs + 1) // 2, dtype=h.dtype)
-        for begin in range(0, pairs, 128):
-            end = min(begin + 128, pairs)
-            p, q = np.nonzero(np.arange(begin, end)[:, None] >= np.arange(end))
-            p += begin
-            a, b, i, j = lo[p], hi[p], lo[q], hi[q]
-            v[begin * (begin + 1) // 2 : end * (end + 1) // 2] = (
-                direct(a, i, b, j) - direct(a, j, b, i)
-            ).conj()
+        charges = pair_ids[hi, lo]
+        counts = np.bincount(charges, minlength=int(pair_ids.max()) + 1)
+        sizes = counts * (counts + 1) // 2
+        base = (np.cumsum(sizes) - sizes).astype(np.int32)
+        rank = np.zeros_like(pair_ids)
+        v = np.empty(sizes.sum(), dtype=h.dtype)
+        for charge, pair_count in enumerate(counts):
+            bucket = np.flatnonzero(charges == charge)
+            low, high = lo[bucket], hi[bucket]
+            rank[low, high] = rank[high, low] = np.arange(pair_count, dtype=np.int32)
+            for begin in range(0, pair_count, 128):
+                end = min(begin + 128, pair_count)
+                p, q = np.nonzero(np.arange(begin, end)[:, None] >= np.arange(end))
+                p += begin
+                a, b, i, j = low[p], high[p], low[q], high[q]
+                start = base[charge] + begin * (begin + 1) // 2
+                v[start : base[charge] + end * (end + 1) // 2] = (
+                    direct(a, i, b, j) - direct(a, j, b, i)
+                ).conj()
         self.host = (
             singles,
             doubles,
@@ -79,6 +99,8 @@ class OccupationTemplates:
             d,
             jk,
             ecore,
+            rank,
+            base,
         )
         self.device_tables = {}
 
@@ -94,18 +116,22 @@ class OccupationTemplates:
             self.n * self.bits <= 64 and device.type == "cpu" and hasattr(np, "bitwise_count")
         )
 
-    def _cuda_rows(self, x, values_only=False):
+    def _cuda_inputs(self, x):
         from .._kernels.triton.hamiltonian.packed import pack_cuda
-        from .._kernels.triton.hamiltonian.qc_occupations import logical_rows
 
         if x.device not in self.device_tables:
             self.device_tables[x.device] = tuple(
                 torch.from_numpy(np.ascontiguousarray(a)).to(x.device) for a in self.host
             )
-        codes = pack_cuda(x, self.bits)
+        return pack_cuda(x, self.bits), self.device_tables[x.device]
+
+    def _cuda_rows(self, x, values_only=False):
+        from .._kernels.triton.hamiltonian.qc_occupations import logical_rows
+
+        codes, tables = self._cuda_inputs(x)
         diag, data, values = logical_rows(
             codes,
-            self.device_tables[x.device],
+            tables,
             self.n,
             self.na,
             self.nb,
@@ -117,6 +143,18 @@ class OccupationTemplates:
 
     def sample_data(self, x):
         return self._cuda_rows(x, values_only=True)
+
+    def sample_segments(self, x):
+        from .._kernels.triton.hamiltonian.qc_occupations import segmented_values
+
+        codes, tables = self._cuda_inputs(x)
+        return (
+            codes,
+            tables[2],
+            *segmented_values(
+                codes, tables, self.n, self.na, self.nb, self.bits, self.filter_charges
+            ),
+        )
 
     def sample_states(self, centers, orb, selected):
         from .._kernels.triton.hamiltonian.qc_occupations import materialize
@@ -153,7 +191,9 @@ class OccupationTemplates:
             ],
             axis=1,
         )
-        singles, doubles, h1, f, v, mode_ids, pair_ids, d, jk, ecore = self.host
+        singles, doubles, h1, f, v, mode_ids, pair_ids, d, jk, ecore, pair_rank, pair_base = (
+            self.host
+        )
         code = pack_cpu(x, bits)
         number = np.stack(occupation, axis=2).reshape(-1, bits * n).astype(np.float64)
         diag = number @ d + 0.5 * ((number @ jk) * number).sum(1) + ecore
@@ -164,10 +204,6 @@ class OccupationTemplates:
 
         def bit(index):
             return word_dtype.type(1) << index.astype(word_dtype)
-
-        def pair(i, j):
-            hi, lo = np.maximum(i, j), np.minimum(i, j)
-            return hi * (hi - 1) // 2 + lo
 
         def parity(w, *indices):
             mask = np.bitwise_xor.reduce([bit(i) - 1 for i in indices], axis=0)
@@ -202,9 +238,9 @@ class OccupationTemplates:
         keys[:, :k][selection] = word ^ bit(i) ^ bit(a)
 
         selection, (i, j, a, b_), word = select(doubles)
-        p, q = pair(i, j), pair(a, b_)
+        p, q = pair_rank[i, j], pair_rank[a, b_]
         hi, lo = np.maximum(p, q), np.minimum(p, q)
-        contribution = v[hi * (hi + 1) // 2 + lo]
+        contribution = v[pair_base[pair_ids[i, j]] + hi * (hi + 1) // 2 + lo]
         if np.iscomplexobj(v):
             contribution = np.where(q >= p, contribution, contribution.conj())
         changes = (i < j).astype(np.int8) + (i < a) + (i < b_) + (j < a) + (j < b_) + (b_ < a)

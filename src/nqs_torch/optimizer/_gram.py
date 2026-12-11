@@ -54,11 +54,16 @@ def select_gram_tile(
     return min(chosen, upper)
 
 
-def symmetric_gram(matrix, *, block=None, out=None):
+def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
     """Compute symmetric matrix @ matrix.T exploiting lower-triangular symmetry for large GEMMs."""
     m, p = matrix.shape
+    if accumulate and out is None:
+        raise ValueError("accumulating a Gram needs an output tensor")
     if block is None:
         if m < 1024 or p < 512:
+            if accumulate:
+                assert out is not None
+                return out.addmm_(matrix, matrix.T)
             return torch.mm(matrix, matrix.T, out=out)
         # Target 6-8 blocks along each axis (~56-58% of full GEMM FLOPs) with >=512 block size.
         block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
@@ -69,7 +74,11 @@ def symmetric_gram(matrix, *, block=None, out=None):
         row_i = matrix[i:i_end]
         for j in range(0, i + 1, block):
             j_end = min(j + block, m)
-            tile = torch.mm(row_i, matrix[j:j_end].T, out=out[i:i_end, j:j_end])
+            tile = out[i:i_end, j:j_end]
+            if accumulate:
+                tile.addmm_(row_i, matrix[j:j_end].T)
+            else:
+                torch.mm(row_i, matrix[j:j_end].T, out=tile)
             if j < i:
                 out[j:j_end, i:i_end].copy_(tile.T)
     return out

@@ -203,7 +203,7 @@ class MolecularRows:
 
     @cached_property
     def logical(self):
-        if (self.fixed_sz is None and self.fixed_spinors is None) or len(self._integrals[0]) > 128:
+        if (self.fixed_sz is None and self.fixed_spinors is None) or len(self._integrals[0]) > 192:
             return None
         from ._qc_occupations import OccupationTemplates
 
@@ -216,7 +216,7 @@ class MolecularRows:
         )
 
     def packed(self, x, nvidia, *, padded=False):
-        """Dispatch packed fixed-occupation rows, with two-word support on NVIDIA."""
+        """Dispatch packed fixed-occupation rows with multiword support on NVIDIA."""
         if not nvidia and x.shape[1] * self.bits > 64:
             return None
         if self.logical is None or not self.logical.supports(x.device, nvidia):

@@ -309,6 +309,12 @@ class StateCollection(nn.Module):
         """Return the single-state module at ``state_index``."""
         return self.states[index(state_index)]
 
+    def _derivative_columns(self):
+        # A subclass may mix outputs or add parameters outside the state modules.
+        if type(self) is StateCollection:
+            return tuple(StateCollection([state]) for state in self.states)
+        return ()
+
     @property
     def real_amplitudes(self) -> bool:
         return all(getattr(s, "real_amplitudes", False) is True for s in self.states)

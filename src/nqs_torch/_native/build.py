@@ -24,6 +24,7 @@ _SOURCES = {
         "batched_lu_bindings.cpp",
         "batched_lu.cu",
         "cublas_lu.cu",
+        "panel_slogdet.cu",
         "batched_lu.h",
     ),
 }

@@ -40,9 +40,11 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 
 - **自旋函数展开。** 默认的 `decomposition="fourier"` 在固定磁化扇区下精确重构自旋本征函数（误差仅来自浮点舍入）。设 `decomposition="projected_cp"` 则按容差 `spin_tol` 拟合紧凑的 CP 张量分解。需注意：自旋张量的拟合误差与最终波函数的 $S^2$ 残差是两个不同的量，应分别检查。可通过 `max_spin_terms`、`max_spin_rank` 和 `memory_budget_bytes` 控制展开规模。
 - **电子–空穴对偶与精度。** `representation="auto"` 按有效粒子数较小的一侧自动在电子与空穴表示之间切换，并精确还原电子 Fock 相位。高阶行列式求和容易出现明显相消，建议使用 `float64` 并核查 $S^2$ 残差。
-- **复用与梯度。** 可通过 `prepare_spin_expansion` 预构建可复用的自旋展开计划，并通过 `SpinExpansion.from_state_dict` 从模型 checkpoint 恢复。一阶导数会在适用场景下复用 LU 分解结果（在符合条件的 V100 `float64` 批次上启用 Triton 余子式核函数），并在行列式节点处保留精确的余子式梯度贡献。
+- **复用与梯度。** 可通过 `prepare_spin_expansion` 构建自旋展开计划，通过 `SpinExpansion.from_state_dict` 从 checkpoint 恢复。冻结的 CUDA 前向在每个块内按空间总占据复用 backbone。每个电子组态分别构造占据行、自旋因子和相位。确定性、逐行独立且无前向副作用的自定义 backbone 可设置 `rowwise_occupations = True`。符合条件的 V100 和 RTX 4090 D FP64 批次使用 Triton cofactor，保留行列式节点的多项式导数。
 
 [examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 演示了两种展开方式及自定义自旋耦合树（coupling tree）。
+
+安装可选 native kernels 后，大阶实 FP64 行列式前向可使用多 warp 面板 LU。RTX 4090 D 上符合条件的大阶 complex128 批次使用 cuBLAS 批量 LU，并由 Triton 归约相位和对数模长。派发依据矩阵阶数、批量、布局、dtype 和 GPU 架构。
 
 ## 为自定义 ansatz 注册加速接口
 

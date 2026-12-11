@@ -374,6 +374,8 @@ class NES:
                 metric_scale=scale_factor,
                 design_rows_local=design_rows_fs,
                 design_construction_peak_bytes=design_peak_fs,
+                residual_shape=(n_d, k),
+                complex_residual=is_c_fs,
             )
 
         diag: dict[str, Any] = {
@@ -651,24 +653,24 @@ class NES:
                 + layout.n_parameters * (16 if is_c_born else 8)
             )
 
-            def _design_fn() -> torch.Tensor:
+            def _design_fn(states=family, parameters=layout, columns=slice(None)) -> torch.Tensor:
+                width = parameters.n_parameters
+
                 def _local_fill_born():
                     if b == 0:
                         return (
-                            torch.empty(
-                                (0, layout.n_parameters), dtype=torch.float64, device=device
-                            ),
-                            torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
+                            torch.empty((0, width), dtype=torch.float64, device=device),
+                            torch.zeros(width, dtype=work_dtype, device=device),
                         )
-                    out = torch.empty(
-                        (design_rows_born, layout.n_parameters), dtype=torch.float64, device=device
-                    )
-                    local_mean = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
+                    out = torch.empty((design_rows_born, width), dtype=torch.float64, device=device)
+                    local_mean = torch.zeros(width, dtype=work_dtype, device=device)
                     for start in range(0, b, tup_chunk):
                         stop = min(b, start + tup_chunk)
                         sub_t = x_tuples[start:stop]
-                        sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
-                        sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()
+                        sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))[
+                            ..., columns
+                        ]
+                        sub_inv_t = Phi_inv[start:stop].transpose(-1, -2).detach()[..., columns]
 
                         def log_det_tangent(model, ids):
                             # Freeze inverse action and differentiate only Phi.
@@ -677,15 +679,15 @@ class NES:
                             phi = (
                                 _eval_family_amp_grad(model, x.reshape(-1, n_sites), scale)
                                 .to(work_dtype)
-                                .reshape(len(ids), k, k)
+                                .reshape(len(ids), k, sub_inv_t.shape[-1])
                             )
                             return (sub_inv_t.index_select(0, ids) * phi).sum(dim=(-1, -2))
 
                         ids = torch.arange(stop - start, device=device)
                         jac_c = parameter_jacobian_rows(
-                            lambda indices: log_det_tangent(family, indices),
+                            lambda indices: log_det_tangent(states, indices),
                             ids,
-                            layout,
+                            parameters,
                             chunk_size=len(ids),
                             functional_eval=log_det_tangent,
                         ).to(work_dtype)
@@ -709,6 +711,48 @@ class NES:
                     out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
                 return out
 
+            blocks = ()
+            derivative_columns = getattr(family, "_derivative_columns", None)
+            if derivative_columns is not None and len(heads := derivative_columns()) == k:
+                parts = [RealParameterLayout(head) for head in heads]
+                # Shared parameters must stay together because their state derivatives add.
+                if tuple(id(p) for part in parts for p in part.parameters) == tuple(
+                    id(p) for p in layout.parameters
+                ):
+                    blocks = tuple(
+                        (i, head, part)
+                        for i, (head, part) in enumerate(zip(heads, parts, strict=True))
+                        if part.n_parameters
+                    )
+
+            def _design_blocks(max_columns=None):
+                for i, head, parameters in blocks:
+                    if max_columns is None or parameters.n_parameters <= max_columns:
+                        parts = [parameters]
+                    else:
+                        parts = []
+                        start = width = 0
+                        for end, size in enumerate(parameters.sizes):
+                            if width and width + size > max_columns:
+                                parts.append(
+                                    RealParameterLayout(
+                                        head, parameter_names=parameters.names[start:end]
+                                    )
+                                )
+                                start, width = end, 0
+                            width += size
+                        parts.append(
+                            RealParameterLayout(head, parameter_names=parameters.names[start:])
+                        )
+                    for part in parts:
+                        design = _design_fn(head, part, slice(i, i + 1))
+                        if rt_scale != 1.0:
+                            design.mul_(rt_scale)
+                        yield design
+                        del design
+
+            block_columns = max((part.n_parameters for _, _, part in blocks), default=0)
+
             tangent = AmplitudeTangentOperator(
                 layout=layout,
                 parallel=parallel,
@@ -719,6 +763,18 @@ class NES:
                 metric_scale=scale_factor,
                 design_rows_local=design_rows_born,
                 design_construction_peak_bytes=design_peak_born,
+                design_blocks_fn=_design_blocks if blocks else None,
+                design_block_peak_bytes=(
+                    (design_peak_born // layout.n_parameters) * block_columns
+                    if block_columns
+                    else None
+                ),
+                design_block_columns=block_columns,
+                design_block_min_columns=max(
+                    (size for _, _, part in blocks for size in part.sizes), default=0
+                ),
+                residual_shape=(b,),
+                complex_residual=is_c_born,
             )
 
         # Optional direct NES mean matrix <Phi^{-1} B> = S^{-1} H diagnostic (retaining complex eigenvalues!)
@@ -1102,6 +1158,8 @@ class NES:
                 metric_scale=scale_factor,
                 design_rows_local=design_rows_g,
                 design_construction_peak_bytes=design_peak_g,
+                residual_shape=(b,),
+                complex_residual=is_c_g,
             )
 
         diag = {
