@@ -1,6 +1,8 @@
 """Independent proposals with a frozen table and full sector support."""
 
+from hashlib import sha256
 from math import log, log1p
+from operator import index
 
 import torch
 
@@ -14,6 +16,57 @@ class IndependentRule:
     The table lives on the configuration device and never updates in a sweep.
     The sampler still targets its original distribution.
     """
+
+    @classmethod
+    @torch.no_grad()
+    def from_model(cls, space, configurations, model, *, chunk_size=4096, table_probability=0.5):
+        """Freeze a Born row proposal on a caller-supplied finite set.
+
+        A callable returning log amplitudes [B] gives weights proportional to
+        |psi|². With K columns [B,K], the weights are the diagonal of the
+        projector onto their span. After normalization this is the marginal of
+        one row in a Born determinant tuple restricted to the table. The MH
+        target and the sector-wide part of the proposal remain unrestricted.
+        """
+        rows = space.check(configurations)
+        size = index(chunk_size)
+        if not len(rows) or size < 1:
+            raise ValueError("provide a nonempty table and a positive chunk_size")
+        parts = []
+        for x in rows.split(size):
+            values = model(x)
+            if (
+                not isinstance(values, torch.Tensor)
+                or values.device != rows.device
+                or values.ndim not in (1, 2)
+                or len(values) != len(x)
+                or not (values.is_floating_point() or values.is_complex())
+            ):
+                raise ValueError("expected log amplitudes [B] or [B,K] on the table device")
+            columns = values.reshape(len(x), -1)
+            if parts and columns.shape[1] != parts[0].shape[1]:
+                raise ValueError("model column count changed across chunks")
+            parts.append(columns)
+        logs = torch.cat(parts)
+        del parts
+        logs = logs.to(torch.complex128 if logs.is_complex() else torch.float64)
+        if logs.is_complex() and not logs.imag.isfinite().all():
+            raise ValueError("log amplitudes must have finite phases")
+        peaks = logs.real.amax(0)
+        if not peaks.numel() or not peaks.isfinite().all():
+            raise ValueError("each column needs a finite maximum log amplitude")
+        # One scale per column across *all* chunks. Rows at nodes have zero mass.
+        if len(peaks) == 1:
+            weights = (2 * (logs.real[:, 0] - peaks[0])).exp()
+        else:
+            amplitudes = (logs - peaks).exp()
+            if len(rows) < len(peaks) or not amplitudes.isfinite().all():
+                raise ValueError("the table must contain K independent finite rows")
+            u, s, _ = torch.linalg.svd(amplitudes, full_matrices=False)
+            if s[-1] <= torch.finfo(s.dtype).eps * max(amplitudes.shape) * s[0]:
+                raise ValueError("the table must have full column rank for a Born tuple")
+            weights = u.abs().square().sum(1)
+        return cls(space, rows, weights, table_probability=table_probability)
 
     @torch.no_grad()
     def __init__(self, space, configurations, weights, *, table_probability=0.5):
@@ -49,6 +102,17 @@ class IndependentRule:
         self._prob = scaled / scaled.sum()
         self._log_table = self._prob.log() + log(p)
         self._log_sector = log1p(-p)
+
+    def storage_tensors(self):
+        """Expose the frozen table to the state memory planner."""
+        return self._rows, self._keys, self._prob, self._log_table
+
+    def fingerprint(self) -> str:
+        """Hash the canonical proposal rows, normalized weights and mixture probability."""
+        digest = sha256(repr((self._p, tuple(self._rows.shape))).encode())
+        for value in (self._rows, self._prob):
+            digest.update(value.detach().cpu().contiguous().numpy().data)
+        return digest.hexdigest()
 
     def _log_mass(self, rows, log_sector):
         pos = lookup_packed(pack_ids(rows, self._bits), self._keys)

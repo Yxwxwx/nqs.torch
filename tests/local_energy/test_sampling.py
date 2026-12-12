@@ -248,6 +248,42 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_occupation_proposal_preserves_complex_coefficients_and_probabilities():
+    from nqs_torch._kernels.triton.local_energy.sample import occupation_mass, sample_rows
+    from nqs_torch.local_energy._action import _site_amplitudes
+
+    x = torch.zeros((8, 32), dtype=torch.int64, device="cuda")
+    x[:6, 0] = 1
+    x[:2, -1] = 3
+    values = torch.zeros((2, 1025), device=x.device, dtype=torch.complex128)
+    values[0, 0], values[0, 35], values[0, -1] = values.new_tensor(0.5j), 1.0, -0.25
+    keys = torch.zeros_like(values, dtype=torch.int64)
+    keys[0, 0], keys[0, -1] = 1, -(1 << 62)
+    proposal = occupation_mass(values, keys, _site_amplitudes(x, 2), 1.0)
+    # Two weak kets have different first and last site frequencies.
+    p = torch.tensor([2.0, 1.0], dtype=torch.float64, device=x.device) / 3
+    q = p * p.new_tensor([6.5, 2.5])
+    expected = 0.5 * (p + q / q.sum())
+    torch.testing.assert_close(proposal[0, [0, -1]] / proposal.sum(), expected)
+    draws = 256
+    generator = rng(42, x.device)
+    offsets, selected, events, log_weights, _ = sample_rows(
+        values, 1.0, draws, generator, RNG_STEPS, proposal=proposal
+    )
+    assert offsets.tolist() == [0, 257, 513]
+    assert selected[0] == 35 and events[0] == 1 and log_weights[0] == 0
+    assert (selected[257:] == -2).all() and not events[257:].any()
+    pick = selected[1:257].long()
+    assert set(pick.tolist()) == {0, 1024}
+    torch.testing.assert_close(events[1:257], values[0, pick])
+    actual = torch.exp(-log_weights[1:257]) / draws
+    torch.testing.assert_close(actual, expected[pick // 1024], atol=1e-13, rtol=1e-13)
+    control = rng(42, x.device)
+    sample_rows(values, 1.0, draws, control, RNG_STEPS)
+    assert torch.equal(generator.get_state(), control.get_state())
+
+
+@pytest.mark.gpu
 def test_packed_sampling_threshold_empty_rows_and_multiple_tiles(monkeypatch):
     from math import nextafter
 

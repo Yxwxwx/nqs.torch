@@ -12,7 +12,7 @@ from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_wor
 from nqs_torch.memory import _inference_budget
 
 from ._ops._determinant import tile_capacity
-from ._ops._occupation import check_shape, hole_phase, occupied_rows
+from ._ops._occupation import SpatialOrder, check_shape, hole_phase, occupied_rows
 from ._ops._spin_slater import (
     grouped_spin_capacity,
     grouped_spin_inference,
@@ -260,6 +260,26 @@ class SpinAdaptedNNBF(nn.Module):
         )
 
     @property
+    def _packed_row_order(self):
+        if (
+            type(self) is not SpinAdaptedNNBF
+            or self.execution != "auto"
+            or getattr(self.backbone, "rowwise_occupations", False) is not True
+        ):
+            return None
+        parity = None
+        if self._spin_reversal and self.real_amplitudes:
+            beta = self.n_effective_electrons // 2
+            if self.representation == "hole":
+                beta = self._identity["sites"] - beta
+            parity = (beta + self.two_s // 2) & 1
+        return SpatialOrder(parity)
+
+    @property
+    def _spin_reversal(self):
+        return self.two_sz == 0 and self._identity["decomposition"] != "projected_cp"
+
+    @property
     def representation(self):
         return self._identity["representation"]
 
@@ -381,6 +401,38 @@ class SpinAdaptedNNBF(nn.Module):
             )
         return sample_chunk
 
+    def _encode_rows(self, batch, reuse):
+        order = self.n_effective_electrons
+        holes = self.representation == "hole"
+        if (
+            reuse
+            and len(batch) >= 1024
+            and order > 0
+            and batch.shape[1] <= 64
+            and nvidia_arch(batch.device) == (8, 9)
+        ):
+            from nqs_torch._kernels.triton.models.occupations import spin_rows
+
+            return spin_rows(batch, order, holes, self._spin_reversal, self.two_s // 2)
+
+        phase = None
+        if self._spin_reversal and batch.shape[1] > 0:
+            # A pi rotation maps reversed assignments to the same representative.
+            # Consistent evaluation avoids spurious weight at NES nodes.
+            singly = (batch == 1) | (batch == 2)
+            first = singly.to(torch.int64).argmax(dim=1, keepdim=True)
+            flip = batch.gather(1, first)[:, 0] == 2
+            sign = ((batch == 2).sum(dim=1) + self.two_s // 2) & 1
+            phase = 1 - 2 * (flip & sign.bool()).to(torch.int64)
+            batch = torch.where(flip[:, None], ((batch & 1) << 1) | (batch >> 1), batch)
+        local = 3 - batch if holes else batch
+        rows = occupied_rows(local, self._modes, 2, order)
+        if holes:
+            sign = hole_phase(rows)
+            phase = sign if phase is None else phase * sign
+        occupations = (local & 1) + (local >> 1) if self.backbone is not None else None
+        return occupations, rows, phase
+
     def _evaluate(self, x, log_scale):
         check_shape(x, self._identity["sites"])
         factors, weights = self._spin_tensors()
@@ -439,25 +491,8 @@ class SpinAdaptedNNBF(nn.Module):
             else None
         )
         for ib, batch in enumerate(x.split(inference_chunk)):
-            spin_flip_phase = None
-            if (
-                self._identity["two_sz"] == 0
-                and self._identity["decomposition"] != "projected_cp"
-                and batch.shape[1] > 0
-            ):
-                # A pi spin rotation identifies opposite spin assignments at M_s=0.
-                # Evaluating their common representative prevents spurious weight at NES nodes.
-                singly = (batch == 1) | (batch == 2)
-                first = singly.to(torch.int64).argmax(dim=1, keepdim=True)
-                flip = batch.gather(1, first)[:, 0] == 2
-                n_beta = (batch >> 1).sum(dim=1)
-                sign = (n_beta + (batch == 3).sum(dim=1) + self.two_s // 2) & 1
-                spin_flip_phase = 1 - 2 * (flip & sign.bool()).to(torch.int64)
-                batch = torch.where(flip[:, None], ((batch & 1) << 1) | (batch >> 1), batch)
-            local = 3 - batch if self.representation == "hole" else batch
-            rows = occupied_rows(local, self._modes, 2, self.n_effective_electrons)
+            occupations, rows, basis_phase = self._encode_rows(batch, reuse)
             inverse = None
-            occupations = (local & 1) + (local >> 1) if backbone is not None else None
             if reuse and occupations is not None and len(batch) >= 1024:
                 from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
 
@@ -536,10 +571,7 @@ class SpinAdaptedNNBF(nn.Module):
                     )
                 if len(self._core_spin):
                     gathered = gathered.index_select(-1, self._columns)
-                phase = hole_phase(occupied) if self.representation == "hole" else None
-                if spin_flip_phase is not None:
-                    correction = spin_flip_phase[start : start + chunk]
-                    phase = correction if phase is None else phase * correction
+                phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 result.append(
                     spin_slater(
                         gathered,

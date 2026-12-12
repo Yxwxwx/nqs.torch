@@ -238,6 +238,11 @@ class CompositeRule:
                 raise ValueError("provide one finite, positive weight per rule")
             object.__setattr__(self, "probabilities", tuple(self.probabilities))
 
+    def storage_tensors(self):
+        yield from self._weights.values()
+        for rule in self.rules:
+            yield from getattr(rule, "storage_tensors", tuple)()
+
     def __call__(self, space, x, *, generator):
         if self.probabilities is None:
             selected = torch.randint(

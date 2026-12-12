@@ -37,6 +37,8 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 `apply_operator` 和 `MultiState.action_method` 的多列作用支持同样三种模式。Packed 分子 semistochastic 按守恒的轨道对电荷存储双电子矩阵元，可分段扫描大候选行，沿用原整数 CDF 和抽取概率。Direct 在各列共享 Hamiltonian 的提议。
 
+多列 `semistochastic` 作用在适合紧凑存储的 NVIDIA 批次上，可以利用当前中心组态的占据频率。记 $c_j(a)$ 为格点 $j$ 上标签 $a$ 的次数，将弱项权重 $|H_{xy}|$ 与 $|H_{xy}| \prod_j \sqrt{c_j(y_j)+1/2}$ 分别归一化后等比例混合。抽样前固定分布，按实际整数 CDF 区间校正原有带符号或复数矩阵元。改变批次或可用工作区可能改变具体抽样结果。大表和多字组态沿用按矩阵元绝对值抽样的路径。建议用精确作用核对自己模型的方差。
+
 ## 性能控制与去重机制
 
 - **执行后端分发。** 保持默认的 `execution="auto"`，系统会依据设备、dtype、内存布局与行宽自动选用压缩核函数与融合归约；传入 `execution="torch"` 可运行可移植的 PyTorch 张量路径作数值对照。

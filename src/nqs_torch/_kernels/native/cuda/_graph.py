@@ -44,8 +44,12 @@ def model_graph_key(execution, model, x, proposals):
     width = sum(layer.out_features for layer in layers if type(layer) is nn.Linear)
     if len(x) * (proposals + 1) * width * 8 > 64 << 20:
         return None
+    return structure, module_bindings(model, tensors)
+
+
+def module_bindings(model, tensors):
+    """Track the storage read by replay, allowing in-place optimizer updates."""
     return (
-        structure,
         tuple(
             (
                 name,

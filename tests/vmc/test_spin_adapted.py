@@ -15,7 +15,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hamiltonian._rows import Connections
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.models import SpinAdaptedNNBF
+from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin, SpinExpansion, prepare_spin_expansion
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler, SampleBatch
@@ -31,6 +31,63 @@ def _sz(sites, electrons, ms2):
 
 def _sector(space):
     return space.index.unrank(torch.arange(space.index.dimension))
+
+
+@torch.no_grad()
+def test_packed_spatial_order_restores_signed_multistate_rows():
+    from nqs_torch.local_energy._action import _packed_polar
+    from nqs_torch.memory import _inference_workspace
+
+    torch.manual_seed(31)
+    # Exercise both sign bits of the packed integer, unequal and repeated rows,
+    # and a reversed pair spanning different forward tiles.
+    for sites, dtype in ((16, torch.int32), (32, torch.int64)):
+        space = _sz(sites, 2 * sites - 4, 0)
+        x = torch.nn.functional.pad(_sector(_sz(6, 8, 0)), (sites - 6, 0), value=3)
+        x = x.repeat(6, 1)[torch.randperm(len(x) * 6)]
+        codes = (x << (2 * torch.arange(sites))).sum(1).to(dtype)
+        assert codes.min() < 0 < codes.max()
+        states = [
+            SpinAdaptedNNBF(space, two_s=s, hidden_sizes=(8,), decomposition="real_interpolation")
+            for s in (0, 2)
+        ]
+        assert StateCollection(states)._packed_row_order is None
+        for state in states:
+            family = StateCollection([state, state])
+            plan = family._packed_row_order
+            assert plan is not None
+            ordered, _, _ = plan(codes)
+            assert len(ordered) < len(codes.unique())
+            expected = family.amplitude(x)
+            for budget in (1024, 32 << 20):
+                with _inference_workspace(budget):
+                    unit, scale = _packed_polar(family, codes, 1024, (sites, 2))
+                torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-11)
+            state.execution = "torch"
+            assert family._packed_row_order is None
+        assert StateCollection([states[0], nn.Identity()])._packed_row_order is None
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_spin_row_scan_preserves_original_fermionic_basis():
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models.occupations import spin_rows
+
+    for sites in (5, 17, 32, 64):
+        for ms, spin in ((0, 0), (0, 2), (2, 2)):
+            x = torch.nn.functional.pad(_sector(_sz(5, 4, ms)), (0, sites - 5))
+            for holes in (False, True):
+                rows = 3 - x if holes else x
+                space = _sz(sites, 2 * sites - 4 if holes else 4, -ms if holes else ms)
+                model = SpinAdaptedNNBF(space, two_s=spin, hidden_sizes=(8,)).cuda()
+                batch = rows.cuda().T.contiguous().T
+                expected = model._encode_rows(batch, False)
+                charge, modes, phase = spin_rows(batch, 4, holes, ms == 0, spin // 2)
+                torch.testing.assert_close((charge, modes), expected[:2], rtol=0, atol=0)
+                sign = torch.ones_like(phase) if expected[2] is None else expected[2]
+                torch.testing.assert_close(phase, sign, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -52,7 +109,7 @@ def test_frozen_charge_reuse_preserves_spin_and_row_scales(sites):
             actual = model.amplitude(configs, log_scale=scales)
             reused = sum(counts)
             counts.clear()
-            backbone.rowwise_occupations = False
+            object.__setattr__(backbone, "rowwise_occupations", False)
             expected = model.amplitude(configs, log_scale=scales)
         hook.remove()
         assert reused < sum(counts) == len(configs)

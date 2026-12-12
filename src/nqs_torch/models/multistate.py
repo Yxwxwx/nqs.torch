@@ -285,6 +285,10 @@ class StateCollection(nn.Module):
     and deduplicates trainable parameters cleanly.
     """
 
+    # Opt in only when the entire scaled amplitude is deterministic and
+    # CUDA-graph safe, including any custom components of the collection.
+    cuda_graph_safe: bool = False
+
     def __init__(self, states: Sequence[nn.Module]):
         super().__init__()
         if not states or not all(isinstance(s, nn.Module) for s in states):
@@ -314,6 +318,17 @@ class StateCollection(nn.Module):
         if type(self) is StateCollection:
             return tuple(StateCollection([state]) for state in self.states)
         return ()
+
+    @property
+    def _packed_row_order(self):
+        """Only share inference work when all columns have the same symmetry action."""
+        if type(self) is StateCollection:
+            plan = getattr(self.states[0], "_packed_row_order", None)
+            if plan is not None and all(
+                getattr(state, "_packed_row_order", None) == plan for state in self.states
+            ):
+                return plan
+        return None
 
     @property
     def real_amplitudes(self) -> bool:

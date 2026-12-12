@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -26,6 +27,7 @@ from nqs_torch.checkpoint import (
     load_checkpoint,
     load_checkpoint_metadata,
     load_model_state,
+    load_tuple_configurations,
     save_checkpoint,
 )
 from nqs_torch.distributed import SampleParallel
@@ -42,6 +44,7 @@ from nqs_torch.sampler.rules import (
     ConstrainedRule,
     FermionHopRule,
     HamiltonianRule,
+    IndependentRule,
     UniformExcitationRule,
 )
 from nqs_torch.vqs import MultiState
@@ -117,7 +120,9 @@ def build_states(space, cfg, manifest, device):
                 device=device,
             )
         )
-    return StateCollection(heads)
+    family = StateCollection(heads)
+    family.cuda_graph_safe = backbone == "spatial_mlp" and family.real_amplitudes
+    return family
 
 
 def proposal_rule(H, settings):
@@ -258,17 +263,70 @@ def balanced_component_weights(family, batch, scales, parallel, chunk_size):
     return coefficients.tolist(), importance_ess
 
 
+def statistics_issues(ritz):
+    """Explain why numerical uncertainty cannot be used for a Monte Carlo claim."""
+    info = ritz.sampling_diagnostics
+    if info.get("statistical_status") == "exact_sum":
+        return []
+    issues: list[str] = list(info.get("invalid_reasons") or ())
+    if info.get("statistical_status") != "valid" and not issues:
+        issues.append(info.get("statistical_status") or "missing_status")
+    if not bool(ritz.energies.isfinite().all()):
+        issues.append("nonfinite_energies")
+    errors = ritz.energy_errors
+    if errors is None or errors.shape != ritz.energies.shape:
+        issues.append("missing_root_errors")
+    elif not bool(errors.isfinite().all() & (errors >= 0).all()):
+        issues.append("invalid_root_errors")
+    return issues
+
+
+def evaluation_quality(ritz, settings):
+    """Keep every failed diagnostic. A resolved measurement can still miss the energy goal."""
+    info = ritz.sampling_diagnostics
+    issues = ["rank_deficient"] if ritz.rank_deficient else []
+    if info.get("statistical_status") == "exact_sum":
+        return ("rank_deficient" if issues else "exact_sum"), issues
+    repeated = info.get("n_chains_with_multiple_draws", 0)
+    if repeated > 0 and info.get("n_static_chains") == repeated:
+        issues.append("underresolved_mixing")
+    if statistics_issues(ritz):
+        issues.append("underresolved_statistics")
+    coverage = info.get("ritz_importance_ess") or ()
+    maxima = info.get("ritz_max_importance_weight") or ()
+    if (
+        len(coverage) != len(ritz.energies)
+        or len(maxima) != len(ritz.energies)
+        or any(not math.isfinite(v) or v < settings["min_ritz_ess"] for v in coverage)
+        or any(not math.isfinite(v) or v > settings["max_ritz_weight"] for v in maxima)
+    ):
+        issues.append("underresolved_coverage")
+    halves = info.get("ritz_time_halves")
+    drift = None if halves is None else halves.get("root_drift")
+    if (
+        drift is None
+        or len(drift) != len(ritz.energies)
+        or any(not math.isfinite(v) or abs(v) > settings["max_ritz_drift_eh"] for v in drift)
+    ):
+        issues.append("underresolved_drift")
+    return (issues[0] if issues else "resolved"), issues
+
+
 def ritz_report(ritz):
     sum_error = ritz.energy_sum_error
+    errors = ritz.energy_errors
     return {
         "ritz_roots_eh": ritz.energies.tolist(),
-        "ritz_se_eh": None if ritz.energy_errors is None else ritz.energy_errors.tolist(),
+        "ritz_statistics_issues": statistics_issues(ritz),
+        "ritz_se_eh": None if errors is None or not errors.isfinite().all() else errors.tolist(),
         "ritz_rank": ritz.effective_rank,
         "ritz_spin_squared": None if ritz.spin_squared is None else ritz.spin_squared.tolist(),
         "ritz_spin_variances": None
         if ritz.spin_variances is None
         else ritz.spin_variances.tolist(),
-        "ritz_sum_se_eh": None if sum_error is None else float(sum_error),
+        "ritz_sum_se_eh": None
+        if sum_error is None or not math.isfinite(sum_error)
+        else float(sum_error),
         "ritz_sampling": ritz.sampling_diagnostics,
     }
 
@@ -398,6 +456,7 @@ def evaluate_balanced(engine, rule, settings):
             return {
                 **report,
                 "evaluation_status": "underresolved_coverage",
+                "evaluation_issues": ["underresolved_coverage"],
                 "seconds": perf_counter() - started,
             }
         sampler = GuidedMixture(
@@ -419,26 +478,8 @@ def evaluate_balanced(engine, rule, settings):
                 **action,
             )
 
-        def status(ritz):
-            info = ritz.sampling_diagnostics
-            halves = info["ritz_time_halves"]
-            if ritz.rank_deficient:
-                return "rank_deficient"
-            if (
-                min(info["ritz_importance_ess"]) < settings["min_ritz_ess"]
-                or max(info["ritz_max_importance_weight"]) > settings["max_ritz_weight"]
-            ):
-                return "underresolved_coverage"
-            if (
-                halves is None
-                or halves["root_drift"] is None
-                or max(map(abs, halves["root_drift"])) > settings["max_ritz_drift_eh"]
-            ):
-                return "underresolved_drift"
-            return "resolved"
-
         ritz = score(production)
-        evaluation_status = status(ritz)
+        evaluation_status, issues = evaluation_quality(ritz, settings)
         reference = settings.get("reference_energies_eh")
         if (
             supplement
@@ -459,12 +500,13 @@ def evaluate_balanced(engine, rule, settings):
                 )
                 n_production += supplement
                 ritz = score(production)
-                evaluation_status = status(ritz)
+                evaluation_status, issues = evaluation_quality(ritz, settings)
                 used_supplement = "production"
     return {
         **report,
         "supplement_used": used_supplement,
         "evaluation_status": evaluation_status,
+        "evaluation_issues": issues,
         "production_rows": n_production,
         "action": action,
         **ritz_report(ritz),
@@ -525,6 +567,102 @@ def evaluate(engine, rule, settings):
     }
 
 
+def proposal_support(H, walkers, table, directory, device):
+    """Read a frozen pilot bank or use the archived configurations and their neighbors."""
+    cap = table["max_rows"]
+    if type(cap) is not int or cap < 1:
+        raise ValueError("max_rows must be a positive integer")
+    if (bank := table.get("support")) is not None:
+        path = directory / bank["path"]
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != bank["sha256"]:
+                raise ValueError("proposal support SHA256 mismatch")
+        data = np.load(path, allow_pickle=False, mmap_mode="r")
+        if isinstance(data, np.lib.npyio.NpzFile):
+            data.close()
+            raise ValueError("proposal support must be a single .npy array")
+        if data.dtype != np.int64 or data.ndim != 2 or data.shape[1] != len(H.space.dims):
+            raise ValueError("proposal support must contain int64 configurations [N,L]")
+        if len(data) > cap:
+            raise MemoryError("independent proposal exceeds max_rows")
+        return torch.tensor(data, device=device)
+    support = walkers.flatten(0, 1).unique(dim=0)
+    if len(support) > cap:
+        raise MemoryError("independent proposal exceeds max_rows")
+    for block in support.split(8):
+        neighbors = H.connections(block).states
+        support = torch.cat((support, neighbors)).unique(dim=0)
+        if len(support) > cap:
+            raise MemoryError("independent proposal exceeds max_rows")
+    return support
+
+
+@torch.no_grad()
+def initialize_from(engine, source, origin, *, resume=False, directory=None):
+    """Start a new protocol from weights and, optionally, archived tuple coordinates."""
+    table = origin.get("independent_proposal")
+    if resume and table is None:
+        return None
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != origin["sha256"]:
+            raise ValueError("recovery checkpoint SHA256 mismatch")
+    use_walkers = origin.get("use_checkpoint_walkers", False)
+    if not isinstance(use_walkers, bool):
+        raise ValueError("use_checkpoint_walkers must be a boolean")
+    state = engine.state
+    state.model.load_state_dict(load_model_state(source))
+    if not use_walkers and table is None:
+        return None
+    sampler = state.sampling
+    if sampler.mode != "born":
+        raise ValueError("archived NES starts require Born sampling")
+    bank = None
+    if (use_walkers and not resume) or (table is not None and table.get("support") is None):
+        bank = load_tuple_configurations(source).to(state.device)
+        if bank.shape[1:] != (state.model.n_states, len(engine.H.space.dims)):
+            raise ValueError("source walker shape does not match the state count and sites")
+        engine.H.space.check(bank.flatten(0, 1))
+    report: dict[str, Any] = dict(
+        source_sha256=origin["sha256"],
+        available_tuples=len(bank) if bank is not None else None,
+        start="resume" if resume else ("checkpoint" if use_walkers else "sector"),
+    )
+    if table is not None:
+        # A fixed proposal must be reconstructed from the original source on resume.
+        # Current training weights must never change its density mid-chain.
+        support = proposal_support(engine.H, bank, table, directory or source.parent, state.device)
+        probability = float(table.get("table_probability", 0.5))
+        rule = IndependentRule.from_model(
+            engine.H.space,
+            support,
+            state.model,
+            chunk_size=table.get("chunk_size", 4096),
+            table_probability=probability,
+        )
+        # Mix whole MH transitions. The independent transition itself still
+        # uses the full table/sector density in its Hastings correction.
+        share = float(table.get("rule_probability", 1.0))
+        if not 0 < share <= 1:
+            raise ValueError("rule_probability must lie in (0, 1]")
+        sampler.rule = (
+            rule if share == 1 else CompositeRule((rule, sampler.rule), (share, 1 - share))
+        )
+        report.update(
+            table_sha256=rule.fingerprint(),
+            table_rows=len(support),
+            table_probability=probability,
+            rule_probability=share,
+        )
+        if table.get("support") is not None:
+            report["support_sha256"] = table["support"]["sha256"]
+    if use_walkers and not resume:
+        assert bank is not None
+        offset = state.parallel.rank * sampler.n_chains
+        indices = (torch.arange(sampler.n_chains, device=state.device) + offset) % len(bank)
+        state.sampler_state = TupleSamplerState(configurations=bank[indices])
+    return report
+
+
 def run(args, device, parallel, *, monitor_updates=False):
     started = perf_counter()
     config_path = Path(args.config).resolve()
@@ -573,11 +711,24 @@ def run(args, device, parallel, *, monitor_updates=False):
         if stage["action_method"] not in ("exact", "semistochastic", "direct"):
             raise ValueError("action_method must be 'exact', 'semistochastic' or 'direct'")
     origin = cfg.get("initialize_from")
-    if origin is not None and not args.resume:
+    recovery = None
+    if origin is not None:
         source = (config_path.parent / origin["path"]).resolve()
-        if hashlib.sha256(source.read_bytes()).hexdigest() != origin["sha256"]:
-            raise ValueError("recovery checkpoint SHA256 mismatch")
-        engine.state.model.load_state_dict(load_model_state(source))
+        with coordination_scope(parallel, device):
+            recovery = before_collective(
+                initialize_from,
+                engine,
+                source,
+                origin,
+                resume=args.resume,
+                directory=config_path.parent,
+            )
+        if recovery and "table_sha256" in recovery:
+            digest = recovery["table_sha256"]
+            expected = parallel.broadcast_object(digest)
+            if parallel.max_(torch.tensor(int(digest != expected), device=device)):
+                raise ValueError("proposal tables differ across ranks")
+            fingerprint = hashlib.sha256((fingerprint + digest).encode()).hexdigest()
     initial_sha256 = parameter_sha256(engine.state.model)
 
     def log(payload):
@@ -648,7 +799,11 @@ def run(args, device, parallel, *, monitor_updates=False):
             cuda_version=torch.version.cuda,
             parameters=sum(p.numel() for p in engine.state.model.parameters()),
             initialized_parameters_sha256=initial_sha256,
+            restored_parameters_sha256=parameter_sha256(engine.state.model)
+            if args.resume
+            else None,
             recovery_origin=origin,
+            recovery_sampling=recovery,
             seconds=perf_counter() - started,
         )
     )
@@ -665,9 +820,13 @@ def run(args, device, parallel, *, monitor_updates=False):
         start, stage = stage_at(iteration)
         if iteration == start:
             configure_stage(engine, stage)
-            if stage.get("warmup_sweeps", 0):
+            warmup = stage.get("warmup_sweeps", 0)
+            if iteration == 0 and recovery and recovery["start"] == "checkpoint":
+                # The first regular draw will already discard n_rethermalize sweeps.
+                warmup = max(warmup, engine.state.sampling.n_discard - stage["n_rethermalize"])
+            if warmup:
                 warm_start = perf_counter()
-                info = engine.state.warmup_chains(stage["warmup_sweeps"])
+                info = engine.state.warmup_chains(warmup)
                 log(
                     dict(
                         event="warmup",

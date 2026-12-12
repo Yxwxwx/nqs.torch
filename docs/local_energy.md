@@ -37,6 +37,8 @@ Fixed-electron RHF, UHF, GHF, and DHF Hamiltonians support molecular direct prop
 
 The same three modes are available for multi-column `apply_operator` and `MultiState.action_method`. Packed molecular semistochastic rows store two-electron interactions by conserved pair charge and can scan large candidate rows in bounded segments. The segmented path uses the original integer CDF and draw probabilities. Direct mode uses the Hamiltonian's proposal across all columns.
 
+For multi-column `semistochastic` action, compact NVIDIA batches can use a second proposal that favors occupations frequent in the current centers. Write $c_j(a)$ for the count of label $a$ at site $j$. The kernel mixes the normalized weak weights $|H_{xy}|$ and $|H_{xy}| \prod_j \sqrt{c_j(y_j)+1/2}$ equally. It uses the actual integer CDF intervals to correct the original signed or complex coefficients. The proposal is fixed before the draws. Changing the batch or available workspace can change individual draws. Large tables and multiword configurations keep the magnitude proposal. Compare variance against exact action for your model.
+
 ## Performance controls and deduplication
 
 - **Execution dispatch.** Leave `execution="auto"` to select packed kernels and fused reductions based on device, dtype, layout, and row width. Pass `execution="torch"` to run the portable PyTorch tensor path as a numerical reference.

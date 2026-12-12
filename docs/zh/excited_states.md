@@ -73,6 +73,10 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - **`MultiState.prepare_memory_plan` / `plan_memory`**：将无 collective 的本地阶段峰值预检（常驻存储、冻结参考态、事务快照、objective 缓冲、预分配 $X$ 构造峰值与优化器状态）与跨 rank 预算归约分离，避免单 rank 预算不足导致其他 rank 挂起。`MemoryPolicy` 约束可规划 live storage，CUDA allocator 保留显存单独报告（`peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
 - 数值型 `chunk_size` 限制每次前向的批量。使用 `chunk_size="auto"` 和 `MemoryPolicy()` 时，CUDA 邻居前向、采样和求导分别规划批量。分子 `action_method="semistochastic"` 在冻结波函数上通过 GPU 整数 CDF 抽取弱连接，按实际抽取概率重加权，并在显存预算允许的窗口内只计算一次同一目标组态的振幅。重复出现的样本行各自独立抽取。可在 `memory_report()` 中查看 `neighbor_chunk_size` 和 `neighbor_workspace_bytes`。
 
+对确定性的 GPU 模型，可在构造状态前为 `StateCollection` 设置 `family.cuda_graph_safe = True`。显存允许时，Born Metropolis 在 NVIDIA GPU 上用 CUDA Graph 重放固定批量的振幅前向。所有 head 都要满足捕获条件，只使用可捕获的张量操作和已注册的参数或 buffer，前向不能抽样、产生副作用或依赖变化的 Python 状态。每步都会读取原位更新的参数与新尺度。提案、接受判定和优化器更新都在图外执行。其他模型保留默认关闭。显存计划中的 `sampler_graph_bytes` 包含这部分开销。
+
+显式 MinSR 会把返回的方向代回参数方程。分块 Cholesky 正常时只估计残差，在方向异常、正则项接近数值分辨率或估计不可靠时额外执行一次切向量乘法。可在分块路径使用 `MinSR(verify_blocked_residual=True)` 强制复算。查看 `step.diagnostics` 的 `estimated_primal_residual`、`independently_recomputed_residual`、`residual_check_reason` 和 `diag_shift`。未复算时第二项为 `None`。超过 `min(tolerance, 1e-6)` 或非有限的残差会触发失败，求解器不会自动增大正则项。
+
 ### 完整原子 Step、有界重试与多卡失败协调
 
 - **默认原子 step（`atomic_step=True`，即使 `max_retries=0` 仍启用）**：每步 `ExcitedVMC.step()` 在进入计算前协调创建参数、buffer、梯度、优化器状态、采样器状态、sampler/estimator/CPU/CUDA 随机流、beta schedule 与驱动历史的完整快照。采样、objective、solver、`optimizer.step()` 或更新后有限性校验中任何一步失败，所有 rank 均原子回滚到入步前已提交状态。
@@ -118,7 +122,7 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 每次提议以概率 `p` 从权重表抽取，其余从 `H.space.constrained_proposal` 抽取。取 `0 < p < 1` 可保留完整扇区的支持。Hastings 比值使用两项相加后的正反向概率，目标仍为联合 Born 分布。表只影响提议，不能用于筛除样本或修改计数。独立提议仍可能被拒绝，保留的样本仍可能相关。
 
-一种构表方式是合并已有组态和 Hamiltonian 邻居，在去重后的行上计算冻结振幅矩阵 `F`。取列空间的正交基 `U`，令 `weights = U.abs().square().sum(1)`。请先评估邻居规模和构表成本。一次采样期间保持表固定，续算时用相同的组态、权重和混合概率重建规则，并将其纳入 checkpoint 指纹。
+用 `IndependentRule.from_model(H.space, rows, model, chunk_size=4096)` 从冻结的 log 振幅构表。单列权重正比于 $|\psi|^2$。多列时取表内振幅矩阵列空间投影的对角元，归一化后等于限制在表内的 Born tuple 单行边缘分布。表内需要满列秩。用 `rule.fingerprint()` 记录组态、归一化权重和混合比例的 SHA-256。模型后续更新不会修改表。
 
 独立物理 Ritz 评价可参考[分子示例](../../examples/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。有训练链时，用已保存的组态初始化独立的 pilot 链和正式评价链。两条抽样流各用独立随机数，在各自冻结的测度下完成热化后才保留样本。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
 
@@ -126,7 +130,9 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 除了权重，还要检查链有没有移动。`result.sampling_diagnostics` 中的 `n_distinct_physical_rows_local` 统计本 rank 上正权重的不同组态数。有链编号时，`n_chains_with_multiple_draws_local` 统计至少保留两次正权重观测的链，`n_static_chains_local` 统计其中只出现过一种组态的链。即使 importance ESS 很高，链也可能没有移动。判断误差棒是否可信时，还要对比前后半段和独立初态的结果。
 
-在分子示例的 `"evaluation"` 中设置 `"proposal_rules": ["uniform_single"]`，即可单独在评价阶段尝试单激发提议。未指定时，评价沿用训练的提议。更换提议会保留目标密度，使用前需核对组合后的移动能否遍历整个目标扇区。
+分子示例的 `evaluation_issues` 保留所有未通过的检查。至少有两次有效观测的链若全部静止，会标记 `underresolved_mixing`。链数跨 rank 求和，不同组态数只报本地值。jackknife 无效或标准误缺失、非有限时会标记 `underresolved_statistics`，细节见 `ritz_statistics_issues`。精确求和单独标为 `exact_sum`。`resolved` 仅说明上述统计检查、秩、覆盖和时间漂移检查通过，仍需逐根比较能量与参考值。
+
+在分子示例的 `"evaluation"` 中设置 `"proposal_rules": ["uniform_single"]`，即可单独在评价阶段尝试单激发提议。未指定时，评价沿用顶层提议规则，不叠加恢复训练时构造的提议表。更换提议会保留目标密度，使用前需核对组合后的移动能否遍历整个目标扇区。
 
 查看各根误差用 `result.energy_errors`。查看能量和的误差用 `result.energy_sum_error`，它保留根之间的相关性，示例日志中对应 `ritz_sum_se_eh`。有效的 jackknife 会保留 `result.jackknife_energies[block, root]`。精确枚举、缺少必要的分块信息或 jackknife 失败时，这些统计量返回 `None`。
 
@@ -211,6 +217,30 @@ torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.js
 ```
 
 MinSR 的独立上限放不下设计矩阵时，可用 `MinSR(memory_budget_bytes="auto")` 配合显式 `MemoryPolicy`。示例在已提交的 step 后保存，支持用 `--stop-at` 分段执行，再以同一配置、输出目录和 rank 数传入 `--resume` 续算。
+
+新训练的 `initialize_from` 默认只加载权重。Born NES 可以用下列配置导入已核验的 tuple 坐标，按当前模型重新计算概率并热化。优化器和随机流仍从头开始。只有 `--resume` 会恢复整套训练状态。
+
+```json
+{
+  "proposal_rules": ["uniform_single"],
+  "initialize_from": {
+    "path": "previous/state.chk",
+    "sha256": "<SHA-256 of previous/state.chk>",
+    "use_checkpoint_walkers": true,
+    "independent_proposal": {
+      "max_rows": 2000000,
+      "table_probability": 0.5,
+      "rule_probability": 0.5
+    }
+  }
+}
+```
+
+只导入坐标时可省略 `independent_proposal`。启用时用源组态和 Hamiltonian 邻居构表，去重行数超过 `max_rows` 会停止。`rule_probability` 是选择独立 MH 转移的概率，默认 1，其余使用顶层提议规则。`table_probability` 控制独立转移中从表内抽取的概率。恢复时仍需原始文件来重建并校验提议表。表外组态若提议概率很低，链仍可能滞留。先在相同冻结模型上核对不同起点的覆盖。
+
+如需使用固定的预采样组态集，在 `independent_proposal` 中加入 `"support": {"path": "rows.npy", "sha256": "<文件哈希>"}`。路径相对于配置文件。用单个 NumPy 数组保存不重复、符合扇区约束的 `int64[N,L]` 组态，不保存权重。关闭 `use_checkpoint_walkers` 时，源 checkpoint 只需提供模型状态。示例会校验两个文件，用源模型计算提议概率。采样器按当前模型重算目标概率，仍可访问整个扇区。恢复时请保留两个原始文件。
+
+使用 `step(diagnostics=True)` 时，可对照查看 `n_static_replica_slots_local` 与 `n_replica_slots_with_multiple_draws_local`。每条链的有序 tuple 中，每个位置分别计数。即使整条链在动，个别位置也可能一直保持原样。统计只使用正权重观测，排除仅观测一次的链。各 rank 的计数反映移动情况，不能证明采样已平衡。
 
 ## Checkpoint、分阶段调度、硬件资格与论文复现边界
 

@@ -164,26 +164,47 @@ class TupleBatch:
         return _normalized_batch_weights(self, parallel)
 
     def local_support_counts(self) -> dict[str, int]:
-        """Count distinct positive-mass rows and tuples up to replica permutation on this rank."""
+        """Count positive-mass rows, unordered tuples and motion at fixed replica positions."""
         x = self.configurations
+        chains = self.chain_ids
         if self.weights is not None or self.counts is not None:
             active = torch.ones(len(x), device=x.device, dtype=torch.bool)
             for factor in (self.weights, self.counts):
                 if factor is not None:
                     active &= factor > 0
             x = x[active]
+            if chains is not None:
+                chains = chains[active]
         # Sorting exact row IDs makes the count invariant to the determinant sign.
         # Leave the ordered samples and their statistical weights untouched.
         n_rows = n_tuples = 0
+        slots = x.new_empty((0, self.n_states))
         if len(x):
             rows, ids = torch.unique(x.flatten(0, 1), dim=0, return_inverse=True)
             n_rows = len(rows)
-            unordered = ids.reshape(len(x), self.n_states).sort(dim=1).values
-            n_tuples = len(torch.unique(unordered, dim=0))
-        return {
+            slots = ids.reshape(len(x), self.n_states)
+            n_tuples = len(torch.unique(slots.sort(dim=1).values, dim=0))
+        counts = {
             "n_distinct_physical_rows_local": n_rows,
             "n_distinct_unordered_tuples_local": n_tuples,
         }
+        if chains is not None:
+            # A tuple can move while one replica remains fixed. Compare exact
+            # row IDs before sorting replicas, excluding chains seen only once.
+            order = chains.argsort()
+            _, sizes = torch.unique_consecutive(chains[order], return_counts=True)
+            ordered = slots[order]
+            ends = sizes.cumsum(0)
+            # Count adjacent changes within each chain, omitting boundaries.
+            cumulative = (ordered[1:] != ordered[:-1]).cumsum(0)
+            prefix = torch.cat((ordered.new_zeros((1, self.n_states)), cumulative))
+            static = prefix[ends - 1] == prefix[ends - sizes]
+            repeated = sizes > 1
+            counts.update(
+                n_replica_slots_with_multiple_draws_local=int(repeated.sum()) * self.n_states,
+                n_static_replica_slots_local=int((static & repeated[:, None]).sum()),
+            )
+        return counts
 
     def coalesce(self) -> "TupleBatch":
         """Coalesce identical complete [K, L] tuples into unique tuples with integer counts."""
@@ -1107,6 +1128,7 @@ class NESMetropolis:
         parallel: SampleParallel = SampleParallel(),
         chunk_size: int = 4096,
         _warmup_only_sweeps: int | None = None,
+        _row_graph=None,
     ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Draw ``n_tuples`` rank-local tuples [B, K, L] with frozen log_measure."""
         if parallel.group is not None and not coordinated():
@@ -1121,6 +1143,7 @@ class NESMetropolis:
                     parallel=parallel,
                     chunk_size=chunk_size,
                     _warmup_only_sweeps=_warmup_only_sweeps,
+                    _row_graph=_row_graph,
                 )
         n_tuples = index(n_tuples)
         if n_tuples < 0:
@@ -1516,8 +1539,10 @@ class NESMetropolis:
                             prop_row = torch.where(legal[:, None], prop_raw, cur_row)
                             prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
                     # Evaluate ONLY the single proposed replica row [n_chains, K]
-                    new_phi_row = _eval_family_rows_scaled(
-                        family, prop_row, col_scales, chunk_size
+                    new_phi_row = (
+                        _eval_family_rows_scaled(family, prop_row, col_scales, chunk_size)
+                        if replay_rows is None
+                        else replay_rows(prop_row)
                     ).to(phi_state.dtype)
                     row_peak = new_phi_row.abs().amax(dim=1)
                     row_finite = row_peak.isfinite()
@@ -1619,7 +1644,10 @@ class NESMetropolis:
             0 if _warmup_only_sweeps is not None else (n_tuples + n_chains - 1) // n_chains
         )
 
+        replay_rows = None
+
         def _run_chains_nes():
+            nonlocal replay_rows
             # All rank-local MCMC sweeps finish before one rendezvous; callers then communicate.
             # Cache each replica row so a proposal evaluates only the changed row.
             cx = x
@@ -1634,6 +1662,10 @@ class NESMetropolis:
             clu = log_u_from_det(dlog, clr.sum(dim=1))
             if self.mode == "born" and not bool(torch.isfinite(clu).all()):
                 raise NumericalValueError("NESMetropolis Born chains are nodal at the shared scale")
+            if _row_graph is not None:
+                replay_rows = _row_graph.bind(
+                    family, cx[:, 0], col_scales, chunk_size, _eval_family_rows_scaled
+                )
             for _ in range(burn_in):
                 cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
             chain_range = (

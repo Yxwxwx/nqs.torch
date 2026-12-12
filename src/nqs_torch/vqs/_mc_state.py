@@ -33,6 +33,7 @@ from nqs_torch.memory import (
     _forward_chunk,
     _model_tensors,
     _optimizer_storage,
+    _proposal_tensors,
     _resource_limit,
     _storage_bytes,
     _ValueTuning,
@@ -172,7 +173,7 @@ class MCState:
         tensors = _model_tensors(self.model)
         parameters = [p for p in tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
         prior = getattr(self.sampler_state, "configurations", None)
-        resident = _storage_bytes(device, (*tensors, prior))
+        resident = _storage_bytes(device, (*tensors, prior, *_proposal_tensors(self.sampler)))
         optimizer_bytes, unknown = _optimizer_storage(optimizer, parameters, device)
         # The update direction and lazy optimizer state can overlap derivatives.
         update = 2 * _storage_bytes(device, parameters) + optimizer_bytes

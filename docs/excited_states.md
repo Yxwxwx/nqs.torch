@@ -73,6 +73,10 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - **`MultiState.prepare_memory_plan` / `plan_memory`**: splits rank-local collective-free stage-peak budgeting (resident storage, frozen references, transaction snapshot, objective buffers, design-matrix construction peak, and optimizer state) from cross-rank collective budget reduction, preventing single-rank budget mismatches from deadlocking other ranks. `MemoryPolicy` budgets plannable live backing storage; CUDA allocator reservation is reported separately (`peak_gpu_bytes` vs `peak_gpu_reserved_bytes`).
 - A numeric `chunk_size` caps each forward batch. With `chunk_size="auto"` and `MemoryPolicy()`, the planner sizes CUDA neighbor batches independently of the sampler and derivatives. For frozen molecular `action_method="semistochastic"`, the GPU draws weak connections using an integer CDF, applies the probability of each draw in the row sum, and evaluates each distinct packed target once per budgeted window. Every occurrence of a sampled row still receives its own draws. Inspect `neighbor_chunk_size` and `neighbor_workspace_bytes` in `memory_report()`.
 
+For deterministic GPU models, set `family.cuda_graph_safe = True` on a `StateCollection` before constructing the state. This allows the Born Metropolis sampler to replay the fixed-size amplitude forward on NVIDIA GPUs when memory permits. The contract covers all heads. Use only capture-safe tensor operations and registered parameters or buffers, with no random draws, side effects or changing Python state. In-place updates and new scales are read on every step. Sampling, acceptance and optimizer updates stay outside the graph. Leave the flag off for other models. The memory plan includes `sampler_graph_bytes`.
+
+Explicit MinSR checks the returned direction in the parameter equation. Blocked Cholesky estimates the residual first. An anomalous direction, poor resolution of the shift or an unreliable estimate triggers an extra tangent product. Set `MinSR(verify_blocked_residual=True)` to check every blocked solve. Inspect `estimated_primal_residual`, `independently_recomputed_residual`, `residual_check_reason` and `diag_shift` in `step.diagnostics`. The second field is `None` when no extra product ran. A nonfinite residual or one above `min(tolerance, 1e-6)` fails the solve without increasing the shift.
+
 ### Atomic Steps, Retries, and Failure Coordination
 
 - **`atomic_step=True` (default, including when `max_retries=0`)**: every `ExcitedVMC.step()` takes a coordinated transaction snapshot of parameters, buffers, gradients, optimizer state, sampler state, sampler/estimator/CPU/CUDA RNGs, beta schedule, and driver history. Any failure during objective evaluation, natural-gradient solve, `optimizer.step()`, or post-update finite validation rolls back **all ranks** to the committed pre-step state before retrying or raising.
@@ -118,13 +122,15 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 Each attempt draws from the table with probability `p` and from `H.space.constrained_proposal` otherwise. Keeping `0 < p < 1` gives full sector support. The Hastings ratio uses both terms of the mixture in each direction. The target remains the joint Born law. Preserve all observations and their multiplicities. Independent proposals can be rejected, so retained samples can still be correlated.
 
-One way to build a table is to combine previous configurations with Hamiltonian neighbors, deduplicate the rows and evaluate a frozen amplitude matrix `F` there. For an orthonormal basis `U` of its column space, use `weights = U.abs().square().sum(1)`. Check the size of the neighborhood and setup cost first. Keep the table fixed during sampling. For a restart, rebuild the same rule and include the table, weights and mixing probability in the checkpoint fingerprint.
+Use `IndependentRule.from_model(H.space, rows, model, chunk_size=4096)` to freeze the proposal from log amplitudes. A single column gives weights proportional to $|\psi|^2$. For multiple columns, the diagonal of the projector onto their span gives the one-row Born marginal after normalization on the table. The columns must be independent there. `rule.fingerprint()` hashes the configurations, normalized weights and mixture probability. Later model updates leave the table unchanged.
 
 For independent physical Ritz evaluation, [the molecular example](../examples/nes_sa_nnbf.py) estimates component masses in an amplitude-only pilot and uses inverse masses as the `component_weights` of a fresh `GuidedMixture`. When training walkers are available, the example uses their configurations to initialize separate pilot and production chains. Each chain is reheated with an independent RNG under its own frozen measure before contributing draws. Supply `fixed_component_log_scales` to keep the scales fixed through Metropolis burn-in and production for the same frozen states. `ritz_importance_ess` and `ritz_max_importance_weight` measure draw-level weight concentration for each Ritz root. `ritz_time_halves` compares roots and projected matrices across chronological halves using the same operator action. Coverage and drift are separate from the jackknife standard errors.
 
 Check motion as well as weight concentration. In `result.sampling_diagnostics`, `n_distinct_physical_rows_local` counts distinct configurations with positive weight on this rank. With chain IDs, `n_static_chains_local` counts chains that retained only one distinct configuration among `n_chains_with_multiple_draws_local` chains with at least two positive-weight draws. Importance ESS can be high even when many walkers never move. Compare time halves and independent starts before trusting the errors.
 
-In the molecular example set `"proposal_rules": ["uniform_single"]` inside `"evaluation"` to try single excitations for evaluation alone. Without an override, evaluation reuses the training proposal. Changing the proposal preserves the target density. Check that the combined moves can reach the entire required sector.
+The molecular example keeps every failed check in `evaluation_issues`. It reports `underresolved_mixing` when all chains with repeated positive-weight draws are static. Chain counts are global and distinct configuration counts stay local. Invalid jackknife blocks or missing or nonfinite errors give `underresolved_statistics` with details in `ritz_statistics_issues`. Exact enumeration has its own `exact_sum` status. A `resolved` estimate passed these checks, rank, coverage and drift checks. Compare each energy to its reference separately.
+
+In the molecular example set `"proposal_rules": ["uniform_single"]` inside `"evaluation"` to try single excitations for evaluation alone. By default evaluation uses the top-level rules without the optional recovery table. Changing the proposal preserves the target density. Check that the combined moves can reach the entire required sector.
 
 The example shares one optional `supplement_rows` budget between pilot and production. If any pilot component falls below `min_pilot_ess`, a positive first fit can guide a fresh pilot when the budget can meet the threshold. Only the fresh pilot determines the final weights. If the fit is unavailable or the budget is too small, the example extends the original pilot under its unchanged measure. Compare `pilot_rows` (total draws) with `pilot_fit_rows` (draws used in the final fit). Insufficient coverage stops the evaluation before any Hamiltonian action.
 
@@ -211,6 +217,30 @@ torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.js
 ```
 
 Use `MinSR(memory_budget_bytes="auto")` with an explicit `MemoryPolicy` when MinSR's standalone cap cannot hold the design. The example saves after committed steps. Use `--stop-at` for a partial run and `--resume` with the same config, output directory and rank count.
+
+For a new run, `initialize_from` loads weights by default. Born NES can also import trusted tuple coordinates. The current model recomputes their probabilities and the chains undergo burn-in. Optimizer and RNG state start fresh. Use `--resume` for a full restart.
+
+```json
+{
+  "proposal_rules": ["uniform_single"],
+  "initialize_from": {
+    "path": "previous/state.chk",
+    "sha256": "<SHA-256 of previous/state.chk>",
+    "use_checkpoint_walkers": true,
+    "independent_proposal": {
+      "max_rows": 2000000,
+      "table_probability": 0.5,
+      "rule_probability": 0.5
+    }
+  }
+}
+```
+
+Omit `independent_proposal` to import coordinates alone. When enabled, the table uses the source rows and their Hamiltonian neighbors. Construction stops above `max_rows` distinct rows. `rule_probability` selects the independent MH transition (default 1), with the remaining probability assigned to the top-level rules. Within that transition, `table_probability` controls the draw from the table. Keep the source checkpoint for reconstruction and hash verification on resume. Low proposal mass outside the table can trap walkers. Compare coverage from different starts at the same frozen weights.
+
+To supply a fixed pilot set, add `"support": {"path": "rows.npy", "sha256": "<file digest>"}` inside `independent_proposal`. The path is relative to the configuration file. Save one NumPy array of distinct legal `int64[N,L]` rows without weights. With `use_checkpoint_walkers` off, the source checkpoint need only provide the model state. The example verifies both files and builds proposal probabilities from the source model. The sampler recomputes the target with the current model and retains access to the full sector. Keep both files unchanged for restart.
+
+With `step(diagnostics=True)`, inspect `n_static_replica_slots_local` alongside `n_replica_slots_with_multiple_draws_local`. Each slot is one fixed position in a chain's ordered tuple. A chain can move while one position stays fixed. The counts use positive-weight observations and exclude chains observed only once. They describe motion on each rank and do not establish equilibrium.
 
 ## Checkpoints, Staged Schedules, Hardware Qualification, and Benchmark Scope
 

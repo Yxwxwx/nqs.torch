@@ -40,7 +40,8 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 
 - **自旋函数展开。** 默认的 `decomposition="fourier"` 在固定磁化扇区下精确重构自旋本征函数（误差仅来自浮点舍入）。设 `decomposition="projected_cp"` 则按容差 `spin_tol` 拟合紧凑的 CP 张量分解。需注意：自旋张量的拟合误差与最终波函数的 $S^2$ 残差是两个不同的量，应分别检查。可通过 `max_spin_terms`、`max_spin_rank` 和 `memory_budget_bytes` 控制展开规模。
 - **电子–空穴对偶与精度。** `representation="auto"` 按有效粒子数较小的一侧自动在电子与空穴表示之间切换，并精确还原电子 Fock 相位。高阶行列式求和容易出现明显相消，建议使用 `float64` 并核查 $S^2$ 残差。
-- **复用与梯度。** 可通过 `prepare_spin_expansion` 构建自旋展开计划，通过 `SpinExpansion.from_state_dict` 从 checkpoint 恢复。冻结的 CUDA 前向在每个块内按空间总占据复用 backbone。每个电子组态分别构造占据行、自旋因子和相位。确定性、逐行独立且无前向副作用的自定义 backbone 可设置 `rowwise_occupations = True`。符合条件的 V100 和 RTX 4090 D FP64 批次使用 Triton cofactor，保留行列式节点的多项式导数。
+- **分块前的组态复用。** 启用显存规划后，大批量 packed 组态可先按空间占据分组，再分块计算。$M_S=0$ 时，若所有实波函数具有相同的精确自旋反转相位规则，一对反转组态只需计算一个代表。乘以 Hamiltonian 矩阵元前会恢复相位和原始行序。自定义 backbone 若输出确定、逐行独立且前向无副作用，可设置 `rowwise_occupations = True` 启用复用。
+- **导数。** 上述复用仅用于冻结前向。符合条件的 V100 和 RTX 4090 D FP64 批次使用 Triton cofactor，保留行列式节点的多项式导数。用 `prepare_spin_expansion` 构建自旋展开计划，用 `SpinExpansion.from_state_dict` 恢复。
 
 [examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 演示了两种展开方式及自定义自旋耦合树（coupling tree）。
 

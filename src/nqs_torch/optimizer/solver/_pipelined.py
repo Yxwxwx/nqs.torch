@@ -6,7 +6,7 @@ import torch
 
 from nqs_torch._precision.failure import NumericalSolverError
 
-from . import SolveResult
+from . import SolveResult, _extreme_square, _rescaled_cg
 
 
 def pipelined_conjugate_gradient(
@@ -67,10 +67,22 @@ def pipelined_conjugate_gradient(
 
     rhs_square = _dot1(rhs, rhs)
     rhs_sq_val = float(rhs_square.item())
-    if not isfinite(rhs_sq_val):
-        raise NumericalSolverError("RHS is non-finite")
-    if rhs_sq_val == 0.0:
-        return SolveResult(torch.zeros_like(rhs), 0.0, 0)
+    if _extreme_square(rhs_sq_val, rhs.dtype):
+        return _rescaled_cg(
+            pipelined_conjugate_gradient,
+            apply,
+            rhs,
+            tolerance=tolerance,
+            max_steps=max_steps,
+            precondition=precondition,
+            precondition_out=precondition_out,
+            accept_residual=accept_residual,
+            reduce_scalars=reduce_scalars,
+            replace_every=replace_every,
+            check_every=check_every,
+            initial_guess=initial_guess,
+            dot=_dot1,
+        )
     norm = rhs_square.sqrt()
     limit_val = rhs_sq_val * (tolerance * tolerance)
 

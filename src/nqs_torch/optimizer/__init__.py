@@ -21,7 +21,13 @@ from ._bounded_sgd import BoundedSGD
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
-from .solver import SolveResult, conjugate_gradient, positive_definite, relative_residual
+from .solver import (
+    SolveResult,
+    conjugate_gradient,
+    positive_definite,
+    relative_norm,
+    relative_residual,
+)
 
 __all__ = ["MatrixFreeSR", "MinSR", "QGT", "SR"]
 
@@ -74,6 +80,7 @@ class MinSR:
     solver: Literal["cholesky", "cg", "auto"] = field(default="cholesky", kw_only=True)
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=200, kw_only=True)
+    verify_blocked_residual: bool = field(default=False, kw_only=True)
     preconditioner: Literal["auto", "none", "jacobi", "nystrom"] = field(
         default="auto", kw_only=True
     )
@@ -87,6 +94,8 @@ class MinSR:
             raise ValueError("a sharded Gram needs solver='cg' or 'auto'")
         if self.preconditioner not in ("auto", "none", "jacobi", "nystrom"):
             raise ValueError("preconditioner must be 'auto', 'none', 'jacobi', or 'nystrom'")
+        if not isinstance(self.verify_blocked_residual, bool):
+            raise TypeError("verify_blocked_residual must be a boolean")
         if not 0 < self.tolerance < 1 or index(self.max_steps) < 1:
             raise ValueError("MinSR requires 0 < tolerance < 1 and positive max_steps")
 
@@ -120,14 +129,12 @@ class MinSR:
 
     def _solve_gram(self, layout, matrix, rhs, shift, lift, force, *, preconditioner_budget=None):
         solver = "cg" if layout.sharded or self.solver == "cg" else "cholesky"
-        force_norm = force.norm()
-        scale = torch.where(force_norm == 0, 1, force_norm)
-        threshold = 0.9 * min(self.tolerance, 1e-6) * scale
+        threshold = 0.9 * min(self.tolerance, 1e-6)
 
         def accepted(sample_residual):
             # Jᵀ times the sample residual equals the parameter-space
             # residual. Continue CG when its dual check alone is insufficient.
-            return lift(sample_residual).norm() <= threshold
+            return relative_norm(lift(sample_residual), force) <= threshold
 
         return layout.solve(
             matrix,
@@ -141,9 +148,13 @@ class MinSR:
             preconditioner_budget=preconditioner_budget,
         )
 
-    def _check_primal(self, residual):
-        if not self._legacy_solver and not residual <= min(self.tolerance, 1e-6):
-            raise NumericalSolverError(f"MinSR failed the primal residual check ({residual:.3e})")
+    def _check_primal(self, residual, *, reason="parameter equation"):
+        limit = min(self.tolerance, 1e-6)
+        if not 0 <= residual <= limit:
+            raise NumericalSolverError(
+                f"MinSR failed the primal residual check ({residual:.3e}, limit={limit:.3e}, "
+                f"diag_shift={self.diag_shift}, check={reason})"
+            )
 
     def solve(self, qgt, centered_energy, *, counts=None):
         """Solve the realified sample-space system and check the primal residual."""
@@ -258,9 +269,7 @@ class MinSR:
         whitened, local_epsilon, local_force = before_collective(_local_rhs)
         rhs_force = parallel.sum_(local_force)
         if use_implicit_dual:
-            force_norm = rhs_force.norm()
-            scale = torch.where(force_norm == 0, 1, force_norm)
-            threshold = 0.9 * min(self.tolerance, 1e-6) * scale
+            threshold = 0.9 * min(self.tolerance, 1e-6)
 
             def accepted_local(sample_residual_local):
                 def _local_mv():
@@ -269,7 +278,7 @@ class MinSR:
                     return torch.zeros_like(rhs_force)
 
                 lifted = parallel.sum_(before_collective(_local_mv))
-                return lifted.norm() <= threshold
+                return relative_norm(lifted, rhs_force) <= threshold
 
             local_coef, iterations, dual = implicit_dual_solve(
                 whitened,

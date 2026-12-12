@@ -790,6 +790,7 @@ class NES:
         nes_direct_eigs = (
             torch.linalg.eigvals(L_mean) if k > 0 else torch.empty(0, dtype=torch.complex128)
         )
+        nes_direct_eigs = nes_direct_eigs[nes_direct_eigs.real.argsort(stable=True)]
         diag = {
             "route": "B_nes",
             "mode": "born",

@@ -102,6 +102,11 @@ class VMC:
             parameter.grad = derivative
         stage("update", self.optimizer.step)
         self.state.reset()
+        invalid = ~torch.stack([torch.isfinite(p.detach()).all() for p in parameters]).all()
+        if parallel.max_(invalid.to(torch.int32)):
+            raise _InvalidUpdate(
+                "VMC optimizer produced nonfinite parameters. Restore the last valid checkpoint."
+            )
         self.iteration += 1
         seconds = perf_counter() - start
         peak_gpu, peak_cpu, reserved = None, None, None
@@ -234,12 +239,15 @@ class VMC:
             energy, gradient = stage("rayleigh_gradient", self.state.expect_and_grad, self.H)
         norm = torch.stack([g.detach().norm() for g in gradient]).norm()
         direction = gradient if solver is None else unflatten(solver.direction, parameters)
-        mixed = getattr(self.state, "_precision_execution", None) is not None
 
         def valid():
             finite = torch.isfinite(energy) & torch.isfinite(norm)
-            if mixed and solver is not None:
+            if solver is not None:
                 finite &= torch.isfinite(solver.direction).all()
+                # A finite FP64 direction can overflow when cast to model precision.
+                for update in direction:
+                    if update.dtype != solver.direction.dtype:
+                        finite &= torch.isfinite(update).all()
             if not finite:
                 raise _InvalidUpdate("VMC energy, gradient and direction must be finite")
 

@@ -54,6 +54,8 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 对于符合条件的 `NNBF` 网络层，对数导数会自动分解为层激活与反传敏感度因子。分布式 `MinSR` 直接基于这些因子构造包含跨 rank 项的全局样本空间 Gram 矩阵，无需物化完整雅可比矩阵，并将同一批因子复用于能量力向量与参数更新方向。`MatrixFreeSR` 可在 CG 迭代间复用 Slater adjoint，`FullSumState` 则在小扇区中复用有界 CSR 行与 LU 分解信息。
 
+所有精度下，VMC 会在调用 optimizer 之前检查方向及其转换后的值。更新后发现非有限参数时抛出异常，并停止计步。普通 VMC 的 optimizer 已经执行，此时应从上一个有效 checkpoint 恢复。
+
 ## 多 GPU 并行与 HDF5 续算
 
 多卡扩展时采用每卡一个进程：初始化 PyTorch process group 后，将同一个 `SampleParallel` 实例传给 `MCState` 和 `MetropolisSampler`，并确保所有 rank 从相同的模型初值出发。

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import torch
 
+from nqs_torch._backend import is_nvidia
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
@@ -18,6 +19,7 @@ from nqs_torch.memory import (
     _forward_row_bytes,
     _model_tensors,
     _optimizer_storage,
+    _proposal_tensors,
     _resource_limit,
     _storage_bytes,
 )
@@ -93,6 +95,7 @@ class MultiState:
         )
         self.sampler_state: MeasureSamplerState | TupleSamplerState | None = None
         self._memory_plan: dict[str, Any] | None = None
+        self._row_graph = None
         self._fixed_measure_batch: MeasureBatch | None = None
         self._fixed_tuple_batch: TupleBatch | None = None
 
@@ -239,6 +242,7 @@ class MultiState:
         live_tensors: list[torch.Tensor | None] = list(model_tensors)
         for ref in references:
             live_tensors.extend(_model_tensors(ref))
+        live_tensors.extend(_proposal_tensors(self.sampling))
         sampler_bytes = 0
         if self.sampler_state is not None:
             live_tensors.append(self.sampler_state.configurations)
@@ -345,9 +349,28 @@ class MultiState:
         # The module walk already accounts for every head's forward layers.
         forward_row_bytes = 4 * _forward_row_bytes(self.model, n_sites) + 64 * k
         row_bytes = k * forward_row_bytes + h_conn_row_bytes
+        tuned_inference = self.memory.tune and self.execution == "auto" and device.type == "cuda"
         cap = _resource_limit(
             self.requested_chunk_size, 1024, name="chunk_size", memory=self.memory
         )
+        graph_bytes = 0
+        if (
+            tuned_inference
+            and is_nvidia(device)
+            and type(self.sampling) is NESMetropolis
+            and self.sampling.mode == "born"
+            and getattr(self.model, "cuda_graph_safe", False) is True
+            and self.sampling.n_chains <= min(cap, 1024)
+        ):
+            # Account for the retained pool alongside all later training phases.
+            requested = (32 << 20) + self.sampling.n_chains * forward_row_bytes
+            if (
+                requested <= workspace // 16
+                and workspace - requested >= row_bytes * self.sampling.n_chains
+            ):
+                graph_bytes = requested
+                workspace -= requested
+                persistent += requested
         if workspace < row_bytes:
             raise MemoryError(
                 f"MultiState memory budget {limit} bytes cannot hold resident models, "
@@ -357,17 +380,17 @@ class MultiState:
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
         action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
-        tuned_inference = self.memory.tune and self.execution == "auto" and device.type == "cuda"
         if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
             # Connections scale with bra rows, while forward scratch scales with
             # unique kets. Keep their overlapping workspaces separate.
+            capacity = (workspace - action_row_bytes) // forward_row_bytes
+            # Larger batches amortize multi-column forwards. Retain at least
+            # half of any extra workspace for packed events and inverse maps.
+            bound = 8192
+            if k > 1 and is_nvidia(device) and self.action_method == "semistochastic":
+                bound = max(bound, min(32768, capacity // 2))
             neighbor_chunk = max(
-                chunk,
-                min(
-                    8192,
-                    min(chunk, physical_eval_rows_local) * (1 + row_cap),
-                    (workspace - action_row_bytes) // forward_row_bytes,
-                ),
+                chunk, min(bound, min(chunk, physical_eval_rows_local) * (1 + row_cap), capacity)
             )
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
@@ -421,6 +444,7 @@ class MultiState:
             neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
         stage_objective_bytes = (
             resident
+            + graph_bytes
             + tn_fixed
             + snapshot_bytes
             + sample_bytes
@@ -429,6 +453,7 @@ class MultiState:
         )
         stage_solver_bytes = (
             resident
+            + graph_bytes
             + tn_fixed
             + snapshot_bytes
             + sample_bytes
@@ -455,6 +480,7 @@ class MultiState:
 
         return {
             "effective_budget_bytes": limit,
+            "sampler_graph_bytes": graph_bytes,
             "resident_bytes": resident,
             "tn_fixed_bytes": tn_fixed,
             "snapshot_bytes": snapshot_bytes,
@@ -500,6 +526,12 @@ class MultiState:
             solver_budget = -int(self.parallel.max_(neg).item())
         plan["solver_budget_bytes"] = solver_budget
         self.chunk_size = int(plan["chunk_size"])
+        if not plan["sampler_graph_bytes"]:
+            self._row_graph = None
+        elif self._row_graph is None:
+            from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
+
+            self._row_graph = RowAmplitudeGraph()
         is_exact = getattr(self.sampling, "is_exact_sum", False)
         if is_exact and hasattr(self.sampling, "memory_budget_bytes"):
             limit = int(plan["effective_budget_bytes"])
@@ -580,6 +612,9 @@ class MultiState:
         if isinstance(self.sampling, NESMetropolis) or hasattr(self.sampling, "sample_tuples"):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, TupleSamplerState) else None
+            options: dict[str, Any] = {}
+            if self._row_graph is not None and type(self.sampling) is NESMetropolis:
+                options["_row_graph"] = self._row_graph
             batch, new_st = self.sampling.sample_tuples(
                 self.space,
                 self.model,
@@ -588,6 +623,7 @@ class MultiState:
                 state=st,
                 parallel=self.parallel,
                 chunk_size=self.chunk_size,
+                **options,
             )
             batch = replace(batch, model_revision=rev)
             self.sampler_state = new_st

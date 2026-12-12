@@ -54,6 +54,8 @@ Configure `memory_budget_bytes` (or `linearization_budget_bytes` for `MatrixFree
 
 For eligible `NNBF` layers, log derivatives automatically factor into layer activations and backpropagated sensitivities. Distributed `MinSR` builds the global sample-space Gram matrix directly from these factors—retaining cross-rank terms—and reuses them for both the energy force and parameter update direction. `MatrixFreeSR` similarly reuses Slater adjoints across CG iterations, and `FullSumState` reuses bounded CSR rows and LU data in small sectors.
 
+VMC checks the update direction and its conversion to the parameter dtype at every precision. If the optimizer produces nonfinite parameters, VMC raises before advancing the counter. The optimizer has already run, so restore the last valid checkpoint before continuing.
+
 ## Multi-GPU execution and checkpointing
 
 To scale sample generation and evaluation across GPUs, launch one process per GPU, initialize a PyTorch process group, and pass the same `SampleParallel` object to both `MCState` and `MetropolisSampler`. Initialize the model with identical parameters on every rank.

@@ -116,6 +116,11 @@ def _storage_bytes(device, tensors):
     return sum(storages.values())
 
 
+def _proposal_tensors(sampler):
+    rule = getattr(sampler, "rule", None)
+    return getattr(rule, "storage_tensors", tuple)()
+
+
 def _model_tensors(model):
     return (*model.parameters(), *model.buffers()) if isinstance(model, torch.nn.Module) else ()
 

@@ -14,6 +14,59 @@ def _abs(real, imag, COMPLEX: tl.constexpr):
 
 
 @triton.jit
+def _occupation_mass(
+    values,
+    keys,
+    amplitudes,
+    mass,
+    threshold: tl.float64,
+    S: tl.constexpr,
+    B: tl.constexpr,
+    L: tl.constexpr,
+    BITS: tl.constexpr,
+    COMPLEX: tl.constexpr,
+):
+    # Mix the normalized |H| and |H| times the product of site amplitudes.
+    # Scaling both sums by max |H| keeps even a row of tiny couplings usable.
+    i = tl.arange(0, B)
+    slot = tl.program_id(0) * S + i
+    real, imag = load_parts(values, slot, i < S, COMPLEX)
+    mag = _abs(real, imag, COMPLEX)
+    weak = tl.where(mag < threshold, mag, 0.0)
+    peak = tl.max(weak, 0)
+    p = libdevice.div_rn(weak, tl.where(peak > 0, peak, 1.0))
+    word = tl.load(keys + slot, i < S, 0).to(tl.uint64)
+    prior = tl.full((B,), 1.0, tl.float64)
+    for j in range(L):
+        code = ((word >> (BITS * j)) & ((1 << BITS) - 1)).to(tl.int32)
+        prior *= tl.load(amplitudes + (j << BITS) + code)
+    q = p * prior
+    total = tl.sum(q, 0)
+    ratio = libdevice.div_rn(tl.sum(p, 0), tl.where(total > 0, total, 1.0))
+    tl.store(mass + slot, p + q * ratio, i < S)
+
+
+def occupation_mass(values, keys, amplitudes, threshold):
+    """Proposal mass only. The retained coefficients always come from values."""
+    rows, slots = values.shape
+    mass = torch.empty_like(values.real, memory_format=torch.contiguous_format)
+    _occupation_mass[(rows,)](
+        torch.view_as_real(values) if values.is_complex() else values,
+        keys,
+        amplitudes,
+        mass,
+        threshold,
+        slots,
+        triton.next_power_of_2(slots),
+        len(amplitudes),
+        amplitudes.shape[1].bit_length() - 1,
+        values.is_complex(),
+        num_warps=8,
+    )
+    return mass
+
+
+@triton.jit
 def _integer_prefix(w, valid, index, GRID: tl.constexpr):
     total = tl.sum(w, 0)
     n = tl.sum(valid.to(tl.int32), 0).to(tl.int64)
@@ -29,6 +82,7 @@ def _integer_prefix(w, valid, index, GRID: tl.constexpr):
 @triton.jit(do_not_specialize=["tile_start"])
 def _scan(
     values,
+    proposal,
     cdf,
     mass,
     counts,
@@ -50,6 +104,10 @@ def _scan(
     source = i >= S - SOURCES
     weak = (v > 0) & ((v < threshold) | source)
     weights = tl.where(weak, v, 0.0)
+    if proposal is not None:
+        # A whole tile can be far below the largest coefficient of this row.
+        mass_i = tl.load(proposal + row * S + i, i < S, 0.0)
+        weights = tl.where(weak, tl.maximum(mass_i, tl.full((), 5e-324, tl.float64)), 0.0)
     if SOURCES:
         # Sources already use threshold units. Reserve a slot for each weak
         # single, even if its weight divided by the threshold underflows.
@@ -167,7 +225,17 @@ def _draw(
     tl.store(out_m + end, tl.where(active, multiplier, 0.0), emit)
 
 
-def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=0, max_events=None):
+def sample_rows(
+    values,
+    threshold,
+    draws,
+    generator,
+    rng_steps,
+    *,
+    source_count=0,
+    max_events=None,
+    proposal=None,
+):
     """Return row offsets, selected slots, actual coefficients and log reweights."""
     return _sample(
         values,
@@ -178,6 +246,7 @@ def sample_rows(values, threshold, draws, generator, rng_steps, *, source_count=
         rng_steps,
         source_count,
         max_events=max_events,
+        proposal=proposal,
     )
 
 
@@ -211,6 +280,7 @@ def _sample(
     fill=None,
     *,
     max_events=None,
+    proposal=None,
 ):
     complex_values = prototype.is_complex()
     block = 1024
@@ -232,6 +302,7 @@ def _sample(
     for tile, width, flat in segments():
         _scan[(batch, triton.cdiv(width, block))](
             flat,
+            proposal,
             cdf,
             mass,
             counts,
@@ -267,6 +338,7 @@ def _sample(
         if fill is not None:
             _scan[(batch, tile_count)](
                 flat,
+                None,
                 cdf,
                 mass,
                 counts,

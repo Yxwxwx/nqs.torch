@@ -212,6 +212,7 @@ def solve_generalized_ritz(
         try:
             nes_mat = torch.linalg.solve(S_balanced, H_balanced)
             nes_direct = torch.linalg.eigvals(nes_mat)
+            nes_direct = nes_direct[nes_direct.real.argsort(stable=True)]
         except RuntimeError:
             nes_direct = None
 
@@ -1190,7 +1191,21 @@ def estimate_subspace(
         **jk_diag,
     )
     if not is_exact:
-        sampling_diag.update(before_collective(_physical_support, x, weights, chain_ids))
+        support = before_collective(_physical_support, x, weights, chain_ids)
+        sampling_diag.update(support)
+        # Chains are rank-local. Distinct physical rows can overlap across ranks.
+        totals = parallel.sum_(
+            x.new_tensor(
+                [
+                    support.get("n_chains_with_multiple_draws_local", 0),
+                    support.get("n_static_chains_local", 0),
+                    int(chain_ids is None and len(x) > 0),
+                ]
+            )
+        )
+        repeated, static, missing = totals.tolist()
+        if not missing:
+            sampling_diag.update(n_chains_with_multiple_draws=repeated, n_static_chains=static)
 
     return SubspaceEstimate(
         energies=ritz.energies,

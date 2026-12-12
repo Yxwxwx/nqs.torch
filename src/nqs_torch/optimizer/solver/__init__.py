@@ -21,12 +21,24 @@ class SolveResult:
     eigenvalues: torch.Tensor | None = None
     eigenvectors: torch.Tensor | None = None
     retained_fraction: float | None = None
+    estimated_primal_residual: float | None = None
+    independently_recomputed_residual: float | None = None
+    residual_check_reason: str | None = None
 
 
 def relative_residual_tensor(apply, x, rhs):
     """Compute relative linear residual as a 0-D tensor without host synchronization."""
-    norm = rhs.norm()
-    return (apply(x) - rhs).norm() / torch.where(norm == 0, 1, norm)
+    return relative_norm(apply(x) - rhs, rhs)
+
+
+def relative_norm(error, rhs):
+    """Divide before squaring to preserve tiny nonzero forces."""
+    if not rhs.numel():
+        return error.norm()
+    peak = rhs.abs().amax()
+    scale = torch.where(peak == 0, 1, peak)
+    norm = (rhs / scale).norm()
+    return (error / scale).norm() / torch.where(peak == 0, 1, norm)
 
 
 def relative_residual(apply, x, rhs):
@@ -130,6 +142,45 @@ def spectral_solve(
     )
 
 
+def _extreme_square(value, dtype):
+    limits = torch.finfo(dtype)
+    return not limits.tiny**0.5 <= value <= limits.max**0.5
+
+
+def _rescaled_cg(
+    solve, apply, rhs, *, tolerance, accept_residual, initial_guess, dot=torch.dot, **kwargs
+):
+    """Normalize only extreme RHS vectors, including the units of solver callbacks."""
+    peak = rhs.abs().amax() if rhs.numel() else rhs.new_zeros(())
+    if dot is not torch.dot:
+        # With only a sum reduction available, the sum of local peaks gives
+        # every shard the same scale, including ranks with no local entries.
+        one = rhs.new_ones(1)
+        peak = dot(peak.reshape(1), one)
+    if not peak.isfinite():
+        raise NumericalSolverError("CG right-hand side scale must be finite")
+    if peak == 0:
+        return SolveResult(torch.zeros_like(rhs), 0.0, 0)
+    if isinstance(initial_guess, torch.Tensor) and initial_guess.device == rhs.device:
+        initial_guess = initial_guess / peak
+    normalized = rhs / peak
+    scaled = solve(
+        apply,
+        normalized,
+        tolerance=tolerance,
+        accept_residual=None if accept_residual is None else lambda r: accept_residual(r * peak),
+        initial_guess=initial_guess,
+        **kwargs,
+    )
+    result = scaled.direction * peak
+    error = rhs - apply(result)
+    relative = error / peak
+    actual = float((dot(relative, relative) / dot(normalized, normalized)).sqrt())
+    if not actual <= tolerance or (accept_residual is not None and not accept_residual(error)):
+        raise NumericalSolverError(f"CG failed after rescaling (residual {actual:.3e})")
+    return SolveResult(result, actual, scaled.iterations)
+
+
 def conjugate_gradient(
     apply,
     rhs,
@@ -149,8 +200,20 @@ def conjugate_gradient(
     if check_every < 1:
         raise ValueError("check_every must be positive")
     rhs_square = rhs.dot(rhs)
-    if rhs_square == 0:
-        return SolveResult(torch.zeros_like(rhs), 0.0, 0)
+    if _extreme_square(float(rhs_square), rhs.dtype):
+        return _rescaled_cg(
+            conjugate_gradient,
+            apply,
+            rhs,
+            tolerance=tolerance,
+            max_steps=max_steps,
+            precondition=precondition,
+            precondition_out=precondition_out,
+            accept_residual=accept_residual,
+            reuse_workspace=reuse_workspace,
+            check_every=check_every,
+            initial_guess=initial_guess,
+        )
     norm = rhs_square.sqrt()
     limit = rhs_square * tolerance**2
 

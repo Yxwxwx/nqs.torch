@@ -22,7 +22,13 @@ from nqs_torch.sampler import (
 
 from . import _hdf5
 
-__all__ = ["load_checkpoint", "load_checkpoint_metadata", "load_model_state", "save_checkpoint"]
+__all__ = [
+    "load_checkpoint",
+    "load_checkpoint_metadata",
+    "load_model_state",
+    "load_tuple_configurations",
+    "save_checkpoint",
+]
 
 _FORMAT = "nqs-torch-vmc"
 _VERSION = 2
@@ -969,6 +975,27 @@ def load_checkpoint_metadata(path) -> dict[str, Any]:
             **meta,
             "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
         }
+
+
+def load_tuple_configurations(path) -> torch.Tensor:
+    """Read NES starts from all ranks, without any saved measure, RNG or optimizer."""
+    batches = []
+    with h5py.File(_checkpoint_file(Path(path)), "r") as file:
+        meta = _excited_metadata(file)
+        for rank in range(int(cast(SupportsInt, meta["world_size"]))):
+            chains = _hdf5.read(file[f"ranks/{rank}/chains"])
+            if chains is None:
+                continue
+            if chains.get("kind") != "TupleSamplerState":
+                raise ValueError("expected NES tuple walkers in the source checkpoint")
+            rows = chains["configurations"]
+            if rows.ndim != 3 or rows.dtype != torch.int64:
+                raise ValueError("expected int64 NES walkers [chains,K,L]")
+            if len(rows):
+                batches.append(rows)
+    if not batches:
+        raise ValueError("source checkpoint has no NES walkers")
+    return torch.cat(batches)
 
 
 def load_model_state(path):

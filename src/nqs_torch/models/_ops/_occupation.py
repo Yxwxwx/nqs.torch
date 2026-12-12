@@ -1,5 +1,7 @@
 """Encode local occupations without sector enumeration or host synchronization."""
 
+from dataclasses import dataclass
+
 import torch
 
 
@@ -45,3 +47,36 @@ def occupied_rows(x, modes, bits, count):
 def hole_phase(rows):
     """Phase of b†_{h1}...b†_{hn}|filled> in the original electron basis."""
     return 1 - 2 * (rows.sum(dim=-1) & 1)
+
+
+@dataclass(frozen=True)
+class SpatialOrder:
+    """Group equal spatial occupations before splitting packed inference batches."""
+
+    flip_parity: int | None
+
+    def __call__(self, codes):
+        # Alternating (alpha, beta) bits, with site zero in the low pair.
+        width = 8 * codes.element_size()
+        mask = ((1 << width) - 1) // 3
+        inverse = phase = None
+        if self.flip_parity is not None:
+            alpha, beta = codes & mask, (codes >> 1) & mask
+            partner = (alpha << 1) | beta
+            # At M_s = 0 a pi rotation contributes (-1)^(N_beta + doubles + S).
+            # The signed comparison only chooses which member represents a pair.
+            parity = alpha & beta
+            shift = width // 2
+            while shift >= 2:
+                parity = parity ^ (parity >> shift)
+                shift //= 2
+            negative = (partner < codes) & ((parity & 1) != self.flip_parity)
+            phase = 1 - 2 * negative.to(torch.int8)
+            codes, inverse = torch.unique(torch.minimum(codes, partner), return_inverse=True)
+
+        # The sum fits in each two-bit field. Complementing all occupations
+        # preserves the same groups in the hole representation.
+        order = ((codes & mask) + ((codes >> 1) & mask)).argsort()
+        restore = torch.empty_like(order)
+        restore[order] = torch.arange(len(order), device=order.device)
+        return codes[order], restore if inverse is None else restore[inverse], phase

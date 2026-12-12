@@ -26,10 +26,77 @@ from nqs_torch.sampler.rules import (
     FermionHopRule,
 )
 
-from ._graph import model_graph_key
+from ._graph import has_plain_forward, model_graph_key, module_bindings
 
 _FP64_MAX_BLOCK_PROPOSALS = 12
 _FP64_FALLBACK_BLOCK_PROPOSALS = 8
+
+
+@dataclass
+class RowAmplitudeGraph:
+    """One fixed-size deterministic forward, shared by successive Metropolis proposals."""
+
+    entry: tuple | None = None
+    captures: int = 0
+    replays: int = 0
+
+    def bind(self, family, rows, scales, chunk_size, evaluate):
+        from nqs_torch._precision.runtime import precision_identity
+
+        if (
+            getattr(family, "cuda_graph_safe", False) is not True
+            or len(rows) > chunk_size
+            or torch.is_grad_enabled()
+            or torch.is_inference_mode_enabled()
+            or torch.is_autocast_enabled()
+            or torch.compiler.is_compiling()
+            or torch._C._are_functorch_transforms_active()
+            or precision_identity() is not None
+            or any(not has_plain_forward(m) or "amplitude" in vars(m) for m in family.modules())
+        ):
+            self.entry = None
+            return None
+        tensors = (*family.parameters(), *family.buffers())
+        if any(t.device != rows.device or torch.is_inference(t) for t in tensors):
+            self.entry = None
+            return None
+        with torch.cuda.device(rows.device):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            stream = torch.cuda.current_stream()
+            key = (
+                stream.cuda_stream,
+                rows.device,
+                rows.shape,
+                scales.shape,
+                scales.dtype,
+                module_bindings(family, tensors),
+            )
+            if self.entry is None or self.entry[0] != key:
+                self.entry = None
+                fixed = rows.contiguous().clone()
+                shift = scales.contiguous().clone()
+                graph = torch.cuda.CUDAGraph()
+                side = torch.cuda.Stream(device=rows.device)
+                side.wait_stream(stream)
+                with torch.cuda.stream(side):
+                    evaluate(family, fixed, shift, chunk_size)
+                    with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
+                        output = evaluate(family, fixed, shift, chunk_size)
+                stream.wait_stream(side)
+                output.record_stream(stream)
+                self.entry = key, graph, fixed, shift, output
+                self.captures += 1
+            _, graph, fixed, shift, output = self.entry
+            shift.copy_(scales)
+
+        def replay(x):
+            fixed.copy_(x)
+            graph.replay()
+            self.replays += 1
+            return output.clone()
+
+        return replay
 
 
 def _capture(draw, device, generator, operands=nullcontext, *, register_generator=False, pool=None):

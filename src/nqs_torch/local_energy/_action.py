@@ -315,6 +315,29 @@ def _reduce_polar_rows(
     return diag_term.index_add(0, bra, edge_term), safe_peak
 
 
+def _packed_polar(family, codes, chunk_size, packed):
+    """Apply an optional common row order, then restore every original signed ket."""
+    budget = _inference_budget.get()
+    # Allow space for keys, sort/unique scratch and both copies of the polar rows.
+    scratch = codes.numel() * (160 + 32 * getattr(family, "n_states", 1))
+    if (
+        packed[1] == 2
+        and codes.ndim == 1
+        and codes.numel() > chunk_size >= 1024
+        and budget is not None
+        and scratch <= budget // 4
+        and (plan := getattr(family, "_packed_row_order", None)) is not None
+    ):
+        ordered, restore, phase = plan(codes)
+        with _inference_workspace(budget - scratch):
+            amp, scale = _eval_family_polar_no_grad(family, ordered, chunk_size, packed=packed)
+        values = amp[restore]
+        if phase is not None:
+            values.mul_(phase[:, None])
+        return values, scale[restore]
+    return _eval_family_polar_no_grad(family, codes, chunk_size, packed=packed)
+
+
 def _frozen_polar_action(
     family,
     centers,
@@ -335,9 +358,7 @@ def _frozen_polar_action(
     else:
         codes, bits = packed
         unique, inverse = _distinct_packed_codes(codes, neighbors, True)
-        amp, scale = _eval_family_polar_no_grad(
-            family, unique, chunk_size, packed=(centers.shape[1], bits)
-        )
+        amp, scale = _packed_polar(family, unique, chunk_size, (centers.shape[1], bits))
     bra, ket = inverse.split((len(centers), len(values)))
     return _reduce_polar_rows(
         diagonal,
@@ -374,6 +395,14 @@ def _event_rows(diagonal, strong, weak, draws):
     return torch.searchsorted(rows, boundaries), states, values, multiplier
 
 
+def _site_amplitudes(x, bits):
+    """Square roots of smoothed one-site frequencies, conditional on the bra batch."""
+    labels = torch.arange(1 << bits, device=x.device)
+    counts = (x[:, :, None] == labels).sum(dim=0, dtype=torch.float64)
+    # The per-site denominator cancels between kets in the same row.
+    return ((counts + 0.5) / (len(x) + 0.5)).sqrt()
+
+
 def _packed_action_blocks(
     provider, x, row_chunk, threshold, draws, generator, n_states, budget, *, direct=False
 ):
@@ -385,6 +414,17 @@ def _packed_action_blocks(
     slots = (provider.packed_slots if direct else provider.slots) + draws
     row_chunk = min(row_chunk, max(1, budget // ((event_bytes + pending_bytes) * slots)))
     retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
+    site_amplitudes = None
+    if (
+        not direct
+        and n_states > 1
+        and provider.bits in (1, 2)
+        and provider.bits * x.shape[1] <= 64
+        and provider.slots <= 16384
+        and 1 < len(x) <= 65536
+        and x.numel() * (1 << provider.bits) <= budget // 8
+    ):
+        site_amplitudes = _site_amplitudes(x, provider.bits)
     blocks = []
     count = start = stop = 0
     for batch in x.split(row_chunk):
@@ -397,6 +437,7 @@ def _packed_action_blocks(
             direct=direct,
             max_events=budget // (event_bytes + pending_bytes),
             candidate_budget=budget // 4,
+            site_amplitudes=site_amplitudes,
         )
         size = len(block[4])
         if blocks and count + size > retained_limit:

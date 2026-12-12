@@ -10,7 +10,7 @@ from .._backend import nvidia_arch
 from .._dispatch import use_gram_overlap
 from .._precision.failure import NumericalSolverError, before_collective
 from ..distributed import SampleParallel
-from .solver import conjugate_gradient, positive_definite, relative_residual
+from .solver import _extreme_square, conjugate_gradient, positive_definite, relative_residual
 
 _TILE_CANDIDATES = (128, 256, 512, 1024, 2048)
 _reduce_scatter = getattr(dist, "reduce_scatter_single", None) or dist.reduce_scatter_tensor
@@ -497,8 +497,37 @@ def implicit_dual_solve(
 
     rhs_sq = _sum_scalar(local_rhs.dot(local_rhs) if len(local_rhs) else zero_scalar)
     rhs_sq_val = float(rhs_sq.item())
-    if rhs_sq_val == 0.0:
-        return torch.zeros_like(local_rhs), 0, 0.0
+    if _extreme_square(rhs_sq_val, dtype):
+        peak = parallel.max_(local_rhs.abs().amax() if len(local_rhs) else zero_scalar.clone())
+        if not peak.isfinite():
+            raise NumericalSolverError("implicit dual RHS must be finite")
+        if peak == 0:
+            return torch.zeros_like(local_rhs), 0, 0.0
+        normalized = local_rhs / peak
+        direction, steps, _ = implicit_dual_solve(
+            whitened,
+            normalized,
+            shift,
+            parallel,
+            tolerance=tolerance,
+            max_steps=max_steps,
+            accept_local_residual=None
+            if accept_local_residual is None
+            else lambda r: accept_local_residual(r * peak),
+        )
+        direction.mul_(peak)
+        error = local_rhs - apply(direction)
+        scaled = error / peak
+        true = float(
+            (_sum_scalar(scaled.dot(scaled)) / _sum_scalar(normalized.dot(normalized))).sqrt()
+        )
+        if not true <= tolerance or (
+            accept_local_residual is not None and not accept_local_residual(error)
+        ):
+            raise NumericalSolverError(
+                f"implicit dual CG failed after rescaling (residual {true:.3e})"
+            )
+        return direction, steps, true
     norm = rhs_sq.sqrt()
     limit_val = rhs_sq_val * (tolerance * tolerance)
 

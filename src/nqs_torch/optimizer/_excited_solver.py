@@ -13,7 +13,13 @@ from nqs_torch.gradient._amplitude import realify_residual
 from . import SR, MatrixFreeSR, MinSR
 from ._gram import symmetric_gram
 from ._qgt import QGT, diagonal_shift
-from .solver import SolveResult, conjugate_gradient, positive_definite, relative_residual
+from .solver import (
+    SolveResult,
+    conjugate_gradient,
+    positive_definite,
+    relative_norm,
+    relative_residual,
+)
 
 
 def _design_peak_bytes(tangent, target: torch.Tensor | None) -> int:
@@ -54,33 +60,64 @@ def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, bl
             before_collective(symmetric_gram, columns, out=gram, accumulate=True)
             del columns, block
         parallel.sum_(gram)
+        peak = gram.diagonal().amax()
         gram.diagonal().add_(shift)
         coefficients = before_collective(positive_definite, gram, rhs)
-        # The primal residual is Xᵀ times the dual residual. Its squared
-        # norm needs only the unshifted Gram and no second derivative pass.
+        # In exact arithmetic ||X.T e||² = e.T K e. A formed Gram cannot
+        # account for cancellation or roundoff in lifting the coefficients.
         error = gram @ coefficients - rhs
         gram.diagonal().sub_(shift)
-        norm = force.norm()
-        residual = (
-            error.dot(gram @ error).clamp_min(0).sqrt() / torch.where(norm == 0, 1, norm)
-        ).item()
+        square = error.dot(gram @ error)
         del gram
-        return SolveResult(lift(coefficients), residual, 1)
+        vector = lift(coefficients)
+        norm = force.norm()
+        estimate = square.clamp_min(0).sqrt() / torch.where(norm == 0, 1, norm)
+        limit = min(solver.tolerance, 1e-6)
+        # The largest singular gain of (X.T X + shift I)^-1 X.T is 1/(2 sqrt(shift)).
+        too_large = 2 * shift**0.5 * vector.norm() > (1 + limit) * rhs.norm()
+        resolution = torch.finfo(peak.dtype).eps * peak >= shift * limit
+        suspect = (square < 0) | (norm == 0) | ~estimate.isfinite() | (estimate >= 0.1 * limit)
+        # The fallback performs collectives. All ranks must enter it together.
+        metrics = torch.stack(
+            (estimate, resolution, too_large | ~vector.isfinite().all(), suspect | ~norm.isfinite())
+        )
+        proxy, risky, excessive, inaccurate = parallel.max_(metrics).tolist()
+        reasons = [
+            name
+            for name, active in (
+                ("requested", solver.verify_blocked_residual),
+                ("ridge_resolution", risky),
+                ("direction_norm", excessive),
+                ("gram_estimate", inaccurate),
+            )
+            if active
+        ]
+        reason = "+".join(reasons)
+        actual = relative_residual(primal, vector, force) if reasons else None
+        residual = proxy if actual is None else actual
+        solver._check_primal(residual, reason=reason or "estimated")
+        return SolveResult(
+            vector,
+            residual,
+            1,
+            estimated_primal_residual=proxy,
+            independently_recomputed_residual=actual,
+            residual_check_reason=reason or "estimated",
+        )
 
     def dual_matvec(vector):
         rows = realify_residual(tangent.jvp(lift(vector)))
-        return parallel.gather_vector(rows, counts).add_(vector, alpha=shift)
+        return parallel.gather_vector(rows, counts).add(vector, alpha=shift)
 
-    force = tangent.adjoint_euclidean(local_target)
-    threshold = 0.9 * min(solver.tolerance, 1e-6) * force.norm()
-    if threshold == 0:
+    threshold = 0.9 * min(solver.tolerance, 1e-6)
+    if not torch.any(force):
         return SolveResult(torch.zeros_like(force), 0.0, 0)
     solution = conjugate_gradient(
         dual_matvec,
         rhs,
         tolerance=solver.tolerance,
         max_steps=solver.max_steps,
-        accept_residual=lambda residual: lift(residual).norm() <= threshold,
+        accept_residual=lambda residual: relative_norm(lift(residual), force) <= threshold,
         reuse_workspace=rhs.is_cuda,
     )
     vector = lift(solution.direction)

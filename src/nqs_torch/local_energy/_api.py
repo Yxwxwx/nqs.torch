@@ -555,12 +555,35 @@ def _sample_packed_block(
     direct=False,
     max_events=None,
     candidate_budget=None,
+    site_amplitudes=None,
 ):
-    from .._kernels.triton.local_energy.sample import sample_rows, sample_segments
+    from .._kernels.triton.local_energy.sample import occupation_mass, sample_rows, sample_segments
 
     limit = _STOCHASTIC_CANDIDATE_BYTES
     if candidate_budget is not None:
         limit = min(limit, candidate_budget)
+    # Add one word and one FP64 proposal mass to the coefficient and CDF
+    # buffers only when the complete candidate block fits. Keep the RNG blocks.
+    if site_amplitudes is not None and len(batch) * provider.slots * 40 <= limit:
+        centers, padded = provider.rows(batch, True, padded=True)
+        proposal = occupation_mass(padded.values, padded.states, site_amplitudes, threshold)
+        offsets, selected, values, reweight, capacity = sample_rows(
+            padded.values,
+            threshold,
+            n_draws,
+            generator,
+            RNG_STEPS,
+            max_events=max_events,
+            proposal=proposal,
+        )
+        # Empty weak sets emit zero-valued events tagged with the negative bra index.
+        keys = torch.where(
+            selected >= 0,
+            padded.states[selected.clamp_min(0)],
+            centers[(-selected - 1).clamp_min(0)],
+        )
+        return centers, padded.diagonal, offsets, keys, values, reweight, capacity
+
     # The coefficient and CDF buffers hold up to 24 bytes per slot.
     segmented = None
     if not direct and len(batch) * provider.slots * 24 > limit:

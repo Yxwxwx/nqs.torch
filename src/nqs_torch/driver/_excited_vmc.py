@@ -327,6 +327,14 @@ class ExcitedVMC:
                             memory_budget_bytes=budget,
                         )
 
+                        if getattr(solver_res, "estimated_primal_residual", None) is not None:
+                            step_diagnostics.update(
+                                estimated_primal_residual=solver_res.estimated_primal_residual,
+                                independently_recomputed_residual=solver_res.independently_recomputed_residual,
+                                residual_check_reason=solver_res.residual_check_reason,
+                                diag_shift=self.preconditioner.diag_shift,
+                            )
+
                     phase = "pre_update_validate"
 
                     def _validate_pre_update(result):
