@@ -63,6 +63,14 @@ class SubspaceEstimate:
     gap_errors: torch.Tensor | None = None
     log_scales: torch.Tensor | None = None
     sampling_diagnostics: dict[str, Any] = field(default_factory=dict)
+    jackknife_energies: torch.Tensor | None = None
+
+    @property
+    def energy_sum_error(self) -> torch.Tensor | None:
+        """Jackknife SE of the sum over roots, including correlations between roots."""
+        if self.jackknife_energies is None:
+            return None
+        return _jackknife_error(self.jackknife_energies.sum(dim=-1))
 
 
 def _gram_column_norms(overlap: torch.Tensor) -> torch.Tensor:
@@ -240,8 +248,8 @@ def subspace_principal_angles(U: torch.Tensor, V: torch.Tensor) -> tuple[torch.T
 
 def _wrap_states(states) -> tuple[Any, int]:
     """Accept a multi-state family or wrap a sequence in the public state container."""
-    if hasattr(states, "n_states") and callable(states):
-        return states, int(states.n_states)
+    if callable(states) and (n_states := getattr(states, "n_states", None)) is not None:
+        return states, int(n_states)
     if isinstance(states, torch.nn.Module):
         states = [states]
     if isinstance(states, Sequence) and not isinstance(states, (str, bytes)):
@@ -328,6 +336,12 @@ class _JackknifeStats:
     blocking_scheme: str
     degenerate_clusters: tuple[tuple[int, ...], ...] = ()
     state_chain_importance_ess: list[float] | None = None
+    energies: torch.Tensor | None = None
+
+
+def _jackknife_error(replicas: torch.Tensor) -> torch.Tensor:
+    n = len(replicas)
+    return ((n - 1) / n * (replicas - replicas.mean(dim=0)).square().sum(dim=0)).sqrt()
 
 
 DEFAULT_DEGENERACY_GAP_TOL: float = 1e-5
@@ -552,7 +566,7 @@ def _jackknife_ritz(
                     scheme="single_chain_time_blocks",
                 )
             nonempty_t = [m for m in all_meta if m["n"] > 0]
-            t_min = min(m["time_min"] for m in nonempty_t)
+            t_min = int(min(m["time_min"] for m in nonempty_t))
             t_max = max(m["time_max"] for m in nonempty_t)
             if any(m["time_unique_count"] != m["n"] for m in nonempty_t) or (
                 t_max - t_min + 1 != b_global
@@ -639,7 +653,6 @@ def _jackknife_ritz(
         chain_ess = sum_squares.masked_fill(sum_squares == 0, torch.inf).reciprocal().tolist()
 
     eigs_list: list[torch.Tensor] = []
-    gaps_list: list[torch.Tensor] = []
     invalid_blocks = 0
     invalid_reasons: list[str] = []
     min_rep_rank: int | None = None
@@ -664,8 +677,6 @@ def _jackknife_ritz(
                 invalid_reasons.append(reason)
             continue
         eigs_list.append(res.energies)
-        if tgt_rank >= 2:
-            gaps_list.append(res.energies[1:] - res.energies[0])
 
     # Strictly refuse to emit an ordinary jackknife SE if ANY replica dropped rank or failed
     if invalid_blocks > 0 or len(eigs_list) != m_blocks:
@@ -680,17 +691,10 @@ def _jackknife_ritz(
         )
 
     stacked = torch.stack(eigs_list, dim=0)  # [m_blocks, tgt_rank]
-    mean = stacked.mean(dim=0)
-    se = ((m_blocks - 1) / m_blocks * (stacked - mean).square().sum(dim=0)).sqrt()
-    gap_se = None
-    if tgt_rank >= 2 and len(gaps_list) == m_blocks:
-        g_stack = torch.stack(gaps_list, dim=0)  # [m_blocks, tgt_rank - 1]
-        g_mean = g_stack.mean(dim=0)
-        gap_se = ((m_blocks - 1) / m_blocks * (g_stack - g_mean).square().sum(dim=0)).sqrt()
-
     return _JackknifeStats(
-        energy_errors=se,
-        gap_errors=gap_se,
+        energies=stacked,
+        energy_errors=_jackknife_error(stacked),
+        gap_errors=_jackknife_error(stacked[:, 1:] - stacked[:, :1]) if tgt_rank >= 2 else None,
         status="valid",
         requested_rank=req_rank,
         full_rank=tgt_rank,
@@ -744,7 +748,27 @@ def _estimate_mcmc_tau_int(
     return float(max(1.0, tau))
 
 
-@torch.no_grad()
+def _physical_support(x, weights, chain_ids):
+    """Count distinct positive-weight configurations and static retained chains on this rank."""
+    active = weights > 0
+    states, labels = torch.unique(x[active], dim=0, return_inverse=True)
+    result = {"n_distinct_physical_rows_local": len(states)}
+    if chain_ids is not None:
+        _, chains, lengths = torch.unique(
+            chain_ids.to(x.device)[active], return_inverse=True, return_counts=True
+        )
+        first = torch.full_like(lengths, len(states))
+        last = torch.full_like(lengths, -1)
+        first.scatter_reduce_(0, chains, labels, reduce="amin")
+        last.scatter_reduce_(0, chains, labels, reduce="amax")
+        repeated = lengths >= 2
+        eligible, static = torch.stack(
+            (repeated.sum(), (repeated & (first == last)).sum())
+        ).tolist()
+        result.update(n_chains_with_multiple_draws_local=eligible, n_static_chains_local=static)
+    return result
+
+
 @torch.no_grad()
 def _importance_coverage(weights, amplitudes, counts, parallel):
     repeats = torch.ones_like(weights) if counts is None else counts
@@ -811,6 +835,7 @@ def _physical_ritz_time_halves(weights, f, h, time_ids, rank_tol, parallel):
     }
 
 
+@torch.no_grad()
 def estimate_subspace(
     H,
     *,
@@ -839,6 +864,10 @@ def estimate_subspace(
     All matrices S, H, O share the exact same frozen column scales and measure ``u(x)``,
     so the unknown normalizing factor ``Z_u`` cancels identically in Ritz roots and
     transformed transition matrix elements ``C^H O C``.
+
+    A valid block jackknife retains the ordered leave-one-block-out Ritz spectra in
+    ``jackknife_energies[block, root]``. For paired changes use the same frozen
+    ``MeasureBatch`` and the same block partition in both evaluations.
     """
     family, k = _wrap_states(states)
     device = model_device(family)
@@ -1068,6 +1097,7 @@ def estimate_subspace(
 
     energy_se = None
     gap_se = None
+    jackknife_energies = None
     jk_diag: dict[str, Any]
     if is_exact:
         jk_diag = {
@@ -1108,6 +1138,7 @@ def estimate_subspace(
         )
         energy_se = jk.energy_errors
         gap_se = jk.gap_errors
+        jackknife_energies = jk.energies
         jk_diag = {
             "statistical_status": jk.status,
             "requested_rank": jk.requested_rank,
@@ -1158,6 +1189,8 @@ def estimate_subspace(
         has_negative_variance=bool((variances < 0).any()),
         **jk_diag,
     )
+    if not is_exact:
+        sampling_diag.update(before_collective(_physical_support, x, weights, chain_ids))
 
     return SubspaceEstimate(
         energies=ritz.energies,
@@ -1180,6 +1213,7 @@ def estimate_subspace(
         nes_direct_eigenvalues=ritz.nes_direct_eigenvalues,
         energy_errors=energy_se,
         gap_errors=gap_se,
+        jackknife_energies=jackknife_energies,
         log_scales=col_scales,
         sampling_diagnostics=sampling_diag,
     )

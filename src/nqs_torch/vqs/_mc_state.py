@@ -268,8 +268,11 @@ class MCState:
             return solver
         assert self._memory_plan is not None
         actual_rows = len(estimate.samples.configurations)
-        self.chunk_size = min(self.chunk_size, max(actual_rows, 1))
-        self._memory_plan.update(derivative_chunk=self.chunk_size, observed_rows=actual_rows)
+        # Derivative blocks are bounded by the observed rows. Keep the planned
+        # limit for later estimates, whose repeated draws consume RNG per block.
+        self._memory_plan.update(
+            derivative_chunk=min(self.chunk_size, max(actual_rows, 1)), observed_rows=actual_rows
+        )
         from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
 
         solver_type = type(solver)

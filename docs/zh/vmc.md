@@ -35,7 +35,9 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 ### 抽样策略
 
-- **马尔可夫链抽样（`MetropolisSampler`）。** 马尔可夫链在各步更新之间保持连续，每步提议前先按当前参数刷新链上组态的对数振幅。提议规则须能遍历目标对称扇区及波函数支撑集。固定电子数空间可使用 `UniformExcitationRule`，均匀提议单激发、双激发及一次空步；在受支持的 NVIDIA 布局上，已占与未占轨道模式直接从位压缩组态中抽取。
+- **马尔可夫链抽样（`MetropolisSampler`）。** 马尔可夫链在各步更新之间保持连续，每步提议前先按当前参数刷新链上组态的对数振幅。提议规则须能遍历目标对称扇区及波函数支撑集。固定电子数空间可使用 `UniformExcitationRule`，从单激发、双激发与一个空步中均匀提议。设置 `include_doubles=False` 可只保留单激发与空步。
+- **持续链。** 首次调用用 `n_discard` 热化，后续每次调用用 `n_rethermalize` 再热化。例如 `sweep_size=2, n_rethermalize=2` 时，每条持续链先做四次不计入样本的提议，再做两次提议并保留第一个样本。默认 `n_rethermalize=0` 保留原有随机序列。冻结参数后应比较不同起点的结果，样本总数无法证明链已经平衡。
+- **重复组态。** `SampleBatch(x, counts=c)` 为每次出现独立抽取随机 local energy。若需每个不同组态只抽一次，可将去重后的组态传给 `SampleBatch(x, weights=c.double())`。两种做法方差不同。分析自相关时须保留原始链的顺序。
 - **独立抽样（`AutoregressiveSampler`）。** Autoregressive 网络与稠密开边界 MPS 可直接按 $|\psi(x)|^2$ 独立抽样。`MCState` 将样本出现次数与权重合并做一次性全局归一化：重复出现的中心组态共享对数导数计算，而随机 local energy 估计仍为每次出现保留独立的弱尾抽样。对于 Metropolis 样本，误差统计会保留链内时序以正确反映自相关。
 
 ### 自然梯度 Preconditioner（SR、MinSR 与 MatrixFreeSR）

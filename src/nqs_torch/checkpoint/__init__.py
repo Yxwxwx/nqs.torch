@@ -504,6 +504,11 @@ def _excited_identity(driver, fingerprint):
     n_rethermalize = getattr(sampling, "n_rethermalize", 0)
     if n_rethermalize:
         identity["sampling_n_rethermalize"] = int(n_rethermalize)
+    replica_order = getattr(sampling, "replica_order", "cyclic")
+    if replica_order != "cyclic":
+        identity["sampling_replica_order"] = replica_order
+    if getattr(driver.objective, "coalesce_tuples", False):
+        identity["objective_coalesce_tuples"] = True
     fixed_scales = getattr(sampling, "fixed_component_log_scales", None)
     if fixed_scales is not None:
         identity["sampling_fixed_component_log_scales"] = list(fixed_scales)
@@ -601,6 +606,7 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     "sweep_size": getattr(sampling, "sweep_size", None),
                     "n_discard": getattr(sampling, "n_discard", None),
                     "n_rethermalize": getattr(sampling, "n_rethermalize", 0),
+                    "replica_order": getattr(sampling, "replica_order", None),
                     "fixed_component_log_scales": getattr(
                         sampling, "fixed_component_log_scales", None
                     ),
@@ -615,6 +621,7 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                         "mode": getattr(driver.objective, "mode", None),
                         "energy_reduction": getattr(driver.objective, "energy_reduction", None),
                         "rank_tol": getattr(driver.objective, "rank_tol", None),
+                        "coalesce_tuples": getattr(driver.objective, "coalesce_tuples", None),
                         "betas": list(getattr(driver.objective, "_beta_tuple", ())),
                     },
                     "beta_schedule": None if sched is None else sched.state_dict(),

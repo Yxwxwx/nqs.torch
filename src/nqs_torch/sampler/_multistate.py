@@ -163,6 +163,28 @@ class TupleBatch:
         """Return local FP64 tuple weights whose global sum over ``parallel`` equals 1."""
         return _normalized_batch_weights(self, parallel)
 
+    def local_support_counts(self) -> dict[str, int]:
+        """Count distinct positive-mass rows and tuples up to replica permutation on this rank."""
+        x = self.configurations
+        if self.weights is not None or self.counts is not None:
+            active = torch.ones(len(x), device=x.device, dtype=torch.bool)
+            for factor in (self.weights, self.counts):
+                if factor is not None:
+                    active &= factor > 0
+            x = x[active]
+        # Sorting exact row IDs makes the count invariant to the determinant sign.
+        # Leave the ordered samples and their statistical weights untouched.
+        n_rows = n_tuples = 0
+        if len(x):
+            rows, ids = torch.unique(x.flatten(0, 1), dim=0, return_inverse=True)
+            n_rows = len(rows)
+            unordered = ids.reshape(len(x), self.n_states).sort(dim=1).values
+            n_tuples = len(torch.unique(unordered, dim=0))
+        return {
+            "n_distinct_physical_rows_local": n_rows,
+            "n_distinct_unordered_tuples_local": n_tuples,
+        }
+
     def coalesce(self) -> "TupleBatch":
         """Coalesce identical complete [K, L] tuples into unique tuples with integer counts."""
         x = self.configurations
@@ -1017,6 +1039,8 @@ class NESMetropolis:
 
     Cold MCMC chains discard ``n_discard`` sweeps. Persistent chains instead
     discard ``n_rethermalize`` sweeps under the same measure as the retained draws.
+    With ``replica_order="random"`` each chain independently picks a uniformly
+    random replica at every attempt, with replacement.
     """
 
     def __init__(
@@ -1033,6 +1057,7 @@ class NESMetropolis:
         n_rethermalize: int = 0,
         anchor_probe_batches: int = 8,
         anchor_probe_size: int | None = None,
+        replica_order: Literal["cyclic", "random"] = "cyclic",
     ):
         if mode not in ("guided", "born", "ar_mh", "importance"):
             raise ValueError(
@@ -1047,6 +1072,9 @@ class NESMetropolis:
                 f"NESMetropolis(mode={mode!r}) requires guide_strength > 0 for full support"
             )
         self.mode = mode
+        if replica_order not in ("cyclic", "random"):
+            raise ValueError("replica_order must be 'cyclic' or 'random'")
+        self.replica_order = replica_order
         self.rule = ConstrainedRule() if rule is None else rule
         self.guide_jump_prob = float(guide_jump_prob)
         if not 0.0 <= self.guide_jump_prob <= 1.0:
@@ -1172,6 +1200,8 @@ class NESMetropolis:
                 "sweeps_discarded": 0,
                 "sweeps_retained": 0,
                 "row_proposals_local": 0,
+                "row_changes_local": 0,
+                "chains_moved_local": 0,
                 "retained_physical_rows_local": 0,
                 "acceptance_rate": None,
             }
@@ -1444,6 +1474,9 @@ class NESMetropolis:
         attempts_total = 0
         sweeps_done = 0
         rebalanced_total = 0
+        changes = torch.zeros(n_chains, dtype=torch.int64, device=device)
+        random_replica = self.replica_order == "random" and k > 1
+        walker_ids = torch.arange(n_chains, device=device) if random_replica else slice(None)
 
         def one_sweep(
             cur_x: torch.Tensor,
@@ -1455,7 +1488,13 @@ class NESMetropolis:
             nonlocal accepted_total, attempts_total, sweeps_done, rebalanced_total
             for _ in range(self.sweep_size):
                 for replica in range(k):
-                    cur_row = cur_x[:, replica, :]
+                    selected = (
+                        torch.randint(k, (n_chains,), device=device, generator=generator)
+                        if random_replica
+                        else replica
+                    )
+                    rows = (walker_ids, selected)
+                    cur_row = cur_x[rows]
                     if self.mode == "ar_mh":
                         prop_row, prop_lq = sample_row_proposal(n_chains)
                         cur_lq = eval_row_proposal_log_prob(cur_row)
@@ -1469,7 +1508,7 @@ class NESMetropolis:
                         if u_jump < self.guide_jump_prob:
                             prop_row, prop_row_lr = guide.sample(n_chains, generator=generator)
                             prop_row_lr = prop_row_lr.to(torch.float64)
-                            corr = lr_rows[:, replica] - prop_row_lr
+                            corr = lr_rows[rows] - prop_row_lr
                             legal = torch.ones(n_chains, dtype=torch.bool, device=device)
                         else:
                             prop_raw, corr = self.rule(space, cur_row, generator=generator)
@@ -1483,12 +1522,12 @@ class NESMetropolis:
                     row_peak = new_phi_row.abs().amax(dim=1)
                     row_finite = row_peak.isfinite()
                     prop_phi = phi_state.clone()
-                    prop_phi[:, replica, :] = torch.where(row_finite[:, None], new_phi_row, 0)
+                    prop_phi[rows] = torch.where(row_finite[:, None], new_phi_row, 0)
                     prop_scales = None
                     if row_scales is not None:
                         prop_scales = row_scales.clone()
-                        prop_scales[:, replica] = 0
-                    prop_lr_sum = lr_rows.sum(dim=1) - lr_rows[:, replica] + prop_row_lr
+                        prop_scales[rows] = 0
+                    prop_lr_sum = lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr
                     prop_det_log = _det_log_abs_from_phi(
                         prop_phi, None, family, None, col_scales, chunk_size
                     )
@@ -1521,7 +1560,12 @@ class NESMetropolis:
                         # A lost column can require recovering an unchanged row.
                         indices = retry.nonzero().flatten()
                         retry_x = cur_x[indices]
-                        retry_x[:, replica, :] = prop_row[indices]
+                        retry_rows = (
+                            (torch.arange(len(indices), device=device), selected[indices])
+                            if isinstance(selected, torch.Tensor)
+                            else (slice(None), selected)
+                        )
+                        retry_x[retry_rows] = prop_row[indices]
                         recover = row_retry[indices] | ~repeated_rows(retry_x)
                         indices, retry_x = indices[recover], retry_x[recover]
                         if len(indices):
@@ -1548,11 +1592,14 @@ class NESMetropolis:
                         ).tolist()
                         rebalanced_total += newly_rebalanced
                     if accepted:
+                        # Null excitations can be accepted with probability one.
+                        # Count real moves without synchronizing after each proposal.
+                        changes.add_(accept & (prop_row != cur_row).any(dim=1))
                         cur_x = cur_x.clone()
-                        cur_x[:, replica, :] = torch.where(accept[:, None], prop_row, cur_row)
+                        cur_x[rows] = torch.where(accept[:, None], prop_row, cur_row)
                         phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
                         lr_rows = lr_rows.clone()
-                        lr_rows[:, replica] = torch.where(accept, prop_row_lr, lr_rows[:, replica])
+                        lr_rows[rows] = torch.where(accept, prop_row_lr, lr_rows[rows])
                         cur_lu = torch.where(accept, prop_lu, cur_lu)
                         if prop_scales is not None:
                             merged = (
@@ -1610,15 +1657,19 @@ class NESMetropolis:
                 attempts=attempts_total,
                 guide_identity=gid,
             )
+            moved, active = torch.stack((changes.sum(), changes.count_nonzero())).tolist()
             self.diagnostics = {
                 "mode": self.mode,
                 "n_tuples_local": 0 if _warmup_only_sweeps is not None else n_tuples,
+                "replica_order": self.replica_order,
                 "n_states": k,
                 "n_chains": n_chains,
                 "active_chains_local": n_chains,
                 "sweeps_discarded": burn_in,
                 "sweeps_retained": steps_needed,
                 "row_proposals_local": attempts_total,
+                "row_changes_local": moved,
+                "chains_moved_local": active,
                 "retained_physical_rows_local": 0 if not steps_needed else n_tuples * k,
                 "acceptance_rate": new_state.acceptance_rate,
                 "guide_identity": gid,

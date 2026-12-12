@@ -14,6 +14,7 @@ import os
 from dataclasses import asdict, replace
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import numpy as np
 import torch
@@ -40,6 +41,7 @@ from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
     FermionHopRule,
+    HamiltonianRule,
     UniformExcitationRule,
 )
 from nqs_torch.vqs import MultiState
@@ -118,6 +120,23 @@ def build_states(space, cfg, manifest, device):
     return StateCollection(heads)
 
 
+def proposal_rule(H, settings):
+    """Build the proposal kernel without changing the sampling target."""
+    rules = {
+        "single": FermionHopRule,
+        "uniform_single": lambda: UniformExcitationRule(include_doubles=False),
+        "uniform": UniformExcitationRule,
+        "global": ConstrainedRule,
+        "hamiltonian": lambda: HamiltonianRule(H),
+    }
+    names = settings.get("proposal_rules", ("uniform", "global"))
+    proposals = tuple(rules[name]() for name in names)
+    weights = settings.get("proposal_probabilities")
+    if weights is None and len(proposals) == 1:
+        return proposals[0]
+    return CompositeRule(proposals, probabilities=None if weights is None else tuple(weights))
+
+
 def build_run(cfg, manifest, integrals, *, device, parallel):
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
@@ -129,20 +148,27 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
             raise ValueError(f"unexpected Hamiltonian constant {ecore}")
         H = driver.get_qc_hamiltonian(h1e=arrays["h1e"], g2e=arrays["g2e"], ecore=ecore)
     family = build_states(H.space, cfg, manifest, device)
-    rules = {"single": FermionHopRule, "uniform": UniformExcitationRule, "global": ConstrainedRule}
-    proposal_names = cfg.get("proposal_rules", ("uniform", "global"))
-    rule = CompositeRule(
-        tuple(rules[name]() for name in proposal_names),
-        probabilities=tuple(cfg["proposal_probabilities"]),
-    )
+    rule = proposal_rule(H, cfg)
+    evaluation = cfg.get("evaluation", {})
+    evaluation_rule = rule
+    if "proposal_rules" in evaluation:
+        evaluation_rule = proposal_rule(H, evaluation)
+    elif "proposal_probabilities" in evaluation:
+        evaluation_rule = proposal_rule(
+            H, {**cfg, "proposal_probabilities": evaluation["proposal_probabilities"]}
+        )
     sampler = NESMetropolis(guide=H.space.constrained_proposal, rule=rule, **cfg["sampler"])
     first = cfg["stages"][0]
     cap = cfg.get("max_sgd_displacement")
-    optimizer = (
-        torch.optim.SGD(family.parameters(), lr=first["learning_rate"])
-        if cap is None
-        else BoundedSGD(family.parameters(), lr=first["learning_rate"], max_displacement=cap)
-    )
+    rate = first["learning_rate"]
+    if (adamw := cfg.get("adamw")) is not None:
+        if cap is not None:
+            raise ValueError("max_sgd_displacement requires SGD")
+        optimizer = torch.optim.AdamW(family.parameters(), lr=rate, **adamw)
+    elif cap is not None:
+        optimizer = BoundedSGD(family.parameters(), lr=rate, max_displacement=cap)
+    else:
+        optimizer = torch.optim.SGD(family.parameters(), lr=rate)
     state = MultiState(
         H.space,
         model=family,
@@ -158,16 +184,21 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
     engine = ExcitedVMC(
         H,
         state=state,
-        objective=NES(energy_reduction="sum"),
+        objective=NES(energy_reduction="sum", coalesce_tuples=cfg.get("coalesce_tuples", False)),
         optimizer=optimizer,
         preconditioner=MinSR(diag_shift=first["diag_shift"], **cfg["solver"]),
         atomic_step=True,
     )
-    return engine, rule
+    return engine, evaluation_rule
 
 
 def configure_stage(engine, stage):
-    engine.state.n_samples = stage["n_tuples"]
+    state = engine.state
+    sampler = state.sampling
+    state.n_samples = stage["n_tuples"]
+    sampler.sweep_size = stage.get("sweep_size", sampler.sweep_size)
+    sampler.n_rethermalize = stage.get("n_rethermalize", sampler.n_rethermalize)
+    state.action_method = stage.get("action_method", state.action_method)
     engine.preconditioner = replace(engine.preconditioner, diag_shift=stage["diag_shift"])
     for group in engine.optimizer.param_groups:
         group["lr"] = stage["learning_rate"]
@@ -227,6 +258,21 @@ def balanced_component_weights(family, batch, scales, parallel, chunk_size):
     return coefficients.tolist(), importance_ess
 
 
+def ritz_report(ritz):
+    sum_error = ritz.energy_sum_error
+    return {
+        "ritz_roots_eh": ritz.energies.tolist(),
+        "ritz_se_eh": None if ritz.energy_errors is None else ritz.energy_errors.tolist(),
+        "ritz_rank": ritz.effective_rank,
+        "ritz_spin_squared": None if ritz.spin_squared is None else ritz.spin_squared.tolist(),
+        "ritz_spin_variances": None
+        if ritz.spin_variances is None
+        else ritz.spin_variances.tolist(),
+        "ritz_sum_se_eh": None if sum_error is None else float(sum_error),
+        "ritz_sampling": ritz.sampling_diagnostics,
+    }
+
+
 @torch.no_grad()
 def evaluate_balanced(engine, rule, settings):
     H, family = engine.H, engine.state.model
@@ -234,7 +280,7 @@ def evaluate_balanced(engine, rule, settings):
     device = engine.state.device
     chunk_size = engine.state.chunk_size
     seed = settings["seed"]
-    options = dict(
+    options: dict[str, Any] = dict(
         mode="metropolis", guide=H.space.constrained_proposal, rule=rule, **settings["sampler"]
     )
     chain_count = settings["sampler"]["n_chains"]
@@ -312,12 +358,26 @@ def evaluate_balanced(engine, rule, settings):
         coefficients, pilot_ess = balanced_component_weights(
             family, pilot_batch, scales, parallel, chunk_size
         )
-        if supplement and (coefficients is None or min(pilot_ess) < min_pilot_ess):
-            fixed_pilot = GuidedMixture(fixed_component_log_scales=scales, **options)
-            more, _ = draw(fixed_pilot, supplement, pilot_rng, pilot_state)
-            pilot_batch = extend_measure(
-                pilot_batch, more, n_pilot // (chain_count * parallel.size)
-            )
+        initial_pilot_ess = pilot_ess
+        fit_rows = n_pilot
+        if supplement and (
+            coefficients is None or pilot_ess is None or min(pilot_ess) < min_pilot_ess
+        ):
+            if coefficients is not None and supplement >= min_pilot_ess:
+                # Use a noisy first fit only to propose a better pilot. Draw again
+                # under its own measure and never pool the two normalizations.
+                retry = GuidedMixture(
+                    component_weights=coefficients, fixed_component_log_scales=scales, **options
+                )
+                pilot_batch, _ = start_measure(retry, supplement, pilot_rng)
+                fit_rows = supplement
+            else:
+                fixed_pilot = GuidedMixture(fixed_component_log_scales=scales, **options)
+                more, _ = draw(fixed_pilot, supplement, pilot_rng, pilot_state)
+                pilot_batch = extend_measure(
+                    pilot_batch, more, n_pilot // (chain_count * parallel.size)
+                )
+                fit_rows += supplement
             coefficients, pilot_ess = balanced_component_weights(
                 family, pilot_batch, scales, parallel, chunk_size
             )
@@ -325,6 +385,8 @@ def evaluate_balanced(engine, rule, settings):
             used_supplement = "pilot"
         report = {
             "pilot_rows": n_pilot,
+            "pilot_fit_rows": fit_rows,
+            "initial_pilot_importance_ess": initial_pilot_ess,
             "pilot_importance_ess": pilot_ess,
             "component_log_scales": scales,
             "component_weights": coefficients,
@@ -332,7 +394,7 @@ def evaluate_balanced(engine, rule, settings):
             "chain_initialization": "training_rows" if start_state is not None else "guide",
             "supplement_used": used_supplement,
         }
-        if coefficients is None or min(pilot_ess) < min_pilot_ess:
+        if coefficients is None or pilot_ess is None or min(pilot_ess) < min_pilot_ess:
             return {
                 **report,
                 "evaluation_status": "underresolved_coverage",
@@ -405,19 +467,14 @@ def evaluate_balanced(engine, rule, settings):
         "evaluation_status": evaluation_status,
         "production_rows": n_production,
         "action": action,
-        "ritz_roots_eh": ritz.energies.tolist(),
-        "ritz_se_eh": None if ritz.energy_errors is None else ritz.energy_errors.tolist(),
-        "ritz_rank": ritz.effective_rank,
-        "ritz_spin_squared": ritz.spin_squared.tolist(),
-        "ritz_spin_variances": ritz.spin_variances.tolist(),
-        "ritz_variances": ritz.variances.tolist(),
+        **ritz_report(ritz),
+        "ritz_variances": None if ritz.variances is None else ritz.variances.tolist(),
         "ritz_nes_direct_real_eh": None
         if ritz.nes_direct_eigenvalues is None
         else ritz.nes_direct_eigenvalues.real.tolist(),
         "ritz_nes_direct_imag_eh": None
         if ritz.nes_direct_eigenvalues is None
         else ritz.nes_direct_eigenvalues.imag.tolist(),
-        "ritz_sampling": ritz.sampling_diagnostics,
         "seconds": perf_counter() - started,
     }
 
@@ -453,7 +510,6 @@ def evaluate(engine, rule, settings):
         seed=settings["seed"] + 1_000_019,
         **common,
     )
-    assert ritz.spin_squared is not None and ritz.spin_variances is not None
     return {
         "matrix_roots_real_eh": matrix.eigenvalues.real.tolist(),
         "matrix_roots_imag_eh": matrix.eigenvalues.imag.tolist(),
@@ -464,12 +520,7 @@ def evaluate(engine, rule, settings):
         "matrix_block_means_real": matrix.block_matrices.real.tolist(),
         "matrix_block_means_imag": matrix.block_matrices.imag.tolist(),
         "matrix_block_acceptance": matrix.acceptance_rates,
-        "ritz_roots_eh": ritz.energies.tolist(),
-        "ritz_se_eh": None if ritz.energy_errors is None else ritz.energy_errors.tolist(),
-        "ritz_rank": ritz.effective_rank,
-        "ritz_spin_squared": ritz.spin_squared.tolist(),
-        "ritz_spin_variances": ritz.spin_variances.tolist(),
-        "ritz_sampling": ritz.sampling_diagnostics,
+        **ritz_report(ritz),
         "seconds": perf_counter() - start,
     }
 
@@ -494,6 +545,12 @@ def run(args, device, parallel, *, monitor_updates=False):
         raise ValueError("training stages must have positive, increasing end steps")
     if cfg["checkpoint_interval"] < 1:
         raise ValueError("checkpoint_interval must be positive")
+    for stage in stages:
+        if "final_learning_rate" in stage and not (
+            0 < stage["learning_rate"] < float("inf")
+            and 0 < stage["final_learning_rate"] < float("inf")
+        ):
+            raise ValueError("a geometric learning-rate schedule needs finite positive rates")
     fingerprint = hashlib.sha256(json.dumps((manifest, cfg), sort_keys=True).encode()).hexdigest()
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -501,6 +558,20 @@ def run(args, device, parallel, *, monitor_updates=False):
     if checkpoint.exists() and not args.resume:
         raise FileExistsError(f"checkpoint already exists at {checkpoint}; use --resume")
     engine, rule = build_run(cfg, manifest, integrals, device=device, parallel=parallel)
+    # Resolve each stage from the original run settings, including on resume.
+    # Keep the fingerprint tied to the unmodified input file.
+    defaults = {
+        "sweep_size": engine.state.sampling.sweep_size,
+        "n_rethermalize": engine.state.sampling.n_rethermalize,
+        "action_method": engine.state.action_method,
+    }
+    stages = [defaults | stage for stage in stages]
+    for stage in stages:
+        for key, minimum in (("sweep_size", 1), ("n_rethermalize", 0)):
+            if type(stage[key]) is not int or stage[key] < minimum:
+                raise ValueError(f"{key} must be an integer >= {minimum}")
+        if stage["action_method"] not in ("exact", "semistochastic", "direct"):
+            raise ValueError("action_method must be 'exact', 'semistochastic' or 'direct'")
     origin = cfg.get("initialize_from")
     if origin is not None and not args.resume:
         source = (config_path.parent / origin["path"]).resolve()
@@ -549,11 +620,17 @@ def run(args, device, parallel, *, monitor_updates=False):
         check_progress()
 
     def stage_at(it):
-        return next(s for s in stages if it < s["until"])
+        start = 0
+        for stage in stages:
+            if it < stage["until"]:
+                return start, stage
+            start = stage["until"]
+        raise ValueError("iteration exceeds the configured training stages")
 
     if args.resume:
         saved = load_checkpoint_metadata(checkpoint)
-        configure_stage(engine, stage_at(max(0, saved["iteration"] - 1)))
+        _, saved_stage = stage_at(max(0, saved["iteration"] - 1))
+        configure_stage(engine, saved_stage)
         load_checkpoint(engine, checkpoint, fingerprint=fingerprint)
     check_progress()
 
@@ -585,8 +662,8 @@ def run(args, device, parallel, *, monitor_updates=False):
         torch.cuda.reset_peak_memory_stats(device)
     while engine.iteration < stop:
         iteration = engine.iteration
-        stage = stage_at(iteration)
-        if iteration == 0 or any(iteration == s["until"] for s in stages[:-1]):
+        start, stage = stage_at(iteration)
+        if iteration == start:
             configure_stage(engine, stage)
             if stage.get("warmup_sweeps", 0):
                 warm_start = perf_counter()
@@ -600,6 +677,14 @@ def run(args, device, parallel, *, monitor_updates=False):
                     )
                 )
 
+        if "final_learning_rate" in stage:
+            fraction = (iteration + 1 - start) / (stage["until"] - start)
+            rate = (
+                stage["learning_rate"] ** (1 - fraction) * stage["final_learning_rate"] ** fraction
+            )
+            for group in engine.optimizer.param_groups:
+                group["lr"] = rate
+
         if iteration + 1 == args.profile_step:
             activities = [torch.profiler.ProfilerActivity.CPU]
             if device.type == "cuda":
@@ -612,6 +697,10 @@ def run(args, device, parallel, *, monitor_updates=False):
             record = engine.step(diagnostics=True)
             event = "step"
         payload: dict[str, object] = dict(event=event, **asdict(record))
+        payload["learning_rate"] = engine.optimizer.param_groups[0]["lr"]
+        payload["action_method"] = engine.state.action_method
+        payload["sweep_size"] = engine.state.sampling.sweep_size
+        payload["n_rethermalize"] = engine.state.sampling.n_rethermalize
         payload["raw_tuples_global"] = engine.state.n_samples
         payload["retained_physical_rows_global"] = engine.state.n_samples * manifest["n_states"]
         if isinstance(engine.optimizer, BoundedSGD):

@@ -105,6 +105,20 @@ def pack_ids(x, bits):
     )
 
 
+def lookup_packed(keys, table):
+    """Return the matching index or -1. A single-word table must be sorted and nonempty."""
+    if keys.shape[1] == 1:
+        slot = torch.searchsorted(table[:, 0].contiguous(), keys[:, 0].contiguous()).clamp_max_(
+            len(table) - 1
+        )
+        return torch.where(table[slot, 0] == keys[:, 0], slot, -1)
+    # Assign IDs to complete words. Equal hashes or shared low words cannot alias.
+    _, inverse = torch.unique(torch.cat((table, keys)), dim=0, return_inverse=True)
+    owners = inverse.new_full((len(inverse),), -1)
+    owners[inverse[: len(table)]] = torch.arange(len(table), device=keys.device)
+    return owners[inverse[len(table) :]]
+
+
 def unique_word_indices(keys):
     """Return representatives and inverse indices for a batch of packed words."""
     order = keys[-1].argsort(stable=True)

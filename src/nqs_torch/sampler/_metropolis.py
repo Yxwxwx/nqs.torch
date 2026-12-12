@@ -33,9 +33,10 @@ class SamplerState:
 class MetropolisSampler:
     """Sample with independent chains and one explicit device RNG per rank.
 
-    n_chains is rank-local. A sweep performs sweep_size proposals per chain;
-    n_discard sweeps apply on initialization. Each call refreshes the current
-    log wavefunction, so chains can persist through parameter updates.
+    A sweep performs sweep_size proposals per chain on this rank. Cold chains
+    discard n_discard sweeps. Subsequent calls first refresh log amplitudes
+    at the current parameters and discard n_rethermalize sweeps. Discarded
+    sweeps advance the clock but do not enter acceptance statistics.
 
     Powers below two sample from |ψ|**sampling_power and return Born importance
     weights. Use the same parallel group for this sampler and weight consumers.
@@ -51,6 +52,7 @@ class MetropolisSampler:
         n_chains=128,
         sweep_size=1,
         n_discard=16,
+        n_rethermalize=0,
         sampling_power=2.0,
         parallel=SampleParallel(),
     ):
@@ -63,10 +65,13 @@ class MetropolisSampler:
         self.n_chains, self.sweep_size, self.n_discard = map(
             index, (n_chains, sweep_size, n_discard)
         )
+        self.n_rethermalize = index(n_rethermalize)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError(
                 "positive chain and sweep sizes and nonnegative n_discard are required"
             )
+        if self.n_rethermalize < 0:
+            raise ValueError("n_rethermalize must be nonnegative")
         self._graph_cache = None
         self._fp64_graph_enabled = True
 
@@ -177,12 +182,15 @@ class MetropolisSampler:
             sweep = 0
         else:
             x = self.space.check(state.configurations)
-            if len(x) != self.n_chains or x.device != generator.device:
+            device = generator.device
+            if device.type != "cpu" and device.index is None:
+                device = torch.empty(0, device=device).device
+            if len(x) != self.n_chains or x.device != device:
                 raise ValueError("persistent chains do not match the sampler and generator")
             logs = None
             sweep = state.sweeps
         steps = (n_samples + self.n_chains - 1) // self.n_chains
-        discard = self.n_discard if sweep == 0 else 0
+        discard = self.n_discard if sweep == 0 else self.n_rethermalize
         fused = type(self) is MetropolisSampler and use_triton_metropolis(x)
         result = None
         if fused and self.sampling_power == 2:
@@ -190,7 +198,9 @@ class MetropolisSampler:
             if sweep and identity is not None and not identity[2]:
                 from nqs_torch._kernels.native.cuda.sampler_graph import replay_trajectory
 
-                result = replay_trajectory(identity[0], self, model, x, n_samples, steps, generator)
+                result = replay_trajectory(
+                    identity[0], self, model, x, n_samples, steps, discard, generator
+                )
             elif identity is None and self._fp64_graph_enabled and use_fp64_sampler_graph(x.device):
                 from nqs_torch._kernels.native.cuda.sampler_graph import (
                     SamplerGraphCache,

@@ -39,7 +39,9 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
     eager = MCState(deepcopy(model), sampler, n_samples=192, precision="mixed", seed=61)
     execution = captured._precision_execution
     held = None
-    for step in range(5):
+    for step in range(7):
+        if step == 5:
+            sampler.n_rethermalize = 2
         if step:
             with torch.no_grad():
                 layer = model.layers[0]
@@ -64,13 +66,16 @@ def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
             atol=0,
         )
         assert actual_chains.accepted == eager_chains.accepted
+        assert (
+            actual_chains.sweeps == eager_chains.sweeps == 1 + 3 * (step + 1) + 2 * max(0, step - 4)
+        )
         assert torch.equal(captured.sampler_rng.get_state(), eager.sampler_rng.get_state())
         if step:
             assert execution is not None
             assert execution.sampler_graph is not None
-        if step in (2, 4):
+        if step in (2, 4, 6):
             assert execution.sampler_graph is old_graph
-        if step == 3:
+        if step in (3, 5):
             assert execution.sampler_graph is not old_graph
         if step == 1:
             held = (got, got.configurations.clone(), got.log_psi.clone())

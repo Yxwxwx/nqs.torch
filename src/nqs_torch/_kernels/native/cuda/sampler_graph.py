@@ -392,9 +392,9 @@ def replay_fp64_trajectory(
     return flat_states, flat_logs, static_x.clone(), count_out, invalid_out, counters_out
 
 
-def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator):
+def replay_trajectory(execution, sampler, model, x, n_samples, steps, discard, generator):
     """Replay with live masters and the caller's generator, or use the eager path."""
-    proposals = steps * sampler.sweep_size
+    proposals = (steps + discard) * sampler.sweep_size
     # The tested runtime tracks explicit CUDA generators during capture automatically.
     if (
         not use_trajectory_graph(x.device)
@@ -415,6 +415,7 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
         generator,
         current,
         n_samples,
+        discard,
         sampler.sweep_size,
         tuple(x.shape),
         id(space),
@@ -430,7 +431,9 @@ def replay_trajectory(execution, sampler, model, x, n_samples, steps, generator)
         static.copy_(x)
 
         def draw():
-            return sampler._trajectory(model, static, None, n_samples, steps, 0, generator, True)
+            return sampler._trajectory(
+                model, static, None, n_samples, steps, discard, generator, True
+            )
 
         graph, output = _capture(draw, x.device, generator, execution.capture_operands)
         cached = execution.sampler_graph = (key, static, graph, output)

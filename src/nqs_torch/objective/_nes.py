@@ -108,6 +108,8 @@ class NES:
       with exact cofactor/row-replacement determinant action and polynomial derivatives.
     - ``energy_reduction='sum'`` (default) minimizes Tr(S^{-1} H); ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).
+    - ``coalesce_tuples=True`` evaluates repeated unweighted Born tuples once with their count.
+      Semistochastic action then shares the stochastic draw across occurrences of a tuple.
     """
 
     def __init__(
@@ -115,11 +117,13 @@ class NES:
         *,
         energy_reduction: Literal["sum", "mean"] = "sum",
         rank_tol: float = 1e-12,
+        coalesce_tuples: bool = False,
     ):
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
         self.energy_reduction = energy_reduction
         self.rank_tol = float(rank_tol)
+        self.coalesce_tuples = coalesce_tuples
 
     def _reduction_factor(self, k: int) -> float:
         return 1.0 if self.energy_reduction == "sum" else 1.0 / float(k)
@@ -409,7 +413,13 @@ class NES:
         layout = RealParameterLayout(family)
         scale_factor = self._reduction_factor(k)
 
-        batch = state.draw_tuple_batch()
+        raw_batch = state.draw_tuple_batch()
+        sampling_mode = getattr(state.sampling, "mode", "guided")
+        batch = raw_batch
+        if self.coalesce_tuples and sampling_mode == "born":
+            batch = before_collective(
+                lambda: raw_batch.coalesce() if raw_batch.weights is None else raw_batch
+            )
         weights = batch.normalized_weights(parallel)
 
         def prepare_batch():
@@ -426,8 +436,6 @@ class NES:
         device = x_tuples.device
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
-        sampling_mode = getattr(state.sampling, "mode", "guided")
-
         with torch.no_grad():
             col_scales = _global_col_peaks(family, flat_x, chunk_size, parallel)
             col_scale_sum = col_scales.sum()
@@ -499,7 +507,7 @@ class NES:
                 tuple_scales,
                 col_offsets,
                 weights,
-                batch,
+                raw_batch,
                 layout,
                 parallel,
                 chunk_size,
@@ -787,7 +795,8 @@ class NES:
             "mode": "born",
             "energy_reduction": self.energy_reduction,
             "n_states": k,
-            "n_tuples_local": b,
+            "n_tuples_local": batch.n_tuples,
+            "n_evaluated_tuples_local": b,
             "energy_sum_real": float(energy_real.item()),
             "energy_sum_imag": float(energy_imag.item()),
             "nes_direct_eigenvalues_real": nes_direct_eigs.real.tolist(),

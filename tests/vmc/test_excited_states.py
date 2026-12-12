@@ -89,6 +89,119 @@ def _make_hubbard_3orb():
     return driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
 
 
+def test_born_random_replica_updates_walkers_independently():
+    space = Space([[Q(groups=())] * 4])
+    family = StateCollection(
+        [_TableState(space, [1.0, 1.0, 1.0, 1.0]), _TableState(space, [1.0, 2.0, 1.0, 2.0])]
+    )
+    walkers = torch.tensor([0, 1]).reshape(1, 2, 1).expand(32, -1, -1).clone()
+    sampler = NESMetropolis(
+        mode="born",
+        rule=lambda space, x, generator: (x ^ 2, None),
+        guide_jump_prob=0,
+        n_chains=len(walkers),
+        n_discard=0,
+        replica_order="random",
+    )
+
+    def draw():
+        return sampler.sample_tuples(
+            space,
+            family,
+            n_tuples=len(walkers),
+            generator=torch.Generator().manual_seed(517),
+            state=TupleSamplerState(configurations=walkers.clone()),
+        )[0]
+
+    batch = draw()
+    assert sampler.diagnostics["row_proposals_local"] == 2 * len(walkers)
+    assert sampler.diagnostics["row_changes_local"] == 2 * len(walkers)
+    assert sampler.diagnostics["chains_moved_local"] == len(walkers)
+    assert sampler.diagnostics["acceptance_rate"] == 1.0
+    assert torch.equal(batch.configurations, draw().configurations)
+    changed = (batch.configurations != walkers).sum(dim=(1, 2))
+    assert (changed == 0).any() and (changed == 2).any()
+    phi = family.amplitude(batch.configurations.flatten(0, 1)).reshape(-1, 2, 2)
+    torch.testing.assert_close(batch.log_measure, 2 * torch.linalg.slogdet(phi).logabsdet)
+
+    def identity(space, x, *, generator):
+        return x, None
+
+    sampler.rule = identity
+    sampler.n_rethermalize = 2
+    assert torch.equal(draw().configurations, walkers)
+    assert sampler.diagnostics["row_proposals_local"] == 6 * len(walkers)
+    assert sampler.diagnostics["acceptance_rate"] == 1.0
+    assert (
+        sampler.diagnostics["row_changes_local"] == sampler.diagnostics["chains_moved_local"] == 0
+    )
+
+
+def test_born_coalesces_action_without_changing_exact_update(tmp_path):
+    H = _make_hubbard_3orb()
+    points = H.space.index.unrank(torch.arange(4))
+    family = StateCollection(
+        [
+            _TableState(H.space, torch.arange(1.0, 10.0), torch.arange(9.0) / 20),
+            _TableState(H.space, torch.arange(1.0, 10.0).flip(0)),
+        ]
+    )
+    rows = points[torch.tensor([[0, 1], [2, 3], [0, 1], [0, 2], [2, 3]])]
+    batch = TupleBatch(rows, torch.zeros(5, dtype=torch.float64))
+    permuted = rows.clone()
+    permuted[2] = rows[2].flip(0)
+    masked = TupleBatch(
+        permuted,
+        batch.log_measure,
+        weights=torch.tensor([1, 0, 1, 1, 1]),
+        counts=torch.tensor([3, 1, 2, 1, 0]),
+    )
+    assert masked.local_support_counts() == {
+        "n_distinct_physical_rows_local": 3,
+        "n_distinct_unordered_tuples_local": 2,
+    }
+    assert not any(TupleBatch(rows[:0], batch.log_measure[:0]).local_support_counts().values())
+    state = MultiState(H.space, model=family, sampling=NESMetropolis(mode="born"), n_samples=5)
+    state.set_fixed_batch(batch)
+
+    def evaluate(coalesce):
+        ev = NES(coalesce_tuples=coalesce).evaluate(H, state, need_tangent=True)
+        direction = solve_natural_gradient(
+            MinSR(diag_shift=0.01), force=ev.force, tangent=ev.tangent, target=ev.target
+        ).direction
+        return ev, direction
+
+    raw, direction = evaluate(False)
+    compact, compact_direction = evaluate(True)
+    assert compact.measure is batch
+    assert compact.diagnostics["n_evaluated_tuples_local"] == 3
+    torch.testing.assert_close(compact.loss, raw.loss, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(compact.force, raw.force, atol=1e-12, rtol=1e-12)
+    torch.testing.assert_close(compact_direction, direction, atol=1e-11, rtol=1e-10)
+
+    state.sampling = NESMetropolis(mode="born", replica_order="random")
+    engine = ExcitedVMC(
+        H,
+        state=state,
+        objective=NES(coalesce_tuples=True),
+        optimizer=torch.optim.SGD(family.parameters(), lr=0.005),
+    )
+    info = engine.step(diagnostics=True).diagnostics
+    assert info["n_distinct_physical_rows_local"] == 4
+    assert info["n_distinct_unordered_tuples_local"] == 3
+    assert "n_distinct_physical_rows_local" not in engine.step(diagnostics=False).diagnostics
+    checkpoint = tmp_path / "born.chk"
+    save_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
+    load_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
+    engine.objective.coalesce_tuples = False
+    with pytest.raises(ValueError, match="fingerprint or world size does not match"):
+        load_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
+    engine.objective.coalesce_tuples = True
+    state.sampling = NESMetropolis(mode="born")
+    with pytest.raises(ValueError, match="fingerprint or world size does not match"):
+        load_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
+
+
 def test_fixed_physical_mixture_ritz_counts():
     H = _make_hubbard_3orb()
     space = H.space
@@ -139,6 +252,21 @@ def test_fixed_physical_mixture_ritz_counts():
     torch.testing.assert_close(packed.hamiltonian, raw.hamiltonian)
     for key in ("ritz_importance_ess", "ritz_max_importance_weight", "state_importance_ess"):
         np.testing.assert_allclose(packed.sampling_diagnostics[key], raw.sampling_diagnostics[key])
+    assert packed.sampling_diagnostics["n_distinct_physical_rows_local"] == len(x)
+    assert raw.sampling_diagnostics["n_distinct_physical_rows_local"] == len(x)
+    # A chain observed once cannot establish a lack of movement. Ignore zero mass.
+    rows = x[[0, 0, 1, 2, 3, 4]]
+    sparse = MeasureBatch(
+        rows,
+        log_measure(rows),
+        weights=torch.tensor([1.0, 1.0, 1.0, 1.0, 1.0, 0.0]),
+        chain_ids=torch.tensor([5, 5, 6, 6, 7, 5]),
+    )
+    info = estimate_subspace(H, states=family, sampling=sparse).sampling_diagnostics
+    assert info["n_distinct_physical_rows_local"] == 4
+    assert info["n_chains_with_multiple_draws_local"] == 2
+    assert info["n_static_chains_local"] == 1
+
     timed = replace(expanded, time_ids=torch.zeros(len(ordered), dtype=torch.int64))
     ordered_twice = MeasureBatch(
         torch.cat((ordered, ordered)),
@@ -2380,6 +2508,27 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             with pytest.raises(ValueError, match="finite nonnegative weights"):
                 malformed.normalized_weights(parallel)
 
+        born_batch = TupleBatch(
+            local_tb.configurations.repeat_interleave(2, dim=0),
+            local_tb.log_measure.repeat_interleave(2),
+            weights=torch.ones(2 * local_tb.n_tuples, dtype=torch.float64) if rank == 1 else None,
+        )
+        born_state = MultiState(
+            space,
+            model=fam,
+            sampling=NESMetropolis(mode="born"),
+            parallel=parallel,
+            n_samples=12,
+        )
+        born_state.set_fixed_batch(born_batch)
+        raw_born = NES().evaluate(H, born_state)
+        compact_born = NES(coalesce_tuples=True).evaluate(H, born_state)
+        assert compact_born.diagnostics["n_evaluated_tuples_local"] == (
+            born_batch.n_tuples if rank == 1 else local_tb.n_tuples
+        )
+        torch.testing.assert_close(compact_born.loss, raw_born.loss, atol=1e-12, rtol=1e-12)
+        torch.testing.assert_close(compact_born.force, raw_born.force, atol=1e-11, rtol=1e-11)
+
         st_dist = MultiState(
             space,
             model=fam,
@@ -4082,6 +4231,7 @@ def test_ritz_transitions_and_degeneracy():
         est_2drop.energies, torch.tensor([-1.0, 1.0], dtype=torch.float64), atol=1e-12, rtol=1e-12
     )
     assert est_2drop.energy_errors is None and est_2drop.gap_errors is None
+    assert est_2drop.jackknife_energies is None and est_2drop.energy_sum_error is None
     assert est_2drop.sampling_diagnostics["statistical_status"] == "rank_unstable"
     assert est_2drop.sampling_diagnostics["min_replica_rank"] == 1
     assert est_2drop.sampling_diagnostics["state_importance_ess"] == [2.0, 2.0]
@@ -4131,6 +4281,26 @@ def test_ritz_transitions_and_degeneracy():
     )
     assert est_val.gap_errors is not None and len(est_val.gap_errors) == len(est_val.energies) - 1
 
+    # Independent leave-one-chain-out solves retain the covariance between roots.
+    assert mb_valid.chain_ids is not None and est_val.jackknife_energies is not None
+    omitted = []
+    for chain in range(4):
+        keep = mb_valid.chain_ids != chain
+        subset = MeasureBatch(mb_valid.configurations[keep], mb_valid.log_measure[keep])
+        omitted.append(
+            estimate_subspace(H, states=fam1, sampling=subset, n_jackknife_blocks=1).energies
+        )
+    replicas = torch.stack(omitted)
+    torch.testing.assert_close(est_val.jackknife_energies, replicas)
+    trace_se = replicas.sum(dim=1).std(unbiased=False) * math.sqrt(3)
+    assert est_val.energy_sum_error is not None
+    torch.testing.assert_close(est_val.energy_sum_error, trace_se)
+    torch.testing.assert_close(
+        est_val.energy_errors, replicas.std(dim=0, unbiased=False) * math.sqrt(3)
+    )
+    gaps = replicas[:, 1:] - replicas[:, :1]
+    torch.testing.assert_close(est_val.gap_errors, gaps.std(dim=0, unbiased=False) * math.sqrt(3))
+
     # Subcase U8.6 (C1.2): Shift-invariant degeneracy clustering under energy-zero shifts (e.g. ecore)
     from nqs_torch.estimator._cross_state import _find_degenerate_clusters
 
@@ -4157,6 +4327,7 @@ def test_ritz_transitions_and_degeneracy():
     ecore_shift = -128.997
     H_shifted = drv_ec.get_qc_hamiltonian(h1e=h1_ec, g2e=g2_ec, ecore=ecore_shift)
     est_base = estimate_subspace(H, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
+    assert est_base.jackknife_energies is None and est_base.energy_sum_error is None
     est_sh = estimate_subspace(H_shifted, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
     torch.testing.assert_close(
         est_sh.energies - ecore_shift, est_base.energies, atol=1e-11, rtol=1e-11

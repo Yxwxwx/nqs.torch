@@ -66,6 +66,13 @@ def test_bounded_sgd_preserves_direction_and_restores_cap(device):
     assert torch.equal(q, before) and too_small_rate.last_displacement is None
 
 
+def test_minsr_reports_diagonal_resolution_on_factorization_failure():
+    design = torch.full((2, 1), 2.0**25, dtype=torch.float64)
+    qgt = QGT.from_design(design, complex_rows=False)
+    with pytest.raises(RuntimeError, match=r"pivot 2 .*spacing 2\.500e-01"):
+        MinSR(diag_shift=0.001).solve_target(qgt, design.new_tensor([1, -1]), euclidean=True)
+
+
 def test_dense_solvers_against_complex_numpy_covariance():
     from nqs_torch.optimizer.solver import relative_residual
 
@@ -360,6 +367,21 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     torch.testing.assert_close(after.for_derivatives.weights, before.for_derivatives.weights)
     torch.testing.assert_close(
         after.for_derivatives.centered_values, before.for_derivatives.centered_values
+    )
+
+    # A small derivative batch must not split the next stochastic observation
+    # into extra calls. Each call here deliberately consumes a separate RNG draw.
+    def random_action(hamiltonian, model, x, *, generator):
+        return torch.rand((), dtype=torch.float64, generator=generator).expand(len(x))
+
+    repeated = SampleBatch(torch.tensor([[0], [1]]), counts=torch.tensor([40, 40]))
+    fresh = build(MemoryPolicy(4 << 20))
+    fresh.state.estimator_rng.set_state(managed.state.estimator_rng.get_state())
+    expected = fresh.state.estimate(H, estimator=random_action, samples=repeated)
+    actual = managed.state.estimate(H, estimator=random_action, samples=repeated)
+    torch.testing.assert_close(actual.values, expected.values, atol=0, rtol=0)
+    assert torch.equal(
+        fresh.state.estimator_rng.get_state(), managed.state.estimator_rng.get_state()
     )
 
 

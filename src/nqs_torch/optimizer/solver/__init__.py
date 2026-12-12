@@ -37,7 +37,12 @@ def positive_definite(matrix, rhs):
     """Solve a regularized FP64 real system using PyTorch Cholesky."""
     factor, info = torch.linalg.cholesky_ex(matrix)
     if info != 0:
-        raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()}")
+        peak = matrix.diagonal().detach().abs().amax().cpu()
+        detail = "nonfinite Gram diagonal"
+        if peak.isfinite():
+            spacing = torch.nextafter(peak, torch.full_like(peak, torch.inf)) - peak
+            detail = f"largest diagonal magnitude {peak.item():.3e}, spacing {spacing.item():.3e}"
+        raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()} ({detail})")
     return torch.cholesky_solve(rhs[:, None], factor)[:, 0]
 
 

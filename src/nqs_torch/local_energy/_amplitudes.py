@@ -2,7 +2,7 @@
 
 import torch
 
-from ..hilbert._configuration import pack_ids
+from ..hilbert._configuration import lookup_packed, pack_ids
 
 
 class AmplitudeCache:
@@ -32,26 +32,13 @@ class AmplitudeCache:
             return keys[order], logs[order]
         return keys, logs
 
-    @staticmethod
-    def _lookup(keys, table):
-        if keys.shape[1] == 1:
-            slot = torch.searchsorted(table[:, 0].contiguous(), keys[:, 0].contiguous()).clamp_max_(
-                len(table) - 1
-            )
-            return torch.where(table[slot, 0] == keys[:, 0], slot, -1)
-        # Assign IDs to complete words. Equal hashes or shared low words cannot alias.
-        _, inverse = torch.unique(torch.cat((table, keys)), dim=0, return_inverse=True)
-        owners = inverse.new_full((len(inverse),), -1)
-        owners[inverse[: len(table)]] = torch.arange(len(table), device=keys.device)
-        return owners[inverse[len(table) :]]
-
     def evaluate(self, keys, inputs, run):
         missing = torch.arange(len(keys), device=keys.device)
         output = None
         for table, logs in ((self.seed_keys, self.seed_logs), (self.keys, self.logs)):
             if table is None or logs is None or not len(table) or not len(missing):
                 continue
-            index = self._lookup(keys[missing], table)
+            index = lookup_packed(keys[missing], table)
             active = index >= 0
             if output is None:
                 output = logs.new_empty(len(keys))

@@ -15,6 +15,7 @@ from nqs_torch import HamiltonianDriver
 from nqs_torch.checkpoint import _identity, load_checkpoint, load_model_state, save_checkpoint
 from nqs_torch.driver import VMC
 from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.hamiltonian import Connections
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.local_energy import _api
 from nqs_torch.models import NNBF
@@ -24,6 +25,8 @@ from nqs_torch.sampler.rules import (
     ConstrainedRule,
     DoubleExcitationRule,
     FermionHopRule,
+    HamiltonianRule,
+    IndependentRule,
     LocalRule,
     UniformExcitationRule,
 )
@@ -31,6 +34,62 @@ from nqs_torch.stats import energy_statistics
 from nqs_torch.vqs import MCState
 
 from .test_core import single_site
+
+
+def test_hamiltonian_proposal_probabilities_and_reverse_edges():
+    # Unequal row masses, complex phases, a one-way edge and an isolated state.
+    matrix = torch.tensor(
+        [[0, 3j, 1, 0], [-2j, 0, 2, 0], [0, 4, 0, 0], [0, 0, 0, 0]],
+        dtype=torch.complex128,
+    )
+
+    class Operator:
+        def connections(self, x):
+            values = matrix[x[:, 0]]
+            owner, target = values.nonzero(as_tuple=True)
+            offsets = torch.nn.functional.pad((values != 0).sum(1).cumsum(0), (1, 0))
+            return Connections(
+                values.diagonal().new_zeros(len(x)), offsets, target[:, None], values[owner, target]
+            )
+
+    def check(rule, space, states, proposal):
+        rng = torch.Generator(device=states.device).manual_seed(1739)
+        inputs = states.repeat_interleave(3072, dim=0)
+        moves, correction = rule(space, inputs, generator=rng)
+        bins = (moves[:, None] == states).all(-1)
+        assert bins.any(1).all()
+        target = bins.long().argmax(1)
+        source = torch.arange(len(states), device=states.device).repeat_interleave(3072)
+        expected = proposal[target, source].log() - proposal[source, target].log()
+        torch.testing.assert_close(correction, expected, atol=1e-12, rtol=1e-12)
+        observed = bins.view(len(states), 3072, -1).double().mean(1)
+        torch.testing.assert_close(observed, proposal, atol=0.035, rtol=0)
+        empty, ratios = rule(space, inputs[:0], generator=rng)
+        assert empty.shape == inputs[:0].shape and ratios.shape == (0,)
+
+    proposal = matrix.abs()
+    proposal[-1, -1] = 1
+    check(
+        HamiltonianRule(Operator()),
+        None,
+        torch.arange(4)[:, None],
+        proposal / proposal.sum(1, keepdim=True),
+    )
+
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(4, target=driver.Q(1, 1))
+    h1 = torch.tensor([[0, 2, 0, 0], [2, 0, 3, 0], [0, 3, 0, 0], [0, 0, 0, 0]], dtype=torch.float64)
+    h = driver.get_qc_hamiltonian(h1e=h1, g2e=torch.zeros((4,) * 4, dtype=h1.dtype))
+    proposal = h1.clone()
+    proposal[-1, -1] = 1
+    for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+        check(
+            HamiltonianRule(h),
+            h.space,
+            torch.eye(4, device=device, dtype=torch.int64),
+            (proposal / proposal.sum(1, keepdim=True)).to(device),
+        )
 
 
 @pytest.mark.parametrize("sites,restricted,cap", [(24, True, 1024), (32, False, 512)])
@@ -103,6 +162,53 @@ def test_energy_statistics_preserves_lag_pairs_with_sparse_time_ids():
     assert observed.effective_samples == pytest.approx(expected.effective_samples)
 
 
+def test_independent_rule_uses_total_mass_on_and_off_the_table():
+    zero, one = Q(0, groups=("U1",)), Q(1, groups=("U1",))
+    for prefix in (0, 64):
+        # All rows of the longer encoding share their low word.
+        space = Space([[zero]] * prefix + [[zero, one]] * 3, sector={0: 1})
+        for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+            states = torch.nn.functional.pad(
+                torch.eye(3, dtype=torch.int64, device=device), (prefix, 0)
+            )
+            table = states[[2, 0]]
+            weights = torch.tensor([1.0, 2.0], dtype=torch.float64, device=device)
+            rule = IndependentRule(space, table, weights, table_probability=0.75)
+            tiny = IndependentRule(space, table, [1e-100, 2e-100], table_probability=0.75)
+            table.zero_()
+            weights.zero_()
+            # The viable-prefix law for a single particle is (1/2, 1/4, 1/4).
+            prob = torch.tensor([0.625, 0.0625, 0.3125], dtype=torch.float64, device=device)
+            x = states.repeat_interleave(4096, 0)
+            rng = torch.Generator(device=device).manual_seed(936413)
+            y, correction = rule(space, x, generator=rng)
+            replay = tiny(space, x, generator=torch.Generator(device=device).manual_seed(936413))
+            torch.testing.assert_close((y, correction), replay, atol=1e-13, rtol=0)
+            assert space.contains(y).all()
+            src = x[:, -3:].argmax(1)
+            dst = y[:, -3:].argmax(1)
+            torch.testing.assert_close(
+                correction, prob[src].log() - prob[dst].log(), atol=1e-13, rtol=0
+            )
+            torch.testing.assert_close(
+                y[:, -3:].reshape(3, 4096, 3).double().mean(1),
+                prob.expand(3, 3),
+                atol=0.035,
+                rtol=0,
+            )
+            empty, ratio = rule(space, x[:0], generator=rng)
+            assert empty.shape == x[:0].shape and ratio.shape == (0,)
+            with pytest.raises(ValueError, match="distinct"):
+                IndependentRule(space, states[[0, 0]], [1, 2])
+            with pytest.raises(ValueError, match="sector"):
+                IndependentRule(space, table, [1, 2])
+            for bad in ([0, 0], [-1, 1], [1, float("inf")], [1, float("nan")]):
+                with pytest.raises(ValueError, match="weights"):
+                    IndependentRule(space, states[:2], bad)
+            with pytest.raises(ValueError, match="table_probability"):
+                IndependentRule(space, states[:2], [1, 1], table_probability=1)
+
+
 def test_hastings_corrects_independence_rule():
     space = Space([[Q(), Q()]])
     q = torch.tensor([0.2, 0.8], dtype=torch.float64)
@@ -127,6 +233,52 @@ def test_hastings_corrects_independence_rule():
     p01 = q[1] * min(1, (target[1] * q[0] / (target[0] * q[1])).item())
     p10 = q[0] * min(1, (target[0] * q[1] / (target[1] * q[0])).item())
     torch.testing.assert_close(target[0] * p01, target[1] * p10)
+
+
+def test_persistent_rethermalization_matches_explicit_discard():
+    space = Space([[Q(), Q()]] * 3)
+
+    def make_sampler(warmup):
+        return MetropolisSampler(
+            space, rule=LocalRule(), n_chains=17, sweep_size=2, n_discard=3, n_rethermalize=warmup
+        )
+
+    with pytest.raises(ValueError, match="n_rethermalize"):
+        make_sampler(-1)
+
+    for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+        sampler = make_sampler(2)
+        plain = make_sampler(0)
+        rng = torch.Generator(device=device).manual_seed(243)
+        other = torch.Generator(device=device).manual_seed(243)
+        theta = torch.tensor(0.4, dtype=torch.float64, device=device)
+
+        def model(x):
+            return theta * x.sum(1)
+
+        def draw(source, gen, size, previous):
+            batch, state = source.sample(model, n_samples=size, generator=gen, state=previous)
+            assert state is not None
+            return batch, state
+
+        cold, state = draw(sampler, rng, 17, None)
+        reference, previous = draw(plain, other, 17, None)
+        assert state.sweeps == previous.sweeps == 4
+        assert torch.equal(cold.configurations, reference.configurations)
+        theta.neg_()
+        _, previous = draw(plain, other, 34, previous)
+        expected, final = draw(plain, other, 23, previous)
+        batch, persistent = draw(sampler, rng, 23, state)
+        assert torch.equal(rng.get_state(), other.get_state())
+        assert torch.equal(batch.configurations, expected.configurations)
+        assert batch.log_psi is not None and expected.log_psi is not None
+        assert batch.time_ids is not None and expected.time_ids is not None
+        assert torch.equal(batch.log_psi, expected.log_psi)
+        assert torch.equal(batch.time_ids, expected.time_ids)
+        assert torch.equal(persistent.configurations, final.configurations)
+        assert persistent.sweeps == final.sweeps == 8
+        assert persistent.attempts == final.attempts == 68
+        assert persistent.accepted == final.accepted
 
 
 def test_tempered_sampling_recovers_born_weights_without_overflow():
@@ -222,7 +374,7 @@ def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
             assert torch.equal(a.get_state(), b.get_state())
 
 
-def test_uniform_excitation_counts_every_small_sz_and_sgf_move_once():
+def test_uniform_excitation_counts_every_small_sz_and_sgf_move_once(monkeypatch):
     groups = ("U1Fermi", "U1")
     basis = [Q(*v, groups=groups) for v in ((0, 0), (1, 1), (1, -1), (2, 0))]
     sz = Space([basis] * 3, sector={0: 2, 1: 0})
@@ -244,6 +396,30 @@ def test_uniform_excitation_counts_every_small_sz_and_sgf_move_once():
             atol=0.016,
             rtol=0,
         )
+
+    # Visit each proposal index once, including the null move and unequal spin channels.
+    singles = UniformExcitationRule(include_doubles=False)
+    open_shell = Space([basis] * 4, sector={0: 3, 1: 1})
+    for space, width in ((open_shell, 2), (sgf, 1)):
+        states = space.index.unrank(torch.arange(space.index.dimension))
+        bits = (states[..., None] >> torch.arange(width)) & 1
+        distance = (bits[:, None] != bits[None]).sum(dim=(-1, -2))
+        expected = distance <= 2
+        size = int(expected[0].sum())
+        starts = states.repeat_interleave(size, dim=0)
+
+        def every_index(high, shape, *, device, generator):
+            assert high == size and shape == (len(starts),)
+            return torch.arange(len(starts), device=device) % high
+
+        with monkeypatch.context() as scope:
+            scope.setattr(torch, "randint", every_index)
+            proposed, correction = singles(space, starts, generator=generator)
+        assert correction is None and space.contains(proposed).all()
+        neighbors = space.index.rank(proposed).view(len(states), size)
+        observed = torch.zeros_like(expected, dtype=torch.int64)
+        observed.scatter_add_(1, neighbors, torch.ones_like(neighbors))
+        torch.testing.assert_close(observed, expected.long())
 
 
 def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):

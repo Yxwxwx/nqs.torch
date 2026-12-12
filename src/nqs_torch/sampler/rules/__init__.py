@@ -9,12 +9,17 @@ import torch
 
 from nqs_torch._dispatch import use_triton_fermion_moves
 
+from ._hamiltonian import HamiltonianRule
+from ._independent import IndependentRule
+
 __all__ = [
     "CompositeRule",
     "ConstrainedRule",
     "DoubleExcitationRule",
     "ExchangeRule",
     "FermionHopRule",
+    "HamiltonianRule",
+    "IndependentRule",
     "LocalRule",
     "MetropolisRule",
     "UniformExcitationRule",
@@ -140,17 +145,20 @@ class DoubleExcitationRule:
 
 
 class UniformExcitationRule:
-    """Draw uniformly from singles, doubles and one null move.
+    """Draw uniformly from singles, optional doubles and one null move.
 
     Fixed channel populations give the same count for the forward and reverse
-    neighborhoods. The sampler still rejects any violation of additional charges.
+    neighborhoods. With ``include_doubles=False``, every occupied-to-empty
+    pair has the same probability, even for unequal spin populations.
+    The sampler still rejects any violation of additional charges.
     """
 
-    def __init__(self):
+    def __init__(self, *, include_doubles: bool = True):
+        self.include_doubles = include_doubles
         self._layouts = {}
 
     def _layout(self, device, width, populations):
-        key = (device, width, populations)
+        key = (device, width, populations, self.include_doubles)
         if key in self._layouts:
             return self._layouts[key]
         groups = range(len(populations))
@@ -170,11 +178,12 @@ class UniformExcitationRule:
         append([(sentinel, sentinel)], [(sentinel, sentinel)])
         for s in groups:
             append([(i, sentinel) for i in filled[s]], [(i, sentinel) for i in empty[s]])
-        for s, t in combinations_with_replacement(groups, 2):
-            if s == t:
-                append(list(combinations(filled[s], 2)), list(combinations(empty[s], 2)))
-            else:
-                append(list(product(filled[s], filled[t])), list(product(empty[s], empty[t])))
+        if self.include_doubles:
+            for s, t in combinations_with_replacement(groups, 2):
+                if s == t:
+                    append(list(combinations(filled[s], 2)), list(combinations(empty[s], 2)))
+                else:
+                    append(list(product(filled[s], filled[t])), list(product(empty[s], empty[t])))
         tables = (torch.tensor(a, device=device) for a in (limits, offsets, donors, acceptors))
         self._layouts[key] = (limits[-1], *tables)
         return self._layouts[key]

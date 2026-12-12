@@ -297,11 +297,17 @@ class ExcitedVMC:
                         need_tangent=need_tangent,
                     )
 
-                    def _check_trainable():
-                        if evaluation.layout.n_parameters == 0:
+                    def _check_evaluation(result):
+                        if result.layout.n_parameters == 0:
                             raise ValueError("ExcitedVMC needs at least one trainable parameter")
+                        info = dict(result.diagnostics)
+                        if diagnostics:
+                            counts = getattr(result.measure, "local_support_counts", None)
+                            if counts is not None:
+                                info.update(counts())
+                        return info
 
-                    before_collective(_check_trainable)
+                    step_diagnostics = before_collective(_check_evaluation, evaluation)
 
                     if self.preconditioner is not None:
                         phase = "natural_gradient"
@@ -323,10 +329,8 @@ class ExcitedVMC:
 
                     phase = "pre_update_validate"
 
-                    def _validate_pre_update():
-                        ok = (
-                            torch.isfinite(evaluation.loss) & torch.isfinite(evaluation.force).all()
-                        )
+                    def _validate_pre_update(result):
+                        ok = torch.isfinite(result.loss) & torch.isfinite(result.force).all()
                         if solver_res is not None:
                             ok = ok & torch.isfinite(solver_res.direction).all()
                         if not bool(ok):
@@ -334,7 +338,7 @@ class ExcitedVMC:
                                 "ExcitedVMC encountered nonfinite loss, force, or update direction"
                             )
 
-                    before_collective(_validate_pre_update)
+                    before_collective(_validate_pre_update, evaluation)
 
                     phase = "update_and_validate"
                     params = evaluation.layout.parameters
@@ -376,6 +380,8 @@ class ExcitedVMC:
                     torch.rand(attempt + 1, device=device, generator=self.state.sampler_rng)
                     torch.rand(attempt + 1, device=device, generator=self.state.estimator_rng)
                     timings.clear()
+            else:
+                raise RuntimeError("ExcitedVMC exhausted its update attempts without a result")
 
         # Phase 4: Commit only after ALL ranks passed update + post-update validation
         assert evaluation is not None
@@ -436,7 +442,7 @@ class ExcitedVMC:
             ),
             acceptance_rate=acceptance_rate,
             sampling=sampling_diag,
-            diagnostics=dict(evaluation.diagnostics),
+            diagnostics=step_diagnostics,
             peak_cpu_bytes=peak_cpu,
             peak_gpu_bytes=peak_gpu,
             peak_gpu_reserved_bytes=reserved,

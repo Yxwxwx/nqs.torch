@@ -96,9 +96,56 @@ Final energies, gaps, overlaps, residuals, spin diagnostics, and transition matr
 
 `NESMetropolis(n_rethermalize=2)` discards two sweeps on a persistent chain after evaluating the current model. Each sweep attempts `K * sweep_size` single-row moves per chain. Cold chains use `n_discard`, and the default `n_rethermalize=0` preserves the existing sampling sequence. `ExcitedVMC` includes the discarded and retained sweeps in the same step transaction. Restart with the same sampler settings, or import model weights and start fresh chains when the protocol changes.
 
+`UniformExcitationRule(include_doubles=False)` draws uniformly over every single excitation and one null move. The SA-NNBF example calls this proposal `"uniform_single"`. The `"single"` rule chooses a spin channel first, so channels with different numbers of available moves give different per-move probabilities. The default `UniformExcitationRule()` also includes doubles. Include the proposal in your checkpoint fingerprint.
+
+`NESMetropolis(replica_order="random")` randomly selects one row per walker at each attempt. The default `"cyclic"` visits rows in order. `NES(coalesce_tuples=True)` evaluates identical unweighted Born tuples once using their occurrence counts and retains the original chain observations. For semistochastic action, repeated occurrences share one estimate. Both settings are recorded in checkpoints.
+
+Check `engine.step(diagnostics=True).diagnostics` for `n_distinct_physical_rows_local` and `n_distinct_unordered_tuples_local`. The latter counts permutations of the same rows once, since they give the same determinant score. Both counts exclude observations with zero weight or count. They show how much of a batch repeats on this rank. Ranks can overlap, so their counts cannot be added to estimate global coverage or effective sample size. Use `batch.local_support_counts()` on saved tuples, or `diagnostics=False` to skip the extra sorting during training.
+
+For the same step, inspect `record.sampling`. An accepted null proposal leaves the configuration unchanged. `row_changes_local` counts accepted moves that changed a row, and `chains_moved_local` counts chains that moved at least once. Both cover discarded and retained sweeps. A chain that returns to its start still counts. Compare these numbers with `row_proposals_local` and `active_chains_local`. Check independent initial conditions too. A large number of distinct rows alone gives no guarantee of equilibrium.
+
+For a discrete Hamiltonian, `HamiltonianRule(H)` proposes an off-diagonal neighbor with probability proportional to the magnitude of its matrix element. It supplies the reverse-proposal correction to Metropolis. A disconnected Hamiltonian graph needs another proposal to move between components. For example, a fermionic space can use `CompositeRule((UniformExcitationRule(), HamiltonianRule(H)))`. Both rules are available from `nqs_torch.sampler.rules`. In the SA-NNBF example, `"hamiltonian"` selects this rule in `proposal_rules`.
+
+If chains repeatedly visit a few configurations, a fixed table can propose a replacement row. Use distinct legal `int64[N, L]` configurations on the sampling device as `rows` and a nonnegative vector `weights` of length N with positive sum.
+
+```python
+from nqs_torch.sampler import NESMetropolis
+from nqs_torch.sampler.rules import IndependentRule
+
+rule = IndependentRule(H.space, rows, weights, table_probability=0.5)
+sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
+```
+
+Each attempt draws from the table with probability `p` and from `H.space.constrained_proposal` otherwise. Keeping `0 < p < 1` gives full sector support. The Hastings ratio uses both terms of the mixture in each direction. The target remains the joint Born law. Preserve all observations and their multiplicities. Independent proposals can be rejected, so retained samples can still be correlated.
+
+One way to build a table is to combine previous configurations with Hamiltonian neighbors, deduplicate the rows and evaluate a frozen amplitude matrix `F` there. For an orthonormal basis `U` of its column space, use `weights = U.abs().square().sum(1)`. Check the size of the neighborhood and setup cost first. Keep the table fixed during sampling. For a restart, rebuild the same rule and include the table, weights and mixing probability in the checkpoint fingerprint.
+
 For independent physical Ritz evaluation, [the molecular example](../examples/nes_sa_nnbf.py) estimates component masses in an amplitude-only pilot and uses inverse masses as the `component_weights` of a fresh `GuidedMixture`. When training walkers are available, the example uses their configurations to initialize separate pilot and production chains. Each chain is reheated with an independent RNG under its own frozen measure before contributing draws. Supply `fixed_component_log_scales` to keep the scales fixed through Metropolis burn-in and production for the same frozen states. `ritz_importance_ess` and `ritz_max_importance_weight` measure draw-level weight concentration for each Ritz root. `ritz_time_halves` compares roots and projected matrices across chronological halves using the same operator action. Coverage and drift are separate from the jackknife standard errors.
 
+Check motion as well as weight concentration. In `result.sampling_diagnostics`, `n_distinct_physical_rows_local` counts distinct configurations with positive weight on this rank. With chain IDs, `n_static_chains_local` counts chains that retained only one distinct configuration among `n_chains_with_multiple_draws_local` chains with at least two positive-weight draws. Importance ESS can be high even when many walkers never move. Compare time halves and independent starts before trusting the errors.
+
+In the molecular example set `"proposal_rules": ["uniform_single"]` inside `"evaluation"` to try single excitations for evaluation alone. Without an override, evaluation reuses the training proposal. Changing the proposal preserves the target density. Check that the combined moves can reach the entire required sector.
+
+The example shares one optional `supplement_rows` budget between pilot and production. If any pilot component falls below `min_pilot_ess`, a positive first fit can guide a fresh pilot when the budget can meet the threshold. Only the fresh pilot determines the final weights. If the fit is unavailable or the budget is too small, the example extends the original pilot under its unchanged measure. Compare `pilot_rows` (total draws) with `pilot_fit_rows` (draws used in the final fit). Insufficient coverage stops the evaluation before any Hamiltonian action.
+
+Inspect each root’s uncertainty in `result.energy_errors` and the uncertainty of the sum in `result.energy_sum_error`. The latter includes the correlations between roots. The example logs it as `ritz_sum_se_eh`. A valid jackknife retains `result.jackknife_energies[block, root]`. Exact enumeration, missing block information and failed jackknives return `None` for these jackknife quantities.
+
+To compare nearby frozen models on a common physical sample, keep the original `MeasureBatch.log_measure`, chain IDs, time IDs and block partition fixed. Check the coverage and drift of **each** model. For models with full rank and matching blocks, subtract the two arrays of leave-one-block-out energies before computing an error bar.
+
+```python
+a = estimate_subspace(H, states=before, sampling=batch)
+b = estimate_subspace(H, states=after, sampling=batch)
+if a.jackknife_energies is not None and b.jackknife_energies is not None:
+    delta = (b.jackknife_energies - a.jackknife_energies).sum(dim=1)
+    se = delta.std(unbiased=False) * (len(delta) - 1) ** 0.5
+    print((b.energies - a.energies).sum().item(), se.item())
+```
+
+This error bar describes the shared measurement. Compare separate training seeds to assess variability across runs.
+
 For the determinant Born measurement, call `estimate_nes_matrix(H, states=..., sampling=NESMetropolis(mode="born"))` on a frozen parameter snapshot and a fresh seed. It streams the mean of `solve(Phi, H_Phi)` over blocks and retains the complex eigenvalues and block matrices. The final eigensolve uses a bounded binary scale for extreme block values and reports a numerical error if that scale cannot preserve the matrix range. Per-root block errors describe real-part ordering and can exchange labels near degeneracy. `estimate_subspace` supplies the separate physical Gram, Ritz, and spin check. Born training requires the determinant support to contain all nonzero first-order contributions. A moving node can contribute to the force and metric even when the Born energy is well defined. Use guided sampling in this case.
+
+To check Born chain initialization, freeze the model and compare chains started from the previous walkers with chains started independently in the same sector. On a raw determinant Born batch of $B$ draws, let $d$ be the range of `batch.log_measure`, $K$ the number of states and $D$ the physical sector dimension. Under stationary marginal sampling, the probability of a range at least this large is at most $\min(1,B\binom{D}{K}e^{-d})$. Row permutations have equal determinant magnitude, so there are at most $\binom{D}{K}$ unordered tuples with nonzero probability. This bound also holds for correlated walkers. A small bound flags a transient batch. A bound of one leaves the question open. Use a single frozen model, its exact determinant Born target and the raw draw count, including repetitions.
 
 ## Spin-Adapted Multi-Orbital-Set Models (`n_orbital_sets`)
 
@@ -127,13 +174,34 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --out
 python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 ```
 
-The [frozen-integral NES example](../examples/nes_sa_nnbf.py) trains either sampler from a JSON config and evaluates Born matrix and physical Ritz energies with independent random streams. Supply an NPZ with `h1e`, `g2e`, and scalar `ecore` in the electron convention. The input manifest records its SHA-256, the electron sector, spin tree, and model dimensions. The run config fixes the seeds, stages, action, sampler, solver and evaluation counts. Tuple and physical-row counts are separate. Select the proposal mixture with `proposal_rules` (`single`, `uniform`, `global`) and `proposal_probabilities`. The log records the initial trainable parameter hash for paired runs.
+The [frozen-integral NES example](../examples/nes_sa_nnbf.py) trains either sampler from a JSON config and evaluates Born matrix and physical Ritz energies with independent random streams. Supply an NPZ with `h1e`, `g2e`, and scalar `ecore` in the electron convention. The input manifest records its SHA-256, the electron sector, spin tree, and model dimensions. The run config fixes the seeds, stages, action, sampler, solver and evaluation counts. Tuple and physical-row counts are separate. Select the proposal mixture with `proposal_rules` (`single`, `uniform_single`, `uniform`, `global`, `hamiltonian`) and `proposal_probabilities`. The log records the initial trainable parameter hash for paired runs.
 
 For the PyNQS SA-NNBF comparison, set `"backbone": "spatial_mlp"` in the manifest's `ansatz` object. Each head maps electron or hole occupations through `2 * (n - 1)`, a real SiLU MLP and a linear output for all spatial orbital sets. The example initializes the FP64 linear layers on CPU using `seed + root` before moving each head to its device. Match the representation, spin tree, hidden widths, orbital sets and initial weights when comparing codes. Each fixed spin function can differ by an overall phase. Existing manifests without `backbone` select the embedding model.
 
 Use `--monitor-updates` to compare trainable parameter hashes at checkpoint boundaries. A `no_parameter_progress` event means the parameters match bit for bit at both ends of the recorded interval. Training continues, and independent Ritz evaluation can distinguish stagnation from convergence.
 
 Set `max_sgd_displacement` in the example configuration to opt into `nqs_torch.optimizer.BoundedSGD`. It limits the global L2 norm of the learning-rate-weighted SGD proposal after the natural-gradient solve, retaining the direction. The SGD group state checkpoints the bound and clip counter. The logged norms describe the proposal before and after scaling, prior to parameter rounding.
+
+To pair MinSR with PyTorch AdamW, add the following fields to the example configuration. This Born run uses 256 tuples per update. Its learning rate stays at 0.001 through update 3,000, then decreases geometrically to 0.0001 at update 4,000. The example records the applied rate and checkpoints the Adam moments.
+
+```json
+{
+  "adamw": {"betas": [0.9, 0.999], "eps": 2e-8, "weight_decay": 0.01},
+  "coalesce_tuples": true,
+  "stages": [
+    {"until": 3000, "n_tuples": 256, "diag_shift": 0.001, "learning_rate": 0.001},
+    {"until": 4000, "n_tuples": 256, "diag_shift": 0.001, "learning_rate": 0.001, "final_learning_rate": 0.0001}
+  ]
+}
+```
+
+The epsilon of `2e-8` matches a PyNQS cold start using `1e-8`. With the same MinSR shift, nqs.torch's full real-energy gradient gives twice the native PyNQS direction. Doubling Adam's epsilon preserves the update when the two optimizers start with zero moments. Accuracy still depends on the samples and the independent per-root evaluation.
+
+To increase the number of trajectories at a fixed number of retained sweeps, increase the per-rank `sampler.n_chains` and the global `n_tuples` together. On one GPU, 64 chains with 256 tuples and 256 chains with 1,024 tuples each retain four observations per chain. Increasing only `n_tuples` lengthens the same trajectories. If the chains are stuck, check mixing first.
+
+Each stage may override `sweep_size`, `n_rethermalize` and `action_method`. Omitted fields use the top-level sampler and action settings, even after a restart. Use `warmup_sweeps` for a one-time burn at the stage boundary. Check that the proposal can reach the relevant states before increasing the burn.
+
+For example, to check noise from random weak terms, set `"action_method": "exact"` on the last stage and keep the sampling settings fixed. This sums all Hamiltonian connections for each sampled row. It removes weak-term noise but leaves Monte Carlo uncertainty in the tuples. For a separate check of chain mixing, use `"proposal_rules": ["uniform_single"]`, `"proposal_probabilities": [1.0]`, and set `guide_jump_prob` to zero in the Born sampler. Keep the action fixed for that comparison.
 
 Use the same input manifest and run config when resuming a checkpoint from this example.
 
