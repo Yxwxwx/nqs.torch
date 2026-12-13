@@ -250,7 +250,7 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
 @pytest.mark.gpu
 def test_occupation_proposal_preserves_complex_coefficients_and_probabilities():
     from nqs_torch._kernels.triton.local_energy.sample import occupation_mass, sample_rows
-    from nqs_torch.local_energy._action import _site_amplitudes
+    from nqs_torch.local_energy._api import _site_amplitudes
 
     x = torch.zeros((8, 32), dtype=torch.int64, device="cuda")
     x[:6, 0] = 1
@@ -601,3 +601,105 @@ def test_packed_action_complex_moments_and_rng_replay(monkeypatch):
             )
             torch.testing.assert_close(sampled, exact)
             assert bool(calls) is uses_packed
+
+
+@pytest.mark.gpu
+def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
+    from nqs_torch.hamiltonian._local_rows import semistochastic_rows
+    from nqs_torch.local_energy import _api
+    from nqs_torch.local_energy._action import _packed_action_blocks
+    from nqs_torch.local_energy._api import (
+        _join_sampled_rows,
+        _sample_packed_block,
+        _site_amplitudes,
+    )
+
+    h1 = np.array([[0, 0.1, 0.2], [0.1, 0, 1], [0.2, 1, 0]])
+    h = rhf(3, h1, np.zeros((3,) * 4), sector={0: 1, 1: 1})
+    x = torch.eye(3, dtype=torch.long, device="cuda")[[0, 1, 1, 1, 2]]
+    _, _, provider = semistochastic_rows(h, x, "auto", True)
+    assert provider is not None
+    prior = _site_amplitudes(x, provider.bits)
+
+    def sample(width, max_events=None):
+        generator = rng(7, x.device)
+        result = _sample_packed_block(
+            provider,
+            x,
+            0.5,
+            64,
+            generator,
+            site_amplitudes=prior,
+            candidate_budget=width * provider.slots * 40,
+            max_events=max_events,
+        )
+        return result, generator.get_state()
+
+    whole, state = sample(len(x))
+    events = len(whole[4])
+    split, split_state = sample(2, events)
+    torch.testing.assert_close(split, whole, rtol=0, atol=0)
+    assert torch.equal(split_state, state)
+    with pytest.raises(MemoryError):
+        sample(2, events - 1)
+
+    # A single-state estimate must use the same frozen prior across all chunks.
+    seen = []
+
+    def capture(*args, **kwargs):
+        seen.append(kwargs["site_amplitudes"])
+        return _sample_packed_block(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_api, "_sample_packed_block", capture)
+        options: _Options = _Options(
+            method="semistochastic", threshold=0.5, n_draws=64, chunk_size=2
+        )
+        a = local_energy(h, constant_log, x, generator=rng(7, x.device), **options)
+        assert len(seen) > 1 and all(item is seen[0] for item in seen)
+        torch.testing.assert_close(seen[0], prior)
+        patch.setattr(_api, "_STOCHASTIC_CANDIDATE_BYTES", provider.slots * 40)
+        b = local_energy(h, constant_log, x, generator=rng(7, x.device), **options)
+        torch.testing.assert_close(a, b, rtol=0, atol=1e-14)
+
+    # A previous CUDA allocation can also split the outer action window.
+    # Keep the next estimator call reproducible, including the final partial chunk.
+    rows = x.repeat(3, 1)
+
+    def energy(budget):
+        generator = rng(11, x.device)
+        result = _api._packed_stochastic(
+            provider,
+            constant_log,
+            rows,
+            8,
+            0.5,
+            64,
+            generator,
+            direct=False,
+            evaluation=_api._Values(8, None, budget, None, None, None),
+            coefficient_size=8,
+        )
+        return result, generator.get_state()
+
+    full_energy, state = energy(1 << 20)
+    small_energy, split_state = energy(64 << 10)
+    assert torch.equal(split_state, state)
+    torch.testing.assert_close(small_energy, full_energy, atol=1e-14, rtol=0)
+    with pytest.raises(MemoryError, match="stochastic proposal block"):
+        energy(1024)
+
+    def action(budget):
+        generator = rng(11, x.device)
+        blocks = [
+            block
+            for _, _, block in _packed_action_blocks(
+                provider, rows, 8, 0.5, 64, generator, 2, budget
+            )
+        ]
+        return _join_sampled_rows(blocks), generator.get_state()
+
+    whole, state = action(1 << 20)
+    split, split_state = action(96 << 10)
+    assert torch.equal(split_state, state)
+    torch.testing.assert_close(split, whole, rtol=0, atol=0)

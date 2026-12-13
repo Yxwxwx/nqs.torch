@@ -187,7 +187,7 @@ class MCState:
             self._precision_execution.compute_bytes if self._precision_execution is not None else 0
         )
         persistent = resident + update + precision_bytes + extra_resident_bytes
-        limit = self.memory._limit(device, resident)
+        limit = self.memory._limit(device, resident, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
         graph = None
         if self.memory.tune and is_nvidia(device) and not precision_bytes:

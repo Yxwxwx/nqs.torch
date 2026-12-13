@@ -10,6 +10,7 @@ from torch.func import functional_call, jacrev, vmap
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.checkpoint import load_checkpoint, load_model_state, save_checkpoint
+from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import VMC
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
@@ -20,6 +21,7 @@ from nqs_torch.models.spin import Couple, Spin, SpinExpansion, prepare_spin_expa
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler, SampleBatch
 from nqs_torch.vqs import MCState
+from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
 
 def _sz(sites, electrons, ms2):
@@ -325,6 +327,77 @@ def test_sa_transforms_and_adjoint_match_finite_differences():
     )
 
 
+def test_spatial_factors_match_independent_log_derivatives():
+    torch.manual_seed(904)
+    space = _sz(4, 4, 0)
+    x = _sector(space)[[1, 2, 3, 2, 7]]
+
+    class Encode(nn.Module):
+        def forward(self, occupations):
+            return 2 * (occupations.double() - 1)
+
+    centered = nn.Sequential(
+        Encode(),
+        nn.Sequential(
+            nn.Linear(4, 5, dtype=torch.float64, bias=False),
+            nn.SiLU(),
+            nn.Linear(5, 32, dtype=torch.float64),
+            nn.Unflatten(-1, (2, 4, 4)),
+        ),
+    )
+    object.__setattr__(centered, "real_orbitals", True)
+    object.__setattr__(centered, "rowwise_occupations", True)
+    for backbone in (None, centered):
+        model = SpinAdaptedNNBF(
+            space,
+            two_s=0,
+            backbone=backbone,
+            hidden_sizes=(5,),
+            n_orbital_sets=2,
+            determinant_chunk_size=1,
+        )
+        layout = model.log_derivative_factors()
+        assert layout is not None
+        deriv = LogDerivatives(model, x, chunk_size=3)
+        blocks = deriv.factors(layout, retain_products=False)
+        assert blocks is not None
+        columns = []
+        for a, delta, bias in blocks:
+            if a.shape[1]:
+                columns.append((delta[:, :, None] * a[:, None, :]).flatten(1))
+            if bias:
+                columns.append(delta)
+        expected = torch.stack(
+            [
+                flatten(torch.autograd.grad(model(row[None]).real.sum(), tuple(model.parameters())))
+                for row in x
+            ]
+        )
+        assert torch.isfinite(expected).all()
+        torch.testing.assert_close(torch.cat(columns, dim=1), expected, rtol=2e-11, atol=2e-11)
+        weights = torch.arange(1, len(x) + 1, dtype=torch.float64)
+        weights /= weights.sum()
+        energy = torch.linspace(-1, 1, len(x), dtype=torch.float64)
+        estimate = MonteCarloEstimate(SampleBatch(x), energy, weights, weights @ energy)
+        solved = MinSR(0.1)._direction_with_force(
+            model, estimate, chunk_size=3, parallel=SampleParallel()
+        )
+        assert solved is not None
+        jac = expected - weights @ expected
+        force = 2 * jac.T @ (weights * (energy - weights @ energy))
+        metric = jac.T @ (weights[:, None] * jac)
+        metric.diagonal().add_(0.1)
+        torch.testing.assert_close(solved[1], force, atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(
+            solved[0].direction, torch.linalg.solve(metric, force), atol=1e-9, rtol=1e-9
+        )
+        assert model.backbone is not None
+        with model.backbone.register_forward_hook(lambda *args: None):
+            assert model.log_derivative_factors() is None
+        next(model.parameters()).requires_grad_(False)
+        assert model.log_derivative_factors() is None
+
+
 def test_batched_cofactors_keep_rank_deficient_derivatives():
     from nqs_torch.models._ops._determinant import _cofactors, _svd_cofactors
 
@@ -431,6 +504,68 @@ def test_sa_rejects_incompatible_spin_charges_and_plans():
     state["_spin_weights"] = -state["_spin_weights"]
     with pytest.raises(ValueError, match="fingerprint"):
         singlet.load_state_dict(state)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_spin_product_matches_strided_orbitals_and_spin_tables():
+    from nqs_torch._dispatch import use_nvidia_triton
+
+    if not torch.cuda.is_available() or not use_nvidia_triton(torch.device("cuda")):
+        pytest.skip("requires NVIDIA Triton")
+    from nqs_torch._kernels.triton.models.spin_product import spin_product
+
+    gen = torch.Generator(device="cuda").manual_seed(591)
+    for order in (8, 11, 16):
+        rows = torch.randn(17, 5, order, order, dtype=torch.float64, device="cuda", generator=gen)[
+            :, 1::2
+        ].mT
+        spins = torch.randint(2, (order, len(rows)), device="cuda", generator=gen).T
+        factors = torch.randn(5, order, 2, dtype=torch.float64, device="cuda", generator=gen)[1:].mT
+        expected = torch.stack([factor[spins] for factor in factors], dim=1)
+        product = (rows[:, :, None] * expected[:, None]).flatten(1, 2)
+        actual = spin_product(rows, spins, factors)
+        assert actual.is_contiguous() and torch.equal(actual, product)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires an allocated CUDA device")
+    from nqs_torch.models._ops import _determinant, _spin_slater
+
+    consumed = []
+    consume = _determinant._consume_real_tile
+
+    def observe(tile):
+        consumed.append(tile.shape)
+        return consume(tile)
+
+    monkeypatch.setattr(_determinant, "_consume_real_tile", observe)
+    generator = torch.Generator().manual_seed(397)
+    batch, sets, terms = 513, 2, 4
+    for order in (8, 11, 16):
+        spatial = torch.randn(batch, sets, order, order, dtype=torch.float64, generator=generator)
+        spatial[:, :, range(order), range(order)] += order
+        spatial[0, :, 0] = 0
+        spatial[1, :, [0, 1]] = spatial[1, :, [1, 0]]
+        factors = torch.ones(terms, 2, order, dtype=torch.float64)
+        factors[:, 1] *= 0.5
+        spins = torch.arange(order).expand(batch, -1) % 2
+        weights = torch.tensor([1, -0.5, 0.25, 0.25], dtype=torch.float64)
+        inputs = (spatial, spins, factors, weights)
+        gpu = [t.cuda() for t in inputs]
+        result = _spin_slater.spin_slater(
+            gpu[0], gpu[1], gpu[2], gpu[3], None, terms, "auto", False, None, batch * sets * terms
+        )
+        for a, b in zip(gpu, inputs, strict=True):
+            assert torch.equal(a.cpu(), b)
+        # Every term scales the same rows by 1/2. The signed weights sum to 1.
+        expected = np.linalg.det(spatial.numpy()).sum(axis=1) * 0.5 ** (order // 2)
+        assert result[0].real.isneginf() and result[0].imag == 0
+        np.testing.assert_allclose(result.cpu().exp().numpy(), expected, atol=0, rtol=2e-12)
+    assert len(consumed) == (3 if torch.cuda.get_device_capability() == (8, 9) else 0)
 
 
 @pytest.mark.gpu

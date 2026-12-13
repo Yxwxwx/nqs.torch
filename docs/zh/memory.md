@@ -25,7 +25,13 @@ preconditioner = MinSR(memory_budget_bytes="auto")
 
 规划按张量的底层 storage 去重计数（共享同一底层存储的视图不会被重复计入），同时会估算首次更新时惰性创建的 optimizer 状态。由于自定义 `forward`、自定义矩阵行生成器或第三方 optimizer 可能在规划范围之外分配临时显存，实际运行时仍应结合设备峰值和分配器峰值统计一并观察。
 
-若某一步在完成抽样后因工作区不足而失败，sampler 与 RNG 状态可能已经推进；如需重现原始抽样序列，请从 HDF5 checkpoint 恢复。
+使用 PyTorch 原生 CUDA allocator 时，`MCState` 和 `MultiState` 会将普通池中完全空闲的 segment 计入下一步可用空间，排除私有池、部分占用和仍在等待释放的 segment。显式预算上限始终生效。
+
+单卡 dense MinSR 使用 replicated Cholesky 时，导数分块和求解分别计算峰值。预检预算仍需容纳完整加权设计矩阵和样本 Gram 矩阵。带符号的实波函数可以返回相位为 0 或 π 的复数 log ψ。大批量计算时，求解器会检查相位导数，仅在所有元素严格为零时省去对应行。这样可以将 Gram 矩阵阶数减半，同时保留全部样本。
+
+位压缩 semistochastic local energy 可先生成原批次的随机数，再分块处理，保持抽样结果一致。工作区至少要能容纳这批随机数和一行计算。
+
+若某一步在完成抽样后因工作区不足而失败，sampler 与 RNG 状态可能已经推进。如需重现原始抽样序列，请从 HDF5 checkpoint 恢复。
 
 ## 分块、缓存与前向 Tile 校准
 

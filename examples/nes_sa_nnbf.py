@@ -45,6 +45,7 @@ from nqs_torch.sampler.rules import (
     FermionHopRule,
     HamiltonianRule,
     IndependentRule,
+    SpinExchangeRule,
     UniformExcitationRule,
 )
 from nqs_torch.vqs import MultiState
@@ -129,6 +130,7 @@ def proposal_rule(H, settings):
     """Build the proposal kernel without changing the sampling target."""
     rules = {
         "single": FermionHopRule,
+        "spin_exchange": SpinExchangeRule,
         "uniform_single": lambda: UniformExcitationRule(include_doubles=False),
         "uniform": UniformExcitationRule,
         "global": ConstrainedRule,
@@ -200,6 +202,18 @@ def build_run(cfg, manifest, integrals, *, device, parallel):
 def configure_stage(engine, stage):
     state = engine.state
     sampler = state.sampling
+    n_chains = stage.get("n_chains", sampler.n_chains)
+    previous = state.sampler_state
+    if n_chains != sampler.n_chains and isinstance(previous, TupleSamplerState):
+        rows = previous.configurations
+        if len(rows):
+            # Resize local tuple coordinates only. The sampler re-evaluates the
+            # model and rethermalizes before retaining draws at the new size.
+            ids = torch.arange(n_chains, device=rows.device) % len(rows)
+            state.sampler_state = replace(
+                previous, configurations=rows[ids], accepted=0, attempts=0
+            )
+    sampler.n_chains = n_chains
     state.n_samples = stage["n_tuples"]
     sampler.sweep_size = stage.get("sweep_size", sampler.sweep_size)
     sampler.n_rethermalize = stage.get("n_rethermalize", sampler.n_rethermalize)
@@ -329,6 +343,50 @@ def ritz_report(ritz):
         else float(sum_error),
         "ritz_sampling": ritz.sampling_diagnostics,
     }
+
+
+def mix_independent_rule(sampler, rule, table, n_rows):
+    """Mix complete MH transitions, keeping each proposal's own Hastings ratio."""
+    share = float(table.get("rule_probability", 1.0))
+    if not 0 < share <= 1:
+        raise ValueError("rule_probability must lie in (0, 1]")
+    sampler.rule = rule if share == 1 else CompositeRule((rule, sampler.rule), (share, 1 - share))
+    return dict(
+        table_sha256=rule.fingerprint(),
+        table_rows=n_rows,
+        table_probability=float(table.get("table_probability", 0.5)),
+        rule_probability=share,
+    )
+
+
+@torch.no_grad()
+def physical_proposal(H, family, sampler, seeds, table, chunk_size):
+    """Freeze the physical mixture on a finite proposal table before production."""
+    unknown = table.keys() - {"max_rows", "max_centers", "table_probability", "rule_probability"}
+    if unknown:
+        raise ValueError(f"unknown evaluation proposal options {sorted(unknown)}")
+    if sampler.guide_jump_prob == 1:
+        raise ValueError("an independent proposal requires guide_jump_prob < 1")
+    rows = neighbor_support(H, seeds, proposal_limit(table), max_centers=table.get("max_centers"))
+    log_mass = sampler.fixed_log_measure(H.space, family, rows, chunk_size=chunk_size)
+    rule = IndependentRule(
+        H.space,
+        rows,
+        (log_mass - log_mass.max()).exp(),
+        table_probability=float(table.get("table_probability", 0.5)),
+    )
+    info = mix_independent_rule(sampler, rule, table, len(rows))
+    return info, torch.logsumexp(log_mass, dim=0)
+
+
+def missing_mass_lower_bound(batch, log_table_mass):
+    """For observed A and table T, Z >= u(T) implies P(outside A) >= 1 - u(A)/u(T)."""
+    rows, inverse = batch.configurations.unique(dim=0, return_inverse=True)
+    # Repeated observations have the same frozen log measure. Count each row once.
+    log_u = batch.log_measure.new_full((len(rows),), -torch.inf)
+    log_u.scatter_reduce_(0, inverse, batch.log_measure, reduce="amax")
+    delta = (torch.logsumexp(log_u, dim=0) - log_table_mass).clamp_max(0)
+    return float(-torch.expm1(delta))
 
 
 @torch.no_grad()
@@ -462,6 +520,17 @@ def evaluate_balanced(engine, rule, settings):
         sampler = GuidedMixture(
             component_weights=coefficients, fixed_component_log_scales=scales, **options
         )
+        log_table_mass = None
+        if (table := settings.get("independent_proposal")) is not None:
+
+            def prepare_proposal():
+                seeds = pilot_batch.configurations
+                if isinstance(training_chains, TupleSamplerState):
+                    seeds = torch.cat((seeds, training_chains.configurations.flatten(0, 1)))
+                return physical_proposal(H, family, sampler, seeds, table, chunk_size)
+
+            info, log_table_mass = before_collective(prepare_proposal)
+            report["independent_proposal_local"] = info
         production, production_state = start_measure(sampler, n_production, production_rng)
         action = settings.get("action", {})
 
@@ -502,6 +571,10 @@ def evaluate_balanced(engine, rule, settings):
                 ritz = score(production)
                 evaluation_status, issues = evaluation_quality(ritz, settings)
                 used_supplement = "production"
+        if log_table_mass is not None:
+            report["missing_mass_lower_bound_local"] = before_collective(
+                missing_mass_lower_bound, production, log_table_mass
+            )
     return {
         **report,
         "supplement_used": used_supplement,
@@ -524,6 +597,8 @@ def evaluate_balanced(engine, rule, settings):
 def evaluate(engine, rule, settings):
     if "pilot_rows" in settings:
         return evaluate_balanced(engine, rule, settings)
+    if "independent_proposal" in settings:
+        raise ValueError("evaluation.independent_proposal requires a balanced pilot (pilot_rows)")
     H, family = engine.H, engine.state.model
     guide = H.space.constrained_proposal
     sampler_settings = settings["sampler"]
@@ -567,12 +642,19 @@ def evaluate(engine, rule, settings):
     }
 
 
-def proposal_support(H, walkers, table, directory, device):
-    """Read a frozen pilot bank or use the archived configurations and their neighbors."""
+def proposal_limit(table):
     cap = table["max_rows"]
     if type(cap) is not int or cap < 1:
         raise ValueError("max_rows must be a positive integer")
+    return cap
+
+
+def proposal_support(H, walkers, table, directory, device):
+    """Read a frozen pilot bank or use the archived configurations and their neighbors."""
+    cap = proposal_limit(table)
     if (bank := table.get("support")) is not None:
+        if "max_centers" in table:
+            raise ValueError("max_centers only applies when expanding checkpoint rows")
         path = directory / bank["path"]
         with path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != bank["sha256"]:
@@ -586,15 +668,91 @@ def proposal_support(H, walkers, table, directory, device):
         if len(data) > cap:
             raise MemoryError("independent proposal exceeds max_rows")
         return torch.tensor(data, device=device)
-    support = walkers.flatten(0, 1).unique(dim=0)
+    return neighbor_support(H, walkers.flatten(0, 1), cap, max_centers=table.get("max_centers"))
+
+
+def neighbor_support(H, seeds, cap, *, max_centers=None):
+    """Keep every seed and expand the most frequent centers within the proposal budget."""
+    support, counts = seeds.unique(dim=0, return_counts=True)
     if len(support) > cap:
         raise MemoryError("independent proposal exceeds max_rows")
-    for block in support.split(8):
+    centers = support
+    if max_centers is not None:
+        if type(max_centers) is not int or max_centers < 0:
+            raise ValueError("max_centers must be a nonnegative integer")
+        if max_centers == 0:
+            return support
+        if max_centers < len(support):
+            centers = support[counts.argsort(descending=True, stable=True)[:max_centers]]
+    for block in centers.split(8):
         neighbors = H.connections(block).states
         support = torch.cat((support, neighbors)).unique(dim=0)
         if len(support) > cap:
             raise MemoryError("independent proposal exceeds max_rows")
     return support
+
+
+def training_proposal(engine, table, bank, directory):
+    """Use the determinant row marginal for Born training, with unrestricted MH support."""
+    state = engine.state
+    support = proposal_support(engine.H, bank, table, directory, state.device)
+    rule = IndependentRule.from_model(
+        engine.H.space,
+        support,
+        state.model,
+        chunk_size=table.get("chunk_size", 4096),
+        table_probability=float(table.get("table_probability", 0.5)),
+        retry_occupied=table.get("retry_occupied", False),
+    )
+    info = mix_independent_rule(state.sampling, rule, table, len(support))
+    if bank is not None:
+        info.update(
+            source_tuples=len(bank),
+            source_distinct_rows=len(bank.flatten(0, 1).unique(dim=0)),
+            table_iid_expected_rows=rule.expected_distinct_rows(len(bank)),
+        )
+    return info
+
+
+def proposal_fingerprint(state, fingerprint, digest):
+    parallel = state.parallel
+    expected = parallel.broadcast_object(digest)
+    if parallel.max_(torch.tensor(int(digest != expected), device=state.device)):
+        raise ValueError("proposal tables differ across ranks")
+    return hashlib.sha256((fingerprint + digest).encode()).hexdigest()
+
+
+def stage_proposal(engine, start, table, output, fingerprint, *, resume):
+    """Reconstruct a frozen proposal from the same boundary on every restart."""
+    state = engine.state
+    if not start or state.sampling.mode != "born":
+        raise ValueError("a stage proposal requires a preceding Born training stage")
+    unknown = table.keys() - {
+        "max_rows",
+        "max_centers",
+        "table_probability",
+        "rule_probability",
+        "chunk_size",
+        "retry_occupied",
+    }
+    if unknown:
+        raise ValueError(f"unknown stage proposal options {sorted(unknown)}")
+    source = output / f"proposal-{start}.chk"
+    if not resume:
+        save_checkpoint(engine, source, fingerprint=fingerprint)
+
+    def prepare():
+        if load_checkpoint_metadata(source)["iteration"] != start:
+            raise ValueError("proposal checkpoint does not match the stage boundary")
+        if resume:
+            # The ordinary resume below restores the latest model, optimizer, walkers and RNG.
+            state.model.load_state_dict(load_model_state(source))
+        bank = load_tuple_configurations(source).to(state.device)
+        return training_proposal(engine, table, bank, output)
+
+    with coordination_scope(state.parallel, state.device):
+        info = before_collective(prepare)
+    return proposal_fingerprint(state, fingerprint, info["table_sha256"]), info
 
 
 @torch.no_grad()
@@ -630,29 +788,7 @@ def initialize_from(engine, source, origin, *, resume=False, directory=None):
     if table is not None:
         # A fixed proposal must be reconstructed from the original source on resume.
         # Current training weights must never change its density mid-chain.
-        support = proposal_support(engine.H, bank, table, directory or source.parent, state.device)
-        probability = float(table.get("table_probability", 0.5))
-        rule = IndependentRule.from_model(
-            engine.H.space,
-            support,
-            state.model,
-            chunk_size=table.get("chunk_size", 4096),
-            table_probability=probability,
-        )
-        # Mix whole MH transitions. The independent transition itself still
-        # uses the full table/sector density in its Hastings correction.
-        share = float(table.get("rule_probability", 1.0))
-        if not 0 < share <= 1:
-            raise ValueError("rule_probability must lie in (0, 1]")
-        sampler.rule = (
-            rule if share == 1 else CompositeRule((rule, sampler.rule), (share, 1 - share))
-        )
-        report.update(
-            table_sha256=rule.fingerprint(),
-            table_rows=len(support),
-            table_probability=probability,
-            rule_probability=share,
-        )
+        report.update(training_proposal(engine, table, bank, directory or source.parent))
         if table.get("support") is not None:
             report["support_sha256"] = table["support"]["sha256"]
     if use_walkers and not resume:
@@ -699,18 +835,34 @@ def run(args, device, parallel, *, monitor_updates=False):
     # Resolve each stage from the original run settings, including on resume.
     # Keep the fingerprint tied to the unmodified input file.
     defaults = {
+        "n_chains": engine.state.sampling.n_chains,
+        "warmup_sweeps": 0,
         "sweep_size": engine.state.sampling.sweep_size,
         "n_rethermalize": engine.state.sampling.n_rethermalize,
         "action_method": engine.state.action_method,
     }
     stages = [defaults | stage for stage in stages]
     for stage in stages:
-        for key, minimum in (("sweep_size", 1), ("n_rethermalize", 0)):
+        for key, minimum in (
+            ("n_chains", 1),
+            ("n_tuples", 1),
+            ("sweep_size", 1),
+            ("n_rethermalize", 0),
+            ("warmup_sweeps", 0),
+        ):
             if type(stage[key]) is not int or stage[key] < minimum:
                 raise ValueError(f"{key} must be an integer >= {minimum}")
+        if "warmup_seed" in stage and type(stage["warmup_seed"]) is not int:
+            raise ValueError("warmup_seed must be an integer")
         if stage["action_method"] not in ("exact", "semistochastic", "direct"):
             raise ValueError("action_method must be 'exact', 'semistochastic' or 'direct'")
+    # Select the right number of initial coordinates from a recovery bank.
+    engine.state.sampling.n_chains = stages[0]["n_chains"]
     origin = cfg.get("initialize_from")
+    if "independent_proposal" in stages[0] or (
+        engine.state.sampling.mode != "born" and any("independent_proposal" in s for s in stages)
+    ):
+        raise ValueError("a stage proposal requires a preceding Born training stage")
     recovery = None
     if origin is not None:
         source = (config_path.parent / origin["path"]).resolve()
@@ -724,11 +876,7 @@ def run(args, device, parallel, *, monitor_updates=False):
                 directory=config_path.parent,
             )
         if recovery and "table_sha256" in recovery:
-            digest = recovery["table_sha256"]
-            expected = parallel.broadcast_object(digest)
-            if parallel.max_(torch.tensor(int(digest != expected), device=device)):
-                raise ValueError("proposal tables differ across ranks")
-            fingerprint = hashlib.sha256((fingerprint + digest).encode()).hexdigest()
+            fingerprint = proposal_fingerprint(engine.state, fingerprint, recovery["table_sha256"])
     initial_sha256 = parameter_sha256(engine.state.model)
 
     def log(payload):
@@ -778,10 +926,26 @@ def run(args, device, parallel, *, monitor_updates=False):
             start = stage["until"]
         raise ValueError("iteration exceeds the configured training stages")
 
+    base_rule = engine.state.sampling.rule
+    base_fingerprint = fingerprint
+
+    def enter_stage(start, stage, *, resume=False):
+        nonlocal fingerprint
+        engine.state.sampling.rule = base_rule
+        fingerprint = base_fingerprint
+        # Archive the original population before changing its size. Replication
+        # must not alter the frequencies used to select proposal centers.
+        if (table := stage.get("independent_proposal")) is not None:
+            fingerprint, info = stage_proposal(
+                engine, start, table, output, base_fingerprint, resume=resume
+            )
+            log(dict(event="stage_proposal", start=start, resume=resume, **info))
+        with coordination_scope(parallel, device):
+            before_collective(configure_stage, engine, stage)
+
     if args.resume:
         saved = load_checkpoint_metadata(checkpoint)
-        _, saved_stage = stage_at(max(0, saved["iteration"] - 1))
-        configure_stage(engine, saved_stage)
+        enter_stage(*stage_at(max(0, saved["iteration"] - 1)), resume=True)
         load_checkpoint(engine, checkpoint, fingerprint=fingerprint)
     check_progress()
 
@@ -819,18 +983,19 @@ def run(args, device, parallel, *, monitor_updates=False):
         iteration = engine.iteration
         start, stage = stage_at(iteration)
         if iteration == start:
-            configure_stage(engine, stage)
-            warmup = stage.get("warmup_sweeps", 0)
+            enter_stage(start, stage)
+            warmup = stage["warmup_sweeps"]
             if iteration == 0 and recovery and recovery["start"] == "checkpoint":
                 # The first regular draw will already discard n_rethermalize sweeps.
                 warmup = max(warmup, engine.state.sampling.n_discard - stage["n_rethermalize"])
             if warmup:
                 warm_start = perf_counter()
-                info = engine.state.warmup_chains(warmup)
+                info = engine.state.warmup_chains(warmup, seed=stage.get("warmup_seed"))
                 log(
                     dict(
                         event="warmup",
                         iteration=iteration,
+                        warmup_seed=stage.get("warmup_seed"),
                         seconds=perf_counter() - warm_start,
                         **info,
                     )
@@ -849,11 +1014,11 @@ def run(args, device, parallel, *, monitor_updates=False):
             if device.type == "cuda":
                 activities.append(torch.profiler.ProfilerActivity.CUDA)
             with torch.profiler.profile(activities=activities, profile_memory=True) as profile:
-                record = engine.step()
+                record = engine.step(monitor_update=monitor_updates)
             profile.export_chrome_trace(str(output / f"profile-rank-{parallel.rank}.json"))
             event = "profiled_step"
         else:
-            record = engine.step(diagnostics=True)
+            record = engine.step(monitor_update=monitor_updates)
             event = "step"
         payload: dict[str, object] = dict(event=event, **asdict(record))
         payload["learning_rate"] = engine.optimizer.param_groups[0]["lr"]
@@ -885,7 +1050,7 @@ def main():
     parser.add_argument(
         "--monitor-updates",
         action="store_true",
-        help="Log whether trainable parameters changed between saved checkpoints.",
+        help="Log direction and displacement norms per step and compare checkpoint hashes.",
     )
     parser.add_argument("--profile-step", type=int)
     args = parser.parse_args()

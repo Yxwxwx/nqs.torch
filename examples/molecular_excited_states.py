@@ -135,6 +135,8 @@ def extract_h4_integrals(bond_angstrom: float = 1.2):
     mol = gto.M(atom=coords, basis="sto-3g", spin=0, unit="Angstrom", verbose=0)
     mf = scf.RHF(mol).run()
     mo = mf.mo_coeff
+    if mo is None or not mf.converged:
+        raise RuntimeError("RHF did not converge to a molecular orbital basis")
     h1 = mo.T @ mf.get_hcore() @ mo
     g2 = ao2mo.restore(1, ao2mo.kernel(mol, mo), mo.shape[1])
     ecore = float(mol.energy_nuc())
@@ -142,9 +144,9 @@ def extract_h4_integrals(bond_angstrom: float = 1.2):
     # Independent PySCF FCI reference resolved by total spin S^2
     solver = fci.direct_spin1.FCI(mol)
     solver.nroots = 8
-    fci_e, fci_vecs = solver.kernel(h1, g2, mo.shape[1], (2, 2), ecore=ecore)
+    electronic, fci_vecs = solver.kernel(h1, g2, mo.shape[1], (2, 2))
     fci_s2 = [float(fci.spin_op.spin_square0(v, mo.shape[1], (2, 2))[0]) for v in fci_vecs]
-    return h1, g2, ecore, np.asarray(fci_e), np.asarray(fci_s2)
+    return h1, g2, ecore, np.asarray(electronic) + ecore, np.asarray(fci_s2)
 
 
 def main():
@@ -247,19 +249,23 @@ def main():
         seed=42,
         memory=MemoryPolicy(budget_bytes=2 << 30),
     )
+    solver = MinSR(diag_shift=init_diag_shift, solver="cholesky")
     engine = ExcitedVMC(
         H,
         state=state,
         objective=NES(energy_reduction="sum"),
         optimizer=torch.optim.SGD(family.parameters(), lr=stages[0].learning_rate),
-        preconditioner=MinSR(diag_shift=init_diag_shift, solver="cholesky"),
+        preconditioner=solver,
     )
 
     if args.resume is not None:
         load_checkpoint(engine, args.resume, fingerprint=fp)
+        if not isinstance(engine.preconditioner, MinSR):
+            raise RuntimeError("The staged protocol requires a MinSR checkpoint")
+        solver = engine.preconditioner
         print(
             f"Resumed from {args.resume} at iteration={engine.iteration}, "
-            f"n_samples={engine.state.n_samples}, diag_shift={engine.preconditioner.diag_shift}"
+            f"n_samples={engine.state.n_samples}, diag_shift={solver.diag_shift}"
         )
 
     stage_boundaries = {0} | {s.until for s in stages[:-1]}
@@ -270,7 +276,8 @@ def main():
         stg_idx, stg = stage_at(engine.iteration, stages)
         if engine.iteration in stage_boundaries:
             engine.state.n_samples = stg.n_tuples
-            engine.preconditioner = replace(engine.preconditioner, diag_shift=stg.diag_shift)
+            solver = replace(solver, diag_shift=stg.diag_shift)
+            engine.preconditioner = solver
             for g in engine.optimizer.param_groups:
                 g["lr"] = stg.learning_rate
             if engine.iteration > 0 and stg.warmup_sweeps > 0 and args.mc:
@@ -294,6 +301,8 @@ def main():
         observables={"z_dipole": z_op},
         measure_spin=True,
     )
+    if est.spin_squared is None or est.spin_variances is None:
+        raise RuntimeError("The molecular evaluation requires spin and spin variance")
     errs_mEh = 1e3 * (est.energies.numpy() - sector_ref)
     print(f"NES Ritz energies (Eh): {np.round(est.energies.numpy(), 6)}")
     print(f"Error vs PySCF FCI (mEh): {np.round(errs_mEh, 4)}")

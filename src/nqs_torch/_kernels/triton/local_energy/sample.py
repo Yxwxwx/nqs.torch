@@ -235,6 +235,7 @@ def sample_rows(
     source_count=0,
     max_events=None,
     proposal=None,
+    levels=None,
 ):
     """Return row offsets, selected slots, actual coefficients and log reweights."""
     return _sample(
@@ -247,11 +248,22 @@ def sample_rows(
         source_count,
         max_events=max_events,
         proposal=proposal,
+        levels=levels,
     )
 
 
 def sample_segments(
-    prototype, batch, slots, fill, threshold, draws, generator, rng_steps, *, max_events=None
+    prototype,
+    batch,
+    slots,
+    fill,
+    threshold,
+    draws,
+    generator,
+    rng_steps,
+    *,
+    max_events=None,
+    levels=None,
 ):
     """Use the same tile CDF and RNG while keeping only one slot range live."""
     return _sample(
@@ -265,6 +277,7 @@ def sample_segments(
         0,
         fill,
         max_events=max_events,
+        levels=levels,
     )
 
 
@@ -281,6 +294,7 @@ def _sample(
     *,
     max_events=None,
     proposal=None,
+    levels=None,
 ):
     complex_values = prototype.is_complex()
     block = 1024
@@ -327,9 +341,10 @@ def _sample(
     selected = prototype.new_empty(n, dtype=torch.int32)
     out_v, out_m = prototype.new_empty(n), mass.new_empty(n)
     flat_out = torch.view_as_real(out_v) if complex_values else out_v
-    levels = torch.randint(
-        rng_steps, (batch, 2, draws), device=prototype.device, generator=generator
-    )
+    if levels is None:
+        levels = torch.randint(
+            rng_steps, (batch, 2, draws), device=prototype.device, generator=generator
+        )
     tile_cdf = torch.empty_like(mass, dtype=torch.int64)
     _tile_cdf[(batch,)](mass, tile_cdf, tiles, triton.next_power_of_2(tiles), rng_steps)
     width = min(128, triton.next_power_of_2(draws))

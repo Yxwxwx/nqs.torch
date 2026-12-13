@@ -137,12 +137,16 @@ class MultiState:
         self._fixed_measure_batch = None
         self._fixed_tuple_batch = None
 
-    def warmup_chains(self, n_sweeps: int, *, target=None) -> dict[str, Any]:
+    def warmup_chains(
+        self, n_sweeps: int, *, target=None, seed: int | None = None
+    ) -> dict[str, Any]:
         """Explicitly warm up persistent MCMC chains by ``n_sweeps`` discarded sweeps.
 
         ``sampling.n_discard`` controls cold initialization. Call this method to
         advance existing walkers under the current sampling measure with the model
-        held fixed. It returns the sampler's warmup diagnostics.
+        held fixed. An explicit seed uses a temporary rank-local stream, leaving
+        both training generators untouched. Otherwise the sampler RNG advances
+        as usual. The returned diagnostics describe the stream used for warmup.
         """
         n_sweeps = index(n_sweeps)
         if n_sweeps < 0:
@@ -156,6 +160,13 @@ class MultiState:
                 "rng_advanced": False,
             }
         with coordination_scope(self.parallel, self.device):
+            generator = self.sampler_rng
+            if seed is not None:
+                generator = before_collective(
+                    lambda: torch.Generator(device=self.device).manual_seed(
+                        (index(seed) + 2 * self.parallel.rank) % (1 << 64)
+                    )
+                )
             if isinstance(self.sampling, NESMetropolis) or hasattr(self.sampling, "warmup_tuples"):
                 st = (
                     self.sampler_state
@@ -166,7 +177,7 @@ class MultiState:
                     self.space,
                     self.model,
                     n_sweeps=n_sweeps,
-                    generator=self.sampler_rng,
+                    generator=generator,
                     state=st,
                     parallel=self.parallel,
                     chunk_size=self.chunk_size,
@@ -184,7 +195,7 @@ class MultiState:
                     self.space,
                     comps,
                     n_sweeps=n_sweeps,
-                    generator=self.sampler_rng,
+                    generator=generator,
                     state=st,
                     parallel=self.parallel,
                     chunk_size=self.chunk_size,
@@ -343,7 +354,7 @@ class MultiState:
         h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
 
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes
-        limit = self.memory._limit(device, resident)
+        limit = self.memory._limit(device, resident, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
 
         # The module walk already accounts for every head's forward layers.

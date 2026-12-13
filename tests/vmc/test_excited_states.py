@@ -6,10 +6,11 @@ import itertools
 import math
 import os
 import shutil
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, overload
 
 import h5py
 import numpy as np
@@ -18,6 +19,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
+from torch.multiprocessing.spawn import spawn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch._precision.failure import NumericalFailure, NumericalValueError
@@ -121,8 +123,23 @@ def test_born_random_replica_updates_walkers_independently():
     assert torch.equal(batch.configurations, draw().configurations)
     changed = (batch.configurations != walkers).sum(dim=(1, 2))
     assert (changed == 0).any() and (changed == 2).any()
+    assert sampler.diagnostics["chains_changed_local"] == int(changed.count_nonzero())
+    assert sampler.diagnostics["replica_slots_changed_local"] == int(changed.sum())
     phi = family.amplitude(batch.configurations.flatten(0, 1)).reshape(-1, 2, 2)
     torch.testing.assert_close(batch.log_measure, 2 * torch.linalg.slogdet(phi).logabsdet)
+
+    state = MultiState(space, model=family, sampling=sampler, seed=818)
+    state.sampler_state = TupleSamplerState(configurations=walkers.clone())
+    sample_rng = state.sampler_rng.get_state()
+    action_rng = state.estimator_rng.get_state()
+    info = state.warmup_chains(1, seed=517)
+    assert info["sweeps_discarded"] == 1
+    assert state.sampler_state is not None
+    assert torch.equal(state.sampler_state.configurations, batch.configurations)
+    assert torch.equal(state.sampler_rng.get_state(), sample_rng)
+    assert torch.equal(state.estimator_rng.get_state(), action_rng)
+    state.warmup_chains(1)
+    assert not torch.equal(state.sampler_rng.get_state(), sample_rng)
 
     def identity(space, x, *, generator):
         return x, None
@@ -135,6 +152,14 @@ def test_born_random_replica_updates_walkers_independently():
     assert (
         sampler.diagnostics["row_changes_local"] == sampler.diagnostics["chains_moved_local"] == 0
     )
+    assert sampler.diagnostics["chains_changed_local"] == 0
+    assert sampler.diagnostics["replica_slots_changed_local"] == 0
+    draw_empty, _ = sampler.sample_tuples(
+        space, family, n_tuples=0, generator=torch.Generator().manual_seed(517)
+    )
+    assert draw_empty.n_tuples == 0
+    assert sampler.diagnostics["chains_changed_local"] == 0
+    assert sampler.diagnostics["replica_slots_changed_local"] == 0
 
 
 def test_born_coalesces_action_without_changing_exact_update(tmp_path):
@@ -186,10 +211,24 @@ def test_born_coalesces_action_without_changing_exact_update(tmp_path):
         objective=NES(coalesce_tuples=True),
         optimizer=torch.optim.SGD(family.parameters(), lr=0.005),
     )
-    info = engine.step(diagnostics=True).diagnostics
+
+    # An optimizer pre-hook can rescale the input after the solver returns.
+    def rescale(optimizer, args, kwargs):
+        for param in family.parameters():
+            if param.grad is not None:
+                param.grad.mul_(0.5)
+
+    hook = engine.optimizer.register_step_pre_hook(rescale)
+    record = engine.step(monitor_update=True)
+    hook.remove()
+    info = record.diagnostics
+    assert info["direction_norm"] == pytest.approx(record.gradient_norm)
+    assert info["displacement_norm"] == pytest.approx(0.0025 * record.gradient_norm)
     assert info["n_distinct_physical_rows_local"] == 4
     assert info["n_distinct_unordered_tuples_local"] == 3
-    assert "n_distinct_physical_rows_local" not in engine.step(diagnostics=False).diagnostics
+    quiet = engine.step(diagnostics=False).diagnostics
+    assert "n_distinct_physical_rows_local" not in quiet
+    assert "direction_norm" not in quiet and "displacement_norm" not in quiet
     checkpoint = tmp_path / "born.chk"
     save_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
     load_checkpoint(engine, checkpoint, fingerprint="random-compressed-born")
@@ -238,6 +277,7 @@ def test_fixed_physical_mixture_ritz_counts():
     coalesced = MeasureBatch(
         x, log_measure(x), weights=log_measure(x).exp() / counts, counts=counts
     )
+    assert coalesced.weights is not None
     ordered = torch.repeat_interleave(x, counts, dim=0)
     expanded = MeasureBatch(
         ordered,
@@ -268,6 +308,7 @@ def test_fixed_physical_mixture_ritz_counts():
     assert info["n_static_chains_local"] == 1
 
     timed = replace(expanded, time_ids=torch.zeros(len(ordered), dtype=torch.int64))
+    assert expanded.weights is not None and timed.time_ids is not None
     ordered_twice = MeasureBatch(
         torch.cat((ordered, ordered)),
         torch.cat((timed.log_measure, timed.log_measure)),
@@ -469,6 +510,7 @@ def test_excited_objective_math():
         ev, fd = _fd_grad(obj, H, st_a)
         assert float((ev.force - fd).abs().max().item()) < 1e-7, f"[U1.1:{label}] FD mismatch"
         ev_t = obj.evaluate(H, st_a, need_tangent=True)
+        assert ev_t.tangent is not None and ev_t.target is not None
         X = ev_t.tangent.design_matrix()
         assert float((X.T @ ev_t.target - ev_t.force).abs().max().item()) < 1e-11, (
             f"[U1.1:{label}] X^T y != g"
@@ -505,6 +547,7 @@ def test_excited_objective_math():
 
     # Complex phase & amplitude scaling invariance of reference
     c_scale = 2.9 * np.exp(1j * 0.87)
+    assert r0.im is not None
     vec0 = r0.re.detach().numpy() + 1j * r0.im.detach().numpy()
     f0_scaled = StateCollection(
         [_TableState(space, (c_scale * vec0).real, (c_scale * vec0).imag)]
@@ -523,8 +566,12 @@ def test_excited_objective_math():
     assert float((ev_a0.force - ev_b1.force).abs().max().item()) < 1e-12, (
         "[U1.2] K=1 force mismatch"
     )
-    G_a0 = ev_a0.tangent.design_matrix().T @ ev_a0.tangent.design_matrix()
-    G_b1 = ev_b1.tangent.design_matrix().T @ ev_b1.tangent.design_matrix()
+    assert ev_a0.tangent is not None
+    X_a0 = ev_a0.tangent.design_matrix()
+    G_a0 = X_a0.T @ X_a0
+    assert ev_b1.tangent is not None
+    X_b1 = ev_b1.tangent.design_matrix()
+    G_b1 = X_b1.T @ X_b1
     assert float((G_a0 - G_b1).abs().max().item()) < 1e-12, "[U1.2] K=1 metric mismatch"
 
     one_state = MultiState(
@@ -557,8 +604,12 @@ def test_excited_objective_math():
     assert float((ev_sum.force - 2.0 * ev_mean.force).abs().max().item()) < 1e-12, (
         "[U1.3] mean force"
     )
-    G_sum = ev_sum_t.tangent.design_matrix().T @ ev_sum_t.tangent.design_matrix()
-    G_mean = ev_mean.tangent.design_matrix().T @ ev_mean.tangent.design_matrix()
+    assert ev_sum_t.tangent is not None
+    X_sum = ev_sum_t.tangent.design_matrix()
+    G_sum = X_sum.T @ X_sum
+    assert ev_mean.tangent is not None
+    X_mean = ev_mean.tangent.design_matrix()
+    G_mean = X_mean.T @ X_mean
     assert float((G_sum - 2.0 * G_mean).abs().max().item()) < 1e-12, "[U1.3] mean metric scaling"
 
     # R4/§2.4: sum vs mean with scaled ridge (lambda_mean = lambda_sum / K) yields identical direction,
@@ -926,8 +977,13 @@ def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch):
     assert evaluation.target is not None
     design = tangent.design_matrix()
     torch.testing.assert_close(torch.cat(tuple(tangent.design_blocks_fn()), dim=1), design)
-    args = dict(tangent=tangent, force=evaluation.force, target=evaluation.target)
-    expected = solve_natural_gradient(MinSR(diag_shift=0.1), **args)
+
+    def solve(solver):
+        return solve_natural_gradient(
+            solver, tangent=tangent, force=evaluation.force, target=evaluation.target
+        )
+
+    expected = solve(MinSR(diag_shift=0.1))
     tangent.release_cache()
 
     def unexpected_design():
@@ -939,7 +995,7 @@ def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch):
         MinSR(diag_shift=0.1, memory_budget_bytes=160_000),
         MinSR(diag_shift=0.1, memory_budget_bytes=100_000, solver="cg", tolerance=1e-10),
     ):
-        actual = solve_natural_gradient(solver, **args)
+        actual = solve(solver)
         torch.testing.assert_close(actual.direction, expected.direction, atol=1e-9, rtol=1e-9)
         assert actual.residual < 1e-9
 
@@ -1101,16 +1157,13 @@ def test_cross_state_action_and_nodes():
                     repl = M_np[bi].copy()
                     repl[ri, :] = B_np[bi, ri, :]
                     np_ref[bi] += np.linalg.det(repl)
-            assert float(np.max(np.abs(det_action(M.detach(), B).numpy() - np_ref))) < 1e-10, (
+            action = det_action(M.detach(), B)
+            assert isinstance(action, torch.Tensor)
+            assert float(np.max(np.abs(action.numpy() - np_ref))) < 1e-10, (
                 f"[U2.2] det_action vs independent np.linalg.det mismatch K={k} {kind}"
             )
             assert (
-                float(
-                    (det_action(M.detach(), B) - row_replacement_det_action(M.detach(), B))
-                    .abs()
-                    .max()
-                    .item()
-                )
+                float((action - row_replacement_det_action(M.detach(), B)).abs().max().item())
                 < 1e-10
             ), f"[U2.2] det_action mismatch K={k} {kind}"
             u = torch.tensor(
@@ -1119,7 +1172,7 @@ def test_cross_state_action_and_nodes():
             v = torch.tensor(
                 rng.normal(size=(2,)) + 1j * rng.normal(size=(2,)), dtype=torch.complex128
             )
-            _, jv = torch.func.jvp(node_safe_det, (M.detach(),), (u,))
+            jv = torch.func.jvp(node_safe_det, (M.detach(),), (u,))[1]
             (vj,) = torch.autograd.grad(node_safe_det(M), M, grad_outputs=v)
             assert (
                 abs(
@@ -1235,7 +1288,7 @@ def test_cross_state_action_and_nodes():
         torch.testing.assert_close(g_x, cot * sc_t.exp(), atol=1e-14, rtol=1e-13)
         torch.testing.assert_close(g_scale, (expected.conj() * cot).real, atol=1e-14, rtol=1e-13)
         u_dir = torch.tensor([0.2 + 0.7j, -0.5 + 0.3j], dtype=torch.complex128)
-        _, jv_sc = torch.func.jvp(lambda z: scale_amplitude(z, sc_t), (x_in.detach(),), (u_dir,))
+        jv_sc = torch.func.jvp(lambda z: scale_amplitude(z, sc_t), (x_in.detach(),), (u_dir,))[1]
         torch.testing.assert_close(jv_sc, u_dir * sc_t.exp(), atol=1e-14, rtol=1e-13)
 
 
@@ -1789,7 +1842,9 @@ def test_sampling_measures():
     mb_off, _ = gm_off.sample_measure(space, [fr_t0, t1], n_samples=16, generator=gen)
     la_all = _eval_log_abs_components(raw_comps_off, mb_off.configurations, 64)
     lns = [
-        0.0 if (ln := log_born_normalizer(rc, space=space)) is None else float(ln.item())
+        0.0
+        if (ln := log_born_normalizer(rc, space=space, device=la_all.device)) is None
+        else float(ln.item())
         for rc in raw_comps_off
     ]
     probs_off = torch.tensor([1.0, 1.0, 0.05], dtype=torch.float64)
@@ -2417,9 +2472,11 @@ def test_spin_and_orbital_sets(monkeypatch):
         H, state=st_sa, objective=NES(), optimizer=torch.optim.Adam(sa_fam.parameters(), lr=0.03)
     ).run(n_steps=40)
     est_sa = estimate_subspace(H, states=sa_fam, sampling=ExactSum(), measure_spin=True)
+    assert est_sa.spin_squared is not None
     assert float(est_sa.spin_squared.abs().max().item()) < 1e-12, (
         f"[U5.2] SA singlet S^2={est_sa.spin_squared}"
     )
+    assert est_sa.spin_variances is not None
     assert float(est_sa.spin_variances.abs().max().item()) < 1e-12
 
     # Subcase U5.3: Fixed Ms != pure S on Transformer & spin-dependent correlator; total-occ correlator preserves S
@@ -2434,6 +2491,7 @@ def test_spin_and_orbital_sets(monkeypatch):
         dtype=torch.float64,
     )
     est_tr = estimate_subspace(H, states=[tr], sampling=ExactSum(), measure_spin=True)
+    assert est_tr.spin_squared is not None
     assert est_tr.spin_squared[0].item() > 1e-3, (
         "[U5.3] random Transformer in Ms=0 is not spin-pure"
     )
@@ -2445,6 +2503,7 @@ def test_spin_and_orbital_sets(monkeypatch):
 
     sa_corr = ProductWavefunction(sa_d1, _TotalOccCorrelator())
     est_corr = estimate_subspace(H, states=[sa_corr], sampling=ExactSum(), measure_spin=True)
+    assert est_corr.spin_squared is not None
     assert abs(est_corr.spin_squared[0].item()) < 1e-12, (
         "[U5.3] total-occ correlator must preserve S^2"
     )
@@ -2460,19 +2519,52 @@ def test_spin_and_orbital_sets(monkeypatch):
         spin_tol=1e-4,
     )
     est_cp = estimate_subspace(H, states=[sa_cp], sampling=ExactSum(), measure_spin=True)
+    assert est_cp.spin_squared is not None
     assert sa_cp.spin_loss >= 0.0 and torch.isfinite(est_cp.spin_squared).all()
 
 
 # ---------------------------------------------------------------------------
 # U6: Distributed multi-state (fixed global samples, uneven/empty rank, solver, failure)
 # ---------------------------------------------------------------------------
+class _FaultOptimizer(torch.optim.Optimizer):
+    """Partially mutate a parameter and optimizer state to test atomic rollback."""
+
+    def __init__(self, params, *, mode="raise", fail=True):
+        super().__init__(params, defaults={})
+        self.mode = mode
+        self.fail = fail
+        self.calls = 0
+
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> float: ...
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
+        loss = None if closure is None else closure()
+        self.calls += 1
+        with torch.no_grad():
+            p = self.param_groups[0]["params"][0]
+            self.state[p]["probe"] = torch.ones_like(p)
+            p.add_(1.0)
+            if self.fail and self.mode == "raise":
+                raise RuntimeError("injected failure after partial update")
+            if self.fail and self.mode == "nonfinite":
+                p.fill_(float("inf"))
+        return loss
+
+
 def _dist_worker(rank, world_size, store_path, out_queue):
     from datetime import timedelta
 
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-    store = dist.FileStore(store_path, world_size)
     dist.init_process_group(
-        "gloo", store=store, rank=rank, world_size=world_size, timeout=timedelta(seconds=20)
+        "gloo",
+        init_method=Path(store_path).resolve().as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=20),
     )
     try:
         parallel = SampleParallel(dist.group.WORLD)
@@ -2739,30 +2831,12 @@ def _dist_worker(rank, world_size, store_path, out_queue):
             des_exc = type(exc).__name__
 
         # R2 regression: single-rank partial update raise & nonfinite roll back ALL ranks atomically
-        class _RankFaultOpt(torch.optim.Optimizer):
-            def __init__(self, params, *, fail: bool, mode: str):
-                super().__init__(params, defaults={})
-                self.fail = fail
-                self.mode = mode
-
-            @torch.no_grad()
-            def step(self, closure=None):
-                p = self.param_groups[0]["params"][0]
-                self.state[p]["probe"] = torch.ones_like(p)
-                p.add_(1.0)
-                if self.fail:
-                    if self.mode == "raise":
-                        raise RuntimeError("injected partial update error on rank 0")
-                    if self.mode == "nonfinite":
-                        p.fill_(float("inf"))
-                return None
-
         r2_rollbacks = {}
         for mode_name, exp_exc in (("raise", RuntimeError), ("nonfinite", NumericalFailure)):
             torch.manual_seed(623)
             m_f = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
             p_orig = next(m_f.parameters()).detach().clone()
-            opt_f = _RankFaultOpt(m_f.parameters(), fail=(rank == 0), mode=mode_name)
+            opt_f = _FaultOptimizer(m_f.parameters(), fail=(rank == 0), mode=mode_name)
             st_f = MultiState(space, model=m_f, sampling=ExactSum(), parallel=parallel)
             drv_f = ExcitedVMC(
                 H, state=st_f, objective=OverlapPenalty(), optimizer=opt_f, max_retries=0
@@ -3311,7 +3385,8 @@ def test_distributed_multistate(tmp_path: Path):
     store_path = str(tmp_path / "gloo_store")
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
-    proc_ctx = mp.spawn(_dist_worker, args=(3, store_path, q), nprocs=3, join=False)
+    proc_ctx = spawn(_dist_worker, args=(3, store_path, q), nprocs=3, join=False)
+    assert proc_ctx is not None
     try:
         deadline = perf_counter() + 60.0
         while not proc_ctx.join(timeout=max(0.1, deadline - perf_counter())):
@@ -3321,7 +3396,7 @@ def test_distributed_multistate(tmp_path: Path):
                 )
     except Exception:
         for proc in proc_ctx.processes:
-            if proc.is_alive():
+            if proc is not None and proc.is_alive():
                 proc.kill()
         raise
     records = {rec["rank"]: rec for rec in (q.get(timeout=15) for _ in range(3))}
@@ -3566,6 +3641,7 @@ def test_frozen_states_and_restart(tmp_path: Path):
     drv_split = build_nes_run()
     torch.manual_seed(555)
     cold, carried, _ = (drv_split.step() for _ in range(3))
+    assert cold.sampling is not None and carried.sampling is not None
     assert cold.sampling["sweeps_discarded"] == 4
     assert carried.sampling["sweeps_discarded"] == 2
     assert carried.sampling["sweeps_retained"] == 4
@@ -3695,24 +3771,6 @@ def test_frozen_states_and_restart(tmp_path: Path):
     # Subcase U7.4 (R2): Default atomic_step=True with max_retries=0 rolls back partial update & post-update inf,
     # non-numerical errors do NOT retry, exhausted retries restore RNGs, post-commit callback does not rollback,
     # and rollback failure marks driver uncontinuable
-    class _FaultOptimizer(torch.optim.Optimizer):
-        def __init__(self, params, mode="raise"):
-            super().__init__(params, defaults={})
-            self.mode = mode
-            self.calls = 0
-
-        @torch.no_grad()
-        def step(self, closure=None):
-            self.calls += 1
-            p = self.param_groups[0]["params"][0]
-            self.state[p]["probe"] = torch.ones_like(p)
-            p.add_(1.0)
-            if self.mode == "raise":
-                raise RuntimeError("injected failure after partial update")
-            if self.mode == "nonfinite":
-                p.fill_(float("inf"))
-            return None
-
     for mode_name, exp_exc, max_r, exp_calls in (
         ("raise", RuntimeError, 0, 1),
         (
@@ -3919,6 +3977,7 @@ def test_frozen_states_and_restart(tmp_path: Path):
 
     def _apply_stage(drv: ExcitedVMC, stg: dict[str, Any], *, prev_until: int | None) -> None:
         drv.state.n_samples = int(stg["n_tuples"])
+        assert isinstance(drv.preconditioner, MinSR)
         drv.preconditioner = replace(drv.preconditioner, diag_shift=float(stg["diag_shift"]))
         for g in drv.optimizer.param_groups:
             g["lr"] = float(stg["lr"])
@@ -3962,6 +4021,8 @@ def test_frozen_states_and_restart(tmp_path: Path):
 
         assert drv_res.iteration == drv_cont.iteration == 6
         assert drv_res.state.n_samples == drv_cont.state.n_samples == 32
+        assert isinstance(drv_res.preconditioner, MinSR)
+        assert isinstance(drv_cont.preconditioner, MinSR)
         assert drv_res.preconditioner.diag_shift == drv_cont.preconditioner.diag_shift == 2e-3
         assert drv_res.optimizer.param_groups[0]["lr"] == 3e-3
         for p_c, p_r in zip(
@@ -4037,6 +4098,50 @@ def test_frozen_states_and_restart(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # U8: Ritz whitening, rank deficiency, non-Hermitian NES matrix, transitions, degeneracy
 # ---------------------------------------------------------------------------
+def test_shuffled_chain_ritz_matches_independent_complex_pencils():
+    from nqs_torch.estimator._cross_state import _estimate_mcmc_tau_int, _jackknife_ritz
+
+    rng = np.random.default_rng(22735)
+    chains = np.repeat([-17, 5, 2**41, 2**44], 6)
+    times = np.tile(np.arange(6), 4)
+    perm = rng.permutation(len(times))
+    weights = rng.dirichlet(np.ones(len(times)))
+    f = rng.normal(size=(len(times), 3)) + 1j * rng.normal(size=(len(times), 3))
+    hf = rng.normal(size=f.shape) + 1j * rng.normal(size=f.shape)
+    expected = []
+    for omitted in np.unique(chains):
+        w = weights * (chains != omitted)
+        left = f.conj().T * w
+        gram, projected = left @ f, left @ hf
+        inv = np.linalg.inv(np.linalg.cholesky(gram))
+        white = inv @ ((projected + projected.conj().T) / 2) @ inv.conj().T
+        expected.append(np.linalg.eigvalsh(white))
+
+    def shuffled(x):
+        return torch.from_numpy(x[perm])
+
+    jk = _jackknife_ritz(
+        shuffled(weights),
+        shuffled(f),
+        shuffled(hf),
+        shuffled(chains),
+        1e-10,
+        2,
+        time_ids=shuffled(times),
+    )
+    assert jk.status == "valid" and jk.energies is not None
+    np.testing.assert_allclose(jk.energies.numpy(), expected, atol=1e-12, rtol=1e-12)
+
+    # A short chain is excluded. The two others are truncated to their common length.
+    labels = np.repeat([100, -2, 44], [3, 5, 6])
+    ticks = np.concatenate([np.arange(n) for n in (3, 5, 6)])
+    perm = rng.permutation(len(ticks))
+    values = ticks.astype(float)
+    values[-1] = 1000
+    tau = _estimate_mcmc_tau_int(shuffled(values), shuffled(labels), shuffled(ticks))
+    assert tau == pytest.approx(2.0)
+
+
 def test_ritz_transitions_and_degeneracy():
     H = _make_hubbard_3orb()
     space = H.space
@@ -4149,6 +4254,17 @@ def test_ritz_transitions_and_degeneracy():
     angles, dist_p = subspace_principal_angles(U_true, U_rot)
     assert float(angles.max().item()) < 1e-12 and dist_p < 1e-12
 
+    # A collapsed pair can share one exact root without spanning the full doublet.
+    collapsed = U_true[:, :1] * torch.tensor([1.0, 2.0j], dtype=U_true.dtype)
+    angles, dist_p = subspace_principal_angles(U_true, collapsed)
+    assert angles.shape == (1,) and angles.item() < 1e-7
+    assert dist_p == pytest.approx(1.0)
+    scaled = U_true * torch.tensor([1e-140, 1e140], dtype=torch.float64)
+    angles, dist_p = subspace_principal_angles(scaled, U_true[:, :1])
+    assert angles.shape == (1,) and dist_p == pytest.approx(1.0)
+    angles, dist_p = subspace_principal_angles(U_true, torch.zeros_like(U_true))
+    assert angles.numel() == 0 and dist_p == pytest.approx(2**0.5)
+
     # Subcase U8.5 (R3): Short-sample return contract (B=1,2,3), disabled jackknife,
     # mandatory 2-state rank-dropping counterexample, unequal chains, coalesced batch, and valid SE dims
     x_all_h = space.index.unrank(torch.arange(space.index.dimension))
@@ -4232,6 +4348,7 @@ def test_ritz_transitions_and_degeneracy():
     )
     assert est_2drop.energy_errors is None and est_2drop.gap_errors is None
     assert est_2drop.jackknife_energies is None and est_2drop.energy_sum_error is None
+    assert est_2drop.sampling_diagnostics["ritz_max_jackknife_variance_share"] is None
     assert est_2drop.sampling_diagnostics["statistical_status"] == "rank_unstable"
     assert est_2drop.sampling_diagnostics["min_replica_rank"] == 1
     assert est_2drop.sampling_diagnostics["state_importance_ess"] == [2.0, 2.0]
@@ -4281,6 +4398,28 @@ def test_ritz_transitions_and_degeneracy():
     )
     assert est_val.gap_errors is not None and len(est_val.gap_errors) == len(est_val.energies) - 1
 
+    # Duplicate configurations can share exact actions but never their sample weights.
+    repeated = mb_valid.configurations.repeat_interleave(2, dim=0)
+    for offsets in (torch.zeros(2), torch.tensor([-0.25, 0.5])):
+        shared = MeasureBatch(
+            repeated,
+            offsets.double().repeat(16),
+            weights=torch.arange(32, dtype=torch.float64),
+            chain_ids=torch.arange(4).repeat_interleave(8),
+            time_ids=torch.arange(8).repeat(4),
+        )
+        compact = estimate_subspace(H, states=fam1, sampling=shared, observables={"H": H})
+        direct = estimate_subspace(
+            H, states=fam1, sampling=shared, observables={"H": H}, execution="torch"
+        )
+        torch.testing.assert_close(compact.overlap, direct.overlap)
+        torch.testing.assert_close(compact.hamiltonian, direct.hamiltonian)
+        torch.testing.assert_close(compact.jackknife_energies, direct.jackknife_energies)
+        for key in ("n_distinct_physical_rows_local", "n_static_chains", "ritz_importance_ess"):
+            np.testing.assert_allclose(
+                compact.sampling_diagnostics[key], direct.sampling_diagnostics[key]
+            )
+
     # Independent leave-one-chain-out solves retain the covariance between roots.
     assert mb_valid.chain_ids is not None and est_val.jackknife_energies is not None
     omitted = []
@@ -4292,6 +4431,18 @@ def test_ritz_transitions_and_degeneracy():
         )
     replicas = torch.stack(omitted)
     torch.testing.assert_close(est_val.jackknife_energies, replicas)
+    # Omitting one high-influence chain can dominate uncertainty even at high weight ESS.
+    from nqs_torch.estimator._cross_state import _jackknife_variance_share
+
+    delta = replicas.numpy() - replicas.numpy().mean(axis=0)
+    sq = delta**2
+    share = est_val.sampling_diagnostics["ritz_max_jackknife_variance_share"]
+    for root, denom in enumerate(sq.sum(axis=0)):
+        if denom > 1e-20:
+            np.testing.assert_allclose(share[root], sq[:, root].max() / denom, atol=1e-9)
+    extreme = torch.tensor([[1e-200, 8.0]] * 3 + [[2e-200, 8.0]], dtype=torch.float64)
+    measured = _jackknife_variance_share(extreme)
+    assert measured is not None and measured[0] == pytest.approx(0.75) and measured[1] is None
     trace_se = replicas.sum(dim=1).std(unbiased=False) * math.sqrt(3)
     assert est_val.energy_sum_error is not None
     torch.testing.assert_close(est_val.energy_sum_error, trace_se)
@@ -4328,6 +4479,7 @@ def test_ritz_transitions_and_degeneracy():
     H_shifted = drv_ec.get_qc_hamiltonian(h1e=h1_ec, g2e=g2_ec, ecore=ecore_shift)
     est_base = estimate_subspace(H, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
     assert est_base.jackknife_energies is None and est_base.energy_sum_error is None
+    assert est_base.sampling_diagnostics["ritz_max_jackknife_variance_share"] is None
     est_sh = estimate_subspace(H_shifted, states=fam1, sampling=ExactSum(), degeneracy_gap_tol=1e-5)
     torch.testing.assert_close(
         est_sh.energies - ecore_shift, est_base.energies, atol=1e-11, rtol=1e-11
@@ -4393,6 +4545,7 @@ def test_memory_and_execution_paths(monkeypatch):
         memory=MemoryPolicy(budget_bytes=64 << 20),
     )
     plan_single = st_single.plan_memory(H)
+    assert plan_dup is not None and plan_single is not None
     assert plan_dup["resident_bytes"] == plan_single["resident_bytes"], (
         "[U9.2] resident backing storage must be deduplicated for shared parameters"
     )
@@ -4455,6 +4608,7 @@ def test_memory_and_execution_paths(monkeypatch):
     ev_mean = NES(energy_reduction="mean").evaluate(
         H, MultiState(space, model=fam_m, sampling=ExactSum()), need_tangent=True
     )
+    assert ev_mean.tangent is not None
     v_probe = torch.ones_like(ev_mean.force)
     torch.testing.assert_close(
         ev_mean.tangent.adjoint(ev_mean.tangent.jvp(v_probe)),
@@ -4526,7 +4680,7 @@ def test_memory_and_execution_paths(monkeypatch):
 
     # Budget that fits final X (R*P*8) but NOT construction peak must reject BEFORE allocating X
     ev_v2 = OverlapPenalty().evaluate(H, st_v, need_tangent=True)
-    assert ev_v2.tangent is not None
+    assert ev_v2.tangent is not None and ev_v2.target is not None
     final_x_bytes = int(len(ev_v2.target)) * ev_v2.tangent.n_parameters * 8
     peak_x_bytes = int(ev_v2.tangent.design_construction_peak_bytes or final_x_bytes)
     assert peak_x_bytes > final_x_bytes
@@ -4693,4 +4847,38 @@ def test_memory_and_execution_paths(monkeypatch):
     )
     assert _excited_identity(drv_id_tanh, "same-fp") != _excited_identity(drv_id_gelu, "same-fp")
     est_tr_mlp = estimate_subspace(H, states=[tr_mlp], sampling=ExactSum(), measure_spin=True)
+    assert est_tr_mlp.spin_squared is not None
     assert est_tr_mlp.spin_squared[0].item() > 1e-3
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_ordered_born_sweep(device):
+    from nqs_torch.sampler.rules import IndependentRule, LocalRule
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    space = Space([[Q()] * 4])
+    rows = torch.arange(4, device=device)[:, None]
+    family = StateCollection(
+        [_TableState(space, [1, 2, 3, 4]), _TableState(space, [4, 1, 2, -1])]
+    ).to(device)
+    jump = IndependentRule.from_model(space, rows, family, retry_occupied=True)
+    start = TupleSamplerState(configurations=rows.reshape(2, 2, 1).repeat(16, 1, 1))
+    n = len(start.configurations)
+    rng = torch.Generator(device=device).manual_seed(37)
+    ref_rng = rng.clone_state()
+
+    def draw(rule, generator, state):
+        sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0, n_chains=n)
+        return sampler.sample_tuples(space, family, n_tuples=n, generator=generator, state=state)
+
+    local = LocalRule()
+    _, mid = draw(local, ref_rng, start)
+    ref, end = draw(jump, ref_rng, mid)
+    batch, combined = draw((local, jump), rng, start)
+    assert mid is not None and end is not None and combined is not None
+    assert torch.equal(batch.configurations, ref.configurations)
+    torch.testing.assert_close(batch.log_measure, ref.log_measure)
+    assert torch.equal(rng.get_state(), ref_rng.get_state())
+    assert combined.attempts == 4 * n and combined.sweeps == 1
+    assert combined.accepted == mid.accepted + end.accepted

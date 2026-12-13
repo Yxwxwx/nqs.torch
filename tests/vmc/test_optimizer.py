@@ -108,6 +108,78 @@ def test_dense_solvers_against_complex_numpy_covariance():
         assert result.residual < 1e-12
 
 
+def test_dense_minsr_elides_only_exactly_zero_phase_derivatives():
+    class SignedModel(torch.nn.Module):
+        def __init__(self, slope):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.tensor([0.2, -0.1], dtype=torch.float64))
+            self.slope = slope
+
+        def forward(self, x):
+            real = x.to(self.theta.dtype) @ self.theta
+            phase = x[:, 0].double() * torch.pi + self.slope * self.theta[1] * x[:, 1]
+            return torch.complex(real, phase)
+
+    x = torch.tensor([[0, 1], [1, 0], [1, 1], [0, 0]]).repeat(128, 1)
+    weights = torch.arange(1, len(x) + 1, dtype=torch.float64)
+    weights /= weights.sum()
+    values = torch.complex(x[:, 0].double(), x[:, 1].double())
+    estimate = MonteCarloEstimate(SampleBatch(x), values, weights, (weights * values).sum())
+    solver = MinSR(0.1)
+    for slope in (0.0, 1e-18, 0.4):
+        deriv = LogDerivatives(SignedModel(slope), x, chunk_size=128)
+        qgt, counts = solver._dense_qgt(deriv, estimate, SampleParallel())
+        assert counts == (len(x) * (1 if slope == 0 else 2),)
+        full = QGT(deriv.jacobian(), weights)
+        target = estimate.centered_values
+        expected = full.solve(full.force(target), diag_shift=0.1)
+        actual = solver.solve(qgt, target, counts=counts)
+        torch.testing.assert_close(actual.direction, expected.direction, atol=1e-12, rtol=1e-12)
+
+
+def test_dense_minsr_chunks_derivatives_within_the_solve_budget():
+    class ComplexLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.zeros(64, dtype=torch.float64))
+
+        def forward(self, x):
+            features = x.to(self.theta.dtype)
+            return torch.complex(features @ self.theta, features.flip(1) @ self.theta)
+
+    rng = np.random.default_rng(291843)
+    x = rng.integers(0, 2, size=(17, 64))
+    weights = rng.random(len(x))
+    weights /= weights.sum()
+    values = rng.normal(size=len(x)) + 1j * rng.normal(size=len(x))
+    centered = values - weights @ values
+    jac = x + 1j * x[:, ::-1]
+    jac -= weights @ jac
+    metric = (jac.conj().T * weights) @ jac
+    force = 2 * (jac.conj().T @ (weights * centered)).real
+    expected = np.linalg.solve(metric.real + 0.1 * np.eye(x.shape[1]), force)
+    estimate = MonteCarloEstimate(
+        SampleBatch(torch.from_numpy(x)),
+        torch.from_numpy(values),
+        torch.from_numpy(weights),
+        torch.tensor(weights @ values),
+    )
+    # The full jacrev batch exceeds this cap. The retained Jacobian, a
+    # derivative chunk and the subsequent sample-space solve fit in stages.
+    budget = 48 * x.size + 24 * (2 * len(x)) ** 2
+    options = dict(chunk_size=len(x), parallel=SampleParallel())
+    model = ComplexLinear()
+    result = MinSR(0.1, memory_budget_bytes=budget)._direction_with_force(
+        model, estimate, **options
+    )
+    assert result is not None
+    solve, actual_force = result
+    torch.testing.assert_close(actual_force, torch.from_numpy(force))
+    torch.testing.assert_close(solve.direction, torch.from_numpy(expected))
+    with pytest.raises(MemoryError, match="limit"):
+        MinSR(0.1, memory_budget_bytes=budget - 1)._direction_with_force(model, estimate, **options)
+
+
 def test_nn_derivatives_and_streamed_sr_agree():
     torch.manual_seed(862)
     vacuum, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
@@ -297,6 +369,29 @@ def _check_tiled_factor_minsr(device, complex_phase, budget_mib, *, rows=687, hi
     torch.testing.assert_close(tiled_force, dense_force, atol=2e-11, rtol=2e-10)
     torch.testing.assert_close(tiled.direction, dense.direction, atol=5e-10, rtol=3e-9)
     assert tiled.residual < 1e-8
+
+
+def test_vmc_limit_credits_only_idle_public_segments(monkeypatch):
+    from nqs_torch import memory
+
+    device = torch.device("cuda:1")
+    idle = dict(device=1, active_size=0, total_size=600, segment_pool_id=(0, 0))
+    segments = [
+        idle,
+        dict(idle, active_size=1),
+        dict(idle, device=0),
+        dict(idle, segment_pool_id=(0, 1)),
+    ]
+    monkeypatch.setattr(memory, "available_memory", lambda *_: 400)
+    monkeypatch.setattr(memory, "is_nvidia", lambda _: True)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces: segments)
+    auto = memory.MemoryPolicy()
+    assert auto._limit(device, 100, reuse_segments=True) == 1000
+    assert auto._limit(device, 100) == 460
+    assert memory.MemoryPolicy(800)._limit(device, 100, reuse_segments=True) == 800
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
+    assert auto._limit(device, 100, reuse_segments=True) == 460
 
 
 def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():

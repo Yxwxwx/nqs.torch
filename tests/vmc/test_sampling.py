@@ -28,6 +28,7 @@ from nqs_torch.sampler.rules import (
     HamiltonianRule,
     IndependentRule,
     LocalRule,
+    SpinExchangeRule,
     UniformExcitationRule,
 )
 from nqs_torch.stats import energy_statistics
@@ -160,6 +161,36 @@ def test_energy_statistics_preserves_lag_pairs_with_sparse_time_ids():
     assert observed.autocorrelation_time == pytest.approx(expected.autocorrelation_time)
     assert observed.standard_error == pytest.approx(expected.standard_error)
     assert observed.effective_samples == pytest.approx(expected.effective_samples)
+
+
+def test_independent_table_reaches_narrow_intervals_and_corrects_actual_mass(monkeypatch):
+    # All four narrow intervals fit between adjacent FP32 values near one.
+    space = Space([[Q(groups=())] * 6])
+    for device in ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",):
+        rows = torch.arange(6, device=device)[:, None]
+        rule = IndependentRule(space, rows, [2**30, 1, 0, 1, 1, 1])
+        levels = 2**52
+        widths = rule._cdf.diff(prepend=rule._cdf.new_zeros(1))
+        assert int(rule._cdf[-1]) == levels
+        assert widths[2] == 0 and (widths[[1, 3, 4, 5]] > 0).all()
+        expected = widths.to(torch.float64) / levels
+        prior = torch.full_like(expected, 1 / 6)
+        torch.testing.assert_close(
+            rule._log_mass(rows, prior.log()).exp(), (expected + prior) / 2, atol=1e-15, rtol=0
+        )
+        # Hit both inclusive ends of every nonempty integer interval.
+        valid = widths.nonzero().flatten()
+        ends = rule._cdf[valid]
+        draws = torch.cat((ends - widths[valid], ends - 1))
+        rng = torch.Generator(device=device).manual_seed(987)
+        with monkeypatch.context() as scope:
+
+            def quantiles(high, size, *, device, generator):
+                assert high == levels and size == draws.shape and generator is rng
+                return draws
+
+            scope.setattr(torch, "randint", quantiles)
+            assert torch.equal(rule._draw_table(len(draws), rng), valid.repeat(2))
 
 
 def test_independent_rule_uses_total_mass_on_and_off_the_table():
@@ -362,6 +393,14 @@ def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
         )
         x = storage[:, ::2]
         x.copy_(sample)
+        if space.fermion_layout[0] == 2:
+            swapped, correction = SpinExchangeRule()(
+                space, x, generator=torch.Generator(device=x.device).manual_seed(924)
+            )
+            eligible = (x == 1).any(1) & (x == 2).any(1)
+            assert correction is None and space.contains(swapped).all()
+            assert torch.equal((swapped != x).sum(1), eligible.long() * 2)
+            assert torch.equal((x & 1) + (x >> 1), (swapped & 1) + (swapped >> 1))
         for rule in (FermionHopRule(), DoubleExcitationRule()):
             a = torch.Generator(device=x.device).manual_seed(923)
             b = a.clone_state()
@@ -556,3 +595,76 @@ def test_checkpoint_reads_legacy_manifest(tmp_path):
     assert torch.equal(model.weight, saved_weight)
     assert torch.equal(load_model_state(tmp_path)["weight"], saved_weight)
     assert torch.equal(optimizer.state[model.weight]["momentum_buffer"], model.weight.grad)
+
+
+def test_spin_exchange_conserves_occupations_and_has_symmetric_support():
+    groups = ("U1Fermi", "U1", "AbelianPG")
+    sites = [
+        [
+            Q(0, 0, 0, groups=groups),
+            Q(1, 1, g, groups=groups),
+            Q(1, -1, g, groups=groups),
+            Q(2, 0, 0, groups=groups),
+        ]
+        for g in (0, 1, 2, 3, 1, 2)
+    ]
+    space = Space(sites, sector={0: 6, 1: 0, 2: 0})
+    starts = torch.tensor([[1, 1, 2, 2, 3, 0], [0, 0, 3, 3, 3, 0]])
+    rule = SpinExchangeRule()
+    rng = torch.Generator().manual_seed(154)
+    x = starts[:1].expand(8192, -1)
+    y, ratio = rule(space, x, generator=rng)
+    assert ratio is None and space.contains(y).all()
+    assert torch.equal(y[:, 4:], x[:, 4:]) and ((x != y).sum(1) == 2).all()
+    choices, counts = y.unique(dim=0, return_counts=True)
+    assert len(choices) == 4 and (counts - 2048).abs().max() < 200
+    back, _ = rule(space, choices.repeat_interleave(2048, 0), generator=rng)
+    frequency = (back == x).all(1).reshape(4, -1).double().mean(1)
+    torch.testing.assert_close(frequency, torch.full_like(frequency, 0.25), atol=0.04, rtol=0)
+    for rows in (starts[1:], starts[:0]):
+        torch.testing.assert_close(rule(space, rows, generator=rng)[0], rows)
+    spinor = Space([[Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))]], sector={0: 1})
+    with pytest.raises(ValueError, match="spatial orbital"):
+        rule(spinor, torch.ones(1, 1, dtype=torch.long), generator=rng)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_ordered_metropolis_sweep(device):
+    from nqs_torch.memory import _proposal_tensors, _storage_bytes
+
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    space = Space([[Q()] * 4])
+    rows = torch.arange(4, device=device)[:, None]
+    weights = torch.tensor([1, 4, 9, 2], dtype=torch.float64, device=device)
+    local = LocalRule()
+    jump = IndependentRule(space, rows, weights.flip(0), table_probability=0.9)
+    with pytest.raises(ValueError, match="nonempty"):
+        MetropolisSampler(space, rule=())
+    with pytest.raises(ValueError, match="sweep_size"):
+        MetropolisSampler(space, rule=(local, jump), sweep_size=1)
+
+    def model(x):
+        return weights[x[:, 0]].log() / 2
+
+    start = SamplerState(rows.repeat(16, 1), sweeps=1)
+    n = len(start.configurations)
+    rng = torch.Generator(device=device).manual_seed(27)
+    ref_rng = rng.clone_state()
+    combined = MetropolisSampler(space, rule=(local, local, jump), n_chains=n)
+    size = _storage_bytes(rows.device, jump.storage_tensors())
+    assert _storage_bytes(rows.device, _proposal_tensors(combined)) == size > 0
+    batch, end = combined.sample(model, n_samples=2 * n, generator=rng, state=start)
+    assert end is not None and batch.log_psi is not None
+    current = start
+    accepted = 0
+    for draw in range(2):
+        for rule, count in ((local, 2), (jump, 1)):
+            sampler = MetropolisSampler(space, rule=rule, sweep_size=count, n_chains=n)
+            _, current = sampler.sample(model, n_samples=n, generator=ref_rng, state=current)
+            assert current is not None
+            accepted += current.accepted
+        assert torch.equal(batch.configurations[draw * n : (draw + 1) * n], current.configurations)
+    assert torch.equal(rng.get_state(), ref_rng.get_state())
+    assert end.sweeps == 3 and end.attempts == 6 * n and end.accepted == accepted
+    assert torch.equal(batch.log_psi, model(batch.configurations))

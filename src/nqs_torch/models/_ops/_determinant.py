@@ -13,9 +13,30 @@ def term_polar(matrices, coefficients, execution):
     return signs, logs, logs + coefficients.detach().abs().log()
 
 
-def accumulate_terms(total, peak, matrix, weight, execution):
+def _lu_polar(lu, pivots):
+    diagonal = lu.diagonal(dim1=-2, dim2=-1)
+    swaps = (pivots != torch.arange(1, lu.shape[-1] + 1, device=lu.device)).sum(-1)
+    return (1 - 2 * (swaps % 2)) * diagonal.sgn().prod(-1), diagonal.abs().log().sum(-1)
+
+
+def _consume_real_tile(matrix):
+    """Overwrite a private contiguous real inference tile with its transposed LU."""
+    # Like slogdet on row-major real inputs, factor the transpose. Supplying the
+    # same column-major view as output avoids a second batch of dense matrices.
+    lu = matrix.mT
+    pivots = lu.new_empty(lu.shape[:-1], dtype=torch.int32)
+    info = lu.new_empty(lu.shape[:-2], dtype=torch.int32)
+    torch.linalg.lu_factor_ex(lu, out=(lu, pivots, info))
+    return _lu_polar(lu, pivots)
+
+
+def accumulate_terms(total, peak, matrix, weight, execution, *, overwrite=False):
     """Accumulate a new [B, terms] tile at the larger of its and the running scale."""
-    signs, _, logs = term_polar(matrix, weight, execution)
+    if overwrite:
+        signs, logs = _consume_real_tile(matrix)
+        logs = logs + weight.detach().abs().log()
+    else:
+        signs, _, logs = term_polar(matrix, weight, execution)
     next_peak = torch.maximum(peak, logs.amax(1, keepdim=True))
     safe = torch.where(next_peak.isneginf(), 0.0, next_peak)
     terms = signs * weight.sgn() * (logs - safe).exp()
@@ -79,10 +100,9 @@ def _svd_cofactors(matrix, weight, scale):
 
 def _cofactors_from_lu(lu, pivots, weight, scale):
     order = lu.shape[-1]
-    diagonal = lu.diagonal(dim1=-2, dim2=-1)
-    swaps = (pivots != torch.arange(1, order + 1, device=lu.device)).sum(-1)
-    phase = (1 - 2 * (swaps % 2)) * diagonal.sgn().prod(-1) * weight.sgn()
-    logabs = diagonal.abs().log().sum(-1) + weight.abs().log() - scale
+    phase, logabs = _lu_polar(lu, pivots)
+    phase = phase * weight.sgn()
+    logabs = logabs + weight.abs().log() - scale
     identity = torch.eye(order, dtype=lu.dtype, device=lu.device).expand_as(lu)
     inverse_t = torch.linalg.lu_solve(lu, pivots, identity, adjoint=True).conj()
     return (

@@ -545,6 +545,81 @@ def _exact_windows(query, x, blocks_per_window):
         del result, joined
 
 
+def _site_amplitudes(x, bits):
+    """Square roots of smoothed one-site frequencies, conditional on the bra batch."""
+    labels = torch.arange(1 << bits, device=x.device)
+    counts = (x[:, :, None] == labels).sum(dim=0, dtype=torch.float64)
+    # The per-site denominator cancels between kets in the same row.
+    return ((counts + 0.5) / (len(x) + 0.5)).sqrt()
+
+
+def _occupation_prior(provider, x, budget):
+    """Freeze one proposal across all candidate and evaluation chunks."""
+    if (
+        provider.bits in (1, 2)
+        and provider.bits * x.shape[1] <= 64
+        and provider.slots <= 16384
+        and 1 < len(x) <= 65536
+        and (budget is None or x.numel() * (1 << provider.bits) <= budget // 8)
+    ):
+        return _site_amplitudes(x, provider.bits)
+    return None
+
+
+def _sample_occupation_block(
+    provider, batch, threshold, n_draws, generator, site_amplitudes, width, max_events, levels
+):
+    from .._kernels.triton.local_energy.sample import occupation_mass, sample_rows
+
+    # Partition candidate storage only. A separate CUDA RNG call per slice
+    # would change the draws and the generator offset for the next block.
+    if levels is None and len(batch) > width:
+        levels = torch.randint(
+            RNG_STEPS, (len(batch), 2, n_draws), device=batch.device, generator=generator
+        )
+    blocks = []
+    for start in range(0, len(batch), width):
+        rows = batch[start : start + width]
+        centers, padded = provider.rows(rows, True, padded=True)
+        proposal = occupation_mass(padded.values, padded.states, site_amplitudes, threshold)
+        offsets, selected, values, reweight, capacity = sample_rows(
+            padded.values,
+            threshold,
+            n_draws,
+            generator,
+            RNG_STEPS,
+            max_events=max_events,
+            proposal=proposal,
+            levels=None if levels is None else levels[start : start + len(rows)],
+        )
+        # Empty weak sets emit zero-valued events tagged with the negative bra index.
+        keys = torch.where(
+            selected >= 0,
+            padded.states[selected.clamp_min(0)],
+            centers[(-selected - 1).clamp_min(0)],
+        )
+        blocks.append((centers, padded.diagonal, offsets, keys, values, reweight, capacity))
+        if max_events is not None:
+            max_events -= len(values)
+        del padded, proposal, selected
+    return _join_sampled_rows(blocks)
+
+
+def _draw_blocks(x, draw_rows, work_rows, draws, generator):
+    """Keep CUDA random draws together when the event workspace splits a batch."""
+    for rows in x.split(draw_rows):
+        if len(rows) <= work_rows:
+            yield rows, None
+            continue
+        levels = torch.randint(
+            RNG_STEPS, (len(rows), 2, draws), device=x.device, generator=generator
+        )
+        for start in range(0, len(rows), work_rows):
+            part = slice(start, start + work_rows)
+            yield rows[part], levels[part]
+        del levels
+
+
 def _sample_packed_block(
     provider,
     batch,
@@ -556,33 +631,28 @@ def _sample_packed_block(
     max_events=None,
     candidate_budget=None,
     site_amplitudes=None,
+    levels=None,
 ):
-    from .._kernels.triton.local_energy.sample import occupation_mass, sample_rows, sample_segments
+    from .._kernels.triton.local_energy.sample import sample_rows, sample_segments
 
     limit = _STOCHASTIC_CANDIDATE_BYTES
     if candidate_budget is not None:
         limit = min(limit, candidate_budget)
-    # Add one word and one FP64 proposal mass to the coefficient and CDF
-    # buffers only when the complete candidate block fits. Keep the RNG blocks.
-    if site_amplitudes is not None and len(batch) * provider.slots * 40 <= limit:
-        centers, padded = provider.rows(batch, True, padded=True)
-        proposal = occupation_mass(padded.values, padded.states, site_amplitudes, threshold)
-        offsets, selected, values, reweight, capacity = sample_rows(
-            padded.values,
-            threshold,
-            n_draws,
-            generator,
-            RNG_STEPS,
-            max_events=max_events,
-            proposal=proposal,
-        )
-        # Empty weak sets emit zero-valued events tagged with the negative bra index.
-        keys = torch.where(
-            selected >= 0,
-            padded.states[selected.clamp_min(0)],
-            centers[(-selected - 1).clamp_min(0)],
-        )
-        return centers, padded.diagonal, offsets, keys, values, reweight, capacity
+    if site_amplitudes is not None:
+        # Coefficients, CDF, packed ket and FP64 proposal mass per candidate.
+        width = limit // (provider.slots * 40)
+        if width:
+            return _sample_occupation_block(
+                provider,
+                batch,
+                threshold,
+                n_draws,
+                generator,
+                site_amplitudes,
+                width,
+                max_events,
+                levels,
+            )
 
     # The coefficient and CDF buffers hold up to 24 bytes per slot.
     segmented = None
@@ -598,6 +668,7 @@ def _sample_packed_block(
             RNG_STEPS,
             source_count=len(provider.occupied_pairs) if direct else 0,
             max_events=max_events,
+            levels=levels,
         )
     else:
         centers, prototype, diagonal, orbital, fill = segmented(batch)
@@ -611,6 +682,7 @@ def _sample_packed_block(
             generator,
             RNG_STEPS,
             max_events=max_events,
+            levels=levels,
         )
     if direct:
         keys = provider.sample_states(centers, orbital, selected, values, reweight, generator)
@@ -638,25 +710,36 @@ def _packed_stochastic(
     slots = provider.packed_slots if direct else provider.slots
     value_budget = packed_direct_value_budget(x.device) if direct else 1 << 24
     row_chunk = min(chunk_size, max(1, value_budget // max(slots, n_draws)))
+    draw_rows = min(len(x), row_chunk)
     event_limit = _PACKED_STOCHASTIC_EVENTS
     workspace = evaluation.workspace
     if workspace is not None:
         # Account for the producer, selected paths, and old/new event tables.
         code_size = 8 * ((provider.bits * x.shape[1] + 63) // 64)
         event_bytes = 5 * (code_size + coefficient_size + 24)
-        batch_size = min(len(x), row_chunk)
         strong_slots = min(slots, getattr(provider, "strong_slots", slots))
-        peak_block = batch_size * (
+        row_bytes = (
             slots * (coefficient_size + 8) + n_draws * 16 + (strong_slots + n_draws) * event_bytes
         )
-        if peak_block > workspace:
+        peak_block = draw_rows * row_bytes
+        if peak_block > workspace and not direct:
+            # Keep one CUDA draw per original batch, even if available memory
+            # drops between VMC steps. Direct proposals interleave other draws.
+            levels_bytes = draw_rows * 16 * n_draws
+            row_chunk = (workspace - levels_bytes) // row_bytes
+            peak_block = levels_bytes + row_chunk * row_bytes
+        if row_chunk < 1 or peak_block > workspace:
             raise MemoryError("local energy budget cannot hold the stochastic proposal block")
         event_limit = min(event_limit, (workspace - peak_block) // event_bytes)
     record = torch.profiler.record_function if _profiler_enabled() else nullcontext
-    blocks, retained = [], 0
-    for start in range(0, len(x), row_chunk):
+    candidate_budget = None if workspace is None else workspace // 4
+    site_amplitudes = None
+    if not direct and (candidate_budget is None or candidate_budget >= provider.slots * 40):
+        # The candidate slice size does not constrain the separate frequency reduction.
+        site_amplitudes = _occupation_prior(provider, x, workspace)
+    blocks, retained, stop = [], 0, 0
+    for batch, levels in _draw_blocks(x, draw_rows, row_chunk, n_draws, generator):
         with record("local_energy.connections"):
-            batch = x[start : start + row_chunk]
             block = _sample_packed_block(
                 provider,
                 batch,
@@ -664,12 +747,16 @@ def _packed_stochastic(
                 n_draws,
                 generator,
                 direct=direct,
-                candidate_budget=None if workspace is None else workspace // 4,
+                candidate_budget=candidate_budget,
+                site_amplitudes=site_amplitudes,
+                levels=levels,
             )
             blocks.append(block)
             retained += len(block[4])
+            stop += len(batch)
+            del levels, block
             # Neighbor amplitudes can be reused across row blocks without sharing draws.
-            if start + row_chunk < len(x) and retained < event_limit:
+            if stop < len(x) and retained < event_limit:
                 continue
             centers, diagonal, offsets, keys, values, reweight, capacity = _join_sampled_rows(
                 blocks
@@ -691,6 +778,7 @@ def _packed_stochastic(
             )
         with record("local_energy.reduction"):
             energy, code = reduce_rows(diagonal, offsets, values, logs, inverse, capacity, reweight)
+        del centers, diagonal, offsets, keys, values, reweight, logs, inverse
         energies.append(energy)
         statuses.append(code)
     return _checked_results(energies, statuses)

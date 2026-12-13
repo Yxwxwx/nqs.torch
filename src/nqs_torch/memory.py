@@ -9,7 +9,7 @@ from typing import Literal
 
 import torch
 
-from ._backend import available_memory
+from ._backend import available_memory, is_nvidia
 
 _inference_budget = ContextVar[int | None]("inference_budget", default=None)
 
@@ -45,10 +45,24 @@ class MemoryPolicy:
         if not isinstance(self.tune, bool):
             raise TypeError("tune must be a bool")
 
-    def _limit(self, device, resident):
-        # The driver reports free memory, excluding the allocator's reserved
-        # pools. Do not assume unallocated pool bytes can all be reused.
+    def _limit(self, device, resident, *, reuse_segments=False):
         ceiling = resident + available_memory(device, 1 << 62)
+        if (
+            reuse_segments
+            and is_nvidia(device)
+            and (self.budget_bytes == "auto" or ceiling < self.budget_bytes)
+            and torch.cuda.get_allocator_backend() == "native"
+        ):
+            # Driver free memory excludes cached segments from previous steps.
+            # Count only complete idle segments in the ordinary allocator.
+            index = device.index if device.index is not None else torch.cuda.current_device()
+            ceiling += sum(
+                segment["total_size"]
+                for segment in torch.cuda.memory_snapshot(include_traces=False)
+                if segment["device"] == index
+                and segment.get("segment_pool_id") == (0, 0)
+                and segment["active_size"] == 0
+            )
         if self.budget_bytes == "auto":
             if device.type != "cuda":
                 return 2 << 30
@@ -118,7 +132,9 @@ def _storage_bytes(device, tensors):
 
 def _proposal_tensors(sampler):
     rule = getattr(sampler, "rule", None)
-    return getattr(rule, "storage_tensors", tuple)()
+    rules = rule if isinstance(rule, tuple) and not callable(rule) else (rule,)
+    for proposal in rules:
+        yield from getattr(proposal, "storage_tensors", tuple)()
 
 
 def _model_tensors(model):

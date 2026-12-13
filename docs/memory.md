@@ -25,7 +25,13 @@ A numeric `budget_bytes` caps the live workspaces covered by the planner—it do
 
 The planner deduplicates tensors by underlying storage so slices sharing one backing buffer are counted once, and estimates lazy optimizer states that will be allocated on the first optimizer step. Because custom `forward` passes, row providers, or third-party optimizers can allocate outside the planner's visibility, always monitor actual device and caching-allocator peak memory alongside `memory_report()`.
 
-If a step exhausts workspace after drawing configurations, the sampler and RNG streams may already have advanced; resume from an HDF5 checkpoint if you need to replay the exact sample stream.
+With PyTorch's native CUDA allocator, `MCState` and `MultiState` count fully idle segments in the ordinary pool toward the next step's workspace. They exclude private pools, partially occupied segments and pending frees. The explicit budget still applies.
+
+On one device, dense MinSR with replicated Cholesky sizes derivative chunks separately from the solve. The full weighted design and the sample Gram must still fit the preflight budget. A signed real wavefunction can return complex logs with phase zero or π. For large batches, the solver checks the phase derivatives and omits the corresponding rows only when every entry is exactly zero. This halves the Gram dimension without dropping any samples.
+
+For packed semistochastic local energy, the estimator can split an oversized batch after drawing its random levels. This keeps the same draws across smaller work windows. The level buffer and at least one row must fit.
+
+If a step exhausts workspace after drawing configurations, the sampler and RNG streams may already have advanced. Resume from an HDF5 checkpoint to replay the exact sample stream.
 
 ## Chunking, caching, and tile calibration
 

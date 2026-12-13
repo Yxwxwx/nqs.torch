@@ -13,7 +13,7 @@ from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
 from ._state import SampleBatch
-from .rules import ConstrainedRule
+from .rules import ConstrainedRule, _sweep_rules, _sweep_size
 
 
 @dataclass(frozen=True)
@@ -33,10 +33,12 @@ class SamplerState:
 class MetropolisSampler:
     """Sample with independent chains and one explicit device RNG per rank.
 
-    A sweep performs sweep_size proposals per chain on this rank. Cold chains
-    discard n_discard sweeps. Subsequent calls first refresh log amplitudes
-    at the current parameters and discard n_rethermalize sweeps. Discarded
-    sweeps advance the clock but do not enter acceptance statistics.
+    A single rule is repeated sweep_size times (default one). A tuple of
+    rules runs in order, with one Hastings decision per rule and a retained
+    observation only at the end of the sweep. Its length sets sweep_size.
+    Cold chains discard n_discard sweeps. Subsequent calls refresh log
+    amplitudes at the current parameters and discard n_rethermalize sweeps.
+    Discarded sweeps advance the clock and do not affect acceptance statistics.
 
     Powers below two sample from |ψ|**sampling_power and return Born importance
     weights. Use the same parallel group for this sampler and weight consumers.
@@ -50,7 +52,7 @@ class MetropolisSampler:
         *,
         rule=None,
         n_chains=128,
-        sweep_size=1,
+        sweep_size=None,
         n_discard=16,
         n_rethermalize=0,
         sampling_power=2.0,
@@ -62,9 +64,8 @@ class MetropolisSampler:
         self.parallel = parallel
         if not isfinite(self.sampling_power) or not 0 < self.sampling_power <= 2:
             raise ValueError("sampling_power must be finite and in (0, 2]")
-        self.n_chains, self.sweep_size, self.n_discard = map(
-            index, (n_chains, sweep_size, n_discard)
-        )
+        self.n_chains, self.n_discard = index(n_chains), index(n_discard)
+        self.sweep_size = _sweep_size(self.rule, sweep_size)
         self.n_rethermalize = index(n_rethermalize)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError(
@@ -104,8 +105,10 @@ class MetropolisSampler:
             )
         return ((2.0 - self.sampling_power) * (logabs - peak)).exp() if peak is not None else None
 
-    def _proposal(self, model, x, logs, generator):
-        proposed, correction = self.rule(self.space, x, generator=generator)
+    def _proposal(self, model, x, logs, generator, rule=None):
+        if rule is None:
+            rule = self.rule
+        proposed, correction = rule(self.space, x, generator=generator)
         if (
             proposed.dtype != torch.int64
             or proposed.device != x.device
@@ -124,9 +127,9 @@ class MetropolisSampler:
                 raise ValueError("proposal log ratios must be real [n_chains] on the same device")
         return candidate, new_logs, legal, correction
 
-    def _trial(self, model, x, logs, generator):
+    def _trial(self, model, x, logs, generator, rule=None):
         """Evaluate the log Hastings ratio, with zero weight for forbidden trials."""
-        candidate, new_logs, legal, correction = self._proposal(model, x, logs, generator)
+        candidate, new_logs, legal, correction = self._proposal(model, x, logs, generator, rule)
         valid = _valid_log(new_logs)
         invalid = (~valid).any()
         nonzero = valid & (new_logs.real != -torch.inf)
@@ -139,8 +142,10 @@ class MetropolisSampler:
             nonzero &= correction_valid & (correction != -torch.inf)
         return candidate, new_logs, log_alpha, legal & nonzero, invalid
 
-    def _transition(self, model, x, logs, generator):
-        candidate, new_logs, log_ratio, allowed, invalid = self._trial(model, x, logs, generator)
+    def _transition(self, model, x, logs, generator, rule=None):
+        candidate, new_logs, log_ratio, allowed, invalid = self._trial(
+            model, x, logs, generator, rule
+        )
         u = torch.rand(len(x), device=x.device, dtype=torch.float64, generator=generator)
         accept = allowed & (u.log() < log_ratio)
         return (
@@ -257,14 +262,16 @@ class MetropolisSampler:
             count = x.new_zeros(())
             invalid = ~_valid_log(logs).all()
         for i in range(discard + steps):
-            for _ in range(self.sweep_size):
+            for rule in _sweep_rules(self.rule, self.sweep_size):
                 if advance is None:
-                    next_x, logs, failure = self._transition(model, x, logs, generator)
+                    next_x, logs, failure = self._transition(model, x, logs, generator, rule)
                     invalid |= failure
                     if i >= discard:
                         count += (next_x != x).any(1).sum()
                 else:
-                    candidate, trial, legal, correction = self._proposal(model, x, logs, generator)
+                    candidate, trial, legal, correction = self._proposal(
+                        model, x, logs, generator, rule
+                    )
                     u = torch.rand(
                         n_chains, device=x.device, dtype=torch.float64, generator=generator
                     )

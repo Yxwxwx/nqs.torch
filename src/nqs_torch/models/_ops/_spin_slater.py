@@ -6,7 +6,7 @@ from math import ceil
 import torch
 
 from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_triton_cofactors
+from nqs_torch._dispatch import use_nvidia_triton, use_triton_cofactors
 
 from ._determinant import _cofactors, accumulate_terms, finish_sum, signed_log
 
@@ -198,14 +198,36 @@ def spin_slater(
         # Share the occupied spin factors and one batched LU launch across orbital sets.
         peak = spatial.new_full((len(spatial), 1), -torch.inf)
         total = spatial.new_zeros(len(spatial))
+        # Large real tiles are disposable here. Keep the usual backend for
+        # smaller batches, forward AD and unqualified device families.
+        reuse_lu = (
+            8 <= spatial.shape[-1] <= 16
+            and nvidia_arch(spatial.device) == (8, 9)
+            and torch.autograd.forward_ad._current_level < 0
+        )
+        fuse_spin = reuse_lu and use_nvidia_triton(spatial.device, execution)
         for orbitals in spatial.split(group_sets, dim=1):
             sets = orbitals.shape[1]
             for group, w in zip(factors.split(chunk), weights.split(chunk), strict=True):
-                ids = torch.arange(len(group), device=spins.device)
-                spin = group[ids[None, :, None], spins[:, None, :]]
-                matrices = (orbitals[:, :, None] * spin[:, None]).flatten(1, 2)
-                total, peak = accumulate_terms(total, peak, matrices, w.repeat(sets), execution)
-                del matrices, spin
+                large = len(orbitals) * sets * len(group) > 4096
+                if fuse_spin and large:
+                    from nqs_torch._kernels.triton.models.spin_product import spin_product
+
+                    matrices = spin_product(orbitals, spins, group)
+                else:
+                    ids = torch.arange(len(group), device=spins.device)
+                    spin = group[ids[None, :, None], spins[:, None, :]]
+                    matrices = (orbitals[:, :, None] * spin[:, None]).flatten(1, 2)
+                    del spin
+                total, peak = accumulate_terms(
+                    total,
+                    peak,
+                    matrices,
+                    w.repeat(sets),
+                    execution,
+                    overwrite=reuse_lu and large and matrices.is_contiguous(),
+                )
+                del matrices
         value, peak = finish_sum(total, peak, scale)
     else:
         value, peak = _SpinSum.apply(

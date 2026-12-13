@@ -1,7 +1,7 @@
 """Metropolis transition rules for ordinary int64 configuration tensors."""
 
 from dataclasses import dataclass, field
-from itertools import combinations, combinations_with_replacement, product
+from itertools import combinations, combinations_with_replacement, product, repeat
 from operator import index
 from typing import Protocol
 
@@ -22,6 +22,7 @@ __all__ = [
     "IndependentRule",
     "LocalRule",
     "MetropolisRule",
+    "SpinExchangeRule",
     "UniformExcitationRule",
 ]
 
@@ -31,9 +32,37 @@ class MetropolisRule(Protocol):
 
     Invalid local IDs or out-of-sector proposals are rejected by the sampler.
     A custom rule supplies the unconditional log ratio for every possible move.
+    Born NES can also call an optional propose_born(space, x, tuples, *, generator)
+    on the current row batch x and its [B,K,L] tuples. Return the same pair
+    with the reverse probability evaluated on the proposed tuples.
     """
 
     def __call__(self, space, x, *, generator) -> tuple[torch.Tensor, torch.Tensor | None]: ...
+
+
+def _sweep_size(rule, size):
+    """A tuple schedules complete MH transitions in deterministic order."""
+    if isinstance(rule, tuple) and not callable(rule):
+        if not rule or not all(callable(step) for step in rule):
+            raise ValueError("a sweep requires a nonempty tuple of callable proposal rules")
+        if size is not None and index(size) != len(rule):
+            raise ValueError("sweep_size must match the number of ordered proposal rules")
+        return len(rule)
+    return 1 if size is None else index(size)
+
+
+def _sweep_rules(rule, size):
+    if isinstance(rule, tuple) and not callable(rule):
+        # Staged runs can replace either field between sample calls.
+        _sweep_size(rule, size)
+        return rule
+    return repeat(rule, size)
+
+
+def _propose_row(rule, space, x, tuples, *, generator):
+    if tuples is not None and (propose := getattr(rule, "propose_born", None)) is not None:
+        return propose(space, x, tuples, generator=generator)
+    return rule(space, x, generator=generator)
 
 
 class LocalRule:
@@ -135,6 +164,27 @@ class FermionHopRule:
         occupations = x.gather(1, site)
         exchange = (occupations[:, 0] ^ occupations[:, 1]) & (1 << spin)
         return x.scatter(1, site, occupations ^ exchange[:, None]), None
+
+
+class SpinExchangeRule:
+    """Swap the spins of two singly occupied spatial orbitals.
+
+    Choose one up-only and one down-only site uniformly. If either set is
+    empty, stay put. Combine with charge-changing moves to explore different
+    spatial occupations.
+    """
+
+    def __call__(self, space, x, *, generator):
+        if space.fermion_layout[0] != 2:
+            raise ValueError("SpinExchangeRule requires spatial orbital occupations")
+        mask = torch.stack((x == 1, x == 2), dim=1)
+        count = mask.sum(-1)
+        u = torch.rand(count.shape, dtype=torch.float64, device=x.device, generator=generator)
+        rank = (u * count).long() + 1
+        chosen = (mask & (mask.cumsum(-1) == rank[..., None])).any(1)
+        # A swap preserves both set sizes, hence the reverse probability.
+        active = (count > 0).all(1, keepdim=True)
+        return torch.where(chosen & active, 3 - x, x), None
 
 
 class DoubleExcitationRule:
@@ -244,6 +294,12 @@ class CompositeRule:
             yield from getattr(rule, "storage_tensors", tuple)()
 
     def __call__(self, space, x, *, generator):
+        return self._propose(space, x, None, generator=generator)
+
+    def propose_born(self, space, x, tuples, *, generator):
+        return self._propose(space, x, tuples, generator=generator)
+
+    def _propose(self, space, x, tuples, *, generator):
         if self.probabilities is None:
             selected = torch.randint(
                 len(self.rules), (len(x),), device=x.device, generator=generator
@@ -258,7 +314,7 @@ class CompositeRule:
         candidate = x
         correction = torch.zeros(len(x), dtype=torch.float64, device=x.device)
         for i, rule in enumerate(self.rules):
-            proposed, log_ratio = rule(space, x, generator=generator)
+            proposed, log_ratio = _propose_row(rule, space, x, tuples, generator=generator)
             mask = selected == i
             candidate = torch.where(mask[:, None], proposed, candidate)
             if log_ratio is not None:

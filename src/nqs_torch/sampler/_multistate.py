@@ -29,7 +29,7 @@ from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
 
 from ._autoregressive import AutoregressiveSampler
-from .rules import ConstrainedRule
+from .rules import ConstrainedRule, _propose_row, _sweep_rules, _sweep_size
 
 
 def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
@@ -489,6 +489,30 @@ def _eval_det_log_abs(
     return _det_log_abs_from_phi(phi, row_scales, family, x_tuples, col_scales, chunk_size)
 
 
+def _mixture_density(components, log_w, comp_scales, guide, eps, chunk_size):
+    """Use the same unnormalized physical measure for MH moves and proposal construction."""
+    log_eps = log(eps) if eps > 0.0 else -float("inf")
+
+    def eval_log_u(
+        states_batch: torch.Tensor, known_log_r: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        la = _eval_log_abs_components(components, states_batch, chunk_size)
+        terms = log_w[None, :] + 2.0 * (la - comp_scales[None, :])
+        if eps > 0.0:
+            lr = (
+                guide.log_probability(states_batch).to(torch.float64)
+                if known_log_r is None
+                else known_log_r
+            )
+            g_term = (log_eps + lr)[:, None]
+            all_terms = torch.cat((terms, g_term), dim=1)
+        else:
+            all_terms = terms
+        return torch.logsumexp(all_terms, dim=1)
+
+    return eval_log_u
+
+
 class GuidedMixture:
     """Common-measure physical configuration sampler for Route A and cross-state evaluation.
 
@@ -546,6 +570,7 @@ class GuidedMixture:
         ):
             raise ValueError("fixed component log scales must be finite and used with Metropolis")
         self._fixed_measure_revision = None
+        self._fixed_measure_guide = None
         self.mode = mode
         self.rule = ConstrainedRule() if rule is None else rule
         self.guide_jump_prob = float(guide_jump_prob)
@@ -563,6 +588,67 @@ class GuidedMixture:
         if self.anchor_probe_size is not None and self.anchor_probe_size < 1:
             raise ValueError("anchor_probe_size must be positive when provided")
         self.diagnostics: dict[str, Any] = {}
+
+    def _weights(self, m, device):
+        fixed_scales = self.fixed_component_log_scales
+        if fixed_scales is not None and len(fixed_scales) != m:
+            raise ValueError(f"expected {m} fixed component log scales, got {len(fixed_scales)}")
+        if self.component_weights is not None:
+            if len(self.component_weights) != m:
+                raise ValueError(
+                    f"expected {m} component_weights, got {len(self.component_weights)}"
+                )
+            w_comp = torch.tensor(self.component_weights, dtype=torch.float64, device=device)
+        else:
+            w_comp = torch.ones(m, dtype=torch.float64, device=device)
+        return w_comp
+
+    def _bind_fixed_measure(self, target, components, guide):
+        roots = (target,) if isinstance(target, torch.nn.Module) else components
+        if isinstance(guide, torch.nn.Module):
+            roots = (*roots, guide)
+        revision = (
+            tuple((id(mod), mod.training) for root in roots for mod in root.modules()),
+            tuple(
+                (id(t), t._version) for root in roots for t in (*root.parameters(), *root.buffers())
+            ),
+            self.fixed_component_log_scales,
+            self.component_weights,
+            self.guide_strength,
+        )
+        if self._fixed_measure_revision is None:
+            self._fixed_measure_revision = revision
+            # Two instances of the same proposal class can assign different masses.
+            self._fixed_measure_guide = guide
+        elif self._fixed_measure_guide is not guide or revision != self._fixed_measure_revision:
+            raise ValueError("fixed mixture is stale; rebuild it for the changed target")
+
+    @torch.no_grad()
+    def fixed_log_measure(
+        self, space, target, x: torch.Tensor, *, chunk_size: int = 4096
+    ) -> torch.Tensor:
+        """Evaluate the fixed Metropolis log u(x) on local rows without drawing samples.
+
+        Requires explicit component scales. The model and mixture must stay frozen
+        across this call, warmup and production. A true node has log mass -inf.
+        """
+        if self.fixed_component_log_scales is None:
+            raise ValueError("fixed_log_measure requires fixed_component_log_scales")
+        size = index(chunk_size)
+        if size < 1:
+            raise ValueError("chunk_size must be positive")
+        rows = space.check(x)
+        components = _extract_components(target)
+        weights = self._weights(len(components), rows.device)
+        guide = _resolve_guide(space, self.guide)
+        self._bind_fixed_measure(target, components, guide)
+        if not len(rows):
+            return weights.new_empty(0)
+        scales = weights.new_tensor(self.fixed_component_log_scales)
+        log_u = _mixture_density(
+            components, weights.log(), scales, guide, self.guide_strength, size
+        )
+        return torch.cat([log_u(block) for block in rows.split(size)])
 
     @torch.no_grad()
     def sample_measure(
@@ -600,16 +686,7 @@ class GuidedMixture:
         components = _extract_components(target)
         m = len(components)
         fixed_scales = self.fixed_component_log_scales
-        if fixed_scales is not None and len(fixed_scales) != m:
-            raise ValueError(f"expected {m} fixed component log scales, got {len(fixed_scales)}")
-        if self.component_weights is not None:
-            if len(self.component_weights) != m:
-                raise ValueError(
-                    f"expected {m} component_weights, got {len(self.component_weights)}"
-                )
-            w_comp = torch.tensor(self.component_weights, dtype=torch.float64, device=device)
-        else:
-            w_comp = torch.ones(m, dtype=torch.float64, device=device)
+        w_comp = self._weights(m, device)
         log_w = w_comp.log()
 
         all_ar = all(_can_sample_ar(c) for c in components)
@@ -624,27 +701,7 @@ class GuidedMixture:
         )
 
         if fixed_scales is not None:
-
-            def bind_fixed_measure():
-                roots = (target,) if isinstance(target, torch.nn.Module) else components
-                revision = (
-                    tuple((id(mod), mod.training) for root in roots for mod in root.modules()),
-                    tuple(
-                        (id(t), t._version)
-                        for root in roots
-                        for t in (*root.parameters(), *root.buffers())
-                    ),
-                    fixed_scales,
-                    self.component_weights,
-                    self.guide_strength,
-                    gid,
-                )
-                if self._fixed_measure_revision is None:
-                    self._fixed_measure_revision = revision
-                elif revision != self._fixed_measure_revision:
-                    raise ValueError("fixed mixture is stale; rebuild it for the changed target")
-
-            before_collective(bind_fixed_measure)
+            before_collective(self._bind_fixed_measure, target, components, guide)
 
         if n_samples == 0:
             if effective_mode == "metropolis" and parallel.group is not None:
@@ -847,24 +904,7 @@ class GuidedMixture:
         )
 
         eps = self.guide_strength
-        log_eps = log(eps) if eps > 0.0 else -float("inf")
-
-        def eval_log_u(
-            states_batch: torch.Tensor, known_log_r: torch.Tensor | None = None
-        ) -> torch.Tensor:
-            la = _eval_log_abs_components(components, states_batch, chunk_size)
-            terms = log_w[None, :] + 2.0 * (la - comp_scales[None, :])
-            if eps > 0.0:
-                lr = (
-                    guide.log_probability(states_batch).to(torch.float64)
-                    if known_log_r is None
-                    else known_log_r
-                )
-                g_term = (log_eps + lr)[:, None]
-                all_terms = torch.cat((terms, g_term), dim=1)
-            else:
-                all_terms = terms
-            return torch.logsumexp(all_terms, dim=1)
+        eval_log_u = _mixture_density(components, log_w, comp_scales, guide, eps, chunk_size)
 
         def _init_chains_gm():
             # Rank-local chain initialization (including node-avoiding retries) completes
@@ -1060,6 +1100,9 @@ class NESMetropolis:
 
     Cold MCMC chains discard ``n_discard`` sweeps. Persistent chains instead
     discard ``n_rethermalize`` sweeps under the same measure as the retained draws.
+    In Born and guided MCMC, a tuple of rules schedules one pass of K
+    attempts per rule in order. Each attempt retains the existing guide
+    jump probability, so set it to zero to use only the specified rules.
     With ``replica_order="random"`` each chain independently picks a uniformly
     random replica at every attempt, with replacement.
     """
@@ -1073,7 +1116,7 @@ class NESMetropolis:
         rule=None,
         guide_jump_prob: float = 0.25,
         n_chains: int = 64,
-        sweep_size: int = 1,
+        sweep_size: int | None = None,
         n_discard: int = 16,
         n_rethermalize: int = 0,
         anchor_probe_batches: int = 8,
@@ -1101,7 +1144,13 @@ class NESMetropolis:
         if not 0.0 <= self.guide_jump_prob <= 1.0:
             raise ValueError("guide_jump_prob must lie in [0, 1]")
         self.n_chains = index(n_chains)
-        self.sweep_size = index(sweep_size)
+        self.sweep_size = _sweep_size(self.rule, sweep_size)
+        if (
+            isinstance(self.rule, tuple)
+            and not callable(self.rule)
+            and mode in ("ar_mh", "importance")
+        ):
+            raise ValueError("ordered proposal rules require born or guided mode")
         self.n_discard = index(n_discard)
         self.n_rethermalize = index(n_rethermalize)
         self.anchor_probe_batches = index(anchor_probe_batches)
@@ -1225,6 +1274,8 @@ class NESMetropolis:
                 "row_proposals_local": 0,
                 "row_changes_local": 0,
                 "chains_moved_local": 0,
+                "chains_changed_local": 0,
+                "replica_slots_changed_local": 0,
                 "retained_physical_rows_local": 0,
                 "acceptance_rate": None,
             }
@@ -1509,7 +1560,7 @@ class NESMetropolis:
             row_scales: torch.Tensor | None,
         ):
             nonlocal accepted_total, attempts_total, sweeps_done, rebalanced_total
-            for _ in range(self.sweep_size):
+            for rule in _sweep_rules(self.rule, self.sweep_size):
                 for replica in range(k):
                     selected = (
                         torch.randint(k, (n_chains,), device=device, generator=generator)
@@ -1534,7 +1585,13 @@ class NESMetropolis:
                             corr = lr_rows[rows] - prop_row_lr
                             legal = torch.ones(n_chains, dtype=torch.bool, device=device)
                         else:
-                            prop_raw, corr = self.rule(space, cur_row, generator=generator)
+                            prop_raw, corr = _propose_row(
+                                rule,
+                                space,
+                                cur_row,
+                                cur_x if self.mode == "born" else None,
+                                generator=generator,
+                            )
                             legal = space.contains(prop_raw)
                             prop_row = torch.where(legal[:, None], prop_raw, cur_row)
                             prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
@@ -1689,7 +1746,12 @@ class NESMetropolis:
                 attempts=attempts_total,
                 guide_identity=gid,
             )
-            moved, active = torch.stack((changes.sum(), changes.count_nonzero())).tolist()
+            # A chain can make several accepted moves and end where it started.
+            # Compare ordered slots after initialization, including any node retries.
+            changed = (cx != x).any(dim=-1)
+            moved, active, net_chains, net_slots = torch.stack(
+                (changes.sum(), changes.count_nonzero(), changed.any(dim=1).sum(), changed.sum())
+            ).tolist()
             self.diagnostics = {
                 "mode": self.mode,
                 "n_tuples_local": 0 if _warmup_only_sweeps is not None else n_tuples,
@@ -1702,6 +1764,8 @@ class NESMetropolis:
                 "row_proposals_local": attempts_total,
                 "row_changes_local": moved,
                 "chains_moved_local": active,
+                "chains_changed_local": net_chains,
+                "replica_slots_changed_local": net_slots,
                 "retained_physical_rows_local": 0 if not steps_needed else n_tuples * k,
                 "acceptance_rate": new_state.acceptance_rate,
                 "guide_identity": gid,

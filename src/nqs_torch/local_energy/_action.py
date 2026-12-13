@@ -36,7 +36,9 @@ from nqs_torch.memory import _inference_budget, _inference_workspace
 
 from ._api import (
     _distinct_packed_codes,
+    _draw_blocks,
     _join_sampled_rows,
+    _occupation_prior,
     _sample_packed_block,
     _unique_state_rows,
 )
@@ -395,14 +397,6 @@ def _event_rows(diagonal, strong, weak, draws):
     return torch.searchsorted(rows, boundaries), states, values, multiplier
 
 
-def _site_amplitudes(x, bits):
-    """Square roots of smoothed one-site frequencies, conditional on the bra batch."""
-    labels = torch.arange(1 << bits, device=x.device)
-    counts = (x[:, :, None] == labels).sum(dim=0, dtype=torch.float64)
-    # The per-site denominator cancels between kets in the same row.
-    return ((counts + 0.5) / (len(x) + 0.5)).sqrt()
-
-
 def _packed_action_blocks(
     provider, x, row_chunk, threshold, draws, generator, n_states, budget, *, direct=False
 ):
@@ -412,22 +406,26 @@ def _packed_action_blocks(
     pending_bytes = 80
     budget = 192 << 20 if budget is None else budget
     slots = (provider.packed_slots if direct else provider.slots) + draws
-    row_chunk = min(row_chunk, max(1, budget // ((event_bytes + pending_bytes) * slots)))
+    row_bytes = (event_bytes + pending_bytes) * slots
+    draw_rows = min(row_chunk, len(x))
+    row_chunk = min(draw_rows, max(1, budget // row_bytes))
+    # Two int64 uniforms per weak draw. Reserve their backing storage while
+    # processing smaller event windows. Direct sampling interleaves other draws.
+    if not direct and row_chunk < draw_rows:
+        level_bytes = 16 * draws
+        draw_rows = max(row_chunk, min(draw_rows, budget // (8 * level_bytes)))
+        if draw_rows > row_chunk:
+            budget -= draw_rows * level_bytes
+            row_chunk = max(1, budget // row_bytes)
+    else:
+        draw_rows = row_chunk
     retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
-    site_amplitudes = None
-    if (
-        not direct
-        and n_states > 1
-        and provider.bits in (1, 2)
-        and provider.bits * x.shape[1] <= 64
-        and provider.slots <= 16384
-        and 1 < len(x) <= 65536
-        and x.numel() * (1 << provider.bits) <= budget // 8
-    ):
-        site_amplitudes = _site_amplitudes(x, provider.bits)
+    site_amplitudes = (
+        _occupation_prior(provider, x, budget) if not direct and n_states > 1 else None
+    )
     blocks = []
     count = start = stop = 0
-    for batch in x.split(row_chunk):
+    for batch, levels in _draw_blocks(x, draw_rows, row_chunk, draws, generator):
         block = _sample_packed_block(
             provider,
             batch,
@@ -438,7 +436,9 @@ def _packed_action_blocks(
             max_events=budget // (event_bytes + pending_bytes),
             candidate_budget=budget // 4,
             site_amplitudes=site_amplitudes,
+            levels=levels,
         )
+        del levels
         size = len(block[4])
         if blocks and count + size > retained_limit:
             window = _join_sampled_rows(blocks)

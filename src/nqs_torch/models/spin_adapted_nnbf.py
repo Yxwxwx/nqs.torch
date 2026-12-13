@@ -433,7 +433,7 @@ class SpinAdaptedNNBF(nn.Module):
         occupations = (local & 1) + (local >> 1) if self.backbone is not None else None
         return occupations, rows, phase
 
-    def _evaluate(self, x, log_scale):
+    def _evaluate(self, x, log_scale, *, orbital_fn=None):
         check_shape(x, self._identity["sites"])
         factors, weights = self._spin_tensors()
         can_group = (
@@ -468,7 +468,7 @@ class SpinAdaptedNNBF(nn.Module):
         inference_chunk = self._inference_chunk(
             len(x), sample_chunk, term_chunk, factors, weights, can_group, budget
         )
-        backbone = self.backbone
+        backbone = self.backbone if orbital_fn is None else orbital_fn
         reuse = (
             backbone is not None
             and getattr(backbone, "rowwise_occupations", False) is True
@@ -592,6 +592,14 @@ class SpinAdaptedNNBF(nn.Module):
                 )
                 del gathered
         return result[0] if len(result) == 1 else torch.cat(result)
+
+    def log_derivative_factors(self):
+        """Expose exact row factors for a real sequential spatial backbone."""
+        from ._ops._spatial_factors import spatial_layout
+
+        if type(self) is not SpinAdaptedNNBF or self.execution != "auto":
+            return None
+        return spatial_layout(self)
 
     def precision_components(self):
         """Keep the spin representation and Slater assembly in their original dtype."""

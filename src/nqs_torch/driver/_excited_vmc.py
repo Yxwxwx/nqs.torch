@@ -214,8 +214,14 @@ class ExcitedVMC:
             "uncontinuable": self._uncontinuable,
         }
 
-    def step(self, *, diagnostics: bool = True) -> ExcitedVMCStep:
-        """Compute, apply, validate, and commit one variational update for Route A or Route B."""
+    def step(self, *, diagnostics: bool = True, monitor_update: bool = False) -> ExcitedVMCStep:
+        """Commit one variational update.
+
+        With monitor_update, report the input direction and realized parameter
+        displacement norms using the atomic step's rollback snapshot.
+        """
+        if monitor_update and not self.atomic_step:
+            raise ValueError("monitor_update requires the atomic_step rollback snapshot")
         if self._uncontinuable:
             raise RuntimeError(
                 f"ExcitedVMC driver is uncontinuable ({self._uncontinuable_reason}); "
@@ -355,10 +361,23 @@ class ExcitedVMC:
                     grad_norm = float(evaluation.force.norm().item())
 
                     def _apply_update_and_validate():
+                        # An optimizer hook can modify the gradient storage in place.
+                        direction_norm = (
+                            torch.linalg.vector_norm(raw_dir, dtype=torch.float64)
+                            if monitor_update
+                            else None
+                        )
                         for param, deriv in zip(params, direction_tensors, strict=True):
                             param.grad = deriv.to(dtype=param.dtype)
                         self.optimizer.step()
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
+                        if direction_norm is not None:
+                            assert snapshot is not None
+                            displacement = snapshot["model"].displacement_norm()
+                            norms = torch.stack((direction_norm, displacement)).tolist()
+                            step_diagnostics.update(
+                                direction_norm=norms[0], displacement_norm=norms[1]
+                            )
 
                     stage("update", before_collective, _apply_update_and_validate)
                     break

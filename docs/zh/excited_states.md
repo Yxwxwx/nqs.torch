@@ -72,6 +72,8 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 - **`MatrixFreeSR`**：完全通过 `tangent.matvec(v)`（JVP/VJP）求解，**绝不调用 `tangent.design_matrix()`**。
 - **`MultiState.prepare_memory_plan` / `plan_memory`**：将无 collective 的本地阶段峰值预检（常驻存储、冻结参考态、事务快照、objective 缓冲、预分配 $X$ 构造峰值与优化器状态）与跨 rank 预算归约分离，避免单 rank 预算不足导致其他 rank 挂起。`MemoryPolicy` 约束可规划 live storage，CUDA allocator 保留显存单独报告（`peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
 - 数值型 `chunk_size` 限制每次前向的批量。使用 `chunk_size="auto"` 和 `MemoryPolicy()` 时，CUDA 邻居前向、采样和求导分别规划批量。分子 `action_method="semistochastic"` 在冻结波函数上通过 GPU 整数 CDF 抽取弱连接，按实际抽取概率重加权，并在显存预算允许的窗口内只计算一次同一目标组态的振幅。重复出现的样本行各自独立抽取。可在 `memory_report()` 中查看 `neighbor_chunk_size` 和 `neighbor_workspace_bytes`。
+- 对于支持打包的多态矩阵行，弱连接抽样可结合矩阵元绝对值和整批输入的格点占据频率。候选缓冲区放不下整批时，程序会分块处理候选连接，复用同一批随机数。若连一个加权行也放不下，则按矩阵元绝对值抽样。两条路径都按实际提议概率重加权。
+- 复现打包的 semistochastic action 时，请固定软件版本、设备、输入顺序、chunk size 和随机数生成器状态。GPU 先生成整批抽样所需的整数，再分块处理连接。每行每次弱项抽样需要两个整数，共 16 字节。若随机数缓冲区超过连接工作区的八分之一，程序可缩小抽样批次。抽样批次或提议分布改变时，训练轨迹可能变化。
 
 对确定性的 GPU 模型，可在构造状态前为 `StateCollection` 设置 `family.cuda_graph_safe = True`。显存允许时，Born Metropolis 在 NVIDIA GPU 上用 CUDA Graph 重放固定批量的振幅前向。所有 head 都要满足捕获条件，只使用可捕获的张量操作和已注册的参数或 buffer，前向不能抽样、产生副作用或依赖变化的 Python 状态。每步都会读取原位更新的参数与新尺度。提案、接受判定和优化器更新都在图外执行。其他模型保留默认关闭。显存计划中的 `sampler_graph_bytes` 包含这部分开销。
 
@@ -100,13 +102,17 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
 
 `NESMetropolis(n_rethermalize=2)` 用当前模型更新持续链，并丢弃两个 sweep。每个 sweep 在每条链上尝试 `K * sweep_size` 次单行移动。冷链使用 `n_discard`，默认 `n_rethermalize=0` 保持原有抽样序列。`ExcitedVMC` 把丢弃和保留的 sweep 放在同一个 step 事务中。相同协议可直接续算。改变协议时可导入模型权重并重新初始化链。
 
+在阶段配置中设置 `warmup_sweeps`，可在阶段开始时额外热化一次。加入 `warmup_seed` 或直接调用 `state.warmup_chains(n_sweeps, seed=seed)`，即可用独立的随机流推进 walker，保持训练采样器和估计器的 RNG 状态不变。省略种子时沿用采样器的随机流。请为每次干预指定不同的种子，并避开训练种子。同一种子会在各 rank 上重启各自的随机流。热化改变下一批采样的起点，是否达到平衡仍需独立检查。
+
 `UniformExcitationRule(include_doubles=False)` 在全部单激发和一次原地不动中等概率抽样。SA-NNBF 示例中对应 `"uniform_single"`。`"single"` 先等概率选自旋通道，当两个通道的可选激发数不同时，每个激发的概率也不同。默认的 `UniformExcitationRule()` 还包含双激发。保存 checkpoint 时请将提议规则计入 fingerprint。
+
+空间轨道采用 `[empty, up, down, double]` 编码时，`SpinExchangeRule()` 从仅有自旋向上的轨道和仅有自旋向下的轨道中各均匀选一个，交换两者的自旋。任一集合为空时保持原组态。它能降低部分体系的自旋自相关，但可能减慢电荷混合。请搭配能改变空间占据的提议，例如在 SA-NNBF 示例中设置 `"proposal_rules": ["uniform", "single", "spin_exchange"]`，并分别检查自旋与电荷观测量。
 
 `NESMetropolis(replica_order="random")` 在每次尝试时为每条链随机选一行。默认 `"cyclic"` 依序遍历。`NES(coalesce_tuples=True)` 按出现次数合并重复的等权 Born tuples，只计算一次，并保留原始链记录。使用 semistochastic action 时，重复项共用一次估计。两项设置都会记录在 checkpoint 中。
 
 通过 `engine.step(diagnostics=True).diagnostics` 查看当前 rank 的不同物理组态数 `n_distinct_physical_rows_local` 和不同无序 tuple 数 `n_distinct_unordered_tuples_local`。交换行只改变行列式符号，log 导数相同，因此后一项把行排列不同的同一个 tuple 只计一次。两项均排除权重或次数为零的观测，用于检查批内重复。不同 rank 之间可能有重叠，不能相加估算全局覆盖或有效样本数。已有批次可直接调用 `batch.local_support_counts()`，训练时用 `diagnostics=False` 跳过额外排序。
 
-查看同一步的 `record.sampling`。原地不动的提议也可能被接受。`row_changes_local` 只统计被接受且实际换行的次数，`chains_moved_local` 统计至少动过一次的链数。两项都包括热化和保留样本的 sweeps，中途返回起点也算动过。可分别与 `row_proposals_local`、`active_chains_local` 对照。还需比较不同起点的独立链，仅靠组态数无法判断是否达到平稳分布。
+查看同一步的 `record.sampling`。原地不动的提议也可能被接受。`row_changes_local` 只统计被接受且实际换行的次数，`chains_moved_local` 统计至少动过一次的链数。两项都包括热化和保留样本的 sweeps，中途返回起点也算动过。MCMC 的 `chains_changed_local` 统计最终有序 tuple 与起点不同的链数，`replica_slots_changed_local` 统计相同位置上发生变化的行数。起点取初始化和节点重试完成后的组态，终点取最后一次 sweep 结束时的组态。即使末批只保留部分链，这两项也统计全部活跃链。可分别与 `row_proposals_local`、`active_chains_local` 对照。还需比较不同起点的独立链，仅靠组态数无法判断是否达到平稳分布。
 
 对于离散 Hamiltonian，`HamiltonianRule(H)` 按非对角矩阵元的绝对值抽取相邻组态，并向 Metropolis 提供反向提议概率修正。如果 Hamiltonian 的连接图有多个连通分量，可以混入其它提议以跨越分量。在费米子空间可使用 `CompositeRule((UniformExcitationRule(), HamiltonianRule(H)))`，这些规则均从 `nqs_torch.sampler.rules` 导入。SA-NNBF 示例的 `proposal_rules` 用 `"hamiltonian"` 选择这条规则。
 
@@ -122,7 +128,11 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 每次提议以概率 `p` 从权重表抽取，其余从 `H.space.constrained_proposal` 抽取。取 `0 < p < 1` 可保留完整扇区的支持。Hastings 比值使用两项相加后的正反向概率，目标仍为联合 Born 分布。表只影响提议，不能用于筛除样本或修改计数。独立提议仍可能被拒绝，保留的样本仍可能相关。
 
-用 `IndependentRule.from_model(H.space, rows, model, chunk_size=4096)` 从冻结的 log 振幅构表。单列权重正比于 $|\psi|^2$。多列时取表内振幅矩阵列空间投影的对角元，归一化后等于限制在表内的 Born tuple 单行边缘分布。表内需要满列秩。用 `rule.fingerprint()` 记录组态、归一化权重和混合比例的 SHA-256。模型后续更新不会修改表。
+设 `local` 和 `jump` 为两个提案规则。`NESMetropolis(mode="born", rule=(local, jump), guide_jump_prob=0)` 在每轮 sweep 中对每个 tuple 先尝试 K 次局部移动，再尝试 K 次跳转。每次单独做 Hastings 修正，最后每条链保留一个 tuple。严格按序时设置 `guide_jump_prob=0`，正值会允许 guide 随机替换任一次提案。重启指纹应包含规则顺序与冻结提案表的哈希。
+
+用 `IndependentRule.from_model(H.space, rows, model, chunk_size=4096)` 从冻结的 log 振幅构表。单列权重正比于 $|\psi|^2$。多列时取表内振幅矩阵列空间投影的对角元，归一化后等于限制在表内的 Born tuple 单行边缘分布。表内需要满列秩。模型后续更新不会修改表。
+
+抽样器将 $2^{52}$ 个整数分配给表中各项，每个正权重至少分到一个。抽样和 Hastings 校正使用同一组区间宽度，避免单个 FP32 均匀随机数跳过极窄的区间。`rule.fingerprint()` 包含组态、整数区间、混合比例和重试策略。切换抽样实现会改变 RNG 序列。精确重放旧版浮点提案表的 checkpoint 时，请使用保存时的软件版本。
 
 独立物理 Ritz 评价可参考[分子示例](../../examples/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。有训练链时，用已保存的组态初始化独立的 pilot 链和正式评价链。两条抽样流各用独立随机数，在各自冻结的测度下完成热化后才保留样本。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
 
@@ -134,7 +144,23 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 在分子示例的 `"evaluation"` 中设置 `"proposal_rules": ["uniform_single"]`，即可单独在评价阶段尝试单激发提议。未指定时，评价沿用顶层提议规则，不叠加恢复训练时构造的提议表。更换提议会保留目标密度，使用前需核对组合后的移动能否遍历整个目标扇区。
 
+物理评价链很少移动时，可以在 `evaluation` 的 `pilot_rows` 旁加入下面的字段，并保持 `guide_jump_prob` 小于 1。
+
+```json
+{"independent_proposal": {"max_rows": 200000, "max_centers": 16, "rule_probability": 0.5, "table_probability": 0.5}}
+```
+
+每个 rank 保留本地 pilot 和训练末态的所有组态，对出现最频繁的 `max_centers` 个组态加入 Hamiltonian 邻居。填 0 跳过邻居扩展，省略则扩展所有组态。不同组态数超过 `max_rows` 时停止构表。表权重通过 `sampler.fixed_log_measure(space, model, rows)` 计算，与正式 Metropolis 采样共用包含 guide 的未归一化对数密度。未触发 guide 跳转时，以 `rule_probability` 选择独立提议。独立提议以 `table_probability` 从表内抽取，其余从完整扇区抽取。Hastings 比值计入两个来源。
+
+从构表到评价结束，请固定模型、各分量的尺度和权重，并使用同一个 guide 实例。目标变化后需重建 sampler。自定义 guide 要在此期间保持概率分布不变。
+
+`missing_mass_lower_bound_local` 比较本 rank 正式样本去重后的总权重与冻结表的总权重，给出未观测组态概率的下界。正值说明至少遗漏了这么多概率，零值仍需结合前后半段漂移和逐根误差判断。
+
 查看各根误差用 `result.energy_errors`。查看能量和的误差用 `result.energy_sum_error`，它保留根之间的相关性，示例日志中对应 `ritz_sum_se_eh`。有效的 jackknife 会保留 `result.jackknife_energies[block, root]`。精确枚举、缺少必要的分块信息或 jackknife 失败时，这些统计量返回 `None`。
+
+在 `execution="auto"` 下，精确评价可以复用相同冻结测度下重复组态的波函数值和算符作用结果。统计时保留每次观测的权重、链编号与时间。满秩 jackknife 副本批量求解，秩检查失败时逐个求解，保留丢根诊断。
+
+用 `result.sampling_diagnostics["ritz_max_jackknife_variance_share"]` 检查每根的误差是否集中在单个块上。例如 0.8 表示逐块删去观测后，各副本能量相对均值的偏差平方和有 80% 来自同一个块。即使 importance ESS 很高，也应检查对应的链或时间段，保留全部观测。若某根的所有副本能量相同，该根返回 `None`。没有有效副本时整个字段返回 `None`。
 
 比较相近的冻结模型时，复用同一批物理样本，保持原始 `MeasureBatch.log_measure`、链编号、时间编号和分块一致。分别检查两个模型的覆盖和漂移。确认均为满秩且分块一致后，先对逐块删去观测得到的能量作差，再计算差值的标准误。
 
@@ -152,6 +178,23 @@ if a.jackknife_energies is not None and b.jackknife_energies is not None:
 冻结末态后，可用 `estimate_nes_matrix(H, states=..., sampling=NESMetropolis(mode="born"))` 配合独立 seed，分块累积 `solve(Phi, H_Phi)` 的 Born 均值。结果保留复特征值和各块矩阵。极端块值采用有界二进制缩放求谱，缩放无法保留矩阵动态范围时会报告数值错误。逐根分块误差按实部排序，近简并时根标签可能交换。`estimate_subspace` 独立检查物理 Gram、Ritz 谱和自旋。Born 训练要求行列式支持集覆盖非零的一阶贡献。可移动节点即使对 Born 能量的贡献为零，仍可能影响 force 和 metric，此时使用 guided sampling。
 
 检查 Born 链的初始化时，冻结模型，让一组链从上次的 walkers 出发，另一组从同一扇区独立起链。设原始批量包含 $B$ 次观测，$d$ 是 `batch.log_measure` 的最大值与最小值之差，$K$ 是目标态数，$D$ 是物理扇区维数。若每条链具有正确的平稳边缘分布，观测到至少这么大跨度的概率上界为 $\min(1,B\binom{D}{K}e^{-d})$。交换 tuple 的行保持行列式模长，因此非零无序 tuple 最多有 $\binom{D}{K}$ 个。这个界允许链之间相关。上界很小提示批次仍在热化，上界为一时无法判断。计算时需固定同一模型，使用精确的 determinant Born 目标，并将重复观测计入 $B$。
+
+### 检查 Born 采样中的单个组态
+
+冻结生成样本时的模型。即使 walker 一直在动，也可能长期停留在 Born 概率极低的区域。可以在判断收敛之前检查这些组态出现了多少次。
+
+```python
+import math
+from nqs_torch.sampler import born_log_marginal_bound
+
+log_upper = born_log_marginal_bound(model, batch.configurations)
+rare = log_upper <= math.log(1e-3) - math.log(H.space.index.dimension)
+print(rare.sum().item(), rare.numel())
+```
+
+传入基态原始组态 `[B,L]` 或有序 determinant tuple `[B,K,L]`。模型返回 `[B]` 或 `[B,K]` 的 log 振幅。结果形状为 `[B]` 或 `[B,K]`，保留每次重复访问。函数默认每块计算 4096 个不同组态，仅使用本 rank 提供的数据，要求振幅矩阵在这些组态上列满秩。
+
+对于 $K$ 列波函数，每个 tuple 位置的边缘概率等于列空间投影矩阵对应的对角元除以 $K$。仅用已观测的不同组态构造 Gram 矩阵可得到该概率的上界。固定 Born 分布下，若每次观测都具有平稳边缘分布，概率不超过 $10^{-3}/D$ 的组态的预期出现比例至多为 $10^{-3}$，即使观测之间存在相关性。$D$ 取实际扇区维数或已知上界。没有触发这一诊断也可能混合不足。保留所有标记的样本，不对 guided 样本套用该判据。检查历史批次时要恢复抽样当时的权重。
 
 ## 自旋适配模型的多空间轨道组扩展（`n_orbital_sets`）
 
@@ -180,11 +223,13 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --out
 python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 ```
 
-[冻结积分 NES 示例](../../examples/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform_single`、`uniform`、`global`、`hamiltonian`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
+[冻结积分 NES 示例](../../examples/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform_single`、`spin_exchange`、`uniform`、`global`、`hamiltonian`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
 
 对拍 PyNQS 的 SA-NNBF 时，在 manifest 的 `ansatz` 中设置 `"backbone": "spatial_mlp"`。每个态将电子或空穴占据数变换为 `2 * (n - 1)`，经过实数 SiLU MLP，用线性输出生成全部空间轨道集合。示例按 `seed + root` 在 CPU 上初始化 FP64 线性层，再将各态移到计算设备。跨库比较时要对齐电子或空穴表示、自旋树、隐藏层宽度、轨道集合数和初始权重。固定自旋函数允许相差一个整体相位。旧 manifest 省略 `backbone` 时仍使用 embedding 模型。
 
-使用 `--monitor-updates` 比较 checkpoint 边界的可训练参数哈希。`no_parameter_progress` 表示所记录区间两端的参数逐位相同。训练会继续，可通过独立的 Ritz 评价区分停滞与收敛。
+使用 `--monitor-updates` 比较 checkpoint 边界的参数哈希，并逐步记录两个 L2 范数。使用默认的原子更新时，也可直接调用 `engine.step(monitor_update=True)`。返回的 `diagnostics` 中，`direction_norm` 衡量 optimizer hook 执行前的更新方向，`displacement_norm` 衡量可训练参数的实际变化。例如，MinSR 方向范数从峰值回落后，AdamW 的动量仍可能推动参数继续移动。监测复用回滚快照，仅在开启时增加归约计算。
+
+`no_parameter_progress` 表示所记录区间两端的参数逐位相同。训练会继续，可通过独立的 Ritz 评价区分停滞与收敛。
 
 在示例配置中显式设置 `max_sgd_displacement` 可启用 `nqs_torch.optimizer.BoundedSGD`。它在自然梯度求解后对各参数组乘以学习率得到的 SGD 位移统一限幅，保留更新方向。上限和触发次数随 SGD 参数组写入 checkpoint，日志记录参数舍入前的原始和限幅位移范数。
 
@@ -205,7 +250,15 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 
 若要保持每条链的观测次数并增加独立轨迹，同时增加每个 rank 的 `sampler.n_chains` 和全局 `n_tuples`。单卡下，64 条链采 256 个元组与 256 条链采 1024 个元组，每条链都保留 4 次观测。只增加 `n_tuples` 会延长原有轨迹。若链几乎不移动，应先检查混合情况。
 
-每个阶段可单独设置 `sweep_size`、`n_rethermalize` 和 `action_method`。省略的字段沿用顶层 sampler 和 action 配置，重启后也一样。`warmup_sweeps` 仅在进入该阶段时额外热化一次。增加热化前，先核对所选提议能否到达相关组态。
+每个阶段可单独设置 `n_chains`、`sweep_size`、`n_rethermalize` 和 `action_method`。省略的字段沿用顶层 sampler 和 action 配置，重启后也一样。增加 `n_chains` 时，示例按原顺序循环复制各 rank 现有的 tuple，减少时保留前面的 tuple。副本共享起点。可用 `warmup_sweeps` 在阶段切换时额外热化一次，并检查后续混合情况。在阶段内重启时，程序直接恢复保存的链。
+
+在 Born 训练的第二阶段或后续阶段中加入同样的 `independent_proposal` 字段，即可从上一阶段所有 rank 的 walkers 构建冻结提议表。训练用 `IndependentRule.from_model` 计算 determinant 的单行边缘分布，优化器、随机流和 walkers 连续保留。在该阶段重启时，请将 `proposal-<step>.chk` 和 `state.chk` 一起保留，程序会用阶段起点重建提议表并校验哈希。省略该字段的阶段恢复本次训练的原始规则。训练和物理评价分别开启。
+
+阶段日志会把已存 walker 的不同组态数 `source_distinct_rows` 与相同 tuple 数 `source_tuples` 下的表内独立抽样预期 `table_iid_expected_rows` 放在一起。也可以对 `from_model` 构造的提案调用 `rule.expected_distinct_rows(n_tuples)`。若表内各行被一个 tuple 包含的概率为 $l_i$，独立抽取 $n$ 个 tuple 后的不同组态数期望为 $\sum_i[1-(1-l_i)^n]$。波函数本身高度集中时，即使独立抽样也可能只得到很少的组态。这个预期未计入表外分布，接近预期不能证明链已平衡或能量准确。
+
+如果表内提案经常抽到 tuple 中已有的行，可在训练阶段的 `independent_proposal` 内设置 `"retry_occupied": true`。Born NES 从最多四次独立抽取中选第一个未占用的行，四次都重复则留在原位。每次只评价一个候选，保留覆盖整个 sector 的分支。设已占用行的表内总概率为 $c$，未占用行的表内提案概率会乘以 $1+c+c^2+c^3$。Hastings 比分别使用更新前后 tuple 的占用概率。此选项默认关闭。重抽会增加查表开销，更多链发生移动时训练波动也可能增大，采用前请核对独立能量评价。
+
+连续几个阶段都设置这个字段，程序就会在每个阶段开始时重新构表。随着波函数变化，旧表可能越来越难提议出有效组态。检查链移动情况时，还要看不同无序 tuple 数和独立评价结果。
 
 排查弱项抽样噪声时，可以在最后一个阶段设置 `"action_method": "exact"`，保持采样配置不变。此时每个抽到的物理组态都计算全部 Hamiltonian 连接，仍有 tuple 抽样误差。单独排查链混合时，可设置 `"proposal_rules": ["uniform_single"]` 和 `"proposal_probabilities": [1.0]`，将 Born sampler 的 `guide_jump_prob` 设为零，保持 action 不变。
 

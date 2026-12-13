@@ -92,17 +92,19 @@ def make_model(H, kind: str, seed: int) -> nn.Module:
         from nqs_torch.models import ProductWavefunction, TensorNetworkWavefunction
 
         rng = np.random.default_rng(seed)
-        tn = qtn.TensorNetwork(
+        tn = qtn.MatrixProductState(
             [
-                qtn.Tensor(rng.normal(size=(4, 2)), inds=("s0", "b0")),
-                qtn.Tensor(rng.normal(size=(2, 4, 2)), inds=("b0", "s1", "b1")),
-                qtn.Tensor(rng.normal(size=(2, 4)), inds=("b1", "s2")),
-            ]
+                rng.normal(size=(4, 2)),
+                rng.normal(size=(2, 4, 2)),
+                rng.normal(size=(2, 4)),
+            ],
+            shape="lpr",
+            site_ind_id="s{}",
         )
         base = TensorNetworkWavefunction(
             H.space,
             tn,
-            site_inds=("s0", "s1", "s2"),
+            site_inds=tn.site_inds,
             trainable=True,
             memory_budget_bytes=128 << 20,
         )
@@ -212,6 +214,8 @@ def main():
             res_a = run_route_a(
                 H, kind, n_roots=args.n_roots, n_steps=args.n_steps, ed_vals=ed, use_mc=args.mc
             )
+            if res_a.spin_squared is None or res_a.physical_residual_norms is None:
+                raise RuntimeError("Route A requires spin and residual measurements")
             err_a = res_a.energies.numpy() - ed
             print(
                 f"[{kind} | Route A] E={np.round(res_a.energies.numpy(), 6)} "
@@ -220,6 +224,8 @@ def main():
             )
         if args.route in ("b", "both"):
             res_b = run_route_b(H, kind, n_roots=args.n_roots, n_steps=args.n_steps, use_mc=args.mc)
+            if res_b.spin_squared is None:
+                raise RuntimeError("Route B requires a spin measurement")
             err_b = res_b.energies.numpy() - ed
             print(
                 f"[{kind} | Route B] E={np.round(res_b.energies.numpy(), 6)} "

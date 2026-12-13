@@ -42,6 +42,8 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 - **电子–空穴对偶与精度。** `representation="auto"` 按有效粒子数较小的一侧自动在电子与空穴表示之间切换，并精确还原电子 Fock 相位。高阶行列式求和容易出现明显相消，建议使用 `float64` 并核查 $S^2$ 残差。
 - **分块前的组态复用。** 启用显存规划后，大批量 packed 组态可先按空间占据分组，再分块计算。$M_S=0$ 时，若所有实波函数具有相同的精确自旋反转相位规则，一对反转组态只需计算一个代表。乘以 Hamiltonian 矩阵元前会恢复相位和原始行序。自定义 backbone 若输出确定、逐行独立且前向无副作用，可设置 `rowwise_occupations = True` 启用复用。
 - **导数。** 上述复用仅用于冻结前向。符合条件的 V100 和 RTX 4090 D FP64 批次使用 Triton cofactor，保留行列式节点的多项式导数。用 `prepare_spin_expansion` 构建自旋展开计划，用 `SpinExpansion.from_state_dict` 恢复。
+- **自旋矩阵组装。** 在 RTX 4090 D 上，8–16 阶的大批量实数 FP64 推理可用一个 Triton kernel 完成自旋选择和轨道相乘，直接写入 LU 工作区，保持行列式符号和求和顺序。
+- **单态 MinSR。** 默认的实数 FP64 backbone 可用各 Linear 层的输入与输出端导数直接构造样本 Gram 矩阵，省去逐组态保存完整参数梯度的开销。自定义 `nn.Sequential` 若由无参数的占据数编码层和 MLP 构成，并满足 `real_orbitals = True` 与 `rowwise_occupations = True` 两项约定，也可自动启用。参数共享、冻结、安装 hook 或包含不支持的层时，使用通用求导路径。
 
 [examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 演示了两种展开方式及自定义自旋耦合树（coupling tree）。
 

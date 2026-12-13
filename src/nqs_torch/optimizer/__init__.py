@@ -473,6 +473,19 @@ class MinSR:
         )
         gram_bytes = 8 * n * (max(layout.counts) + 11) if layout.sharded else 24 * n**2
         work = 96 * b * p + 8 * n * width + gram_bytes
+        if parallel.size == 1 and self._legacy_solver and b and p:
+            # Only the complex Jacobian survives between derivative chunks.
+            # Centering and solving each use at most three B x P complex
+            # buffers for the scalar-shift path, after jacrev has returned.
+            jacobian_bytes = 16 * b * p
+            available = self.memory_budget_bytes - compute_operand_bytes() - jacobian_bytes
+            rows = max(1, available // (96 * p))
+            derivatives.chunk_size = min(derivatives.chunk_size, rows)
+            work = max(
+                jacobian_bytes + 96 * min(b, derivatives.chunk_size) * p,
+                3 * jacobian_bytes + 16 * p + 8 * b,
+                3 * jacobian_bytes + gram_bytes,
+            )
         if (
             self.gram_storage == "auto"
             and self.solver != "cholesky"
@@ -481,9 +494,19 @@ class MinSR:
             # Implicit dual fallback needs only row-sharded Jacobian/design + O(P) workspace.
             work = 96 * b * p + 64 * p
         _require_workspace(work, self.memory_budget_bytes, derivatives.x.device, parallel)
-        return QGT(
-            before_collective(derivatives.jacobian), estimate.weights, parallel=parallel
-        ), counts
+        jacobian = before_collective(derivatives.jacobian)
+        # Signed real amplitudes can have complex logs but zero phase derivatives.
+        # Above the tiled Gram threshold a single exact check avoids forming
+        # three zero blocks. Keep the collective layout fixed on multiple ranks.
+        if (
+            parallel.size == 1
+            and self._legacy_solver
+            and b >= 512
+            and not torch.count_nonzero(jacobian.imag)
+        ):
+            jacobian = jacobian.real
+            counts = (b,)
+        return QGT(jacobian, estimate.weights, parallel=parallel), counts
 
 
 @dataclass(frozen=True)

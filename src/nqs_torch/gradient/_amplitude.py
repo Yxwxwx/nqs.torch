@@ -120,6 +120,16 @@ class FrozenSnapshot:
         self._params = tuple(p.detach().clone() for p in model.parameters())
         self._buffers = tuple(b.detach().clone() for b in model.buffers())
 
+    @torch.no_grad()
+    def displacement_norm(self) -> torch.Tensor:
+        """L2 change of trainable parameters, reusing the rollback snapshot."""
+        norms = [
+            torch.linalg.vector_norm(param - saved, dtype=torch.float64)
+            for param, saved in zip(self.model.parameters(), self._params, strict=True)
+            if param.requires_grad
+        ]
+        return torch.linalg.vector_norm(torch.stack(norms))
+
     def restore(self) -> None:
         with torch.no_grad():
             for dst, src in zip(self.model.parameters(), self._params, strict=True):

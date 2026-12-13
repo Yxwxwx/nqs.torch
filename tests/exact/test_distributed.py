@@ -62,6 +62,7 @@ def test_row_sharded_ed_and_global_residual(distributed_device):
                 tol=5e-11,
             )
             assert result.global_dimension == len(dense)
+            assert result.basis_slice is not None
             assert len(result.eigenvectors) == result.basis_slice.stop - result.basis_slice.start
             torch.testing.assert_close(result.eigenvalues.cpu(), reference, atol=3e-10, rtol=0)
             payload = (result.basis_slice, result.eigenvectors.cpu())

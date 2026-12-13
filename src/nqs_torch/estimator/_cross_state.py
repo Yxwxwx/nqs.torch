@@ -17,6 +17,7 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction import amplitude_from_logs, log_scale_axes, model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import ActionMethod, apply_operator, apply_operator_pair
+from nqs_torch.local_energy._api import _unique_state_rows
 
 from ._spin import SpinSquaredOperator
 
@@ -74,7 +75,7 @@ class SubspaceEstimate:
 
 
 def _gram_column_norms(overlap: torch.Tensor) -> torch.Tensor:
-    diagonal = overlap.diagonal().real
+    diagonal = overlap.diagonal(dim1=-2, dim2=-1).real
     return diagonal.abs().sqrt().masked_fill(diagonal == 0, 1.0)
 
 
@@ -85,7 +86,7 @@ def _divide_ritz_coordinates(matrix: torch.Tensor, scale: torch.Tensor) -> torch
 
 
 def _equilibrate_ritz(matrix: torch.Tensor, norms: torch.Tensor) -> torch.Tensor:
-    rows, columns = norms[:, None], norms[None, :]
+    rows, columns = norms.unsqueeze(-1), norms.unsqueeze(-2)
     products = rows * columns
     subnormal = products < torch.finfo(norms.dtype).tiny
     # Both norms are below one for subnormal products, so divide by them separately.
@@ -234,16 +235,32 @@ def solve_generalized_ritz(
 def subspace_principal_angles(U: torch.Tensor, V: torch.Tensor) -> tuple[torch.Tensor, float]:
     """Compute principal angles (radians) and projector distance ||P_U - P_V||_F between subspaces.
 
-    Inputs ``U`` [D, m] and ``V`` [D, m] need not be orthonormal; QR orthonormalization
-    is performed internally. Suitable for degenerate and near-degenerate clusters.
+    Inputs ``U`` [D, m] and ``V`` [D, n] need not be orthonormal. The smaller
+    numerical rank determines the number of angles. Each unmatched dimension
+    contributes one to the squared distance, even for nested spans.
     """
+    if U.ndim != 2 or V.ndim != 2 or U.shape[0] != V.shape[0]:
+        raise ValueError("subspaces must be matrices with the same number of rows")
     dtype = torch.complex128 if (U.is_complex() or V.is_complex()) else torch.float64
-    qu, _ = torch.linalg.qr(U.to(dtype), mode="reduced")
-    qv, _ = torch.linalg.qr(V.to(dtype), mode="reduced")
+
+    def basis(x: torch.Tensor) -> torch.Tensor:
+        x = x.to(dtype)
+        if not x.numel():
+            return x[:, :0]
+        # A column's arbitrary wavefunction normalization must not decide its rank.
+        peak = x.abs().amax(dim=0)
+        q, r = torch.linalg.qr(x / torch.where(peak > 0, peak, 1.0), mode="reduced")
+        # QR alone fills missing dimensions with arbitrary orthogonal vectors.
+        left, sigma, _ = torch.linalg.svd(r, full_matrices=False)
+        tol = max(x.shape) * torch.finfo(sigma.dtype).eps * sigma[0]
+        rank = int((sigma > tol).sum())
+        return q if rank == q.shape[1] else q @ left[:, :rank]
+
+    qu, qv = basis(U), basis(V)
     svals = torch.linalg.svdvals(qu.mH @ qv).clamp(0.0, 1.0)
     angles = torch.acos(svals)
-    # ||P_U - P_V||_F^2 = 2 * sum(sin^2(theta_i))
-    proj_dist = float((2.0 * (1.0 - svals.square()).clamp_min(0.0).sum()).sqrt().item())
+    unmatched = abs(qu.shape[1] - qv.shape[1])
+    proj_dist = float((unmatched + 2.0 * (1.0 - svals.square()).sum()).sqrt())
     return angles, proj_dist
 
 
@@ -345,6 +362,18 @@ def _jackknife_error(replicas: torch.Tensor) -> torch.Tensor:
     return ((n - 1) / n * (replicas - replicas.mean(dim=0)).square().sum(dim=0)).sqrt()
 
 
+def _jackknife_variance_share(replicas: torch.Tensor | None) -> list[float | None] | None:
+    """Largest fraction of each root's jackknife variance due to a single block."""
+    if replicas is None:
+        return None
+    # Subtract a common reference first, so identical replicas give exact zeros.
+    delta = replicas - replicas[:1]
+    deviation = (delta - delta.mean(0)).abs()
+    scaled = deviation / deviation.amax(0)
+    shares = scaled.square().sum(0).reciprocal()
+    return [v if 0 < v <= 1 else None for v in shares.tolist()]
+
+
 DEFAULT_DEGENERACY_GAP_TOL: float = 1e-5
 
 
@@ -424,6 +453,39 @@ def _leave_one_block_sum(blocks: torch.Tensor) -> torch.Tensor:
     return left + right
 
 
+def _full_rank_replicas(
+    overlap: torch.Tensor, hamiltonian: torch.Tensor, rank_tol: float
+) -> torch.Tensor | None:
+    """Batch independent full-rank Ritz solves. Leave exceptional replicas to the scalar solver."""
+    dtype = torch.complex128 if overlap.is_complex() or hamiltonian.is_complex() else torch.float64
+    overlap = overlap.to(dtype)
+    norms = _gram_column_norms(overlap)
+    gram = _hermitian_part(_equilibrate_ritz(overlap, norms))
+    projected = _hermitian_part(_equilibrate_ritz(hamiltonian.to(dtype), norms))
+    if not (gram.isfinite().all() & projected.isfinite().all()):
+        return None
+    if gram.shape[-1] == 1:
+        if rank_tol >= 1 or not (gram.real > 0).all():
+            return None
+        energies = (projected.real / gram.real).squeeze(-1)
+    else:
+        try:
+            values, vectors = torch.linalg.eigh(gram)
+            if not (values[:, 0] > max(rank_tol, 0.0) * values[:, -1]).all():
+                return None
+            basis = vectors * values.rsqrt().unsqueeze(-2)
+            white = _hermitian_part(basis.mH @ projected @ basis)
+            if not white.isfinite().all():
+                return None
+            energies = torch.linalg.eigvalsh(white)
+        except torch.OutOfMemoryError:
+            raise
+        except RuntimeError:
+            # Some backends support individual solves only.
+            return None
+    return energies if energies.isfinite().all() else None
+
+
 def _jackknife_ritz(
     weights: torch.Tensor,
     f: torch.Tensor,
@@ -498,23 +560,22 @@ def _jackknife_ritz(
         "has_chain": chain_ids is not None and b_local > 0,
         "has_time": time_ids is not None and b_local > 0,
     }
+    chain_inverse = None
     if chain_ids is not None and b_local > 0:
-        uniq_c, cnt_c = torch.unique(chain_ids, return_counts=True)
+        uniq_c, chain_inverse, cnt_c = torch.unique(
+            chain_ids, sorted=True, return_inverse=True, return_counts=True
+        )
         local_meta["chain_counts"] = {
             int(c): int(n) for c, n in zip(uniq_c.tolist(), cnt_c.tolist(), strict=True)
         }
     else:
         local_meta["chain_counts"] = {}
 
-    if time_ids is not None and b_local > 0:
-        t_list = [int(v) for v in time_ids.tolist()]
-        local_meta["time_min"] = min(t_list)
-        local_meta["time_max"] = max(t_list)
-        local_meta["time_unique_count"] = len(set(t_list))
-    else:
-        local_meta["time_min"] = None
-        local_meta["time_max"] = None
-        local_meta["time_unique_count"] = 0
+    if time_ids is not None and b_local > 0 and len(local_meta["chain_counts"]) == 1:
+        times = torch.unique(time_ids, sorted=True)
+        local_meta.update(
+            time_min=int(times[0]), time_max=int(times[-1]), time_unique_count=len(times)
+        )
 
     all_meta = _all_gather_small(local_meta, parallel)
     b_global = sum(m["n"] for m in all_meta)
@@ -547,16 +608,16 @@ def _jackknife_ritz(
                 )
             scheme = "chain_groups"
             m_blocks = len(sorted_cids)
-            cid_to_blk = {cid: idx for idx, cid in enumerate(sorted_cids)}
-            if b_local > 0:
-                assert chain_ids is not None
-                local_block_idx = torch.tensor(
-                    [cid_to_blk[int(c)] for c in chain_ids.tolist()],
-                    dtype=torch.int64,
-                    device=device,
-                )
-            else:
+            if chain_inverse is None:
                 local_block_idx = torch.empty(0, dtype=torch.int64, device=device)
+            elif len(local_meta["chain_counts"]) == m_blocks:
+                local_block_idx = chain_inverse.to(device)
+            else:
+                cid_to_blk = {cid: idx for idx, cid in enumerate(sorted_cids)}
+                mapping = torch.tensor(
+                    [cid_to_blk[c] for c in local_meta["chain_counts"]], device=device
+                )
+                local_block_idx = mapping[chain_inverse.to(device)]
         else:
             # Single chain globally: require valid contiguous time_ids (never slice shuffled rows)
             all_nonempty_have_time = all(m["has_time"] for m in all_meta if m["n"] > 0)
@@ -632,13 +693,21 @@ def _jackknife_ritz(
     S_blocks_local = torch.zeros((m_blocks, k, k), dtype=mat_dtype, device=device)
     H_blocks_local = torch.zeros((m_blocks, k, k), dtype=mat_dtype, device=device)
     if b_local > 0:
-        wf_all = weights[:, None] * f
-        for blk in range(m_blocks):
-            mask = local_block_idx == blk
-            if bool(mask.any()):
-                wf_b = wf_all[mask]
-                S_blocks_local[blk] = wf_b.mH @ f[mask]
-                H_blocks_local[blk] = wf_b.mH @ h[mask]
+        # Group once, retaining the original summation order within each block.
+        order = local_block_idx.argsort(stable=True)
+        sizes = torch.bincount(local_block_idx, minlength=m_blocks).tolist()
+        if min(sizes) == max(sizes):
+            grouped = order.view(m_blocks, -1)
+            wf = f[grouped] * weights[grouped, None]
+            torch.bmm(wf.mH, f[grouped], out=S_blocks_local)
+            torch.bmm(wf.mH, h[grouped], out=H_blocks_local)
+        else:
+            # Distributed shards can own different fractions of each global block.
+            for blk, rows in enumerate(order.split(sizes)):
+                if len(rows):
+                    wf = weights[rows, None] * f[rows]
+                    S_blocks_local[blk] = wf.mH @ f[rows]
+                    H_blocks_local[blk] = wf.mH @ h[rows]
 
     S_blocks = parallel.sum_(S_blocks_local)
     H_blocks = parallel.sum_(H_blocks_local)
@@ -653,45 +722,54 @@ def _jackknife_ritz(
         sum_squares = fractions.square().sum(dim=0)
         chain_ess = sum_squares.masked_fill(sum_squares == 0, torch.inf).reciprocal().tolist()
 
-    eigs_list: list[torch.Tensor] = []
-    invalid_blocks = 0
-    invalid_reasons: list[str] = []
-    min_rep_rank: int | None = None
+    min_rep_rank: int | None = tgt_rank
+    stacked = _full_rank_replicas(S_omit, H_omit, rank_tol) if tgt_rank == k else None
+    if stacked is None:
+        eigs_list: list[torch.Tensor] = []
+        invalid_blocks = 0
+        invalid_reasons: list[str] = []
+        min_rep_rank = None
 
-    for S_loo, H_loo in zip(S_omit, H_omit, strict=True):
-        try:
-            res = solve_generalized_ritz(
-                S_loo, H_loo, rank_tol=rank_tol, require_full_rank=False, compute_nes_direct=False
+        for S_loo, H_loo in zip(S_omit, H_omit, strict=True):
+            try:
+                res = solve_generalized_ritz(
+                    S_loo,
+                    H_loo,
+                    rank_tol=rank_tol,
+                    require_full_rank=False,
+                    compute_nes_direct=False,
+                )
+            except ValueError:
+                invalid_blocks += 1
+                if "replica_ritz_failed" not in invalid_reasons:
+                    invalid_reasons.append("replica_ritz_failed")
+                min_rep_rank = 0
+                continue
+            rep_rank = int(res.effective_rank)
+            min_rep_rank = rep_rank if min_rep_rank is None else min(min_rep_rank, rep_rank)
+            if rep_rank != tgt_rank or not bool(torch.isfinite(res.energies).all()):
+                invalid_blocks += 1
+                reason = (
+                    "replica_rank_drop" if rep_rank != tgt_rank else "replica_nonfinite_energies"
+                )
+                if reason not in invalid_reasons:
+                    invalid_reasons.append(reason)
+                continue
+            eigs_list.append(res.energies)
+
+        # Strictly refuse to emit an ordinary jackknife SE if ANY replica dropped rank or failed
+        if invalid_blocks > 0 or len(eigs_list) != m_blocks:
+            status = "rank_unstable" if "replica_rank_drop" in invalid_reasons else "invalid_blocks"
+            return _invalid(
+                status,
+                tuple(invalid_reasons),
+                scheme=scheme,
+                min_rep_rank=min_rep_rank,
+                inv_blocks=invalid_blocks,
+                chain_ess=chain_ess,
             )
-        except ValueError:
-            invalid_blocks += 1
-            if "replica_ritz_failed" not in invalid_reasons:
-                invalid_reasons.append("replica_ritz_failed")
-            min_rep_rank = 0
-            continue
-        rep_rank = int(res.effective_rank)
-        min_rep_rank = rep_rank if min_rep_rank is None else min(min_rep_rank, rep_rank)
-        if rep_rank != tgt_rank or not bool(torch.isfinite(res.energies).all()):
-            invalid_blocks += 1
-            reason = "replica_rank_drop" if rep_rank != tgt_rank else "replica_nonfinite_energies"
-            if reason not in invalid_reasons:
-                invalid_reasons.append(reason)
-            continue
-        eigs_list.append(res.energies)
 
-    # Strictly refuse to emit an ordinary jackknife SE if ANY replica dropped rank or failed
-    if invalid_blocks > 0 or len(eigs_list) != m_blocks:
-        status = "rank_unstable" if "replica_rank_drop" in invalid_reasons else "invalid_blocks"
-        return _invalid(
-            status,
-            tuple(invalid_reasons),
-            scheme=scheme,
-            min_rep_rank=min_rep_rank,
-            inv_blocks=invalid_blocks,
-            chain_ess=chain_ess,
-        )
-
-    stacked = torch.stack(eigs_list, dim=0)  # [m_blocks, tgt_rank]
+        stacked = torch.stack(eigs_list, dim=0)  # [m_blocks, tgt_rank]
     return _JackknifeStats(
         energies=stacked,
         energy_errors=_jackknife_error(stacked),
@@ -718,22 +796,18 @@ def _estimate_mcmc_tau_int(
     """Estimate integrated autocorrelation time tau_int from per-chain time series."""
     if chain_ids is None or time_ids is None or len(series) < 8:
         return None
-    chains = torch.unique(chain_ids)
-    if len(chains) == 0:
+    # Stable lexicographic order, without a full-length mask per chain.
+    _, lengths = torch.unique(chain_ids, sorted=True, return_counts=True)
+    valid = lengths >= 4
+    eligible = lengths[valid]
+    if not len(eligible):
         return None
-    vals_per_chain = []
-    for cid in chains:
-        mask = chain_ids == cid
-        if int(mask.sum().item()) < 4:
-            continue
-        order = torch.argsort(time_ids[mask])
-        vals_per_chain.append(series[mask][order].to(torch.float64))
-    if not vals_per_chain:
-        return None
-    t_len = min(len(v) for v in vals_per_chain)
-    if t_len < 4:
-        return None
-    mat = torch.stack([v[:t_len] for v in vals_per_chain], dim=0)  # [C, T]
+    t_len = int(eligible.min())
+    starts = (lengths.cumsum(0) - lengths)[valid]
+    by_time = time_ids.argsort(stable=True)
+    order = by_time[chain_ids[by_time].argsort(stable=True)]
+    indices = starts[:, None] + torch.arange(t_len, device=starts.device)
+    mat = series[order[indices]].to(torch.float64)
     centered = mat - mat.mean()
     var = float(centered.square().mean().item())
     if var <= 1e-30:
@@ -749,16 +823,40 @@ def _estimate_mcmc_tau_int(
     return float(max(1.0, tau))
 
 
-def _physical_support(x, weights, chain_ids):
+def _frozen_rows(space, x, log_u, execution):
+    """Reuse exact actions only for rows with the same frozen measure."""
+    if len(x) < 2:
+        return x, log_u, None
+    dims = getattr(space, "dims", None)
+    if dims is not None and (
+        len(dims) != x.shape[1] or not ((x >= 0) & (x < x.new_tensor(dims))).all()
+    ):
+        raise ValueError("physical rows contain invalid local state IDs")
+    unique, inverse = _unique_state_rows(x, dims, execution)
+    if len(unique) == len(x):
+        return x, log_u, None
+    scales = log_u.new_full((len(unique),), -torch.inf)
+    scales.scatter_reduce_(0, inverse, log_u, reduce="amax")
+    if not torch.equal(scales[inverse], log_u):
+        return x, log_u, None
+    return unique, scales, inverse
+
+
+def _physical_support(x, weights, chain_ids, inverse=None):
     """Count distinct positive-weight configurations and static retained chains on this rank."""
     active = weights > 0
-    states, labels = torch.unique(x[active], dim=0, return_inverse=True)
-    result = {"n_distinct_physical_rows_local": len(states)}
+    if inverse is None:
+        states, labels = torch.unique(x[active], dim=0, return_inverse=True)
+        distinct = len(states)
+    else:
+        labels = inverse[active]
+        distinct = len(labels.unique())
+    result = {"n_distinct_physical_rows_local": distinct}
     if chain_ids is not None:
         _, chains, lengths = torch.unique(
             chain_ids.to(x.device)[active], return_inverse=True, return_counts=True
         )
-        first = torch.full_like(lengths, len(states))
+        first = torch.full_like(lengths, len(x))
         last = torch.full_like(lengths, -1)
         first.scatter_reduce_(0, chains, labels, reduce="amin")
         last.scatter_reduce_(0, chains, labels, reduce="amax")
@@ -956,20 +1054,28 @@ def estimate_subspace(
             "sampling must be ExactSum, GuidedMixture, or a MeasureBatch for estimate_subspace"
         )
 
+    # Keep every observation for statistics. Never share independent stochastic actions.
+    rows, measure, inverse = x, log_u, None
+    if not is_exact and action_method == "exact" and execution == "auto":
+        rows, measure, inverse = before_collective(_frozen_rows, space, x, log_u, execution)
+
+    def restore(value):
+        return value if inverse is None else value[inverse]
+
     # Global per-column balance scale s_a (identical for f, h, and every observable o)
-    col_scales = _column_log_scales(family, x, chunk_size, parallel)
+    col_scales = _column_log_scales(family, rows, chunk_size, parallel)
     # Total log_scale_{ia} = 0.5 * log_u[i] + col_scales[a]
     # Then f_{ia} = exp(-col_scales[a]) psi_a(x_i) / sqrt(u(x_i))
     #      h_{ia} = exp(-col_scales[a]) (H psi_a)(x_i) / sqrt(u(x_i))
-    total_scale = 0.5 * log_u[:, None] + col_scales[None, :]
+    total_scale = 0.5 * measure[:, None] + col_scales[None, :]
 
     def local_amplitude_and_action():
-        f = _eval_family_amplitudes_frozen(family, x, total_scale, chunk_size)
+        f = _eval_family_amplitudes_frozen(family, rows, total_scale, chunk_size)
         if action_method != "exact" and action_threshold > 0.0:
             h, h_pair = apply_operator_pair(
                 H,
                 family,
-                x,
+                rows,
                 log_scale=total_scale,
                 chunk_size=chunk_size,
                 execution=execution,
@@ -982,14 +1088,15 @@ def estimate_subspace(
             h = apply_operator(
                 H,
                 family,
-                x,
+                rows,
                 log_scale=total_scale,
                 chunk_size=chunk_size,
                 execution=execution,
                 method="exact",
             )
+            h = restore(h)
             h_pair = h
-        return f, h, h_pair
+        return restore(f), h, h_pair
 
     f, h, h_pair = before_collective(local_amplitude_and_action)
 
@@ -1048,12 +1155,13 @@ def estimate_subspace(
             apply_operator,
             s2_op,
             family,
-            x,
+            rows,
             log_scale=total_scale,
             chunk_size=chunk_size,
             execution=execution,
             method="exact",
-        ).to(mat_dtype)
+        )
+        s2_act = restore(s2_act).to(mat_dtype)
         S2_sub = parallel.sum_(wf.mH @ s2_act)
         S2_ritz = (C.mH @ S2_sub @ C).diagonal().real
         spin_sq = S2_ritz
@@ -1074,12 +1182,13 @@ def estimate_subspace(
                 apply_operator,
                 op,
                 family,
-                x,
+                rows,
                 log_scale=total_scale,
                 chunk_size=chunk_size,
                 execution=execution,
                 method="exact",
             )
+            o_act = restore(o_act)
             o_dtype = torch.promote_types(mat_dtype, o_act.dtype) if len(x) > 0 else mat_dtype
             if parallel.group is not None:
                 o_is_c = bool(
@@ -1185,13 +1294,14 @@ def estimate_subspace(
         ritz_importance_ess=root_imp_ess,
         ritz_max_importance_weight=root_max_imp_w,
         ritz_time_halves=time_halves,
+        ritz_max_jackknife_variance_share=_jackknife_variance_share(jackknife_energies),
         mcmc_tau_int=tau_int,
         mcmc_tau_int_convention="positive_sequence_lag_on_local_trace_Re_sum_conj_f_h",
         has_negative_variance=bool((variances < 0).any()),
         **jk_diag,
     )
     if not is_exact:
-        support = before_collective(_physical_support, x, weights, chain_ids)
+        support = before_collective(_physical_support, x, weights, chain_ids, inverse)
         sampling_diag.update(support)
         # Chains are rank-local. Distinct physical rows can overlap across ranks.
         totals = parallel.sum_(

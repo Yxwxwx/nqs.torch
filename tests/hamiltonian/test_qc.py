@@ -13,7 +13,9 @@ def test_segmented_qc_sampling_preserves_integer_draws():
         pytest.skip("requires CUDA")
     pytest.importorskip("triton")
     from nqs_torch._kernels.triton.local_energy.sample import sample_rows, sample_segments
+    from nqs_torch.hamiltonian._local_rows import semistochastic_rows
     from nqs_torch.hamiltonian._proposal import RNG_STEPS
+    from nqs_torch.hamiltonian._qc_occupations import OccupationTemplates
 
     sites, electrons = 42, 20
     rng = np.random.default_rng(318)
@@ -31,7 +33,8 @@ def test_segmented_qc_sampling_preserves_integer_draws():
         row[rng.choice(sites, electrons, replace=False)] |= 1
         row[rng.choice(sites, electrons, replace=False)] |= 2
     batch = torch.as_tensor(x, device="cuda")
-    provider = h._plan.logical
+    _, _, provider = semistochastic_rows(h, batch, "auto", nvidia=True)
+    assert isinstance(provider, OccupationTemplates)
     centers, diagonal, orbital, values = provider.sample_data(batch)
     codes, dtype_source, diag, orb, fill = provider.sample_segments(batch)
     torch.testing.assert_close((codes, diag, orb), (centers, diagonal, orbital))
