@@ -31,6 +31,6 @@ class ObjectiveEvaluation:
 
 
 class ExcitedObjective(Protocol):
-    """Protocol implemented by Route A (OverlapPenalty) and Route B (NES)."""
+    """Objective interface shared by overlap penalties and NES."""
 
     def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation: ...

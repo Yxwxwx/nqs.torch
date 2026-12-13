@@ -163,16 +163,9 @@ def _deserialize_sampler_state(payload, existing, device):
         data = dict(payload["fields"])
         data["configurations"] = data["configurations"].to(device)
         return SamplerState(**data)
-    if kind == "MeasureSamplerState":
-        return MeasureSamplerState(
-            configurations=payload["configurations"].to(device=device, dtype=torch.int64).clone(),
-            sweeps=int(payload["sweeps"]),
-            accepted=int(payload["accepted"]),
-            attempts=int(payload["attempts"]),
-            guide_identity=payload.get("guide_identity"),
-        )
-    if kind == "TupleSamplerState":
-        return TupleSamplerState(
+    if kind in ("MeasureSamplerState", "TupleSamplerState"):
+        cls = MeasureSamplerState if kind == "MeasureSamplerState" else TupleSamplerState
+        return cls(
             configurations=payload["configurations"].to(device=device, dtype=torch.int64).clone(),
             sweeps=int(payload["sweeps"]),
             accepted=int(payload["accepted"]),

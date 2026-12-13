@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite, log
 from operator import index
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal, Self
 
 import torch
 
@@ -242,87 +242,51 @@ class TupleBatch:
 
 
 @dataclass
-class MeasureSamplerState:
+class _ChainState:
+    _kind: ClassVar[str]
+
+    configurations: torch.Tensor
+    sweeps: int = 0
+    accepted: int = 0
+    attempts: int = 0
+    guide_identity: str | None = None
+
+    @property
+    def acceptance_rate(self) -> float | None:
+        return self.accepted / self.attempts if self.attempts else None
+
+    def get_state(self) -> dict[str, Any]:
+        return {
+            "kind": self._kind,
+            "configurations": self.configurations.detach().clone(),
+            "sweeps": int(self.sweeps),
+            "accepted": int(self.accepted),
+            "attempts": int(self.attempts),
+            "guide_identity": self.guide_identity,
+        }
+
+    def set_state(self, payload: dict[str, Any]) -> None:
+        device = self.configurations.device
+        self.configurations = payload["configurations"].to(device=device, dtype=torch.int64).clone()
+        self.sweeps = int(payload["sweeps"])
+        self.accepted = int(payload["accepted"])
+        self.attempts = int(payload["attempts"])
+        self.guide_identity = payload.get("guide_identity")
+
+    def clone(self) -> Self:
+        return replace(self, configurations=self.configurations.detach().clone())
+
+
+class MeasureSamplerState(_ChainState):
     """Persistent chain state for GuidedMixture MCMC."""
 
-    configurations: torch.Tensor
-    sweeps: int = 0
-    accepted: int = 0
-    attempts: int = 0
-    guide_identity: str | None = None
-
-    @property
-    def acceptance_rate(self) -> float | None:
-        return self.accepted / self.attempts if self.attempts else None
-
-    def get_state(self) -> dict[str, Any]:
-        return {
-            "kind": "MeasureSamplerState",
-            "configurations": self.configurations.detach().clone(),
-            "sweeps": int(self.sweeps),
-            "accepted": int(self.accepted),
-            "attempts": int(self.attempts),
-            "guide_identity": self.guide_identity,
-        }
-
-    def set_state(self, payload: dict[str, Any]) -> None:
-        device = self.configurations.device
-        self.configurations = payload["configurations"].to(device=device, dtype=torch.int64).clone()
-        self.sweeps = int(payload["sweeps"])
-        self.accepted = int(payload["accepted"])
-        self.attempts = int(payload["attempts"])
-        self.guide_identity = payload.get("guide_identity")
-
-    def clone(self) -> "MeasureSamplerState":
-        return MeasureSamplerState(
-            configurations=self.configurations.detach().clone(),
-            sweeps=self.sweeps,
-            accepted=self.accepted,
-            attempts=self.attempts,
-            guide_identity=self.guide_identity,
-        )
+    _kind = "MeasureSamplerState"
 
 
-@dataclass
-class TupleSamplerState:
+class TupleSamplerState(_ChainState):
     """Persistent [n_chains, K, L] chain state for NESMetropolis."""
 
-    configurations: torch.Tensor
-    sweeps: int = 0
-    accepted: int = 0
-    attempts: int = 0
-    guide_identity: str | None = None
-
-    @property
-    def acceptance_rate(self) -> float | None:
-        return self.accepted / self.attempts if self.attempts else None
-
-    def get_state(self) -> dict[str, Any]:
-        return {
-            "kind": "TupleSamplerState",
-            "configurations": self.configurations.detach().clone(),
-            "sweeps": int(self.sweeps),
-            "accepted": int(self.accepted),
-            "attempts": int(self.attempts),
-            "guide_identity": self.guide_identity,
-        }
-
-    def set_state(self, payload: dict[str, Any]) -> None:
-        device = self.configurations.device
-        self.configurations = payload["configurations"].to(device=device, dtype=torch.int64).clone()
-        self.sweeps = int(payload["sweeps"])
-        self.accepted = int(payload["accepted"])
-        self.attempts = int(payload["attempts"])
-        self.guide_identity = payload.get("guide_identity")
-
-    def clone(self) -> "TupleSamplerState":
-        return TupleSamplerState(
-            configurations=self.configurations.detach().clone(),
-            sweeps=self.sweeps,
-            accepted=self.accepted,
-            attempts=self.attempts,
-            guide_identity=self.guide_identity,
-        )
+    _kind = "TupleSamplerState"
 
 
 class ExactSum:
@@ -514,7 +478,7 @@ def _mixture_density(components, log_w, comp_scales, guide, eps, chunk_size):
 
 
 class GuidedMixture:
-    """Common-measure physical configuration sampler for Route A and cross-state evaluation.
+    """Sample a shared physical measure for overlap penalties and cross-state evaluation.
 
     Samples from an unnormalized mixture over candidate/reference states plus a full-support
     guide r(x):

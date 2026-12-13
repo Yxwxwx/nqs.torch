@@ -339,7 +339,7 @@ def _column_log_scales(
 
 @dataclass(frozen=True)
 class _JackknifeStats:
-    """Uniform return contract for Ritz leave-one-block-out jackknife statistics (R3)."""
+    """Leave-one-block-out jackknife statistics for the Ritz spectrum."""
 
     energy_errors: torch.Tensor | None
     gap_errors: torch.Tensor | None

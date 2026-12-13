@@ -1,4 +1,4 @@
-"""Route A: normalized overlap penalty, sequential deflation, and subspace projector penalty."""
+"""Normalized overlap penalty, sequential deflation, and subspace projector penalty."""
 
 from __future__ import annotations
 
@@ -149,7 +149,7 @@ class AdaptiveBetaSchedule:
 
 
 class OverlapPenalty:
-    """Route A objective: L_k = <psi|H|psi>/N + sum_{j<k} beta_j |<phi_j|psi>|^2 / (N_j N).
+    """Overlap penalty L_k = <psi|H|psi>/N + sum_{j<k} beta_j |<phi_j|psi>|^2 / (N_j N).
 
     Supports both ``mode='state_sum'`` (per-reference normalized overlap penalties with
     explicit energy-unit multipliers ``beta``) and ``mode='subspace_projector'``
@@ -236,7 +236,7 @@ class OverlapPenalty:
                 )
 
     def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation:
-        """Evaluate Route A objective, exact complex amplitude force, and optional metric tangent."""
+        """Evaluate the overlap penalty, exact complex amplitude force, and optional metric tangent."""
         model = state.model
         if int(getattr(model, "n_states", 1)) != 1:
             raise ValueError(

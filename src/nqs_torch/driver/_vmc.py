@@ -3,7 +3,6 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from operator import index
 from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
 
@@ -15,6 +14,8 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
 from nqs_torch.gradient._log_derivatives import unflatten
 from nqs_torch.stats import EnergyStats, energy_statistics
+
+from ._loop import run_steps
 
 
 class _InvalidUpdate(FloatingPointError, NumericalFailure):
@@ -66,7 +67,7 @@ class VMC:
                 torch.cuda.synchronize(device)
 
         def stage(name, fn, *args, **kwargs):
-            start = perf_counter()
+            start = perf_counter() if diagnostics else 0.0
             with torch.profiler.record_function(f"vmc::{name}"):
                 value = fn(*args, **kwargs)
             if diagnostics:
@@ -256,13 +257,4 @@ class VMC:
 
     def run(self, n_steps, *, callback=None, log_every=1):
         """Run a fixed number of steps and observe the selected pre-update results."""
-        n_steps, log_every = index(n_steps), index(log_every)
-        if n_steps < 0 or log_every < 1:
-            raise ValueError("n_steps must be nonnegative and log_every positive")
-        result = None
-        for step in range(n_steps):
-            observe = self.iteration % log_every == 0 or step == n_steps - 1
-            result = self.step(diagnostics=observe)
-            if callback is not None and observe:
-                callback(result)
-        return result
+        return run_steps(self, n_steps, callback, log_every)

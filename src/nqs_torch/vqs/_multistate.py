@@ -239,7 +239,7 @@ class MultiState:
         objective=None,
         n_samples: int | None = None,
     ) -> dict[str, Any] | None:
-        """Rank-local, strictly collective-free lifecycle memory plan (R1 + R4).
+        """Estimate memory on this rank without invoking collectives.
 
         Computes stage-wise unique live storage peaks without mutating ``self`` or
         invoking any distributed collective so callers can coordinate failures via

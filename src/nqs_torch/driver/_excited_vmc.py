@@ -1,4 +1,4 @@
-"""Unified excited-state VMC optimization driver composing Route A and Route B objectives."""
+"""Variational optimization with a user-supplied multi-state objective."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.optimizer import solve_natural_gradient
 
+from ._loop import run_steps
+
 
 class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
     pass
@@ -24,28 +26,29 @@ class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
 def _validate_module_and_optimizer_finite(
     model: torch.nn.Module, optimizer: torch.optim.Optimizer
 ) -> None:
-    """Validate finite parameters, floating/complex buffers, and floating/complex optimizer state."""
+    """Check all updated tensors with a single host read per device."""
+    groups: dict[torch.device, list[tuple[str, object, torch.Tensor]]] = {}
+
+    def check(kind, name, tensor):
+        if tensor.is_floating_point() or tensor.is_complex():
+            groups.setdefault(tensor.device, []).append((kind, name, torch.isfinite(tensor).all()))
+
     for name, param in model.named_parameters():
-        if (param.is_floating_point() or param.is_complex()) and not bool(
-            torch.isfinite(param).all()
-        ):
-            raise _InvalidExcitedUpdate(f"post-update nonfinite parameter {name!r}")
+        check("parameter", name, param)
     for name, buf in model.named_buffers():
-        if (buf.is_floating_point() or buf.is_complex()) and not bool(torch.isfinite(buf).all()):
-            raise _InvalidExcitedUpdate(f"post-update nonfinite buffer {name!r}")
-    opt_state = getattr(optimizer, "state", None)
-    if isinstance(opt_state, dict):
-        for entry in opt_state.values():
-            if isinstance(entry, dict):
-                for key, val in entry.items():
-                    if (
-                        isinstance(val, torch.Tensor)
-                        and (val.is_floating_point() or val.is_complex())
-                        and not bool(torch.isfinite(val).all())
-                    ):
-                        raise _InvalidExcitedUpdate(
-                            f"post-update nonfinite optimizer state {key!r}"
-                        )
+        check("buffer", name, buf)
+    state = getattr(optimizer, "state", None)
+    for entry in state.values() if isinstance(state, dict) else ():
+        if isinstance(entry, dict):
+            for key, value in entry.items():
+                if isinstance(value, torch.Tensor):
+                    check("optimizer state", key, value)
+
+    for group in groups.values():
+        valid = torch.stack([flag for _, _, flag in group]).tolist()
+        if not all(valid):
+            kind, name, _ = group[valid.index(False)]
+            raise _InvalidExcitedUpdate(f"post-update nonfinite {kind} {name!r}")
 
 
 @dataclass(frozen=True)
@@ -237,7 +240,7 @@ class ExcitedVMC:
                 torch.cuda.synchronize(device)
 
         def stage(name: str, fn, *args, **kwargs):
-            t0 = perf_counter()
+            t0 = perf_counter() if diagnostics else 0.0
             with torch.profiler.record_function(f"excited_vmc::{name}"):
                 value = fn(*args, **kwargs)
             if diagnostics:
@@ -260,7 +263,7 @@ class ExcitedVMC:
         attempts_used = 0
 
         with coordination_scope(parallel, device):
-            # Phase 1 (R1): Strictly collective-free local memory plan -> collective rendezvous -> unified install
+            # Agree on feasibility before installing a shared memory plan.
             try:
                 if self.state.memory is not None:
                     local_plan = before_collective(
@@ -278,7 +281,6 @@ class ExcitedVMC:
                 self._record_failure(phase="preflight_memory", attempt=0, exc=exc)
                 raise
 
-            # Phase 2 (R1 + R2): Coordinated snapshot creation before any objective/collective work
             phase = "snapshot"
             try:
                 if self.atomic_step:
@@ -287,14 +289,13 @@ class ExcitedVMC:
                 self._record_failure(phase="snapshot", attempt=0, exc=exc)
                 raise
 
-            # Phase 3 (R2): Bounded retry loop covering objective, solver, optimizer update, and post-update check
             for attempt in range(self.max_retries + 1):
                 attempts_used = attempt + 1
                 evaluation = None
                 solver_res = None
                 try:
                     phase = "objective"
-                    self.optimizer.zero_grad(set_to_none=True)
+                    before_collective(self.optimizer.zero_grad, set_to_none=True)
                     evaluation = stage(
                         "objective",
                         self.objective.evaluate,
@@ -343,32 +344,35 @@ class ExcitedVMC:
 
                     phase = "pre_update_validate"
 
-                    def _validate_pre_update(result):
+                    raw_dir = evaluation.force if solver_res is None else solver_res.direction
+
+                    def _prepare_update(result):
+                        gradients = result.layout.unflatten(raw_dir)
                         ok = torch.isfinite(result.loss) & torch.isfinite(result.force).all()
                         if solver_res is not None:
-                            ok = ok & torch.isfinite(solver_res.direction).all()
+                            ok &= torch.isfinite(raw_dir).all()
+                        # A finite FP64 direction may overflow a parameter's dtype.
+                        for grad in gradients:
+                            if grad.dtype != raw_dir.dtype:
+                                ok &= torch.isfinite(grad).all()
                         if not bool(ok):
                             raise _InvalidExcitedUpdate(
                                 "ExcitedVMC encountered nonfinite loss, force, or update direction"
                             )
+                        return gradients, float(result.force.norm())
 
-                    before_collective(_validate_pre_update, evaluation)
-
+                    direction_tensors, grad_norm = before_collective(_prepare_update, evaluation)
                     phase = "update_and_validate"
-                    params = evaluation.layout.parameters
-                    raw_dir = evaluation.force if solver_res is None else solver_res.direction
-                    direction_tensors = evaluation.layout.unflatten(raw_dir)
-                    grad_norm = float(evaluation.force.norm().item())
 
-                    def _apply_update_and_validate():
+                    def _apply_update_and_validate(parameters):
                         # An optimizer hook can modify the gradient storage in place.
                         direction_norm = (
                             torch.linalg.vector_norm(raw_dir, dtype=torch.float64)
                             if monitor_update
                             else None
                         )
-                        for param, deriv in zip(params, direction_tensors, strict=True):
-                            param.grad = deriv.to(dtype=param.dtype)
+                        for param, deriv in zip(parameters, direction_tensors, strict=True):
+                            param.grad = deriv
                         self.optimizer.step()
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
                         if direction_norm is not None:
@@ -379,7 +383,12 @@ class ExcitedVMC:
                                 direction_norm=norms[0], displacement_norm=norms[1]
                             )
 
-                    stage("update", before_collective, _apply_update_and_validate)
+                    stage(
+                        "update",
+                        before_collective,
+                        _apply_update_and_validate,
+                        evaluation.layout.parameters,
+                    )
                     break
                 except BaseException as exc:
                     if evaluation is not None and evaluation.tangent is not None:
@@ -410,7 +419,7 @@ class ExcitedVMC:
             else:
                 raise RuntimeError("ExcitedVMC exhausted its update attempts without a result")
 
-        # Phase 4: Commit only after ALL ranks passed update + post-update validation
+        # Commit only after every rank has validated its update.
         assert evaluation is not None
         if evaluation.tangent is not None:
             evaluation.tangent.release_cache()
@@ -483,13 +492,4 @@ class ExcitedVMC:
         Callbacks run strictly on the post-commit boundary so a callback failure
         never rolls back or replays an already-committed step.
         """
-        n_steps, log_every = index(n_steps), index(log_every)
-        if n_steps < 0 or log_every < 1:
-            raise ValueError("n_steps must be nonnegative and log_every positive")
-        result = None
-        for idx in range(n_steps):
-            observe = self.iteration % log_every == 0 or idx == n_steps - 1
-            result = self.step(diagnostics=observe)
-            if callback is not None and observe:
-                callback(result)
-        return result
+        return run_steps(self, n_steps, callback, log_every)

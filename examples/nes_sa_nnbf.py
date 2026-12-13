@@ -1030,7 +1030,7 @@ def run(args, device, parallel, *, monitor_updates=False):
         if isinstance(engine.optimizer, BoundedSGD):
             payload["sgd_displacement"] = engine.optimizer.last_displacement
         log(payload)
-        if engine.iteration % cfg["checkpoint_interval"] == 0:
+        if engine.iteration < stop and engine.iteration % cfg["checkpoint_interval"] == 0:
             save()
     save()
 

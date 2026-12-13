@@ -115,6 +115,14 @@ class FullSumState:
         return values.to(torch.complex128 if values.is_complex() else torch.float64)
 
     def _samples(self):
+        samples, amplitude, scale, has_node = self._local_samples()
+        # Empty ranks use complex128 without calling the model. Match their
+        # collective width even when a nonempty rank returns real amplitudes.
+        if self._counts[-1] == 0:
+            amplitude = amplitude.to(torch.complex128)
+        return samples, amplitude, scale, has_node
+
+    def _local_samples(self):
         # Keep one configuration allocation in the budget and leave public samples mutable.
         self._gradient_states = None
         x = self._configurations(model_device(self.model))

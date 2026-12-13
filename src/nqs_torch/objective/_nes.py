@@ -1,4 +1,4 @@
-"""Route B: Natural Excited States (NES) for FullSum, pure determinant Born, and guided nodes."""
+"""Natural Excited States with exact sums, determinant Born sampling or guided sampling."""
 
 from __future__ import annotations
 

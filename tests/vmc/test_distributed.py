@@ -143,8 +143,8 @@ def test_full_sum_uneven_csr_and_collective_node_fallback(workers, monkeypatch):
     minimum = len(x) * (8 * len(H.space.dims) + 128) + 2 * 16 + row_bytes
     bounded = FullSumState(H.space, model, parallel=parallel, memory_budget_bytes=minimum)
     _check_dense_full_sum(bounded, complex_H, complex_matrix, x)
-    assert bounded._csr is not None
-    assert bounded._csr[2][0] is None
+    # The budget admits a streaming row but cannot cover CSR assembly.
+    assert bounded._csr is None and bounded._csr_bytes == 0
 
 
 def test_full_sum_custom_rows_empty_rank_and_restart(workers, tmp_path):
