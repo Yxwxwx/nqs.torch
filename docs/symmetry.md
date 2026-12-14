@@ -4,11 +4,6 @@
 
 Linear molecules and relativistic spinor calculations often conserve axial angular momentum ($L_z$ or $J_z$) or Abelian double-group irreps rather than standard real point-group labels. In `nqs.torch`, you can declare these groups explicitly and attach a complete charge tuple to every electronic mode, assuming the input orbitals already diagonalize the corresponding unitary symmetry operators. Both complete `target` specifications and partial `sector` filters preserve every declared symmetry axis in the compiled Hamiltonian.
 
-```bash
-python examples/scalar_lz_ed.py
-python examples/spinor_jz_ed.py
-```
-
 ## Mode and orbital charges
 
 When supplying explicit mode charges with `integral_layout="general_s1"`:
@@ -47,7 +42,7 @@ Pass `*group.groups` to `driver.set_symmetry_groups`, append `*group.encode(raw,
 | `Cs*` | $Z_4$ ($\sigma_{xy}$ reflection) | `0, 2, 3, 1` |
 | `C2h*` | $Z_4$ ($C_2$ about $z$) $\times Z_2$ inversion | `(0,0), (2,1), (0,1), (2,0), (3,0), (1,0), (3,1), (1,1)` |
 
-The table follows the AutoQC convention used in [examples/spinor_jz_ed.py](../examples/spinor_jz_ed.py); convert labels from other packages to this convention before encoding. Specifically, a $Z_4$ charge $k$ has character $i^k$:
+The table follows the AutoQC convention; convert labels from other packages to this convention before encoding. Specifically, a $Z_4$ charge $k$ has character $i^k$:
 - For $C_2(z)$, $k \equiv -2m_j \pmod 4$.
 - For $\sigma_{xy} = \hat{\imath} C_2(z)$, inversion adds a phase factor, giving $k \equiv -2m_j + 2p \pmod 4$ where $p \in \{0, 1\}$ is the inversion charge.
 

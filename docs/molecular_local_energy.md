@@ -5,12 +5,12 @@
 The molecular Hamiltonian backend builds Slater–Condon matrix rows directly from numerical one- and two-electron integrals in Hartree. The core accepts plain NumPy/PyTorch arrays from any electronic-structure code; an optional PySCF adapter is included for orbital transformations and active-space extraction.
 
 ```bash
-# Run with plain numerical integrals and a custom NNBF (base installation)
-python examples/molecular_local_energy.py
+# Resolve H₂ by point-group symmetry from arrays alone
+python examples/molecular_ed.py
 
-# Extract frozen-core integrals from PySCF and run ED
+# Extract RHF, UHF, GHF and DHF integrals and verify the reference energies
 pip install 'nqs-torch[pyscf]'
-python examples/molecular_ed.py --scf rhf --ncore 2 --ncas 6
+python examples/qc_hamiltonian.py
 ```
 
 ## Constructing a molecular Hamiltonian
@@ -75,4 +75,4 @@ Packed `s4` and `s8` integrals are indexed directly without expanding to a full 
 
 ---
 
-Related: [Relativistic local-energy example](../examples/relativistic_local_energy.py) · [Batch local energy](local_energy.md) · [Optional CUDA operators](native_development.md)
+Related: [PySCF Hamiltonians](../examples/qc_hamiltonian.py) · [Batch local energy](local_energy.md) · [Optional CUDA operators](native_development.md)

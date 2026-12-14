@@ -1022,6 +1022,22 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     psi_exact = torch.from_numpy(U_exact @ psi0)
     H0 = _build_single_spin_op(1.0, 0.0, hz)
 
+    # Accepted endpoints keep their global cadence across repeated run calls.
+    logged = []
+    driver = TDVP(
+        state=FullSumState(H0.space, LogStateVector(H0.space, torch.from_numpy(psi0.copy()))),
+        operator=H0,
+        integrator=integrators.RK4(dt=0.01),
+    )
+    driver.run(n_steps=2, log=logged.append, log_every=3)
+    driver.run(n_steps=3, log=logged.append, log_every=3)
+    driver.run(t_end=0.10, log=logged.append, log_every=3)
+    assert [r.step for r in logged] == [2, 3, 5, 6, 9, 10]
+    logged.clear()
+    driver.run(t_end=0.15, times=[0.12], log=logged.append, observe={"E": H0})
+    np.testing.assert_allclose([r.time for r in logged], [0.12, 0.15])
+    assert all(r.observables is not None for r in logged)
+
     def H_rot(t):
         return _build_single_spin_op(np.cos(omega * t), np.sin(omega * t), hz)
 
@@ -1088,6 +1104,17 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
     assert any(abs(r.time - tq) < 1e-12 for r in hist_q)
     _, z_q, _, _ = s_q.normalized_state()
     assert phase_aligned_ray_distance(z_q, psi_q_ed, SampleParallel()) < 1e-8
+
+    # A step aimed at the end time is clipped by the quench first.
+    logged.clear()
+    split = TDVP(
+        state=FullSumState(H0.space, LogStateVector(H0.space, torch.from_numpy(psi0.copy()))),
+        operator=sched_q,
+        integrator=integrators.RK4(dt=Tq),
+    ).run(t_end=Tq, log_every=10, log=logged.append, observe={"E": Hb})
+    assert [r.time for r in logged] == [Tq]
+    assert split[0].time == tq and split[0].observables is None
+    assert split[-1].observables is not None
 
     # Unversioned mutable H(t) is rejected; versioned revision succeeds
     def bad_mutable(t):
@@ -2629,12 +2656,12 @@ def test_u9_manual_hamiltonians_initial_states_and_manifests():
         and hist_nonint[-1].stage_average_observables is not None
     )
 
-    # 7) Verify example script declarations match actual adaptations & clear metric names
-    repo_root = Path(__file__).resolve().parents[2]
-    jvmc_src = (repo_root / "examples" / "tdvp_jvmc_ising.py").read_text()
+    # 7) Verify the validation scripts describe their adaptations and metrics.
+    validation = Path(__file__).resolve().parents[2] / "tools" / "validation"
+    jvmc_src = (validation / "tdvp_jvmc_ising.py").read_text()
     assert "Same CpxRBM architecture" not in jvmc_src
     assert "PinvSNR" in jvmc_src and "visible bias" in jvmc_src
-    laqx_src = (repo_root / "examples" / "tvmc_laqx_hofstadter.py").read_text()
+    laqx_src = (validation / "tvmc_laqx_hofstadter.py").read_text()
     assert "final_max_site_density_err_vs_ed" in laqx_src
     assert "trajectory_max_site_density_err_vs_ed" in laqx_src
     assert '"max_density_err_vs_ed"' not in laqx_src

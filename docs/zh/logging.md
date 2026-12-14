@@ -17,7 +17,11 @@ load_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 vmc.run(20, log="run.jsonl", log_every=10)
 ```
 
-上例从零开始时，VMC 在第 1、11、21 等步和最后一步输出。能量对应**更新前**的采样状态，checkpoint 保存**更新后**的参数。TDVP 输出已接受的端点，支持指定观测时刻。[自定义 VMC 示例](../../examples/custom_vmc.py)展示了完整运行过程。
+VMC 和 ExcitedVMC 用从零开始的 `step` 标记**更新前**的状态。上例首次运行输出 0、10、…、90、99，始终包含最后一次更新。续算从 100 开始。JSONL 和 RuntimeLog 同时保留 `iteration`，表示回调和 checkpoint 使用的**已提交**更新次数。[自定义 VMC 示例](../../examples/custom_vmc.py)单独打印训练结束后的能量。
+
+TDVP 按已接受的演化端点计数。`log_every=10` 时输出第 10、20、… 步和最终端点。指定 `times` 时按指定时刻观测。需要初态观测值时，在演化前调用 `driver.measure(observe)`。
+
+默认情况下，VMC 和 ExcitedVMC 不打印、不写文件。未提供日志输出器和回调时，`run(n_steps)` 只在最后一步收集详细诊断。分布式训练在每次调用开始时统一确认输出需求。建议一次运行多步，避免反复调用 `run(1)`。手写循环可用 `step(diagnostics=False)` 跳过详细测量。数值检查和返回标量仍需与主机交互。即使只用内存日志，每步记录也会开启每步详细测量。写入 HDF5 需要显式调用 `save_checkpoint`。
 
 只有 rank 0 调用日志输出器。分布式写文件时直接传路径。独立的 `callback` 仍在提供它的各个 rank 上执行。阶段计时取最慢 rank。输出可能触发设备同步，非报告步会跳过详细计时、覆盖统计和 Born NES 诊断谱求解，保留数值有效性检查。
 

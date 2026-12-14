@@ -1,13 +1,41 @@
 # Excited States and Multi-State VMC
 
-[简体中文](zh/excited_states.md) · [Documentation](README.md) · [Examples](../examples/excited_states.py)
+[简体中文](zh/excited_states.md) · [Documentation](README.md) · [Examples](../examples/nes_sa_nnbf.py)
 
 `nqs.torch` provides a composable excited-state layer for static electronic-structure and lattice Hamiltonians with two independent variational routes sharing one infrastructure:
 
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)**: sequential deflation against immutable, storage-disjoint frozen lower states.
 - **Route B (`NES`)**: Natural Excited States joint subspace optimization minimizing $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$ (or mean-reduced $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$ with matching force and metric scaling).
 
-Both routes share the same method-neutral containers (`StateCollection`, `SharedBackboneStates`), node-safe multi-column operator action (`apply_operator`), sampling measures (`ExactSum`, `GuidedMixture`, `NESMetropolis`), independent subspace Ritz and transition estimation (`estimate_subspace`, `SpinSquaredOperator`, `OneBodyOperator`), natural-gradient solvers (`SR`, `MinSR`, `MatrixFreeSR`), lifecycle memory planning (`MemoryPolicy`), atomic step transactions (`ExcitedVMC`), and versioned HDF5 checkpoints (`save_checkpoint` / `load_checkpoint`).
+## Quick Start
+
+Run the [H₂ example](../examples/nes_sa_nnbf.py) with the `pyscf` extra. It optimizes two SA-NNBF singlets over all 16 configurations, then compares the Ritz energies with singlet FCI.
+
+```bash
+python examples/nes_sa_nnbf.py
+```
+
+### Born NES with MinSR and AdamW
+
+Replace the lines from `state = MultiState(...)` through `vmc.run(...)` in the example. Keep the final `ExactSum()` check.
+
+```python
+from nqs_torch.logging import ConsoleLogger
+from nqs_torch.sampler import NESMetropolis
+
+sampler = NESMetropolis(mode="born", n_chains=64, n_discard=16, n_rethermalize=2)
+state = MultiState(H.space, model=family, sampling=sampler, n_samples=512, seed=7)
+vmc = ExcitedVMC(
+    H,
+    state=state,
+    objective=NES(),
+    preconditioner=MinSR(diag_shift=1e-2),
+    optimizer=torch.optim.AdamW(family.parameters(), lr=2e-3, weight_decay=1e-2),
+)
+vmc.run(100, log=ConsoleLogger(), log_every=20)
+```
+
+Each update draws 512 tuples, computes one joint MinSR direction and passes it to AdamW as `.grad`. The logged NES energy is the sum over states. Use the final Ritz values for individual roots. The short run illustrates the API. Check convergence independently.
 
 ## Supported Wavefunction Families and Capabilities
 
@@ -136,7 +164,7 @@ Use `IndependentRule.from_model(H.space, rows, model, chunk_size=4096)` to freez
 
 The sampler assigns each positive entry at least one of $2^{52}$ integer levels. Both the draw and the Hastings correction use the resulting interval widths. This keeps rare rows reachable even when a single FP32 uniform would skip their intervals. `rule.fingerprint()` includes the rows, integer intervals, mixture probability and retry policy. For exact replay of an earlier floating-point table checkpoint, use its original software version. Changing the sampler changes the RNG sequence.
 
-For independent physical Ritz evaluation, [the molecular example](../examples/nes_sa_nnbf.py) estimates component masses in an amplitude-only pilot and uses inverse masses as the `component_weights` of a fresh `GuidedMixture`. When training walkers are available, the example uses their configurations to initialize separate pilot and production chains. Each chain is reheated with an independent RNG under its own frozen measure before contributing draws. Supply `fixed_component_log_scales` to keep the scales fixed through Metropolis burn-in and production for the same frozen states. `ritz_importance_ess` and `ritz_max_importance_weight` measure draw-level weight concentration for each Ritz root. `ritz_time_halves` compares roots and projected matrices across chronological halves using the same operator action. Coverage and drift are separate from the jackknife standard errors.
+For independent physical Ritz evaluation, [the molecular example](../tools/nes_sa_nnbf.py) estimates component masses in an amplitude-only pilot and uses inverse masses as the `component_weights` of a fresh `GuidedMixture`. When training walkers are available, the example uses their configurations to initialize separate pilot and production chains. Each chain is reheated with an independent RNG under its own frozen measure before contributing draws. Supply `fixed_component_log_scales` to keep the scales fixed through Metropolis burn-in and production for the same frozen states. `ritz_importance_ess` and `ritz_max_importance_weight` measure draw-level weight concentration for each Ritz root. `ritz_time_halves` compares roots and projected matrices across chronological halves using the same operator action. Coverage and drift are separate from the jackknife standard errors.
 
 Check motion as well as weight concentration. In `result.sampling_diagnostics`, `n_distinct_physical_rows_local` counts distinct configurations with positive weight on this rank. With chain IDs, `n_static_chains_local` counts chains that retained only one distinct configuration among `n_chains_with_multiple_draws_local` chains with at least two positive-weight draws. Importance ESS can be high even when many walkers never move. Compare time halves and independent starts before trusting the errors.
 
@@ -208,24 +236,18 @@ Fixed $M_S$ does not imply pure total spin $S$: ordinary `Transformer` or spin-d
 
 Use `spin_tree=Couple(Spin(left), Spin(right), two_s)` to select the fixed spin function explicitly. For one or two symmetric leaves, `decomposition="real_interpolation"` constructs real product factors with bounded interpolation nodes and verifies their weighted FP64 reconstruction. Pure-spin results also support complex spatial orbitals. Fourier remains the default and supports general trees. The real representation is an independent implementation of the interpolation described in the [SA-NNBF paper](https://arxiv.org/abs/2611.22735v1).
 
-## Quick Start
-
-Run the three-ansatz electronic Hubbard demonstration (physical `NNBF`, `Transformer`, and `quimb` TN + NN hybrid on both Route A and Route B):
-
-```bash
-python examples/excited_states.py --ansatz all --route both
-```
+## Molecular validation and staged training
 
 Run the frozen-integral molecular H₄ example (`SpinAdaptedNNBF`, $D=2$, PySCF FCI reference, $\langle S^2\rangle$, transition dipole, and staged checkpoint save/resume across stage boundaries):
 
 ```bash
-python examples/molecular_excited_states.py --two-s 0 --n-roots 2
-python examples/molecular_excited_states.py --two-s 2 --n-roots 2
-python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
-python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
+python tools/validation/molecular_excited_states.py --two-s 0 --n-roots 2
+python tools/validation/molecular_excited_states.py --two-s 2 --n-roots 2
+python tools/validation/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
+python tools/validation/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 ```
 
-The [frozen-integral NES example](../examples/nes_sa_nnbf.py) trains either sampler from a JSON config and evaluates Born matrix and physical Ritz energies with independent random streams. Supply an NPZ with `h1e`, `g2e`, and scalar `ecore` in the electron convention. The input manifest records its SHA-256, the electron sector, spin tree, and model dimensions. The run config fixes the seeds, stages, action, sampler, solver and evaluation counts. Tuple and physical-row counts are separate. Select the proposal mixture with `proposal_rules` (`single`, `uniform_single`, `spin_exchange`, `uniform`, `global`, `hamiltonian`) and `proposal_probabilities`. The log records the initial trainable parameter hash for paired runs.
+The [frozen-integral NES example](../tools/nes_sa_nnbf.py) trains either sampler from a JSON config and evaluates Born matrix and physical Ritz energies with independent random streams. Supply an NPZ with `h1e`, `g2e`, and scalar `ecore` in the electron convention. The input manifest records its SHA-256, the electron sector, spin tree, and model dimensions. The run config fixes the seeds, stages, action, sampler, solver and evaluation counts. Tuple and physical-row counts are separate. Select the proposal mixture with `proposal_rules` (`single`, `uniform_single`, `spin_exchange`, `uniform`, `global`, `hamiltonian`) and `proposal_probabilities`. The log records the initial trainable parameter hash for paired runs.
 
 For the PyNQS SA-NNBF comparison, set `"backbone": "spatial_mlp"` in the manifest's `ansatz` object. Each head maps electron or hole occupations through `2 * (n - 1)`, a real SiLU MLP and a linear output for all spatial orbital sets. The example initializes the FP64 linear layers on CPU using `seed + root` before moving each head to its device. Match the representation, spin tree, hidden widths, orbital sets and initial weights when comparing codes. Each fixed spin function can differ by an overall phase. Existing manifests without `backbone` select the embedding model.
 
@@ -235,7 +257,7 @@ A `no_parameter_progress` event means the parameters match bit for bit at both e
 
 Set `max_sgd_displacement` in the example configuration to opt into `nqs_torch.optimizer.BoundedSGD`. It limits the global L2 norm of the learning-rate-weighted SGD proposal after the natural-gradient solve, retaining the direction. The SGD group state checkpoints the bound and clip counter. The logged norms describe the proposal before and after scaling, prior to parameter rounding.
 
-To pair MinSR with PyTorch AdamW, add the following fields to the example configuration. This Born run uses 256 tuples per update. Its learning rate stays at 0.001 through update 3,000, then decreases geometrically to 0.0001 at update 4,000. The example records the applied rate and checkpoints the Adam moments.
+For a longer run, merge these fields into the JSON config for `tools/nes_sa_nnbf.py`. The example uses 256 tuples per update and decays the learning rate geometrically after step 3,000. Checkpoints include both AdamW moments.
 
 ```json
 {
@@ -248,7 +270,7 @@ To pair MinSR with PyTorch AdamW, add the following fields to the example config
 }
 ```
 
-The epsilon of `2e-8` matches a PyNQS cold start using `1e-8`. With the same MinSR shift, nqs.torch's full real-energy gradient gives twice the native PyNQS direction. Doubling Adam's epsilon preserves the update when the two optimizers start with zero moments. Accuracy still depends on the samples and the independent per-root evaluation.
+The `eps=2e-8` setting is specific to a comparison where every MinSR direction is twice the reference direction. Starting from zero moments, scaling `eps` by the same factor preserves the AdamW update if all other settings match.
 
 To increase the number of trajectories at a fixed number of retained sweeps, increase the per-rank `sampler.n_chains` and the global `n_tuples` together. On one GPU, 64 chains with 256 tuples and 256 chains with 1,024 tuples each retain four observations per chain. Increasing only `n_tuples` lengthens the same trajectories. If the chains are stuck, check mixing first.
 
@@ -267,8 +289,8 @@ For example, to check noise from random weak terms, set `"action_method": "exact
 Use the same input manifest and run config when resuming a checkpoint from this example.
 
 ```bash
-python examples/nes_sa_nnbf.py --config run.json --output results --device cpu
-torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.json --output multi --device cuda
+python tools/nes_sa_nnbf.py --config run.json --output results --device cpu
+torchrun --standalone --nproc-per-node=2 tools/nes_sa_nnbf.py --config run.json --output multi --device cuda
 ```
 
 Use `MinSR(memory_budget_bytes="auto")` with an explicit `MemoryPolicy` when MinSR's standalone cap cannot hold the design. The example saves after committed steps. Use `--stop-at` for a partial run and `--resume` with the same config, output directory and rank count.

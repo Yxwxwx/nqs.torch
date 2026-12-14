@@ -1,4 +1,4 @@
-"""Train a finite neural correlator on a fixed quimb MPS for a transverse-field chain."""
+"""Jointly train a neural correlator and a quimb MPS for a transverse-field chain."""
 
 import numpy as np
 import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
@@ -40,10 +40,11 @@ def main():
     h = driver.get_hamiltonian(terms.finalize())
 
     mps = qtn.MPS_rand_state(length, 4, dtype="float64", seed=7)
-    tn = TensorNetworkWavefunction(h.space, mps, site_inds=mps.site_inds, trainable=False)
+    mps.apply_to_arrays(abs)  # Start with positive amplitudes for this sign-free Hamiltonian.
+    tn = TensorNetworkWavefunction(h.space, mps, site_inds=mps.site_inds, trainable=True)
     model = ProductWavefunction(tn, Correlator(length))
     sampler = MetropolisSampler(h.space, n_chains=32, n_discard=4)
-    state = MCState(model, sampler, n_samples=256, seed=42)
+    state = MCState(sampler, model, n_samples=256, seed=42)
     vmc = VMC(h, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
     step = vmc.run(10)
     assert step is not None and step.statistics is not None

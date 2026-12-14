@@ -1117,14 +1117,27 @@ def test_sampler_global_coverage_and_tempered_shift(distributed_device):
     device = distributed_device
     from types import SimpleNamespace
 
-    from nqs_torch.driver._loop import reporter
+    from nqs_torch.driver._loop import run_steps
 
-    reports = []
-    publish = reporter(
-        SimpleNamespace(parallel=group, model=TinyModel(device, False)), None, reports.append
+    reports, flags = [], []
+    driver = SimpleNamespace(
+        iteration=0, state=SimpleNamespace(parallel=group, model=TinyModel(device, False))
     )
-    publish(12)
-    assert reports == ([12] if group.rank == 0 else [])
+
+    def step(*, diagnostics):
+        flags.append(diagnostics)
+        driver.iteration += 1
+        return driver.iteration
+
+    driver.step = step
+    run_steps(driver, 3, None, 1)
+    assert flags == [False, False, True]
+    flags.clear()
+    run_steps(driver, 4, None, 2, log=reports.append if group.rank == 0 else None)
+    assert flags == [False, True, False, True]
+    assert reports == ([5, 7] if group.rank == 0 else [])
+    with pytest.raises(TypeError, match="log expects"):
+        run_steps(driver, 1, None, 1, log=42 if group.rank == 0 else None)
     raw = torch.full((2, 4), 1 + 2j, dtype=torch.complex128, device=device)
     view = raw[:, ::2].conj() if group.rank % 2 else raw[:, :2].conj()
     assert group.sum_(view) is view

@@ -48,7 +48,7 @@ def main():
     model = Wavefunction(sites, args.device)
     sampler = MetropolisSampler(H.space, n_chains=64, n_discard=16, sweep_size=sites)
     pretrain = PrecisionPolicy.mixed(forward_dtype=torch.float32, derivative_dtype=torch.float32)
-    state = MCState(model, sampler, n_samples=512, precision=pretrain)
+    state = MCState(sampler, model, n_samples=512, precision=pretrain)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.02)
     vmc = VMC(H, state=state, optimizer=optimizer)
     vmc.run(5, log_every=5)
@@ -57,7 +57,7 @@ def main():
     state.set_precision("reference")
     vmc.run(5, log_every=5)
 
-    reference = MCState(model, sampler, n_samples=4096, seed=123, precision="reference")
+    reference = MCState(sampler, model, n_samples=4096, seed=123, precision="reference")
     estimate = reference.estimate(H)
     stats = energy_statistics(estimate.samples, estimate.values, estimate.weights, estimate.mean)
     print(f"Reference energy {stats.real:.8f} ± {stats.standard_error:.3g}")

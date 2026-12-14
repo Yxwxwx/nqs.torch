@@ -15,10 +15,10 @@
 | `Slater`、`MultiSlater` | 单 Slater determinant 或加权行列式和。轨道张量按 Hamiltonian 的 Fock 模式顺序排列，形状为 `[modes, N]` 或 `[terms, modes, N]`。 |
 | `RBM`、`Jastrow` | 正振幅模型；用于标准四态 SZ 格点时请设 `encoding="occupation"`。 |
 
-以下示例演示常用 physical ansatz。
+训练一个只含一个参数的自定义 PyTorch 波函数。
 
 ```bash
-python examples/builtin_wavefunctions.py
+python examples/custom_vmc.py
 ```
 
 ### 内置模型的运行时优化
@@ -45,7 +45,7 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 - **自旋矩阵组装。** 在 RTX 4090 D 上，8–16 阶的大批量实数 FP64 推理可用一个 Triton kernel 完成自旋选择和轨道相乘，直接写入 LU 工作区，保持行列式符号和求和顺序。
 - **单态 MinSR。** 默认的实数 FP64 backbone 可用各 Linear 层的输入与输出端导数直接构造样本 Gram 矩阵，省去逐组态保存完整参数梯度的开销。自定义 `nn.Sequential` 若由无参数的占据数编码层和 MLP 构成，并满足 `real_orbitals = True` 与 `rowwise_occupations = True` 两项约定，也可自动启用。参数共享、冻结、安装 hook 或包含不支持的层时，使用通用求导路径。
 
-[examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 演示了两种展开方式及自定义自旋耦合树（coupling tree）。
+[spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 训练 H₂ 单重态并与 ED 比较能量。请先安装 `pyscf` 可选依赖。
 
 安装可选 native kernels 后，大阶实 FP64 行列式前向可使用多 warp 面板 LU。RTX 4090 D 上符合条件的大阶 complex128 批次使用 cuBLAS 批量 LU，并由 Triton 归约相位和对数模长。派发依据矩阵阶数、批量、布局、dtype 和 GPU 架构。
 
@@ -63,4 +63,4 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | 为 `FullSumState` 准备对数振幅的 VJP。 |
 | `linearize_log_wavefunction` / `log_derivative_factors` | 为 `MatrixFreeSR` 提供 JVP/VJP，或为 `MinSR` 提供因式分解后的 log derivative。 |
 
-外部适配器注册示例见 [examples/custom_ansatz_dispatch.py](../../examples/custom_ansatz_dispatch.py)，完整函数签名与返回类型定义见 [src/nqs_torch/wavefunction.py](../../src/nqs_torch/wavefunction.py)。每个进程只需注册一次；接入后请先对照普通 `forward`，再在下游调用端以 `execution="torch"` 验证数值一致性。
+完整函数签名与返回类型定义见 [src/nqs_torch/wavefunction.py](../../src/nqs_torch/wavefunction.py)。每个进程只需注册一次；接入后请先对照普通 `forward`，再在下游调用端以 `execution="torch"` 验证数值一致性。

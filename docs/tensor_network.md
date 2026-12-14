@@ -31,8 +31,6 @@ log_psi = model(x)
 
 For dense tensors omit `site_basis`. To replace the neural network, supply `correction=module`. Its `forward(x)` returns a tuple of same-device `float64[B, size]` tensors in quimb pack order. Complex base networks also accept `complex128`. Each size in `model.tensor_sizes` counts stored entries, concatenated by sorted block key for symmray. Declare additional workspace per row with `module.row_bytes`.
 
-The [4 × 2 Hubbard example](../examples/neural_tensor_network.py) starts from a quimb simple update and trains the fermionic PEPS and neural correction together. Run `python examples/neural_tensor_network.py --device cuda --steps 500 --samples 32768 --seed 41`. Both training and the fresh endpoint estimate use Markov chains. Neither enumerates the sector.
-
 ```python
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.sampler.rules import FermionExchangeRule
@@ -68,13 +66,13 @@ Global attention groups equal local IDs by multiplicity before restoring site or
 | Dense trees, small PEPS, and periodic MPS | Exact contraction within `memory_budget_bytes` via `cotengra`. Sample with `MetropolisSampler`. |
 | `symmray` block-sparse `Z2`, `U1` or `U1 × U1` | Exact symmetry-block selection for explicit complete target sectors. Sample with `MetropolisSampler`. For fermionic blocks, supply `site_basis[site][local_id] = (external_id, sign)`. |
 
-[examples/block2_tensor_network_vmc.py](../examples/block2_tensor_network_vmc.py) demonstrates importing a `C1` SZ MPS from `block2` (which requires a separate `block2` installation), aligning basis ordering and fermionic signs, verifying amplitudes and energy against the original MPS, and training a hybrid TN + NN model. The fallback `symmray` sparse path performs configuration-dependent block selection, which may transfer block labels to the host while keeping numerical contractions on the model device.
+When importing a `C1` SZ MPS from `block2`, align basis ordering and fermionic signs and verify amplitudes and energy against the original MPS. The fallback `symmray` sparse path performs configuration-dependent block selection, which may transfer block labels to the host while keeping numerical contractions on the model device.
 
 ## Sampling an open-boundary MPS
 
 When a dense open-boundary MPS has its `site_inds` in chain order, you can pass the `TensorNetworkWavefunction` directly to `AutoregressiveSampler(H.space, method="tree", validate=True)`. Before drawing samples, the sampler builds charge-resolved right environments using untruncated LQ factorizations and reuses them across the entire draw to evaluate exact conditional Born probabilities projected onto the requested Abelian sector. Each subsequent sampling call rebuilds the environments at the updated parameters.
 
-Call `log_born_normalizer(model, space=H.space, device=device)` to inspect $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$ for the target sector. The model itself continues to return its unnormalized amplitudes and phases, while the sampler normalizes the conditionals. See [examples/tensor_network_autoregressive.py](../examples/tensor_network_autoregressive.py).
+Call `log_born_normalizer(model, space=H.space, device=device)` to inspect $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$ for the target sector. The model itself continues to return its unnormalized amplitudes and phases, while the sampler normalizes the conditionals.
 
 ## Contraction reuse, gradients, and checkpoints
 
@@ -86,4 +84,4 @@ Call `log_born_normalizer(model, space=H.space, device=device)` to inspect $\log
 
 ---
 
-Related: [Dense graph examples](../examples/tensor_network_graphs.py) · [Batch local energy](local_energy.md) · [VMC and checkpoints](vmc.md)
+[Batch local energy](local_energy.md) · [VMC and checkpoints](vmc.md)

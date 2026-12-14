@@ -11,7 +11,7 @@ from nqs_torch.optimizer import MinSR
 from nqs_torch.vqs import MCState
 
 state = MCState(
-    model, sampler, n_samples=1024, chunk_size="auto", memory=MemoryPolicy(budget_bytes=8 << 30)
+    sampler, model, n_samples=1024, chunk_size="auto", memory=MemoryPolicy(budget_bytes=8 << 30)
 )
 estimator = LocalEnergyEstimator(chunk_size="auto", amplitude_cache_bytes="auto")
 preconditioner = MinSR(memory_budget_bytes="auto")

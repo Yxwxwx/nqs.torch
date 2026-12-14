@@ -4,13 +4,13 @@
 
 A custom Hamiltonian in `nqs.torch` is built in two stages: first specify the local Hilbert space and operator matrices on each site, then compile ordered operator strings into a `Hamiltonian` object. The compiled `H` serves the exact same bra-row interface to both [exact diagonalization](exact.md) and [batch local energy](local_energy.md).
 
-Try the 4-site open Heisenberg chain to see a complete, self-contained script:
+Run a periodic $2 \times 3$ Hubbard lattice at half filling with $t=1$ and $U=4$.
 
 ```bash
-python examples/heisenberg.py
+python examples/hubbard_2d.py
 ```
 
-In the $S_z = 0$ sector (dimension 6), the unit-coupling ground-state energy is approximately $-1.616025403784439$. For fuller templates, see [examples/heisenberg.py](../examples/heisenberg.py), [examples/hubbard_2d.py](../examples/hubbard_2d.py), and the coupled [Hubbard–Holstein example](../examples/electron_boson.py).
+[hubbard_2d.py](../examples/hubbard_2d.py) fixes three electrons of each spin. The sector has dimension 400 and the ground-state energy is about $-3.789823071668$.
 
 ## Defining the space and operator terms
 
@@ -41,7 +41,7 @@ terms.add_term("ZZ", bonds, -1.0)
 
 `grid_bonds` numbers sites in row-major order and returns each undirected nearest-neighbor pair once. Use `periodic=False` for open boundaries, `True` for a torus, or one flag per axis. A length-one axis adds no self-loops. A periodic length-two axis adds a single bond per pair. Add both directions for hopping. Arbitrary graphs can supply the same two-column array.
 
-See [transverse-field Ising](../examples/ising.py) and [Hubbard](../examples/hubbard_2d.py). For a cubic Hubbard cluster change `shape` to `(2, 2, 2)`.
+See [transverse-field Ising](../examples/autoregressive_vmc.py) and [Hubbard](../examples/hubbard_2d.py). For a cubic Hubbard cluster change `shape` to `(2, 2, 2)`.
 
 ## Querying Hamiltonian rows
 

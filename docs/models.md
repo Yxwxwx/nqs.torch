@@ -15,10 +15,10 @@ Every wavefunction ansatz in `nqs.torch` is an ordinary `torch.nn.Module` mappin
 | `Slater`, `MultiSlater` | Single Slater determinant or weighted determinant sum. Orbital tensors have shape `[modes, N]` or `[terms, modes, N]` in the Hamiltonian's Fock mode order. |
 | `RBM`, `Jastrow` | Positive-amplitude ansätze. Pass `encoding="occupation"` for canonical four-state SZ sites. |
 
-The overview script demonstrates the core physical models.
+Train a custom PyTorch wavefunction with a single parameter.
 
 ```bash
-python examples/builtin_wavefunctions.py
+python examples/custom_vmc.py
 ```
 
 ### Built-in runtime optimizations
@@ -45,7 +45,7 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 - **Spin assembly.** On RTX 4090 D, large real FP64 inference tiles of orders 8–16 can combine spin selection and orbital multiplication in one Triton pass. This writes the occupied matrices directly into the LU workspace while preserving term order and determinant signs.
 - **Single-state MinSR.** With the default real FP64 backbone, MinSR can build its sample Gram from each linear layer’s inputs and output derivatives. This avoids storing one full parameter gradient per configuration. A custom `nn.Sequential` with a parameter-free occupation encoder followed by an MLP can use this path when it satisfies both `real_orbitals = True` and `rowwise_occupations = True`. Shared or frozen parameters, hooks and unsupported layers use the general derivative path.
 
-See [examples/spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) for both decomposition modes and a custom spin-coupling tree.
+[spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) trains an H₂ singlet and compares its energy with ED. Install the `pyscf` extra first.
 
 With the optional native kernels installed, determinant inference can use a multi-warp panel LU for large real FP64 matrices. On RTX 4090 D, qualified large complex128 batches use batched cuBLAS LU with a Triton phase and log-magnitude reduction. Selection uses the matrix order, batch size, layout, dtype, and GPU architecture.
 
@@ -63,4 +63,4 @@ A plain `forward` method is all you need to run any custom PyTorch ansatz. If yo
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | A prepared log-amplitude VJP for `FullSumState`. |
 | `linearize_log_wavefunction` / `log_derivative_factors` | JVP/VJP operators for `MatrixFreeSR`, or factored log derivatives for `MinSR`. |
 
-See [examples/custom_ansatz_dispatch.py](../examples/custom_ansatz_dispatch.py) for an external adapter registration and [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py) for the exact signatures and return types. Register adapters once per process, validate outputs against ordinary `forward`, and cross-check consumers with `execution="torch"`.
+See [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py) for the exact signatures and return types. Register adapters once per process, validate outputs against ordinary `forward`, and cross-check consumers with `execution="torch"`.

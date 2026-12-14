@@ -1,6 +1,6 @@
 # 波函数抽样
 
-[English](../sampler.md) · [VMC](vmc.md) · [可直接运行的六站点 Hubbard 示例](../../examples/fermion_sampling.py) · [Slater 抽样示例](../../examples/slater_sampling.py)
+[English](../sampler.md) · [VMC](vmc.md) · [自定义 Slater 采样规则](../../examples/custom_sampler.py)
 
 Sampler 负责提案和接受判定，`MCState` 管理链、样本和随机数流。普通 PyTorch 模型接收整数局域组态 `[B,L]`，返回实数或复数 log 振幅 `[B]`。固定电子数时可以直接开始，无需指定规则或构造 graph。
 
@@ -15,7 +15,7 @@ from nqs_torch.vqs import MCState
 model = NNBF(H.space, (16,))
 sampler = MetropolisSampler(H.space, n_chains=64)
 optimizer = torch.optim.SGD(model.parameters(), lr=0.025)
-state = MCState(model, sampler, n_samples=512, seed=42)
+state = MCState(sampler, model, n_samples=512, seed=42)
 vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(1e-2))
 vmc.run(10)
 ```
@@ -24,7 +24,7 @@ vmc.run(10)
 
 - 默认从整个目标扇区随机启动。每个站点在仍可到达目标量子数的局域态中均匀选择，完整组态的概率可能不同。无需枚举全空间。模型参数由 Ansatz 单独初始化。
 - 对可识别的固定电子数基，每个 sweep 依次做三次单激发提案（含空步）和一次全扇区跳转。每次独立做 Hastings 判定。显式指定非 4 的 `sweep_size` 时，每次按 3∶1 随机选择两类提案。首批默认丢弃至少 16 个 sweep，且总尝试数至少为 `20 * L`。这是热化起点，须用冻结模型验证。其他空间默认每个 sweep 做一次全扇区提案。
-- `state.initialize_chains(hf)` 复制一个 `[L]` 初态，`[C,L]` 则为每条本地链分别赋值。空间轨道用 `0,1,2,3` 表示空、α、β、双占据。用 `state.initialize_chains(det, weights=ci.abs().square())` 从 CI 表有放回抽取起点。权重只影响初始化。各 rank 一起调用，校验失败保留原状态。恢复 checkpoint 后无需再次初始化。参见 [N₂ 示例](../../examples/molecular_vmc.py)。
+- `state.initialize_chains(hf)` 复制一个 `[L]` 初态，`[C,L]` 则为每条本地链分别赋值。空间轨道用 `0,1,2,3` 表示空、α、β、双占据。用 `state.initialize_chains(det, weights=ci.abs().square())` 从 CI 表有放回抽取起点。权重只影响初始化。各 rank 一起调用，校验失败保留原状态。恢复 checkpoint 后无需再次初始化。参见 [N₂ 示例](../../tools/molecular_vmc.py)。
 - 要按旧默认值重放，显式传入 `rule=ConstrainedRule()` 及原 sweep、热化参数。显式规则默认丢弃 16 个 sweep。不要用全链相同的初态和短时间内恒定的能量证明收敛。
 
 ## 选择抽样方式
@@ -44,7 +44,7 @@ vmc.run(10)
 
 ```python
 sampler = MetropolisSampler.from_reference(H, model, reference, n_chains=64)
-probe = MCState(model, sampler, n_samples=4096)
+probe = MCState(sampler, model, n_samples=4096)
 print(probe.sampling_statistics(lambda x: (x == reference).all(dim=1)))
 ```
 

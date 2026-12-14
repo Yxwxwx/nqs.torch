@@ -1,6 +1,6 @@
 # Sampling wavefunctions
 
-[简体中文](zh/sampler.md) · [VMC](vmc.md) · [Runnable six-site Hubbard example](../examples/fermion_sampling.py) · [Slater sampling](../examples/slater_sampling.py)
+[简体中文](zh/sampler.md) · [VMC](vmc.md) · [Custom Slater sampling rule](../examples/custom_sampler.py)
 
 The sampler defines transitions. `MCState` owns the walkers, samples and random streams. A deterministic PyTorch model maps integer rows `[B,L]` to real or complex log amplitudes `[B]`. For a fixed electron count, start without specifying a rule or graph.
 
@@ -15,7 +15,7 @@ from nqs_torch.vqs import MCState
 model = NNBF(H.space, (16,))
 sampler = MetropolisSampler(H.space, n_chains=64)
 optimizer = torch.optim.SGD(model.parameters(), lr=0.025)
-state = MCState(model, sampler, n_samples=512, seed=42)
+state = MCState(sampler, model, n_samples=512, seed=42)
 vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(1e-2))
 vmc.run(10)
 ```
@@ -24,7 +24,7 @@ vmc.run(10)
 
 - By default each chain starts at a random legal configuration. At each site the sampler draws uniformly among local IDs that can reach the requested sector. Every legal row has support, with generally unequal probabilities. No enumeration is required. Model parameters are initialized separately.
 - In a recognized fixed-electron basis a sweep tries three single excitations (including a possible null) and one full-sector jump. Each has its own Hastings test. For an explicit size other than four, each attempt independently selects these kernels in a 3 to 1 ratio. The default cold discard covers at least 16 sweeps and at least `20 * L` attempts. Check this heuristic on a frozen model. Other spaces default to one full-sector proposal per sweep.
-- `state.initialize_chains(hf)` copies one row `[L]` across chains. Pass `[C,L]` for individual local starts. Encode spatial occupations as `0,1,2,3` for empty, α, β and doubly occupied. For a CI bank, `state.initialize_chains(det, weights=ci.abs().square())` draws with replacement. The weights only affect initialization. All ranks participate and retain the previous state on validation failure. Skip initialization after checkpoint restore. See the [N₂ example](../examples/molecular_vmc.py).
+- `state.initialize_chains(hf)` copies one row `[L]` across chains. Pass `[C,L]` for individual local starts. Encode spatial occupations as `0,1,2,3` for empty, α, β and doubly occupied. For a CI bank, `state.initialize_chains(det, weights=ci.abs().square())` draws with replacement. The weights only affect initialization. All ranks participate and retain the previous state on validation failure. Skip initialization after checkpoint restore. See the [N₂ example](../tools/molecular_vmc.py).
 - To replay the previous default, specify `rule=ConstrainedRule()` and the original sweep and warmup counts. Explicit rules retain a default of 16 cold sweeps. Compare distinct starts at frozen weights before trusting short, flat traces.
 
 ## Choose a transition
@@ -44,7 +44,7 @@ For concentrated states, supply an HF determinant `[L]` or a CI bank `[N,L]` on 
 
 ```python
 sampler = MetropolisSampler.from_reference(H, model, reference, n_chains=64)
-probe = MCState(model, sampler, n_samples=4096)
+probe = MCState(sampler, model, n_samples=4096)
 print(probe.sampling_statistics(lambda x: (x == reference).all(dim=1)))
 ```
 

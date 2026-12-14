@@ -2,38 +2,35 @@
 
 [English](../vmc.md) · [技术文档](README.md)
 
-`VMC` 将 Hamiltonian、变分态（`MCState` 或 `FullSumState`）、local energy 估计器、标准 PyTorch optimizer 以及可选的自然梯度 preconditioner 组合在一起。[NNBF](models.md)、[Autoregressive Transformer](autoregressive.md)、[混合 TN + NN](tensor_network.md) 与自定义 PyTorch ansatz 均使用完全相同的训练流程。
+`VMC` 支持 [NNBF](models.md)、[自回归](autoregressive.md)、[TN + NN](tensor_network.md) 和自定义 PyTorch 波函数。可直接使用 [SA-NNBF 示例](../../examples/spin_adapted_vmc.py) 中的 `H` 和 `model`。
+
+## MinSR 与 AdamW
 
 ```python
 import torch
 from nqs_torch.driver import VMC
-from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs import MCState
 
 sampler = MetropolisSampler(H.space, n_chains=32)
-state = MCState(model, sampler, n_samples=512, seed=42)
-optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-vmc = VMC(
-    H,
-    state=state,
-    estimator=LocalEnergyEstimator(),
-    optimizer=optimizer,
-    preconditioner=MinSR(),
-)
+state = MCState(sampler, model, n_samples=512, seed=42)
+optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-2)
+vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(diag_shift=1e-2))
 vmc.run(n_steps=20)
 ```
+
+每步由 MinSR 对能量梯度做预条件处理，AdamW 用得到的方向更新参数。省略 `preconditioner` 即使用普通梯度。多态写法见 [Born NES](excited_states.md#born-nes-与-minsradamw)。
 
 `LocalEnergyEstimator()` 默认计算[精确 local energy](local_energy.md)。若 Hamiltonian 含有大量弱矩阵元，可改为 `LocalEnergyEstimator(method="direct", threshold=0.01, n_draws=100)`。直接调用 `state.expect(H)` 返回能量期望估计，调用 `state.expect_and_grad(H)` 则计算实可训练参数下适用于实/复波函数的变分能量梯度：
 
 $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) - \langle E_{\mathrm{loc}}\rangle\bigr)^*\,\nabla_\theta \log\psi_\theta(x)\right]。$$
 
-在小维数扇区中，可用 `FullSumState(H.space, model)` 对整个扇区做无统计噪声的精确 Rayleigh 商与梯度计算，用于独立数值核对。
+小扇区可用 `FullSumState(H.space, model)` 遍历全部组态。基态 `VMC` 搭配该状态时只传 optimizer，省略 `estimator` 和 `preconditioner`。
 
 ## 查看同一批样本
 
-[Slater 示例](../../examples/slater_sampling.py) 在 16 个站点放置 5 个费米子。给定 `sampler` 和 `model`，可写成 `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`。原来的 `MCState(model, sampler, ...)` 继续可用。若自定义 sampler 自身也可调用，请用关键字传参。显式设置 `n_discard_per_chain` 时，Metropolis 每批在各链上丢弃指定数量的 sweep，原 sampler 保持不变。省略该参数则沿用 sampler 的首次热化和再热化设置。
+[Slater 示例](../../examples/custom_sampler.py) 在 16 个站点放置 5 个费米子。给定 `sampler` 和 `model`，可写成 `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`。原来的 `MCState(model, sampler, ...)` 继续可用。若自定义 sampler 自身也可调用，请用关键字传参。显式设置 `n_discard_per_chain` 时，Metropolis 每批在各链上丢弃指定数量的 sweep，原 sampler 保持不变。省略该参数则沿用 sampler 的首次热化和再热化设置。
 
 - `state.samples` 首次访问时抽样。单进程、16 条链、4,096 次观测得到零拷贝视图 `[16, 256, 16]`，依次是链、时间和站点。`state.samples[0, 0]` 是首条链保留的第一个组态。
 - `state.sample_batch` 保留原始的二维 `configurations`、权重和可选的链号、时间、重复次数。若最后一个 sweep 不完整，`samples` 直接返回二维组态。独立抽样也返回二维组态。AR tree 只存唯一组态，计算均值时须计入 `counts`，可直接使用 `state.expect(H)`。
@@ -54,8 +51,6 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 - **独立抽样（`AutoregressiveSampler`）。** Autoregressive 网络与稠密开边界 MPS 可直接按 $|\psi(x)|^2$ 独立抽样。`MCState` 将样本出现次数与权重合并做一次性全局归一化：重复出现的中心组态共享对数导数计算，而随机 local energy 估计仍为每次出现保留独立的弱尾抽样。对于 Metropolis 样本，误差统计会保留链内时序以正确反映自相关。
 
 ### 自然梯度 Preconditioner（SR、MinSR 与 MatrixFreeSR）
-
-省略 `preconditioner` 即直接将能量梯度交给任意 PyTorch optimizer（如 `Adam`、`SGD`）。需要自然梯度（stochastic reconfiguration）时，可按模型与样本规模选择：
 
 | Preconditioner | 求解线性方程 | 适用规模 |
 | --- | --- | --- |
@@ -85,10 +80,10 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 ```bash
 pip install 'nqs-torch[pyscf]'
-python examples/molecular_vmc.py --prepare-input n2-rhf.npz
-python examples/molecular_vmc.py --input n2-rhf.npz \
+python tools/molecular_vmc.py --prepare-input n2-rhf.npz
+python tools/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5
-python examples/molecular_vmc.py --input n2-rhf.npz \
+python tools/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
 ```
 
@@ -96,4 +91,4 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
 
 ---
 
-相关示例与文档：[多 GPU 分子 VMC](../../examples/hydrogen_chain_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py) · [显存预算与行分片 MinSR](memory.md) · [波函数计算精度](precision.md) · [含时变分原理（TDVP / tVMC）](tdvp.md)
+相关示例与文档：[SA-NNBF 基态](../../examples/spin_adapted_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py) · [显存预算与行分片 MinSR](memory.md) · [波函数计算精度](precision.md) · [含时变分原理（TDVP / tVMC）](tdvp.md)

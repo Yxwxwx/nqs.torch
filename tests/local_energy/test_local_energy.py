@@ -238,18 +238,19 @@ def test_custom_neighbor_evaluator_through_custom_hamiltonian(device):
     assert len(calls) == 4
 
 
-def test_user_nnbf_partial_cancellation_and_node():
-    from pathlib import Path
-    from runpy import run_path
+def test_nnbf_partial_cancellation_and_node():
+    from nqs_torch.hilbert import Q, Space
+    from nqs_torch.models import NNBF
 
-    example = Path(__file__).resolve().parents[2] / "examples/molecular_local_energy.py"
-    NeuralBackflow = run_path(str(example))["NeuralBackflow"]
-
+    basis = [Q(n, groups=("U1Fermi",)) for n in (0, 1)]
+    space = Space([basis] * 2, sector={0: 1})
     base = np.array([[[1.0], [1.0]], [[-(1 - 1e-8)], [1.0]]])
-    model = NeuralBackflow(
-        {"M": base, "W1": np.zeros((2, 2)), "b1": np.zeros(2), "W2": np.zeros((4, 2))},
-        spin=True,
-    )
+    model = NNBF(space, hidden_sizes=(), n_determinants=2)
+    assert model.backflow is not None
+    with torch.no_grad():
+        model.orbitals.copy_(torch.from_numpy(base))
+        model.backflow.weight.zero_()
+        model.backflow.bias.zero_()
     x = torch.eye(2, dtype=torch.int64)
     with torch.no_grad():
         psi = model(x).exp()
@@ -259,8 +260,8 @@ def test_user_nnbf_partial_cancellation_and_node():
         rtol=1e-9,
         atol=1e-15,
     )
-    model.M[1, 0, 0] = -1
     with torch.no_grad():
+        model.orbitals[1, 0, 0] = -1
         assert model(x)[0].real == -torch.inf
 
 

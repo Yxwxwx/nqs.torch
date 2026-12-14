@@ -37,7 +37,7 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 分子 `direct` 按当前占据计算单激发，双激发借鉴 [heat-bath CI](https://github.com/sanshar/Dice/blob/f0f0850de73f2f02953ff6552315889d47255b6f/SHCI/SHCIgetdeterminants.cpp#L510-L576) 的有序轨道对列表。这里的阈值作用于矩阵元模长，只划分工作，弱尾全部保留在抽样分布中。支持的 GPU 路径压缩各占据轨道对的强项列表，利用空出的槽位提前过滤较大弱积分中的 Pauli 冲突。更远的尾部仍可能抽到无效激发。更换 proposal 布局或后端后，同一种子下的单次结果可能改变。
 
-固定电子数的 RHF、UHF、GHF 与 DHF Hamiltonian 均支持分子 direct proposal（含兼容的对称扇区）。若自定义算符串依赖不同路径相消后才满足对称性守恒，请改用 `semistochastic`。[examples/semistochastic_local_energy.py](../../examples/semistochastic_local_energy.py)（需安装 `pyscf` 可选依赖）展示了逐行估计值与误差的直接对比。
+固定电子数的 RHF、UHF、GHF 与 DHF Hamiltonian 均支持分子 direct proposal（含兼容的对称扇区）。若自定义算符串依赖不同路径相消后才满足对称性守恒，请改用 `semistochastic`。
 
 `apply_operator` 和 `MultiState.action_method` 的多列作用支持同样三种模式。Packed 分子 semistochastic 按守恒的轨道对电荷存储双电子矩阵元，可分段扫描大候选行，沿用原整数 CDF 和抽取概率。Direct 在各列共享 Hamiltonian 的提议。
 
@@ -60,7 +60,7 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 自定义高性能行算子时，实现 `prepare_rows(*, device, execution)`，或通过 `nqs_torch.hamiltonian.prepare_rows.register(YourType)` 注册 adapter。每次调用按设备选择一次求值器。返回的 `PreparedRows(evaluate, capacity=...)` 中，`evaluate(x)` 生成同一批精确 bra rows，`capacity` 可声明任意一行的非零非对角项数上界，用于限制工作区和选择兼容 NVIDIA 布局的融合分段归约。返回 `None` 时使用 `connections`。用 `execution="torch"` 做 portable 对照。
 
-求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。 [可运行的 packed row adapter 示例](../../examples/custom_hamiltonian_rows.py)。
+求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。
 
 使用 `direct` 时，实现 `prepare_connections(*, threshold, device)` 或通过 `nqs_torch.hamiltonian.prepare_connections.register(YourType)` 注册 adapter。返回的 proposal 提供两个方法。
 

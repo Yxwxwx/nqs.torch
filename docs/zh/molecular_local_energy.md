@@ -5,12 +5,12 @@
 分子 Hamiltonian 后端直接根据 Hartree 单位的数值单电子、双电子积分构建 Slater–Condon 矩阵行。核心接口接受来自任意量子化学软件的普通 NumPy/PyTorch 数组；库中亦附带可选的 PySCF 适配器，用于轨道积分变换与活性空间提取。
 
 ```bash
-# 使用基础安装，直接传入数值积分与自定义 NNBF
-python examples/molecular_local_energy.py
+# 直接用数值积分按点群扇区求解 H₂
+python examples/molecular_ed.py
 
-# 使用 PySCF 提取冻芯积分并做稀疏 ED
+# 提取 RHF、UHF、GHF 和 DHF 积分并核对参考能量
 pip install 'nqs-torch[pyscf]'
-python examples/molecular_ed.py --scf rhf --ncore 2 --ncas 6
+python examples/qc_hamiltonian.py
 ```
 
 ## 构造分子 Hamiltonian
@@ -75,4 +75,4 @@ $$\frac{1}{2} \sum_{pqrs} (pq|rs)\, a_p^\dagger a_r^\dagger a_s a_q$$
 
 ---
 
-相关内容：[相对论 local energy 示例](../../examples/relativistic_local_energy.py) · [批量 local energy](local_energy.md) · [可选 CUDA 算子](native_development.md)
+相关内容：[PySCF Hamiltonian](../../examples/qc_hamiltonian.py) · [批量 local energy](local_energy.md) · [可选 CUDA 算子](native_development.md)

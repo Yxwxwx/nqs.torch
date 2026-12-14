@@ -383,12 +383,19 @@ def test_vmc_limit_credits_only_idle_public_segments(monkeypatch):
         dict(idle, segment_pool_id=(0, 1)),
     ]
     monkeypatch.setattr(memory, "available_memory", lambda *_: 400)
-    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 1.0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+
+    def fraction(selected):
+        assert selected == device
+        return 1.0
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", fraction)
     monkeypatch.setattr(memory, "is_nvidia", lambda _: True)
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces: segments)
     auto = memory.MemoryPolicy()
     assert auto._limit(device, 100, reuse_segments=True) == 1000
+    assert auto._limit(torch.device("cuda"), 100, reuse_segments=True) == 1000
     assert auto._limit(device, 100) == 460
     assert memory.MemoryPolicy(800)._limit(device, 100, reuse_segments=True) == 800
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")

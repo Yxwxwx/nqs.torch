@@ -33,7 +33,6 @@ def main():
     state = FullSumState(H.space, model)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     vmc = VMC(H, state=state, optimizer=optimizer)
-    print(f"Initial energy  {state.expect(H).item():.10f}")
     vmc.run(n_steps=30, log=ConsoleLogger(), log_every=10)
     print(f"Trained energy  {state.expect(H).item():.10f}")
 

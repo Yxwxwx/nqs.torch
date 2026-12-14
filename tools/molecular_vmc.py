@@ -81,7 +81,7 @@ def main():
     if args.prepare_input is not None and distributed:
         parser.error("--prepare-input runs in a single process")
 
-    # A. Select the same particle and orbital symmetries as molecular_ed.py.
+    # A. Select the same particle and orbital symmetries as qc_hamiltonian.py.
     n, ne, spin, ecore, h1, g2, labels, occupation = input_data(args.scf, args.input)
     if args.prepare_input is not None:
         with args.prepare_input.open("xb") as output:

@@ -7,6 +7,17 @@
 - **FullSum TDVP**（`FullSumState`）：在有界 Hilbert 扇区内精确求和构造变分方程，消除抽样噪声，仅保留 ansatz 的变分投影误差。
 - **Monte Carlo tVMC**（`MCState`）：基于采样器与 exact local energy 估计同一个变分方程。
 
+## 对比两种演化方式
+
+安装基础包后即可在 CPU 上运行 [tdvp.py](../../examples/tdvp.py) 和 [tvmc.py](../../examples/tvmc.py)。
+
+```bash
+python examples/tdvp.py
+python examples/tvmc.py
+```
+
+两个脚本都从 $|+\rangle^{\otimes 6}$ 出发，在六站点环上按 $H=-\sum_i Z_i Z_{i+1}$ 演化。最近邻 Jastrow 波函数的耦合参数取 $it$ 时恰好表示精确演化态。脚本逐时刻打印每站点横向磁化强度和解析值 $\langle M_x(t)\rangle=\cos^2(2t)$。对照两份脚本的 B 段即可看到区别。TDVP 对全部 64 个组态求和，使用自适应 RK45。tVMC 在固定步长 RK4 的每个阶段用 Metropolis 抽取 4,096 个样本，观测使用独立随机流。
+
 ## 数学约定与节点处理
 
 沿用 bra 行约定 $H_{xy} = \langle x|H|y\rangle$、全局归一化权重 $w_s \ge 0$（$\sum_s w_s = 1$）、实可训练参数 $\theta \in \mathbb{R}^P$、对数导数 $O_{s\mu} = \partial_{\theta_\mu}\log\psi(x_s)$、中心化导数 $D = O - \langle O\rangle_w$ 以及 $\delta E = E_{\mathrm{loc}} - \langle E_{\mathrm{loc}}\rangle_w$，令
@@ -60,7 +71,7 @@ exact_driver = TDVP(
 history = exact_driver.run(t_end=2.0, observe={"Mx": Mx})
 
 # Monte Carlo tVMC：固定步长 RK4 + 每 stage 重新抽样
-mc = MCState(model_mc, sampler, n_samples=4096, seed=123)
+mc = MCState(sampler, model_mc, n_samples=4096, seed=123)
 mc_driver = TDVP(
     state=mc,
     operator=H,
@@ -71,6 +82,8 @@ mc_driver = TDVP(
 )
 mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 ```
+
+步号按已接受的演化步累计，多次调用或续算时延续计数。设置 `log_every` 后，在间隔的整数倍和最终端点观测。如需按物理时间观测，可以用 `run(t_end=1.0, times=[0.25, 0.5, 0.75], observe={"Mx": Mx})`。driver 自动包含最终时刻，返回的历史记录保留每个已接受的演化步。内置求解器的 `energy` 对应步首。对于静态 Hamiltonian，用 `observe={"E": H}` 测量步末能量。
 
 ## 组合支持矩阵与明确边界
 
@@ -115,10 +128,10 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 
 以下四个单文件脚本实现四套参考库手册的物理协议，并输出机器可读的 manifest 与轨迹数据：
 
-- [examples/tdvp_netket_ising.py](../../examples/tdvp_netket_ising.py) — 10 自旋 1D PBC Ising quench（NetKet 协议：FullSum RK23、固定步 MC RK4、独立 1024 维 ED 及 2 自旋进动回归）
-- [examples/tdvp_jvmc_ising.py](../../examples/tdvp_jvmc_ising.py) — 6 自旋 1D PBC Ising 幺正演化（jVMC 2.0 协议：FullSum RK45 + `Spectral`、独立 64 维 ED 与 MC 扩展）
-- [examples/tdvp_quantax_ising2d.py](../../examples/tdvp_quantax_ising2d.py) — $4 \times 4$ 2D PBC Ising quench（Quantax 协议：理想 $|+\rangle^{\otimes 16}$ 与制备 NQS 起态的稀疏 Krylov ED、FullSum 与定期重置链的 MC Heun）
-- [examples/tvmc_laqx_hofstadter.py](../../examples/tvmc_laqx_hofstadter.py) — $8 \times 6$ OBC 4 费米子 Hofstadter quench（LaQX 协议：冻结主干 NNBF + 复输出头、RK4 + 六次平滑谱伪逆、endpoint 与 RK4 stage 平均密度及可选稀疏 Krylov ED）
+- [tools/validation/tdvp_netket_ising.py](../../tools/validation/tdvp_netket_ising.py) — 10 自旋 1D PBC Ising quench（NetKet 协议：FullSum RK23、固定步 MC RK4、独立 1024 维 ED 及 2 自旋进动回归）
+- [tools/validation/tdvp_jvmc_ising.py](../../tools/validation/tdvp_jvmc_ising.py) — 6 自旋 1D PBC Ising 幺正演化（jVMC 2.0 协议：FullSum RK45 + `Spectral`、独立 64 维 ED 与 MC 扩展）
+- [tools/validation/tdvp_quantax_ising2d.py](../../tools/validation/tdvp_quantax_ising2d.py) — $4 \times 4$ 2D PBC Ising quench（Quantax 协议：理想 $|+\rangle^{\otimes 16}$ 与制备 NQS 起态的稀疏 Krylov ED、FullSum 与定期重置链的 MC Heun）
+- [tools/validation/tvmc_laqx_hofstadter.py](../../tools/validation/tvmc_laqx_hofstadter.py) — $8 \times 6$ OBC 4 费米子 Hofstadter quench（LaQX 协议：冻结主干 NNBF + 复输出头、RK4 + 六次平滑谱伪逆、endpoint 与 RK4 stage 平均密度及可选稀疏 Krylov ED）
 
 开发新动力学变体时只需替换 `nqs_torch.dynamics` 中的单一层次，不必重写 `TDVP`、Hamiltonian 或波函数：
 

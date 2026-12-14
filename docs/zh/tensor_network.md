@@ -31,8 +31,6 @@ log_psi = model(x)
 
 稠密网络省略 `site_basis`。传入 `correction=module` 即可更换神经网络。`forward(x)` 按 quimb pack 顺序返回同设备的 `float64[B, size]` 张量 tuple，复数底层网络也接受 `complex128`。`model.tensor_sizes` 只统计存储的元素，symmray 按排序后的 block key 拼接。可用 `module.row_bytes` 声明每行额外工作区。
 
-[4 × 2 Hubbard 示例](../../examples/neural_tensor_network.py) 从 quimb simple update 出发，联合训练 fermionic PEPS 和神经网络。运行 `python examples/neural_tensor_network.py --device cuda --steps 500 --samples 32768 --seed 41`。训练和独立端点评价都使用 Markov 链，无需枚举扇区。
-
 ```python
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.sampler.rules import FermionExchangeRule
@@ -68,13 +66,13 @@ discarded = model.boundary_error(x)  # [B]，取各次行吸收的最大值
 | 稠密树网络、小型 PEPS 与周期 MPS | 通过 `cotengra` 在 `memory_budget_bytes` 预算内精确收缩；使用 `MetropolisSampler`。 |
 | `symmray` 块稀疏 `Z2`、`U1` 或 `U1 × U1` | 在显式完整目标扇区内精确选块收缩；使用 `MetropolisSampler`。含费米子对称块时，需通过 `site_basis[site][local_id] = (external_id, sign)` 声明映射与符号。 |
 
-[examples/block2_tensor_network_vmc.py](../../examples/block2_tensor_network_vmc.py) 演示了从 `block2` 导入 `C1` SZ MPS 的完整流程（该示例需单独安装 `block2`）：先对齐基矢顺序与费米子符号、验证振幅与能量无误，再接上神经网络训练混合模型。由于回退的 `symmray` 稀疏路径根据输入组态动态选择张量块，可能会将块标签传回主机端，但实际数值张量收缩仍在模型所在设备上执行。
+导入 `block2` 的 `C1` SZ MPS 后，先对齐基矢顺序与费米子符号，再与原始 MPS 核对振幅和能量。由于回退的 `symmray` 稀疏路径根据输入组态动态选择张量块，可能会将块标签传回主机端，但实际数值张量收缩仍在模型所在设备上执行。
 
 ## 开边界 MPS 精确抽样
 
 当稠密开边界 MPS 的 `site_inds` 按链序排列时，可将 `TensorNetworkWavefunction` 直接传给 `AutoregressiveSampler(H.space, method="tree", validate=True)`。抽样前，sampler 利用无截断 LQ 分解构造按量子数分块的右环境，并在整批抽样过程中复用，从而直接给出投影到目标 Abelian 扇区内的精确条件 Born 概率。每次新调用都会基于当前参数重新构造右环境。
 
-调用 `log_born_normalizer(model, space=H.space, device=device)` 可计算该扇区的归一化常数 $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$。模型本身保持原始未归一化振幅与相位不变，条件概率归一化由 sampler 内部处理。示例见 [examples/tensor_network_autoregressive.py](../../examples/tensor_network_autoregressive.py)。
+调用 `log_born_normalizer(model, space=H.space, device=device)` 可计算该扇区的归一化常数 $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$。模型本身保持原始未归一化振幅与相位不变，条件概率归一化由 sampler 内部处理。
 
 ## 收缩复用、求导与续算
 
@@ -86,4 +84,4 @@ discarded = model.boundary_error(x)  # [B]，取各次行吸收的最大值
 
 ---
 
-相关内容：[稠密一般图示例](../../examples/tensor_network_graphs.py) · [批量 local energy](local_energy.md) · [VMC 与 checkpoint](vmc.md)
+[批量 local energy](local_energy.md) · [VMC 与 checkpoint](vmc.md)

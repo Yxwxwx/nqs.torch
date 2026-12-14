@@ -34,7 +34,7 @@ print(result.eigenvalues, result.residuals, result.selection_reason)
 
 ### 外部算符
 
-用户对象提供 `H.space`（`Space`）、`H.dtype`（`torch.float64` 或 `torch.complex128`）和 `connections(x)` 即可调用 `nqs_torch.exact.diagonalize(H, k=2)`，无需继承基类或实现扇区编号。ED 与 local energy 共用可选的[行生成器](../../examples/custom_hamiltonian_rows.py)。CSR 在 CPU 上组装，matrix-free 在求解设备上生成行。用 `PreparedRows.capacity` 或普通对象的 `row_capacity` 声明**每行非对角邻居数上限**，避免按稠密矩阵估算内存。传入 `execution="torch"` 可绕过注册的加速器。
+用户对象提供 `H.space`（`Space`）、`H.dtype`（`torch.float64` 或 `torch.complex128`）和 `connections(x)` 即可调用 `nqs_torch.exact.diagonalize(H, k=2)`，无需继承基类或实现扇区编号。ED 与 local energy 共用可选的行生成器。CSR 在 CPU 上组装，matrix-free 在求解设备上生成行。用 `PreparedRows.capacity` 或普通对象的 `row_capacity` 声明**每行非对角邻居数上限**，避免按稠密矩阵估算内存。传入 `execution="torch"` 可绕过注册的加速器。
 
 ### 求解器与硬件后端
 
@@ -44,11 +44,11 @@ print(result.eigenvalues, result.residuals, result.selection_reason)
 
 ## 多 GPU 求解单个扇区
 
-要在多张 GPU 上联合求解同一个大扇区，请在计算分配内按每卡一进程启动程序。[examples/distributed_ed.py](../../examples/distributed_ed.py) 演示了 `LOCAL_RANK` 绑定与 NCCL 初始化：
+要在多张 GPU 上联合求解同一个大扇区，请在计算分配内按每卡一进程启动程序。[tools/validation/distributed_ed.py](../../tools/validation/distributed_ed.py) 演示了 `LOCAL_RANK` 绑定与 NCCL 初始化：
 
 ```bash
 torchrun --standalone --nproc-per-node=4 \
-  examples/distributed_ed.py --device cuda --sites 24 --roots 4
+  tools/validation/distributed_ed.py --device cuda --sites 24 --roots 4
 ```
 
 在自己的脚本中，先在各 rank 上构造完全相同的 `H`，再将各 rank 的本地 `device` 与已初始化的 `process_group` 传给 `H.diagonalize(...)`。`representation` 可选 `"auto"`、`"csr"` 或 `"matrix_free"`（`"dense"` 仅支持单进程），设置每 rank 的 `memory_budget_bytes` 时请为通信临时缓冲留出余量。

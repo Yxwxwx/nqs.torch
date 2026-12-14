@@ -46,8 +46,11 @@ class MemoryPolicy:
             raise TypeError("tune must be a bool")
 
     def _limit(self, device, resident, *, reuse_segments=False):
+        nvidia = is_nvidia(device)
+        if nvidia and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         free = available_memory(device, 1 << 62)
-        if is_nvidia(device):
+        if nvidia:
             # Driver-free bytes can exceed the allocator's per-process ceiling.
             fraction = torch.cuda.get_per_process_memory_fraction(device)
             if fraction < 1:
@@ -56,17 +59,16 @@ class MemoryPolicy:
         ceiling = resident + free
         if (
             reuse_segments
-            and is_nvidia(device)
+            and nvidia
             and (self.budget_bytes == "auto" or ceiling < self.budget_bytes)
             and torch.cuda.get_allocator_backend() == "native"
         ):
             # Driver free memory excludes cached segments from previous steps.
             # Count only complete idle segments in the ordinary allocator.
-            index = device.index if device.index is not None else torch.cuda.current_device()
             ceiling += sum(
                 segment["total_size"]
                 for segment in torch.cuda.memory_snapshot(include_traces=False)
-                if segment["device"] == index
+                if segment["device"] == device.index
                 and segment.get("segment_pool_id") == (0, 0)
                 and segment["active_size"] == 0
             )

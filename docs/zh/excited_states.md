@@ -1,13 +1,41 @@
 # 激发态与多态 VMC
 
-[English](../excited_states.md) · [技术文档](README.md) · [示例脚本](../../examples/excited_states.py)
+[English](../excited_states.md) · [技术文档](README.md) · [示例脚本](../../examples/nes_sa_nnbf.py)
 
 `nqs.torch` 提供了一套可由用户自由组合的通用激发态与多态 VMC 求解层，面向静态电子结构与格点 Hamiltonian，两条优化路线共享同一套方法中立的基础设施：
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）**：针对不可变、存储隔离的冻结低态进行重叠惩罚与顺序 deflation。
 - **路线 B（`NES`）**：Natural Excited States 联合子空间优化，最小化能量和 $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$（或按态平均 $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$，并同步缩放 force 与 metric）。
 
-两条路线共用波函数集合（`StateCollection`、`SharedBackboneStates`）、节点安全多列算符作用（`apply_operator`）、显式测度采样器（`ExactSum`、`GuidedMixture`、`NESMetropolis`）、冻结独立子空间 Ritz 与跃迁估计（`estimate_subspace`、`SpinSquaredOperator`、`OneBodyOperator`）、自然梯度求解器（`SR`、`MinSR`、`MatrixFreeSR`）、全生命周期显存规划（`MemoryPolicy`）、完整原子 step 事务（`ExcitedVMC`）以及版本化 HDF5 续算（`save_checkpoint` / `load_checkpoint`）。
+## 快速上手
+
+安装 `pyscf` 可选依赖后，运行 [H₂ 示例](../../examples/nes_sa_nnbf.py)。它在全部 16 个组态上联合优化两个 SA-NNBF 单重态，再将 Ritz 能量与单重态 FCI 比较。
+
+```bash
+python examples/nes_sa_nnbf.py
+```
+
+### Born NES 与 MinSR、AdamW
+
+将示例中从 `state = MultiState(...)` 到 `vmc.run(...)` 的部分替换为下列代码。保留末尾的 `ExactSum()` 独立评价。
+
+```python
+from nqs_torch.logging import ConsoleLogger
+from nqs_torch.sampler import NESMetropolis
+
+sampler = NESMetropolis(mode="born", n_chains=64, n_discard=16, n_rethermalize=2)
+state = MultiState(H.space, model=family, sampling=sampler, n_samples=512, seed=7)
+vmc = ExcitedVMC(
+    H,
+    state=state,
+    objective=NES(),
+    preconditioner=MinSR(diag_shift=1e-2),
+    optimizer=torch.optim.AdamW(family.parameters(), lr=2e-3, weight_decay=1e-2),
+)
+vmc.run(100, log=ConsoleLogger(), log_every=20)
+```
+
+每步抽取 512 个 tuple，MinSR 求出联合更新方向，driver 将它写入 `.grad`，再调用 AdamW。日志中的 NES 能量是各态能量之和。逐根能量看末尾的 Ritz 评价。 短训练用于演示接口，收敛性需另行验证。
 
 ## 支持的波函数类别与能力矩阵
 
@@ -136,7 +164,7 @@ sampler = NESMetropolis(mode="born", rule=rule, guide_jump_prob=0)
 
 抽样器将 $2^{52}$ 个整数分配给表中各项，每个正权重至少分到一个。抽样和 Hastings 校正使用同一组区间宽度，避免单个 FP32 均匀随机数跳过极窄的区间。`rule.fingerprint()` 包含组态、整数区间、混合比例和重试策略。切换抽样实现会改变 RNG 序列。精确重放旧版浮点提案表的 checkpoint 时，请使用保存时的软件版本。
 
-独立物理 Ritz 评价可参考[分子示例](../../examples/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。有训练链时，用已保存的组态初始化独立的 pilot 链和正式评价链。两条抽样流各用独立随机数，在各自冻结的测度下完成热化后才保留样本。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
+独立物理 Ritz 评价可参考[分子示例](../../tools/nes_sa_nnbf.py)。先用只算振幅的 pilot 估计各分量质量，再取质量的倒数作为新 `GuidedMixture` 的 `component_weights`。有训练链时，用已保存的组态初始化独立的 pilot 链和正式评价链。两条抽样流各用独立随机数，在各自冻结的测度下完成热化后才保留样本。传入 `fixed_component_log_scales` 后，Metropolis 热化和正式采样对同一组冻结态使用固定尺度。`ritz_importance_ess` 与 `ritz_max_importance_weight` 衡量逐根的抽样权重集中程度。`ritz_time_halves` 复用同一批算符作用，比较时间前后两半的投影矩阵和 Ritz 根。覆盖和漂移诊断独立于 jackknife 标准误。
 
 示例的 pilot 和正式评价共用一次可选的 `supplement_rows` 补样额度。若任一分量的有效样本数低于 `min_pilot_ess`，且首次拟合给出严格正的权重、补样量足以满足门槛，就用这些权重重新热化，只用新 pilot 拟合最终权重。若无法拟合或额度太小，则在原测度下延长 pilot。`pilot_rows` 记录总抽样量，`pilot_fit_rows` 记录最终拟合用量。若覆盖仍不足，评价会在计算 Hamiltonian 作用前停止。
 
@@ -208,24 +236,18 @@ print(rare.sum().item(), rare.numel())
 
 通过 `spin_tree=Couple(Spin(left), Spin(right), two_s)` 显式选择固定自旋函数。对一叶或两叶对称树，`decomposition="real_interpolation"` 用有界节点构造实值乘积因子，并验证加权 FP64 重建。空间轨道仍可为复数，Fourier 保持默认并支持一般树。该分解独立实现了 [SA-NNBF 论文](https://arxiv.org/abs/2611.22735v1) 所述的实值插值。
 
-## 快速上手
-
-在同一 3 轨道 2 电子 Hubbard 模型上运行三类 ansatz（物理 `NNBF`、`Transformer`、`quimb` TN + NN 混合）的路线 A 与路线 B：
-
-```bash
-python examples/excited_states.py --ansatz all --route both
-```
+## 分子验证与分阶段训练
 
 运行冻结积分 H₄ 分子示例（`SpinAdaptedNNBF` $D=2$、PySCF FCI 参考、$\langle S^2\rangle$、跃迁偶极矩以及跨阶段保存/恢复）：
 
 ```bash
-python examples/molecular_excited_states.py --two-s 0 --n-roots 2
-python examples/molecular_excited_states.py --two-s 2 --n-roots 2
-python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
-python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
+python tools/validation/molecular_excited_states.py --two-s 0 --n-roots 2
+python tools/validation/molecular_excited_states.py --two-s 2 --n-roots 2
+python tools/validation/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
+python tools/validation/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 ```
 
-[冻结积分 NES 示例](../../examples/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform_single`、`spin_exchange`、`uniform`、`global`、`hamiltonian`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
+[冻结积分 NES 示例](../../tools/nes_sa_nnbf.py) 读取 JSON 配置，使用独立随机流评估 Born 矩阵和物理 Ritz 能量。准备采用电子约定的 NPZ，提供 `h1e`、`g2e` 和标量 `ecore`。输入 manifest 记录 NPZ 的 SHA-256、电子扇区、自旋树与模型大小。训练配置固定 seed、阶段、action、sampler、solver 与评价工作量，分别记录 tuple 和物理行数。通过 `proposal_rules`（`single`、`uniform_single`、`spin_exchange`、`uniform`、`global`、`hamiltonian`）和 `proposal_probabilities` 指定提议混合，日志记录初始训练参数的哈希以核对配对运行。
 
 对拍 PyNQS 的 SA-NNBF 时，在 manifest 的 `ansatz` 中设置 `"backbone": "spatial_mlp"`。每个态将电子或空穴占据数变换为 `2 * (n - 1)`，经过实数 SiLU MLP，用线性输出生成全部空间轨道集合。示例按 `seed + root` 在 CPU 上初始化 FP64 线性层，再将各态移到计算设备。跨库比较时要对齐电子或空穴表示、自旋树、隐藏层宽度、轨道集合数和初始权重。固定自旋函数允许相差一个整体相位。旧 manifest 省略 `backbone` 时仍使用 embedding 模型。
 
@@ -235,7 +257,7 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 
 在示例配置中显式设置 `max_sgd_displacement` 可启用 `nqs_torch.optimizer.BoundedSGD`。它在自然梯度求解后对各参数组乘以学习率得到的 SGD 位移统一限幅，保留更新方向。上限和触发次数随 SGD 参数组写入 checkpoint，日志记录参数舍入前的原始和限幅位移范数。
 
-要将 MinSR 与 PyTorch AdamW 配合使用，可把以下字段加入示例配置。这个 Born 算例每步保留 256 个 tuple。前 3000 步学习率保持 0.001，随后按等比递减，到第 4000 步为 0.0001。示例记录每步实际学习率，Adam 的一阶矩和二阶矩随 checkpoint 保存。
+长训练可将以下字段合入 `tools/nes_sa_nnbf.py` 的 JSON 配置。此例每步使用 256 个 tuple，第 3000 步后学习率按等比递减。checkpoint 保存 AdamW 的一阶矩和二阶矩。
 
 ```json
 {
@@ -248,7 +270,7 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 }
 ```
 
-这里的 `eps=2e-8` 对应 PyNQS 冷启动使用的 `1e-8`。在相同 MinSR 对角平移下，nqs.torch 使用完整实能量梯度，方向是 PyNQS 原生约定的两倍。两边 Adam 的初始矩均为零时，将 epsilon 同比例放大就能得到相同的更新。最终精度仍需通过独立采样逐根评价。
+这里用 `eps=2e-8` 是为了对照每一步 MinSR 方向都相差两倍的情形。若初始矩为零且其余设置一致，将 `eps` 同比例缩放即可保持 AdamW 更新一致。
 
 若要保持每条链的观测次数并增加独立轨迹，同时增加每个 rank 的 `sampler.n_chains` 和全局 `n_tuples`。单卡下，64 条链采 256 个元组与 256 条链采 1024 个元组，每条链都保留 4 次观测。只增加 `n_tuples` 会延长原有轨迹。若链几乎不移动，应先检查混合情况。
 
@@ -267,8 +289,8 @@ python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.
 从此示例的 checkpoint 续跑时，使用原来的输入 manifest 和运行配置。
 
 ```bash
-python examples/nes_sa_nnbf.py --config run.json --output results --device cpu
-torchrun --standalone --nproc-per-node=2 examples/nes_sa_nnbf.py --config run.json --output multi --device cuda
+python tools/nes_sa_nnbf.py --config run.json --output results --device cpu
+torchrun --standalone --nproc-per-node=2 tools/nes_sa_nnbf.py --config run.json --output multi --device cuda
 ```
 
 MinSR 的独立上限放不下设计矩阵时，可用 `MinSR(memory_budget_bytes="auto")` 配合显式 `MemoryPolicy`。示例在已提交的 step 后保存，支持用 `--stop-at` 分段执行，再以同一配置、输出目录和 rank 数传入 `--resume` 续算。

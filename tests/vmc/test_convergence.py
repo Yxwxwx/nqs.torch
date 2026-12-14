@@ -9,16 +9,6 @@ import numpy as np
 import pytest
 import torch
 
-from examples.nes_sa_nnbf import (
-    evaluate_balanced,
-    evaluation_quality,
-    initialize_from,
-    missing_mass_lower_bound,
-    neighbor_support,
-    physical_proposal,
-    ritz_report,
-    run,
-)
 from nqs_torch._precision.failure import NumericalSolverError
 from nqs_torch.checkpoint import load_model_state, load_tuple_configurations, save_checkpoint
 from nqs_torch.distributed import SampleParallel
@@ -44,6 +34,16 @@ from nqs_torch.sampler import (
 )
 from nqs_torch.sampler.rules import CompositeRule, ConstrainedRule, IndependentRule
 from nqs_torch.vqs import MCState, MultiState
+from tools.nes_sa_nnbf import (
+    evaluate_balanced,
+    evaluation_quality,
+    initialize_from,
+    missing_mass_lower_bound,
+    neighbor_support,
+    physical_proposal,
+    ritz_report,
+    run,
+)
 
 from .test_excited_states import _DenseOp, _TableState
 
@@ -700,8 +700,6 @@ def test_vmc_reports_only_observed_steps():
     calls.clear()
     run_steps(driver, 4, callback=records.append, log_every=2)
     assert calls == [False, True, False, True] and records == [5, 7]
-    # Other ranks may still need diagnostics when only rank zero logs.
-    driver.state.parallel = SimpleNamespace(group=object())
     calls.clear()
-    run_steps(driver, 2, None, 1)
-    assert calls == [True, True]
+    run_steps(driver, 2, None, 1, log=())
+    assert calls == [False, True]

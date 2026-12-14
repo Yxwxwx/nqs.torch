@@ -7,6 +7,17 @@
 - **FullSum TDVP** (`FullSumState`): deterministic summation over a bounded Hilbert sector, eliminating sampling noise while retaining the variational projection error of the ansatz.
 - **Monte Carlo tVMC** (`MCState`): stochastic estimation of the same variational equation using existing samplers and exact local-energy evaluation.
 
+## Compare the two routes
+
+Run [tdvp.py](../examples/tdvp.py) and [tvmc.py](../examples/tvmc.py) on CPU with the base installation.
+
+```bash
+python examples/tdvp.py
+python examples/tvmc.py
+```
+
+Both scripts evolve six spins on a ring from $|+\rangle^{\otimes 6}$ under $H=-\sum_i Z_i Z_{i+1}$. The nearest-neighbor Jastrow wavefunction represents the exact evolving state with coupling $it$. Each script prints the transverse magnetization per site alongside $\langle M_x(t)\rangle=\cos^2(2t)$. Compare the state and integrator in section B. TDVP sums all 64 configurations with adaptive RK45. tVMC draws 4,096 Metropolis samples at each fixed-step RK4 stage and uses a separate random stream for measurements.
+
 ## Equations and conventions
 
 With bra-row matrix elements $H_{xy} = \langle x|H|y\rangle$, globally normalized weights $w_s \ge 0$ ($\sum_s w_s = 1$), real trainable parameters $\theta \in \mathbb{R}^P$, log derivatives $O_{s\mu} = \partial_{\theta_\mu}\log\psi(x_s)$, centered derivatives $D = O - \langle O\rangle_w$, and $\delta E = E_{\mathrm{loc}} - \langle E_{\mathrm{loc}}\rangle_w$, define
@@ -60,7 +71,7 @@ exact_driver = TDVP(
 history = exact_driver.run(t_end=2.0, observe={"Mx": Mx})
 
 # Monte Carlo tVMC with fixed-step RK4 and fresh per-stage sampling
-mc = MCState(model_mc, sampler, n_samples=4096, seed=123)
+mc = MCState(sampler, model_mc, n_samples=4096, seed=123)
 mc_driver = TDVP(
     state=mc,
     operator=H,
@@ -71,6 +82,8 @@ mc_driver = TDVP(
 )
 mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 ```
+
+The step number counts accepted steps across calls and restarts. Set `log_every` to measure at multiples of that interval and at the final endpoint. For physical observation times, use `run(t_end=1.0, times=[0.25, 0.5, 0.75], observe={"Mx": Mx})`. The driver includes the final time and keeps every accepted step in the returned history. The built-in solver reports `energy` at the start of the step. Use `observe={"E": H}` for the endpoint energy of a static Hamiltonian.
 
 ## Supported combinations and explicit boundaries
 
@@ -115,10 +128,10 @@ When `MCState` carries a `MemoryPolicy`, `TDVP` reserves live bytes for accepted
 
 Four standalone benchmark drivers reproduce the physical protocols of the reference NQS dynamics manuals with machine-readable manifests and trajectories:
 
-- [examples/tdvp_netket_ising.py](../examples/tdvp_netket_ising.py) — 10-spin 1D PBC Ising quench (NetKet protocol: FullSum RK23, fixed-step MC RK4, independent 1024-dim ED, plus 2-spin precession)
-- [examples/tdvp_jvmc_ising.py](../examples/tdvp_jvmc_ising.py) — 6-spin 1D PBC Ising unitary evolution (jVMC 2.0 protocol: FullSum RK45 + `Spectral`, independent 64-dim ED, MC extension)
-- [examples/tdvp_quantax_ising2d.py](../examples/tdvp_quantax_ising2d.py) — $4 \times 4$ 2D PBC Ising quench (Quantax protocol: sparse Krylov ED for both ideal $|+\rangle^{\otimes 16}$ and prepared NQS states, FullSum and MC Heun with chain resets)
-- [examples/tvmc_laqx_hofstadter.py](../examples/tvmc_laqx_hofstadter.py) — $8 \times 6$ OBC 4-fermion Hofstadter quench (LaQX protocol: frozen-backbone NNBF + trainable complex head, RK4 + 6th-order smooth spectral filter, endpoint and RK4 stage-averaged densities, optional sparse Krylov ED)
+- [tools/validation/tdvp_netket_ising.py](../tools/validation/tdvp_netket_ising.py) — 10-spin 1D PBC Ising quench (NetKet protocol: FullSum RK23, fixed-step MC RK4, independent 1024-dim ED, plus 2-spin precession)
+- [tools/validation/tdvp_jvmc_ising.py](../tools/validation/tdvp_jvmc_ising.py) — 6-spin 1D PBC Ising unitary evolution (jVMC 2.0 protocol: FullSum RK45 + `Spectral`, independent 64-dim ED, MC extension)
+- [tools/validation/tdvp_quantax_ising2d.py](../tools/validation/tdvp_quantax_ising2d.py) — $4 \times 4$ 2D PBC Ising quench (Quantax protocol: sparse Krylov ED for both ideal $|+\rangle^{\otimes 16}$ and prepared NQS states, FullSum and MC Heun with chain resets)
+- [tools/validation/tvmc_laqx_hofstadter.py](../tools/validation/tvmc_laqx_hofstadter.py) — $8 \times 6$ OBC 4-fermion Hofstadter quench (LaQX protocol: frozen-backbone NNBF + trainable complex head, RK4 + 6th-order smooth spectral filter, endpoint and RK4 stage-averaged densities, optional sparse Krylov ED)
 
 To prototype new dynamics algorithms without rewriting `TDVP`, `Hamiltonian`, or ansätze, replace a single layer via the protocols in `nqs_torch.dynamics`:
 

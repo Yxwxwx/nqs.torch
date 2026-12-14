@@ -37,7 +37,7 @@ elif args.model == "mps-rnn":
 else:
     model = Transformer(H.space, d_model=16, n_heads=2, n_layers=2, dim_feedforward=32)
 sampler = AutoregressiveSampler(H.space, method="tree")
-state = MCState(model, sampler, n_samples=256, seed=73)
+state = MCState(sampler, model, n_samples=256, seed=73)
 vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
 step = vmc.run(10, log_every=5)
 assert step is not None and step.statistics is not None

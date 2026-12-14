@@ -28,9 +28,14 @@ def test_log_sinks_share_the_driver_schedule(tmp_path):
     driver = SimpleNamespace(iteration=0, state=SimpleNamespace(), step=step)
     run_steps(driver, 6, records.append, 3, log=(ConsoleLogger(console), history, path))
     assert [step.iteration for step in records] == [1, 4, 6]
+    assert [row["step"] for row in history.data] == [0, 3, 5]
+    assert [row["iteration"] for row in history.data] == [1, 4, 6]
+    assert [int(line.split()[0]) for line in console.getvalue().splitlines()[1:]] == [0, 3, 5]
     assert "62.5%" in console.getvalue() and console.getvalue().count("Re(E)") == 1
     assert history.data == [json.loads(line) for line in path.read_text().splitlines()]
     assert history.data[-1]["energy_imag"] == 0.25
+    run_steps(driver, 4, None, 3, log=history)
+    assert [row["step"] for row in history.data] == [0, 3, 5, 6, 9]
 
     with JSONLLogger(path, provenance={"seed": 7}) as writer:
         writer(
@@ -43,6 +48,7 @@ def test_log_sinks_share_the_driver_schedule(tmp_path):
         )
     seed, excited, tdvp = [json.loads(line) for line in path.read_text().splitlines()[-3:]]
     assert seed == {"seed": 7, "type": "provenance"}
+    assert excited["step"] == 0 and excited["iteration"] == 1 and tdvp["step"] == 2
     assert excited["energy_real"] == 2 and excited["diagnostics"]["unavailable"] is None
     assert tdvp["energy_imag"] == -0.1 and tdvp["observables"]["z"] == {"real": 2, "imag": 3}
     with pytest.raises(ValueError, match="scalar"):

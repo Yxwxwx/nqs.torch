@@ -30,8 +30,15 @@ def _plain(value):
     return value
 
 
+def _step_index(step):
+    # VMC measures before the update but publishes after committing it.
+    # TDVP records the accepted endpoint itself.
+    return step.iteration - 1 if hasattr(step, "iteration") else step.step
+
+
 def _record(step):
     data = {f.name: getattr(step, f.name) for f in fields(step)}
+    data["step"] = _step_index(step)
     energy = data.pop("energy", data.get("physical_energy"))
     data["energy_real"] = None if energy is None else energy.real
     data.setdefault("energy_imag", None if energy is None else energy.imag)
@@ -95,9 +102,8 @@ class ConsoleLogger:
         self._columns = None
 
     def __call__(self, step):
-        index = getattr(step, "iteration", getattr(step, "step", None))
         energy = getattr(step, "energy", getattr(step, "physical_energy", None))
-        columns = [("step", index, 7, "d")]
+        columns = [("step", _step_index(step), 7, "d")]
         if hasattr(step, "time"):
             columns.append(("time", step.time, 11, ".5g"))
         columns.append(("Re(E)", None if energy is None else energy.real, 19, ".10f"))

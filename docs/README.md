@@ -2,9 +2,22 @@
 
 [简体中文](zh/README.md) · [Installation](../README.md#installation)
 
-In `nqs.torch`, Hamiltonians, wavefunctions, samplers, estimators, optimizers, and integrators are decoupled by design. A compiled `Hamiltonian` exposes bra rows $H_{xy} = \langle x|H|y\rangle$ to exact diagonalization, batched local-energy evaluation, and dynamics; `VMC` and `TDVP` then wire a variational state (`MCState` or `FullSumState`), an estimator, and a solver or optimizer into ground-state optimization or time evolution.
+Start with a script below, then open the matching guide for API details and performance options.
 
-Each guide explains the physics and API contract first, then notes which runtime optimizations apply automatically and which require explicit configuration. All example commands assume you are running from the repository root after installation.
+## Runnable examples
+
+All scripts default to CPU. From the repository root, run `python examples/hubbard_2d.py` or substitute a script below. To run all 13, install `pip install '.[pyscf,tensor-network]'` first.
+
+| Task | Scripts | Installation extra |
+| --- | --- | --- |
+| Custom lattice and molecular ED with symmetry | [hubbard_2d.py](../examples/hubbard_2d.py) · [molecular_ed.py](../examples/molecular_ed.py) | — |
+| RHF, UHF, GHF and DHF integrals | [qc_hamiltonian.py](../examples/qc_hamiltonian.py) | `pyscf` |
+| SA-NNBF ground and excited states | [spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../examples/nes_sa_nnbf.py) | `pyscf` |
+| Autoregressive ground state | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` for `--model mps-rnn` only |
+| TN + NN ground state | [tensor_network_vmc.py](../examples/tensor_network_vmc.py) | `tensor-network` |
+| Real-time dynamics by full summation and sampling | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
+| Custom sampler and ansatz | [custom_sampler.py](../examples/custom_sampler.py) · [custom_vmc.py](../examples/custom_vmc.py) | — |
+| Memory budget and mixed precision | [memory_budget_vmc.py](../examples/memory_budget_vmc.py) · [mixed_precision_vmc.py](../examples/mixed_precision_vmc.py) | — |
 
 ## Guides
 
@@ -23,7 +36,7 @@ Each guide explains the physics and API contract first, then notes which runtime
 | Low-lying eigenpairs on CPU, GPU, or multiple GPUs | [Sparse exact diagonalization](exact.md) |
 | Exact, semistochastic, and direct local-energy estimators | [Batch local energy](local_energy.md) |
 | Metropolis proposals, independent Born draws, chain motion and effective sample size | [Samplers](sampler.md) |
-| Sampling, SR / MinSR / MatrixFreeSR, multi-GPU runs, and checkpoints | [Variational Monte Carlo](vmc.md) |
+| Sampling, MinSR + AdamW, multi-GPU runs and checkpoints | [Variational Monte Carlo](vmc.md) |
 | Sequential overlap penalty, NES multi-state VMC, Ritz analysis, and spin diagnostics | [Excited states and multi-state VMC](excited_states.md) |
 | Real- and imaginary-time FullSum TDVP, Monte Carlo tVMC, and checkpoints | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
 | Per-rank workspace limits and row-sharded / implicit-dual MinSR | [Memory budgets](memory.md) |

@@ -2,9 +2,22 @@
 
 [English](../README.md) · [安装指南](README.zh-CN.md#安装)
 
-在 `nqs.torch` 中，Hamiltonian、波函数、sampler、估计器、优化器与时间积分器相互独立。编译后的 `Hamiltonian` 向 ED、批量 local energy 与动力学提供同一套 bra 行矩阵元 $H_{xy} = \langle x|H|y\rangle$；`VMC` 与 `TDVP` 则将变分态（`MCState` 或 `FullSumState`）、估计器以及求解器或优化器串联成基态优化或含时演化流程。
+先运行下表中的脚本，再查阅对应指南中的接口与性能选项。
 
-各篇指南先介绍物理约定与公开接口，再说明哪些底层优化会自动触发、哪些需要显式配置。文中所有示例命令均假定已安装依赖，并在仓库根目录执行。
+## 可运行示例
+
+所有示例默认使用 CPU。在仓库根目录执行 `python examples/hubbard_2d.py`，也可换成下表中的其他脚本。要运行全部 13 个示例，先执行 `pip install '.[pyscf,tensor-network]'`。
+
+| 任务 | 脚本 | 可选依赖 |
+| --- | --- | --- |
+| 自定义格点、分子对称性与 ED | [hubbard_2d.py](../../examples/hubbard_2d.py) · [molecular_ed.py](../../examples/molecular_ed.py) | — |
+| RHF、UHF、GHF 与 DHF 积分 | [qc_hamiltonian.py](../../examples/qc_hamiltonian.py) | `pyscf` |
+| SA-NNBF 基态与激发态 | [spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../../examples/nes_sa_nnbf.py) | `pyscf` |
+| 自回归基态 | [autoregressive_vmc.py](../../examples/autoregressive_vmc.py) | 仅 `--model mps-rnn` 需要 `tensor-network` |
+| TN + NN 基态 | [tensor_network_vmc.py](../../examples/tensor_network_vmc.py) | `tensor-network` |
+| 实时演化，全空间求和与抽样 | [tdvp.py](../../examples/tdvp.py) · [tvmc.py](../../examples/tvmc.py) | — |
+| 自定义 sampler 和 ansatz | [custom_sampler.py](../../examples/custom_sampler.py) · [custom_vmc.py](../../examples/custom_vmc.py) | — |
+| 显存预算与混合精度 | [memory_budget_vmc.py](../../examples/memory_budget_vmc.py) · [mixed_precision_vmc.py](../../examples/mixed_precision_vmc.py) | — |
 
 ## 目录
 
@@ -23,7 +36,7 @@
 | CPU、单卡与多 GPU 稀疏低能本征求解 | [稀疏 exact diagonalization](exact.md) |
 | exact、semistochastic 与 direct local energy 估计器 | [批量 local energy](local_energy.md) |
 | Metropolis 提案、独立 Born 抽样、链运动与有效样本数 | [Sampler](sampler.md) |
-| 抽样、SR / MinSR / MatrixFreeSR、多 GPU 并行与续算 | [Variational Monte Carlo](vmc.md) |
+| 抽样、MinSR + AdamW、多 GPU 并行与续算 | [Variational Monte Carlo](vmc.md) |
 | 顺序重叠惩罚、NES 多态 VMC、Ritz 分析与自旋诊断 | [激发态与多态 VMC](excited_states.md) |
 | 实/虚时间 FullSum TDVP、Monte Carlo tVMC 与续算 | [含时变分原理（TDVP / tVMC）](tdvp.md) |
 | 每个 rank 的工作区预算与行分片 / 隐式对偶 MinSR | [显存预算](memory.md) |

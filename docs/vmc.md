@@ -2,38 +2,35 @@
 
 [简体中文](zh/vmc.md) · [Documentation](README.md)
 
-`VMC` composes a Hamiltonian, a variational state (`MCState` or `FullSumState`), a local-energy estimator, a standard PyTorch optimizer, and an optional natural-gradient preconditioner. The exact same driver trains [NNBF](models.md), [autoregressive Transformers](autoregressive.md), [hybrid TN + NN models](tensor_network.md), and custom PyTorch ansätze.
+`VMC` trains [NNBF](models.md), [autoregressive](autoregressive.md), [TN + NN](tensor_network.md) and user-defined PyTorch wavefunctions. Start with the Hamiltonian `H` and `model` from the [SA-NNBF example](../examples/spin_adapted_vmc.py).
+
+## MinSR with AdamW
 
 ```python
 import torch
 from nqs_torch.driver import VMC
-from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs import MCState
 
 sampler = MetropolisSampler(H.space, n_chains=32)
-state = MCState(model, sampler, n_samples=512, seed=42)
-optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
-vmc = VMC(
-    H,
-    state=state,
-    estimator=LocalEnergyEstimator(),
-    optimizer=optimizer,
-    preconditioner=MinSR(),
-)
+state = MCState(sampler, model, n_samples=512, seed=42)
+optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-2)
+vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(diag_shift=1e-2))
 vmc.run(n_steps=20)
 ```
+
+At each update, MinSR preconditions the energy gradient and AdamW uses that direction to update the parameters. Omit `preconditioner` for the ordinary gradient. See [Born NES](excited_states.md#born-nes-with-minsr-and-adamw) for the multi-state version.
 
 `LocalEnergyEstimator()` defaults to [exact local energy](local_energy.md). For Hamiltonians with long weak tails, pass `LocalEnergyEstimator(method="direct", threshold=0.01, n_draws=100)`. Directly calling `state.expect(H)` estimates $\langle H\rangle$, and `state.expect_and_grad(H)` computes the variational gradient for real trainable parameters and real or complex wavefunctions:
 
 $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) - \langle E_{\mathrm{loc}}\rangle\bigr)^*\,\nabla_\theta \log\psi_\theta(x)\right].$$
 
-In small symmetry sectors, `FullSumState(H.space, model)` evaluates the exact Rayleigh quotient and gradient over the entire sector, providing a noise-free numerical check.
+In small sectors, `FullSumState(H.space, model)` sums all configurations. For ground-state `VMC` with this state, pass only the optimizer and omit both `estimator` and `preconditioner`.
 
 ## Inspect one draw
 
-The [Slater example](../examples/slater_sampling.py) places five fermions on 16 sites. With a sampler and a model, use `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`. The original `MCState(model, sampler, ...)` also works. Use keywords if a custom sampler is itself callable. An explicit `n_discard_per_chain` discards that many sweeps on every Metropolis draw without changing the original sampler. Omit it to keep separate initial and subsequent warmups.
+The [Slater example](../examples/custom_sampler.py) places five fermions on 16 sites. With a sampler and a model, use `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`. The original `MCState(model, sampler, ...)` also works. Use keywords if a custom sampler is itself callable. An explicit `n_discard_per_chain` discards that many sweeps on every Metropolis draw without changing the original sampler. Omit it to keep separate initial and subsequent warmups.
 
 - Reading `state.samples` draws lazily. On one rank with 16 chains, 4,096 observations give a zero-copy view of shape `[16, 256, 16]` in chain, time, site order. `state.samples[0, 0]` is the first retained configuration of chain zero.
 - `state.sample_batch` retains flat `configurations`, weights and any chain IDs, time IDs and counts. For a partial final sweep or independent sampling, `samples` returns the flat rows directly. AR tree sampling stores only distinct rows. Include their `counts` when averaging or use `state.expect(H)`.
@@ -54,8 +51,6 @@ See [Samplers](sampler.md) for molecular excitations, initial configurations, la
 - **Independent sampling (`AutoregressiveSampler`).** Autoregressive networks and dense open-boundary MPS can draw independent configurations directly from $|\psi(x)|^2$. `MCState` combines sample multiplicities and weights into a single global normalization. Repeated centers share log derivatives, while stochastic local-energy estimators still draw independent weak-tail estimates per occurrence. For Metropolis chains, statistical error bars preserve chain ordering to account for autocorrelation.
 
 ### Preconditioning (SR, MinSR, and MatrixFreeSR)
-
-Omit `preconditioner` to apply plain energy gradients with any PyTorch optimizer (such as `Adam` or `SGD`). For natural-gradient optimization (stochastic reconfiguration):
 
 | Preconditioner | Linear system | Best suited for |
 | --- | --- | --- |
@@ -85,10 +80,10 @@ To resume, rebuild the identical Hamiltonian, model, sampler, optimizer, and `VM
 
 ```bash
 pip install 'nqs-torch[pyscf]'
-python examples/molecular_vmc.py --prepare-input n2-rhf.npz
-python examples/molecular_vmc.py --input n2-rhf.npz \
+python tools/molecular_vmc.py --prepare-input n2-rhf.npz
+python tools/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5
-python examples/molecular_vmc.py --input n2-rhf.npz \
+python tools/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
 ```
 
@@ -96,4 +91,4 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
 
 ---
 
-Examples and related guides: [Multi-GPU molecular VMC](../examples/hydrogen_chain_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets and sharded MinSR](memory.md) · [Wavefunction compute precision](precision.md) · [TDVP / tVMC](tdvp.md)
+Examples and related guides: [SA-NNBF ground state](../examples/spin_adapted_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets and sharded MinSR](memory.md) · [Wavefunction compute precision](precision.md) · [TDVP / tVMC](tdvp.md)

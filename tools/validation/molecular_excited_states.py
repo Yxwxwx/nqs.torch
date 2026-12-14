@@ -10,9 +10,9 @@ checkpoint save/resume across stage boundaries via ``--protocol``, ``--resume``,
 and ``--output``.
 
 Run:
-    .venv/bin/python examples/molecular_excited_states.py --two-s 0 --n-roots 2
-    .venv/bin/python examples/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
-    .venv/bin/python examples/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
+    .venv/bin/python tools/validation/molecular_excited_states.py --two-s 0 --n-roots 2
+    .venv/bin/python tools/validation/molecular_excited_states.py --mc --n-steps 40 --stop-at 20 --output h4_stage.chk
+    .venv/bin/python tools/validation/molecular_excited_states.py --mc --n-steps 40 --resume h4_stage.chk --output h4_final.chk
 """
 
 from __future__ import annotations

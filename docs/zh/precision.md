@@ -7,7 +7,7 @@
 ```python
 from nqs_torch.vqs import MCState
 
-state = MCState(model, sampler, precision="mixed")
+state = MCState(sampler, model, precision="mixed")
 print(state.precision_report())
 ```
 
@@ -42,7 +42,7 @@ print(state.precision_report())
 from nqs_torch.precision import PrecisionPolicy
 from nqs_torch.vqs import MCState
 
-state = MCState(model, sampler, chunk_size=1024, precision=PrecisionPolicy.certified_projection())
+state = MCState(sampler, model, chunk_size=1024, precision=PrecisionPolicy.certified_projection())
 print(state.precision_report())
 ```
 
@@ -69,7 +69,7 @@ with precision_scope(model, policy), torch.no_grad():
     energies = local_energy(H, model, x)
 ```
 
-将同一 `policy` 传入 `MCState(model, sampler, precision=policy)`，训练期间符合条件的网络区域即会以 `float32` 执行。若希望某个敏感层（例如 `NNBF` 的轨道投影层）保留原生精度，可附加模块级覆盖规则：
+将同一 `policy` 传入 `MCState(sampler, model, precision=policy)`，训练期间符合条件的网络区域即会以 `float32` 执行。若希望某个敏感层（例如 `NNBF` 的轨道投影层）保留原生精度，可附加模块级覆盖规则：
 
 ```python
 policy = policy.with_module("backflow", forward_dtype="reference", derivative_dtype="reference")

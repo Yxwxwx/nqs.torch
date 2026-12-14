@@ -96,12 +96,23 @@ def apply_direction(optimizer, parameters, gradients):
 def reporter(state, callback, log):
     """Publish only committed records. Coordinate failures before the next step."""
     parallel = getattr(state, "parallel", None)
-    distributed = isinstance(parallel, SampleParallel) and parallel.group is not None
-    root = not isinstance(parallel, SampleParallel) or parallel.rank == 0
+    if not isinstance(parallel, SampleParallel):
+        parallel = SampleParallel()
+    root = parallel.rank == 0
     writers = () if log is None else log if isinstance(log, (list, tuple)) else (log,)
     writers = tuple(JSONLLogger(w) if isinstance(w, (str, PathLike)) else w for w in writers)
+    # A sink may exist only on rank zero. Agree once per run, including
+    # validation failures, before scheduling any diagnostic collectives.
+    request = int(callback is not None or (root and bool(writers)))
     if any(not callable(w) for w in writers):
+        request = 2
+    if parallel.group is not None:
+        flag = torch.tensor(request, dtype=torch.int32, device=model_device(state.model))
+        request = int(parallel.max_(flag).item())
+    if request == 2:
         raise TypeError("log expects a path, a callable or a sequence of these")
+    if not request:
+        return None
 
     def publish(record):
         if root:
@@ -110,7 +121,7 @@ def reporter(state, callback, log):
         if callback is not None:
             callback(record)
 
-    if not distributed:
+    if parallel.group is None:
         return publish
 
     def coordinated_report(record):
@@ -125,17 +136,11 @@ def run_steps(driver, n_steps, callback, log_every, log=None):
     if n_steps < 0 or log_every < 1:
         raise ValueError("n_steps must be nonnegative and log_every positive")
 
-    # A callback may exist only on rank zero. All ranks must still take
-    # the same diagnostic collectives on the scheduled steps.
-    parallel = getattr(driver.state, "parallel", None)
     publish = reporter(driver.state, callback, log)
-    observe = (
-        log is not None or callback is not None or getattr(parallel, "group", None) is not None
-    )
     result = None
     for step in range(n_steps):
-        report = step == n_steps - 1 or (observe and driver.iteration % log_every == 0)
+        report = step == n_steps - 1 or (publish is not None and driver.iteration % log_every == 0)
         result = driver.step(diagnostics=report)
-        if observe and report:
+        if publish is not None and report:
             publish(result)
     return result

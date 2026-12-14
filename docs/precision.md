@@ -7,7 +7,7 @@
 ```python
 from nqs_torch.vqs import MCState
 
-state = MCState(model, sampler, precision="mixed")
+state = MCState(sampler, model, precision="mixed")
 print(state.precision_report())
 ```
 
@@ -42,7 +42,7 @@ For large real Slater heads, `PrecisionPolicy.certified_projection()` accelerate
 from nqs_torch.precision import PrecisionPolicy
 from nqs_torch.vqs import MCState
 
-state = MCState(model, sampler, chunk_size=1024, precision=PrecisionPolicy.certified_projection())
+state = MCState(sampler, model, chunk_size=1024, precision=PrecisionPolicy.certified_projection())
 print(state.precision_report())
 ```
 
@@ -69,7 +69,7 @@ with precision_scope(model, policy), torch.no_grad():
     energies = local_energy(H, model, x)
 ```
 
-Passing the same `policy` to `MCState(model, sampler, precision=policy)` applies `float32` across qualified regions during training. To keep a sensitive layer in native precision—for example, the `NNBF` orbital projection—attach a module override:
+Passing the same `policy` to `MCState(sampler, model, precision=policy)` applies `float32` across qualified regions during training. To keep a sensitive layer in native precision—for example, the `NNBF` orbital projection—attach a module override:
 
 ```python
 policy = policy.with_module("backflow", forward_dtype="reference", derivative_dtype="reference")

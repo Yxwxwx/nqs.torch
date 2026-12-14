@@ -23,7 +23,7 @@ from nqs_torch.vqs import MCState
 
 model = Transformer(H.space, d_model=32, n_heads=4, n_layers=2)
 sampler = AutoregressiveSampler(H.space, method="tree", validate=True)
-state = MCState(model, sampler, n_samples=2048, seed=42)
+state = MCState(sampler, model, n_samples=2048, seed=42)
 optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 VMC(H, state=state, optimizer=optimizer).run(n_steps=10)
 ```
@@ -32,7 +32,7 @@ VMC(H, state=state, optimizer=optimizer).run(n_steps=10)
 
 Swap the model in the example above without changing the sampler or VMC driver.
 
-- **Transformer.** For molecular signs, use `Transformer(H.space, phase_model=MLPPhase(H.space.dims, hidden_sizes=(32,)))` from `nqs_torch.models`. Following [QiankunNet](https://www.nature.com/articles/s41467-025-63219-2), the causal network determines the probabilities and a separate network sees the complete configuration. The molecular example uses this phase. Restore older checkpoints with their original phase architecture. Eligible FP64 RTX 4090 D decoders use contiguous KV storage and fused normalization during incremental inference.
+- **Transformer.** For molecular signs, use `Transformer(H.space, phase_model=MLPPhase(H.space.dims, hidden_sizes=(32,)))` from `nqs_torch.models`. Following [QiankunNet](https://www.nature.com/articles/s41467-025-63219-2), the causal network determines the probabilities and a separate network sees the complete configuration. Restore older checkpoints with their original phase architecture. Eligible FP64 RTX 4090 D decoders use contiguous KV storage and fused normalization during incremental inference.
 - **GRU.** `RNN(H.space, hidden_size=64)` shares a GRU between Born logits and local phases. The phase is the sum of π times Softsign of each selected phase output. Set `phase_model=module` to use a separate phase. Use `complex_phase=False` for positive wavefunctions. The decoder uses PyTorch GRU for sequence evaluation and explicit gates for function transforms. See [Hibat-Allah et al.](https://arxiv.org/abs/2002.02973).
 - **MPS initialization.** `MPSRNN(H.space, mps, edges=[(0, 3)])` implements the matrix recurrence of [Wu et al.](https://arxiv.org/abs/2507.19276). Pass a dense open-boundary quimb MPS in site order. The model right-canonicalizes a copy, starts extra forward links at zero and retains hidden vectors only until their last use. A sector-pure seed reproduces the normalized MPS, including its phase. With support outside the sector, masks renormalize each prefix locally. For global projection use [exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps).
 
@@ -42,7 +42,7 @@ When a configuration has the wrong sign, suppressing its magnitude can lower the
 
 - **Two rates in one SR solve.** For single-state VMC, `SR`, `MinSR` and `MatrixFreeSR` accept `phase_scale` (default 1). Given centered local energies $u+iv$, the target becomes $2(u+i\,s v)$ with the full QGT unchanged. Separate networks can move at different rates. Shared parameters receive a joint direction. The scale $s$ sets a target velocity. Projection, regularization and the optimizer determine the actual step. The standard fused MCState path reports the norm of this effective force. Explicit TDVP targets are unchanged. Multi-state solves reject nondefault scales.
 - **Physical initialization.** `MPSRNN(space, mps)` preserves a normalized in-sector seed. Exact zeros in a truncated seed can block exploration. Optional `init_noise=0.01` perturbs canonical tensors once with RMS row norm 0.01. Zero is the default. For other normalized models, pass distinct rows and unnormalized real or complex CI coefficients in the same basis to `nqs_torch.objective.autoregressive_loss(model, x, c)`. It adds Born KL to the teacher-weighted squared wrapped phase error relative to the largest coefficient. Zero coefficients are ignored. All other rows need nonzero model support. Pass the complete sparse table because teacher weights normalize on each call.
-- **Warm-up.** The [standalone example](../examples/autoregressive_sr.py) imports a short quimb DMRG run. Add `--distill` to transfer sampled coefficients to a GRU. With SGD, ramp up the amplitude step while holding the phase target speed fixed. For restart, construct the solver with the saved `phase_scale` and resume scheduling from the restored iteration.
+- **Warm-up.** With SGD, ramp up the amplitude step while holding the phase target speed fixed. For restart, construct the solver with the saved `phase_scale` and resume scheduling from the restored iteration.
 
 ```python
 from nqs_torch.optimizer import MinSR
@@ -103,4 +103,4 @@ For a recurrent amplitude decoder, implement `prepare_recurrent(self)` or regist
 
 ---
 
-Examples and related guides: [Custom conditional model](../examples/custom_autoregressive.py) · [Molecular autoregressive VMC and restart](../examples/molecular_autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Distributed VMC](vmc.md) · [Memory budgets](memory.md)
+[Autoregressive VMC](../examples/autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Distributed VMC](vmc.md) · [Memory budgets](memory.md)

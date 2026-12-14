@@ -4,11 +4,6 @@
 
 线性分子和相对论旋量（spinor）体系通常守恒轴向角动量（$L_z$ 或 $J_z$）或 Abelian 双群（double group）不可约表示，而非普通实点群标签。在 `nqs.torch` 中，可以显式声明这些对称群，并按群顺序为每个电子轨道模式指定完整的量子数元组（前提是输入轨道本身已将相应的酉对称算符对角化）。无论使用完整 `target` 还是部分 `sector`，编译出的 Hamiltonian 都会严格保持所有声明轴的守恒性。
 
-```bash
-python examples/scalar_lz_ed.py
-python examples/spinor_jz_ed.py
-```
-
 ## 轨道模式量子数
 
 配合 `integral_layout="general_s1"` 指定显式轨道量子数时，需注意以下约定：
@@ -47,7 +42,7 @@ H = driver.get_qc_hamiltonian(
 | `Cs*` | $Z_4$（$\sigma_{xy}$ 镜面反射） | `0, 2, 3, 1` |
 | `C2h*` | $Z_4$（绕 $z$ 轴 $C_2$ 旋转）$\times Z_2$ inversion | `(0,0), (2,1), (0,1), (2,0), (3,0), (1,0), (3,1), (1,1)` |
 
-上表采用 [examples/spinor_jz_ed.py](../../examples/spinor_jz_ed.py) 中的 AutoQC 编号约定；使用其他软件导出的双群标签时请先转换。具体来说，$Z_4$ 量子数 $k$ 的特征标为 $i^k$：
+上表采用 AutoQC 编号约定；使用其他软件导出的双群标签时请先转换。具体来说，$Z_4$ 量子数 $k$ 的特征标为 $i^k$：
 - 对绕 $z$ 轴的二重旋转 $C_2(z)$，$k \equiv -2m_j \pmod 4$；
 - 对镜面反射 $\sigma_{xy} = \hat{\imath} C_2(z)$，因包含空间反演，有 $k \equiv -2m_j + 2p \pmod 4$，其中 $p \in \{0, 1\}$ 为反演宇称量子数。
 

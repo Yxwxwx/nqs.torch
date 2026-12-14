@@ -34,7 +34,7 @@ For custom CPU workflows, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bou
 
 ### External operators
 
-Call `nqs_torch.exact.diagonalize(H, k=2)` with a `Space` at `H.space`, a `torch.float64` or `torch.complex128` dtype and `connections(x)`. No inheritance or custom index is required. ED and local energy share the optional [prepared row provider](../examples/custom_hamiltonian_rows.py). CSR assembly requests CPU rows. Matrix-free multiplication requests rows on the solver device. Give `PreparedRows.capacity` or the portable provider's `row_capacity` as a bound on **off-diagonal neighbors per row** to avoid a dense storage estimate. Use `execution="torch"` to bypass the adapter.
+Call `nqs_torch.exact.diagonalize(H, k=2)` with a `Space` at `H.space`, a `torch.float64` or `torch.complex128` dtype and `connections(x)`. No inheritance or custom index is required. ED and local energy share the optional prepared row provider. CSR assembly requests CPU rows. Matrix-free multiplication requests rows on the solver device. Give `PreparedRows.capacity` or the portable provider's `row_capacity` as a bound on **off-diagonal neighbors per row** to avoid a dense storage estimate. Use `execution="torch"` to bypass the adapter.
 
 ### Solvers and hardware backends
 
@@ -44,11 +44,11 @@ For a full binary product space, the lexicographic row number is the bit string 
 
 ## Multi-GPU exact diagonalization
 
-To solve a single large symmetry sector across multiple GPUs, launch one process per GPU inside your allocation. [examples/distributed_ed.py](../examples/distributed_ed.py) handles `LOCAL_RANK` assignment and NCCL setup:
+To solve a single large symmetry sector across multiple GPUs, launch one process per GPU inside your allocation. [tools/validation/distributed_ed.py](../tools/validation/distributed_ed.py) handles `LOCAL_RANK` assignment and NCCL setup:
 
 ```bash
 torchrun --standalone --nproc-per-node=4 \
-  examples/distributed_ed.py --device cuda --sites 24 --roots 4
+  tools/validation/distributed_ed.py --device cuda --sites 24 --roots 4
 ```
 
 In your own script, build the identical `H` on every rank and pass each rank's local `device` together with the initialized `process_group` to `H.diagonalize(...)`. Use `representation` set to `"auto"`, `"csr"`, or `"matrix_free"` (`"dense"` is single-process only), and size `memory_budget_bytes` per rank to leave headroom for communication buffers.

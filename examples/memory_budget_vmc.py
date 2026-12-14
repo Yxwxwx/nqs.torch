@@ -38,8 +38,8 @@ def calculate(device, parallel):
 
     model = Wavefunction().to(device)
     state = MCState(
-        model,
         ExactSampler(H.space),
+        model,
         n_samples=128,
         seed=42,
         chunk_size="auto",

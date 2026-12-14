@@ -4,13 +4,13 @@
 
 在 `nqs.torch` 中构造自定义 Hamiltonian 分为两步：先为每个格点定义局域基矢与算符矩阵，再将有序算符串编译为 `Hamiltonian` 对象。编译出的 `H` 通过同一套 bra 行矩阵元接口，同时服务于[稀疏 ED](exact.md) 与[批量 local energy](local_energy.md)。
 
-可以先运行 4 格点开边界 Heisenberg 链示例来熟悉整体流程：
+运行半填充的 $2 \times 3$ 周期 Hubbard 格点，取 $t=1$、$U=4$。
 
 ```bash
-python examples/heisenberg.py
+python examples/hubbard_2d.py
 ```
 
-在零磁化扇区（$S_z = 0$，维数为 6）中，单位耦合下的基态能量约为 $-1.616025403784439$。更多完整模板可参考 [Heisenberg 链](../../examples/heisenberg.py)、[二维 Hubbard 模型](../../examples/hubbard_2d.py) 与电声耦合的 [Hubbard–Holstein 模型](../../examples/electron_boson.py)。
+[hubbard_2d.py](../../examples/hubbard_2d.py) 固定自旋向上和向下电子各 3 个，扇区维数为 400，基态能量约为 $-3.789823071668$。
 
 ## 定义空间与算符项
 
@@ -41,7 +41,7 @@ terms.add_term("ZZ", bonds, -1.0)
 
 `grid_bonds` 按行优先编号，每对无向最近邻只出现一次。`periodic=False` 表示开边界，`True` 表示所有方向周期，也可以像上面这样逐轴指定。长度为 1 的方向没有自环，长度为 2 的周期方向不重复计键。hopping 需要同时添加两个方向。任意图也可以直接传入两列的边表。
 
-参见[横场 Ising](../../examples/ising.py) 和 [Hubbard](../../examples/hubbard_2d.py)。将 Hubbard 示例的 `shape` 改成 `(2, 2, 2)` 即可计算三维立方晶格。
+参见[横场 Ising](../../examples/autoregressive_vmc.py) 和 [Hubbard](../../examples/hubbard_2d.py)。将 Hubbard 示例的 `shape` 改成 `(2, 2, 2)` 即可计算三维立方晶格。
 
 ## 查询矩阵行
 

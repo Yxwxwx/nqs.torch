@@ -763,7 +763,7 @@ class TDVP:
 
                 do_observe = observe is not None and (
                     observe_only_if_time is None
-                    or abs(float(new_time) - observe_only_if_time) <= 1e-11
+                    or abs(float(new_time) - observe_only_if_time) <= 1e-12
                 )
                 t_meas = perf_counter()
                 observables = self._measure_body(observe) if (do_observe and observe) else None
@@ -926,13 +926,13 @@ class TDVP:
             if n_steps < 0:
                 raise ValueError("n_steps must be nonnegative")
             for k in range(n_steps):
-                want_obs = (k % log_every == 0) or (k == n_steps - 1)
+                want_obs = (self.step_index + 1) % log_every == 0 or k == n_steps - 1
                 rec = self.step(
                     observe=observe if want_obs else None,
                     diagnostics=want_obs,
                 )
                 history.append(rec)
-                if want_obs:
+                if publish is not None and want_obs:
                     publish(rec)
             return history
 
@@ -961,34 +961,21 @@ class TDVP:
             while stop_idx < len(stop_queue) and stop_queue[stop_idx] <= self.time + 1e-12:
                 stop_idx += 1
             next_stop = stop_queue[stop_idx] if stop_idx < len(stop_queue) else t_end
-            if times is not None:
-                # Measurement happens inside step()'s transactional boundary only if next_stop is reached
-                rec = self.step(
-                    max_time=next_stop,
-                    observe=observe,
-                    diagnostics=True,
-                    _observe_only_if_time=next_stop,
-                )
-                reached = abs(rec.time - next_stop) <= 1e-11
-                history.append(rec)
-                if reached:
-                    publish(rec)
-                if reached:
-                    stop_idx += 1
-            else:
-                step_will_hit = self.time + self.dt >= next_stop - 1e-12
-                want_obs = (self.step_index % log_every == 0) or step_will_hit
-                rec = self.step(
-                    max_time=next_stop,
-                    observe=observe if want_obs else None,
-                    diagnostics=True,
-                )
-                reached = abs(rec.time - next_stop) <= 1e-11
-                history.append(rec)
-                if want_obs:
-                    publish(rec)
-                if reached:
-                    stop_idx += 1
+            scheduled = times is None and (self.step_index + 1) % log_every == 0
+            # An adaptive retry or quench may shorten the proposed step. Measure
+            # inside the transaction only when the accepted endpoint is due.
+            rec = self.step(
+                max_time=next_stop,
+                observe=observe,
+                diagnostics=scheduled or self.time + self.dt >= next_stop - 1e-12,
+                _observe_only_if_time=None if scheduled else next_stop,
+            )
+            history.append(rec)
+            reached = abs(rec.time - next_stop) <= 1e-12
+            if publish is not None and (scheduled or reached):
+                publish(rec)
+            if reached:
+                stop_idx += 1
         return history
 
     def manifest(self) -> dict[str, Any]:

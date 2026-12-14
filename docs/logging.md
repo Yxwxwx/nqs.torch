@@ -17,7 +17,11 @@ load_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 vmc.run(20, log="run.jsonl", log_every=10)
 ```
 
-VMC reports the first update from iteration zero, then every ten updates in this example, and always reports the last one. Energy describes the sampled **pre-update** state. The checkpoint contains the **committed** parameters. TDVP reports accepted endpoints and respects explicit observation times. The [custom VMC example](../examples/custom_vmc.py) prints a complete run.
+VMC and ExcitedVMC label the **pre-update** state with a zero-based `step`. The first run above reports 0, 10, …, 90 and 99. The final update is always included. The next run continues at 100. JSONL and RuntimeLog also retain `iteration`, the number of **committed** updates used by callbacks and checkpoints. The [custom VMC example](../examples/custom_vmc.py) prints the trained energy separately.
+
+TDVP counts accepted endpoints. With `log_every=10`, it reports steps 10, 20, … and the final endpoint. Explicit `times` select observation times instead. To measure the initial state, call `driver.measure(observe)` before evolving.
+
+By default, VMC and ExcitedVMC write no files and print nothing. Without a logger or callback, `run(n_steps)` collects detailed diagnostics only for the last step. Distributed ranks agree on reporting once at the start of each run. Prefer one long call to repeated `run(1)` calls. For a manual loop, `step(diagnostics=False)` skips detailed measurements. Numerical checks and the returned scalar metrics still require host interaction. Logging every step enables detailed measurements every step, even with an in-memory sink. Call `save_checkpoint` explicitly to write HDF5.
 
 Only rank zero calls the log sinks. Pass a path for distributed file output. The separate `callback` still runs on each rank where supplied. Stage timings include the slowest rank. Reporting may synchronize the device. Non-reporting VMC steps skip detailed timings, coverage and the Born NES diagnostic eigensolve. Numerical validity checks remain active.
 
