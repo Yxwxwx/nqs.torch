@@ -10,12 +10,12 @@ Every wavefunction ansatz in `nqs.torch` is an ordinary `torch.nn.Module` mappin
 | --- | --- |
 | `NNBF` | Neural-network backflow determinants for fixed-electron spaces. Set `complex_phase=True` to learn a continuous phase, or `spin_restricted=True` in a balanced ($N_\alpha = N_\beta$), spin-exchange-invariant SZ sector. |
 | `SpinAdaptedNNBF` | Spin-adapted backflow combining spatial backflow orbitals with an exact or compact Clebsch–Gordan spin eigenfunction for fixed total spin $S$. |
-| `Transformer`, `Autoregressive` | Causal Born-probability models for [independent autoregressive sampling](autoregressive.md). |
-| `TensorNetworkWavefunction`, `ProductWavefunction` | [quimb tensor networks and hybrid TN + NN correlators](tensor_network.md) behind the standard PyTorch wavefunction interface. |
+| `Transformer`, `RNN`, `MPSRNN`, `Autoregressive` | Causal Born-probability models for [independent autoregressive sampling](autoregressive.md). |
+| `NeuralTensorNetwork`, `TensorNetworkWavefunction`, `ProductWavefunction` | [quimb tensor networks and hybrid TN + NN correlators](tensor_network.md) behind the standard PyTorch wavefunction interface. |
 | `Slater`, `MultiSlater` | Single Slater determinant or weighted determinant sum. Orbital tensors have shape `[modes, N]` or `[terms, modes, N]` in the Hamiltonian's Fock mode order. |
 | `RBM`, `Jastrow` | Positive-amplitude ansätze. Pass `encoding="occupation"` for canonical four-state SZ sites. |
 
-Run the overview script to see all built-in models exercised together:
+The overview script demonstrates the core physical models.
 
 ```bash
 python examples/builtin_wavefunctions.py
@@ -26,7 +26,7 @@ python examples/builtin_wavefunctions.py
 - **`NNBF`** reuses orbital buffers during inference; on V100 GPUs, eligible real `float64` batches fuse occupied-row selection with the orbital projection. When the [optional CUDA extension](native_development.md) is loaded, `nqs_torch.linalg.slogdet` automatically dispatches among PyTorch, warp-parallel LU, and cuBLAS batched LU according to matrix order, batch size, and dtype. Training relies on differentiable PyTorch operations or validated exact adjoints.
 - **`Slater` and `Jastrow`** can amortize center-state work across connected configurations—reusing center factorizations for `Slater` and local fields for `Jastrow` whenever the row layout and neighbor count justify the setup cost.
 - **`MultiSlater`** bounds its intermediate workspace via `memory_budget_bytes` and `determinant_chunk_size`.
-- **Node-safe derivatives.** For full-sum gradients that must remain well-defined at wavefunction nodes ($\psi(x) = 0$), models expose `model.amplitude(x, log_scale=s)` to evaluate $e^{-s}\psi(x)$ directly.
+- **Node-safe derivatives.** For full-sum gradients that must remain well-defined at wavefunction nodes ($\psi(x) = 0$), models expose `model.amplitude(x, log_scale=s)` to evaluate $e^{-s}\psi(x)$ directly. `NNBF` accepts a scalar or one shift per configuration (shape `[B]`).
 
 ## Spin-adapted backflow (`SpinAdaptedNNBF`)
 
@@ -55,6 +55,8 @@ A plain `forward` method is all you need to run any custom PyTorch ansatz. If yo
 
 | Optional operation | What it reuses |
 | --- | --- |
+| `real_log_derivatives()` | Return `True` only if every trainable phase derivative vanishes away from nodes. MinSR can then omit the imaginary block. |
+| `prepare_recurrent()` | Optional decoder interface. A [decoder step and per-row memory bounds](autoregressive.md) for incremental IID and tree sampling. |
 | `prepare_neighbors(x, *, n_neighbors)` | Center log amplitudes and a batch evaluator `evaluate(parent, y)` for compact exact Hamiltonian rows. |
 | `inference_chunk_size(*, device, chunk_size)` | A model-specific batch-size cap during direct local-energy inference. |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | A prepared log-amplitude VJP for `FullSumState`. |

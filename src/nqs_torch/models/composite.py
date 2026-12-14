@@ -5,6 +5,7 @@ from typing import cast
 import torch
 from torch import nn
 
+from nqs_torch._module_guards import has_plain_forward
 from nqs_torch._wavefunction import (
     _require,
     scale_amplitude,
@@ -12,8 +13,6 @@ from nqs_torch._wavefunction import (
     wavefunction_values,
 )
 from nqs_torch.wavefunction import PreparedNeighbors, prepare_neighbors
-
-from ._ops._neighbors import has_plain_forward
 
 
 class ProductWavefunction(nn.Module):
@@ -77,7 +76,7 @@ class ProductWavefunction(nn.Module):
 
         return PreparedNeighbors(combine(None, x), combine)
 
-    def amplitude(self, x, *, log_scale):
+    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Scale each factor independently and preserve finite-factor and exact-node tangents."""
         product = 1
         total = -log_scale

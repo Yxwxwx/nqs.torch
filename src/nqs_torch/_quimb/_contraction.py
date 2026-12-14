@@ -49,13 +49,20 @@ class DenseContraction:
         elements = sum(prod(shape) for shape in shapes) + int(tree.total_write()) + 1
         self.row_bytes = 8 * (2 * len(site_inds) + 8 * len(inputs)) + 4 * element_bytes * elements
 
-    def __call__(self, arrays, x, exponent):
+    def __call__(self, arrays, x, exponent, corrections=None):
         terms = {}
         for i, (a, (perm, sites)) in enumerate(zip(arrays, self.selections, strict=True)):
             t = a.permute(perm)
             selected = (
                 t[tuple(x[:, site] for site in sites)] if sites else t.expand(len(x), *t.shape)
             )
+            if corrections is not None:
+                delta = corrections[i].reshape(len(x), *a.shape).permute(0, *(j + 1 for j in perm))
+                if sites:
+                    delta = delta[
+                        (torch.arange(len(x), device=x.device), *(x[:, j] for j in sites))
+                    ]
+                selected = selected + delta
             terms[i] = rescale(selected)
         for parent, left, right, equation in self.steps:
             a, scale = terms.pop(parent if left is None else left)

@@ -18,6 +18,7 @@ from nqs_torch._dispatch import (
     use_triton_slater_gather,
     use_triton_slater_logs,
 )
+from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._precision.runtime import (
     dense,
     dense_dtype,
@@ -29,7 +30,7 @@ from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
 
-from ._ops._neighbors import has_plain_forward
+from ._ops._occupation import check_shape
 from ._slater_linearization import slater_products
 
 _FEATURE_FORWARDS = (nn.Sequential.forward, nn.Linear.forward, nn.GELU.forward)
@@ -44,6 +45,7 @@ class NNBF(nn.Module):
     orbitals between alpha and beta and conditions them only on local charges.
     """
 
+    amplitude_supports_row_scale = True
     spin_restricted = False
     modes: torch.Tensor
     features: nn.Sequential
@@ -60,6 +62,7 @@ class NNBF(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         bits, self.n_electrons, ms2 = space.fermion_layout
         self.spin_resolved = bits == 2
         if spin_restricted and (not self.spin_resolved or ms2 != 0):
@@ -294,7 +297,7 @@ class NNBF(nn.Module):
             type(self) is not NNBF
             or uses_precision(self)
             or not self._standard_derivatives()
-            or not all(map(has_plain_forward, self.modules()))
+            or not has_plain_tree(self)
         ):
             return None
         return tuple(
@@ -306,15 +309,22 @@ class NNBF(nn.Module):
     def real_amplitudes(self) -> bool:
         return self.phase is None and not self.orbitals.is_complex()
 
-    def amplitude(self, x, *, log_scale=0.0):
+    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""
+        check_shape(x, len(self.space.dims))
+        scale = torch.as_tensor(log_scale, device=x.device, dtype=self.orbitals.dtype).detach()
+        if scale.ndim and scale.shape != (len(x),):
+            raise ValueError("log_scale must be a scalar or one value per configuration")
         slaters, angle = self._slaters(x)
-        scale = torch.as_tensor(-log_scale, device=x.device, dtype=slaters.dtype)
         if self.n_electrons:
-            slaters = slaters * (scale / self.n_electrons).exp()
+            # Distribute one row's scale across all occupied columns of both spin blocks.
+            factor = (-scale / self.n_electrons).exp()
+            if scale.ndim:
+                factor = self._term_weights(factor[:, None])
+            slaters = slaters * factor
         amplitude = self._determinants(slaters).sum(1)
         if not self.n_electrons:
-            amplitude = amplitude * scale.exp()
+            amplitude = amplitude * (-scale).exp()
         if self.spin_restricted:
             amplitude = amplitude * (1 - 2 * self._spin_permutation(x))
         return (
@@ -591,6 +601,7 @@ class NNBF(nn.Module):
 
     def forward(self, x):
         """Return log magnitude plus the determinant sign and learned phase."""
+        check_shape(x, len(self.space.dims))
         if uses_certified_projection(self, x.device):
             values = self._certified_log(x)
             if values is not None:

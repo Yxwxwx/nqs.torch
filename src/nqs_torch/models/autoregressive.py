@@ -1,13 +1,19 @@
-"""A normalized Born amplitude on an ordered space and an optional independent phase."""
+"""A normalized Born amplitude on an ordered space and an optional phase."""
+
+from operator import index
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
+from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import _require
+from nqs_torch.wavefunction import prepare_recurrent
+
+from ._ops._occupation import check_shape
 
 
 def _normalized(logits, allowed, *, sampling=False):
@@ -42,9 +48,59 @@ class Autoregressive(nn.Module):
         self.execution = execution
         self.space = space
         self.amplitude_model = amplitude_model
+        if isinstance(phase_model, nn.Module) and isinstance(amplitude_model, nn.Module):
+            anchor = next(amplitude_model.parameters(), None)
+            if anchor is not None:
+                for tensor in (*phase_model.parameters(), *phase_model.buffers()):
+                    if tensor.device != anchor.device:
+                        raise ValueError(
+                            f"phase_model resides on {tensor.device}, expected {anchor.device}"
+                        )
         self.phase_model = phase_model
         self.bos = max(space.dims)
         self.constraint = space.prefix_constraint
+
+    def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes) -> object | None:
+        if space is not self.space:
+            raise ValueError("recurrent sampling requires the model's space")
+        decoder = self.amplitude_model
+        if (
+            not isinstance(decoder, nn.Module)
+            or not has_plain_tree(decoder)
+            or getattr(self.conditional_log_probs, "__func__", None)
+            is not Autoregressive.conditional_log_probs
+            or getattr(self._logits, "__func__", None) is not Autoregressive._logits
+            or not has_plain_forward(self)
+        ):
+            return None
+        kernel = prepare_recurrent(decoder)
+        if kernel is None:
+            return None
+        return _RecurrentSession(self, kernel, device, memory_budget_bytes, cache != "none")
+
+    def _phase_workspace(self, sites):
+        phase = self.phase_model
+        workspace = getattr(phase, "_memory_forward_workspace", None)
+        if workspace is not None:
+            return index(workspace(sites))
+        if not isinstance(phase, nn.Module):
+            return 0
+        return sum(
+            3 * m.out_features * m.weight.element_size()
+            for m in phase.modules()
+            if type(m) is nn.Linear
+        )
+
+    def _recurrent_workspace(self, kernel, sites):
+        return sites * (
+            kernel.state_bytes + kernel.workspace_bytes + 128 * self.bos
+        ) + self._phase_workspace(sites)
+
+    def _memory_forward_workspace(self, sites):
+        kernel = prepare_recurrent(self.amplitude_model)
+        if kernel is None:
+            return self._phase_workspace(sites)
+        return self._recurrent_workspace(kernel, sites)
 
     def _tokens(self, prefix):
         return F.pad(prefix, (1, 0), value=self.bos)
@@ -111,10 +167,128 @@ class Autoregressive(nn.Module):
         _require(torch.isfinite(phase).all(), "invalid wavefunction phase")
         return torch.complex(logabs, phase.to(logabs.dtype))
 
+    def _joint_log_psi(self, x, *, allow_nodes=False):
+        """A shared causal decoder supplies logits and the complete selected phase."""
+        check_shape(x, len(self.space.dims))
+        allowed = self._masks(x)
+        scores, angle = self.amplitude_model(self._tokens(x[:, :-1]), target=x)
+        _require(torch.isfinite(angle).all(), "invalid wavefunction phase")
+        if allow_nodes:
+            # A prefix after an exact node is unreachable. Its conditional is undefined.
+            chosen = scores.gather(-1, x[..., None]).squeeze(-1)
+            dead = F.pad(chosen[:, :-1].isneginf().long().cumsum(1) > 0, (1, 0))
+            scores = scores.masked_fill(dead[..., None], 0.0)
+        selected = _normalized(scores, allowed).gather(-1, x[..., None])
+        return torch.complex(0.5 * selected.squeeze(-1).sum(1), angle)
+
     def forward(self, x):
-        if x.ndim != 2 or x.shape[1] != len(self.space.dims):
-            raise ValueError("expected complete local configurations [B,L]")
+        check_shape(x, len(self.space.dims))
         allowed = self._masks(x)
         logits = self._logits(self._tokens(x[:, :-1]))
         logs = _normalized(logits, allowed).gather(-1, x.unsqueeze(-1)).squeeze(-1)
         return self.finalize_autoregressive(x, log_probability=logs.sum(-1))
+
+
+class _RecurrentSession:
+    """Keep only live hidden vectors and the constraint node for each branch."""
+
+    def __init__(self, model, kernel, device, budget, cached):
+        self.model = model
+        self.kernel = kernel
+        self.device = device
+        self.cached = cached
+        self.memory_budget_bytes = budget
+        self.fixed_bytes = model.constraint.nbytes
+        if self.fixed_bytes > budget:
+            raise MemoryError("recurrent prefix tables exceed the sampling budget")
+        self.tables: tuple[torch.Tensor, ...] = model.constraint.tables(device)
+        self.peak_bytes = self.materialized_bytes = 0
+        self.forward_row_bytes = model._recurrent_workspace(kernel, len(self.tables))
+
+    def initial(self, batch_size):
+        return (
+            (torch.zeros(batch_size, dtype=torch.long, device=self.device),)
+            if self.cached
+            else None
+        )
+
+    def row_bytes(self, site):
+        return self.kernel.state_bytes + 8 if self.cached else 0
+
+    def workspace(self, site):
+        if not self.cached:
+            return self.forward_row_bytes
+        return 128 * self.model.bos + self.kernel.state_bytes + self.kernel.workspace_bytes
+
+    def step(self, prefix, *, site, cache):
+        if not self.tables:
+            raise RuntimeError("recurrent session is closed")
+        if (
+            prefix.device != self.device
+            or prefix.dtype != torch.int64
+            or prefix.ndim != 2
+            or not 0 <= site < len(self.tables)
+            or prefix.shape[1] != site
+        ):
+            raise ValueError("expected same-device int64 prefix with width equal to site")
+        if (
+            len(prefix) * self.workspace(site) + self.retained(cache) + self.fixed_bytes
+            > self.memory_budget_bytes
+        ):
+            raise MemoryError("recurrent decode exceeds sampling workspace")
+        if not self.cached:
+            return self.model.conditional_log_probs(prefix, site=site), None
+        node, *state = cache
+        if site:
+            token = prefix[:, -1]
+            node = self.tables[site - 1][node, token]
+        else:
+            token = node.new_full(node.shape, self.model.bos)
+        logits, hidden = self.kernel.step(token, tuple(state), site=site)
+        table = self.tables[site]
+        if logits.shape != (len(prefix), self.model.bos) or logits.device != self.device:
+            raise ValueError("recurrent step must return same-device [B,D] logits")
+        if not isinstance(hidden, tuple) or any(
+            not isinstance(t, torch.Tensor)
+            or not t.ndim
+            or t.shape[0] != len(prefix)
+            or t.device != self.device
+            for t in hidden
+        ):
+            raise ValueError("recurrent state must be a tuple of same-device batch-first tensors")
+        updated = (node, *hidden)
+        held = self.retained(updated)
+        if held > len(prefix) * self.row_bytes(site + 1):
+            raise MemoryError("recurrent kernel retained more than its declared state budget")
+        self.peak_bytes = max(self.peak_bytes, held)
+        logits = logits[:, : table.shape[1]]
+        if (
+            table.shape[1] <= 32
+            and logits.dtype == torch.float64
+            and use_nvidia_triton(self.device, self.model.execution)
+        ):
+            from nqs_torch._kernels.triton.hilbert.prefix import conditional_logs
+
+            return conditional_logs(logits, node, table), updated
+        return _normalized(logits, table[node] >= 0, sampling=True), updated
+
+    def branch(self, cache, parent):
+        if cache is None:
+            return None
+        result = tuple(
+            t.index_select(0, parent) if not isinstance(parent, slice) else t[parent].clone()
+            for t in cache
+        )
+        self.materialized_bytes += sum(t.nbytes for t in result)
+        return result
+
+    @staticmethod
+    def storage_tensors(cache):
+        return cache or ()
+
+    def retained(self, cache):
+        return sum(t.untyped_storage().nbytes() for t in self.storage_tensors(cache))
+
+    def close(self):
+        self.tables = ()
+        del self.model, self.kernel

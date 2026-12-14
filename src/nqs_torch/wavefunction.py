@@ -1,6 +1,7 @@
 """Batch-scoped optional operations on ordinary PyTorch wavefunctions."""
 
 from inspect import getattr_static
+from operator import index
 from typing import Callable, NamedTuple
 
 from torch import Tensor
@@ -69,6 +70,12 @@ def linearize_log_wavefunction(model, x, *, memory_budget_bytes):
 
 
 @_operation
+def real_log_derivatives(model):
+    """True only when all parameter derivatives of the phase vanish off nodes."""
+    return model()
+
+
+@_operation
 def log_derivative_factors(model):
     """Describe factor dimensions before allocating the sample-space workspace."""
     return model()
@@ -78,6 +85,33 @@ def log_derivative_factors(model):
 def conditional_log_probs(model, prefix, *, site):
     """Normalized log Born probabilities for legal local successors at site."""
     return model(prefix, site=site)
+
+
+class RecurrentKernel(NamedTuple):
+    """One causal logits step and upper bounds in bytes per prefix.
+
+    step(token, state, *, site) consumes BOS or the previous local ID [B] and a
+    tuple of batch-first tensors (initially empty). Return [B,D] logits and a
+    new tensor tuple. Include all live hidden states in state_bytes.
+    """
+
+    step: Callable
+    state_bytes: int
+    workspace_bytes: int
+
+
+@_operation
+def prepare_recurrent(model):
+    """Optional incremental kernel on a wrapped causal amplitude module."""
+    kernel = model()
+    if kernel is None:
+        return None
+    if not isinstance(kernel, RecurrentKernel) or not callable(kernel.step):
+        raise TypeError("prepare_recurrent must return RecurrentKernel or None")
+    state, workspace = index(kernel.state_bytes), index(kernel.workspace_bytes)
+    if min(state, workspace) < 0:
+        raise ValueError("recurrent byte bounds must be nonnegative")
+    return RecurrentKernel(kernel.step, state, workspace)
 
 
 @_operation
@@ -101,20 +135,18 @@ def finalize_autoregressive(model, x, *, log_probability):
 def _sampling_signature(model, device):
     """Identify deterministic sample logs across the sampler-to-estimator handoff."""
     import torch
-    from torch.nn.modules import module
 
+    from ._module_guards import has_plain_forward
     from ._precision.runtime import precision_identity
 
     if (
         not getattr(model, "sample_log_reuse", False)
         or not isinstance(model, torch.nn.Module)
         or torch.is_inference_mode_enabled()
-        or module._global_forward_hooks
-        or module._global_forward_pre_hooks
     ):
         return None
     modules = tuple(model.modules())
-    if any(m._forward_hooks or m._forward_pre_hooks for m in modules):
+    if not all(map(has_plain_forward, modules)):
         return None
     adapters = (
         conditional_log_probs,

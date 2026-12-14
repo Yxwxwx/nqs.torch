@@ -4,6 +4,7 @@ from ._phase import MLPPhase, phase_spread_diagnostics
 from .autoregressive import Autoregressive
 from .composite import ProductWavefunction
 from .jastrow import Jastrow
+from .mps_rnn import MPSRNN
 from .multistate import (
     FrozenState,
     LinearCombinationWavefunction,
@@ -13,8 +14,10 @@ from .multistate import (
     as_multistate,
     multistate_capabilities,
 )
+from .neural_tensor_network import NeuralTensorNetwork
 from .nnbf import NNBF
 from .rbm import RBM
+from .rnn import RNN
 from .slater import MultiSlater, Slater
 from .spin_adapted_nnbf import SpinAdaptedNNBF
 from .tensor_network import TensorNetworkWavefunction
@@ -26,11 +29,14 @@ __all__ = [
     "Jastrow",
     "LinearCombinationWavefunction",
     "MLPPhase",
+    "MPSRNN",
     "MultiSlater",
     "MultiStateCapabilities",
     "NNBF",
+    "NeuralTensorNetwork",
     "ProductWavefunction",
     "RBM",
+    "RNN",
     "SharedBackboneStates",
     "Slater",
     "SpinAdaptedNNBF",

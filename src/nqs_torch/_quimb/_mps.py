@@ -75,3 +75,31 @@ class MPSContraction:
             left, incr = advance(left, matrix_bank(a), token, rows, a.shape[0])
             scale = scale + normalization[token] + incr
         return left[:, 0], scale
+
+
+def canonical_banks(mps, dims, device):
+    """Right gauge on a copy, with the physical legs in quimb's chain order."""
+    import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
+
+    if not isinstance(mps, qtn.MatrixProductState) or mps.cyclic or mps.L != len(dims):
+        raise ValueError("expected a dense open quimb MPS with one tensor per site")
+    if any(hasattr(t.data, "blocks") for t in mps):
+        raise TypeError("MPSRNN requires dense site tensors")
+    state = mps.right_canonicalize()
+    tensors = tuple(state.tensor_map.values())
+    axes = mps_axes(tensors, state.site_inds)
+    if axes is None:
+        raise ValueError("expected an open chain in site order")
+    arrays = [torch.as_tensor(t.data, device=device).detach() for t in tensors]
+    dtype = torch.complex128 if any(a.is_complex() for a in arrays) else torch.float64
+    matrices = site_matrices([a.to(dtype) for a in arrays], axes)
+    if tuple(a.shape[0] for a in matrices) != dims:
+        raise ValueError("MPS physical dimensions differ from Space")
+    # Fix the free scalar gauge so globally rescaled seeds have identical
+    # derivative conditioning, even when the norm would overflow in FP64.
+    peak = matrices[0].abs().max()
+    if not torch.isfinite(peak) or peak == 0:
+        raise ValueError("MPS seed must have a finite nonzero norm")
+    center = matrices[0] / peak
+    matrices[0] = center / center.norm()
+    return [matrix_bank(a).contiguous().clone() for a in matrices]

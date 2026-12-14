@@ -23,6 +23,7 @@ class RBM(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         alpha = index(alpha)
         if alpha < 1:
             raise ValueError("alpha must be positive")

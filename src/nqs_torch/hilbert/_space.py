@@ -111,7 +111,7 @@ class Space:
                 total = q[:, :, j].sum(dim=1)
                 if operation:
                     total = total.remainder(operation)
-            valid &= total == target
+            valid = valid & (total == target)
         return valid
 
     def contains(self, x, *, execution="auto"):

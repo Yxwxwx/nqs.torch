@@ -1,14 +1,19 @@
-"""Train a causal Transformer on a transverse-field Ising chain."""
+"""Train a Transformer, GRU or MPS-initialized RNN on a transverse-field Ising chain."""
+
+import argparse
 
 import numpy as np
 import torch
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
-from nqs_torch.models import Transformer
+from nqs_torch.models import MPSRNN, RNN, Transformer
 from nqs_torch.sampler import AutoregressiveSampler
 from nqs_torch.vqs import MCState
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--model", choices=("transformer", "rnn", "mps-rnn"), default="transformer")
+args = parser.parse_args()
 torch.manual_seed(42)
 length = 6
 driver = HamiltonianDriver()
@@ -21,7 +26,16 @@ bonds = [j for i in range(length) for j in (i, (i + 1) % length)]
 terms = driver.expr_builder().add_term("ZZ", bonds, -0.5).add_term("X", range(length), -1.0)
 H = driver.get_hamiltonian(terms.finalize())
 
-model = Transformer(H.space, d_model=16, n_heads=2, n_layers=2, dim_feedforward=32)
+if args.model == "rnn":
+    model = RNN(H.space, hidden_size=32, complex_phase=False)
+elif args.model == "mps-rnn":
+    import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
+
+    mps = qtn.MPS_rand_state(length, 4, seed=42)
+    mps.apply_to_arrays(abs)
+    model = MPSRNN(H.space, mps, edges=[(0, 3)])
+else:
+    model = Transformer(H.space, d_model=16, n_heads=2, n_layers=2, dim_feedforward=32)
 sampler = AutoregressiveSampler(H.space, method="tree")
 state = MCState(model, sampler, n_samples=256, seed=73)
 vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))

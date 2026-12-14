@@ -11,6 +11,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from nqs_torch._wavefunction import _require
+
 _ACTIVATIONS = {
     "tanh": torch.tanh,
     "gelu": F.gelu,
@@ -37,6 +39,8 @@ class MLPPhase(nn.Module):
       spin-adapted amplitude does not preserve ``SU(2)`` spin purity.
     """
 
+    _dims: torch.Tensor
+    _labels: torch.Tensor
     encoding: str = "per_site_one_hot"
 
     def __init__(
@@ -76,7 +80,9 @@ class MLPPhase(nn.Module):
         self._activation = _ACTIVATIONS[activation]
         self.init_output_weight_scale: float = weight_scale
         self.init_output_bias_range: float = bias_range
-        self._uniform_dim: int | None = dims[0] if all(d == dims[0] for d in dims) else None
+        self.register_buffer("_dims", torch.tensor(dims, device=device), persistent=False)
+        self._uniform = all(d == dims[0] for d in dims)
+        self.register_buffer("_labels", torch.arange(max(dims), device=device), persistent=False)
 
         factory: dict[str, Any] = {"dtype": dtype}
         if device is not None:
@@ -112,18 +118,15 @@ class MLPPhase(nn.Module):
         out_dtype = self.output_layer.weight.dtype
         if len(x) == 0:
             return torch.empty((0, self.input_dim), dtype=out_dtype, device=x.device)
-        if not torch._C._are_functorch_transforms_active():
-            dims_t = torch.tensor(self.local_dims, dtype=torch.int64, device=x.device)
-            if bool(((x < 0) | (x >= dims_t[None, :])).any().item()):
-                raise ValueError("configuration contains local state ID outside local_dims")
-        if self._uniform_dim is not None:
-            return (
-                F.one_hot(x, num_classes=self._uniform_dim)
-                .to(dtype=out_dtype)
-                .reshape(len(x), self.input_dim)
-            )
-        parts = [F.one_hot(x[:, j], num_classes=d_j) for j, d_j in enumerate(self.local_dims)]
-        return torch.cat(parts, dim=1).to(dtype=out_dtype)
+        _require(
+            ((x >= 0) & (x < self._dims)).all(),
+            "configuration contains local state ID outside local_dims",
+        )
+        # one_hot uses scatter_ without a batching rule under vmap.
+        if self._uniform:
+            return (x[..., None] == self._labels).flatten(1).to(out_dtype)
+        parts = [x[:, j, None] == self._labels[:d] for j, d in enumerate(self.local_dims)]
+        return torch.cat(parts, dim=1).to(out_dtype)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self._encode(x)

@@ -12,6 +12,7 @@ from nqs_torch._dispatch import (
     use_triton_prefix_attention,
     use_triton_transformer_norm,
 )
+from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._precision.runtime import (
     compute_parameter,
     dense,
@@ -135,16 +136,7 @@ class _Decoder(nn.Module):
         self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
 
     def can_fuse_projections(self):
-        # User replacements and PyTorch module hooks must still see ordinary module calls.
-        if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
-            return False
-        if any(
-            m._forward_hooks
-            or m._forward_pre_hooks
-            or m._compiled_call_impl is not None
-            or "forward" in vars(m)
-            for m in self.modules()
-        ):
+        if not has_plain_tree(self):
             return False
         if type(self.head) is not nn.Sequential or len(self.head) != 2:
             return False
@@ -360,6 +352,18 @@ class _DecodeSession:
             if self.mixed:
                 # This path fuses operand conversion with each incremental projection.
                 self.project_rows = min(512, 2 * self.project_rows)
+        elif (
+            not self.paged
+            and not self.mixed
+            and not self.uncached
+            and self.precision is None
+            and self.decoder.tokens.weight.dtype == torch.float64
+            and 32 <= self.decoder.width <= 128
+            and not torch.is_autocast_enabled()
+            and use_triton_transformer_norm(device, model.execution, reference=True)
+            and self.decoder.can_fuse_projections()
+        ):
+            self.project = _reference_projection
         self.peak_bytes = self.materialized_bytes = 0
 
     def initial(self, batch_size):
@@ -493,7 +497,9 @@ class _DecodeSession:
             start=site,
             history=history if site else None,
             prefix_attention=prefix_attention,
-            project=self.project if len(node) <= self.project_rows else None,
+            project=self.project
+            if self.project is _reference_projection or len(node) <= self.project_rows
+            else None,
         )
         if paged:
             assert page is not None and paths is not None
@@ -579,14 +585,6 @@ class Transformer(Autoregressive):
         )
         if phase_model is None and complex_phase:
             phase_model = _Phase(len(space.dims), dim, factory)
-        elif phase_model is not None:
-            expected_device = decoder.tokens.weight.device
-            for tensor in (*phase_model.parameters(), *phase_model.buffers()):
-                if tensor.device != expected_device:
-                    raise ValueError(
-                        f"phase_model resides on {tensor.device}, expected {expected_device} "
-                        "to match Transformer device"
-                    )
         super().__init__(space, decoder, phase_model, execution=execution)
         self.sample_log_reuse = type(self) is Transformer and (
             phase_model is None or type(phase_model) is _Phase
@@ -617,26 +615,30 @@ class Transformer(Autoregressive):
             return super()._logits(tokens, project=_reference_projection)
         return super()._logits(tokens, **kwargs)
 
+    def _can_reuse_decoder(self):
+        return (
+            type(self) is Transformer
+            and type(self.amplitude_model) is _Decoder
+            and has_plain_forward(self)
+            and has_plain_tree(self.amplitude_model)
+        )
+
     def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
+        if not self._can_reuse_decoder() or cache not in (
+            "contiguous",
+            "shared_prefix",
+            "auto",
+            "none",
+        ):
+            return None
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
             raise ValueError("decode session requires the model's space and device")
-        if cache not in ("contiguous", "shared_prefix", "auto", "none"):
-            return None
         return _DecodeSession(self, device, cache, memory_budget_bytes)
 
     def _memory_forward_workspace(self, sites):
-        total = 0
+        total = self._phase_workspace(sites)
         if type(self) is Transformer and type(self.amplitude_model) is _Decoder:
             total += self.amplitude_model.full_sequence_workspace(sites)
-        phase = self.phase_model
-        if phase is not None:
-            phase_ws = getattr(phase, "_memory_forward_workspace", None)
-            if phase_ws is not None:
-                total += int(phase_ws(sites))
-            else:
-                for layer in phase.modules():
-                    if type(layer) is nn.Linear:
-                        total += 3 * layer.out_features * layer.weight.element_size()
         return total
 
     def precision_regions(self):
@@ -666,7 +668,12 @@ class Transformer(Autoregressive):
 
     def prepare_neighbors(self, x, *, n_neighbors):
         """Reuse center K,V up to the first changed token in compact exact rows."""
-        if not self.neighbor_cache_bytes or not len(x) or not n_neighbors:
+        if (
+            not self.neighbor_cache_bytes
+            or not len(x)
+            or not n_neighbors
+            or not self._can_reuse_decoder()
+        ):
             return None
         decoder = self.amplitude_model
         length = x.shape[1]

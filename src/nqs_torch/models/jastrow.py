@@ -24,6 +24,7 @@ class Jastrow(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         if dtype not in (torch.float32, torch.float64):
             raise TypeError("Jastrow uses real float32 or float64 parameters")
         self._sites = len(space.dims)

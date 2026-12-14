@@ -1,6 +1,7 @@
 """Natural-gradient directions independent of the parameter-update optimizer."""
 
 from dataclasses import dataclass, field
+from math import isfinite
 from operator import index
 from typing import Literal
 
@@ -15,7 +16,7 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
-from nqs_torch.wavefunction import log_derivative_factors
+from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
 from ._bounded_sgd import BoundedSGD
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
@@ -48,28 +49,61 @@ def _require_workspace(work, budget, device, parallel):
 
 
 @dataclass(frozen=True)
-class SR:
+class _EnergySR:
+    """Weight the phase velocity of a single-state energy target, leaving the QGT intact."""
+
+    phase_scale: float = field(default=1.0, kw_only=True)
+
+    def __post_init__(self):
+        if (
+            isinstance(self.phase_scale, bool)
+            or not isfinite(self.phase_scale)
+            or self.phase_scale <= 0
+        ):
+            raise ValueError("phase_scale must be finite and positive")
+
+    def _energy_target(self, centered):
+        if self.phase_scale == 1.0 or not centered.is_complex():
+            return 2 * centered
+        return torch.complex(2 * centered.real, (2 * self.phase_scale) * centered.imag)
+
+
+@dataclass(frozen=True)
+class SR(_EnergySR):
     """Build a dense global parameter metric and solve using a diagonal shift."""
 
     diag_shift: float = 1e-3
     memory_budget_bytes: int = 1 << 28
 
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+        return self._solve(model, estimate, gradient, chunk_size, parallel)[0]
+
+    def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
+        if self.phase_scale == 1.0 or type(self) is not SR:
+            return None
+        return self._solve(model, estimate, None, chunk_size, parallel)
+
+    def _solve(self, model, estimate, gradient, chunk_size, parallel):
         derivatives = _derivatives(model, estimate, chunk_size)
         p, b = derivatives.n_parameters, len(derivatives.x)
         _require_workspace(
             64 * b * p + 24 * p * p, self.memory_budget_bytes, derivatives.x.device, parallel
         )
         qgt = QGT(before_collective(derivatives.jacobian), estimate.weights, parallel=parallel)
+        rhs = (
+            flatten(gradient)
+            if self.phase_scale == 1.0
+            else qgt.rhs(self._energy_target(estimate.centered_values))
+        )
         return qgt.solve(
-            flatten(gradient),
+            rhs,
             diag_shift=self.diag_shift,
             memory_budget_bytes=self.memory_budget_bytes,
-        )
+        ), rhs
 
 
 @dataclass(frozen=True)
-class MinSR:
+class MinSR(_EnergySR):
     """Dense sample-space SR, transposing row shards to columns across ranks."""
 
     diag_shift: float = 1e-3
@@ -86,6 +120,7 @@ class MinSR:
     )
 
     def __post_init__(self):
+        super().__post_init__()
         if self.gram_storage not in ("replicated", "sharded", "auto"):
             raise ValueError("gram_storage must be 'replicated', 'sharded', or 'auto'")
         if self.solver not in ("cholesky", "cg", "auto"):
@@ -158,7 +193,7 @@ class MinSR:
 
     def solve(self, qgt, centered_energy, *, counts=None):
         """Solve the realified sample-space system and check the primal residual."""
-        return self._solve_target_with_force(qgt, 2 * centered_energy, counts)[0]
+        return self._solve_target_with_force(qgt, self._energy_target(centered_energy), counts)[0]
 
     def solve_target(
         self,
@@ -181,7 +216,7 @@ class MinSR:
         )[0]
 
     def _solve_with_force(self, qgt, centered_energy, counts):
-        return self._solve_target_with_force(qgt, 2 * centered_energy, counts)
+        return self._solve_target_with_force(qgt, self._energy_target(centered_energy), counts)
 
     def _solve_target_with_force(
         self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None, euclidean=False
@@ -435,6 +470,14 @@ class MinSR:
                 return self._direction_with_force(
                     model, estimate, chunk_size=chunk_size, parallel=parallel
                 )
+        if self.phase_scale != 1.0:
+            return self.direction_target(
+                model,
+                estimate,
+                self._energy_target(estimate.centered_values),
+                chunk_size=chunk_size,
+                parallel=parallel,
+            )
         derivatives = _derivatives(model, estimate, chunk_size)
         result = self._factored(derivatives, estimate, None, parallel)
         if result is not None:
@@ -448,8 +491,17 @@ class MinSR:
                 return self.direction(
                     model, estimate, gradient, chunk_size=chunk_size, parallel=parallel
                 )
+        standard = getattr(self.solve, "__func__", None) is MinSR.solve
+        if standard and self.phase_scale != 1.0:
+            return self.direction_target(
+                model,
+                estimate,
+                self._energy_target(estimate.centered_values),
+                chunk_size=chunk_size,
+                parallel=parallel,
+            )[0]
         derivatives = _derivatives(model, estimate, chunk_size)
-        if getattr(self.solve, "__func__", None) is MinSR.solve:
+        if standard:
             result = self._factored(derivatives, estimate, gradient, parallel)
             if result is not None:
                 return result
@@ -458,6 +510,31 @@ class MinSR:
 
     def _dense_qgt(self, derivatives, estimate, parallel):
         p, b = derivatives.n_parameters, len(derivatives.x)
+        if (
+            parallel.size == 1
+            and self._legacy_solver
+            and b
+            and p
+            and real_log_derivatives(derivatives.model) is True
+        ):
+            # Signed amplitudes can have complex logs with identically zero
+            # phase tangents. Form one real Jacobian and center it in place.
+            budget = self.memory_budget_bytes
+            if budget == "auto":
+                raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
+            available = budget - compute_operand_bytes() - 8 * b * p
+            derivatives.chunk_size = min(derivatives.chunk_size, max(1, available // (48 * p)))
+            work = max(
+                8 * b * p + 48 * min(b, derivatives.chunk_size) * p,
+                24 * b * p + 24 * b * b + 16 * p + 8 * b,
+            )
+            _require_workspace(work, budget, derivatives.x.device, parallel)
+            design = derivatives.jacobian(real_only=True)
+            weights = estimate.weights
+            design.sub_(design.T @ weights).mul_(weights.sqrt()[:, None])
+            qgt = QGT.from_design(design, parallel=parallel, complex_rows=False)
+            qgt.weights = weights
+            return qgt, (b,)
         counts = parallel.row_counts(2 * b, derivatives.x.device)
         n = sum(counts)
         width = parallel.partition(p)[1]
@@ -510,7 +587,7 @@ class MinSR:
 
 
 @dataclass(frozen=True)
-class MatrixFreeSR:
+class MatrixFreeSR(_EnergySR):
     """Chunked JVP/VJP SR with no B×P or P×P buffer, including across ranks."""
 
     diag_shift: float = 1e-3
@@ -581,7 +658,26 @@ class MatrixFreeSR:
             rhs,
         )
 
+    def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
+        if self.phase_scale == 1.0 or type(self) is not MatrixFreeSR:
+            return None
+        return self.direction_target(
+            model,
+            estimate,
+            self._energy_target(estimate.centered_values),
+            chunk_size=chunk_size,
+            parallel=parallel,
+        )
+
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+        if self.phase_scale != 1.0:
+            return self.direction_target(
+                model,
+                estimate,
+                self._energy_target(estimate.centered_values),
+                chunk_size=chunk_size,
+                parallel=parallel,
+            )[0]
         shift = diagonal_shift(self.diag_shift)
         derivatives = _derivatives(model, estimate, chunk_size)
         budget = self.linearization_budget_bytes - compute_operand_bytes()

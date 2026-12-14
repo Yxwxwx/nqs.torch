@@ -10,12 +10,12 @@
 | --- | --- |
 | `NNBF` | 面向固定电子数空间的 neural-network backflow 行列式。设 `complex_phase=True` 可学习连续相位；在电子数平衡（$N_\alpha = N_\beta$）且自旋交换不变的 SZ 扇区可设 `spin_restricted=True`。 |
 | `SpinAdaptedNNBF` | 自旋适配 backflow，将空间轨道 backflow 与保持总自旋 $S$ 守恒的精确或紧凑 Clebsch–Gordan 自旋函数结合。 |
-| `Transformer`、`Autoregressive` | 因果条件概率模型，支持[无自相关独立抽样](autoregressive.md)。 |
-| `TensorNetworkWavefunction`、`ProductWavefunction` | 基于 [`quimb` 的 tensor network 与混合 TN + NN 模型](tensor_network.md)，与标准 PyTorch 波函数完全兼容。 |
+| `Transformer`、`RNN`、`MPSRNN`、`Autoregressive` | 因果条件概率模型，支持[无自相关独立抽样](autoregressive.md)。 |
+| `NeuralTensorNetwork`、`TensorNetworkWavefunction`、`ProductWavefunction` | 基于 [`quimb` 的 tensor network 与混合 TN + NN 模型](tensor_network.md)，与标准 PyTorch 波函数完全兼容。 |
 | `Slater`、`MultiSlater` | 单 Slater determinant 或加权行列式和。轨道张量按 Hamiltonian 的 Fock 模式顺序排列，形状为 `[modes, N]` 或 `[terms, modes, N]`。 |
 | `RBM`、`Jastrow` | 正振幅模型；用于标准四态 SZ 格点时请设 `encoding="occupation"`。 |
 
-运行以下示例可一次浏览全部内置波函数的用法：
+以下示例演示常用 physical ansatz。
 
 ```bash
 python examples/builtin_wavefunctions.py
@@ -26,7 +26,7 @@ python examples/builtin_wavefunctions.py
 - **`NNBF`** 在推理阶段复用轨道缓冲；在 V100 GPU 上，符合条件的实数 `float64` 批次会将占据行选取与轨道投影融合。加载[可选 CUDA 扩展](native_development.md)后，`nqs_torch.linalg.slogdet` 会按矩阵阶数、批大小和数据类型自动在 PyTorch、warp 并行 LU 和 cuBLAS 批量 LU 之间分发。训练过程使用可微 PyTorch 算子或经过验证的精确伴随（adjoint）。
 - **`Slater` 与 `Jastrow`** 在评估连通邻居时可摊薄中心态的计算开销——当矩阵行布局与邻居数量足以覆盖准备成本时，`Slater` 会复用中心态分解，`Jastrow` 会复用局域场。
 - **`MultiSlater`** 通过 `memory_budget_bytes` 与 `determinant_chunk_size` 限制中间工作区显存。
-- **节点安全求导。** 在 `FullSumState` 中需要对波函数节点（$\psi(x) = 0$）求精确振幅导数时，模型提供 `model.amplitude(x, log_scale=s)` 直接计算 $e^{-s}\psi(x)$。
+- **节点安全求导。** 在 `FullSumState` 中需要对波函数节点（$\psi(x) = 0$）求精确振幅导数时，模型提供 `model.amplitude(x, log_scale=s)` 直接计算 $e^{-s}\psi(x)$。对于 `NNBF`，`s` 可以是标量或形状为 `[B]` 的逐组态缩放值。
 
 ## 自旋适配 backflow（`SpinAdaptedNNBF`）
 
@@ -55,6 +55,8 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 
 | 可选操作 | 复用的计算内容 |
 | --- | --- |
+| `real_log_derivatives()` | 只有当所有非节点组态的相位对全部可训练参数的导数都为零时，才可返回 `True`。MinSR 可据此省去虚部。 |
+| `prepare_recurrent()` | 可选的 decoder 接口，为 IID 和 tree 抽样提供[单步解码与每行内存上限](autoregressive.md)。 |
 | `prepare_neighbors(x, *, n_neighbors)` | 紧凑 exact 矩阵行的中心对数振幅与邻居批量求值函数 `evaluate(parent, y)`。 |
 | `inference_chunk_size(*, device, chunk_size)` | 为 direct local energy 推理提供模型专属的批大小上限。 |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | 为 `FullSumState` 准备对数振幅的 VJP。 |

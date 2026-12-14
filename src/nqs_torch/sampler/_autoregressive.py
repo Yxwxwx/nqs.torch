@@ -7,6 +7,7 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_triton, use_triton_count_tree, validate_execution
+from nqs_torch._module_guards import has_plain_forward
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch._wavefunction import check_wavefunction_values, wavefunction_values
@@ -163,7 +164,9 @@ class AutoregressiveSampler:
         if not n_samples:
             x = torch.empty((0, length), device=device, dtype=torch.int64)
             return SampleBatch(x, counts=x[:, 0] if self.method == "tree" else None), None
-        finalize = finalize_autoregressive.resolve(model)
+        # A phase hook on the wavefunction must also see the completed samples.
+        bypass = not isinstance(model, torch.nn.Module) or has_plain_forward(model)
+        finalize = finalize_autoregressive.resolve(model) if bypass else None
         mixed = uses_precision(model)
         compiled = None if mixed else self._compiled
 

@@ -430,13 +430,13 @@ def use_triton_prefix_attention(device, execution, head_width, length):
 
 
 def use_triton_count_tree(device, execution, dims):
-    """Use the measured small-alphabet FP64 tree kernels on Volta."""
+    """Use the measured small-alphabet FP64 tree kernels on Volta and Ada."""
     return (
         min(dims) >= 2
         and max(dims) <= 8
         and len(dims) <= 256
         and use_nvidia_triton(device, execution)
-        and is_volta(device)
+        and nvidia_arch(device) in {(7, 0), (8, 9)}
     )
 
 

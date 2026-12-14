@@ -17,6 +17,7 @@ __all__ = [
     "ConstrainedRule",
     "DoubleExcitationRule",
     "ExchangeRule",
+    "FermionExchangeRule",
     "FermionHopRule",
     "HamiltonianRule",
     "IndependentRule",
@@ -164,6 +165,35 @@ class FermionHopRule:
         occupations = x.gather(1, site)
         exchange = (occupations[:, 0] ^ occupations[:, 1]) & (1 << spin)
         return x.scatter(1, site, occupations ^ exchange[:, None]), None
+
+
+@dataclass(frozen=True)
+class FermionExchangeRule:
+    """One symmetric bond update for sites encoded as up + 2 * down.
+
+    Supply a tuple of rules to MetropolisSampler for an ordered exchange sweep.
+    On two unequal spin bits, propose either single hop with probability 1/4
+    each and a full exchange with probability 3/8. With one unequal bit both
+    moves coincide. A 1/8 self loop breaks periodicity, even for flat weights.
+    """
+
+    i: int
+    j: int
+
+    def __call__(self, space, x, *, generator):
+        if space.fermion_layout[0] != 2:
+            raise ValueError("FermionExchangeRule requires spatial orbital occupations")
+        if not (0 <= self.i < x.shape[1] and 0 <= self.j < x.shape[1] and self.i != self.j):
+            raise ValueError("expected two different site indices in the space")
+        diff = x[:, self.i] ^ x[:, self.j]
+        draw = torch.randint(8, diff.shape, device=x.device, generator=generator)
+        # The XOR difference is identical after the move, including its reverse.
+        flip = torch.where((diff == 3) & (draw <= 4), 1 + (draw & 1), diff)
+        flip = torch.where(draw == 0, 0, flip)
+        y = x.clone()
+        y[:, self.i] ^= flip
+        y[:, self.j] ^= flip
+        return y, None
 
 
 class SpinExchangeRule:

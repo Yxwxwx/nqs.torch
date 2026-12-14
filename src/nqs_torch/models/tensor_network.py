@@ -1,4 +1,4 @@
-"""Exact quimb tensor-network amplitudes with trainable real PyTorch coordinates."""
+"""Differentiable quimb tensor-network amplitudes with trainable real PyTorch coordinates."""
 
 import json
 import math
@@ -12,16 +12,18 @@ import numpy as np
 import torch
 from torch import nn
 
+from nqs_torch._module_guards import has_plain_forward, has_plain_tree
+from nqs_torch._quimb._boundary import BoundaryMPS
 from nqs_torch._quimb._contraction import DenseContraction, polar
 from nqs_torch._wavefunction import _require, scale_amplitude
-
-from ._ops._neighbors import has_plain_forward
 
 
 class TensorNetworkWavefunction(nn.Module):
     """Map x[:, i] to site_inds[i]. Forward returns raw complex128 log amplitudes."""
 
     sample_log_reuse = False
+    _conditioned = False
+    _extra_row_bytes = 0
 
     amplitude_supports_row_scale = True
 
@@ -36,6 +38,7 @@ class TensorNetworkWavefunction(nn.Module):
         dtype=torch.float64,
         device=None,
         optimize="auto",
+        boundary_chi=None,
         memory_budget_bytes=2 << 30,
     ):
         super().__init__()
@@ -45,6 +48,10 @@ class TensorNetworkWavefunction(nn.Module):
             raise TypeError("expected a quimb TensorNetwork and real FP64 parameter coordinates")
         if not isinstance(optimize, str):
             raise TypeError("optimize must name an exact cotengra path strategy")
+        if boundary_chi is not None:
+            if isinstance(boundary_chi, bool) or index(boundary_chi) < 1:
+                raise ValueError("boundary_chi must be a positive integer")
+            boundary_chi = index(boundary_chi)
         self.space = space
         self._budget = index(memory_budget_bytes)
         if self._budget <= 0:
@@ -69,13 +76,28 @@ class TensorNetworkWavefunction(nn.Module):
         arrays = cast(dict, packed)
         sparse = any(isinstance(p, dict) for p in arrays.values())
         sparse_plan = None
+        self._dynamic_blocks = False
         if sparse:
+            from nqs_torch._quimb._graded import graded_plan
             from nqs_torch._quimb._symmetry import SparseContraction
 
             sparse_plan = SparseContraction(
-                tn, deepcopy(skeleton), space, inds, site_basis, optimize
+                tn,
+                deepcopy(skeleton),
+                space,
+                inds,
+                site_basis,
+                optimize,
+                plan_path=boundary_chi is None,
             )
-            self._plan = sparse_plan
+            first = next(iter(next(iter(arrays.values())).values()))
+            plan_device = (
+                first.device if device is None and isinstance(first, torch.Tensor) else device
+            )
+            if boundary_chi is None:
+                flat = graded_plan(tensors, sparse_plan, space, plan_device, self._budget)
+                self._dynamic_blocks = flat is None
+                self._plan = sparse_plan if flat is None else flat
         elif site_basis is not None:
             raise ValueError("site_basis specifies external symmray charge blocks")
         self._sparse = sparse
@@ -140,10 +162,22 @@ class TensorNetworkWavefunction(nn.Module):
         self._exponent = float(tn.exponent) * math.log(10)
         if not math.isfinite(self._exponent):
             raise ValueError("the quimb network exponent must be finite")
-        if not sparse:
+        self.boundary_chi = boundary_chi
+        if boundary_chi is not None:
+            self._plan = BoundaryMPS(
+                tn,
+                tensors,
+                inds,
+                space,
+                sparse_plan,
+                getattr(self, self._leaves[0][0]).device,
+                boundary_chi,
+                self._budget,
+            )
+        elif not sparse:
             from nqs_torch._quimb._mps import MPSContraction, mps_axes
 
-            self._mps_axes = mps_axes(tensors, inds)
+            self._mps_axes = None if self._conditioned else mps_axes(tensors, inds)
             if self._mps_axes is not None:
                 self._mps_shapes = []
                 for i, (tid, order) in enumerate(self._mps_axes):
@@ -174,7 +208,7 @@ class TensorNetworkWavefunction(nn.Module):
         # Internal bond names can be random. Their incidence and dimensions identify the graph.
         labels = {ind: i for i, ind in enumerate(dict.fromkeys((*inds, *sizes)))}
         versions = {k: version(k) for k in ("quimb", "cotengra", "autoray")}
-        description = dict(
+        description: dict[str, object] = dict(
             format=1,
             site_inds=inds,
             groups=space.charges[0][0].types,
@@ -190,6 +224,10 @@ class TensorNetworkWavefunction(nn.Module):
             exponent=self._exponent,
             versions=versions,
         )
+        if isinstance(self._plan, BoundaryMPS):
+            description.update(
+                boundary_chi=boundary_chi, sweep=self._plan.sites, width=self._plan.width
+            )
         if sparse_plan is not None:
             description.update(sparse=sparse_plan.metadata, site_basis=sparse_plan.basis)
             versions["symmray"] = version("symmray")
@@ -226,7 +264,23 @@ class TensorNetworkWavefunction(nn.Module):
             )
         return tuple(values[i] for i in self._layout)
 
-    def _evaluate(self, x, log_scale):
+    def _memory_forward_workspace(self, sites):
+        return self._plan.row_bytes + self._extra_row_bytes
+
+    def _deltas(self, states):
+        return None
+
+    def _contract(self, arrays, states):
+        return self._plan(arrays, states, self._exponent)
+
+    @torch.no_grad()
+    def boundary_error(self, x):
+        """Largest relative discarded squared norm per row absorption, one value per sample."""
+        if self.boundary_chi is None:
+            raise ValueError("boundary_error requires boundary_chi")
+        return self._evaluate(x, None, diagnostics=True)
+
+    def _evaluate(self, x, log_scale, *, diagnostics=False):
         anchor = getattr(self, self._leaves[0][0])
         if (
             not isinstance(x, torch.Tensor)
@@ -237,7 +291,7 @@ class TensorNetworkWavefunction(nn.Module):
         ):
             raise ValueError("expected same-device int64 configurations [batch, sites]")
         if (
-            self._sparse
+            self._dynamic_blocks
             and not torch.compiler.is_compiling()
             and torch._C._functorch.is_batchedtensor(x)  # pyright: ignore[reportAttributeAccessIssue]
         ):
@@ -245,9 +299,15 @@ class TensorNetworkWavefunction(nn.Module):
                 "configuration vmap cannot batch symmray block selections; pass [B,L] directly"
             )
         if not len(x):
-            return anchor.new_empty(0, dtype=torch.complex128)
+            return anchor.new_empty(0, dtype=torch.float64 if diagnostics else torch.complex128)
         available = self._budget - self._fixed_bytes - 32 * len(x)
-        chunk = available // self._plan.row_bytes
+        row_bytes = self._memory_forward_workspace(x.shape[1])
+        if not torch.is_grad_enabled():
+            row_bytes = (
+                getattr(self._plan, "inference_row_bytes", self._plan.row_bytes)
+                + self._extra_row_bytes
+            )
+        chunk = available // row_bytes
         if chunk < 1 or (
             torch.is_grad_enabled()
             and any(p.requires_grad for p in self.parameters())
@@ -271,13 +331,25 @@ class TensorNetworkWavefunction(nn.Module):
                 self.space.contains(states, execution="torch").all(),
                 "illegal local ID or configuration outside the selected sector",
             )
-            value, scale = self._plan(arrays, states, self._exponent)
+            if diagnostics:
+                assert isinstance(self._plan, BoundaryMPS)
+                corrections = self._deltas(states)
+                output.append(
+                    self._plan(arrays, states, self._exponent, corrections, diagnostics=True)[2]
+                )
+                continue
+            value, scale = self._contract(arrays, states)
             output.append(
                 polar(value, scale)
                 if shift is None
                 else scale_amplitude(value, scale - shift).to(torch.complex128)
             )
         return output[0] if len(output) == 1 else torch.cat(output)
+
+    def real_log_derivatives(self):
+        return (
+            type(self) is TensorNetworkWavefunction and not self._complex and has_plain_tree(self)
+        )
 
     def _neighbors(self, x, *, n_neighbors):
         from nqs_torch._quimb._neighbors import prepare

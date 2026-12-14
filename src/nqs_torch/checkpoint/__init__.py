@@ -76,6 +76,9 @@ def _identity(vmc, fingerprint):
         "optimizer": name(optimizer),
         "state": name(vmc.state),
     }
+    scale = getattr(getattr(vmc, "preconditioner", None), "phase_scale", 1.0)
+    if scale != 1.0:
+        identity["phase_scale"] = float(scale)
     mod_ids = _module_identities(model)
     if mod_ids:
         identity["module_identities"] = mod_ids

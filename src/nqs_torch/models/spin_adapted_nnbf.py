@@ -92,6 +92,7 @@ class SpinAdaptedNNBF(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         validate_execution(execution)
         if dtype not in (torch.float32, torch.float64):
             raise TypeError("SpinAdaptedNNBF uses real float32 or float64 parameters")

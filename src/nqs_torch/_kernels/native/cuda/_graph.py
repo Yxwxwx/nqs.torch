@@ -3,9 +3,9 @@
 import torch
 from torch import nn
 
+from nqs_torch._module_guards import has_plain_forward
 from nqs_torch._native import native_operator
 from nqs_torch.models import NNBF
-from nqs_torch.models._ops._neighbors import has_plain_forward
 
 
 def model_graph_key(execution, model, x, proposals):

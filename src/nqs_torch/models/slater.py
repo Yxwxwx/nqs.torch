@@ -70,6 +70,7 @@ class Slater(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         validate_execution(execution)
         self.execution = execution
         self._bits, self.n_electrons, _ = space.fermion_layout
@@ -180,6 +181,7 @@ class MultiSlater(nn.Module):
         device=None,
     ):
         super().__init__()
+        self.space = space
         validate_execution(execution)
         self.execution = execution
         n_determinants = index(n_determinants)

@@ -115,7 +115,8 @@ class LogDerivatives:
         if not values.requires_grad:
             return
         components = (values.real, values.imag) if values.is_complex() else (values,)
-        for part, target in zip(components, (output.real, output.imag)):
+        targets = (output.real, output.imag) if output.is_complex() else (output,)
+        for part, target in zip(components, targets):
             for value, row in zip(part, target, strict=True):
                 gradients = torch.autograd.grad(
                     value, parameters, retain_graph=True, allow_unused=True
@@ -128,12 +129,18 @@ class LogDerivatives:
                 )
 
     @torch.enable_grad()
-    def jacobian(self):
-        """Compute complex128 [B,P] with one log derivative per column."""
+    def jacobian(self, *, real_only=False):
+        """Compute [B,P] log derivatives, optionally for a fixed phase."""
         jacobian = torch.empty(
-            (len(self.x), self.n_parameters), device=self.x.device, dtype=torch.complex128
+            (len(self.x), self.n_parameters),
+            device=self.x.device,
+            dtype=torch.float64 if real_only else torch.complex128,
         )
-        differentials = vmap(jacrev(self._single), in_dims=(None, 0))
+
+        def magnitude(parameters, x):
+            return self._call(parameters, x[None])[0].real
+
+        differentials = vmap(jacrev(magnitude if real_only else self._single), in_dims=(None, 0))
         for start in range(0, len(self.x), self.chunk_size):
             states = self.x[start : start + self.chunk_size]
             rows = jacobian[start : start + len(states)]
@@ -150,8 +157,11 @@ class LogDerivatives:
                 continue
             offset = 0
             for result, p in zip(components, self.parameters, strict=True):
-                shaped = result.reshape(len(states), 2, p.numel())
-                rows[:, offset : offset + p.numel()] = torch.complex(shaped[:, 0], shaped[:, 1])
+                if real_only:
+                    rows[:, offset : offset + p.numel()] = result.reshape(len(states), p.numel())
+                else:
+                    shaped = result.reshape(len(states), 2, p.numel())
+                    rows[:, offset : offset + p.numel()] = torch.complex(shaped[:, 0], shaped[:, 1])
                 offset += p.numel()
         return jacobian
 

@@ -14,7 +14,7 @@ from nqs_torch import HamiltonianDriver
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import VMC
-from nqs_torch.models import Transformer
+from nqs_torch.models import MLPPhase, Transformer
 from nqs_torch.sampler import AutoregressiveSampler
 from nqs_torch.vqs import MCState
 
@@ -70,9 +70,14 @@ def main():
         H = driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=float(c))
 
         torch.manual_seed(31)
-        model = Transformer(H.space, d_model=16, n_heads=2, n_layers=1, dim_feedforward=32).to(
-            device
-        )
+        model = Transformer(
+            H.space,
+            d_model=16,
+            n_heads=2,
+            n_layers=1,
+            dim_feedforward=32,
+            phase_model=MLPPhase(H.space.dims, hidden_sizes=(32,)),
+        ).to(device)
         sampler = AutoregressiveSampler(H.space, method="tree")
         state = MCState(model, sampler, n_samples=args.samples, seed=73, parallel=parallel)
         vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.003))

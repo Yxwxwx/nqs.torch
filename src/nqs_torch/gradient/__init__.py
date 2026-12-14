@@ -28,15 +28,20 @@ def vjp(call, params, x, cotangent, *, chunk_size=4096) -> tuple[torch.Tensor, .
         if not len(states):
             continue
         values = wavefunction_values(call, states)
-        if values.requires_grad:
-            target = target if values.is_complex() else target.real
-            derivatives = torch.autograd.grad(
-                values, params, target.to(values.dtype), allow_unused=True
-            )
-            for accum, grad in zip(result, derivatives, strict=True):
-                if grad is not None:
-                    accum.add_(grad)
+        _accumulate_vjp(result, values, params, target)
     return result
+
+
+def _accumulate_vjp(result, values, params, target):
+    """Pull back through an existing forward pass, including unused parameters."""
+    if values.requires_grad:
+        target = target if values.is_complex() else target.real
+        derivatives = torch.autograd.grad(
+            values, params, target.to(values.dtype), allow_unused=True
+        )
+        for accum, grad in zip(result, derivatives, strict=True):
+            if grad is not None:
+                accum.add_(grad)
 
 
 def weighted_vjp(

@@ -9,6 +9,8 @@ import torch
 
 
 def _charge(values, groups, symmetry):
+    if symmetry == "Z2" and any(group.endswith("Fermi") for group in groups):
+        return sum(v for v, g in zip(values, groups, strict=True) if g.endswith("Fermi")) % 2
     if symmetry == "U1" and len(groups) == 1 and groups[0] in ("U1", "U1Fermi"):
         return values[0]
     if symmetry == "U1U1":
@@ -19,13 +21,11 @@ def _charge(values, groups, symmetry):
             return ((n + ms2) // 2, (n - ms2) // 2)
         if groups in (("U1", "U1"), ("U1Fermi", "U1Fermi")):
             return tuple(values)
-    raise ValueError(
-        "symmray U1/U1U1 needs matching ordered additive charges; unsupported Q product"
-    )
+    raise ValueError("symmray requires matching U1/U1U1 charges or Z2 parity from Fermi groups")
 
 
 class SparseContraction:
-    def __init__(self, tn, skeleton, space, site_inds, site_basis, optimize):
+    def __init__(self, tn, skeleton, space, site_inds, site_basis, optimize, *, plan_path=True):
         import cotengra as ctg  # pyright: ignore[reportMissingImports]
         import symmray as sr  # pyright: ignore[reportMissingImports]
 
@@ -114,6 +114,8 @@ class SparseContraction:
             next((tid, t.inds.index(ind)) for tid, t in tn.tensor_map.items() if ind in t.inds)
             for ind in site_inds
         )
+        if not plan_path:
+            return
         tree = cast(
             ctg.ContractionTree,
             ctg.array_contract_tree(inputs, (), shapes=shapes, optimize=optimize),
@@ -129,7 +131,25 @@ class SparseContraction:
         )
 
     @torch.compiler.disable(reason="symmray uses configuration-dependent sparse block layouts")
-    def __call__(self, arrays, x, exponent):
+    def __call__(self, arrays, x, exponent, corrections=None):
+        if corrections is not None:
+            # Irregular sectors and odd dummy modes retain the full symmray algebra.
+            values, scales = [], []
+            for i in range(len(x)):
+                row = []
+                for blocks, delta in zip(arrays, corrections, strict=True):
+                    pieces = delta[i].split([v.numel() for v in blocks.values()])
+                    row.append(
+                        {
+                            k: v + d.reshape_as(v)
+                            for (k, v), d in zip(blocks.items(), pieces, strict=True)
+                        }
+                    )
+                value, scale = self(row, x[i : i + 1], exponent)
+                values.append(value)
+                scales.append(scale)
+            return torch.cat(values), torch.stack(scales)
+
         import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 
         blocks = {}

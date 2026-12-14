@@ -7,7 +7,7 @@ from torch.func import functional_call, jacrev, jvp, vmap
 
 from nqs_torch.hamiltonian import HamiltonianDriver
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.models import RBM, Jastrow, MultiSlater, Slater
+from nqs_torch.models import NNBF, RBM, Jastrow, MultiSlater, ProductWavefunction, Slater
 from nqs_torch.vqs import FullSumState
 
 
@@ -258,3 +258,31 @@ def test_full_sum_gradient_through_a_moving_node():
     energy, (grad,) = state.expect_and_grad(H)
     assert energy.real.item() == 0
     torch.testing.assert_close(grad[:, 0], torch.tensor([0.0, -2.0], dtype=grad.dtype))
+
+
+def test_nnbf_per_row_scales_and_composition():
+    torch.manual_seed(37)
+    space = _sz(4, 4, 0)
+    x = space.index.unrank(torch.arange(4))
+    # Batch length equals the determinant order in one case. Scaling
+    # columns instead of configurations used to broadcast silently.
+    scales = torch.tensor([0.8, -0.2, 1.1, -1.3], dtype=torch.float64)
+    for restricted in (True, False):
+        model = NNBF(space, (5,), spin_restricted=restricted, complex_phase=True)
+        actual = model.amplitude(x, log_scale=scales)
+        ref = torch.cat(
+            [model.amplitude(row, log_scale=s) for row, s in zip(x.split(1), scales, strict=True)]
+        )
+        torch.testing.assert_close(actual, ref)
+        torch.testing.assert_close(actual, (model(x) - scales).exp())
+        gp = torch.autograd.grad(actual.real.sum(), tuple(model.parameters()))
+        gr = torch.autograd.grad(ref.real.sum(), tuple(model.parameters()))
+        torch.testing.assert_close(gp, gr)
+        product = ProductWavefunction(model, Jastrow(space, encoding="occupation"))
+        torch.testing.assert_close(product.amplitude(x, log_scale=scales), ref)
+        with pytest.raises(ValueError, match="log_scale"):
+            model.amplitude(x, log_scale=scales[:, None])
+        with pytest.raises(ValueError, match="int64"):
+            model(x.int())
+    with pytest.raises(ValueError, match="ordered basis"):
+        ProductWavefunction(Slater(space), RBM(_sz(4, 2, 0), encoding="occupation"))

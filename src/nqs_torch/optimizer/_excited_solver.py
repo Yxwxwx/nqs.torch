@@ -142,6 +142,8 @@ def solve_natural_gradient(
     dense Cholesky on ``QGT.from_design`` for SR, and true matrix-free CG with ``tangent.matvec``
     (never calling ``tangent.design_matrix()``) for MatrixFreeSR.
     """
+    if getattr(preconditioner, "phase_scale", 1.0) != 1.0:
+        raise ValueError("phase_scale applies only to a single-state VMC energy target")
     if parallel.group is not None and not coordinated():
         with coordination_scope(parallel, force.device):
             return solve_natural_gradient(
