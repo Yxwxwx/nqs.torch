@@ -6,7 +6,7 @@
 
 $$E_{\mathrm{loc}}(x) = \frac{(H\psi)(x)}{\psi(x)} = \sum_y H_{xy}\,\frac{\psi(y)}{\psi(x)}$$
 
-for a batch of configurations `x` (`int64[batch, sites]`). `model` can be any deterministic PyTorch `nn.Module` or callable returning `logψ[batch]` on the device of `x`: real outputs represent strictly positive amplitudes ($\log\psi$), while complex outputs represent $\log|\psi| + i\phi$.
+over a batch of configurations `x` (`int64[batch, sites]`) for any deterministic PyTorch `nn.Module` or callable returning `logψ[batch]` on `x.device` (real $\log\psi$ for positive states, or complex $\log|\psi| + i\phi$). Companion multi-column operator actions $e^{-s}(\hat{H}\psi_a)(x)$ for [excited-state VMC](excited_states.md) share the same three estimation modes via `apply_operator` and `apply_operator_pair`.
 
 ```python
 import torch
@@ -17,54 +17,33 @@ rng = torch.Generator(device=x.device).manual_seed(42)
 sampled = local_energy(H, model, x, method="direct", threshold=0.01, n_draws=100, generator=rng)
 ```
 
-Output ordering and repeated rows in `x` are preserved exactly. Reductions accumulate in `float64` or `complex128` using log-sum-exp scaling, with the diagonal term included once. Neighbors at a wavefunction node ($\log|\psi(y)| = -\infty$) contribute zero, whereas a center configuration on a node raises a `ValueError` listing the offending row indices. Evaluation runs under `torch.no_grad()` and leaves the caller's train/eval mode untouched.
+Row order and repeated centers in `x` are preserved identically. Sums accumulate in `float64` or `complex128` via log-sum-exp scaling, counting the diagonal once; neighbors on a node ($\log|\psi(y)| = -\infty$) contribute zero, while a center on a node raises `ValueError` with the offending indices. Calls execute under `torch.no_grad()` without altering the model's train/eval mode.
 
-## Choosing an estimator
+## Choosing an estimator (`exact`, `semistochastic`, `direct`)
 
-| `method` | Strategy |
+| `method` | Strategy and when to use |
 | --- | --- |
-| `exact` | Sums every nonzero matrix element $H_{xy}$. Default choice for sparse lattice rows, small molecules, and reference checks. |
-| `semistochastic` | Generates and merges each full row first. Keeps the diagonal and strong off-diagonals ($\lvert H_{xy}\rvert \ge \tau$) exact, then importance-samples the weak tail ($\lvert H_{xy}\rvert < \tau$) by magnitude. |
-| `direct` | Avoids enumerating weak off-diagonal connections altogether: keeps a deterministic core and draws weak events directly from a precompiled proposal (excitation tables for molecular Hamiltonians, or coefficient-bounded operator paths for custom Hamiltonians). |
+| `exact` | Sums every nonzero matrix element $H_{xy}$. Default for sparse lattice models, small active spaces, TDVP, and reference checks (`threshold=0` always selects `exact` without touching `generator`). |
+| `semistochastic` | Generates merged rows, keeps the diagonal and strong connections ($\lvert H_{xy}\rvert \ge \tau$) exact, and importance-samples the weak tail ($\lvert H_{xy}\rvert < \tau$). Recommended starting point for large molecular spaces when wavefunction evaluation dominates. |
+| `direct` | Keeps a deterministic strong core and samples weak transitions directly from a precompiled proposal without enumerating full rows. Advantageous when full bra-row construction itself dominates runtime. |
 
-Setting `threshold=0` always selects exact evaluation without touching `generator`. For a positive threshold $\tau$, each center configuration that has a weak tail takes `n_draws` independent attempts with replacement. Every valid event with actual bra coefficient $h$ and unconditional proposal probability $p$ contributes
+For $\tau > 0$, each center with a nonempty weak tail takes `n_draws` independent draws with replacement (repeated rows in `x` receive independent draws). Every valid event with bra element $h$ and unconditional proposal probability $p$ contributes
 
-$$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr).$$
+$$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr),$$
 
-Null attempts (such as Pauli-blocked excitations in `direct` mode) still count toward `n_draws` and contribute zero; keeping them in the unconditional probability law $p$ ensures the estimator stays unbiased without having to normalize over valid transitions for every configuration. Repeated rows in `x` receive independent random draws. To choose `threshold` and `n_draws` for a new system, benchmark both wall time and estimator error on a small pilot batch against `method="exact"`.
+while Pauli-blocked or null attempts count toward `n_draws` with zero value so the estimator remains strictly unbiased without per-configuration normalization. Always benchmark `semistochastic` and `direct` **at equal wall time** against `method="exact"` on a pilot batch.
 
-For large systems, start with `semistochastic` and a positive threshold. Try `direct` when forming the full row dominates. If most of the time goes into evaluating distinct neighbors, reducing row construction alone buys little. Compare error **at equal time** against an exact subset. The two proposals can have different variances at the same draw count.
+### Proposal optimizations for molecular and multi-state actions
 
-Molecular `direct` evaluates singles from the current occupations. For doubles it uses the sorted pair lists of [heat-bath CI](https://github.com/sanshar/Dice/blob/f0f0850de73f2f02953ff6552315889d47255b6f/SHCI/SHCIgetdeterminants.cpp#L510-L576). The cutoff here is on the matrix element itself. It partitions work, leaving the entire weak tail in the probability law. Eligible GPU plans compact the above-threshold lists of occupied pairs, then use spare slots to reject Pauli conflicts among the largest weak integrals before sampling. A draw outside this prefix can still be blocked. Changes in proposal layout or backend can change individual draws at the same seed.
+- **Heat-bath molecular `direct` proposals.** Supported across fixed-electron RHF, UHF, GHF, and DHF Hamiltonians (and compatible symmetry sectors): single excitations evaluate from active occupations, while doubles sample sorted pair lists inspired by [heat-bath CI](https://github.com/sanshar/Dice/blob/f0f0850de73f2f02953ff6552315889d47255b6f/SHCI/SHCIgetdeterminants.cpp#L510-L576). Eligible GPU plans compact above-threshold lists and pre-screen Pauli conflicts in a high-weight weak prefix while keeping the full weak tail in the probability law (for custom operator strings whose symmetry conservation relies on multi-path cancellation, use `semistochastic`).
+- **Occupation-weighted `semistochastic` and segmented multi-column scans.** Packed molecular `semistochastic` stores two-electron terms by conserved pair charge and scans oversized candidate rows in bounded segments under exact integer-CDF probabilities. On compact NVIDIA batches, `local_energy` and `apply_operator` can also mix magnitude weights $|H_{xy}|$ equally with batch-occupation-weighted proposals $|H_{xy}|\prod_j\sqrt{c_j(y_j) + 1/2}$ (reweighting signed/complex matrix elements by exact integer-CDF widths).
 
-Fixed-electron RHF, UHF, GHF, and DHF Hamiltonians support molecular direct proposals, including compatible symmetry sectors. For a custom operator string whose symmetry conservation relies on cancellation between distinct paths, use `semistochastic` instead of `direct`.
+## Windowed deduplication, caching, and GPU lowering
 
-The same three modes are available for multi-column `apply_operator` and `MultiState.action_method`. Packed molecular semistochastic rows store two-electron interactions by conserved pair charge and can scan large candidate rows in bounded segments. The segmented path uses the original integer CDF and draw probabilities. Direct mode uses the Hamiltonian's proposal across all columns.
-
-For `semistochastic` estimates in `local_energy` and multi-column `apply_operator`, compact NVIDIA batches can use a second proposal that favors occupations frequent in the current centers. Write $c_j(a)$ for the count of label $a$ at site $j$. The kernel mixes the normalized weak weights $|H_{xy}|$ and $|H_{xy}| \prod_j \sqrt{c_j(y_j)+1/2}$ equally. It uses the actual integer CDF intervals to correct the original signed or complex coefficients. The proposal is fixed before the draws. Changing the batch or available workspace can change individual draws. Large tables and multiword configurations keep the magnitude proposal. Compare variance against exact action for your model.
-
-## Performance controls and deduplication
-
-- **Execution dispatch.** Leave `execution="auto"` to select packed kernels and fused reductions based on device, dtype, layout, and row width. Pass `execution="torch"` to run the portable PyTorch tensor path as a numerical reference.
-- **Pre-decode filtering.** On supported packed molecular paths, weak events are filtered and sampled in bit-packed form before decoding target configurations. Molecular direct proposals rank excitation candidates by integral magnitude and pre-filter occupation conflicts in a bounded high-weight prefix while keeping the full weak tail represented in the proposal.
-- **Windowed deduplication.** Packed events stream in bounded memory windows; shared target configurations within each window are evaluated by `model` only once, while each event retains its own matrix element, probability, and parent row index for the final reduction.
-- **Batching and caching.** `chunk_size` caps the batch size passed to each model forward call. Setting `amplitude_cache_bytes > 0` optionally caches exact configuration amplitudes across windows within a single `local_energy` call; pass `cache_info={}` to inspect hit counts and forward evaluations. Static Hamiltonian tables persist across calls, whereas cached amplitudes are scoped strictly to the current call.
-
-For multi-GPU runs, shard center configurations across ranks and pass a rank-specific `torch.Generator`. The [VMC driver](vmc.md) manages this partitioning and the subsequent weighted reductions automatically. For memory-constrained evaluations, pass a [`MemoryPolicy`](memory.md) to bound row windows and forward chunks independently.
-
-All three methods can lower real local operator strings to occupation tests, bit flips and sign masks on eligible NVIDIA devices. Each local transition must admit a fixed flip and a parity sign over one or two bits per site. Other operators keep their existing row evaluator.
+- **Bit-packed filtering and deduplication.** Under `execution="auto"`, packed molecular paths filter and sample weak transitions before decoding, and eligible real 1–2 bit local operator strings lower directly to occupation masks, bit flips, and parity signs on NVIDIA GPUs (`execution="torch"` forces the portable tensor path). Target configurations stream through [`MemoryPolicy`](memory.md)-bounded windows so duplicate targets within a window evaluate `model` only once.
+- **Forward chunking and call-scoped cache.** `chunk_size` caps model forward batches; `amplitude_cache_bytes > 0` caches exact configuration amplitudes across windows within a single `local_energy` call (`cache_info={}` records hit rates and planned window limits).
 
 ## Plugging in a custom row provider
 
-For `exact` and `semistochastic`, a custom Hamiltonian needs a `dtype` attribute and `connections(x)` returning [`Connections`](hamiltonian.md#querying-hamiltonian-rows). The query may accept an `execution` keyword. The estimator deduplicates configurations and reuses the shared reduction for eligible compact exact rows. Supplying a compatible `Space` as `H.space` lets deduplication use its local dimensions.
-
-Provide a `prepare_rows(*, device, execution)` method, or register an adapter with `nqs_torch.hamiltonian.prepare_rows.register(YourType)`, to select a device-specific row generator once per call. Return `PreparedRows(evaluate, capacity=...)` with a batched evaluator that returns the same exact bra rows. `capacity` is an optional upper bound on the nonzero off-diagonal count of any row. It bounds scratch usage and lets eligible NVIDIA layouts use fused segmented reduction. Return `None` to use `connections`. Select `execution="torch"` to compare with the portable query.
-
-The evaluator can return `Connections` or `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`. Packed rows use one signed `int32` or `int64` word per configuration or target. The first site occupies the lowest bits, with one or two bits per site. Keep all tensors on the input device, and use CSR offsets from zero through the total number of off-diagonal coefficients. The estimator handles decoding, wavefunction evaluation, and reduction.
-
-For `direct`, implement `prepare_connections(*, threshold, device)` or register an adapter with `nqs_torch.hamiltonian.prepare_connections.register(YourType)`. Return a proposal with two methods.
-
-- `deterministic(x)` returns the diagonal and a `ConnectionEvents` containing all deterministic off-diagonal events.
-- `draw(x, *, n_draws, generator)` returns `None` for an empty tail or `ConnectionEvents` with actual bra coefficients and unconditional log probabilities. Set `count` when merging repeated occurrences of the same event. Both `local_energy` and `apply_operator` accept arbitrary event order and apply the multiplicity once.
-
-A proposal may implement `sample_events(x, *, n_draws, generator)` to return `(diagonal, strong, weak)` in one pass. A full-row provider alone supports `exact` and `semistochastic`. Selecting `direct` requires a proposal.
+- **Full-row providers (`exact` & `semistochastic`).** Any object exposing `H.dtype` and `H.connections(x)` returning [`Connections`](hamiltonian.md#querying-hamiltonian-rows) (plus optional `H.space`) works automatically. To dispatch a device-specific row generator once per call, implement `prepare_rows(*, device, execution)` or register `@nqs_torch.hamiltonian.prepare_rows.register(YourType)` returning `PreparedRows(evaluate, capacity=...)` (`capacity` bounds max off-diagonal neighbors per row, enabling fused segmented GPU reductions; `evaluate(x)` may return `Connections` or 1–2 bit `PackedRows(centers, PackedConnections(...), bits)`).
+- **Direct proposals (`direct`).** Implement `prepare_connections(*, threshold, device)` or register `@nqs_torch.hamiltonian.prepare_connections.register(YourType)` returning a proposal with `deterministic(x) -> (diagonal, strong_events)` and `draw(x, *, n_draws, generator) -> ConnectionEvents | None` (plus optional single-pass `sample_events(x, *, n_draws, generator)`).

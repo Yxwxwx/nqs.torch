@@ -2,7 +2,7 @@
 
 [简体中文](zh/logging.md) · [Documentation](README.md)
 
-Use the same `log` argument for VMC, ExcitedVMC and TDVP. A path appends one JSON record per report. Callables receive the completed step record. Combine outputs in a tuple.
+`VMC`, `ExcitedVMC`, and `TDVP` share one unified `log` interface in `nqs_torch.logging`: pass a file path to append JSON Lines, a logger or callable `(step_record) -> None`, or a tuple combining multiple sinks simultaneously:
 
 ```python
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
@@ -12,23 +12,19 @@ history = RuntimeLog()
 vmc.run(100, log=(ConsoleLogger(), history, "run.jsonl"), log_every=10)
 save_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 
-# Recreate a compatible driver before restarting in another process.
+# Reconstruct the matching driver in a new process before resuming:
 load_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 vmc.run(20, log="run.jsonl", log_every=10)
 ```
 
-VMC and ExcitedVMC label the **pre-update** state with a zero-based `step`. The first run above reports 0, 10, …, 90 and 99. The final update is always included. The next run continues at 100. JSONL and RuntimeLog also retain `iteration`, the number of **committed** updates used by callbacks and checkpoints. The [custom VMC example](../examples/custom_vmc.py) prints the trained energy separately.
+## Step indexing, overhead control, and distributed sinks
 
-TDVP counts accepted endpoints. With `log_every=10`, it reports steps 10, 20, … and the final endpoint. Explicit `times` select observation times instead. To measure the initial state, call `driver.measure(observe)` before evolving.
+- **Zero-based `step` vs committed `iteration`.** `VMC` and `ExcitedVMC` label the **pre-update** state with a zero-based `step` index: the first 100-step call logs `0, 10, ..., 90, 99` (always including the final update), and the resumed run continues cleanly at `100`. `RuntimeLog` (`history.data`) and JSONL records also store `iteration`, the count of **committed** updates used by callbacks and checkpoints. `TDVP` counts accepted evolution endpoints (`10, 20, ...` and the final time, or explicit physical `times=[...]`; call `driver.measure(observe)` beforehand if you need $t_0$ observables).
+- **Zero-overhead non-reporting steps.** By default, drivers write no files and print nothing; when neither `log` nor `callback` is supplied, `run(n_steps)` collects detailed timing, coverage, and diagnostic eigensolves only on the final step (prefer a single `run(n_steps)` over repeated `run(1)` calls, or pass `step(diagnostics=False)` in manual loops; numerical finiteness checks remain active on every step).
+- **Distributed reporting and buffered JSONL.** All ranks agree on reporting cadence at the start of `run()`. Only rank 0 invokes `log` sinks (recording slowest-rank stage timings), whereas `callback` executes on every rank where supplied. Nonfinite scalars serialize as JSON `null`. For custom single-process loops, use `with JSONLLogger("run.jsonl", provenance={"seed": 7}) as log:` and `log.flush()` for immediate disk visibility.
 
-By default, VMC and ExcitedVMC write no files and print nothing. Without a logger or callback, `run(n_steps)` collects detailed diagnostics only for the last step. Distributed ranks agree on reporting once at the start of each run. Prefer one long call to repeated `run(1)` calls. For a manual loop, `step(diagnostics=False)` skips detailed measurements. Numerical checks and the returned scalar metrics still require host interaction. Logging every step enables detailed measurements every step, even with an in-memory sink. Call `save_checkpoint` explicitly to write HDF5.
+## Atomic HDF5 restart
 
-Only rank zero calls the log sinks. Pass a path for distributed file output. The separate `callback` still runs on each rank where supplied. Stage timings include the slowest rank. Reporting may synchronize the device. Non-reporting VMC steps skip detailed timings, coverage and the Born NES diagnostic eigensolve. Numerical validity checks remain active.
+Call `save_checkpoint` and `load_checkpoint` across **all** ranks with a `fingerprint` string identifying your Hamiltonian, basis, symmetry sector, and training protocol. Exact trajectory continuation requires matching world size and device type (`load_model_state` imports weights alone without restoring walkers or RNG streams).
 
-`history.data` holds scalar records. JSON encodes nonfinite metrics as `null`. Use `with JSONLLogger("run.jsonl", provenance={"seed": 7}) as log:` from `nqs_torch.logging` for buffered single-process writes. Call `log.flush()` for immediate visibility. Use a callback for arrays and custom serialization.
-
-## HDF5 restart
-
-Call save and load on all ranks. Use a fingerprint that identifies your physics, basis, inputs and training protocol. Keep the same rank layout for an exact continuation. Loading only model weights does not restore walkers or random streams.
-
-Checkpoints retain typed datasets, checksums and atomic publication. Adjacent CUDA tensors of the same dtype can share a pinned host transfer of up to 8 MiB. Small model restores also batch transfers. Large models load through the usual CPU state dictionary to avoid a second full model in VRAM. Saving waits for staged data before writing. The HDF5 path requires host memory even when the system exposes cuFile.
+Checkpoints write typed HDF5 datasets with SHA-256 metadata and publish via atomic rename after staged transfers complete. On CUDA, adjacent same-dtype tensors batch through pinned host buffers up to 8 MiB, while large models restore through CPU state dictionaries to avoid holding a second full model copy in VRAM.

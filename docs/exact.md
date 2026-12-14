@@ -2,7 +2,7 @@
 
 [简体中文](zh/exact.md) · [Documentation](README.md)
 
-Once you have built a [custom](hamiltonian.md) or [molecular](molecular_local_energy.md) Hamiltonian, `H.diagonalize(...)` solves for its lowest algebraic eigenpairs within the declared symmetry sector.
+Once a [custom](hamiltonian.md) or [molecular](molecular_local_energy.md) Hamiltonian is compiled, `H.diagonalize(...)` solves for its lowest algebraic eigenpairs within the declared symmetry sector—providing exact reference energies, spin/point-group assignments, and variational baselines directly from the same `H` passed to VMC and TDVP:
 
 ```bash
 python examples/hubbard_2d.py
@@ -13,44 +13,31 @@ result = H.diagonalize(k=3, device="cpu", representation="auto", tol=1e-10)
 print(result.eigenvalues, result.residuals, result.selection_reason)
 ```
 
-## Basis convention and convergence checks
+## Basis ordering and independent residual verification
 
-`H.index` exposes the sector dimension along with lexicographic `rank`, `unrank`, and `iter_chunks` helpers. Returned eigenvectors are stored as columns in that lexicographic basis. When comparing eigenpairs against external codes, align orbital ordering and Fock phase conventions first, and compare invariant subspaces rather than individual vectors for degenerate roots.
+`H.index` exposes the sector dimension alongside lexicographic `rank`, `unrank`, and `iter_chunks` utilities, and `result.eigenvectors` stores eigenvectors as columns in that lexicographic basis. When comparing against external solvers, align orbital ordering and Fock phase conventions first, and compare invariant subspaces rather than individual columns across degenerate multiplets.
 
-Before returning, the solver independently recomputes relative and absolute eigenpair residuals as well as eigenvector orthogonality. If convergence stalls or fails to meet `tol`, `diagonalize` raises `ConvergenceError` with partial diagnostics attached at `error.result`.
+Before returning, `diagonalize` independently recomputes relative and absolute eigenpair residuals and eigenvector orthogonality; if convergence stalls above `tol`, it raises `ConvergenceError` with partial diagnostics attached at `error.result`.
 
-## Choosing a matrix representation
+## Matrix representations, external operators, and backends
 
-| `representation` | Behavior and typical use |
+| `representation` | Strategy and memory footprint |
 | --- | --- |
-| `auto` | Default choice. Prefers direct binary addressing on eligible GPUs. Otherwise chooses CSR when its storage and Krylov workspace fit the budget, falling back to matrix-free execution. |
-| `csr` | Assembles sparse rows once and reuses them across Krylov iterations. Useful when repeated row generation is expensive. |
-| `matrix_free` | Applies $H$ directly from its row or operator plan on every matvec to minimize stored matrix memory. |
-| `dense` | Forms a dense matrix and calls `torch.linalg.eigh`. Intended for tiny sectors or full spectra (default cap: `dense_max_dimension=256`). |
+| `auto` | Default. Prefers direct binary bit-string addressing on eligible GPUs; otherwise chooses `csr` when matrix + Krylov workspaces fit `memory_budget_bytes` (numeric or `"auto"`), falling back to `matrix_free`. |
+| `csr` | Assembles sparse rows once and reuses them across Krylov iterations (ideal when row generation dominates). |
+| `matrix_free` | Applies $H$ directly from compiled row plans on every matvec to minimize matrix storage. |
+| `dense` | Forms the full matrix for `torch.linalg.eigh` on tiny sectors (default cap: `dense_max_dimension=256`). |
 
-Pass `memory_budget_bytes="auto"` to plan from currently available CUDA memory. The default 1 GiB cap and any explicit numeric cap remain available for controlling host CSR assembly and device memory together.
-
-For custom CPU workflows, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bounded chunks and `H.as_linear_operator()` exposes a CPU `LinearOperator`. Both paths require exact, merged bra rows. Full targets and partial symmetry sectors use the exact same interface.
-
-### External operators
-
-Call `nqs_torch.exact.diagonalize(H, k=2)` with a `Space` at `H.space`, a `torch.float64` or `torch.complex128` dtype and `connections(x)`. No inheritance or custom index is required. ED and local energy share the optional prepared row provider. CSR assembly requests CPU rows. Matrix-free multiplication requests rows on the solver device. Give `PreparedRows.capacity` or the portable provider's `row_capacity` as a bound on **off-diagonal neighbors per row** to avoid a dense storage estimate. Use `execution="torch"` to bypass the adapter.
-
-### Solvers and hardware backends
-
-Single-process CPU solves run SciPy ARPACK (`eigsh`), with deflation checks to avoid missing roots in degenerate subspaces. GPU and distributed runs use a restarted block Rayleigh–Ritz solver whose dense projections stay confined to the small Krylov subspace. On supported NVIDIA GPUs, two-state exchange Hamiltonians use a packed matrix-free kernel, and large CSR solves enable tuned SpMV. Pass `execution="torch"` at the same representation and precision whenever you want a portable reference run.
-
-For a full binary product space, the lexicographic row number is the bit string with site zero in the highest bit. Diagonal terms and fixed one- or two-site flips can therefore act directly on vector entries without a lookup table. The compiler checks the local matrices, independent of operator names or geometry. Fixed-population exchange sectors retain their own rank lookup. GPU workers append Krylov columns to preallocated local storage, including after restarts.
+- **SciPy and external operator adapters.** On CPU, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bounded chunks and `H.as_linear_operator()` returns a CPU `LinearOperator`. Conversely, `nqs_torch.exact.diagonalize(op, k=2)` accepts any external object exposing `op.space` (`Space`), `op.dtype` (`float64` / `complex128`), and `op.connections(x)` (declare an off-diagonal neighbor bound via `op.row_capacity` or `PreparedRows.capacity` to avoid dense memory estimates).
+- **Hardware backends.** Single-process CPU solves call SciPy ARPACK (`eigsh`) with deflation checks against missed degenerate roots. Single- and multi-GPU runs execute a restarted block Rayleigh–Ritz solver into preallocated Krylov workspaces, enabling tuned CSR SpMV, packed two-state exchange kernels, and direct lookup-free bit-flip addressing on full binary product spaces (`execution="torch"` selects the portable reference path at identical precision).
 
 ## Multi-GPU exact diagonalization
 
-To solve a single large symmetry sector across multiple GPUs, launch one process per GPU inside your allocation. [tools/validation/distributed_ed.py](../tools/validation/distributed_ed.py) handles `LOCAL_RANK` assignment and NCCL setup:
+To distribute a single large sector across multiple GPUs, launch one process per GPU and pass each rank's `device` and initialized `process_group` to `H.diagonalize(...)` (`representation` in `{"auto", "csr", "matrix_free"}`; size `memory_budget_bytes` per rank with communication headroom):
 
 ```bash
 torchrun --standalone --nproc-per-node=4 \
   tools/validation/distributed_ed.py --device cuda --sites 24 --roots 4
 ```
 
-In your own script, build the identical `H` on every rank and pass each rank's local `device` together with the initialized `process_group` to `H.diagonalize(...)`. Use `representation` set to `"auto"`, `"csr"`, or `"matrix_free"` (`"dense"` is single-process only), and size `memory_budget_bytes` per rank to leave headroom for communication buffers.
-
-Each rank stores only its own row shard of the matrix and Krylov vectors. Matrix-vector products gather the current vector block across ranks, while inner products and residuals are reduced globally. Eigenvalues and residuals match identically across ranks; `result.eigenvectors` holds only the local rows given by `result.basis_slice`, which can be concatenated in slice order if full vectors are needed. Actual scaling depends on sector dimension and GPU interconnect. You can also run the same script with `--device cpu` (Gloo) for local correctness tests.
+Each rank stores only its row shard (`result.basis_slice`) of the matrix and Krylov vectors, gathering the active vector block during matvecs and reducing inner products and residuals globally (use `--device cpu` to test the exact same sharded path over Gloo).

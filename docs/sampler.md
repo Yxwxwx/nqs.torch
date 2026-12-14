@@ -1,8 +1,8 @@
-# Sampling wavefunctions
+# Samplers
 
-[简体中文](zh/sampler.md) · [VMC](vmc.md) · [Custom Slater sampling rule](../examples/custom_sampler.py)
+[简体中文](zh/sampler.md) · [Variational Monte Carlo](vmc.md) · [Custom sampling rule](../examples/custom_sampler.py)
 
-The sampler defines transitions. `MCState` owns the walkers, samples and random streams. A deterministic PyTorch model maps integer rows `[B,L]` to real or complex log amplitudes `[B]`. For a fixed electron count, start without specifying a rule or graph.
+Samplers define transition laws or direct probability draws, while `MCState` and `MultiState` manage walker populations, cached batches, and isolated RNG streams. In recognized fixed-electron spaces, `MetropolisSampler(H.space)` automatically configures sector-preserving moves and cold burn-in without requiring an explicit bond graph or basis enumeration:
 
 ```python
 import torch
@@ -14,33 +14,37 @@ from nqs_torch.vqs import MCState
 
 model = NNBF(H.space, (16,))
 sampler = MetropolisSampler(H.space, n_chains=64)
-optimizer = torch.optim.SGD(model.parameters(), lr=0.025)
 state = MCState(sampler, model, n_samples=512, seed=42)
-vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(1e-2))
+vmc = VMC(
+    H,
+    state=state,
+    optimizer=torch.optim.SGD(model.parameters(), lr=0.025),
+    preconditioner=MinSR(1e-2),
+)
 vmc.run(10)
 ```
 
-### Initialization and warmup
+## Chain initialization and burn-in defaults
 
-- By default each chain starts at a random legal configuration. At each site the sampler draws uniformly among local IDs that can reach the requested sector. Every legal row has support, with generally unequal probabilities. No enumeration is required. Model parameters are initialized separately.
-- In a recognized fixed-electron basis a sweep tries three single excitations (including a possible null) and one full-sector jump. Each has its own Hastings test. For an explicit size other than four, each attempt independently selects these kernels in a 3 to 1 ratio. The default cold discard covers at least 16 sweeps and at least `20 * L` attempts. Check this heuristic on a frozen model. Other spaces default to one full-sector proposal per sweep.
-- `state.initialize_chains(hf)` copies one row `[L]` across chains. Pass `[C,L]` for individual local starts. Encode spatial occupations as `0,1,2,3` for empty, α, β and doubly occupied. For a CI bank, `state.initialize_chains(det, weights=ci.abs().square())` draws with replacement. The weights only affect initialization. All ranks participate and retain the previous state on validation failure. Skip initialization after checkpoint restore. See the [N₂ example](../tools/molecular_vmc.py).
-- To replay the previous default, specify `rule=ConstrainedRule()` and the original sweep and warmup counts. Explicit rules retain a default of 16 cold sweeps. Compare distinct starts at frozen weights before trusting short, flat traces.
+- **Enumeration-free sector starts.** By default, each walker starts from an independent legal configuration sampled site-by-site via `H.space.constrained_proposal` (giving full support across the symmetry sector without global indexing).
+- **Automatic fixed-electron proposals.** On recognized fixed-electron bases, each default sweep runs three single-excitation proposals (including a self-loop) followed by one full-sector jump, each with an exact Hastings decision (or chooses them in a 3:1 ratio when a custom `sweep_size != 4` is requested). Cold burn-in defaults to at least 16 sweeps and at least `20 * L` proposals per chain; non-electronic spaces default to one full-sector `ConstrainedRule` proposal per sweep (`rule=ConstrainedRule()` restores legacy behavior everywhere).
+- **Explicit HF or CI starts.** Call `state.initialize_chains(hf)` to seed all local chains from a single determinant `[L]` (spatial occupations encoded as `0, 1, 2, 3` for `[0, α, β, αβ]`), `[C, L]` for distinct per-chain starts, or `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` to draw with replacement from a CI bank across all ranks (do not re-initialize chains after `load_checkpoint`; see [tools/molecular_vmc.py](../tools/molecular_vmc.py)).
 
-## Choose a transition
+## Built-in samplers
 
-| Sampler | Law and assumptions |
+| Sampler | Target distribution and transition law |
 | --- | --- |
-| `MetropolisSampler(space, rule=UniformExcitationRule())` | Uniform over all singles, doubles and one null move. Fixed spin projection preserves both spin populations. Extra charges are checked against the sector. |
-| `MetropolisFermionHop(space)` | Singles and one null move. Optional `bonds` restricts active hops to the listed site pairs. Duplicate undirected bonds count once. |
-| `MetropolisHamiltonian(H)` | Propose distinct off-diagonal neighbors in proportion to absolute matrix elements. Requires `H.space` and the [row contract](hamiltonian.md). Isolated rows stay put. |
-| `MetropolisSampler(space, rule=rule)` | Custom Metropolis–Hastings. The `ConstrainedRule` proposes across the sector without enumerating it. |
-| `AutoregressiveSampler(space, method="tree")` | Independent Born draws represented by unique leaves with occurrence counts. Use `method="iid"` for individual draws. See [conditional models](autoregressive.md). |
-| `ExactSampler(space)` | Independent categorical draws on a small, explicitly enumerated sector. |
+| `MetropolisSampler(space, rule=UniformExcitationRule())` | Uniform over all single excitations, double excitations (`include_doubles=True`), and one null move; preserves $(N_\alpha, N_\beta)$ and extra declared sector charges. |
+| `MetropolisFermionHop(space, bonds=...)` | Single excitations plus one null self-loop, optionally restricted to undirected lattice `bonds` with exact degree-ratio Hastings correction $\log[(1+d(x))/(1+d(y))]$. |
+| `MetropolisHamiltonian(H)` | Proposes distinct off-diagonal connected neighbors proportional to $|H_{xy}|$ using the [bra-row contract](hamiltonian.md). |
+| `MetropolisSampler(space, rule=...)` | General Metropolis–Hastings (`sampling_power=2.0` for $|\psi|^2$, or tempered `< 2.0` with automatic Born importance weights). |
+| `AutoregressiveSampler(space, method="tree" \| "iid")` | Independent Born draws for [autoregressive decoders](autoregressive.md) and [open-boundary MPS](tensor_network.md#sampling-an-open-boundary-mps). |
+| `ExactSampler(space)` | Independent categorical Born draws over small enumerated sectors. |
+| `GuidedMixture` / `NESMetropolis` | Common-measure mixture and $K$-tuple samplers for [excited-state and multi-state VMC](excited_states.md). |
 
-## Mixing near a reference determinant
+## Mixing near concentrated references and lattice graphs
 
-For concentrated states, supply an HF determinant `[L]` or a CI bank `[N,L]` on the model device. Freeze Born weights on these rows and their Hamiltonian neighbors at construction time. Each sweep then tries a single, a double, a single and one independent jump.
+- **Reference-neighborhood jump tables (`from_reference`).** For concentrated molecular wavefunctions, `MetropolisSampler.from_reference(H, model, reference, n_chains=64)` freezes Born weights over an HF row `[L]` or CI bank `[N, L]` and its Hamiltonian neighbors (capped by `max_rows=65536`), then runs `(single, double, single, independent_jump)` per sweep—where the jump mixes the frozen table equally with full-sector proposals under an exact mixture Hastings ratio (include `sampler.rule[-1].fingerprint()` in checkpoint fingerprints; without `H`, `IndependentRule.from_reference(space, reference, model)` builds a singles table):
 
 ```python
 sampler = MetropolisSampler.from_reference(H, model, reference, n_chains=64)
@@ -48,11 +52,7 @@ probe = MCState(sampler, model, n_samples=4096)
 print(probe.sampling_statistics(lambda x: (x == reference).all(dim=1)))
 ```
 
-The example measures one reference occupation. The jump draws equally from the table and the full sector, with the complete mixture in the Hastings ratio. The `max_rows` cap (65,536) checks declared capacity up front and actual neighbor counts before deduplication. For a custom H without a bound, the returned rows must first fit in memory. To resume, rebuild from the same model snapshot and include `sampler.rule[-1].fingerprint()` in the checkpoint fingerprint. With only a space, `IndependentRule.from_reference(space, reference, model)` builds a table of singles.
-
-## Optional lattice bonds
-
-`nqs_torch.lattice.grid_bonds` returns a two-column integer array. The Hamiltonian and the sampler can share a bond list or use different ones. External graphs can supply site pairs via `bonds=g.edges()`. For a six-site ring use
+- **Lattice bond proposals and custom rules.** Build bond arrays with `nqs_torch.lattice.grid_bonds` (or any two-column edge list) for `MetropolisFermionHop` or `FermionHopRule(pairs=bonds, active=...)`:
 
 ```python
 from nqs_torch.lattice import grid_bonds
@@ -62,38 +62,21 @@ bonds = grid_bonds((6,), periodic=True)
 ring_sampler = MetropolisFermionHop(H.space, bonds=bonds, n_chains=64)
 ```
 
-For bond hops, let $d(x)$ count active hops before testing extra sector constraints. The log Hastings correction is $\log[(1+d(x))/(1+d(y))]$. Forbidden trials are rejected. The self loop avoids a period-two walk. The existing `FermionHopRule(pairs=bonds)` draws from all edges, including blocked hops, with a symmetric proposal. Both preserve each spin population on four-state sites. A connected lattice need not connect the nonzero support, especially with extra charges or exact nodes.
+Any callable `rule(space, x, *, generator) -> (proposed_x, log_q_rev_over_fwd | None)` from `nqs_torch.sampler.rules` composes cleanly: `CompositeRule((rule_a, rule_b), probabilities=(0.9, 0.1))` selects one transition randomly per chain, whereas passing a tuple `(rule_a, rule_b)` executes each transition sequentially with its own Hastings test.
 
-Import proposal rules from `nqs_torch.sampler.rules`. A callable `rule(space, x, *, generator)` returns a proposed int64 batch and either real `log(q_reverse/q_forward)[B]` or `None` for symmetry. Use the supplied generator and keep the input unchanged. A zero reverse probability gives negative infinity. For example, `CompositeRule((FermionHopRule(bonds, active=True), ConstrainedRule()), (9, 1))` randomly selects one independently corrected transition per chain. A tuple of rules instead runs each transition in order. Each component preserves the target. Their ordered composition need not be reversible.
+## Auditing chain convergence (`sampling_statistics`)
 
-## Diagnose before trusting the result
-
-A sweep contains `sweep_size` attempts per chain. The first call discards `n_discard` sweeps. Later calls refresh the current log amplitudes and discard `n_rethermalize` sweeps (default zero). `state.reset(chains=True)` starts new chains. Save the bonds, rule, order and thermalization settings in the checkpoint fingerprint.
-
-At fixed parameters, collect fresh chains with a separate seed. Here the observable is the number of electrons on site zero, encoded as up plus twice down.
+Always verify mixing across independent starts on frozen parameters before trusting small error bars:
 
 ```python
 evaluation = MCState(sampler, model, n_samples=4096, seed=43)
-print(evaluation.samples.shape)  # (64, 64, 6) on one rank
-print(evaluation.samples[0, 0])
-
-
-def occupation(x):
-    return (x[:, 0] & 1) + (x[:, 0] >> 1)
-
-
+occupation = lambda x: (x[:, 0] & 1) + (x[:, 0] >> 1)
 print(evaluation.sampling_statistics(occupation))
 ```
 
-- `acceptance_rate` counts state changes per attempted move after burn-in. `static_chains` counts repeatedly observed chains with no change between retained draws. A chain can move within a sweep and return to its starting point.
-- `weight_ess` treats counts as separate occurrences. `effective_configurations` is the reciprocal sum of squared normalized masses after merging identical configurations across ranks. Both describe the observed batch. Neither measures unseen probability.
-- `split_r_hat` compares within- and between-half variances for the real observable under the sampling law. The classical split uses equal lengths from both ends of each chain. The autocorrelation estimate uses the weighted centered observable, up to 32 lags by default. `effective_samples` divides weight ESS by the estimated autocorrelation time, floored at one draw.
-- `frozen`, `insufficient_history` (fewer than four draws on the shortest chain) and `constant` suppress the time ESS. A constant within-chain observable with different chain means gives infinite R-hat. `observed` does not certify convergence. Compare independent starts and monitor several observables. Missing chain IDs imply independent draws.
+- **Motion and concentration.** `acceptance_rate` measures state-changing moves per post-burn-in proposal, while `static_chains` counts chains whose retained draws never changed configuration. `weight_ess` measures per-draw importance-weight efficiency, and `effective_configurations` computes $1 / \sum_u p_u^2$ after merging identical configurations across ranks (both summarize observed samples only and cannot detect unvisited modes).
+- **R-hat and integrated autocorrelation.** `split_r_hat` compares within- and between-half variances across equal chain halves; `autocorrelation_time` integrates up to 32 lags on the weighted centered observable, yielding `effective_samples = max(1, weight_ess / autocorrelation_time)`. Pathological series (`frozen`, `insufficient_history` with $<4$ draws/chain, or `constant`) suppress time ESS explicitly rather than reporting spurious precision. In multi-GPU runs, call `state.sampling_statistics()` in matching order across all ranks.
 
-Diagnostics are opt-in. `state.sampling_statistics()` uses the current batch and group. In distributed runs all ranks must read samples and request diagnostics in the same order. Sample count is global and chain count is per rank. Exact coverage gathers the locally distinct rows on each rank. Use a bounded diagnostic batch. With `sampling_power < 2`, MCState shares the weight shift across ranks. Direct sampler calls require the same group on the sampler itself.
+## GPU fast paths and incremental proposal hooks
 
-## Fast paths
-
-For supported NVIDIA batches, `UniformExcitationRule` uses a Triton prefix scan to locate occupied and empty orbitals from the same PyTorch random draws. Other layouts use the portable implementation. Eligible NVIDIA batches fuse active-edge selection and reverse counting in Triton. CUDA Graph replay is limited to supported model, rule, device and generator combinations. `sampler.graph_report()` reports capture and fallback decisions when available. Ordinary PyTorch remains the default fallback.
-
-For repeated proposals a model or [external adapter](models.md) can implement `prepare_metropolis(x)`. It returns a callable `evaluate(current, log_psi, proposed)` that computes absolute proposed log amplitudes, including phase. Returning `None` from either call uses ordinary forward evaluation. Rebuild the prepared data for every sampling call. Never assume that the previous proposal was accepted. Hooks and lowered precision use ordinary evaluation. Large FP64 Jastrow batches reuse a triangular matrix throughout the trajectory to avoid expanding every pair per chain.
+On eligible NVIDIA batches, `UniformExcitationRule` locates occupied and virtual orbitals via a Triton prefix scan over PyTorch random draws, active bond hops fuse edge selection and reverse-degree counting in Triton, and supported `(model, rule, device)` combinations replay Metropolis sweeps as CUDA Graphs (inspect `sampler.graph_report()`). Models or [external `nqs_torch.wavefunction` adapters](models.md#accelerating-a-custom-ansatz-without-subclassing) can also implement `prepare_metropolis(x)` to evaluate proposed log amplitudes incrementally along a trajectory (for example, large `float64` `Jastrow` batches reuse a triangular coupling matrix across sweeps).

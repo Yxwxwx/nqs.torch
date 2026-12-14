@@ -2,7 +2,7 @@
 
 [简体中文](zh/tensor_network.md) · [Documentation](README.md)
 
-`TensorNetworkWavefunction` wraps a `quimb` tensor network as a differentiable PyTorch module, storing its trainable coordinates in PyTorch tensors. Paired with a neural correlator through `ProductWavefunction`, it defines a hybrid ansatz $\psi(x) = \psi_{\mathrm{TN}}(x)\,\psi_{\mathrm{NN}}(x)$ that plugs into the exact same `MCState`, `local_energy`, and `VMC` workflow as `NNBF` and `Transformer`.
+`TensorNetworkWavefunction` wraps a `quimb` tensor network as a differentiable PyTorch module with registered PyTorch parameters. Composed with a neural correlator via `ProductWavefunction`, or upgraded to configuration-dependent tensor entries via `NeuralTensorNetwork`, it plugs into the exact same `MCState`, `local_energy`, `VMC`, `ExcitedVMC`, and `TDVP` workflows as `NNBF` and `Transformer`.
 
 ```bash
 pip install 'nqs-torch[tensor-network]'
@@ -16,11 +16,11 @@ tn = TensorNetworkWavefunction(H.space, mps, site_inds=mps.site_inds, trainable=
 model = ProductWavefunction(tn, correlator)
 ```
 
-Here `mps` is a `quimb` `TensorNetwork` and `correlator` is any PyTorch wavefunction module. List every open physical index exactly once in `site_inds`, ordered to match `H.space` with matching local dimensions. Setting `trainable=False` freezes the tensor network so the optimizer updates only the neural correlator; set `trainable=True` to optimize both jointly. `ProductWavefunction` sums the factors' log amplitudes, preserving overall scale and phase. Whenever the correlator alters the Born weights $|\psi(x)|^2$, sample the hybrid state with `MetropolisSampler`.
+`site_inds` must list every open physical index once in `H.space` site order with matching local dimensions. Set `trainable=False` to freeze the tensor network and optimize only the neural `correlator`, or `trainable=True` to train both jointly. `ProductWavefunction` sums component log amplitudes ($\psi(x) = \psi_{\mathrm{TN}}(x)\,\psi_{\mathrm{NN}}(x)$), preserving exact scale and phase; whenever the correlator alters $|\psi(x)|^2$, sample with `MetropolisSampler`.
 
-## Configuration-dependent tensors
+## Configuration-dependent tensors (`NeuralTensorNetwork`)
 
-[Du, Chen and Chan](https://arxiv.org/abs/2506.08329) learn a correction to every tensor before contraction. In `NeuralTensorNetwork`, a four-head attention layer sees the entire configuration. Independent site MLPs produce the additive corrections, with equal-sized outputs batched together. A local change can affect every tensor, so use Metropolis sampling and recompute the corrected network for each neighbor.
+Following [Du, Chen, and Chan](https://arxiv.org/abs/2506.08329), `NeuralTensorNetwork` learns an additive, configuration-dependent correction to every tensor prior to contraction. By default, a four-head global attention block reads the entire configuration (grouping equal local IDs by multiplicity before restoring site order) and dispatches batched site MLPs to emit per-tensor corrections:
 
 ```python
 from nqs_torch.models import NeuralTensorNetwork
@@ -29,7 +29,8 @@ model = NeuralTensorNetwork(H.space, peps, site_inds=peps.site_inds, site_basis=
 log_psi = model(x)
 ```
 
-For dense tensors omit `site_basis`. To replace the neural network, supply `correction=module`. Its `forward(x)` returns a tuple of same-device `float64[B, size]` tensors in quimb pack order. Complex base networks also accept `complex128`. Each size in `model.tensor_sizes` counts stored entries, concatenated by sorted block key for symmray. Declare additional workspace per row with `module.row_bytes`.
+- **Custom correction networks.** Omit `site_basis` for dense networks. Pass `correction=module` to supply your own network mapping `x` to a tuple of same-device `float64[B, size]` tensors (or `complex128` on complex base networks) in `quimb` pack order, matching `model.tensor_sizes` (concatenated by sorted block key for `symmray`). Declare any extra per-row scratch memory via `module.row_bytes`.
+- **Sampling and mixing.** Because a single-site change can update all tensors, sample with `MetropolisSampler` and recompute the corrected network per neighbor. On canonical four-state sites (`up + 2 * down`), an ordered bond sweep of `FermionExchangeRule` moves preserves $(N_\alpha, N_\beta)$ across a connected lattice graph:
 
 ```python
 from nqs_torch.sampler import MetropolisSampler
@@ -39,49 +40,41 @@ sweep = tuple(FermionExchangeRule(int(i), int(j)) for i, j in bonds)
 sampler = MetropolisSampler(H.space, rule=sweep, n_chains=512, n_discard=20)
 ```
 
-For local IDs `up + 2 * down`, each bond proposes a single spin hop, a full exchange or a self loop. The symmetric proposal preserves both spin populations. A connected bond graph is essential. One sweep performs a separate Metropolis test per bond. Check mixing with independent chains, longer burn-in and block estimates. Increase `n_rethermalize` if the target moves appreciably between updates.
+Verify ergodicity across independent chain starts; if trajectories depend on initial states, cross-check at frozen parameters with tempered `sampling_power=1.0` ($|\psi|$ sampling with automatic Born importance reweighting) while monitoring both chain motion and weight ESS $N_{\mathrm{eff}} = (\sum_i w_i)^2 / \sum_i w_i^2$.
 
-If chains remain sensitive to their starting configurations, compare them again at frozen weights with `sampling_power=1.0`. This samples from $|\psi|$ and attaches Born importance weights to the batch. Keep the weights in the estimator and check $N_{\rm eff}=(\sum_i w_i)^2/\sum_i w_i^2$ along with chain motion. Broader sampling can reduce weight efficiency. Only use spin-preserving exchanges alone when both populations are fixed and the moves connect the allowed configurations.
+## Open-PEPS boundary contraction (`boundary_chi`)
 
-## Choosing a PEPS boundary rank
-
-Exact contraction is the default. For an open rectangular PEPS, pass `boundary_chi=8` to either model to absorb one row at a time along the long axis. This follows the fixed-sweep approach of [Du et al.](https://arxiv.org/abs/2608.27861). The same approximate amplitude defines all sampling ratios, local energies and derivatives. Supported layouts have one tensor per site and a single bond per nearest-neighbor edge. Sparse tensors must be even fermionic tensors without dummy modes.
+Exact contraction is the default. For open-boundary rectangular PEPS (one tensor per site, single nearest-neighbor bonds; even fermionic tensors without dummy modes in block-sparse mode), pass `boundary_chi` to either `TensorNetworkWavefunction` or `NeuralTensorNetwork` to contract row-by-row along the long axis with fixed sweep order ([Du et al.](https://arxiv.org/abs/2608.27861)):
 
 ```python
 model = NeuralTensorNetwork(
     H.space, peps, site_inds=peps.site_inds, site_basis=site_basis, boundary_chi=8
 )
-discarded = model.boundary_error(x)  # [B], maximum over row absorptions
+discarded = model.boundary_error(x)  # [B], maximum relative squared boundary norm lost per row
 ```
 
-The diagnostic is the largest relative **squared boundary norm** discarded in one row. Cancellations can amplify small losses. Compare amplitudes and local energies on identical configurations with frozen parameters at increasing ranks, including exact contraction when feasible. Rebuild from the same PEPS and copy the neural correction for a fresh comparison. For trained models copy all named parameters. Strict restart also checks the rank and sweep. The projector supports first derivatives at separated cuts. Increase the rank if a truncation splits a numerically degenerate positive spectrum. Higher derivatives of the projector are unsupported.
+The same approximate amplitude governs sampling ratios, local energies, and first derivatives (first-order projector derivatives require resolved singular-value gaps across truncation cuts; higher derivatives are unsupported). Because sign cancellations can amplify small truncation losses, benchmark `boundary_error(x)`, amplitudes, and local energies at increasing `boundary_chi` on frozen configurations. Decouple inference and derivative batch sizes by pairing e.g. `LocalEnergyEstimator(chunk_size=4096)` with `MCState(..., chunk_size=128)`; for real signed networks with zero phase derivatives, single-rank Cholesky `MinSR` stores a single real design matrix.
 
-Global attention groups equal local IDs by multiplicity before restoring site order. This preserves all site-specific heads. Batched contractions release intermediates after their last use during inference. Set `LocalEnergyEstimator(chunk_size=4096)` separately from a smaller derivative batch such as `MCState(..., chunk_size=128)`. For real signed networks with fixed phase derivatives, single-rank replicated Cholesky MinSR stores one real design matrix. Complex or custom corrections keep the general derivative path.
-
-## Supported tensor-network layouts
+## Supported network layouts
 
 | Layout | Evaluation and sampling |
 | --- | --- |
-| Dense open-boundary MPS | Exact amplitudes and gradients, with optional exact IID or counted-tree autoregressive sampling. |
-| Dense trees, small PEPS, and periodic MPS | Exact contraction within `memory_budget_bytes` via `cotengra`. Sample with `MetropolisSampler`. |
-| `symmray` block-sparse `Z2`, `U1` or `U1 × U1` | Exact symmetry-block selection for explicit complete target sectors. Sample with `MetropolisSampler`. For fermionic blocks, supply `site_basis[site][local_id] = (external_id, sign)`. |
+| Dense open-boundary MPS | Exact amplitudes and gradients; supports both `MetropolisSampler` and exact IID / counted-tree `AutoregressiveSampler`. |
+| Dense trees, small PEPS, and periodic MPS | Exact contraction bounded by `memory_budget_bytes` via `cotengra`; sample with `MetropolisSampler`. |
+| `symmray` block-sparse `Z2`, `U1`, or `U1 × U1` | Exact symmetry-block contraction in explicit target sectors; sample with `MetropolisSampler`. For fermionic blocks, pass `site_basis[site][local_id] = (external_id, sign)`. |
 
-When importing a `C1` SZ MPS from `block2`, align basis ordering and fermionic signs and verify amplitudes and energy against the original MPS. The fallback `symmray` sparse path performs configuration-dependent block selection, which may transfer block labels to the host while keeping numerical contractions on the model device.
+When importing a `C1` $S_z$ MPS from `block2`, align orbital ordering and fermionic phase conventions and verify amplitudes and energies against the source MPS before training.
 
 ## Sampling an open-boundary MPS
 
-When a dense open-boundary MPS has its `site_inds` in chain order, you can pass the `TensorNetworkWavefunction` directly to `AutoregressiveSampler(H.space, method="tree", validate=True)`. Before drawing samples, the sampler builds charge-resolved right environments using untruncated LQ factorizations and reuses them across the entire draw to evaluate exact conditional Born probabilities projected onto the requested Abelian sector. Each subsequent sampling call rebuilds the environments at the updated parameters.
+When a dense open-boundary MPS lists `site_inds` in chain order, `TensorNetworkWavefunction` works directly with `AutoregressiveSampler(H.space, method="tree", validate=True)`. Prior to each sampling batch, the sampler constructs charge-resolved right environments via untruncated LQ factorizations and reuses them across all draws to evaluate exact conditional Born probabilities globally projected onto the target Abelian sector. Inspect the sector normalization constant $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$ via `log_born_normalizer(model, space=H.space, device=device)`.
 
-Call `log_born_normalizer(model, space=H.space, device=device)` to inspect $\log Z = \log \sum_{x \in \mathcal{S}} |\psi(x)|^2$ for the target sector. The model itself continues to return its unnormalized amplitudes and phases, while the sampler normalizes the conditionals.
+## Contraction reuse, node safety, and checkpoints
 
-## Contraction reuse, gradients, and checkpoints
-
-- **Fermionic networks.** `Z2` uses the combined parity of all Fermi charges. For even tensors with one physical leg each and no dummy modes, the planner can precompute graded permutation signs and execute the cotengra path as batched matrix products. If dense virtual slices exceed the workspace or the layout is unsupported, the model uses symmray block contractions.
-- **General graphs.** `cotengra` determines a fixed exact contraction path once; evaluation chunks batches to stay within `memory_budget_bytes`, accounting for retained intermediates whenever autograd is enabled.
-- **Open-chain fast paths.** For eligible dense open-boundary MPS, batched physical-index selection avoids copying full virtual-bond matrices per configuration. During compact exact local-energy evaluation, the model reuses single-layer left and right environments built at the center configuration so each connected neighbor contracts only the sites between its first and last changed index.
-- **Complex coordinates and nodes.** Complex tensor entries are stored as separate real `float64` parameters. Call `model.amplitude(x, log_scale=s)` to obtain $e^{-s}\psi(x)$ with well-defined derivatives across amplitude nodes.
-- **Checkpointing.** Before restoring an HDF5 checkpoint, reconstruct the tensor network with the exact same graph topology, `site_inds` order, `site_basis`, and parameter-sharing structure.
+- **Batched fermionic & general contractions.** On even `Z2` / `U1` fermionic networks with one physical leg per tensor and no dummy modes, graded permutation signs are precomputed once so `cotengra` paths execute as batched matrix products (falling back to `symmray` block selection when virtual slices exceed workspace). General graphs plan a fixed `cotengra` path once and chunk batches within `memory_budget_bytes` (accounting for autograd activations when differentiating).
+- **Open-chain neighbor reuse.** Dense open-boundary MPS evaluations slice physical legs without copying full virtual-bond matrices per row, and reuse single-layer left/right center environments during compact exact `local_energy` calls so each neighbor contracts only the sites between its first and last changed index.
+- **Complex coordinates, nodes, and HDF5 restart.** Complex tensor entries are stored as paired real `float64` parameters, and `model.amplitude(x, log_scale=s)` provides node-safe $e^{-s}\psi(x)$ derivatives. Before calling `load_checkpoint`, reconstruct the identical graph topology, `site_inds`, `site_basis`, `boundary_chi`, and parameter-sharing layout.
 
 ---
 
-[Batch local energy](local_energy.md) · [VMC and checkpoints](vmc.md)
+[Batch local energy](local_energy.md) · [Variational Monte Carlo](vmc.md)

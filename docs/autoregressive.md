@@ -2,11 +2,11 @@
 
 [简体中文](zh/autoregressive.md) · [Documentation](README.md)
 
-`Transformer`, `RNN` and `MPSRNN` factorize the Born distribution into a product of causal conditionals,
+`Transformer`, `RNN`, and `MPSRNN` factorize the Born probability distribution into a product of causal conditionals,
 
 $$|\psi(x)|^2 = \prod_{i=1}^L P(x_i \mid x_{<i}), \qquad \log\psi(x) = \frac{1}{2}\sum_{i=1}^L \log P(x_i \mid x_{<i}) + i\phi(x),$$
 
-with an optional learned phase $\phi(x)$. `AutoregressiveSampler` draws independent configurations directly from $|\psi(x)|^2$—eliminating Markov-chain autocorrelation—while local energy and parameter gradients use the full complex wavefunction.
+paired with an optional learned phase $\phi(x)$. `AutoregressiveSampler` draws strictly independent configurations from $|\psi(x)|^2$—eliminating Markov-chain autocorrelation and burn-in—while local energy and parameter gradients evaluate the full complex wavefunction.
 
 ```bash
 python examples/autoregressive_vmc.py --model transformer
@@ -28,21 +28,21 @@ optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
 VMC(H, state=state, optimizer=optimizer).run(n_steps=10)
 ```
 
-## Choosing a decoder
+## Choosing a decoder and phase architecture
 
-Swap the model in the example above without changing the sampler or VMC driver.
+Swap the model below while keeping the exact same `AutoregressiveSampler` and `VMC` driver:
 
-- **Transformer.** For molecular signs, use `Transformer(H.space, phase_model=MLPPhase(H.space.dims, hidden_sizes=(32,)))` from `nqs_torch.models`. Following [QiankunNet](https://www.nature.com/articles/s41467-025-63219-2), the causal network determines the probabilities and a separate network sees the complete configuration. Restore older checkpoints with their original phase architecture. Eligible FP64 RTX 4090 D decoders use contiguous KV storage and fused normalization during incremental inference.
-- **GRU.** `RNN(H.space, hidden_size=64)` shares a GRU between Born logits and local phases. The phase is the sum of π times Softsign of each selected phase output. Set `phase_model=module` to use a separate phase. Use `complex_phase=False` for positive wavefunctions. The decoder uses PyTorch GRU for sequence evaluation and explicit gates for function transforms. See [Hibat-Allah et al.](https://arxiv.org/abs/2002.02973).
-- **MPS initialization.** `MPSRNN(H.space, mps, edges=[(0, 3)])` implements the matrix recurrence of [Wu et al.](https://arxiv.org/abs/2507.19276). Pass a dense open-boundary quimb MPS in site order. The model right-canonicalizes a copy, starts extra forward links at zero and retains hidden vectors only until their last use. A sector-pure seed reproduces the normalized MPS, including its phase. With support outside the sector, masks renormalize each prefix locally. For global projection use [exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps).
+- **Causal Transformer + full-configuration phase (`Transformer`, `MLPPhase`).** On sign-frustrated molecular or fermionic Hamiltonians where a 1-body additive phase cannot represent multi-site sign structure, pair the causal decoder with `MLPPhase` from `nqs_torch.models`: `Transformer(H.space, phase_model=MLPPhase(H.space.dims, hidden_sizes=(32,)))` (following the causal-probability / global-phase split of [QiankunNet](https://www.nature.com/articles/s41467-025-63219-2)). Eligible `float64` RTX 4090 D decoders use contiguous KV storage and fused LayerNorm during incremental inference. When restoring older checkpoints, reconstruct the original phase architecture.
+- **Recurrent GRU (`RNN`).** `RNN(H.space, hidden_size=64)` shares a GRU across Born logits and local site phases (accumulating $\pi\,\mathrm{Softsign}(\cdot)$ over sites; see [Hibat-Allah et al.](https://arxiv.org/abs/2002.02973)). Pass `phase_model=module` for a separate global phase or `complex_phase=False` for positive states. Full-sequence forward passes use PyTorch's native GRU, while functional derivative transforms use explicit gate equations.
+- **MPS-initialized matrix recurrence (`MPSRNN`).** `MPSRNN(H.space, mps, edges=[(0, 3)])` implements the tensor-seeded recurrence of [Wu et al.](https://arxiv.org/abs/2507.19276) from a site-ordered dense open-boundary `quimb` MPS. The constructor right-canonicalizes a copy, initializes extra long-range forward edges at zero, and releases hidden vectors immediately after their last consumer. An in-sector MPS seed reproduces the exact normalized MPS amplitudes and phases; if the seed has support outside the sector, prefix masks renormalize each step locally (use [exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) when global sector projection of an unadapted MPS is required).
 
-## Stabilizing early training
+## Stabilizing early sign and amplitude training
 
-When a configuration has the wrong sign, suppressing its magnitude can lower the energy temporarily. Several small conditional probabilities can then make the configuration practically invisible to Born sampling. Track conditional probabilities and relative phases along important prefixes. See [Ou et al.](https://arxiv.org/abs/2510.02051) and [Jreissaty et al.](https://arxiv.org/abs/2509.12365).
+When a configuration carries an inaccurate sign, driving its amplitude toward zero can temporarily lower the variational energy; once several prefix conditionals become tiny, Born sampling rarely revisits that configuration ([Ou et al.](https://arxiv.org/abs/2510.02051); [Jreissaty et al.](https://arxiv.org/abs/2509.12365)). Three built-in tools prevent sign-collapse bottlenecks:
 
-- **Two rates in one SR solve.** For single-state VMC, `SR`, `MinSR` and `MatrixFreeSR` accept `phase_scale` (default 1). Given centered local energies $u+iv$, the target becomes $2(u+i\,s v)$ with the full QGT unchanged. Separate networks can move at different rates. Shared parameters receive a joint direction. The scale $s$ sets a target velocity. Projection, regularization and the optimizer determine the actual step. The standard fused MCState path reports the norm of this effective force. Explicit TDVP targets are unchanged. Multi-state solves reject nondefault scales.
-- **Physical initialization.** `MPSRNN(space, mps)` preserves a normalized in-sector seed. Exact zeros in a truncated seed can block exploration. Optional `init_noise=0.01` perturbs canonical tensors once with RMS row norm 0.01. Zero is the default. For other normalized models, pass distinct rows and unnormalized real or complex CI coefficients in the same basis to `nqs_torch.objective.autoregressive_loss(model, x, c)`. It adds Born KL to the teacher-weighted squared wrapped phase error relative to the largest coefficient. Zero coefficients are ignored. All other rows need nonzero model support. Pass the complete sparse table because teacher weights normalize on each call.
-- **Warm-up.** With SGD, ramp up the amplitude step while holding the phase target speed fixed. For restart, construct the solver with the saved `phase_scale` and resume scheduling from the restored iteration.
+- **Split amplitude/phase target velocity (`phase_scale`).** Single-state `SR`, `MinSR`, and `MatrixFreeSR` accept `phase_scale=s` (default `1.0`). Writing centered local energies as $u + i v$, the natural-gradient RHS becomes $2(u + i s v)$ while preserving the exact QGT. Disjoint amplitude and phase networks move at controlled relative target speeds, while shared trunks receive a unified preconditioned direction (explicit TDVP targets are unaffected, and multi-state solves require `phase_scale=1.0`).
+- **Physical warm-start (`MPSRNN`, `autoregressive_loss`).** `MPSRNN(space, mps, init_noise=0.01)` optionally applies a one-time perturbation (RMS row norm `0.01`, default `0.0`) so exact zeros in a truncated DMRG seed do not block exploration. For general normalized models, `nqs_torch.objective.autoregressive_loss(model, x, c)` supervises distinct basis rows `x` against unnormalized real or complex CI coefficients `c`, combining Born KL divergence with teacher-weighted wrapped phase squared error referenced to the dominant determinant (pass the complete sparse CI table on each call).
+- **Amplitude step warm-up.** Ramp the SGD learning rate up while scaling `phase_scale` inversely so the phase aligns before large amplitude shifts occur (when resuming from a checkpoint, instantiate the solver with the saved `phase_scale`):
 
 ```python
 from nqs_torch.optimizer import MinSR
@@ -57,9 +57,9 @@ for step in range(steps):
     vmc.step(diagnostics=False)
 ```
 
-### Phase gradients with finite samples
+### Direct finite-sample phase differentiation
 
-[Direct phase differentiation](https://arxiv.org/abs/2606.13912) differentiates phase differences along edges at fixed Born samples and retains the magnitude covariance. Use a deterministic model with fixed support and a Hermitian Hamiltonian with exact `connections`. This requires neighbor backpropagation and can increase variance near an eigenstate. The standalone optimizer step below bypasses MinSR. It is independent of the local-energy `method="direct"` setting.
+For deterministic fixed-support models under a Hermitian Hamiltonian with exact `connections`, `direct_energy_gradient` differentiates phase differences $\phi(y) - \phi(x)$ directly along connected edges at fixed Born samples while retaining the standard log-magnitude covariance ([direct phase differentiation](https://arxiv.org/abs/2606.13912)). This standalone first-order estimator requires neighbor backpropagation, bypasses `MinSR`, and is distinct from `local_energy(..., method="direct")`:
 
 ```python
 from nqs_torch.estimator import direct_energy_gradient
@@ -73,34 +73,27 @@ optimizer.step()
 state.reset()
 ```
 
-## Sampling modes, symmetry masking, and memory
+## Sampling modes, exact symmetry masking, and prefix reuse
 
-| Option | Behavior |
+| `AutoregressiveSampler` option | Behavior |
 | --- | --- |
-| `method="iid"` | Draws `n_samples` configurations independently and returns one row per draw in draw order. |
-| `method="tree"` | Propagates sample counts down the prefix tree via conditional multinomial draws, returning each distinct leaf configuration once together with its integer multiplicity. The empirical distribution follows the exact same Born law while avoiding redundant evaluations on concentrated wavefunctions. |
-| `chunk_size`, `memory_budget_bytes` | Cap concurrent prefix batch sizes and bound decode caches, outputs, and sampler workspace. Model parameters and PyTorch's caching allocator carry separate memory costs. |
-| `validate=True` | Cross-checks symmetry masks, conditional normalization, and sampled log amplitudes against full `forward` evaluation. Enable this when wiring up a new custom model. |
+| `method="iid"` | Draws `n_samples` independent trajectories and returns one row per draw in draw order. |
+| `method="tree"` | Propagates sample counts down the prefix tree via conditional multinomial draws, returning each distinct leaf configuration once with its integer `counts`—following the exact same Born law while avoiding redundant forward passes on concentrated wavefunctions. |
+| `chunk_size`, `memory_budget_bytes` | Bound concurrent prefix batches, KV decode caches, and sampler workspace. |
+| `validate=True` | Audits symmetry masks, conditional normalization, and sampled $\log\psi$ against full `forward` evaluation (recommended when integrating a custom model). |
 
-Before each conditional distribution is normalized, `H.space` masks out local successors that cannot reach the declared symmetry sector. Because reachability is tracked through a dynamic-programming table over conserved charges rather than a global basis index, exact symmetry enforcement works on heterogeneous site dimensions and Hilbert spaces far too large to enumerate. Every reachable prefix must have at least one legal successor with a finite logit.
+- **Enumeration-free Abelian symmetry masking.** Before normalizing each site conditional, `PrefixConstraint` masks out local states that cannot reach the target symmetry sector via a dynamic-programming table over conserved charges—enforcing exact Abelian symmetries across heterogeneous site dimensions and Hilbert spaces far beyond enumeration limits. Every reachable prefix must retain at least one legal successor with a finite logit.
+- **KV caching and `torch.compile`.** On eligible `float64` V100 shapes, counted-tree sampling shares a paged KV cache across sibling branches; other shapes use contiguous KV caches (`cache="none"` recomputes prefixes, and `execution="torch"` forces the portable reference path). For fixed-shape binary pure-tensor conditionals, `AutoregressiveSampler(space, cache="none").compile()` compiles the IID rollout loop with `torch.compile`.
+- **Sampler-to-estimator log reuse.** `MCState` forwards sampled center $\log\psi(x)$ directly into `local_energy`, so `method="tree"` + `method="exact"` evaluates each unique center only once (stochastic local-energy tails still draw independently per multiplicity). Setting `neighbor_cache_bytes` on `Transformer` additionally reuses shared prefix histories across compact exact neighbors.
 
-## Prefix reuse and compilation
+## Supplying a custom autoregressive or recurrent decoder
 
-- **KV caching.** On eligible `float64` V100 shapes, counted-tree sampling uses a paged KV cache shared across sibling branches so each prefix writes its attention history once and descendants read ancestor pages. Other shapes use a contiguous KV cache by default. Pass `cache="none"` to recompute prefixes, or set `execution="torch"` on both model and sampler for a portable reference run (note that changing cache or execution settings can alter the order in which RNG values are consumed).
-- **Compiled binary IID rollouts.** For fixed-shape binary systems whose conditionals are pure tensor operations, `AutoregressiveSampler(space, cache="none").compile()` compiles the IID rollout loop with `torch.compile`. Measure first-step compilation overhead separately.
-- **Sampler-to-estimator reuse.** `MCState` can forward sampled center log amplitudes directly into the current `local_energy` call. With `method="tree"` and exact local energy, each unique center is evaluated once; with stochastic local-energy estimators, every occurrence still receives its own independent weak-tail draws. For compact exact Hamiltonian rows, passing `neighbor_cache_bytes` to `Transformer(...)` lets neighbors reuse shared prefix histories.
+Wrap any causal network via `Autoregressive(space, amplitude_model, phase_model=None)`:
 
-## Supplying a custom autoregressive network
-
-Wrap any causal network with `Autoregressive(space, amplitude_model, phase_model=None)`:
-
-- `amplitude_model` receives right-shifted `int64[B, T]` tokens starting with a BOS token equal to the largest local site dimension `D`, and returns real `[B, T, D]` logits.
-- The optional `phase_model` receives complete `int64[B, L]` configurations and returns one real phase per row.
-
-If you already have a model that produces normalized conditionals directly, implement `conditional_log_probs(prefix, *, site)` returning same-device `float64[B, d_site]` with `-inf` for illegal successors. To also support incremental cached decoding, implement `prepare_autoregressive` as defined in [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py).
-
-For a recurrent amplitude decoder, implement `prepare_recurrent(self)` or register `@prepare_recurrent.register(MyDecoder)` from `nqs_torch.wavefunction`. Return `RecurrentKernel(step, state_bytes, workspace_bytes)` with byte bounds per live row. The call `step(token, state, *, site)` consumes `int64[B]` (BOS first, then the previous ID) and an initially empty tuple. Return real logits `[B,D]` and a tuple of batch-first tensors on the same device. The sampler handles branching, masks and state lifetime. Use `validate=True` and compare with `cache="none"` before relying on the adapter.
+- `amplitude_model` consumes right-shifted `int64[B, T]` tokens (prefixed by BOS token ID `D = max(space.dims)`) and returns real `[B, T, D]` logits; the optional `phase_model` maps complete `int64[B, L]` configurations to real `[B]` phases.
+- Models that already emit normalized conditionals can implement `conditional_log_probs(prefix, *, site) -> float64[B, d_site]` (`-inf` on illegal successors) and optional `prepare_autoregressive` (see [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py)).
+- Recurrent decoders can implement `prepare_recurrent(self)` (or `@prepare_recurrent.register(MyDecoder)`) returning `RecurrentKernel(step, state_bytes, workspace_bytes)` with per-row byte bounds, where `step(token, state, *, site)` maps `int64[B]` and a batch-first state tuple (empty at site 0) to `([B, D]` logits, new state tuple`) while the sampler manages tree branching, masking, and buffer lifetime. Always verify custom decoders with `validate=True` and `cache="none"`.
 
 ---
 
-[Autoregressive VMC](../examples/autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Distributed VMC](vmc.md) · [Memory budgets](memory.md)
+[Autoregressive VMC](../examples/autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Variational Monte Carlo](vmc.md) · [Memory budgets](memory.md)

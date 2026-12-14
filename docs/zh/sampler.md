@@ -1,8 +1,8 @@
-# 波函数抽样
+# Sampler（波函数抽样）
 
-[English](../sampler.md) · [VMC](vmc.md) · [自定义 Slater 采样规则](../../examples/custom_sampler.py)
+[English](../sampler.md) · [Variational Monte Carlo](vmc.md) · [自定义采样规则示例](../../examples/custom_sampler.py)
 
-Sampler 负责提案和接受判定，`MCState` 管理链、样本和随机数流。普通 PyTorch 模型接收整数局域组态 `[B,L]`，返回实数或复数 log 振幅 `[B]`。固定电子数时可以直接开始，无需指定规则或构造 graph。
+Sampler 负责定义马尔可夫转移核或直接分布抽样，`MCState` 与 `MultiState` 则统一管理游走链群体、批次缓存与隔离的随机数流。对于可识别的固定电子数扇区，`MetropolisSampler(H.space)` 会自动配置守恒量子数的激发提案与冷启动热化步数，无需预先枚举基矢或手写连接图：
 
 ```python
 import torch
@@ -14,33 +14,37 @@ from nqs_torch.vqs import MCState
 
 model = NNBF(H.space, (16,))
 sampler = MetropolisSampler(H.space, n_chains=64)
-optimizer = torch.optim.SGD(model.parameters(), lr=0.025)
 state = MCState(sampler, model, n_samples=512, seed=42)
-vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(1e-2))
+vmc = VMC(
+    H,
+    state=state,
+    optimizer=torch.optim.SGD(model.parameters(), lr=0.025),
+    preconditioner=MinSR(1e-2),
+)
 vmc.run(10)
 ```
 
-### 初猜与热化
+## 游走链初始化与默认热化
 
-- 默认从整个目标扇区随机启动。每个站点在仍可到达目标量子数的局域态中均匀选择，完整组态的概率可能不同。无需枚举全空间。模型参数由 Ansatz 单独初始化。
-- 对可识别的固定电子数基，每个 sweep 依次做三次单激发提案（含空步）和一次全扇区跳转。每次独立做 Hastings 判定。显式指定非 4 的 `sweep_size` 时，每次按 3∶1 随机选择两类提案。首批默认丢弃至少 16 个 sweep，且总尝试数至少为 `20 * L`。这是热化起点，须用冻结模型验证。其他空间默认每个 sweep 做一次全扇区提案。
-- `state.initialize_chains(hf)` 复制一个 `[L]` 初态，`[C,L]` 则为每条本地链分别赋值。空间轨道用 `0,1,2,3` 表示空、α、β、双占据。用 `state.initialize_chains(det, weights=ci.abs().square())` 从 CI 表有放回抽取起点。权重只影响初始化。各 rank 一起调用，校验失败保留原状态。恢复 checkpoint 后无需再次初始化。参见 [N₂ 示例](../../tools/molecular_vmc.py)。
-- 要按旧默认值重放，显式传入 `rule=ConstrainedRule()` 及原 sweep、热化参数。显式规则默认丢弃 16 个 sweep。不要用全链相同的初态和短时间内恒定的能量证明收敛。
+- **免枚举全扇区随机起点。** 默认情况下，每条链通过 `H.space.constrained_proposal` 逐格点从可达目标扇区的合法局域态中随机抽取起点，无需全局基矢编号即可覆盖整个对称扇区。
+- **固定电子数默认混合提案。** 在标准固定电子数基下，默认每个 sweep 依次执行 3 次单激发提案（含原地自环）与 1 次全扇区跳转，每次独立进行 Hastings 接受检验（当显式指定 `sweep_size != 4` 时按 3∶1 随机选择两类提案）；首次冷启动默认至少丢弃 16 个 sweep 且每链不少于 `20 * L` 次尝试。非电子空间默认每 sweep 执行 1 次 `ConstrainedRule` 全扇区提案（显式传入 `rule=ConstrainedRule()` 可在任意空间恢复旧版单一提案）。
+- **显式 HF 或 CI 初态注入。** 调用 `state.initialize_chains(hf)` 可将单个组态 `[L]`（空间轨道以 `0, 1, 2, 3` 编码 `[0, α, β, αβ]`）复制到所有本地链，传入 `[C, L]` 为各链分别赋值，或调用 `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` 按 CI 权重在所有 rank 上有放回抽取初态（从 checkpoint 恢复后请勿再次覆盖链状态；参见 [tools/molecular_vmc.py](../../tools/molecular_vmc.py)）。
 
-## 选择抽样方式
+## 内置抽样器一览
 
-| Sampler | 适用条件 |
+| Sampler | 目标分布与转移机制 |
 | --- | --- |
-| `MetropolisSampler(space, rule=UniformExcitationRule())` | 从全部单激发、双激发和一个空步中均匀选取。固定自旋投影时分别守恒 α、β 电子数。额外量子数由扇区检查。 |
-| `MetropolisFermionHop(space)` | 仅单激发和一个空步。指定 `bonds` 时限定可跳跃的站点对，无向重复边只算一次。 |
-| `MetropolisHamiltonian(H)` | 按非对角矩阵元绝对值抽取邻居。要求 `H.space` 和[矩阵行接口](hamiltonian.md)。孤立组态保持原位。 |
-| `MetropolisSampler(space, rule=rule)` | 自定义 Metropolis–Hastings。`ConstrainedRule` 无需枚举即可在整个扇区提案。 |
-| `AutoregressiveSampler(space, method="tree")` | 独立 Born 抽样，合并重复叶节点并保留次数。`method="iid"` 逐次返回。详见[自回归模型](autoregressive.md)。 |
-| `ExactSampler(space)` | 显式枚举小扇区后独立抽样。 |
+| `MetropolisSampler(space, rule=UniformExcitationRule())` | 在全部单激发、双激发（`include_doubles=True`）及一个空步上均匀提议，严格守恒 $(N_\alpha, N_\beta)$ 并校验附加对称荷。 |
+| `MetropolisFermionHop(space, bonds=...)` | 单激发加自环提案；传入无向边集 `bonds` 时限定跳跃键并施加精确度比 Hastings 校正 $\log[(1+d(x))/(1+d(y))]$。 |
+| `MetropolisHamiltonian(H)` | 按非对角矩阵元模长 $|H_{xy}|$ 比例提议连通邻居（基于[矩阵行接口](hamiltonian.md)）。 |
+| `MetropolisSampler(space, rule=...)` | 通用 Metropolis–Hastings（默认 `sampling_power=2.0` 采 $|\psi|^2$；设 `< 2.0` 启用回火抽样并自动附加 Born 重要性权重）。 |
+| `AutoregressiveSampler(space, method="tree" \| "iid")` | 面向[自回归解码器](autoregressive.md)与[开边界 MPS](tensor_network.md#开边界-mps-精确抽样) 的严格独立 Born 抽样。 |
+| `ExactSampler(space)` | 在可显式枚举的小扇区内按精确分类分布独立抽样。 |
+| `GuidedMixture` / `NESMetropolis` | 面向[激发态与多态 VMC](excited_states.md) 的公共混合测度与 $K$ 元组抽样器。 |
 
-## 参考组态附近的混合
+## 集中参考态混合与格点自定义提案
 
-若波函数集中在少数组态，给出同设备上的 HF 组态 `[L]` 或 CI 组态 `[N,L]`。下例在构造时计算参考组态及其 Hamiltonian 邻居的 Born 权重并冻结，随后每个 sweep 尝试单、双、单激发和一次独立跳转。
+- **参考组态邻域独立跳转表（`from_reference`）。** 对权重高度集中的分子态，`MetropolisSampler.from_reference(H, model, reference, n_chains=64)` 在构造时冻结 HF 组态 `[L]` 或 CI 组态表 `[N, L]` 及其 Hamiltonian 邻居的 Born 权重（默认上限 `max_rows=65536`），随后每 sweep 依次尝试 `(单激发, 双激发, 单激发, 独立混合跳转)`——其中独立跳转等概率混合冻结表与全扇区提案并做精确混合 Hastings 校正（续算时请将 `sampler.rule[-1].fingerprint()` 纳入指纹；无 `H` 时可用 `IndependentRule.from_reference(space, reference, model)` 构建单激发表）：
 
 ```python
 sampler = MetropolisSampler.from_reference(H, model, reference, n_chains=64)
@@ -48,11 +52,7 @@ probe = MCState(sampler, model, n_samples=4096)
 print(probe.sampling_statistics(lambda x: (x == reference).all(dim=1)))
 ```
 
-示例统计单个参考组态的占比。独立提案以相同概率从表或整个扇区抽取，用完整混合密度做 Hastings 修正。`max_rows` 默认 65,536，建表前检查声明的容量，去重前检查实际邻居总数。自定义 H 未声明容量时仍需先容纳其返回行。恢复 checkpoint 时用相同模型快照重建提案表，并将 `sampler.rule[-1].fingerprint()` 纳入指纹。只有 Hilbert 时可用 `IndependentRule.from_reference(space, reference, model)` 构造单激发表。
-
-## 可选的格点工具
-
-`nqs_torch.lattice.grid_bonds` 返回普通的两列整数数组。Hamiltonian 和 sampler 可复用同一份边表，也可独立选择。外部图只需提供站点对，例如 `bonds=g.edges()`。以下写法用于六站点环。
+- **格点键提案与规则组合。** 可用 `nqs_torch.lattice.grid_bonds`（或任意两列边表）配合 `MetropolisFermionHop` 或 `FermionHopRule(pairs=bonds, active=...)`：
 
 ```python
 from nqs_torch.lattice import grid_bonds
@@ -62,38 +62,21 @@ bonds = grid_bonds((6,), periodic=True)
 ring_sampler = MetropolisFermionHop(H.space, bonds=bonds, n_chains=64)
 ```
 
-令 $d(x)$ 表示检查额外扇区约束前的可跳跃数。局域跳跃提案的 log Hastings 修正为 $\log[(1+d(x))/(1+d(y))]$。越出扇区时拒绝，保留原地停留以避免周期二的振荡。旧接口 `FermionHopRule(pairs=bonds)` 从所有边抽取，包含无法移动的边，提案对称。四态站点的两种规则都分别守恒各自旋粒子数。即使图连通，额外量子数或波函数节点仍可能使非零支撑不连通。
+从 `nqs_torch.sampler.rules` 导入或自定义的 `rule(space, x, *, generator) -> (proposed_x, log_q_rev_over_fwd | None)` 支持两种组合：`CompositeRule((rule_a, rule_b), probabilities=(0.9, 0.1))` 每次随机抽取一条子规则，而直接传入元组 `(rule_a, rule_b)` 则按固定顺序逐条执行独立 Hastings 检验。
 
-提案规则从 `nqs_torch.sampler.rules` 导入。自定义 `rule(space, x, *, generator)` 返回 int64 候选组态和实数 `log(q_reverse/q_forward)[B]`，对称提案的第二项可返回 `None`。使用传入的随机数生成器，保持输入不变。反向概率为零时返回负无穷。`CompositeRule((FermionHopRule(bonds, active=True), ConstrainedRule()), (9, 1))` 为每条链随机选一个规则，并使用该规则的修正。直接传入规则元组则按序执行，每项分别接受或拒绝。各项都保持目标分布，按序组合后未必可逆。
+## 抽样收敛质量诊断（`sampling_statistics`）
 
-## 检查抽样质量
-
-每个 sweep 中每条链尝试 `sweep_size` 次。初次丢弃 `n_discard` 个 sweep，此后每次调用都按当前参数更新 log 振幅，再丢弃 `n_rethermalize` 个 sweep，默认值为零。`state.reset(chains=True)` 可重新初始化。保存 checkpoint 时，将边表、规则、执行顺序及热化配置写入 fingerprint。
-
-固定参数，用单独的种子启动新链。下面观测站点零的电子数，局域编码为 up + 2 × down。
+在采信统计误差棒前，务必冻结参数并从独立初态出发核查链混合指标：
 
 ```python
 evaluation = MCState(sampler, model, n_samples=4096, seed=43)
-print(evaluation.samples.shape)  # (64, 64, 6) on one rank
-print(evaluation.samples[0, 0])
-
-
-def occupation(x):
-    return (x[:, 0] & 1) + (x[:, 0] >> 1)
-
-
+occupation = lambda x: (x[:, 0] & 1) + (x[:, 0] >> 1)
 print(evaluation.sampling_statistics(occupation))
 ```
 
-- `acceptance_rate` 统计热化结束后实际改变组态的尝试比例。`static_chains` 统计有多次观测且保留样本完全不变的链数。链也可能在一个 sweep 内移动后返回原位。
-- `weight_ess` 将每次重复观测单独计入。`effective_configurations` 则跨 rank 合并相同组态，再对归一化组态权重的平方和取倒数。两者均无法判断尚未访问的概率质量。
-- `split_r_hat` 比较抽样分布下实数观测量的链内和链间方差，每条链首尾各取同样长度。自相关时间根据加权中心化观测量估算，默认最多检查 32 个滞后。`effective_samples` 为权重 ESS 除以自相关时间，最小为 1。
-- `frozen`、`insufficient_history`（最短链少于四次观测）和 `constant` 时不报告时间 ESS。链内恒定但链间均值不同，R-hat 为无穷大。`observed` 不能证明收敛。应比较独立起点并检查多种观测量。无链标识时按独立抽样处理。
+- **链移动与样本集中度。** `acceptance_rate` 统计热化后实际改变组态的接受率，`static_chains` 统计多次保留观测中从未移动过的停滞链数。`weight_ess` 衡量逐次抽样的重要性权重有效样本数，`effective_configurations` 跨 rank 合并相同组态后计算 $1 / \sum_u p_u^2$（两者仅刻画已访问样本，不能排除未访问的概率峰）。
+- **Split $\hat{R}$ 与积分自相关时间。** `split_r_hat` 对比每条链前后等长半段的链内与链间方差；`autocorrelation_time` 在加权中心化观测量上默认积分至多 32 个滞后步，给出 `effective_samples = max(1, weight_ess / autocorrelation_time)`。当序列处于 `frozen`、`insufficient_history`（最短链不足 4 个点）或 `constant` 时，系统明确抑制时间 ESS 而不输出虚假精度。多卡运行时请在所有 rank 按相同顺序调用 `state.sampling_statistics()`。
 
-诊断按需调用。`state.sampling_statistics()` 使用当前批次和所在进程组。分布式计算时所有 rank 必须以相同顺序读取样本和调用诊断。样本数为全局总数，链数按 rank 设置。精确去重需要各卡汇集局部去重后的组态，请控制诊断批量。使用 `sampling_power < 2` 时，MCState 在各 rank 共享权重平移量。直接调用 sampler 时应将同一进程组传给 sampler。
+## GPU 自动加速与轨迹增量求值钩子
 
-## 自动加速
-
-对于合适的 NVIDIA 批次，`UniformExcitationRule` 通过 Triton 前缀和直接定位占据轨道与空轨道，复用 PyTorch 的随机抽取结果。其他布局保留 PyTorch 路径。满足条件的 NVIDIA 批次用 Triton 融合可跳跃边选择和反向计数。CUDA Graph 回放仅用于支持的模型、规则、设备和随机数生成器组合。可用时，`sampler.graph_report()` 提供捕获和回退信息。其余情况回退到 PyTorch。
-
-模型或[外部适配器](models.md) 可实现 `prepare_metropolis(x)`，返回 `evaluate(current, log_psi, proposed)` 函数，给出包含相位的候选组态绝对 log 振幅。任一层返回 `None` 都回退到普通前向。每次抽样调用重新准备数据，不能假定上次提案已被接受。安装 hook 或使用降精度路径时保留普通前向。大批量 FP64 Jastrow 在一段轨迹内复用三角矩阵，避免逐链展开所有轨道对。
+在符合条件的 NVIDIA GPU 批次上，`UniformExcitationRule` 通过 Triton 前缀扫描从 PyTorch 随机数直接定位占据与空轨道，活跃键跳跃在 Triton 内融合可选边筛选与反向度计数，受支持的 `(model, rule, device)` 组合还会自动将 Metropolis 轨迹捕获为 CUDA Graph 重放（可通过 `sampler.graph_report()` 查看状态）。模型或[类外 `nqs_torch.wavefunction` 适配器](models.md#无侵入注册自定义-ansatz-加速钩子)还可实现 `prepare_metropolis(x)` 以在单段轨迹内增量计算候选组态的对数振幅（例如大批量 `float64` `Jastrow` 会在整段轨迹内复用三角耦合矩阵）。

@@ -2,35 +2,29 @@
 
 [简体中文](zh/hamiltonian.md) · [Documentation](README.md)
 
-A custom Hamiltonian in `nqs.torch` is built in two stages: first specify the local Hilbert space and operator matrices on each site, then compile ordered operator strings into a `Hamiltonian` object. The compiled `H` serves the exact same bra-row interface to both [exact diagonalization](exact.md) and [batch local energy](local_energy.md).
+A custom Hamiltonian in `nqs.torch` is assembled in two steps: declare the local Hilbert basis and operator matrices on each site, then compile ordered operator strings into a `Hamiltonian` object. The resulting `H` exposes one unified bra-row interface across [sparse exact diagonalization](exact.md), [batch local energy](local_energy.md), [VMC](vmc.md), [excited-state VMC](excited_states.md), and [TDVP / tVMC](tdvp.md).
 
-Run a periodic $2 \times 3$ Hubbard lattice at half filling with $t=1$ and $U=4$.
+Run the half-filled $2 \times 3$ periodic Hubbard benchmark ($t=1$, $U=4$, three $\alpha$ and three $\beta$ electrons, sector dimension 400, ground-state energy $\approx -3.789823071668$):
 
 ```bash
 python examples/hubbard_2d.py
 ```
 
-[hubbard_2d.py](../examples/hubbard_2d.py) fixes three electrons of each spin. The sector has dimension 400 and the ground-state energy is about $-3.789823071668$.
+## Defining the space, symmetries, and operator strings
 
-## Defining the space and operator terms
-
-Building a Hamiltonian follows four steps:
-
-1. **Declare symmetry groups.** Call `driver.set_symmetry_groups(*groups)` and bind `Q = driver.Q`. The declared axes form an ordered Abelian product, and group types may be repeated:
-   - `U1`, `U1Fermi`, `LZ`, and `JZ` combine by integer addition.
-   - `Zk` and `ZkFermi` combine by addition modulo `k`.
+1. **Declare Abelian symmetry axes.** Call `driver.set_symmetry_groups(*groups)` and bind `Q = driver.Q`. Axes compose as an ordered Abelian direct product (group types may repeat):
+   - `U1`, `U1Fermi`, `LZ`, and `JZ` combine by integer addition;
+   - `Zk` and `ZkFermi` combine by addition modulo `k`;
    - `AbelianPG` combines by bitwise XOR.
-2. **Initialize the system and sector.** Call `driver.initialize_system(n_sites, target=Q(...))` to fix all conserved charges, pass `sector={0: N}` to constrain only selected axes (by zero-based index), or omit both to work in the full product space. For Hubbard models, `("U1Fermi", "U1")` typically encodes particle number $N$ and twice the spin projection $2S_z$. Inspect a charge tuple via `q.values`.
-3. **Register local bases and operators.** For each site, supply a basis as a list of `(Q(...), multiplicity)` blocks and a dictionary of local operator matrices indexed in `[bra, ket]` order, with `""` reserved for the identity matrix. An operator entry may optionally be annotated with its charge transfer as `(Q(...), matrix)`. Register the local definition via `driver.ghamil = driver.get_custom_hamiltonian(site_basis, site_ops)`.
-4. **Compile the expression.** Use `driver.expr_builder()` together with `add_term` and `add_const` to assemble the operator. Mark fermionic (odd-parity) operator labels in `builder.finalize(fermionic_ops="cdCD")`—matching your own operator names—and compile with `driver.get_hamiltonian(...)`.
+2. **Initialize the system and target sector.** Call `driver.initialize_system(n_sites, target=Q(...))` to constrain all axes, pass `sector={0: N}` to fix a subset of axes by zero-based index, or omit both for the full unconstrained tensor-product space. Hubbard models typically pair `("U1Fermi", "U1")` for particle count $N$ and spin projection $2S_z$ (inspect charge tuples via `q.values`).
+3. **Register local bases and site operators.** Supply each site's basis as `[(Q(...), multiplicity), ...]` and a dictionary of local `[bra, ket]` matrices (`""` denotes the identity; entries may optionally carry an explicit charge transfer `(Q(...), matrix)`), then assign `driver.ghamil = driver.get_custom_hamiltonian(site_basis, site_ops)`.
+4. **Build and compile the operator expression.** Assemble terms via `driver.expr_builder()` (`add_term`, `add_terms`, `add_sum_term`, and `add_const`), list odd-parity fermionic labels in `builder.finalize(fermionic_ops="cdCD")`, and compile with `driver.get_hamiltonian(...)`.
 
-### Fermionic ordering, parity, and input helpers
+### Fermionic parity and expression helpers
 
-In the canonical electronic local basis `[0, α, β, αβ]`, spin-orbital modes are interleaved by site (`0α, 0β, 1α, 1β, ...`). Under explicit symmetry groups, local fermion parity is derived as the XOR of the least-significant bits of all `*Fermi` axes; pass `site_parity` to `get_custom_hamiltonian` when defining a custom basis whose parity does not follow that rule. The default driver also retains compatibility with legacy three-component `Q` labels and named sectors. For physically $\mathrm{SU}(2)$-invariant lattice models, specify the Abelian magnetic quantum number ($2S_z$) here.
+In the canonical four-state electronic basis `[0, α, β, αβ]`, spin-orbitals interleave by site (`0α, 0β, 1α, 1β, ...`). Local fermion parity defaults to the XOR of the least-significant bits across all `*Fermi` axes; pass `site_parity` to `get_custom_hamiltonian` whenever a custom basis departs from that rule. `add_term` accepts flat site lists or two-dimensional index arrays, `add_terms` accepts coefficient vectors, and `add_sum_term` accepts higher-rank coefficient tensors with axis permutations (`cutoff=0` retains all finite coefficients; `add_const` enters the diagonal once).
 
-For multi-term Hamiltonians, `add_term` accepts flat site indices or one row per operator product, `add_terms` accepts coefficient vectors, and `add_sum_term` accepts coefficient tensors with axis permutations. Passing `cutoff=0` retains all finite coefficients. Constant offsets added via `add_const` enter the diagonal once.
-
-## Lattices and boundary conditions
+## Lattice graphs and boundary conditions
 
 ```python
 from nqs_torch.lattice import grid_bonds
@@ -39,13 +33,11 @@ bonds = grid_bonds((3, 4), periodic=(False, True))
 terms.add_term("ZZ", bonds, -1.0)
 ```
 
-`grid_bonds` numbers sites in row-major order and returns each undirected nearest-neighbor pair once. Use `periodic=False` for open boundaries, `True` for a torus, or one flag per axis. A length-one axis adds no self-loops. A periodic length-two axis adds a single bond per pair. Add both directions for hopping. Arbitrary graphs can supply the same two-column array.
-
-See [transverse-field Ising](../examples/autoregressive_vmc.py) and [Hubbard](../examples/hubbard_2d.py). For a cubic Hubbard cluster change `shape` to `(2, 2, 2)`.
+`grid_bonds` numbers sites in row-major order and emits each undirected nearest-neighbor pair once (`periodic` accepts a single Boolean or per-axis flags, omitting self-loops on length-1 axes and duplicate bonds on periodic length-2 axes; add both directions for directed hopping). Any custom graph can supply an ordinary two-column site-pair array. See [transverse-field Ising](../examples/autoregressive_vmc.py) and [2D/3D Hubbard](../examples/hubbard_2d.py).
 
 ## Querying Hamiltonian rows
 
-Once compiled, `H.connections(x)` computes connected configurations and matrix elements for any batch of configurations without constructing a global sector index:
+`H.connections(x)` generates connected configurations and bra-row matrix elements $H_{xy} = \langle x | H | y \rangle$ directly on the device of `x` without building a global sector index:
 
 ```python
 rows = H.connections(x)  # x: int64[batch, sites] on CPU or GPU
@@ -55,15 +47,11 @@ diagonal = rows.diagonal[i]
 neighbors, coefficients = rows.states[start:end], rows.values[start:end]
 ```
 
-Each returned value is the bra-row matrix element $H_{xy} = \langle x | H | y \rangle$. Off-diagonal entries are merged and filtered to unique nonzero neighbors, though their ordering may vary across backends. All returned tensors remain on the device of `x`.
+Off-diagonal entries are merged to unique nonzero neighbors (neighbor order may vary across execution backends). External Hamiltonians can expose the exact same contract or register device-specific generators—see [Custom row providers](local_energy.md#plugging-in-a-custom-row-provider).
 
-An external Hamiltonian can supply the same rows to the local-energy estimator and register a device-specific row generator. [Custom row providers](local_energy.md#plugging-in-a-custom-row-provider).
+## Compiled fast paths and reference checks
 
-## Automatic optimizations and reference checks
-
-Compilation factors out shared local operator products and tracks charge transfers directly. When a model is recognized from its local matrices and parity as a real, spin-conserving Hubbard-type hopping Hamiltonian, `H` automatically lowers to packed occupation words with fixed-width row generation while keeping the exact same `Connections` contract.
-
-To verify custom models or compare against portable baselines, call `H.connections(x, execution="torch")` for the portable PyTorch tensor path, or `H.reference_connections(x)` for the CPU term-by-term reference evaluator.
+At compile time, `Hamiltonian` factors shared local operator products, pre-validates charge transfers, and lowers real spin-conserving Hubbard-type hopping models and eligible bit-flip/parity strings onto bit-packed occupation words while keeping the `Connections` interface unchanged. Pass `H.connections(x, execution="torch")` for the portable PyTorch path or `H.reference_connections(x)` for a CPU term-by-term reference audit.
 
 ---
 

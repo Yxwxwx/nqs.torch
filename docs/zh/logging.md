@@ -2,7 +2,7 @@
 
 [English](../logging.md) · [技术文档](README.md)
 
-VMC、ExcitedVMC 和 TDVP 共用 `log` 接口。传入路径即可按行追加 JSON，传入 callable 可接收完成的 step 记录。用元组同时输出到多个位置。
+`VMC`、`ExcitedVMC` 与 `TDVP` 共用 `nqs_torch.logging` 中的统一 `log` 接口：传入文件路径可按行追加 JSONL，传入日志器或可调用对象 `(step_record) -> None` 可实时消费记录，传入元组则可同时分发至多个输出端：
 
 ```python
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
@@ -12,23 +12,19 @@ history = RuntimeLog()
 vmc.run(100, log=(ConsoleLogger(), history, "run.jsonl"), log_every=10)
 save_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 
-# 在新进程中恢复前，先重新构造兼容的 driver。
+# 在新进程续算前，先按相同配置重新构造兼容的 driver：
 load_checkpoint(vmc, "state.chk", fingerprint="model-and-integrals-v1")
 vmc.run(20, log="run.jsonl", log_every=10)
 ```
 
-VMC 和 ExcitedVMC 用从零开始的 `step` 标记**更新前**的状态。上例首次运行输出 0、10、…、90、99，始终包含最后一次更新。续算从 100 开始。JSONL 和 RuntimeLog 同时保留 `iteration`，表示回调和 checkpoint 使用的**已提交**更新次数。[自定义 VMC 示例](../../examples/custom_vmc.py)单独打印训练结束后的能量。
+## 步号约定、开销控制与分布式输出
 
-TDVP 按已接受的演化端点计数。`log_every=10` 时输出第 10、20、… 步和最终端点。指定 `times` 时按指定时刻观测。需要初态观测值时，在演化前调用 `driver.measure(observe)`。
+- **从零计数的 `step` 与已提交 `iteration`。** `VMC` 和 `ExcitedVMC` 以从零开始的 `step` 标记**更新前**的状态：上例首次 100 步输出 `0, 10, ..., 90, 99`（始终包含末步），续算后自然从 `100` 接续；`RuntimeLog`（`history.data`）与 JSONL 记录同时保留 `iteration`，表示供回调与 checkpoint 使用的**已提交**更新步数。`TDVP` 则按已接受的演化端点计数（`log_every=10` 输出第 `10, 20, ...` 步与终点，或通过 `times=[...]` 指定物理观测时刻；如需初态 $t_0$ 观测值，请在演化前调用 `driver.measure(observe)`）。
+- **非报告步零额外诊断开销。** 各驱动默认静默运行，不打印也不写文件；未提供 `log` 与 `callback` 时，`run(n_steps)` 仅在最后一步收集详细阶段计时、覆盖统计与 Born NES 诊断谱求解（建议单次调用 `run(n_steps)` 而非循环 `run(1)`，手写循环可传 `step(diagnostics=False)`；数值有限性检查在每一步始终生效）。
+- **多卡汇总与缓冲 JSONL。** 分布式运行在每次 `run()` 入口统一协商报告步次：仅 rank 0 调用 `log` 输出端（阶段耗时取最慢 rank），独立的 `callback` 则在所有提供它的 rank 上执行。JSONL 将非有限标量编码为 `null`；单进程自定义循环可使用 `with JSONLLogger("run.jsonl", provenance={"seed": 7}) as log:` 并按需调用 `log.flush()` 立即落盘。
 
-默认情况下，VMC 和 ExcitedVMC 不打印、不写文件。未提供日志输出器和回调时，`run(n_steps)` 只在最后一步收集详细诊断。分布式训练在每次调用开始时统一确认输出需求。建议一次运行多步，避免反复调用 `run(1)`。手写循环可用 `step(diagnostics=False)` 跳过详细测量。数值检查和返回标量仍需与主机交互。即使只用内存日志，每步记录也会开启每步详细测量。写入 HDF5 需要显式调用 `save_checkpoint`。
+## 原子 HDF5 恢复
 
-只有 rank 0 调用日志输出器。分布式写文件时直接传路径。独立的 `callback` 仍在提供它的各个 rank 上执行。阶段计时取最慢 rank。输出可能触发设备同步，非报告步会跳过详细计时、覆盖统计和 Born NES 诊断谱求解，保留数值有效性检查。
+所有 rank 须同步调用 `save_checkpoint` 与 `load_checkpoint`，并使用可唯一标识物理体系、基底、对称扇区与训练协议的 `fingerprint` 字符串；精确延续随机轨迹需保持相同的进程数（world size）与设备类型（仅调用 `load_model_state` 导入模型权重不会恢复游走链与随机数流）。
 
-`history.data` 保存标量记录。JSON 用 `null` 表示非有限值。单进程可从 `nqs_torch.logging` 导入 `JSONLLogger`，用 `with JSONLLogger("run.jsonl", provenance={"seed": 7}) as log:` 缓冲写盘，调用 `log.flush()` 可立即刷新。数组与自定义序列化请使用 callback。
-
-## HDF5 恢复
-
-所有 rank 都要调用保存与恢复接口。fingerprint 应能识别物理模型、基底、输入与训练协议。精确续算应保持原有 rank 布局。单独载入模型权重不会恢复 walkers 和随机流。
-
-Checkpoint 保留数据类型、校验和原子发布。相邻的同类型 CUDA 张量可以合并到最多 8 MiB 的 pinned host buffer 中传输。恢复小模型时也可合并传输。大模型通过 CPU state dictionary 逐项恢复，避免在显存中复制整个模型。写盘前等待暂存完成。即使系统提供 cuFile，这条 HDF5 路径仍使用主机内存。
+Checkpoint 采用带校验信息的强类型 HDF5 数据集，待主机端暂存完成后以原子重命名方式发布。在 CUDA 上，相邻同类型小张量会合并至最多 8 MiB 的锁页主机缓冲区（pinned host buffer）批量传输，大模型则经由 CPU `state_dict` 逐项恢复，避免在显存中产生第二份完整模型副本。
