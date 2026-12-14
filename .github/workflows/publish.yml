@@ -1,0 +1,99 @@
+name: Publish nqs.torch v0.1.2
+
+on:
+  push:
+    branches: [release/v0.1.2]
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'Yxwxwx/nqs.torch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v0.1.2
+          persist-credentials: false
+      - name: Verify the source tag
+        run: test "$(git rev-parse HEAD)" = 1d9174ca0dba8837bcb057bf24ccd9d39b38b9b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: f6a63da84be33c8a6c6e78077be12759a79e810c
+          path: packages
+          persist-credentials: false
+      - name: Verify the tested release files
+        working-directory: packages
+        run: |
+          git ls-files | sort
+          sha256sum --strict -c SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          test -f nqs_torch-0.1.2-py3-none-any.whl
+          test -f nqs_torch-0.1.2.tar.gz
+          test -f nqs_torch_kernels_legacy-0.1.2-cp312-cp312-linux_x86_64.whl
+          test -f nqs_torch_kernels_modern-0.1.2-cp312-cp312-linux_x86_64.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: github-release
+          path: |
+            packages/*.whl
+            packages/*.tar.gz
+            packages/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-core
+          path: |
+            packages/nqs_torch-0.1.2-py3-none-any.whl
+            packages/nqs_torch-0.1.2.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-release
+          path: dist
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+          gh release create v0.1.2 dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --latest --title 'nqs.torch 0.1.2' --notes-file - <<'RELEASE_NOTES'
+          nqs.torch 0.1.2 brings spin-adapted ground- and excited-state workflows, new wavefunctions, and more detailed sampling diagnostics to PyTorch.
+
+          - Train a spin-adapted neural backflow wavefunction with MinSR and a PyTorch optimizer. Use Born or guided sampling in ExcitedVMC and evaluate the learned subspace with Ritz estimates.
+          - Build autoregressive and tensor-network wavefunctions with recurrent models, MPSRNN, and quimb. Ordinary PyTorch modules can use the same training interfaces.
+          - Inspect chain movement, effective sample size, and coverage. Set a GPU memory budget or let the runtime plan per-rank workspaces.
+          - Explore 13 standalone examples covering exact diagonalization, molecular integrals, VMC, custom models and samplers, and time evolution.
+
+          Install the core package with Python 3.12 using `pip install nqs-torch==0.1.2`.
+
+          The optional CUDA wheels attached below target Linux x86-64, CPython 3.12, and PyTorch 2.14.1+cu126. Choose `legacy` for SM70 or `modern` for SM80 and SM89. See the [native installation guide](https://github.com/Yxwxwx/nqs.torch/blob/v0.1.2/docs/native_development.md).
+
+          [PyPI](https://pypi.org/project/nqs-torch/0.1.2/) · [简体中文](https://github.com/Yxwxwx/nqs.torch/blob/v0.1.2/docs/zh/README.zh-CN.md) · [Custom wavefunction example](https://github.com/Yxwxwx/nqs.torch/blob/v0.1.2/examples/custom_vmc.py) · [Documentation](https://github.com/Yxwxwx/nqs.torch/blob/v0.1.2/docs/README.md) · [Full changelog](https://github.com/Yxwxwx/nqs.torch/compare/v0.1.1...v0.1.2)
+          RELEASE_NOTES
+
+  pypi:
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/nqs-torch/0.1.2/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-core
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
