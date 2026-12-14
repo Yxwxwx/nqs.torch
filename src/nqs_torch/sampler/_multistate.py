@@ -29,7 +29,17 @@ from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
 
 from ._autoregressive import AutoregressiveSampler
-from .rules import ConstrainedRule, _propose_row, _sweep_rules, _sweep_size
+from .rules import (
+    CompositeRule,
+    ConstrainedRule,
+    FermionHopRule,
+    UniformExcitationRule,
+    _check_move,
+    _has_fermion_layout,
+    _propose_row,
+    _sweep_rules,
+    _sweep_size,
+)
 
 
 def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
@@ -250,6 +260,7 @@ class _ChainState:
     accepted: int = 0
     attempts: int = 0
     guide_identity: str | None = None
+    needs_burn_in: bool = False
 
     @property
     def acceptance_rate(self) -> float | None:
@@ -263,6 +274,7 @@ class _ChainState:
             "accepted": int(self.accepted),
             "attempts": int(self.attempts),
             "guide_identity": self.guide_identity,
+            "needs_burn_in": self.needs_burn_in,
         }
 
     def set_state(self, payload: dict[str, Any]) -> None:
@@ -272,6 +284,7 @@ class _ChainState:
         self.accepted = int(payload["accepted"])
         self.attempts = int(payload["attempts"])
         self.guide_identity = payload.get("guide_identity")
+        self.needs_burn_in = bool(payload.get("needs_burn_in", False))
 
     def clone(self) -> Self:
         return replace(self, configurations=self.configurations.detach().clone())
@@ -909,6 +922,7 @@ class GuidedMixture:
                     legal = torch.isfinite(prop_lu)
                 else:
                     prop, corr = self.rule(space, cur_x, generator=generator)
+                    _check_move(cur_x, prop, corr)
                     legal = space.contains(prop)
                     cand = torch.where(legal[:, None], prop, cur_x)
                     prop_lu = eval_log_u(cand)
@@ -1049,6 +1063,21 @@ class GuidedMixture:
         }
 
 
+class _BornRule:
+    """Keep local single moves frequent even when doubles dominate the SD pool."""
+
+    def __init__(self):
+        self.local = CompositeRule((UniformExcitationRule(), FermionHopRule()))
+        self.sector = ConstrainedRule()
+
+    def __call__(self, space, x, *, generator):
+        rule = self.local if _has_fermion_layout(space) else self.sector
+        return rule(space, x, generator=generator)
+
+    def storage_tensors(self):
+        yield from self.local.storage_tensors()
+
+
 class NESMetropolis:
     """Tuple sampler for Natural Excited States on X = (x_1, ..., x_K) in D^K.
 
@@ -1103,7 +1132,9 @@ class NESMetropolis:
         if replica_order not in ("cyclic", "random"):
             raise ValueError("replica_order must be 'cyclic' or 'random'")
         self.replica_order = replica_order
-        self.rule = ConstrainedRule() if rule is None else rule
+        if rule is None:
+            rule = _BornRule() if mode == "born" else ConstrainedRule()
+        self.rule = rule
         self.guide_jump_prob = float(guide_jump_prob)
         if not 0.0 <= self.guide_jump_prob <= 1.0:
             raise ValueError("guide_jump_prob must lie in [0, 1]")
@@ -1128,6 +1159,20 @@ class NESMetropolis:
         if self.anchor_probe_size is not None and self.anchor_probe_size < 1:
             raise ValueError("anchor_probe_size must be positive when provided")
         self.diagnostics: dict[str, Any] = {}
+
+    @torch.no_grad()
+    def initial_state(self, configurations, *, device) -> TupleSamplerState:
+        """Copy a validated bank of complete tuples for cold MCMC initialization."""
+        if self.mode == "importance":
+            raise TypeError("independent importance sampling has no initial chains")
+        if len(configurations) not in (1, self.n_chains):
+            raise ValueError("expected one tuple or one tuple per local chain")
+        return TupleSamplerState(
+            configurations.to(device)
+            .expand(self.n_chains, -1, -1)
+            .clone(memory_format=torch.contiguous_format),
+            needs_burn_in=True,
+        )
 
     @torch.no_grad()
     def sample_tuples(
@@ -1382,7 +1427,7 @@ class NESMetropolis:
                 burn_loc = self.n_discard
             else:
                 x_loc = state.configurations.to(device=device, dtype=torch.int64).clone()
-                burn_loc = self.n_rethermalize
+                burn_loc = self.n_discard if state.needs_burn_in else self.n_rethermalize
             peak = _chunked_family_peak(x_loc.flatten(0, 1), "NESMetropolis peak probe")
             if self.mode == "born":
                 for attempt in range(65):
@@ -1556,6 +1601,7 @@ class NESMetropolis:
                                 cur_x if self.mode == "born" else None,
                                 generator=generator,
                             )
+                            _check_move(cur_row, prop_raw, corr)
                             legal = space.contains(prop_raw)
                             prop_row = torch.where(legal[:, None], prop_raw, cur_row)
                             prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
@@ -1792,10 +1838,15 @@ class NESMetropolis:
                 "rng_advanced": False,
             }
         k = int(getattr(family, "n_states", 1))
-        cold_init = state is None or state.configurations.shape != (
-            self.n_chains,
-            k,
-            len(space.dims),
+        cold_init = (
+            state is None
+            or state.needs_burn_in
+            or state.configurations.shape
+            != (
+                self.n_chains,
+                k,
+                len(space.dims),
+            )
         )
         _, new_state = self.sample_tuples(
             space,

@@ -82,6 +82,10 @@ def test_import_boundaries():
                 reason = "tensor-network extras load lazily at the integration boundary"
             elif name.startswith("torch.utils.cpp_extension") and layer != "_native":
                 reason = "native build entry points belong in _native"
+            elif layer == "lattice.py" and library == "nqs_torch":
+                reason = "lattice tools produce site pairs independently of physical models"
+            elif target == "lattice" and layer in {"hilbert", "hamiltonian", "sampler", "vqs"}:
+                reason = "core consumers accept ordinary site pairs without lattice assumptions"
             elif layer == "hilbert" and target in DOMAINS:
                 reason = "Hilbert spaces are independent of their algorithm consumers"
             elif layer == "models" and target in {"hamiltonian", "driver", "dynamics", "objective"}:

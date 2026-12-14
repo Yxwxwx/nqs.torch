@@ -38,6 +38,8 @@ from nqs_torch.sampler import MetropolisSampler, SamplerState
 from nqs_torch.vqs._full_sum_state import FullSumState
 from nqs_torch.vqs._mc_state import MCState
 
+from ._loop import reporter
+
 
 def _snapshot_sampler_state(sampler_state):
     """Clone persistent sampler state explicitly; reject opaque uncloneable user states."""
@@ -907,6 +909,7 @@ class TDVP:
         times: Iterable[float] | None = None,
         observe: dict[str, Any] | None = None,
         callback: Callable[[TDVPStep], None] | None = None,
+        log=None,
         log_every: int = 1,
     ) -> list[TDVPStep]:
         """Integrate to t_end (or for n_steps), recording accepted-state endpoints."""
@@ -915,6 +918,7 @@ class TDVP:
         log_every = index(log_every)
         if log_every < 1:
             raise ValueError("log_every must be positive")
+        publish = reporter(self.state, callback, log)
         history: list[TDVPStep] = []
 
         if n_steps is not None:
@@ -928,8 +932,8 @@ class TDVP:
                     diagnostics=want_obs,
                 )
                 history.append(rec)
-                if callback is not None and want_obs:
-                    callback(rec)
+                if want_obs:
+                    publish(rec)
             return history
 
         assert t_end is not None
@@ -967,8 +971,8 @@ class TDVP:
                 )
                 reached = abs(rec.time - next_stop) <= 1e-11
                 history.append(rec)
-                if callback is not None and reached:
-                    callback(rec)
+                if reached:
+                    publish(rec)
                 if reached:
                     stop_idx += 1
             else:
@@ -981,8 +985,8 @@ class TDVP:
                 )
                 reached = abs(rec.time - next_stop) <= 1e-11
                 history.append(rec)
-                if callback is not None and want_obs:
-                    callback(rec)
+                if want_obs:
+                    publish(rec)
                 if reached:
                     stop_idx += 1
         return history

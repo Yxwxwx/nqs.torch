@@ -26,10 +26,12 @@ class SectorShard:
             getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
         )
 
-    def minimum_budget(self, budget, device):
-        agreed = torch.tensor(budget, dtype=torch.int64, device=device)
+    def agree_resources(self, budget, prefer_binary, device):
+        """Use the smallest available budget and only shared device capabilities."""
+        agreed = torch.tensor([budget, int(prefer_binary)], dtype=torch.int64, device=device)
         dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=self.group)
-        return int(agreed.item())
+        limit, binary = agreed.tolist()
+        return int(limit), bool(binary)
 
     def _sum(self, tensor):
         # NCCL transports complex tensors as consecutive real and imaginary components.

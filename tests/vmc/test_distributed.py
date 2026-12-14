@@ -1108,3 +1108,78 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
     got_nnbf, _ = nnbf_solve
     assert got_nnbf.residual <= 1e-11
     torch.testing.assert_close(got_nnbf.direction, ref_nnbf.direction, atol=1e-10, rtol=1e-9)
+
+
+def test_sampler_global_coverage_and_tempered_shift(distributed_device):
+    from nqs_torch.stats import sampling_statistics
+
+    group = SampleParallel(dist.group.WORLD)
+    device = distributed_device
+    from types import SimpleNamespace
+
+    from nqs_torch.driver._loop import reporter
+
+    reports = []
+    publish = reporter(
+        SimpleNamespace(parallel=group, model=TinyModel(device, False)), None, reports.append
+    )
+    publish(12)
+    assert reports == ([12] if group.rank == 0 else [])
+    raw = torch.full((2, 4), 1 + 2j, dtype=torch.complex128, device=device)
+    view = raw[:, ::2].conj() if group.rank % 2 else raw[:, :2].conj()
+    assert group.sum_(view) is view
+    torch.testing.assert_close(view, torch.full_like(view, group.size * (1 - 2j)))
+    space = Space([[Q(), Q(), Q()]])
+    model = TinyModel(device, False)
+
+    def stay(space, x, *, generator):
+        return x, None
+
+    sampler = MetropolisSampler(space, rule=stay, n_chains=1, n_discard=0, sampling_power=1.0)
+    state = MCState(model, sampler, n_samples=8 * group.size, parallel=group)
+    state.sampler_state = SamplerState(torch.tensor([[group.rank % 2]], device=device))
+    sample = state.sample()
+    assert sampler.parallel.group is None
+    all_logs = model(torch.tensor([[0], [1]], device=device))
+    torch.testing.assert_close(sample.weights, (sample.log_psi - all_logs.max()).exp())
+    stats = sampling_statistics(sample, sample.log_psi, state=state.sampler_state, parallel=group)
+    assert stats.distinct_configurations == 2 and stats.static_chains == group.size
+    assert stats.status == "frozen" and stats.split_r_hat == float("inf")
+    state.n_samples = 1
+    sample = state.sample()
+    stats = sampling_statistics(
+        sample, sample.configurations[:, 0], state=state.sampler_state, parallel=group
+    )
+    assert stats.draws == stats.distinct_configurations == stats.chains == 1
+    assert stats.effective_samples is None
+
+
+def test_mcstate_shared_draw_with_empty_rank(distributed_device):
+    parallel = SampleParallel(dist.group.WORLD)
+    space = Space([[Q(), Q()]])
+    sampler = MetropolisSampler(space, rule=LocalRule(), n_chains=2, n_discard=1)
+    state = MCState(sampler, TinyModel(distributed_device, True), parallel=parallel, n_samples=1)
+    batch = state.sample_batch
+    assert len(batch.configurations) == state.n_samples_per_rank
+    assert state.samples.numel() == state.n_samples_per_rank
+    assert state.sampling_statistics().draws == 1
+    assert state.sample_batch is batch
+    if parallel.rank == 0:
+        batch.configurations.zero_()
+    assert state.sample_batch is not batch
+    state.n_samples = 16 * parallel.size
+    assert state.samples.shape == (2, 8, 1)
+    stats = state.sampling_statistics(lambda x: x[:, 0])
+    assert stats.draws == state.n_samples and stats.chains == 2 * parallel.size
+    state.initialize_chains([parallel.rank % 2])
+    initial = state.sampler_state
+    assert isinstance(initial, SamplerState)
+    assert initial.configurations.device == distributed_device
+    with pytest.raises((ValueError, RuntimeError)):
+        state.initialize_chains([2 if parallel.rank == 0 else 0])
+    assert state.sampler_state is initial
+    rng = state.sampler_rng.get_state()
+    with pytest.raises((ValueError, RuntimeError)):
+        state.initialize_chains([[0], [1]], weights=[0, parallel.rank])
+    assert torch.equal(state.sampler_rng.get_state(), rng) and state.sampler_state is initial
+    assert state.sampling_statistics().draws == state.n_samples

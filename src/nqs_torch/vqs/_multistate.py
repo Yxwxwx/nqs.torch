@@ -16,6 +16,7 @@ from nqs_torch.hamiltonian._local_rows import _row_capacity
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.memory import (
     MemoryPolicy,
+    _device_policy,
     _forward_row_bytes,
     _model_tensors,
     _optimizer_storage,
@@ -38,6 +39,8 @@ from nqs_torch.sampler._multistate import (
     TupleSamplerState,
 )
 
+from ._chains import initialize_chains
+
 
 class MultiState:
     """Variational multi-state container owning sampling policy, RNG streams, and memory plan.
@@ -57,7 +60,7 @@ class MultiState:
         seed: int = 0,
         parallel: SampleParallel = SampleParallel(),
         device=None,
-        memory: MemoryPolicy | None = None,
+        memory: MemoryPolicy | Literal["auto"] | None = "auto",
         action_method: ActionMethod = "exact",
         action_threshold: float = 0.0,
         action_draws: int = 100,
@@ -67,13 +70,14 @@ class MultiState:
         self.model: StateCollection | SharedBackboneStates = as_multistate(model)
         self.sampling = sampling
         self.parallel = parallel
-        self.memory = memory
+        resolved_device = model_device(self.model) if device is None else torch.device(device)
+        self.memory = _device_policy(memory, resolved_device)
         self.requested_chunk_size = chunk_size
         self.chunk_size = _resource_limit(
             chunk_size,
             1024,
             name="chunk_size",
-            memory=memory if memory is not None else MemoryPolicy(2 << 30),
+            memory=self.memory or MemoryPolicy(2 << 30),
         )
         self.n_samples = index(n_samples)
         if self.n_samples < 1:
@@ -85,7 +89,6 @@ class MultiState:
         self.action_draws = index(action_draws)
         self.execution = execution
 
-        resolved_device = model_device(self.model) if device is None else torch.device(device)
         self.device = resolved_device
         self.seed = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
@@ -129,6 +132,16 @@ class MultiState:
         return self.model.clone_frozen(
             index, source_metadata=meta, log_scale_offset=log_scale_offset
         )
+
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def initialize_chains(self, configurations, *, weights=None) -> None:
+        """Start NES chains from complete tuples [K,L] or [N,K,L].
+
+        Without weights provide one tuple or one per local chain. Optional
+        probabilities select entire tuples, never individual replica rows.
+        """
+        initialize_chains(self, self.sampling, configurations, weights, states=self.n_states)
 
     def reset(self, *, chains: bool = False) -> None:
         """Clear transient plans and optionally reset persistent MCMC chains."""
@@ -320,7 +333,9 @@ class MultiState:
             dim = self.space.index.dimension
             _, local_rows = self.parallel.partition(dim)
             physical_eval_rows_local = local_rows
-            sample_bytes = local_rows * (8 * n_sites + 32 * k) + 64 * k * k
+            # Keep the per-step workspace limit local to this state. Never
+            # ratchet down a shared ExactSum sampler's own enumeration cap.
+            sample_bytes = local_rows * (8 * n_sites + max(128, 32 * k)) + 64 * k * k
             design_rows_local = ri_factor * local_rows * (k if is_nes_obj else 1)
             design_unit_rows = local_rows
             design_cols_per_unit = k if is_nes_obj else 1
@@ -543,12 +558,6 @@ class MultiState:
             from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
 
             self._row_graph = RowAmplitudeGraph()
-        is_exact = getattr(self.sampling, "is_exact_sum", False)
-        if is_exact and hasattr(self.sampling, "memory_budget_bytes"):
-            limit = int(plan["effective_budget_bytes"])
-            cur_cap = getattr(self.sampling, "memory_budget_bytes", None)
-            if cur_cap is None or int(cur_cap) > limit:
-                self.sampling.memory_budget_bytes = limit
         self._memory_plan = plan
         return self._memory_plan
 

@@ -91,6 +91,46 @@ def _make_hubbard_3orb():
     return driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
 
 
+def test_born_tuple_initialization_preserves_grouping_and_cold_discard(tmp_path):
+    space = Space([[Q(groups=())] * 4])
+    family = StateCollection(
+        [_TableState(space, [1.0, 1.0, 1.0, 1.0]), _TableState(space, [1.0, 2.0, 1.0, 2.0])]
+    )
+    sampler = NESMetropolis(mode="born", n_chains=16, n_discard=3, n_rethermalize=1)
+    state = MultiState(space, model=family, sampling=sampler, seed=124)
+    bank = torch.tensor([[[0], [1]], [[2], [3]]])
+    state.initialize_chains(bank, weights=[0, 1])
+    initial = state.sampler_state
+    assert isinstance(initial, TupleSamplerState)
+    assert (initial.configurations == bank[1]).all() and initial.needs_burn_in
+    with pytest.raises(ValueError, match="tuples"):
+        state.initialize_chains(bank.flatten(0, 1))
+    assert state.sampler_state is initial
+    engine = ExcitedVMC(
+        _DenseOp(space, np.eye(4)),
+        state=state,
+        objective=NES(),
+        optimizer=torch.optim.SGD(family.parameters(), lr=0.01),
+    )
+    path = tmp_path / "cold.chk"
+    save_checkpoint(engine, path, fingerprint="cold")
+    state.reset(chains=True)
+    load_checkpoint(engine, path, fingerprint="cold")
+    restored = state.sampler_state
+    assert isinstance(restored, TupleSamplerState) and restored.needs_burn_in
+    assert torch.equal(initial.configurations, restored.configurations)
+    initial = restored
+    for discarded in (3, 1):
+        _, initial = sampler.sample_tuples(
+            space, family, n_tuples=16, generator=state.sampler_rng, state=initial
+        )
+        assert sampler.diagnostics["sweeps_discarded"] == discarded
+    h = _make_hubbard_3orb()
+    x = torch.tensor([[3, 0, 0]] * 128)
+    y, _ = sampler.rule(h.space, x, generator=state.sampler_rng)
+    assert h.space.contains(y).all() and (y != x).any()
+
+
 def test_born_random_replica_updates_walkers_independently():
     space = Space([[Q(groups=())] * 4])
     family = StateCollection(
@@ -200,6 +240,11 @@ def test_born_coalesces_action_without_changing_exact_update(tmp_path):
     compact, compact_direction = evaluate(True)
     assert compact.measure is batch
     assert compact.diagnostics["n_evaluated_tuples_local"] == 3
+    quiet = NES(coalesce_tuples=True).evaluate(H, state, need_tangent=True, diagnostics=False)
+    assert "nes_direct_eigenvalues_real" in compact.diagnostics
+    assert "nes_direct_eigenvalues_real" not in quiet.diagnostics
+    torch.testing.assert_close(quiet.force, compact.force, atol=0, rtol=0)
+    torch.testing.assert_close(quiet.loss, compact.loss, atol=0, rtol=0)
     torch.testing.assert_close(compact.loss, raw.loss, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(compact.force, raw.force, atol=1e-12, rtol=1e-12)
     torch.testing.assert_close(compact_direction, direction, atol=1e-11, rtol=1e-10)

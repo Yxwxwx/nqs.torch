@@ -691,7 +691,7 @@ class MinSR:
                     + global_rows * width
                 )
                 replicated_bytes = operand_bytes + 24 * global_rows**2
-                if not base._legacy_solver and parallel.group is not None:
+                if not base._replicated_cholesky and parallel.group is not None:
                     replicated_bytes = int(
                         parallel.max_(
                             torch.tensor(replicated_bytes, device=tangent.device, dtype=torch.int64)

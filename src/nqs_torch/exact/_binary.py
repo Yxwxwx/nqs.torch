@@ -1,37 +1,36 @@
-"""Packed CPU execution for finite binary sectors with two-site exchange transitions."""
+"""Packed binary sectors with diagonal, single-flip and pair-flip transitions."""
 
 from math import comb
 
 import numpy as np
-
-from nqs_torch.hamiltonian import _uses_compiled_rows
-from nqs_torch.hamiltonian._exchange import exchange_tables
 
 
 class BinaryExchange:
     """Map lexicographic occupation words to sector ranks and apply pair tables."""
 
     def __init__(self, n, population, diagonal, exchanges, constant, dtype):
-        self.n = n
-        self.capacity = 1 << n
-        words = np.arange(self.capacity, dtype=np.uint32)
-        # This table is the sector index only. Exchange connections are made per block.
-        self.codes = words[np.bitwise_count(words) == population]
-        self.rank = np.full(self.capacity, -1, dtype=np.int32)
-        self.rank[self.codes] = np.arange(len(self.codes), dtype=np.int32)
+        self.dimension = 1 << n
+        self.codes = self.rank = None
+        if population is not None:
+            words = np.arange(self.dimension, dtype=np.uint32)
+            self.codes = words[np.bitwise_count(words) == population]
+            self.rank = np.full(self.dimension, -1, dtype=np.int32)
+            self.dimension = len(self.codes)
+            self.rank[self.codes] = np.arange(self.dimension, dtype=np.int32)
         self.diagonal = diagonal
         self.exchanges = exchanges
         self.constant = constant
         self.dtype = dtype
 
+    def _words(self, start, stop):
+        if self.codes is None:
+            return np.arange(start, stop, dtype=np.uint32)
+        return self.codes[start:stop]
+
     def _diagonal(self, words):
         diagonal = np.full(len(words), self.constant, dtype=self.dtype)
-        for shifts, table in self.diagonal.items():
-            if len(shifts) == 1:
-                key = (words >> shifts[0]) & 1
-            else:
-                a, b = shifts
-                key = ((words >> a) & 1) * 2 + ((words >> b) & 1)
+        for (a, b), table in self.diagonal.items():
+            key = ((words >> a) & 1) * 2 + ((words >> b) & 1)
             diagonal += table[key]
         return diagonal
 
@@ -39,12 +38,13 @@ class BinaryExchange:
         key = ((words >> a) & 1) * 2 + ((words >> b) & 1)
         value = table[key]
         flip = np.where(value != 0, np.uint32((1 << a) | (1 << b)), np.uint32(0))
-        cols = self.rank[words ^ flip]
+        target = words ^ flip
+        cols = target if self.rank is None else self.rank[target]
         return cols, value
 
     def blocks(self, chunk_size, start, stop):
         for first in range(start, stop, chunk_size):
-            words = self.codes[first : min(stop, first + chunk_size)]
+            words = self._words(first, min(stop, first + chunk_size))
             diagonal = self._diagonal(words)
             columns = np.empty((len(words), len(self.exchanges)), dtype=np.int32)
             values = np.empty(columns.shape, dtype=self.dtype)
@@ -58,8 +58,8 @@ class BinaryExchange:
 
     def matmat(self, v, chunk_size):
         out = np.empty(v.shape, dtype=np.result_type(v.dtype, self.dtype))
-        for start in range(0, len(self.codes), chunk_size):
-            words = self.codes[start : start + chunk_size]
+        for start in range(0, self.dimension, chunk_size):
+            words = self._words(start, min(start + chunk_size, self.dimension))
             stop = start + len(words)
             block = self._diagonal(words)[:, None] * v[start:stop]
             for (a, b), table in self.exchanges.items():
@@ -70,33 +70,32 @@ class BinaryExchange:
 
 
 def lower_binary(h, dtype, remaining):
-    """Match homogeneous two-state charges fixing a population and exchange-only rows."""
+    """Use direct word indexing for full spaces or a rank table at fixed population."""
     space = h.space
     n = len(space.dims)
-    if (
-        not _uses_compiled_rows(h)
-        or h._definition is None
-        or not 2 <= n <= 24
-        or space.dims != (2,) * n
-        or not space.axes
-    ):
+    if h.constant is None or not 1 <= n <= 30 or space.dims != (2,) * n:
         return None
-    if remaining < 12 * (1 << n) or any(site != space.local[0] for site in space.local[1:]):
-        return None
-    if not hasattr(np, "bitwise_count"):
-        return None
-    zero, one = space.local[0]
     population = None
-    for j, operation in enumerate(space.operations):
-        difference = one[j] - zero[j]
-        if operation == 0 and difference:
-            population, rest = divmod(space.target[j] - n * zero[j], difference)
-            if rest or not 0 <= population <= n:
-                return None
-            break
-    if population is None or h.index.dimension != comb(n, population):
-        return None
-    tables = exchange_tables(h, dtype, reverse=True)
+    if space.axes:
+        if (
+            n > 24
+            or remaining < 12 * (1 << n)
+            or not hasattr(np, "bitwise_count")
+            or any(site != space.local[0] for site in space.local[1:])
+        ):
+            return None
+        zero, one = space.local[0]
+        for j, operation in enumerate(space.operations):
+            difference = one[j] - zero[j]
+            if operation == 0 and difference:
+                population, rest = divmod(space.target[j] - n * zero[j], difference)
+                if rest or not 0 <= population <= n:
+                    return None
+                break
+        if population is None or h.index.dimension != comb(n, population):
+            return None
+    tables = h.binary_tables(dtype, allow_flips=population is None)
     if tables is None:
         return None
-    return BinaryExchange(n, population, *tables, h._plan.constant, dtype)
+    diagonal, exchanges = tables
+    return BinaryExchange(n, population, diagonal, exchanges, h.constant, dtype)

@@ -1,5 +1,7 @@
 """Event-based proposals for exact matrix rows and direct connection providers."""
 
+from math import log
+
 import torch
 
 from ..hamiltonian._proposal import (
@@ -29,15 +31,16 @@ def row_events(connections, threshold, n_draws, generator):
         offsets.diff(),
         output_size=len(values),
     )
-    magnitude = log_magnitude(values)
     strong = values.abs() >= threshold
     weak = ~strong & (values != 0)
-    deterministic = ConnectionEvents(bra[strong], states[strong], values[strong])
+    fixed = strong.nonzero().flatten()
+    deterministic = ConnectionEvents(bra[fixed], states[fixed], values[fixed])
     weak_ids = weak.nonzero().flatten()
     if not len(weak_ids):
         return diagonal, deterministic, None
     if not n_draws:
         raise ValueError("n_draws must be positive when the proposal has a weak tail")
+    magnitude = log_magnitude(values[weak_ids])
     weak_rows = bra[weak_ids]
     active, counts = torch.unique_consecutive(weak_rows, return_counts=True)
     starts = counts.cumsum(0) - counts
@@ -52,7 +55,7 @@ def row_events(connections, threshold, n_draws, generator):
         rank = torch.arange(width, device=bra.device)
         valid = rank < length[:, None]
         ids = (starts[group, None] + rank).clamp_max_(len(weak_ids) - 1)
-        logs = magnitude[weak_ids[ids]].masked_fill(~valid, -torch.inf)
+        logs = magnitude[ids].masked_fill(~valid, -torch.inf)
         mass = (logs - logs.amax(dim=1, keepdim=True)).exp()
         cdf = quantile_levels(mass, valid)
         u = torch.randint(RNG_STEPS, (len(group), n_draws), device=bra.device, generator=generator)
@@ -65,3 +68,29 @@ def row_events(connections, threshold, n_draws, generator):
         torch.cat(out_rows), states[selected], values[selected], torch.cat(log_probabilities)
     )
     return diagonal, deterministic, sampled
+
+
+def direct_events(plan, batch, n_draws, generator):
+    """Allow one occupation pass without coupling the estimator to a proposal family."""
+    sample = getattr(plan, "sample_events", None)
+    if sample is not None:
+        return sample(batch, n_draws=n_draws, generator=generator)
+    diagonal, strong = plan.deterministic(batch)
+    return diagonal, strong, plan.draw(batch, n_draws=n_draws, generator=generator)
+
+
+def event_terms(strong, weak, draws):
+    """Apply inverse-probability weights once, including compressed draws."""
+    if weak is None or not len(weak.values):
+        return strong.rows, strong.states, strong.values, None
+    if weak.log_probability is None or draws <= 0:
+        raise ValueError("sampled events require log_probability and positive n_draws")
+    multiplier = -weak.log_probability.to(torch.float64) - log(draws)
+    if weak.count is not None:
+        multiplier += weak.count.to(torch.float64).log()
+    return (
+        torch.cat((strong.rows, weak.rows)),
+        torch.cat((strong.states, weak.states)),
+        torch.cat((strong.values, weak.values)),
+        torch.cat((multiplier.new_zeros(len(strong.values)), multiplier)),
+    )

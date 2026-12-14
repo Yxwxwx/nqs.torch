@@ -385,6 +385,10 @@ def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
         Space([spin_site] * 11, sector={0: 10, 1: 2}),
         Space([spin_site] * 5, sector={0: 4, 1: 4}),
         Space([spinor_site] * 51, sector={0: 23}),
+        Space([spinor_site] * 1, sector={0: 0}),
+        Space([spin_site] * 3, sector={0: 6, 1: 0}),
+        Space([spin_site] * 7, sector={0: 5}),
+        Space([spinor_site] * 128, sector={0: 29}),
     )
     for space in spaces:
         sample = space.random_states(61, generator=torch.Generator().manual_seed(822)).cuda()
@@ -401,7 +405,12 @@ def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
             assert correction is None and space.contains(swapped).all()
             assert torch.equal((swapped != x).sum(1), eligible.long() * 2)
             assert torch.equal((x & 1) + (x >> 1), (swapped & 1) + (swapped >> 1))
-        for rule in (FermionHopRule(), DoubleExcitationRule()):
+        for rule in (
+            FermionHopRule(),
+            DoubleExcitationRule(),
+            UniformExcitationRule(),
+            UniformExcitationRule(include_doubles=False),
+        ):
             a = torch.Generator(device=x.device).manual_seed(923)
             b = a.clone_state()
             observed, ratio = rule(space, x, generator=a)
@@ -485,6 +494,10 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
 
     vmc = make()
     vmc.run(n_steps=3)
+    # A public draw advances the persistent chains. Only the diagnostics
+    # cache is ephemeral, both training streams must restart at the next draw.
+    observed_batch = vmc.state.sample_batch
+    assert vmc.state.estimate(H).samples is observed_batch
     save_checkpoint(vmc, tmp_path, fingerprint="two-level-model")
     with h5py.File(tmp_path / "checkpoint.chk", "r") as saved:
         assert saved.attrs["complete"] and saved.attrs["iteration"] == 3
@@ -496,6 +509,7 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
     rng = torch.get_rng_state()
     expected = vmc.step()
     resumed = make()
+    _ = resumed.state.samples
     load_checkpoint(resumed, tmp_path, fingerprint="two-level-model")
     assert torch.equal(torch.get_rng_state(), rng)
     observed = resumed.step()
@@ -668,3 +682,37 @@ def test_ordered_metropolis_sweep(device):
     assert torch.equal(rng.get_state(), ref_rng.get_state())
     assert end.sweeps == 3 and end.attempts == 6 * n and end.accepted == accepted
     assert torch.equal(batch.log_psi, model(batch.configurations))
+
+
+def test_reference_proposal_has_exact_single_excitation_support():
+    groups = ("U1Fermi", "U1", "AbelianPG")
+    spin = [
+        [
+            Q(0, 0, 0, groups=groups),
+            Q(1, 1, g, groups=groups),
+            Q(1, -1, g, groups=groups),
+            Q(2, 0, 0, groups=groups),
+        ]
+        for g in (0, 1, 1)
+    ]
+    spinor = [[Q(i, groups=("U1Fermi",)) for i in (0, 1)]] * 4
+    for space in (
+        Space(spin, sector={0: 2, 1: 0, 2: 0}),
+        Space(spin, sector={0: 3}),
+        Space(spinor, sector={0: 2}),
+        Space(spinor, sector={0: 4}),
+    ):
+        states = space.index.unrank(torch.arange(space.index.dimension))
+        bits = torch.arange(space.fermion_layout[0])
+        occupancy = (states[..., None] >> bits) & 1
+
+        def model(x):
+            return x.double().sum(1) * (0.13 - 0.3j)
+
+        for ref, pattern in zip(states, occupancy, strict=True):
+            table = states[(occupancy != pattern).sum((1, 2)) <= 2]
+            expected = IndependentRule.from_model(space, table, model)
+            actual = IndependentRule.from_reference(space, ref, model, chunk_size=2)
+            assert actual.fingerprint() == expected.fingerprint()
+            with pytest.raises(MemoryError, match="rows"):
+                IndependentRule.from_reference(space, ref, model, max_rows=0)

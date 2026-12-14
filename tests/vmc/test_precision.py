@@ -734,7 +734,19 @@ def test_certified_projection_matches_reference_values(monkeypatch):
         space = Space([(Q(0, groups=groups), Q(1, groups=groups))] * modes, sector={0: order})
         x = space.random_states(1025, generator=torch.Generator().manual_seed(93)).to(device)
         model = NNBF(space, hidden_sizes=(width,), n_determinants=determinants, device=device)
-        expected = evaluate(model, x)
+        expected = evaluate(model, x, precision="reference")
+        default = evaluate(model, x)
+        torch.testing.assert_close(default, expected, atol=1e-9, rtol=0)
+        state = MCState(model, None, n_samples=len(x))
+        assert state.memory is not None
+        assert state.precision_report()["value_gemm"] == (
+            "int8_certified_projection" if width == 128 else None
+        )
+        with precision_scope(model) as report:
+            if width == 128:
+                assert model._memory_forward_chunk(x.device, 8192) == 2048
+                assert model._memory_forward_chunk(x.device, 512) == 512
+        assert len(calls) == (1 if width == 128 else 2)
         with precision_scope(model, policy) as report:
             assert report["effective"]["backflow"] == ["certified_projection", "reference"]
         actual = evaluate(model, x.flip(0), precision=policy).flip(0)
@@ -754,7 +766,7 @@ def test_certified_projection_matches_reference_values(monkeypatch):
         observed = model(invalid)
     assert not torch.isfinite(observed[0])
     torch.testing.assert_close(observed[1:], expected[1:], atol=1e-9, rtol=0)
-    assert calls == [1025, 1025, 1025]
+    assert calls == [1025] * 4
 
     delta = torch.tensor([2.0**-32, 0, -(2.0**-32)], dtype=torch.float64, device=device)
     signs = torch.tensor([[1.0, -1.0]], dtype=delta.dtype, device=device).expand(len(delta), -1)

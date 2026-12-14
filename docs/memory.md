@@ -2,7 +2,7 @@
 
 [简体中文](zh/memory.md) · [Documentation](README.md)
 
-Attach a per-rank `MemoryPolicy` to `MCState` to bound workspace memory across sampled VMC stages. For standalone local-energy evaluation, pass the same policy directly to `local_energy`.
+On NVIDIA GPUs, `MCState`, `MultiState` and standalone `local_energy` default to `memory="auto"`. Each rank accounts for free device memory, the allocator's process limit and reusable idle segments, leaving about 10% of available capacity in reserve. Extra workspace can fund larger neighbor batches, reuse or CUDA Graphs. Small jobs allocate only what they need. Pass `memory=None` to disable planning. CPU execution keeps planning off by default.
 
 ```python
 from nqs_torch.estimator import LocalEnergyEstimator

@@ -56,6 +56,7 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,))
 | 可选操作 | 复用的计算内容 |
 | --- | --- |
 | `real_log_derivatives()` | 只有当所有非节点组态的相位对全部可训练参数的导数都为零时，才可返回 `True`。MinSR 可据此省去虚部。 |
+| `prepare_metropolis(x)` | 为[持续链](sampler.md)准备候选组态求值函数。 |
 | `prepare_recurrent()` | 可选的 decoder 接口，为 IID 和 tree 抽样提供[单步解码与每行内存上限](autoregressive.md)。 |
 | `prepare_neighbors(x, *, n_neighbors)` | 紧凑 exact 矩阵行的中心对数振幅与邻居批量求值函数 `evaluate(parent, y)`。 |
 | `inference_chunk_size(*, device, chunk_size)` | 为 direct local energy 推理提供模型专属的批大小上限。 |

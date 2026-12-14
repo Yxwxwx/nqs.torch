@@ -23,18 +23,24 @@ print(result.eigenvalues, result.residuals, result.selection_reason)
 
 | `representation` | 行为与适用场景 |
 | --- | --- |
-| `auto` | 默认选项。结合 `memory_budget_bytes` 估算 CSR 存储与 Krylov 工作区，内存足够时选 `csr`，否则切换为 `matrix_free`。 |
-| `csr` | 一次性组装稀疏矩阵行并在多次 Krylov 迭代中复用；在内存放得下时通常最快。 |
+| `auto` | 默认选项。满足条件时优先在 GPU 上使用二态直接寻址。其余情况结合 `memory_budget_bytes` 估算 CSR 存储与 Krylov 工作区，内存足够时选 `csr`，否则切换为 `matrix_free`。 |
+| `csr` | 一次性组装稀疏矩阵行并在多次 Krylov 迭代中复用；适合重复生成矩阵行开销较大的情形。 |
 | `matrix_free` | 每次矩阵–向量乘都直接由行计划或算符实时施加，大幅降低矩阵存储占用。 |
 | `dense` | 构造稠密矩阵并调用 `torch.linalg.eigh`，适合极小扇区或需要全谱的场景（默认上限 `dense_max_dimension=256`）。 |
 
 传入 `memory_budget_bytes="auto"` 可根据当前可用 CUDA 显存规划。默认上限为 1 GiB，也可以指定数值，同时约束 CPU 上的 CSR 组装和 GPU 显存。
 
-如需直接接入自定义 CPU 流程，可用 `H.to_scipy_csr()` 分块组装 SciPy CSR 矩阵，或用 `H.as_linear_operator()` 获取 CPU `LinearOperator`。两者底层均调用 `H.connections`，因此自定义行提供者必须返回已合并的精确矩阵元。完整目标量子数与部分对称扇区共用同一接口。
+如需直接接入自定义 CPU 流程，可用 `H.to_scipy_csr()` 分块组装 SciPy CSR 矩阵，或用 `H.as_linear_operator()` 获取 CPU `LinearOperator`。两者均要求自定义行提供者返回已合并的精确 bra 行矩阵元。完整目标量子数与部分对称扇区共用同一接口。
+
+### 外部算符
+
+用户对象提供 `H.space`（`Space`）、`H.dtype`（`torch.float64` 或 `torch.complex128`）和 `connections(x)` 即可调用 `nqs_torch.exact.diagonalize(H, k=2)`，无需继承基类或实现扇区编号。ED 与 local energy 共用可选的[行生成器](../../examples/custom_hamiltonian_rows.py)。CSR 在 CPU 上组装，matrix-free 在求解设备上生成行。用 `PreparedRows.capacity` 或普通对象的 `row_capacity` 声明**每行非对角邻居数上限**，避免按稠密矩阵估算内存。传入 `execution="torch"` 可绕过注册的加速器。
 
 ### 求解器与硬件后端
 
 单进程 CPU 稀疏求解采用 SciPy ARPACK（`eigsh`），并内置正交降维（deflation）检验，避免在简并子空间漏根。GPU 与分布式求解采用 restarted block Rayleigh–Ritz，稠密对角化仅限于小维度的投影子空间。在受支持的 NVIDIA GPU 上，二态交换模型会自动启用压缩 matrix-free 核函数，大尺度 CSR 计算则会开启调优后的 SpMV。若需可移植基准对照，可在相同表示与精度下传入 `execution="torch"`。
+
+在完整二态直积空间里，字典序行号就是以第 0 个格点为最高位的位串。对角项和固定的单点、双点翻转可以直接定位向量元素，省去全空间查表。编译器根据局域矩阵判断是否适用，与算符名称及晶格形状无关。固定粒子数的交换扇区仍使用独立的编号表。每张 GPU 预分配本地 Krylov 工作区，迭代和重启时只写入新增列或保留列。
 
 ## 多 GPU 求解单个扇区
 

@@ -2,7 +2,7 @@
 
 [简体中文](zh/precision.md) · [Documentation](README.md)
 
-By default, `MCState` evaluates wavefunctions in the model's native arithmetic (`precision="reference"`—so a model with `float32` master parameters also runs in `float32` under reference mode). Passing `precision="mixed"` opts into reduced-precision evaluation for eligible neural layers while keeping master parameters, sensitive wavefunction algebra, and VMC reductions in full precision.
+`MCState`, `evaluate` and `precision_scope` preserve the model dtype by default. Eligible FP64 NNBF projections can automatically use INT8 Tensor Core products with FP64 reconstruction. Set `precision="reference"` to force native arithmetic. Reduced-precision layers require an explicit `precision="mixed"` or a custom policy. Construct the model with `torch.float64` for FP64 training.
 
 ```python
 from nqs_torch.vqs import MCState
@@ -46,7 +46,7 @@ state = MCState(model, sampler, chunk_size=1024, precision=PrecisionPolicy.certi
 print(state.precision_report())
 ```
 
-Static qualification targets real `float64` unrestricted `NNBF` models on SM89 with PyTorch 2.14 and CUDA 12.6, requiring:
+Automatic selection requires a backflow input width of 128 or 256 to avoid padding the inner dimension. Explicit selection accepts the full range below. The kernel requires a real FP64 unrestricted NNBF on SM89 with PyTorch 2.12 or 2.14, CUDA 12.6 and Triton.
 
 - Slater matrix order $N \in [48, 64]$, 1 or 2 determinants, backflow input width in $[128, 256]$, and $1.5 N \le \text{modes} \le 128$;
 - Eager, no-gradient value chunks of 1024–2048 configurations (if you construct an estimator explicitly, match its `chunk_size` to `1024`).

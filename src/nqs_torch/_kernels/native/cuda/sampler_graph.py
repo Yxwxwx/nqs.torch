@@ -9,6 +9,7 @@ import torch
 from nqs_torch._dispatch import (
     graph_kernels,
     modern_fp64_lu_shape,
+    supports_graph_replay,
     use_fp64_sampler_graph,
     use_modern_inference_graph,
     use_trajectory_graph,
@@ -111,7 +112,7 @@ def _capture(draw, device, generator, operands=nullcontext, *, register_generato
             draw()
         current.wait_stream(side)
         # PyTorch 2.14 tracks used generators during capture and registration is a no-op.
-        if register_generator and torch.__version__ < "2.14":
+        if register_generator and not supports_graph_replay():
             graph.register_generator_state(generator)
         with (
             torch.cuda.device(device),
@@ -222,7 +223,7 @@ def _rule_key(rule, space):
         if all(child is not None for child in children):
             return id(rule), rule.probabilities, children
     if type(rule) is FermionHopRule:
-        return id(rule), rule.pairs
+        return id(rule), rule.pairs, rule.active
     if type(rule) in (DoubleExcitationRule, ExchangeRule) or (
         type(rule) is ConstrainedRule and not space.axes
     ):

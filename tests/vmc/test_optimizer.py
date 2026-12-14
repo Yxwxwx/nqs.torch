@@ -383,6 +383,7 @@ def test_vmc_limit_credits_only_idle_public_segments(monkeypatch):
         dict(idle, segment_pool_id=(0, 1)),
     ]
     monkeypatch.setattr(memory, "available_memory", lambda *_: 400)
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 1.0)
     monkeypatch.setattr(memory, "is_nvidia", lambda _: True)
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
     monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda *, include_traces: segments)
@@ -392,6 +393,14 @@ def test_vmc_limit_credits_only_idle_public_segments(monkeypatch):
     assert memory.MemoryPolicy(800)._limit(device, 100, reuse_segments=True) == 800
     monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "cudaMallocAsync")
     assert auto._limit(device, 100, reuse_segments=True) == 460
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda _: 0.5)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _: SimpleNamespace(total_memory=1000)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 300)
+    assert auto._limit(device, 100) == 280
 
 
 def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():

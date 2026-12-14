@@ -2,7 +2,7 @@
 
 [English](../precision.md) · [技术文档](README.md)
 
-`MCState` 默认沿用模型的原生数值精度（即 `precision="reference"`；若模型使用 `float32` master parameters，reference 模式同样执行 `float32`）。传入 `precision="mixed"` 可为符合条件的神经网络层启用低精度计算，同时将 master parameters、敏感波函数代数运算与 VMC 统计归约保持在高精度。
+`MCState`、`evaluate` 和 `precision_scope` 默认保持模型精度。符合下文条件的 FP64 NNBF 可自动使用 INT8 Tensor Core 分片乘法与 FP64 重建。传入 `precision="reference"` 可强制使用原生算术。只有显式传入 `precision="mixed"` 或自定义策略才会降低神经网络层的计算精度。使用 FP64 时请以 `torch.float64` 创建模型。
 
 ```python
 from nqs_torch.vqs import MCState
@@ -46,7 +46,7 @@ state = MCState(model, sampler, chunk_size=1024, precision=PrecisionPolicy.certi
 print(state.precision_report())
 ```
 
-该策略静态适用于 SM89（PyTorch 2.14 + CUDA 12.6）上的实数 `float64` 非自旋限制 `NNBF`，需同时满足：
+自动选择要求 backflow 输入宽度为 128 或 256，以免填充到下一档宽度造成额外开销。显式策略允许下面的完整宽度范围。支持 SM89、PyTorch 2.12 或 2.14、CUDA 12.6 和 Triton 上的实数 FP64 非自旋限制 NNBF，具体条件如下。
 
 - Slater 矩阵阶数 $N \in [48, 64]$、行列式数为 1 或 2、backflow 输入维度在 $[128, 256]$ 之间，且 $1.5N \le \text{modes} \le 128$；
 - 单次 value chunk 包含 1024–2048 个组态，且在关闭梯度的 eager 模式下执行（若显式构造 estimator，请将其 `chunk_size` 设为 `1024`）。

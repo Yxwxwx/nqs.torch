@@ -16,6 +16,47 @@ from ._proposal import (
 from ._qc import _double_sign, _double_templates, _single_templates
 
 _WEAK_DOUBLE_SCREEN = 16
+_MAX_PAIR_SLOTS = 1 << 16
+
+
+def _prefix_layout(bounds, pairs, accelerate):
+    """Bound ragged strong lists and reinvest saved padding in Pauli screening."""
+    start, cut, end = bounds.T
+    lengths = cut - start
+    longest = int(lengths.max(initial=0))
+    # Distinct occupied pairs select distinct lists. Even the P longest lists
+    # fit in this bound regardless of orbital order, occupation or spin sector.
+    upper = int(np.sort(lengths)[-pairs:].sum()) if pairs else 0
+    padded = longest * pairs
+    # Release whole scan tiles. Avoid a prefix kernel and preserve the old
+    # random partition if the saving is less than eight targets per pair.
+    slots = padded - ((padded - upper) // 1024) * 1024
+    weak = int((end - cut).max(initial=0))
+    screen = min(_WEAK_DOUBLE_SCREEN, weak)
+    original = padded + pairs * (screen + 1)
+    if original <= _MAX_PAIR_SLOTS and padded - slots < 8 * pairs:
+        slots = padded
+    if accelerate and pairs and screen < weak:
+        spare = min(original, _MAX_PAIR_SLOTS) - slots - pairs * (screen + 1)
+        extra = max(0, spare // (8 * pairs)) * 8
+        screen = min(weak, 64, screen + extra)
+    return longest, upper, slots, screen, weak - screen, original
+
+
+def _tail_distribution(values, bounds, screen, threshold):
+    """Use the same cutoff for the stored mass and the conditional inverse CDF."""
+    mass = np.zeros(len(bounds), dtype=np.float64)
+    cdf = np.zeros(len(values), dtype=np.int64)
+    for source, (_, cut, end) in enumerate(bounds):
+        begin = cut + screen
+        if begin >= end:
+            continue
+        tail = np.abs(values[begin:end]).astype(np.longdouble)
+        # Accumulate from the smallest coefficient. Reserve a tick even for
+        # rare transitions whose normalized weight would round to zero.
+        cdf[begin:end] = static_cdf(np.log(tail[::-1]))
+        mass[source] = max(tail.sum() / np.longdouble(threshold), np.nextafter(0.0, 1.0))
+    return mass, cdf
 
 
 class MolecularProposal:
@@ -35,10 +76,8 @@ class MolecularProposal:
             torch.as_tensor(a, device=device, dtype=plan.dtype) for a in (field, h)
         )
         n = len(h1)
-        i, j = np.tril_indices(n, k=-1)
-        bounds = np.zeros((len(i), 3), dtype=np.int64)
-        log_mass = np.full(len(i), -np.inf, dtype=np.longdouble)
-        value, target, cdf = [], [], []
+        bounds = np.zeros((n * (n - 1) // 2, 3), dtype=np.int64)
+        value, target = [], []
         offset = 0
         for i, j, a, b, h in _double_templates(pair_ids, antisym):
             source = j * (j - 1) // 2 + i
@@ -47,47 +86,27 @@ class MolecularProposal:
             k = int(np.count_nonzero(np.abs(h) >= threshold))
             bounds[source] = offset, offset + k, offset + len(h)
             offset += len(h)
-            screen_end = min(k + _WEAK_DOUBLE_SCREEN, len(h))
-            tail = h[screen_end:]
-            if len(tail):
-                log_weights = np.log(np.abs(tail).astype(np.longdouble))
-                log_mass[source] = np.log(np.abs(tail).sum(dtype=np.longdouble))
-                # Accumulate weak probabilities from the smallest nonzero coefficient.
-                weak = static_cdf(log_weights[::-1])
-            else:
-                weak = np.empty(0, np.int64)
-            cdf.append(np.concatenate((np.zeros(screen_end, np.int64), weak)))
             target.append(np.stack((a[order], b[order]), axis=1).astype(np.int32))
             value.append(h)
-        mass = np.zeros(len(log_mass), dtype=np.float64)
-        active = np.isfinite(log_mass)
-        if active.any():
-            # Use threshold units for both singles and static source buckets.
-            mass[active] = np.maximum(
-                np.exp(log_mass[active] - np.log(np.longdouble(threshold))),
-                np.nextafter(0.0, 1.0),
-            )
+        pairs = np.stack(np.tril_indices(self.ne, k=-1)[::-1], axis=1)
+        self.occupied_pairs = torch.as_tensor(pairs, device=device)
+        fixed = plan.fixed_sz if self.bits == 2 else (self.ne, 0)
+        accelerate = triton and fixed is not None and n <= 128
+        self.max_head, max_heads, self.head_slots, self.screen, self.max_tail, original = (
+            _prefix_layout(bounds, len(pairs), accelerate)
+        )
+        values = np.concatenate(value) if value else np.empty(0)
+        mass, cdf = _tail_distribution(values, bounds, self.screen, threshold)
         self.source_mass = torch.as_tensor(mass, device=device)
         self.bounds = torch.as_tensor(bounds, device=device)
         self.targets = torch.as_tensor(
             np.concatenate(target) if target else np.empty((0, 2), np.int32), device=device
         )
-        self.values = torch.as_tensor(
-            np.concatenate(value) if value else np.empty(0), device=device, dtype=plan.dtype
-        )
-        self.cdf = torch.as_tensor(
-            np.concatenate(cdf) if cdf else np.empty(0, np.int64), device=device
-        )
-        weak_width = int((bounds[:, 2] - bounds[:, 1]).max(initial=0))
-        self.screen = min(_WEAK_DOUBLE_SCREEN, weak_width)
-        self.max_tail = weak_width - self.screen
-        pairs = np.stack(np.tril_indices(self.ne, k=-1)[::-1], axis=1)
-        self.occupied_pairs = torch.as_tensor(pairs, device=device)
-        self.max_head = int((bounds[:, 1] - bounds[:, 0]).max(initial=0))
-        width = (self.max_head + self.screen + 1) * len(pairs)
+        self.values = torch.as_tensor(values, device=device, dtype=plan.dtype)
+        self.cdf = torch.as_tensor(cdf, device=device)
+        width = self.head_slots + (self.screen + 1) * len(pairs)
         self.packed_slots = 0
-        fixed = plan.fixed_sz if self.bits == 2 else (self.ne, 0)
-        if triton and fixed is not None and n <= 128 and width <= 1 << 16:
+        if accelerate and fixed is not None and width <= _MAX_PAIR_SLOTS:
             from ._qc_occupations import single_tables
 
             self.n = n // self.bits
@@ -99,20 +118,44 @@ class MolecularProposal:
                 )
             )
             self.packed_slots = len(self._packed_tables[0]) + width
-        # Upper bound on strong slots visited in one row, before rejecting occupied targets.
-        max_heads = np.sort(bounds[:, 1] - bounds[:, 0])[-len(pairs) :].sum() if len(pairs) else 0
+            # Keep established CUDA RNG partitions when replacing a padded plan.
+            self.draw_slots = (
+                len(self._packed_tables[0]) + original
+                if original <= _MAX_PAIR_SLOTS
+                else self.packed_slots
+            )
+            self.extra_row_bytes = (
+                4 * self.head_slots if self.head_slots < self.max_head * len(pairs) else 0
+            )
         single_slots = len(self._packed_tables[0]) if self.packed_slots else len(self.singles)
         self.strong_slots = single_slots + int(max_heads)
         self.row_chunk = max(
             1, (1 << 18) // max(1, len(self.singles) + int(max_heads) + self.screen * len(pairs))
         )
 
+    def sample_packed(self, x, *, n_draws, generator, max_events):
+        """Resolve screened sources and their conditional draws inside the proposal."""
+        from .._kernels.triton.local_energy.sample import sample_rows
+
+        centers, diagonal, orbital, dense = self.sample_data(x)
+        offsets, selected, values, multiplier, capacity = sample_rows(
+            dense,
+            self.threshold,
+            n_draws,
+            generator,
+            RNG_STEPS,
+            source_count=len(self.occupied_pairs),
+            max_events=max_events,
+        )
+        keys = self.sample_states(centers, orbital, selected, values, multiplier, generator)
+        return centers, diagonal, offsets, keys, values, multiplier, capacity
+
     def sample_data(self, x):
         from .._kernels.triton.hamiltonian.packed import pack_cuda
         from .._kernels.triton.hamiltonian.qc_proposal import direct_candidates
 
         codes = pack_cuda(x, self.bits)
-        diagonal, orb, values = direct_candidates(
+        diagonal, orbital, values = direct_candidates(
             codes,
             self._packed_tables,
             self.occupied_pairs,
@@ -125,9 +168,10 @@ class MolecularProposal:
             self.nb,
             self.bits,
             self.max_head,
+            self.head_slots,
             self.screen,
         )
-        return codes, diagonal, orb, values
+        return codes, diagonal, orbital, values
 
     def sample_states(self, codes, orb, selected, values, reweight, generator):
         from .._kernels.triton.hamiltonian.qc_proposal import direct_targets
@@ -150,6 +194,7 @@ class MolecularProposal:
             self.na,
             self.bits,
             self.max_head,
+            self.head_slots,
             self.screen,
             self.max_tail,
         )
@@ -196,19 +241,31 @@ class MolecularProposal:
         sign = 1 - 2 * ((prefix[row, i] + prefix[row, a] - (i < a).to(x.dtype)) & 1)
         return ConnectionEvents(row, self._states(x, row, i, a), values[row, slot] * sign, log_p)
 
-    def deterministic(self, x):
-        """Exact diagonal and the legal singles and doubles at or above threshold."""
+    def _batch(self, x):
         occupied = self._occupied(x)
         prefix = occupied.cumsum(1) - occupied
         number = occupied.to(torch.float64)
+        values = self._single_values(occupied, number)
+        return occupied, prefix, number, values, values.abs(), self._sources(occupied)
+
+    def sample_events(self, x, *, n_draws, generator):
+        """Share the occupation and single-excitation pass within this batch only."""
+        batch = self._batch(x)
+        diagonal, strong = self._deterministic(x, batch)
+        weak = self._draw(x, batch, n_draws, generator) if self.threshold and len(x) else None
+        return diagonal, strong, weak
+
+    def deterministic(self, x):
+        """Exact diagonal and the legal singles and doubles at or above threshold."""
+        return self._deterministic(x, self._batch(x))
+
+    def _deterministic(self, x, batch):
+        occupied, prefix, number, value, magnitude, (i, j, key) = batch
         diagonal = number @ self.diag + 0.5 * ((number @ self.interaction) * number).sum(1)
         diagonal += self.constant
-        value = self._single_values(occupied, number)
-        magnitude = value.abs()
         row, single = ((magnitude >= self.threshold) & (magnitude > 0)).nonzero(as_tuple=True)
         singles = self._single_events(x, prefix, value, row, single)
 
-        i, j, key = self._sources(occupied)
         bra, slots, pair = self._head_addresses(self.bounds[key])
         doubles = self._doubles(
             x, occupied, prefix, bra, i.flatten()[pair], j.flatten()[pair], slots
@@ -249,13 +306,12 @@ class MolecularProposal:
         """Choose a legal short candidate or a draw from an unscreened static tail."""
         if not self.threshold or not len(x):
             return None
-        occupied = self._occupied(x)
-        prefix = occupied.cumsum(1) - occupied
-        values = self._single_values(occupied, occupied.to(torch.float64))
-        abs_single = values.abs()
+        return self._draw(x, self._batch(x), n_draws, generator)
+
+    def _draw(self, x, batch, n_draws, generator):
+        occupied, prefix, _, values, abs_single, (i, j, key) = batch
         weak_single = (abs_single > 0) & (abs_single < self.threshold)
         single_mass = (abs_single.masked_fill(~weak_single, 0).log() - log(self.threshold)).exp()
-        i, j, key = self._sources(occupied)
         _, cut, stop = self.bounds[key].unbind(2)
         start = torch.minimum(cut + self.screen, stop)
         front, front_slots = self._screened_mass(occupied, cut, stop)

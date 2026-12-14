@@ -73,7 +73,9 @@ def _integer_prefix(w, valid, index, GRID: tl.constexpr):
     # Reserve a tick for each event and leave headroom for FP64 rounding.
     factor = libdevice.div_rn((GRID - 2 * n - 8).to(tl.float64), tl.where(n > 0, total, 1.0))
     ticks = tl.where(valid, (w * factor).to(tl.int64) + 1, 0)
-    anchor = tl.argmax(w, 0, tie_break_left=True)
+    # Both callers normalize the largest weight to one. A single integer
+    # reduction selects the same leftmost maximum without reducing pairs.
+    anchor = tl.min(tl.where(w == 1.0, index, 0x7FFFFFFF), 0)
     rem = GRID - tl.sum(ticks, 0)
     ticks += tl.where((n > 0) & (index == anchor), rem, 0)
     return tl.cumsum(ticks), total
@@ -142,11 +144,16 @@ def _strong(
     COMPLEX: tl.constexpr,
 ):
     row, tile = tl.program_id(0), tl.program_id(1)
+    # Skip tiles with no deterministic elements before rereading their coefficients.
+    ptr = prefix + row * T + tile_start + tile
+    base = tl.load(ptr)
+    if base == tl.load(ptr + 1):
+        return
     i = tile * B + tl.arange(0, B)
     idx = row * S + i
     real, imag = load_parts(values, idx, i < S, COMPLEX)
     use = (_abs(real, imag, COMPLEX) >= threshold) & (i < S - SOURCES)
-    start = tl.load(prefix + row * T + tile_start + tile) + row * M
+    start = base + row * M
     end = start + tl.cumsum(use.to(tl.int32)) - 1
     tl.store(selected + end, row * FULL_S + tile_start * B + i, use)
     store_parts(out_v, end, real, imag, use, COMPLEX)
@@ -329,6 +336,7 @@ def _sample(
             sources,
             complex_values,
             fill is None,
+            num_warps=1,
         )
         del flat
     prefix = counts.cumsum(0, dtype=torch.int32)
@@ -366,6 +374,7 @@ def _sample(
                 0,
                 complex_values,
                 True,
+                num_warps=1,
             )
         _strong[(batch, tile_count)](
             flat,

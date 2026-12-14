@@ -10,6 +10,13 @@ import torch
 from nqs_torch.gradient._amplitude import AmplitudeTangentOperator, RealParameterLayout
 
 
+def _rank_tolerance(value):
+    tolerance = float(value)
+    if not 0 <= tolerance < 1:
+        raise ValueError("rank_tol must be finite and in [0, 1)")
+    return tolerance
+
+
 @dataclass(frozen=True)
 class ObjectiveEvaluation:
     """Explicit objective value, force, tangent/metric operator, and diagnostics.

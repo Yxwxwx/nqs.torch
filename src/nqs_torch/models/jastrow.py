@@ -41,10 +41,45 @@ class Jastrow(nn.Module):
 
     def forward(self, x):
         """Return a real [B] log amplitude in the selected occupation encoding."""
+        if not torch.is_grad_enabled() and type(self) is Jastrow:
+            prepared = self._quadratic(x)
+            if prepared is not None:
+                return prepared(x)
         visible = visible_features(x, self._sites, self._bits, self.couplings.dtype)
         left, right = self._pairs.unbind()
         result = (visible[:, left] * visible[:, right]) @ self.couplings
         return result if self.visible_bias is None else result + visible @ self.visible_bias
+
+    def prepare_metropolis(self, x):
+        """Reuse pair couplings without expanding all pairs per chain and proposal."""
+        if type(self) is not Jastrow:
+            return None
+        prepared = self._quadratic(x)
+        if prepared is None:
+            return None
+        return lambda current, logs, proposed: prepared(proposed)
+
+    def _quadratic(self, x):
+        width = self._sites * self._bits
+        if (
+            not x.is_cuda
+            or self.couplings.dtype != torch.float64
+            or not 32 <= width <= 1024
+            or len(x) < max(64, width // 2)
+        ):
+            return None
+        # The strictly upper triangle counts each pair once. Use an absolute
+        # quadratic form so long trajectories cannot accumulate log-ratio drift.
+        matrix = self.couplings.new_zeros((width, width))
+        left, right = self._pairs.unbind()
+        matrix[left, right] = self.couplings
+
+        def evaluate(proposed):
+            visible = visible_features(proposed, self._sites, self._bits, matrix.dtype)
+            result = ((visible @ matrix) * visible).sum(1)
+            return result if self.visible_bias is None else result + visible @ self.visible_bias
+
+        return evaluate
 
     def prepare_neighbors(self, x, *, n_neighbors):
         """Cache the symmetric pair field for short CPU occupation changes."""

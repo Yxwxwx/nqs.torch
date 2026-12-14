@@ -371,11 +371,13 @@ def test_full_sum_complex_rayleigh_and_gradient():
 
 def test_full_sum_evicts_csr_before_assembling_another_operator(monkeypatch):
     from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
+    from nqs_torch.hamiltonian._sector_rows import SectorRows
     from nqs_torch.vqs import _full_sum_state
 
     a = single_site(torch.tensor([[0.0, 1.0], [1.0, 0.0]], dtype=torch.float64))
     b = single_site(torch.tensor([[0.0, 2.0], [2.0, 0.0]], dtype=torch.float64))
-    assembly = _csr_budget(a) + _bytes_per_row(a)
+    rows = SectorRows(a, torch.device("cpu"), "auto")
+    assembly = _csr_budget(rows) + _bytes_per_row(rows)
     budget = assembly + 2 * (8 + 128)
     state = FullSumState(
         a.space, lambda x: x[:, 0].to(torch.float64) * 0, memory_budget_bytes=budget
@@ -386,7 +388,7 @@ def test_full_sum_evicts_csr_before_assembling_another_operator(monkeypatch):
     def checked(H, start, count, device, available, chunk):
         assert state._csr_bytes + available <= assembly
         assert available >= _csr_budget(H, count) + _bytes_per_row(H)
-        builds.append(H)
+        builds.append(H._source)
         return build(H, start, count, device, available, chunk)
 
     monkeypatch.setattr(_full_sum_state, "build_csr", checked)

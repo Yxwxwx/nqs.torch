@@ -18,7 +18,7 @@ from nqs_torch._dispatch import (
     use_wavefunction_compute,
 )
 
-from .policy import as_policy
+from .policy import PrecisionPolicy, as_policy
 
 _ACTIVE: ContextVar[tuple["PrecisionExecution", bool] | None] = ContextVar(
     "nqs_torch_precision", default=None
@@ -65,13 +65,22 @@ def _describe(model, *, try_graph):
     return {}, {}
 
 
+def resolve_policy(model, device, precision):
+    """Only qualified FP64 reconstruction may replace the default arithmetic."""
+    if precision is None:
+        prefer = getattr(model, "_prefer_certified_projection", None)
+        if callable(prefer) and use_certified_projection_runtime(device) and prefer():
+            return PrecisionPolicy.certified_projection()
+    return as_policy(precision)
+
+
 class PrecisionExecution:
     """One model/device's effective plan and inference-only operand copies."""
 
     def __init__(self, model, device, precision):
         self.model = model
-        self.policy = as_policy(precision)
         self.device = torch.device(device)
+        self.policy = resolve_policy(model, self.device, precision)
         self.generation = 0
         self._operands = {}
         self.sampler_graph: tuple | None = None

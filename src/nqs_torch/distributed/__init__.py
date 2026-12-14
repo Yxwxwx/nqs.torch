@@ -1,6 +1,7 @@
 """Explicit sample-parallel collectives with a single-process default."""
 
 from dataclasses import dataclass
+from operator import index
 
 import torch
 import torch.distributed as dist
@@ -24,25 +25,34 @@ class SampleParallel:
 
     def partition(self, total):
         """Return the rank's starting offset and count for a global integer budget."""
+        total = index(total)
+        if total < 0:
+            raise ValueError("global partition size must be nonnegative")
         q, r = divmod(total, self.size)
         rank = self.rank
         return rank * q + min(r, rank), q + (rank < r)
 
+    def _reduce(self, value, op, name):
+        if self.group is not None:
+            # Collective buffers are flat on the wire. A strided view must
+            # have the same logical order on ranks with different layouts.
+            dense = value.resolve_conj().resolve_neg().contiguous()
+            storage = torch.view_as_real(dense) if dense.is_complex() else dense
+            with torch.profiler.record_function(name):
+                dist.all_reduce(storage, op=op, group=self.group)
+            if dense is not value:
+                value.copy_(dense)
+        return value
+
     def sum_(self, value):
         """All-reduce a detached scalar or array in place."""
-        if self.group is not None:
-            # NCCL and Gloo differ in their native complex dtype support.
-            storage = torch.view_as_real(value) if value.is_complex() else value
-            with torch.profiler.record_function("vmc::communication"):
-                dist.all_reduce(storage, group=self.group)
-        return value
+        return self._reduce(value, dist.ReduceOp.SUM, "vmc::communication")
 
     def max_(self, value):
         """Reduce a real diagnostics tensor to the maximum across ranks."""
-        if self.group is not None:
-            with torch.profiler.record_function("vmc::communication_max"):
-                dist.all_reduce(value, op=dist.ReduceOp.MAX, group=self.group)
-        return value
+        if value.is_complex():
+            raise TypeError("max reduction requires real values")
+        return self._reduce(value, dist.ReduceOp.MAX, "vmc::communication_max")
 
     def broadcast_object(self, value):
         """Broadcast small checkpoint metadata from the first process."""

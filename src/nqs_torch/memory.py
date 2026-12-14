@@ -1,4 +1,4 @@
-"""Opt-in limits for memory used by VMC and independent estimators."""
+"""Device-aware limits for memory used by VMC and independent estimators."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -46,7 +46,14 @@ class MemoryPolicy:
             raise TypeError("tune must be a bool")
 
     def _limit(self, device, resident, *, reuse_segments=False):
-        ceiling = resident + available_memory(device, 1 << 62)
+        free = available_memory(device, 1 << 62)
+        if is_nvidia(device):
+            # Driver-free bytes can exceed the allocator's per-process ceiling.
+            fraction = torch.cuda.get_per_process_memory_fraction(device)
+            if fraction < 1:
+                cap = int(torch.cuda.get_device_properties(device).total_memory * fraction)
+                free = min(free, max(0, cap - torch.cuda.memory_reserved(device)))
+        ceiling = resident + free
         if (
             reuse_segments
             and is_nvidia(device)
@@ -68,6 +75,14 @@ class MemoryPolicy:
                 return 2 << 30
             return ceiling - (ceiling - resident) // 10
         return min(self.budget_bytes, ceiling)
+
+
+def _device_policy(memory, device):
+    if memory == "auto":
+        return MemoryPolicy() if is_nvidia(device) else None
+    if memory is not None and not isinstance(memory, MemoryPolicy):
+        raise TypeError("memory must be 'auto', a MemoryPolicy or None")
+    return memory
 
 
 @dataclass

@@ -94,7 +94,7 @@ class QGT:
         X = self.design
         result = self.parallel.sum_(X.T @ (X @ vector))
         if diag_scale == 0.0 and diag_regularization is None:
-            return result + diag_shift * vector
+            return result + diagonal_shift(diag_shift, allow_zero=True) * vector
         reg = self.regularization_diagonal(
             diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
         )
@@ -108,11 +108,7 @@ class QGT:
 
     def solve(self, gradient, *, diag_shift=1e-3, memory_budget_bytes=1 << 28):
         """Solve (S + λ I)d = gradient with a checked Cholesky factorization."""
-        diag_shift = diagonal_shift(diag_shift)
-        matrix = self.dense(memory_budget_bytes=memory_budget_bytes // 3)
-        matrix.diagonal().add_(diag_shift)
-        solution = positive_definite(matrix, gradient)
-        return SolveResult(solution, relative_residual(lambda p: matrix @ p, solution, gradient), 1)
+        return self._solve_regularized(gradient, diagonal_shift(diag_shift), memory_budget_bytes)
 
     def solve_rhs(
         self,
@@ -132,10 +128,15 @@ class QGT:
                 "Cholesky solve requires strictly positive diagonal regularization; "
                 "use a rank-aware spectral solver for singular systems"
             )
+        return self._solve_regularized(rhs, reg, memory_budget_bytes)
+
+    def _solve_regularized(self, rhs, reg, memory_budget_bytes):
+        if rhs.shape != (self.n_parameters,):
+            raise ValueError("QGT expects a parameter-space RHS vector")
         matrix = self.dense(memory_budget_bytes=memory_budget_bytes // 3)
         matrix.diagonal().add_(reg)
         solution = positive_definite(matrix, rhs)
-        return SolveResult(solution, relative_residual(lambda p: matrix @ p, solution, rhs), 1)
+        return SolveResult(solution, relative_residual(matrix.mv, solution, rhs), 1)
 
     def solve_spectral(
         self,

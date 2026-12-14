@@ -364,7 +364,7 @@ def factored_minsr(
         40 * count * components * width_sum + 16 * rows * (width + (rank < extra)) + operand
         for rank, (count, operand) in enumerate(zip(counts, operand_bytes, strict=True))
     )
-    if not policy._legacy_solver:
+    if not policy._replicated_cholesky:
         factor_work += 2 * derivatives.n_parameters * torch.float64.itemsize
     gram_layout = policy._layout(
         counts, parallel, 48 * rows**2 + factor_work, budget, device=x.device, components=components
@@ -651,7 +651,7 @@ def factored_minsr(
         coef.sub_(weights[:, None] * coef.sum(0))
         return adjoint(coef[offset : offset + len(x)])
 
-    if policy._legacy_solver:
+    if policy._replicated_cholesky:
         coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
         iterations, dual = 1, None
         force = None

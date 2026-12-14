@@ -23,18 +23,24 @@ Before returning, the solver independently recomputes relative and absolute eige
 
 | `representation` | Behavior and typical use |
 | --- | --- |
-| `auto` | Default choice. Estimates CSR storage and Krylov workspace against `memory_budget_bytes`, picking `csr` when it fits and `matrix_free` otherwise. |
-| `csr` | Assembles sparse rows once and reuses them across Krylov iterations. Fastest when the sparse matrix fits comfortably in memory. |
+| `auto` | Default choice. Prefers direct binary addressing on eligible GPUs. Otherwise chooses CSR when its storage and Krylov workspace fit the budget, falling back to matrix-free execution. |
+| `csr` | Assembles sparse rows once and reuses them across Krylov iterations. Useful when repeated row generation is expensive. |
 | `matrix_free` | Applies $H$ directly from its row or operator plan on every matvec to minimize stored matrix memory. |
 | `dense` | Forms a dense matrix and calls `torch.linalg.eigh`. Intended for tiny sectors or full spectra (default cap: `dense_max_dimension=256`). |
 
 Pass `memory_budget_bytes="auto"` to plan from currently available CUDA memory. The default 1 GiB cap and any explicit numeric cap remain available for controlling host CSR assembly and device memory together.
 
-For custom CPU workflows, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bounded chunks and `H.as_linear_operator()` exposes a CPU `LinearOperator`. Both paths consume `H.connections`, so any custom row provider must return exact, merged matrix elements. Full targets and partial symmetry sectors use the exact same interface.
+For custom CPU workflows, `H.to_scipy_csr()` assembles a SciPy CSR matrix in bounded chunks and `H.as_linear_operator()` exposes a CPU `LinearOperator`. Both paths require exact, merged bra rows. Full targets and partial symmetry sectors use the exact same interface.
+
+### External operators
+
+Call `nqs_torch.exact.diagonalize(H, k=2)` with a `Space` at `H.space`, a `torch.float64` or `torch.complex128` dtype and `connections(x)`. No inheritance or custom index is required. ED and local energy share the optional [prepared row provider](../examples/custom_hamiltonian_rows.py). CSR assembly requests CPU rows. Matrix-free multiplication requests rows on the solver device. Give `PreparedRows.capacity` or the portable provider's `row_capacity` as a bound on **off-diagonal neighbors per row** to avoid a dense storage estimate. Use `execution="torch"` to bypass the adapter.
 
 ### Solvers and hardware backends
 
 Single-process CPU solves run SciPy ARPACK (`eigsh`), with deflation checks to avoid missing roots in degenerate subspaces. GPU and distributed runs use a restarted block Rayleigh–Ritz solver whose dense projections stay confined to the small Krylov subspace. On supported NVIDIA GPUs, two-state exchange Hamiltonians use a packed matrix-free kernel, and large CSR solves enable tuned SpMV. Pass `execution="torch"` at the same representation and precision whenever you want a portable reference run.
+
+For a full binary product space, the lexicographic row number is the bit string with site zero in the highest bit. Diagonal terms and fixed one- or two-site flips can therefore act directly on vector entries without a lookup table. The compiler checks the local matrices, independent of operator names or geometry. Fixed-population exchange sectors retain their own rank lookup. GPU workers append Krylov columns to preallocated local storage, including after restarts.
 
 ## Multi-GPU exact diagonalization
 

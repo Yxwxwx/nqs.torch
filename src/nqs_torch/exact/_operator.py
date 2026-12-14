@@ -8,7 +8,7 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.linalg import LinearOperator
 
 from nqs_torch._dispatch import use_column_spmv, use_nvidia_triton, validate_execution
-from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
+from nqs_torch.hamiltonian._sector_rows import SectorRows
 
 from ._binary import lower_binary
 
@@ -22,7 +22,7 @@ def _numpy_dtype(h):
 def _row_slots(h):
     """Bound distinct columns including the diagonal, even for overridden rows."""
     d = h.index.dimension
-    return min(d, h._plan.row_capacity + 1) if _uses_compiled_rows(h) else d
+    return min(d, h.capacity + 1)
 
 
 def _index_dtype(h):
@@ -42,10 +42,8 @@ def _csr_budget(h, rows=None):
 def _bytes_per_row(h, columns=1):
     """Conservative tensor scratch bound for expansion, coalescing, and multiplication."""
     sites = len(h.space.dims)
-    compiled = _uses_compiled_rows(h)
-    slots = h._plan.row_capacity + 1 if compiled else h.index.dimension
-    extra_slots = getattr(h._plan, "slot_count", 0) if compiled else 0
-    return 192 * sites * slots + 128 * slots * max(1, columns) + 96 * extra_slots + 256
+    slots = h.capacity + 1
+    return 192 * sites * slots + 128 * slots * max(1, columns) + 96 * h.extra_slots + 256
 
 
 def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
@@ -64,10 +62,9 @@ def _budgeted_chunk(h, budget, reserved, chunk_size, columns=1):
     return max(1, min(chunk_size, (budget - reserved) // per_row))
 
 
-def _general_blocks(h, chunk_size, start, stop, execution):
+def _general_blocks(h, chunk_size, start, stop):
     basis = h.index
-    query = _row_query(h, execution, validated=True)
-    rank = basis._rank if _uses_compiled_rows(h) else basis.rank
+    query, rank = h.evaluate, h.rank
     for x in basis.iter_chunks(chunk_size, start=start, stop=stop):
         diag, offsets, states, values = query(x)
         yield (
@@ -81,6 +78,11 @@ def _general_blocks(h, chunk_size, start, stop, execution):
 def to_scipy_csr(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET, execution="auto"):
     """Assemble sorted CSR on CPU, using a one-row upper bound and chunked fills."""
     validate_execution(execution)
+    h = SectorRows(h, torch.device("cpu"), execution)
+    return _sector_csr(h, chunk_size, memory_budget_bytes, execution)
+
+
+def _sector_csr(h, chunk_size, memory_budget_bytes, execution):
     d = h.index.dimension
     chunk_size = _budgeted_chunk(h, memory_budget_bytes, _csr_budget(h), chunk_size)
     available = memory_budget_bytes - _csr_budget(h) - chunk_size * _bytes_per_row(h)
@@ -104,14 +106,12 @@ def _assemble_csr(h, chunk_size, first, stop, index_budget, *, execution="auto")
         first == 0
         and stop == d
         and execution == "auto"
-        and _uses_compiled_rows(h)
-        and h._definition is not None
+        and h.pack_cpu is not None
         and 0 < d <= min(4096, chunk_size)
-        and d * h._plan._total < 2**63
     ):
-        blocks = (h._plan.packed_cpu_rows(basis._unrank_numpy()),)
+        blocks = (h.pack_cpu(basis._unrank_numpy()),)
     else:
-        blocks = _general_blocks(h, chunk_size, first, stop, execution)
+        blocks = _general_blocks(h, chunk_size, first, stop)
     for diag, offsets, cols, values in blocks:
         n = len(diag)
         ends = offsets[1:]
@@ -144,6 +144,7 @@ def _matrix_free(
     *,
     device: str | torch.device = "cpu",
     index_budget=0,
+    binary=None,
     execution="auto",
     shard=None,
 ):
@@ -153,7 +154,8 @@ def _matrix_free(
     optimized = (device.type == "cpu" and execution == "auto" and shard is None) or nvidia
     rows = slice(0, basis.dimension) if shard is None else shard.rows
     start, stop = rows.start, rows.stop
-    binary = lower_binary(h, _numpy_dtype(h), index_budget) if optimized else None
+    if optimized and binary is None:
+        binary = lower_binary(h, _numpy_dtype(h), index_budget)
     if binary is not None:
         if device.type == "cpu":
             return lambda v: torch.from_numpy(binary.matmat(v.numpy(), chunk_size))
@@ -161,7 +163,7 @@ def _matrix_free(
         from .._kernels.triton.exact.binary import make_apply
 
         apply = make_apply(
-            binary.codes[rows],
+            None if binary.codes is None else binary.codes[rows],
             binary.rank,
             binary.diagonal,
             binary.exchanges,
@@ -169,13 +171,13 @@ def _matrix_free(
             binary.dtype,
             device,
             start=start,
+            size=stop - start,
         )
         if shard is not None:
             return lambda v: apply(shard.gather(v))
         return apply
 
-    query = _row_query(h, execution, validated=True)
-    rank = basis._rank if _uses_compiled_rows(h) else basis.rank
+    query, rank = h.evaluate, h.rank
 
     def apply(v):
         if shard is not None:
@@ -213,6 +215,7 @@ def _device_csr_mm(sparse, v, *, tune=False):
 
 def as_linear_operator(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET):
     """Return a CPU SciPy operator reusing each row block across all input columns."""
+    h = SectorRows(h, torch.device("cpu"), "auto")
     d = h.index.dimension
     dtype = _numpy_dtype(h)
     reserve = 2 * d * dtype.itemsize
@@ -220,7 +223,7 @@ def as_linear_operator(h, *, chunk_size=4096, memory_budget_bytes=DEFAULT_BUDGET
     free = memory_budget_bytes - reserve - _bytes_per_row(h)
     binary = lower_binary(h, dtype, free)
     if binary is not None:
-        reserve = binary.codes.nbytes + binary.rank.nbytes
+        reserve = sum(a.nbytes for a in (binary.codes, binary.rank) if a is not None)
     else:
         reserve = 0
 

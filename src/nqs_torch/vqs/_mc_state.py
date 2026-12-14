@@ -11,25 +11,26 @@ import torch
 
 from nqs_torch._backend import is_nvidia
 from nqs_torch._precision.failure import (
-    NumericalValueError,
     before_collective,
     coordinated,
     coordination_scope,
 )
-from nqs_torch._precision.policy import REFERENCE, PrecisionPolicy, as_policy
+from nqs_torch._precision.policy import REFERENCE, PrecisionPolicy
 from nqs_torch._precision.runtime import (
     PrecisionExecution,
     precision_identity,
     reference_scope,
+    resolve_policy,
     uses_precision,
 )
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
-from nqs_torch.estimator._observations import Observations, observe_counts
+from nqs_torch.estimator._observations import center_observations, observe
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.memory import (
     MemoryPolicy,
+    _device_policy,
     _forward_chunk,
     _model_tensors,
     _optimizer_storage,
@@ -39,7 +40,15 @@ from nqs_torch.memory import (
     _ValueTuning,
 )
 from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch
+from nqs_torch.stats import sampling_statistics
 from nqs_torch.wavefunction import _sampling_signature
+
+from ._chains import initialize_chains
+
+
+def _sampler_first(first, second) -> bool:
+    """Only reverse unambiguous arguments. Models can also expose sample()."""
+    return not callable(first) and callable(getattr(first, "sample", None)) and callable(second)
 
 
 def _precision_role(role):
@@ -102,8 +111,12 @@ class MCState:
     """Sample a model against any compatible operator.
 
     n_samples is global and divided across the explicit process group.
-    The sampler is configured with this rank's chain count. A new sample
-    refreshes model-dependent values and advances persistent configurations.
+    Each rank owns its chains. Read samples or sample_batch to inspect the
+    current draw. sample() advances the stream, reset() forgets the draw.
+    These reads are collective when a process group is configured.
+
+    For Metropolis, n_discard_per_chain sets the number of sweeps discarded
+    on every draw. Omit it to keep the sampler's separate warmup settings.
     """
 
     def __init__(
@@ -112,28 +125,38 @@ class MCState:
         sampler,
         *,
         n_samples=8192,
-        chunk_size: int | Literal["auto"] = 4096,
+        n_discard_per_chain: int | None = None,
+        chunk_size: int | Literal["auto"] | None = None,
         seed=0,
         parallel=SampleParallel(),
         device=None,
         precision=None,
-        memory: MemoryPolicy | None = None,
+        memory: MemoryPolicy | Literal["auto"] | None = "auto",
     ):
+        if _sampler_first(model, sampler):
+            model, sampler = sampler, model
+        if n_discard_per_chain is not None:
+            configure = getattr(sampler, "with_discard", None)
+            if configure is None:
+                raise TypeError("n_discard_per_chain requires a Metropolis or compatible sampler")
+            sampler = configure(n_discard_per_chain)
         self.model = model
         self.sampler = sampler
         self.parallel = parallel
-        self.memory = memory
+        device = model_device(model) if device is None else torch.device(device)
+        self.memory = _device_policy(memory, device)
+        if chunk_size is None:
+            chunk_size = "auto" if self.memory is not None and device.type == "cuda" else 4096
         self.requested_chunk_size = chunk_size
-        self.chunk_size = _resource_limit(chunk_size, 4096, name="chunk_size", memory=memory)
-        self.n_samples = index(n_samples)
-        if self.n_samples < 1:
-            raise ValueError("sample count must be positive")
+        self.chunk_size = _resource_limit(chunk_size, 4096, name="chunk_size", memory=self.memory)
+        self._cached_draw: tuple[SampleBatch, tuple] | None = None
         self._memory_plan: dict[str, Any] | None = None
+        self._fresh: tuple | None = None
+        self.n_samples = n_samples
         self._memory_h_id = None
         self._neighbor_graph = None
         self._sampler_graph = None
         self._value_tuning = None
-        device = model_device(model) if device is None else torch.device(device)
         self.seed = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng = torch.Generator(device=device).manual_seed(seed_rank)
@@ -142,6 +165,28 @@ class MCState:
         self._precision_explicit = precision is not None
         self._precision_resume = None
         self._set_precision(precision)
+
+    @property
+    def n_samples(self) -> int:
+        """Global draws, including repeated configurations."""
+        return self._n_samples
+
+    @n_samples.setter
+    def n_samples(self, value: int):
+        n = index(value)
+        if n < 1:
+            raise ValueError("sample count must be positive")
+        if n == getattr(self, "_n_samples", None):
+            return
+        self._n_samples = n
+        self._cached_draw = None
+        self._fresh = None
+        self._memory_plan = None
+
+    @property
+    def n_samples_per_rank(self) -> int:
+        """Requested draws on this rank, before merging any repeated rows."""
+        return self.parallel.partition(self.n_samples)[1]
 
     def memory_report(self) -> dict[str, Any] | None:
         """Return the request and the latest resolved stage limits."""
@@ -177,7 +222,10 @@ class MCState:
         optimizer_bytes, unknown = _optimizer_storage(optimizer, parameters, device)
         # The update direction and lazy optimizer state can overlap derivatives.
         update = 2 * _storage_bytes(device, parameters) + optimizer_bytes
-        _, rows = self.parallel.partition(self.n_samples)
+        rows = self.n_samples_per_rank
+        storage_rows = getattr(self.sampler, "storage_rows", None)
+        if storage_rows is not None:
+            rows = storage_rows(rows)
         space = getattr(H, "space", None) or getattr(self.sampler, "space", None)
         sites = (
             len(space.dims) if space is not None else (prior.shape[1] if prior is not None else 1)
@@ -303,6 +351,14 @@ class MCState:
 
     def _sampler_with_memory(self):
         sampler = self.sampler
+        if type(sampler) is MetropolisSampler and sampler.sampling_power != 2:
+            # The importance weight shift must be common to all ranks. Never
+            # mutate a sampler that may be shared with another state.
+            if sampler.parallel.group is not self.parallel.group:
+                if sampler.parallel.group is not None:
+                    raise ValueError("tempered sampler and MCState require the same process group")
+                sampler = copy(sampler)
+                sampler.parallel = self.parallel
         if self.memory is None:
             return sampler
         if (
@@ -339,7 +395,7 @@ class MCState:
         self._precision_fallback = None
 
     def _resolve_precision(self, precision):
-        policy = as_policy(precision)
+        policy = resolve_policy(self.model, self.sampler_rng.device, precision)
         execution = (
             None
             if policy == REFERENCE
@@ -463,9 +519,7 @@ class MCState:
         update_diagnostics: bool = True,
     ):
         """Draw samples on an explicit RNG/chain stream with shared memory & rank coordination."""
-        n_local = (
-            self.parallel.partition(self.n_samples)[1] if n_samples is None else index(n_samples)
-        )
+        n_local = self.n_samples_per_rank if n_samples is None else index(n_samples)
         if self.memory is not None and self._memory_plan is None:
             before_collective(self._plan_memory, None)
         sampler = self._sampler_with_memory()
@@ -484,9 +538,13 @@ class MCState:
             self.sampler.diagnostics = sampler.diagnostics
         return samples, new_state
 
-    @_precision_role("value")
-    def sample(self):
-        """Return this rank's share of the global batch at the current parameters."""
+    # Rows inspected under inference_mode can later become inputs to
+    # expect_and_grad. Keep version counters without recording a graph.
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def _draw_batch(self) -> SampleBatch:
+        self._cached_draw = None
+        self._fresh = None
         samples, state = self._sample_stream(
             generator=self.sampler_rng,
             state=self.sampler_state,
@@ -494,6 +552,81 @@ class MCState:
         )
         self.sampler_state = state
         return samples
+
+    def _draw_key(self, batch: SampleBatch):
+        # Sampling-law validity is independent of permission to reuse forward values.
+        modules = ()
+        if isinstance(self.model, torch.nn.Module):
+            modules = tuple((id(m), m.training) for m in self.model.modules())
+        versions = []
+        for t in (
+            *_model_tensors(self.model),
+            batch.configurations,
+            batch.counts,
+            batch.weights,
+            batch.chain_ids,
+            batch.time_ids,
+            batch.log_psi,
+            getattr(self.sampler_state, "configurations", None),
+        ):
+            if isinstance(t, torch.Tensor):
+                # Inference tensors have no counter. As for changes to a
+                # Python closure, callers must reset after editing them.
+                version = None if t.is_inference() else t._version
+                versions.append((id(t), version, t.dtype, t.device))
+        sampler = self.sampler
+        return (
+            id(self.model),
+            modules,
+            tuple(versions),
+            id(sampler),
+            id(self.sampler_state),
+            getattr(sampler, "sampling_key", None),
+            torch.is_autocast_enabled(self.sampler_rng.device.type),
+            torch.get_autocast_dtype(self.sampler_rng.device.type),
+        )
+
+    def _remember(self, batch: SampleBatch) -> SampleBatch:
+        self._cached_draw = (batch, self._draw_key(batch))
+        return batch
+
+    def _current_draw(self) -> SampleBatch | None:
+        cached = self._cached_draw
+        valid = cached is not None and cached[1] == self._draw_key(cached[0])
+        if self.parallel.group is not None:
+            # A local invalidation must not strand a peer in a different collective.
+            stale = torch.tensor(int(not valid), device=self.sampler_rng.device)
+            valid = not self.parallel.max_(stale).item()
+        return cached[0] if valid and cached is not None else None
+
+    def sample(self) -> SampleBatch:
+        """Force a new draw and keep it available for inspection and measurement."""
+        return self._remember(self._draw_batch())
+
+    @property
+    def sample_batch(self) -> SampleBatch:
+        """Current rank-local rows with counts, weights and chain metadata."""
+        batch = self._current_draw()
+        return self.sample() if batch is None else batch
+
+    @property
+    def samples(self) -> torch.Tensor:
+        """Chain-major view of complete sweeps, otherwise flat local configuration rows."""
+        batch = self.sample_batch
+        view = getattr(self.sampler, "sample_view", None)
+        return view(batch) if view is not None else batch.configurations
+
+    @torch.no_grad()
+    def sampling_statistics(self, observable=None, *, max_lag=32):
+        """Diagnose the current draw with an optional real scalar function of each row."""
+        batch = self.sample_batch
+        values = None
+        if observable is not None:
+            with coordination_scope(self.parallel, self.sampler_rng.device):
+                values = before_collective(observable, batch.configurations)
+        return sampling_statistics(
+            batch, values, state=self.sampler_state, parallel=self.parallel, max_lag=max_lag
+        )
 
     def _local_call[**P, T](self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
         if self.parallel.group is None or not getattr(self.sampler, "rank_local", False):
@@ -512,16 +645,22 @@ class MCState:
 
     @_precision_role("value")
     def _sample_for_estimate(self, estimator):
-        # Only this private immediately-consumed sample can supply a center cache.
+        # Draw fresh rows at each training or TDVP stage. The common path
+        # avoids constructing a key for a batch that will never be inspected.
+        draw = (
+            self._draw_batch
+            if getattr(self.sample, "__func__", None) is MCState.sample
+            else self.sample
+        )
         self._fresh = None
         if (
             not getattr(self.model, "sample_log_reuse", False)
             or not getattr(self.sampler, "provides_sample_logs", False)
             or not getattr(estimator, "reuse_sample_logs", estimator is None)
         ):
-            return self.sample()
+            return draw()
         key = _sampling_signature(self.model, self.sampler_rng.device)
-        batch = self.sample()
+        batch = draw()
         if key is not None and batch.log_psi is not None:
             self._fresh = (batch, batch.configurations._version, batch.log_psi._version, key)
         return batch
@@ -529,7 +668,7 @@ class MCState:
     @torch.no_grad()
     @_precision_role("value")
     def estimate(self, H, *, estimator=None, samples=None) -> MonteCarloEstimate:
-        """Evaluate one observable with globally normalized sample weights."""
+        """Evaluate the current draw or an explicitly supplied batch with global weights."""
         if estimator is None:
             estimator = LocalEnergyEstimator(
                 chunk_size="auto"
@@ -542,7 +681,9 @@ class MCState:
                 before_collective(self._plan_memory, H)
             estimator = before_collective(self._estimator_with_memory, estimator, center_index)
         if samples is None:
-            samples = self._sample_for_estimate(estimator)
+            samples = self._current_draw()
+            if samples is None:
+                samples = self._remember(self._sample_for_estimate(estimator))
         fresh = getattr(self, "_fresh", None)
         self._fresh = None
         logs = samples.log_psi
@@ -583,76 +724,19 @@ class MCState:
                 known = None if known is None else known[positive]
                 weights = weights[positive]
 
-        def observe():
-            batch_estimator = getattr(estimator, "estimate_batch", None)
-            if samples.counts is None and known is None:
-                obs = Observations(
-                    estimator(H, self.model, samples.configurations, generator=self.estimator_rng)
-                )
-            elif batch_estimator is not None:
-                obs = batch_estimator(
-                    H,
-                    self.model,
-                    samples,
-                    generator=self.estimator_rng,
-                    chunk_size=self.chunk_size,
-                    **({"known_logs": known} if known is not None else {}),
-                )
-            else:
-                obs = observe_counts(
-                    estimator, H, self.model, samples, self.estimator_rng, self.chunk_size
-                )
-            shape = (len(samples.configurations),)
-            device = samples.configurations.device
-            if (
-                not isinstance(obs.values, torch.Tensor)
-                or obs.values.shape != shape
-                or obs.values.device != device
-            ):
-                raise ValueError("estimator must return [B] on the configuration device")
-            if (obs.m2_real is None) != (obs.m2_abs is None) or any(
-                t.shape != shape or t.device != device or not t.is_floating_point()
-                for t in (obs.m2_real, obs.m2_abs)
-                if t is not None
-            ):
-                raise ValueError(
-                    "both within-row moments must be real [B] on the configuration device"
-                )
-            return obs
-
-        obs = before_collective(observe) if coordinated() else self._local_call(observe)
-        values = obs.values
-        # Empty ranks and real/complex model outputs need agreement on collective dtype.
-        values = values.to(torch.complex128)
-        anchor = (
-            torch.view_as_real(values).amax(0)
-            if len(values)
-            else values.real.new_full((2,), -torch.inf)
+        call = before_collective if coordinated() else self._local_call
+        obs = call(
+            observe, estimator, H, self.model, samples, self.estimator_rng, self.chunk_size, known
         )
-        invalid = ~torch.isfinite(values).all()
-        if obs.m2_real is not None:
-            assert obs.m2_abs is not None
-            invalid |= ~(
-                torch.isfinite(obs.m2_real)
-                & torch.isfinite(obs.m2_abs)
-                & (obs.m2_real >= 0)
-                & (obs.m2_abs >= 0)
-            ).all()
-        checks = self.parallel.max_(torch.cat((anchor, invalid[None])))
-        if checks[2]:
-            raise NumericalValueError("estimator returned nonfinite sample values")
-        # Remove a common offset before the reduction so a constant observable has zero force.
-        anchor = torch.complex(checks[0], checks[1])
-        offsets = values - anchor
-        shift = self.parallel.sum_((weights * offsets).sum())
+        values, mean, centered = center_observations(obs, weights, self.parallel)
         rows = samples.configurations
         index = (rows, rows._version, None, None) if unique else next(iter(center_index), None)
         return MonteCarloEstimate(
             samples,
             values,
             weights,
-            anchor + shift,
-            offsets - shift,
+            mean,
+            centered,
             obs.m2_real,
             obs.m2_abs,
             _center_index=index,
@@ -713,9 +797,21 @@ class MCState:
             parallel=self.parallel,
         )
 
+    @torch.inference_mode(False)
+    @torch.no_grad()
+    def initialize_chains(self, configurations, *, weights=None) -> None:
+        """Start with a reference [L], local walkers [C,L], or a weighted bank [N,L].
+
+        Pass probabilities (e.g. squared CI coefficients) for sampling the
+        bank with replacement. Only this option advances the sampler RNG.
+        The first draw still performs the full cold discard.
+        """
+        initialize_chains(self, self.sampler, configurations, weights)
+
     def reset(self, *, chains=False):
         """Discard model-dependent data. Optionally discard persistent chains as well."""
         self._fresh = None
+        self._cached_draw = None
         if self._precision_execution is not None:
             self._precision_execution.invalidate()
         if chains:

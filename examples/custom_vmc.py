@@ -6,6 +6,7 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
+from nqs_torch.logging import ConsoleLogger
 from nqs_torch.vqs import FullSumState
 
 
@@ -33,7 +34,7 @@ def main():
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
     vmc = VMC(H, state=state, optimizer=optimizer)
     print(f"Initial energy  {state.expect(H).item():.10f}")
-    vmc.run(n_steps=30)
+    vmc.run(n_steps=30, log=ConsoleLogger(), log_every=10)
     print(f"Trained energy  {state.expect(H).item():.10f}")
 
 

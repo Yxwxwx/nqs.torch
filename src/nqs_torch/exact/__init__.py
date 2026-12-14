@@ -1,4 +1,4 @@
-"""Lowest Hermitian eigenpairs of a compiled finite-sector Hamiltonian."""
+"""Lowest Hermitian eigenpairs of a finite-sector Hamiltonian."""
 
 from dataclasses import dataclass
 from math import isfinite
@@ -10,10 +10,11 @@ import torch
 from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator, eigsh
 
 from nqs_torch._backend import available_memory, resolve_device
-from nqs_torch._dispatch import use_nvidia_csr, validate_execution
-from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
+from nqs_torch._dispatch import prefer_binary_matvec, use_nvidia_csr, validate_execution
+from nqs_torch.hamiltonian._sector_rows import SectorRows
 from nqs_torch.memory import MemoryPolicy
 
+from ._binary import lower_binary
 from ._block import solve_block
 from ._operator import (
     DEFAULT_BUDGET,
@@ -24,7 +25,7 @@ from ._operator import (
     _device_csr_mm,
     _matrix_free,
     _numpy_dtype,
-    _row_slots,
+    _sector_csr,
 )
 
 
@@ -152,8 +153,8 @@ def _arpack(apply, d, k, dtype, tol, maxiter, seed, ncv):
 
 
 def _checked_csr(h, chunk, budget, assume, execution):
-    matrix = h.to_scipy_csr(chunk_size=chunk, memory_budget_bytes=budget, execution=execution)
-    if _uses_compiled_rows(h) and h._plan.hermitian:
+    matrix = _sector_csr(h, chunk, budget, execution)
+    if h.hermitian:
         return matrix, "compiled adjoint pairing"
     if assume:
         return matrix, "user declaration"
@@ -163,36 +164,22 @@ def _checked_csr(h, chunk, budget, assume, execution):
     return matrix, "full sector sparse comparison (1e-12 absolute)"
 
 
-def _check_matrix_free(h, assume, execution):
-    compiled = _uses_compiled_rows(h)
-    if compiled and h._plan.hermitian:
+def _check_matrix_free(h, assume):
+    if h.hermitian:
         return "compiled adjoint pairing"
     if assume:
         return "user declaration"
-    capacity = h._plan.row_capacity if compiled else _row_slots(h)
-    work = h.index.dimension * max(1, capacity) ** 2 * len(h.space.dims)
+    work = h.index.dimension * max(1, h.capacity) ** 2 * len(h.space.dims)
     # shortcut: stream all reverse entries for small cases; larger unpaired expressions need a declaration.
     if work > 2_000_000:
         raise ValueError(
             "matrix-free cannot prove Hermiticity by compiled adjoint pairing; "
             "use CSR to check the full sector or declare assume_hermitian=True"
         )
-    query = _row_query(h, execution, validated=True)
-
-    def row(state):
-        if compiled:
-            return h._plan.reference_row(state, h._definition, h._expression)
-        entries = query(torch.tensor([state], dtype=torch.int64))
-        values = dict(
-            zip(map(tuple, entries.states.tolist()), entries.values.tolist(), strict=True)
-        )
-        values[state] = entries.diagonal.item()
-        return values
-
     for x in h.index.iter_chunks(chunk_size=32):
         for bra in map(tuple, x.tolist()):
-            for ket, value in row(bra).items():
-                reverse = row(ket).get(bra, 0)
+            for ket, value in h.entries(bra).items():
+                reverse = h.entries(ket).get(bra, 0)
                 if abs(value - np.conj(reverse)) > 1e-12:
                     raise ValueError(f"Hamiltonian is not Hermitian at {bra}, {ket}")
     return "streamed full-sector reverse-entry comparison (1e-12 absolute)"
@@ -229,8 +216,8 @@ def diagonalize(
     if not isfinite(tol) or tol <= 0:
         raise ValueError("tol must be finite and positive")
     k = index(k)
-    d = h.index.dimension
-    h.index.require_int64()
+    d = h.space.index.dimension
+    h.space.index.require_int64()
     if d == 0:
         raise ValueError("no eigenpairs in an empty sector (D=0)")
     if not 1 <= k <= d:
@@ -251,8 +238,11 @@ def diagonalize(
         budget = MemoryPolicy()._limit(device, 0) if device.type == "cuda" else DEFAULT_BUDGET
     else:
         budget = available_memory(device, index(memory_budget_bytes))
+    prefer_binary = representation == "auto" and prefer_binary_matvec(
+        device, execution, dtype, d, k
+    )
     if shard is not None:
-        budget = shard.minimum_budget(min(budget, 2**63 - 1), device)
+        budget, prefer_binary = shard.agree_resources(min(budget, 2**63 - 1), prefer_binary, device)
     maxiter = index(maxiter) if maxiter is not None else (10 * d if on_cpu else 300)
     if maxiter < 1:
         raise ValueError("maxiter must be positive")
@@ -283,18 +273,26 @@ def diagonalize(
             vector_bytes = item * (resident * (6 * subspace + 8 * k + 12) + 4 * subspace**2)
             if shard is not None:
                 vector_bytes += item * ((shard.world + 1) * resident * min(d, k + 2))
+    source = h
+    row_device = device if representation == "matrix_free" or d == 1 else torch.device("cpu")
+    h = SectorRows(source, row_device, execution)
     csr_bytes = _csr_budget(h, None if shard is None else shard.padded_rows)
     csr_copies = 1 if on_cpu else 2
-    compiled = _uses_compiled_rows(h)
-    if not (compiled and h._plan.hermitian) and not assume_hermitian:
+    if not h.hermitian and not assume_hermitian:
         csr_copies = max(csr_copies, 4)
     reason = "explicit user selection"
+    binary = None
+    if prefer_binary and not h.space.axes:
+        binary = lower_binary(h, _numpy_dtype(h), 0)
+        if binary is not None:
+            representation = "matrix_free"
+            reason = "direct binary addressing avoids CSR storage and column-index loads"
     if representation == "auto" and device.type not in ("cpu", "cuda"):
         representation = "matrix_free"
         reason = f"portable matrix-free path on {device.type}"
     if representation == "auto":
         try:
-            _budgeted_chunk(h, budget, vector_bytes + csr_copies * csr_bytes, chunk_size)
+            _budgeted_chunk(h, budget, vector_bytes + csr_copies * csr_bytes, chunk_size, k)
         except MemoryError:
             representation = "matrix_free"
             reason = "CSR upper bound exceeds remaining budget after Krylov vectors"
@@ -303,6 +301,8 @@ def diagonalize(
             reason = (
                 "CSR upper bound fits budget and avoids regenerating rows on repeated multiplies"
             )
+    if representation == "matrix_free" and row_device != device and binary is None:
+        h = SectorRows(source, device, execution)
     has_csr = d != 1 and representation in {"csr", "dense"}
     chunk = _budgeted_chunk(
         h, budget, vector_bytes + (csr_copies * csr_bytes if has_csr else 0), chunk_size, k
@@ -311,7 +311,7 @@ def diagonalize(
     cpu_matmul = None
     if d == 1:
         x = next(h.index.iter_chunks(1, device))
-        diagonal = _row_query(h, execution, validated=True)(x).diagonal
+        diagonal = h.evaluate(x).diagonal
         if diagonal.is_complex() and abs(diagonal.imag.item()) > 1e-12:
             raise ValueError("D=1 Hamiltonian has a nonreal diagonal")
         e = diagonal.real
@@ -331,7 +331,7 @@ def diagonalize(
             if shard is None:
                 matrix, hermiticity = _checked_csr(h, chunk, budget, assume_hermitian, execution)
             else:
-                hermiticity = _check_matrix_free(h, assume_hermitian, execution)
+                hermiticity = _check_matrix_free(h, assume_hermitian)
                 available = (
                     budget - vector_bytes - csr_copies * csr_bytes - chunk * _bytes_per_row(h)
                 )
@@ -371,7 +371,7 @@ def diagonalize(
 
                 apply = apply_cpu
         else:
-            hermiticity = _check_matrix_free(h, assume_hermitian, execution)
+            hermiticity = _check_matrix_free(h, assume_hermitian)
             chunk = _budgeted_chunk(h, budget, vector_bytes, chunk, min(d, k + 2))
             available = budget - vector_bytes - _bytes_per_row(h, min(d, k + 2))
             apply = _matrix_free(
@@ -379,17 +379,13 @@ def diagonalize(
                 chunk,
                 device=device,
                 index_budget=available,
+                binary=binary,
                 execution=execution,
                 shard=shard,
             )
 
-        if (
-            compiled
-            and h._definition is not None
-            and h._plan.row_capacity == 0
-            and representation != "dense"
-        ):
-            e = torch.full((k,), np.real(h._plan.constant), dtype=torch.float64, device=device)
+        if h.constant is not None and h.capacity == 0 and representation != "dense":
+            e = torch.full((k,), np.real(h.constant), dtype=torch.float64, device=device)
             start, stop = (0, d) if shard is None else (shard.rows.start, shard.rows.stop)
             u = torch.zeros((stop - start, k), dtype=dtype, device=device)
             if start < min(stop, k):

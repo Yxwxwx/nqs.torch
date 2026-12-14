@@ -3,12 +3,12 @@
 import numpy as np
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch.lattice import grid_bonds
 
-lx, ly = 2, 3
+shape = (2, 3)  # Change to (2, 2, 2) for a cubic lattice.
 t, u = 1.0, 4.0
-n_up, n_down = 3, 3
-periodic = True
-n_sites = lx * ly
+n_sites = int(np.prod(shape))
+n_up = n_down = n_sites // 2
 
 driver = HamiltonianDriver()
 driver.set_symmetry_groups("U1Fermi", "U1")
@@ -32,18 +32,8 @@ ops = {
 driver.ghamil = driver.get_custom_hamiltonian([basis] * n_sites, [ops] * n_sites)
 
 # B. Count each nearest-neighbor bond once and add both hopping directions.
-bonds = set()
-for x in range(lx):
-    for y in range(ly):
-        i = x * ly + y
-        for x_next, y_next in ((x + 1, y), (x, y + 1)):
-            if not periodic and (x_next >= lx or y_next >= ly):
-                continue
-            j = (x_next % lx) * ly + y_next % ly
-            if i != j:
-                bonds.add((min(i, j), max(i, j)))
-
-directed = [site for i, j in sorted(bonds) for site in (i, j, j, i)]
+bonds = grid_bonds(shape, periodic=True)
+directed = np.concatenate((bonds, bonds[:, ::-1]))
 terms = driver.expr_builder()
 terms.add_term("cd", directed, -t)
 terms.add_term("CD", directed, -t)

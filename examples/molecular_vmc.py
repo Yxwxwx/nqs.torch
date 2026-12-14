@@ -15,7 +15,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import VMC
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.models import NNBF
-from nqs_torch.sampler import MetropolisSampler, SamplerState
+from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.sampler.rules import CompositeRule, DoubleExcitationRule, FermionHopRule
 from nqs_torch.vqs import MCState
 
@@ -139,8 +139,8 @@ def main():
     state = MCState(model, sampler, n_samples=args.samples, seed=args.seed, parallel=parallel)
     bits = torch.from_numpy(occupation.astype(np.int64))
     reference = bits[::2] + 2 * bits[1::2] if sz else bits
-    chains = reference.to(device).expand(local_chains, -1).contiguous()
-    state.sampler_state = SamplerState(chains)
+    if not args.resume:
+        state.initialize_chains(reference)
     estimator = LocalEnergyEstimator(method=args.method, threshold=0.01, n_draws=100)
     optimizer = torch.optim.Adam(model.parameters(), lr=0.008)
     vmc = VMC(H, state=state, estimator=estimator, optimizer=optimizer)

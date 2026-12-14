@@ -67,7 +67,7 @@ def use_certified_projection_runtime(device):
     """Admit the Ada runtime used to qualify the bounded projection kernels."""
     return (
         nvidia_arch(device) == (8, 9)
-        and "2.14" <= torch.__version__ < "2.15"
+        and torch.__version__.startswith(("2.12.", "2.14."))
         and torch.version.cuda == "12.6"
         and has_triton()
     )
@@ -97,6 +97,17 @@ def certified_projection_layout(weight, bias, orbitals):
 def use_nvidia_csr(device, execution):
     """Enable the tuned NVIDIA PyTorch sparse path independently of Triton."""
     return execution == "auto" and is_nvidia(device)
+
+
+def prefer_binary_matvec(device, execution, dtype, dimension, roots):
+    """Large full binary sectors with skinny FP64 blocks benefit from direct addressing."""
+    return (
+        dimension >= 1 << 18
+        and roots <= 4
+        and dtype == torch.float64
+        and use_nvidia_triton(device, execution)
+        and nvidia_arch(device) == (8, 9)
+    )
 
 
 def use_column_spmv(tuned, dtype, dimension, width):
@@ -148,16 +159,21 @@ def use_triton_metropolis(x):
     )
 
 
+def supports_graph_replay():
+    """Runtime with automatic registration of CUDA Graph generators."""
+    return torch.__version__.startswith("2.14.")
+
+
 def use_trajectory_graph(device):
     """Only capture on the device and runtime qualified for generator replay."""
-    return nvidia_arch(device) == (8, 9) and "2.14" <= torch.__version__ < "2.15"
+    return nvidia_arch(device) == (8, 9) and supports_graph_replay()
 
 
 def use_fp64_sampler_graph(device):
     """Capture FP64 short-block Metropolis replays with explicit generator registration."""
     return (
         nvidia_arch(device) == (8, 9)
-        and "2.12" <= torch.__version__ < "2.15"
+        and torch.__version__.startswith(("2.12.", "2.13.", "2.14."))
         and has_triton()
         and hasattr(torch.cuda.CUDAGraph, "register_generator_state")
     )
@@ -165,12 +181,14 @@ def use_fp64_sampler_graph(device):
 
 def use_fullsum_rhs_graph(device):
     """Capture pure-tensor FullSum TDVP stages on qualified Ada CUDA runtimes."""
-    return nvidia_arch(device) == (8, 9) and "2.12" <= torch.__version__ < "2.15"
+    return nvidia_arch(device) == (8, 9) and torch.__version__.startswith(
+        ("2.12.", "2.13.", "2.14.")
+    )
 
 
 def use_modern_inference_graph(device):
     """Capture qualified wavefunction evaluation on SM80 and SM89."""
-    return nvidia_arch(device) in {(8, 0), (8, 9)} and "2.14" <= torch.__version__ < "2.15"
+    return nvidia_arch(device) in {(8, 0), (8, 9)} and supports_graph_replay()
 
 
 def modern_fp64_lu_shape(order, count):

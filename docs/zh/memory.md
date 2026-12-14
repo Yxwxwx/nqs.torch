@@ -2,7 +2,7 @@
 
 [English](../memory.md) · [技术文档](README.md)
 
-在 `MCState` 上传入每个 rank 的 `MemoryPolicy`，可对采样 VMC 各阶段的工作区显存进行统一规划；独立计算 local energy 时，可将同一 `MemoryPolicy` 直接传给 `local_energy`。
+NVIDIA GPU 上的 `MCState`、`MultiState` 和独立 `local_energy` 默认使用 `memory="auto"`。每个 rank 根据空闲显存、进程分配上限与可复用的空闲段计算预算，为新增分配留出约 10% 余量。可用空间允许时，框架可扩大邻居批次、复用计算或保留 CUDA Graph。小任务只分配实际需要的空间。显式传入 `memory=None` 可关闭规划。CPU 默认不启用。
 
 ```python
 from nqs_torch.estimator import LocalEnergyEstimator

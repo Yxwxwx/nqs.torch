@@ -9,6 +9,7 @@ import torch
 
 from nqs_torch._dispatch import use_triton_fermion_moves
 
+from ._bonds import active_hop
 from ._hamiltonian import HamiltonianRule
 from ._independent import IndependentRule
 
@@ -39,6 +40,23 @@ class MetropolisRule(Protocol):
     """
 
     def __call__(self, space, x, *, generator) -> tuple[torch.Tensor, torch.Tensor | None]: ...
+
+
+def _check_move(x, proposed, correction):
+    if (
+        not isinstance(proposed, torch.Tensor)
+        or proposed.dtype != torch.int64
+        or proposed.device != x.device
+        or proposed.shape != x.shape
+    ):
+        raise ValueError("rules must return int64 proposals matching the chain batch")
+    if correction is not None and (
+        not isinstance(correction, torch.Tensor)
+        or correction.shape != (len(x),)
+        or correction.device != x.device
+        or not correction.is_floating_point()
+    ):
+        raise ValueError("proposal log ratios must be real [n_chains] on the same device")
 
 
 def _sweep_size(rule, size):
@@ -84,22 +102,25 @@ class ExchangeRule:
         return x.scatter(1, sites, x.gather(1, sites.flip(1))), None
 
 
-def _fermion_channels(space, x):
-    bits, ne, ms2 = space.fermion_layout
-    occupation = x if bits == 1 else torch.stack((x & 1, (x >> 1) & 1), dim=-1).flatten(1)
-    if ms2 is None:
-        populations = (ne,)
-        channels = occupation[:, None, :]
-    else:
-        populations = ((ne + ms2) // 2, (ne - ms2) // 2)
-        channels = occupation.reshape(len(x), -1, 2).transpose(1, 2)
-    return bits, occupation, channels, populations
-
-
-def _fermion_moves(space, x, generator, degree):
+def _fermion_layout(space, x):
     bits, ne, ms2 = space.fermion_layout
     populations = (ne,) if ms2 is None else ((ne + ms2) // 2, (ne - ms2) // 2)
     width = x.shape[1] * (bits if ms2 is None else 1)
+    return bits, ms2, populations, width
+
+
+def _fermion_channels(x, bits, ms2):
+    occupation = x if bits == 1 else torch.stack((x & 1, (x >> 1) & 1), dim=-1).flatten(1)
+    channels = (
+        occupation[:, None, :]
+        if ms2 is None
+        else occupation.reshape(len(x), x.shape[1], 2).transpose(1, 2)
+    )
+    return occupation, channels
+
+
+def _fermion_moves(space, x, generator, degree):
+    bits, ms2, populations, width = _fermion_layout(space, x)
     shape = (len(x), degree)
     channel = torch.randint(len(populations), shape, device=x.device, generator=generator)
     draws = [
@@ -113,7 +134,7 @@ def _fermion_moves(space, x, generator, degree):
         from nqs_torch._kernels.triton.sampler.excitation import fermion_moves
 
         return fermion_moves(x, channel, draws), None
-    _, occupation, channels, _ = _fermion_channels(space, x)
+    occupation, channels = _fermion_channels(x, bits, ms2)
     # Per spin channel, occupied IDs come first. Each list has a fixed length.
     positions = torch.arange(width, device=x.device)
     permutation = (positions + width * (channels == 0)).argsort(dim=-1)
@@ -138,17 +159,30 @@ def _fermion_moves(space, x, generator, degree):
 
 
 class FermionHopRule:
-    """Propose a global occupied-to-empty hop or a symmetric edge exchange.
+    """Propose a global hop or an exchange on a list of site pairs.
 
-    With pairs supplied, endpoints are local site positions in the chosen
-    orbital order. Unchanged occupations are null proposals.
+    Fixed pairs are sampled symmetrically, including blocked hops. With
+    active=True, sample a legal spin hop or one self loop and correct for
+    the different forward and reverse neighborhood sizes.
     """
 
-    def __init__(self, pairs=None):
-        self.pairs = None if pairs is None else tuple(tuple(map(index, p)) for p in pairs)
-        if self.pairs is not None and (not self.pairs or any(len(p) != 2 for p in self.pairs)):
-            raise ValueError("pairs must contain two site positions per edge")
+    def __init__(self, pairs=None, *, active=False):
+        self.active = active
+        if active and pairs is None:
+            raise ValueError("active hops require site pairs")
+        if pairs is not None:
+            pairs = tuple(tuple(map(index, pair)) for pair in pairs)
+            if not pairs or any(len(pair) != 2 for pair in pairs):
+                raise ValueError("pairs must contain two site positions per edge")
+            if active:
+                if any(i == j for i, j in pairs):
+                    raise ValueError("bonds must have distinct endpoints")
+                pairs = tuple(sorted({(min(i, j), max(i, j)) for i, j in pairs}))
+        self.pairs = pairs
         self._pairs_on = {}
+
+    def storage_tensors(self):
+        yield from self._pairs_on.values()
 
     def __call__(self, space, x, *, generator):
         if self.pairs is None:
@@ -159,6 +193,8 @@ class FermionHopRule:
             if any(i < 0 or i >= x.shape[1] for edge in self.pairs for i in edge):
                 raise ValueError("an orbital pair is outside the space")
             self._pairs_on[key] = x.new_tensor(self.pairs)
+        if self.active:
+            return active_hop(x, self._pairs_on[key], bits, generator)
         edge = torch.randint(len(self.pairs), (len(x),), device=x.device, generator=generator)
         spin = torch.randint(bits, (len(x),), device=x.device, generator=generator)
         site = self._pairs_on[key][edge]
@@ -237,6 +273,10 @@ class UniformExcitationRule:
         self.include_doubles = include_doubles
         self._layouts = {}
 
+    def storage_tensors(self):
+        for _, *tables in self._layouts.values():
+            yield from tables
+
     def _layout(self, device, width, populations):
         key = (device, width, populations, self.include_doubles)
         if key in self._layouts:
@@ -269,10 +309,14 @@ class UniformExcitationRule:
         return self._layouts[key]
 
     def __call__(self, space, x, *, generator):
-        bits, occupation, channels, populations = _fermion_channels(space, x)
-        width = channels.shape[-1]
+        bits, ms2, populations, width = _fermion_layout(space, x)
         total, limits, offsets, donors, acceptors = self._layout(x.device, width, populations)
         draw = torch.randint(total, (len(x),), device=x.device, generator=generator)
+        if use_triton_fermion_moves(x, bits, ms2):
+            from nqs_torch._kernels.triton.sampler.excitation import uniform_moves
+
+            return uniform_moves(x, draw, limits, offsets, donors, acceptors, populations), None
+        occupation, channels = _fermion_channels(x, bits, ms2)
         lower, i, j, stride = offsets[torch.searchsorted(limits, draw, right=True)].unbind(1)
         rank = draw - lower
         positions = torch.arange(width, device=x.device)
@@ -307,7 +351,8 @@ class CompositeRule:
     _weights: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        if not self.rules:
+        object.__setattr__(self, "rules", tuple(self.rules))
+        if not self.rules or not all(map(callable, self.rules)):
             raise ValueError("provide at least one Metropolis rule")
         if self.probabilities is not None:
             from math import isfinite
@@ -316,7 +361,10 @@ class CompositeRule:
                 not isfinite(p) or p <= 0 for p in self.probabilities
             ):
                 raise ValueError("provide one finite, positive weight per rule")
-            object.__setattr__(self, "probabilities", tuple(self.probabilities))
+            probabilities = tuple(map(float, self.probabilities))
+            if not isfinite(sum(probabilities)):
+                raise ValueError("sum of component weights must be finite")
+            object.__setattr__(self, "probabilities", probabilities)
 
     def storage_tensors(self):
         yield from self._weights.values()
@@ -330,6 +378,8 @@ class CompositeRule:
         return self._propose(space, x, tuples, generator=generator)
 
     def _propose(self, space, x, tuples, *, generator):
+        if not len(x):
+            return x, x.new_empty(0, dtype=torch.float64)
         if self.probabilities is None:
             selected = torch.randint(
                 len(self.rules), (len(x),), device=x.device, generator=generator
@@ -345,8 +395,32 @@ class CompositeRule:
         correction = torch.zeros(len(x), dtype=torch.float64, device=x.device)
         for i, rule in enumerate(self.rules):
             proposed, log_ratio = _propose_row(rule, space, x, tuples, generator=generator)
+            _check_move(x, proposed, log_ratio)
             mask = selected == i
             candidate = torch.where(mask[:, None], proposed, candidate)
             if log_ratio is not None:
                 correction = torch.where(mask, log_ratio, correction)
         return candidate, correction
+
+
+def _has_fermion_layout(space):
+    """Only the validated fixed-population encoding admits electron moves."""
+    try:
+        space.fermion_layout
+    except (AttributeError, ValueError):
+        return False
+    return True
+
+
+def _default_sweep(space, size):
+    if not _has_fermion_layout(space):
+        return ConstrainedRule()
+    single = UniformExcitationRule(include_doubles=False)
+    cycle = (single, single, single, ConstrainedRule())
+    # Preserve explicit attempt budgets, including one-step sweeps. For short
+    # or uneven sweeps randomize the same kernels instead of dropping jumps.
+    return (
+        cycle
+        if size is None or index(size) == len(cycle)
+        else CompositeRule((single, cycle[-1]), (0.75, 0.25))
+    )

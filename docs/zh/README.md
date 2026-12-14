@@ -22,10 +22,12 @@
 | --- | --- |
 | CPU、单卡与多 GPU 稀疏低能本征求解 | [稀疏 exact diagonalization](exact.md) |
 | exact、semistochastic 与 direct local energy 估计器 | [批量 local energy](local_energy.md) |
+| Metropolis 提案、独立 Born 抽样、链运动与有效样本数 | [Sampler](sampler.md) |
 | 抽样、SR / MinSR / MatrixFreeSR、多 GPU 并行与续算 | [Variational Monte Carlo](vmc.md) |
 | 顺序重叠惩罚、NES 多态 VMC、Ritz 分析与自旋诊断 | [激发态与多态 VMC](excited_states.md) |
 | 实/虚时间 FullSum TDVP、Monte Carlo tVMC 与续算 | [含时变分原理（TDVP / tVMC）](tdvp.md) |
 | 每个 rank 的工作区预算与行分片 / 隐式对偶 MinSR | [显存预算](memory.md) |
+| 终端、内存和 JSONL 输出，HDF5 恢复 | [训练日志与恢复](logging.md) |
 
 ### 波函数 ansatz
 

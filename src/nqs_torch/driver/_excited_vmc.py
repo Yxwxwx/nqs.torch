@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from inspect import signature
 from operator import index
-from resource import RUSAGE_SELF, getrusage
-from time import perf_counter
 from typing import Any
 
 import torch
@@ -16,7 +15,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.optimizer import solve_natural_gradient
 
-from ._loop import run_steps
+from ._loop import StepMonitor, apply_direction, chain_acceptance, finite_direction, run_steps
 
 
 class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
@@ -233,27 +232,13 @@ class ExcitedVMC:
 
         device = self.state.device
         parallel: SampleParallel = getattr(self.state, "parallel", SampleParallel())
-        timings: dict[str, float] = {}
-
-        def sync():
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-
-        def stage(name: str, fn, *args, **kwargs):
-            t0 = perf_counter() if diagnostics else 0.0
-            with torch.profiler.record_function(f"excited_vmc::{name}"):
-                value = fn(*args, **kwargs)
-            if diagnostics:
-                sync()
-                timings[name] = perf_counter() - t0
-            return value
-
-        if diagnostics:
-            sync()
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
-        t_start = perf_counter()
-
+        # A caller may replace the objective between steps.
+        evaluate = self.objective.evaluate
+        try:
+            reports = "diagnostics" in signature(evaluate).parameters
+        except (TypeError, ValueError):
+            reports = False
+        stage = StepMonitor("excited_vmc", device, diagnostics)
         need_tangent = self.preconditioner is not None
         refs = getattr(self.objective, "references", ())
         phase = "preflight_memory"
@@ -298,10 +283,11 @@ class ExcitedVMC:
                     before_collective(self.optimizer.zero_grad, set_to_none=True)
                     evaluation = stage(
                         "objective",
-                        self.objective.evaluate,
+                        evaluate,
                         self.H,
                         self.state,
                         need_tangent=need_tangent,
+                        **({"diagnostics": diagnostics} if reports else {}),
                     )
 
                     def _check_evaluation(result):
@@ -349,19 +335,27 @@ class ExcitedVMC:
                     def _prepare_update(result):
                         gradients = result.layout.unflatten(raw_dir)
                         ok = torch.isfinite(result.loss) & torch.isfinite(result.force).all()
-                        if solver_res is not None:
-                            ok &= torch.isfinite(raw_dir).all()
-                        # A finite FP64 direction may overflow a parameter's dtype.
-                        for grad in gradients:
-                            if grad.dtype != raw_dir.dtype:
-                                ok &= torch.isfinite(grad).all()
-                        if not bool(ok):
+                        ok &= finite_direction(raw_dir, gradients)
+                        # Publish the scalar summary with the mandatory validity fence.
+                        summary = torch.stack(
+                            (
+                                result.loss,
+                                result.physical_energy,
+                                result.energy_imag,
+                                result.force.norm(),
+                                ok,
+                            )
+                        )
+                        *metrics, valid = summary.tolist()
+                        if not valid:
                             raise _InvalidExcitedUpdate(
                                 "ExcitedVMC encountered nonfinite loss, force, or update direction"
                             )
-                        return gradients, float(result.force.norm())
+                        return gradients, metrics
 
-                    direction_tensors, grad_norm = before_collective(_prepare_update, evaluation)
+                    direction_tensors, (loss, physical_energy, energy_imag, grad_norm) = (
+                        before_collective(_prepare_update, evaluation)
+                    )
                     phase = "update_and_validate"
 
                     def _apply_update_and_validate(parameters):
@@ -371,9 +365,7 @@ class ExcitedVMC:
                             if monitor_update
                             else None
                         )
-                        for param, deriv in zip(parameters, direction_tensors, strict=True):
-                            param.grad = deriv
-                        self.optimizer.step()
+                        apply_direction(self.optimizer, parameters, direction_tensors)
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
                         if direction_norm is not None:
                             assert snapshot is not None
@@ -415,7 +407,7 @@ class ExcitedVMC:
                     # Deterministic per-attempt RNG advancement for BOTH sampler and estimator streams
                     torch.rand(attempt + 1, device=device, generator=self.state.sampler_rng)
                     torch.rand(attempt + 1, device=device, generator=self.state.estimator_rng)
-                    timings.clear()
+                    stage.timings.clear()
             else:
                 raise RuntimeError("ExcitedVMC exhausted its update attempts without a result")
 
@@ -428,49 +420,22 @@ class ExcitedVMC:
 
         acceptance_rate = None
         sampling_diag = None
-        peak_cpu = peak_gpu = reserved = None
-
         if diagnostics:
-            peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
-            if device.type == "cuda":
-                peak_gpu = torch.cuda.max_memory_allocated(device)
-                reserved = torch.cuda.max_memory_reserved(device)
-            peaks = torch.tensor(
-                [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
-            )
-            peak_cpu, _pg, _res = parallel.max_(peaks).tolist()
-            peak_gpu = _pg if device.type == "cuda" else None
-            reserved = _res if device.type == "cuda" else None
-
-            st = self.state.sampler_state
-            if st is not None and hasattr(st, "attempts"):
-                local_counters = [st.accepted, st.attempts, 1]
-            else:
-                local_counters = [0, 0, 0]
-            counters = torch.tensor(local_counters, device=device, dtype=torch.int64)
-            acc, att, has_st = parallel.sum_(counters).tolist()
-            acceptance_rate = (acc / att) if (has_st and att) else None
+            acceptance_rate = chain_acceptance(self.state, parallel, device)
             s_diag = getattr(self.state.sampling, "diagnostics", None)
             if isinstance(s_diag, dict) and s_diag:
                 sampling_diag = dict(s_diag)
 
-            sync()
-            seconds = perf_counter() - t_start
-            timed = torch.tensor([*timings.values(), seconds], device=device, dtype=torch.float64)
-            *times, seconds = parallel.max_(timed).tolist()
-            timings = dict(zip(timings, times, strict=True))
-        else:
-            sync()
-            seconds = perf_counter() - t_start
+        seconds, timings, peak_cpu, peak_gpu, reserved = stage.finish(parallel)
 
         return ExcitedVMCStep(
             iteration=self.iteration,
-            loss=float(evaluation.loss.item()),
-            physical_energy=float(evaluation.physical_energy.item()),
-            energy_imag=float(evaluation.energy_imag.item()),
+            loss=loss,
+            physical_energy=physical_energy,
+            energy_imag=energy_imag,
             gradient_norm=grad_norm,
             seconds=seconds,
-            stage_seconds=timings if diagnostics else None,
+            stage_seconds=timings,
             solver_residual=None if solver_res is None else float(solver_res.residual),
             solver_iterations=None if solver_res is None else int(solver_res.iterations),
             solver_dual_residual=(
@@ -486,10 +451,12 @@ class ExcitedVMC:
             atomic_step=self.atomic_step,
         )
 
-    def run(self, n_steps: int, *, callback=None, log_every: int = 1) -> ExcitedVMCStep | None:
+    def run(
+        self, n_steps: int, *, callback=None, log=None, log_every: int = 1
+    ) -> ExcitedVMCStep | None:
         """Run ``n_steps`` updates and return the final step record.
 
         Callbacks run strictly on the post-commit boundary so a callback failure
         never rolls back or replays an already-committed step.
         """
-        return run_steps(self, n_steps, callback, log_every)
+        return run_steps(self, n_steps, callback, log_every, log)

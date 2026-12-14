@@ -21,6 +21,8 @@ def trainable_parameters(model):
 @torch.enable_grad()
 def vjp(call, params, x, cotangent, *, chunk_size=4096) -> tuple[torch.Tensor, ...]:
     """Compute Re(Jᴴ cotangent) in real parameter coordinates by chunked VJPs."""
+    if cotangent.shape != (len(x),) or cotangent.device != x.device:
+        raise ValueError("VJP cotangent must be [B] on the configuration device")
     result = tuple(torch.zeros_like(p) for p in params)
     if not params:
         return result
@@ -54,9 +56,14 @@ def weighted_vjp(
         and len(params) > 1
         and all(p.dtype == params[0].dtype and p.device == params[0].device for p in params[1:])
     )
-    weighted = weights * target
 
     def local_gradient() -> torch.Tensor | tuple[torch.Tensor, ...]:
+        # Reject [B,1] inputs before broadcasting could allocate a [B,B] residual.
+        if weights.shape != (len(x),) or target.shape != (len(x),):
+            raise ValueError("VJP weights and target must be vectors [B]")
+        if weights.is_complex() or weights.device != x.device or target.device != x.device:
+            raise ValueError("VJP requires real weights and all rows on the same device")
+        weighted = weights.detach() * target.detach()
         if packed:
             from ._log_derivatives import flatten
 

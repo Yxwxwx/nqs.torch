@@ -26,7 +26,7 @@ from nqs_torch.gradient._amplitude import (
 from nqs_torch.local_energy._action import apply_operator
 from nqs_torch.memory import _inference_workspace
 
-from ._protocols import ObjectiveEvaluation
+from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
 def _eval_single_amp_grad(model, x: torch.Tensor, log_scale: torch.Tensor) -> torch.Tensor:
@@ -109,7 +109,13 @@ class AdaptiveBetaSchedule:
             raise ValueError("initial_beta must be finite and positive")
         if not isfinite(self.max_beta) or self.max_beta < self.initial_beta:
             raise ValueError("max_beta must be >= initial_beta")
-        if self.growth_factor <= 1.0 or self.window < 1 or self.overlap_threshold <= 0:
+        if (
+            not isfinite(self.growth_factor)
+            or self.growth_factor <= 1.0
+            or self.window < 1
+            or not isfinite(self.overlap_threshold)
+            or self.overlap_threshold <= 0
+        ):
             raise ValueError("invalid AdaptiveBetaSchedule parameters")
         self._current_beta = float(self.initial_beta)
         self._history = []
@@ -121,6 +127,8 @@ class AdaptiveBetaSchedule:
 
     def observe(self, max_overlap: float) -> float:
         assert self._history is not None and self._current_beta is not None
+        if not isfinite(max_overlap) or max_overlap < 0:
+            raise ValueError("max_overlap must be finite and nonnegative")
         self._history.append(float(max_overlap))
         if len(self._history) >= self.window:
             avg = sum(self._history) / len(self._history)
@@ -143,9 +151,17 @@ class AdaptiveBetaSchedule:
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
-        self._current_beta = float(state["current_beta"])
-        self._history = [float(v) for v in state["history"]]
-        self._updates = int(state["updates"])
+        current = float(state["current_beta"])
+        history = [float(v) for v in state["history"]]
+        updates = int(state["updates"])
+        if (
+            not self.initial_beta <= current <= self.max_beta
+            or updates < 0
+            or len(history) >= self.window
+            or any(not isfinite(v) or v < 0 for v in history)
+        ):
+            raise ValueError("invalid adaptive beta checkpoint")
+        self._current_beta, self._history, self._updates = current, history, updates
 
 
 class OverlapPenalty:
@@ -171,7 +187,7 @@ class OverlapPenalty:
         self.references = tuple(references)
         self.mode = mode
         self.beta_schedule = beta_schedule
-        self.rank_tol = float(rank_tol)
+        self.rank_tol = _rank_tolerance(rank_tol)
         self._beta_raw = beta
         self._validate_beta()
 

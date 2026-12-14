@@ -31,9 +31,21 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 在小维数扇区中，可用 `FullSumState(H.space, model)` 对整个扇区做无统计噪声的精确 Rayleigh 商与梯度计算，用于独立数值核对。
 
+## 查看同一批样本
+
+[Slater 示例](../../examples/slater_sampling.py) 在 16 个站点放置 5 个费米子。给定 `sampler` 和 `model`，可写成 `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`。原来的 `MCState(model, sampler, ...)` 继续可用。若自定义 sampler 自身也可调用，请用关键字传参。显式设置 `n_discard_per_chain` 时，Metropolis 每批在各链上丢弃指定数量的 sweep，原 sampler 保持不变。省略该参数则沿用 sampler 的首次热化和再热化设置。
+
+- `state.samples` 首次访问时抽样。单进程、16 条链、4,096 次观测得到零拷贝视图 `[16, 256, 16]`，依次是链、时间和站点。`state.samples[0, 0]` 是首条链保留的第一个组态。
+- `state.sample_batch` 保留原始的二维 `configurations`、权重和可选的链号、时间、重复次数。若最后一个 sweep 不完整，`samples` 直接返回二维组态。独立抽样也返回二维组态。AR tree 只存唯一组态，计算均值时须计入 `counts`，可直接使用 `state.expect(H)`。
+- `estimate`、`expect`、`expect_and_grad` 和 [采样诊断](sampler.md) 共用当前批次，随机 local energy 仍单独求值。需要新批次时调用 `state.sample()`。每次 VMC 更新都会重新抽样。checkpoint 恢复链和随机数流，临时批次不写盘。
+- `state.reset()` 清空批次并保留链，`state.reset(chains=True)` 同时清空链。修改样本数或正常更新参数、buffer 后批次自动失效。请将样本视为只读。修改 Python 闭包、hook、自定义抽样规则或没有版本计数器的 inference tensor 后手动 reset。自定义 sampler 可以用 `sampling_key` 属性返回随配置变化的不可变标识。
+- `state.n_samples_per_rank` 给出本 rank 合并前的抽样数。多卡时所有 rank 按相同顺序访问批次，任一 rank 的缓存失效都会使全组重新抽样。只想在 rank 0 打印时，先在所有 rank 获取视图。
+
 ## 抽样与自然梯度优化
 
 ### 抽样策略
+
+分子单、双激发、初始组态、格点跳跃及抽样诊断见 [Sampler](sampler.md)。
 
 - **马尔可夫链抽样（`MetropolisSampler`）。** 马尔可夫链在各步更新之间保持连续，每步提议前先按当前参数刷新链上组态的对数振幅。提议规则须能遍历目标对称扇区及波函数支撑集。固定电子数空间可使用 `UniformExcitationRule`，从单激发、双激发与一个空步中均匀提议。设置 `include_doubles=False` 可只保留单激发与空步。
 - **按序提案。** 给 `MetropolisSampler` 传入 `rule=(local, local, jump)`，每条链先做两次局部提案，再做一次跳转。每次提案单独进行 Hastings 判定，三次结束后保留一个样本。此时自动推断 `sweep_size=3`。若希望每次随机选择提案规则，使用 `CompositeRule`。请将规则顺序和冻结提案表的哈希写入 checkpoint 指纹。
@@ -80,7 +92,7 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
 ```
 
-如需结构化记录训练日志，可将 `JSONLLogger` 作为回调传入 `vmc.run(..., callback=logger, log_every=k)`；分布式场景下各阶段耗时记录最慢 rank 的时间。
+[训练日志和 HDF5 恢复](logging.md)介绍了 `vmc.run(..., log=..., log_every=k)` 的输出、并行写盘与恢复语义。
 
 ---
 

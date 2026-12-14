@@ -80,10 +80,17 @@ def solve_block(
         )
 
     basis = _orthogonalize(random(), cholesky=cholesky, shard=shard)
-    images = apply(basis)
-    products = basis.shape[1]
+    # Each rank owns only its local rows. Append columns without copying the
+    # entire Krylov space at each iteration, including after a thick restart.
+    storage = basis.new_empty((2, subspace, local_rows))
+    vectors, actions = storage.transpose(1, 2)
+    used = basis.shape[1]
+    vectors[:, :used] = basis
+    actions[:, :used] = apply(basis)
+    products = used
     restarts = 0
     for iteration in range(1, maxiter + 1):
+        basis, images = vectors[:, :used], actions[:, :used]
         projected = gram(basis, images)
         e, v = torch.linalg.eigh((projected + projected.mH) * 0.5)
         u, errors = _ritz_residual(basis, images, v[:, :k], e[:k])
@@ -97,14 +104,19 @@ def solve_block(
             restarts += 1
             keep = min(k + 2, basis.shape[1], subspace - k)
             ritz = v[:, :keep]
-            basis, images = basis @ ritz, images @ ritz
+            vectors[:, :keep] = basis @ ritz
+            actions[:, :keep] = images @ ritz
+            used = keep
+            basis = vectors[:, :used]
         delta = _orthogonalize(errors, basis, cholesky=cholesky, shard=shard)
         if not delta.shape[1]:
             delta = _orthogonalize(random(), basis, cholesky=cholesky, shard=shard)
-        free = min(d, subspace) - basis.shape[1]
+        free = subspace - used
         delta = delta[:, :free]
         if not delta.shape[1]:
             return e[:k], u, iteration, products, restarts
-        images = torch.cat((images, apply(delta)), dim=1)
+        end = used + delta.shape[1]
+        actions[:, used:end] = apply(delta)
+        vectors[:, used:end] = delta
         products += delta.shape[1]
-        basis = torch.cat((basis, delta), dim=1)
+        used = end

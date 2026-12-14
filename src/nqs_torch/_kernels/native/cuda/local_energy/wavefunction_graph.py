@@ -7,7 +7,7 @@ from typing import cast
 import torch
 
 from nqs_torch._backend import is_volta
-from nqs_torch._dispatch import graph_kernels, use_modern_inference_graph
+from nqs_torch._dispatch import graph_kernels, supports_graph_replay, use_modern_inference_graph
 from nqs_torch._native import native_operator
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
@@ -72,7 +72,7 @@ def replay_neighbors(model, states, chunk_size, *, external=False, workspace=Non
     if (
         len(states) < (1 if external else 2) * chunk_size
         or not 256 <= chunk_size <= 2048
-        or not "2.14" <= torch.__version__ < "2.15"
+        or not supports_graph_replay()
         or torch.is_grad_enabled()
         or torch.is_inference_mode_enabled()
         or torch.is_autocast_enabled()

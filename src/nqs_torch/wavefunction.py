@@ -41,6 +41,16 @@ class FactorLayout(NamedTuple):
 
 
 @_operation
+def prepare_metropolis(model, x):
+    """Optionally prepare evaluate(current, log_psi, proposed) for one trajectory.
+
+    Return absolute proposed logs in chain order or None for ordinary forward.
+    The current rows can change at every call. Never assume a move was accepted.
+    """
+    return model(x)
+
+
+@_operation
 def prepare_neighbors(model, x, *, n_neighbors):
     """Prepare one compact batch. Accept legacy pairs at the operation boundary."""
     value = model(x, n_neighbors=n_neighbors)

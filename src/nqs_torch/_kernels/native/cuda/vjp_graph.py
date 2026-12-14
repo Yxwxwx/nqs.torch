@@ -4,6 +4,7 @@ import torch
 from torch import nn
 
 from nqs_torch._backend import is_volta
+from nqs_torch._dispatch import supports_graph_replay
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 
 from ._graph import model_graph_key
@@ -20,7 +21,7 @@ def eligible_execution(model, x, chunk_size):
         id(model) not in execution._graphs
         or not 32 <= rows <= min(256, chunk_size)
         or rows.bit_count() != 1
-        or not "2.14" <= torch.__version__ < "2.15"
+        or not supports_graph_replay()
         or torch.is_inference_mode_enabled()
         or torch.is_autocast_enabled()
         or torch.compiler.is_compiling()

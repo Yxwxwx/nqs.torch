@@ -256,7 +256,11 @@ def solve_natural_gradient(
         gram_storage = 8 * rows * (max(layout.counts) + 11) if layout.sharded else gram_bytes
         dense_peak = max(peak_design, dense_operands + gram_storage)
         if getattr(tangent, "residual_shape", None) is not None and dense_peak > budget:
-            if solver._legacy_solver and block_columns and gram_bytes + 32 * parameters <= budget:
+            if (
+                solver._replicated_cholesky
+                and block_columns
+                and gram_bytes + 32 * parameters <= budget
+            ):
                 if blocked_peak > budget:
                     available = budget - 32 * parameters - 8 * rows**2
                     block_columns = min(block_columns, available // max(1, build_per_column))

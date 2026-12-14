@@ -1,8 +1,11 @@
 """Direct sampling of compiled local operator paths, including exact self-connections."""
 
+from math import log
+
 import numpy as np
 import torch
 
+from ._path_masks import path_masks
 from ._proposal import RNG_STEPS, ConnectionEvents, categorical, static_cdf
 
 _SLOT_WORKSPACE = 1 << 17
@@ -11,9 +14,11 @@ _SLOT_WORKSPACE = 1 << 17
 class RowProposal:
     """Each weak event identifies one compiled (group, slot) before looking up its row."""
 
-    def __init__(self, plan, threshold, device):
+    def __init__(self, plan, threshold, device, triton=False):
         self.constant = plan.constant
         self.dtype = plan.dtype
+        self.masks = path_masks(plan, device) if triton else None
+        fixed_slots = []
         groups, parity, _ = plan._on(torch.device("cpu"))
         self.parity = parity.to(device)
         self.groups = []
@@ -39,6 +44,9 @@ class RowProposal:
             weak_groups.append(np.full(len(weak), gid, dtype=np.int64))
             weak_slots.append(weak)
             weak_logs.append(log_bounds[weak])
+            if self.masks is not None:
+                fixed_slots.append(np.flatnonzero(diagonal | strong))
+                continue
             self.groups.append(
                 (
                     tuple(t.to(device) for t in group),
@@ -50,11 +58,62 @@ class RowProposal:
         group = np.concatenate(weak_groups) if weak_groups else np.empty(0, np.int64)
         slot = np.concatenate(weak_slots) if weak_slots else np.empty(0, np.int64)
         order = logs.argsort(kind="stable")
+        if self.masks is not None:
+            offsets = np.cumsum([0] + [len(g[0]) for g in plan._groups])
+            self.fixed = torch.as_tensor(
+                np.concatenate([s + o for s, o in zip(fixed_slots, offsets)]), device=device
+            )
+            slot = slot + offsets[group]
+            self.bits = self.masks.bits
+            # Preserve the portable draw partition while sharing subsequent forwards.
+            self.packed_slots = (
+                max(1, len(self.fixed)) if len(self.fixed) <= _SLOT_WORKSPACE // 64 else 0
+            )
         self.weak_group, self.weak_slot, self.cdf = (
             torch.as_tensor(a, device=device)
             for a in (group[order], slot[order], static_cdf(logs[order]))
         )
         self.groups = tuple(self.groups)
+
+    @staticmethod
+    def draw_limit(n_draws):
+        return min(64, max(1, _SLOT_WORKSPACE // n_draws))
+
+    def sample_packed(self, x, *, n_draws, generator, max_events):
+        """Filter deterministic paths and sampled paths together before decoding any kets."""
+        assert self.masks is not None
+        slots = self.fixed
+        multiplier = None
+        if len(self.cdf):
+            drawn, log_p, _ = self._draw_slots(x, n_draws, generator)
+            slots = torch.cat((slots.expand(len(x), -1), drawn.view(len(x), n_draws)), dim=1)
+            multiplier = -log_p.view(len(x), n_draws) - log(n_draws)
+        centers, keys, values = self.masks.evaluate(x, slots)
+        changed = keys != centers[:, None]
+        diagonal = self.constant + torch.where(changed, 0, values).sum(1)
+        row, col = torch.where(changed & (values != 0))
+        if max_events is not None and len(row) > max_events:
+            raise MemoryError("direct path events exceed the action workspace")
+        offsets = torch.searchsorted(row, torch.arange(len(x) + 1, device=x.device))
+        if multiplier is None:
+            weights = values.new_zeros(len(row))
+        else:
+            weak = col - len(self.fixed)
+            weights = torch.where(weak >= 0, multiplier[row, weak.clamp_min(0)], 0)
+        return (
+            centers,
+            diagonal,
+            offsets,
+            keys[row, col],
+            values[row, col],
+            weights,
+            slots.shape[-1],
+        )
+
+    def _draw_slots(self, x, n_draws, generator):
+        rng = torch.randint(RNG_STEPS, (len(x) * n_draws,), device=x.device, generator=generator)
+        event, log_p = categorical(self.cdf, rng)
+        return self.weak_slot[event], log_p, event
 
     def _selected(self, x, group, row, slot):
         sites, targets, weights, coeffs, parity_sites = group
@@ -91,6 +150,13 @@ class RowProposal:
     def deterministic(self, x):
         """Evaluate the constant, potential self-connections, and strong paths."""
         diagonal = torch.full((len(x),), self.constant, dtype=self.dtype, device=x.device)
+        if self.masks is not None:
+            events = []
+            for slots in self.fixed.split(max(1, _SLOT_WORKSPACE // max(1, len(x)))):
+                centers, keys, values = self.masks.evaluate(x, slots)
+                diagonal += torch.where(keys == centers[:, None], values, 0).sum(1)
+                events.append(self.masks.compact(x, centers, keys, values))
+            return diagonal, self._combine(x, events)
         events = []
         block = max(1, _SLOT_WORKSPACE // max(len(x), 1))
         for group, self_slots, strong in self.groups:
@@ -109,10 +175,12 @@ class RowProposal:
             return None
         if not n_draws:
             raise ValueError("n_draws must be positive when the proposal has a weak tail")
+        slots, log_p, event = self._draw_slots(x, n_draws, generator)
+        if self.masks is not None:
+            slots = slots.view(len(x), n_draws)
+            return self.masks.compact(x, *self.masks.evaluate(x, slots), log_p.view_as(slots))
         row = torch.arange(len(x), device=x.device).repeat_interleave(n_draws)
-        rng = torch.randint(RNG_STEPS, (len(row),), device=x.device, generator=generator)
-        event, log_p = categorical(self.cdf, rng)
-        groups, slots = self.weak_group[event], self.weak_slot[event]
+        groups = self.weak_group[event]
         events = []
         for gid, (group, _, _) in enumerate(self.groups):
             selected = (groups == gid).nonzero().flatten()
@@ -127,6 +195,8 @@ class RowProposal:
             return ConnectionEvents(
                 x.new_empty(0), x[:0], torch.empty(0, dtype=self.dtype, device=x.device)
             )
+        if len(events) == 1:
+            return events[0]
         row, states, values, log_p, _ = zip(*events)
         return ConnectionEvents(
             torch.cat(row),

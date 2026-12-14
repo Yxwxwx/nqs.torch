@@ -174,6 +174,7 @@ def _deserialize_sampler_state(payload, existing, device):
             accepted=int(payload["accepted"]),
             attempts=int(payload["attempts"]),
             guide_identity=payload.get("guide_identity"),
+            needs_burn_in=bool(payload.get("needs_burn_in", False)),
         )
     if kind == "custom":
         if existing is None or not hasattr(existing, "set_state"):
@@ -366,7 +367,7 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
             if _dynamics_metadata(file) != expected:
                 raise ValueError("checkpoint changed while opening it across ranks")
             shared = {
-                "model": _hdf5.read(file["model"]),
+                "model": _hdf5.read_model(file["model"], device),
                 "dynamics": _hdf5.read(file["dynamics"]),
             }
             ranks = file["ranks"]
@@ -714,7 +715,7 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
             if _excited_metadata(file) != expected:
                 raise ValueError("checkpoint changed while opening it across ranks")
             shared = {
-                "model": _hdf5.read(file["model"]),
+                "model": _hdf5.read_model(file["model"], device),
                 "optimizer": _hdf5.read(file["optimizer"]),
                 "excited": _hdf5.read(file["excited"]),
                 "references": _hdf5.read(file["references"]),
@@ -1051,7 +1052,7 @@ def load_checkpoint(vmc, path, *, fingerprint):
                 if _metadata(file) != expected:
                     raise ValueError("checkpoint changed while opening it across ranks")
                 shared = {
-                    "model": _hdf5.read(file["model"]),
+                    "model": _hdf5.read_model(file["model"], device),
                     "optimizer": _hdf5.read(file["optimizer"]),
                     "iteration": int(cast(SupportsInt, file.attrs["iteration"])),
                 }

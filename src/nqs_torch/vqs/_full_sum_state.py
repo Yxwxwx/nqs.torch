@@ -15,6 +15,7 @@ from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
+from nqs_torch.hamiltonian._sector_rows import SectorRows
 from nqs_torch.hilbert._configuration import bounded_dimension
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import prepare_log_adjoint
@@ -293,13 +294,14 @@ class FullSumState:
             self._csr_bytes -= cached[2][1]
             del cached
         available = self._available()
-        assembly = _csr_budget(H, self._count) * (1 if device.type == "cpu" else 2)
-        assembly += _bytes_per_row(H)
+        rows = SectorRows(H, torch.device("cpu"), self.execution)
+        assembly = _csr_budget(rows, self._count) * (1 if device.type == "cpu" else 2)
+        assembly += _bytes_per_row(rows)
         if not self._count or assembly > available:
             return None, 0
         self._evict_csr(available - assembly, self._csr_max_entries - 1)
         csr = build_csr(
-            H, self._offset, self._count, device, available - self._csr_bytes, self.chunk_size
+            rows, self._offset, self._count, device, available - self._csr_bytes, self.chunk_size
         )
         entry = (H, settings, csr)
         self._csr = entry

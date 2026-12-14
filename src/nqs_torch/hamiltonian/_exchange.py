@@ -19,13 +19,16 @@ def exchange_tables(h, dtype, *, reverse=False, allow_flips=False):
             return None
         for left, target, matrix, coeff in zip(sites, states, weights, coeffs):
             shifts = tuple(n - 1 - int(pos) if reverse else int(pos) for pos in left)
+            # A repeated shift flips one bit and selects table entries 0 and 3.
+            if len(shifts) == 1:
+                shifts = shifts * 2
             positions = np.arange(len(left))
             for bra in product((0, 1), repeat=len(left)):
                 amplitude = coeff * matrix[positions, bra].prod()
                 if amplitude == 0:
                     continue
                 changed = tuple(target[positions, bra])
-                key = bra[0] if len(bra) == 1 else 2 * bra[0] + bra[1]
+                key = 2 * bra[0] + bra[-1]
                 if bra == changed:
                     diagonals[shifts][key] += amplitude
                 elif allow_flips and all(a != b for a, b in zip(bra, changed, strict=True)):
@@ -49,6 +52,7 @@ class PackedExchangeRows:
         self._devices = {}
 
     def packed(self, x, nvidia, *, padded=False):
+        # Preserve compact neighbor order for seeded sampling and public row queries.
         if self._padded_only and not (nvidia and padded):
             return None
         if nvidia:
@@ -81,17 +85,9 @@ class PackedExchangeRows:
 
 
 def _pair_tables(terms):
-    sites, weights = [], []
-    for positions, values in terms.items():
-        if len(positions) == 1:
-            # Duplicating a site produces lookup indices 0 and 3 and one XOR bit.
-            positions = positions * 2
-            values = values[[0, 0, 0, 1]]
-        sites.append(positions)
-        weights.append(values)
     return (
-        np.asarray(sites, dtype=np.int32).reshape(-1, 2),
-        np.asarray(weights, dtype=np.float64).reshape(-1, 4),
+        np.asarray(list(terms), dtype=np.int32).reshape(-1, 2),
+        np.asarray(list(terms.values()), dtype=np.float64).reshape(-1, 4),
     )
 
 
@@ -105,6 +101,6 @@ def lower_exchange(h):
     if tables is not None:
         return PackedExchangeRows(*tables, h._plan.constant)
     tables = exchange_tables(h, np.float64, allow_flips=True)
-    if tables is not None:
-        return PackedExchangeRows(*tables, h._plan.constant, padded_only=True)
-    return None
+    return (
+        None if tables is None else PackedExchangeRows(*tables, h._plan.constant, padded_only=True)
+    )

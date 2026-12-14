@@ -135,7 +135,7 @@ class MinSR(_EnergySR):
             raise ValueError("MinSR requires 0 < tolerance < 1 and positive max_steps")
 
     @property
-    def _legacy_solver(self):
+    def _replicated_cholesky(self):
         return self.gram_storage == "replicated" and self.solver == "cholesky"
 
     def _layout(self, counts, parallel, replicated_bytes, budget, *, device=None, components=1):
@@ -221,7 +221,7 @@ class MinSR(_EnergySR):
     def _solve_target_with_force(
         self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None, euclidean=False
     ):
-        if not self._legacy_solver and qgt.parallel.group is not None and not coordinated():
+        if not self._replicated_cholesky and qgt.parallel.group is not None and not coordinated():
             with coordination_scope(qgt.parallel, qgt.design.device):
                 return self._solve_target_with_force(
                     qgt,
@@ -359,7 +359,7 @@ class MinSR(_EnergySR):
             local = vector[offset : offset + len(rows)]
             return parallel.sum_(before_collective(torch.mv, rows.T, local))
 
-        if self._legacy_solver:
+        if self._replicated_cholesky:
             gram.diagonal().add_(shift)
             coefficients = before_collective(positive_definite, gram, epsilon)
             iterations, dual = 1, None
@@ -429,7 +429,7 @@ class MinSR(_EnergySR):
         euclidean=False,
     ):
         """Solve the sample-space system for an explicit complex or real target."""
-        if not self._legacy_solver and parallel.group is not None and not coordinated():
+        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self.direction_target(
                     model,
@@ -465,7 +465,7 @@ class MinSR(_EnergySR):
             or getattr(self.solve, "__func__", None) is not MinSR.solve
         ):
             return None
-        if not self._legacy_solver and parallel.group is not None and not coordinated():
+        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self._direction_with_force(
                     model, estimate, chunk_size=chunk_size, parallel=parallel
@@ -486,7 +486,7 @@ class MinSR(_EnergySR):
         return self._solve_with_force(qgt, estimate.centered_values, counts)
 
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
-        if not self._legacy_solver and parallel.group is not None and not coordinated():
+        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self.direction(
                     model, estimate, gradient, chunk_size=chunk_size, parallel=parallel
@@ -512,7 +512,7 @@ class MinSR(_EnergySR):
         p, b = derivatives.n_parameters, len(derivatives.x)
         if (
             parallel.size == 1
-            and self._legacy_solver
+            and self._replicated_cholesky
             and b
             and p
             and real_log_derivatives(derivatives.model) is True
@@ -550,7 +550,7 @@ class MinSR(_EnergySR):
         )
         gram_bytes = 8 * n * (max(layout.counts) + 11) if layout.sharded else 24 * n**2
         work = 96 * b * p + 8 * n * width + gram_bytes
-        if parallel.size == 1 and self._legacy_solver and b and p:
+        if parallel.size == 1 and self._replicated_cholesky and b and p:
             # Only the complex Jacobian survives between derivative chunks.
             # Centering and solving each use at most three B x P complex
             # buffers for the scalar-shift path, after jacrev has returned.
@@ -577,7 +577,7 @@ class MinSR(_EnergySR):
         # three zero blocks. Keep the collective layout fixed on multiple ranks.
         if (
             parallel.size == 1
-            and self._legacy_solver
+            and self._replicated_cholesky
             and b >= 512
             and not torch.count_nonzero(jacobian.imag)
         ):

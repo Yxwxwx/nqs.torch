@@ -113,12 +113,9 @@ def phase_aligned_ray_distance(z_a: torch.Tensor, z_b: torch.Tensor, parallel) -
     zb = z_b.to(torch.complex128)
     overlap = parallel.sum_(torch.vdot(za, zb))
     mag = overlap.abs()
-    if float(mag.item()) > 0.0:
-        # vdot(za, phase * zb) = phase * overlap = |overlap| > 0 when phase = conj(overlap)/|overlap|
-        phase = overlap.conj() / mag
-        diff = za - phase * zb
-    else:
-        diff = za - zb
+    # Avoid a device synchronization to handle orthogonal states.
+    phase = torch.where(mag > 0, overlap.conj(), 1) / torch.where(mag > 0, mag, 1)
+    diff = za - phase * zb
     dist_sq = parallel.sum_(diff.abs().square().sum()).real
     return float(dist_sq.clamp_min(0.0).sqrt().item())
 
@@ -205,7 +202,7 @@ class ExplicitRK:
                 raise ValueError("max_rejections must be positive")
             if not (0 < self.safety < 1):
                 raise ValueError("safety must be in (0, 1)")
-            if not (0 < self.min_factor < 1 < self.max_factor):
+            if not (0 < self.min_factor < 1 < self.max_factor and isfinite(self.max_factor)):
                 raise ValueError("require 0 < min_factor < 1 < max_factor")
             if not callable(self.norm) and self.norm not in ("state", "qgt", "parameter"):
                 raise ValueError("norm must be 'state', 'qgt', 'parameter', or a callable")
@@ -361,6 +358,8 @@ class ExplicitRK:
         )
         # Drop stage-0 metric reference after error evaluation
         stage0_metric_matvec = None
+        if error_ratio < 0:
+            raise ValueError("adaptive error norm must be nonnegative")
         if not isfinite(error_ratio):
             return RKAttemptResult(
                 accepted=False,
@@ -426,6 +425,9 @@ class ExplicitRK:
             )
         if self.norm == "parameter":
             scale = self.atol + self.rtol * torch.maximum(theta_high.abs(), theta_low.abs())
+            # With purely relative tolerance both endpoints may be exactly
+            # zero in a coordinate. A zero error then contributes zero.
+            scale = torch.where((scale == 0) & (err_vec == 0), 1, scale)
             return float((err_vec / scale).square().mean().sqrt().item())
         if self.norm == "qgt":
             if raw_metric_matvec is None:

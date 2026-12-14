@@ -31,9 +31,21 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 In small symmetry sectors, `FullSumState(H.space, model)` evaluates the exact Rayleigh quotient and gradient over the entire sector, providing a noise-free numerical check.
 
+## Inspect one draw
+
+The [Slater example](../examples/slater_sampling.py) places five fermions on 16 sites. With a sampler and a model, use `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)`. The original `MCState(model, sampler, ...)` also works. Use keywords if a custom sampler is itself callable. An explicit `n_discard_per_chain` discards that many sweeps on every Metropolis draw without changing the original sampler. Omit it to keep separate initial and subsequent warmups.
+
+- Reading `state.samples` draws lazily. On one rank with 16 chains, 4,096 observations give a zero-copy view of shape `[16, 256, 16]` in chain, time, site order. `state.samples[0, 0]` is the first retained configuration of chain zero.
+- `state.sample_batch` retains flat `configurations`, weights and any chain IDs, time IDs and counts. For a partial final sweep or independent sampling, `samples` returns the flat rows directly. AR tree sampling stores only distinct rows. Include their `counts` when averaging or use `state.expect(H)`.
+- `estimate`, `expect`, `expect_and_grad` and [sampling diagnostics](sampler.md) share the current batch. Stochastic local energies are evaluated separately. Call `state.sample()` to draw again. Each VMC update takes a fresh batch. Checkpoints restore chains and RNG streams and omit the temporary batch.
+- `state.reset()` drops the batch while preserving chains. Use `state.reset(chains=True)` to restart chains too. Changing the sample count or updating parameters or buffers through ordinary PyTorch operations invalidates the batch. Treat samples as read-only. Reset manually after changing closures, hooks, custom rules or inference tensors without version counters. A custom sampler can expose a `sampling_key` property returning an immutable identifier for its current settings.
+- `state.n_samples_per_rank` counts local draws before compression. With a process group, access batches in the same order on every rank. One stale rank triggers a group redraw. Fetch the view on all ranks before printing on rank zero.
+
 ## Samplers and natural-gradient preconditioners
 
 ### Sampling
+
+See [Samplers](sampler.md) for molecular excitations, initial configurations, lattice hops and chain diagnostics.
 
 - **Markov-chain sampling (`MetropolisSampler`).** Chains persist across parameter updates, with their log amplitudes refreshed at the current parameters before proposing moves. Choose a proposal rule that is ergodic on both the target symmetry sector and the wavefunction's support. For fixed-electron spaces, `UniformExcitationRule` samples uniformly over singles, doubles and a null move. Use `include_doubles=False` to restrict moves to singles and the null move.
 - **Ordered moves.** Pass `rule=(local, local, jump)` to `MetropolisSampler` to make two local proposals followed by a jump. Each move gets its own Hastings decision. The sampler retains one observation per chain after all three moves and infers `sweep_size=3`. Use a single `CompositeRule` to choose a proposal at random on each attempt. Record the order and any frozen table hashes in the checkpoint fingerprint.
@@ -80,7 +92,7 @@ python examples/molecular_vmc.py --input n2-rhf.npz \
   --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
 ```
 
-Pass a `JSONLLogger` via `vmc.run(..., callback=logger, log_every=k)` to record structured per-step diagnostics; in distributed runs, stage timings report the slowest rank.
+[Training logs and HDF5 restart](logging.md) covers `vmc.run(..., log=..., log_every=k)`, distributed reporting and checkpoint I/O.
 
 ---
 

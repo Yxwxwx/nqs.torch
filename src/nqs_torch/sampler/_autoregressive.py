@@ -101,6 +101,11 @@ class AutoregressiveSampler:
         self.diagnostics = {}
         self._compiled = None
 
+    @property
+    def sampling_key(self):
+        """Identify the sample representation used by a variational state."""
+        return id(self.space), self.method
+
     def compile(self):
         """Explicitly compile the fixed-shape binary IID loop for tensor-only conditionals."""
         if (
@@ -240,6 +245,9 @@ class AutoregressiveSampler:
                     else self._iid(*args, compiled=compiled)
                 )
             # Check completed amplitudes before handing the batch to the estimator.
+            if self.validate and result.counts is not None:
+                if (result.counts <= 0).any() or result.counts.sum() != n_samples:
+                    raise NumericalValueError("autoregressive tree lost sample multiplicities")
             if mixed and not self.validate:
                 logs = result.log_psi
                 if logs is None or not torch.isfinite(logs).all():

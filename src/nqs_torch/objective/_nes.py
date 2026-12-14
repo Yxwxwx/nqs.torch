@@ -36,7 +36,7 @@ from nqs_torch.local_energy._action import (
 )
 from nqs_torch.memory import _inference_workspace
 
-from ._protocols import ObjectiveEvaluation
+from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
 def _eval_family_amp_grad(family, x: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -122,13 +122,15 @@ class NES:
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
         self.energy_reduction = energy_reduction
-        self.rank_tol = float(rank_tol)
+        self.rank_tol = _rank_tolerance(rank_tol)
         self.coalesce_tuples = coalesce_tuples
 
     def _reduction_factor(self, k: int) -> float:
         return 1.0 if self.energy_reduction == "sum" else 1.0 / float(k)
 
-    def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation:
+    def evaluate(
+        self, H, state, *, need_tangent: bool = False, diagnostics: bool = True
+    ) -> ObjectiveEvaluation:
         """Evaluate NES objective, joint force, and optional joint Grassmann/wedge metric."""
         scope = (
             coordination_scope(state.parallel, state.device)
@@ -138,7 +140,7 @@ class NES:
         with scope:
             if getattr(state.sampling, "is_exact_sum", False):
                 return self._evaluate_fullsum(H, state, need_tangent=need_tangent)
-            return self._evaluate_mc(H, state, need_tangent=need_tangent)
+            return self._evaluate_mc(H, state, need_tangent=need_tangent, diagnostics=diagnostics)
 
     def _evaluate_fullsum(self, H, state, *, need_tangent: bool) -> ObjectiveEvaluation:
         family = state.model
@@ -405,7 +407,9 @@ class NES:
             revision=layout.version_signature(),
         )
 
-    def _evaluate_mc(self, H, state, *, need_tangent: bool) -> ObjectiveEvaluation:
+    def _evaluate_mc(
+        self, H, state, *, need_tangent: bool, diagnostics: bool
+    ) -> ObjectiveEvaluation:
         family = state.model
         k = int(getattr(family, "n_states", 1))
         parallel: SampleParallel = state.parallel
@@ -514,6 +518,7 @@ class NES:
                 scale_factor,
                 work_dtype,
                 need_tangent,
+                diagnostics,
             )
 
         return self._mc_guided_amplitude(
@@ -551,6 +556,7 @@ class NES:
         scale_factor: float,
         work_dtype: torch.dtype,
         need_tangent: bool,
+        diagnostics: bool,
     ) -> ObjectiveEvaluation:
         b, k, n_sites = x_tuples.shape
         device = x_tuples.device
@@ -568,7 +574,11 @@ class NES:
                 # Phi^{-1}: shape [B, K, K] where (Phi^{-1})_{a, i} satisfies Tr(Phi^{-1} dPhi) = sum_{i,a} (Phi^{-1})_{a,i} dPhi_{i,a}
                 Phi_inv_i = torch.linalg.lu_solve(lu, pivots, eye)
                 eps_loc_i = L_loc_i.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # [B]
-                return weight_nes_matrix(L_loc_i, weights, col_offsets), Phi_inv_i, eps_loc_i
+                return (
+                    (weight_nes_matrix(L_loc_i, weights, col_offsets) if diagnostics else None),
+                    Phi_inv_i,
+                    eps_loc_i,
+                )
 
             weighted_local, Phi_inv, eps_loc = before_collective(_factor_and_solve)
 
@@ -785,12 +795,6 @@ class NES:
                 complex_residual=is_c_born,
             )
 
-        # Optional direct NES mean matrix <Phi^{-1} B> = S^{-1} H diagnostic (retaining complex eigenvalues!)
-        L_mean = parallel.sum_(weighted_local.sum(dim=0))
-        nes_direct_eigs = (
-            torch.linalg.eigvals(L_mean) if k > 0 else torch.empty(0, dtype=torch.complex128)
-        )
-        nes_direct_eigs = nes_direct_eigs[nes_direct_eigs.real.argsort(stable=True)]
         diag = {
             "route": "B_nes",
             "mode": "born",
@@ -798,11 +802,27 @@ class NES:
             "n_states": k,
             "n_tuples_local": batch.n_tuples,
             "n_evaluated_tuples_local": b,
-            "energy_sum_real": float(energy_real.item()),
-            "energy_sum_imag": float(energy_imag.item()),
-            "nes_direct_eigenvalues_real": nes_direct_eigs.real.tolist(),
-            "nes_direct_eigenvalues_imag": nes_direct_eigs.imag.tolist(),
         }
+        if diagnostics:
+            # The non-Hermitian diagnostic spectrum requires a collective
+            # and a host synchronization. Neither contributes to the force.
+            assert weighted_local is not None
+            mean_matrix = parallel.sum_(weighted_local.sum(dim=0))
+            spectrum = torch.linalg.eigvals(mean_matrix)
+            spectrum = spectrum[spectrum.real.argsort(stable=True)]
+            pairs = torch.cat(
+                (
+                    torch.stack((energy_real, energy_imag)).reshape(1, 2),
+                    torch.view_as_real(spectrum),
+                )
+            )
+            re, im = pairs.T.tolist()
+            diag.update(
+                energy_sum_real=re[0],
+                energy_sum_imag=im[0],
+                nes_direct_eigenvalues_real=re[1:],
+                nes_direct_eigenvalues_imag=im[1:],
+            )
         return ObjectiveEvaluation(
             loss=loss.detach(),
             physical_energy=(energy_real * scale_factor).detach(),

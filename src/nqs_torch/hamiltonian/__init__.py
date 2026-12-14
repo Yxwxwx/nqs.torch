@@ -32,6 +32,7 @@ __all__ = [
     "PackedRows",
     "PreparedRows",
     "prepare_rows",
+    "prepare_connections",
 ]
 
 
@@ -77,6 +78,16 @@ def _with_execution(method, execution, *, opaque_keyword=False):
             for p in parameters
         )
     return partial(method, execution=execution) if accepts_keyword else method
+
+
+@_operation
+def prepare_connections(prepare, *, threshold, device, execution="auto"):
+    """Resolve a direct proposal supplied by the operator or a registered adapter."""
+    if getattr(prepare, "__func__", None) is Hamiltonian.prepare_connections:
+        if getattr(prepare.__self__.connections, "__func__", None) is not Hamiltonian.connections:
+            return None
+        return prepare(threshold=threshold, device=device, execution=execution)
+    return _with_execution(prepare, execution)(threshold=threshold, device=device)
 
 
 def _row_query(h, execution, *, validated=False, opaque_keyword=False):
@@ -453,7 +464,7 @@ class Hamiltonian:
             from ._row_proposal import RowProposal
 
             build = RowProposal
-            specialized = ()
+            specialized = (use_nvidia_triton(torch.device(device), execution),)
         elif self._plan.ne is not None:
             from ._qc_proposal import MolecularProposal
 

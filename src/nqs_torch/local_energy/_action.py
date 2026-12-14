@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import isfinite, log
+from math import isfinite
 from operator import index
 from typing import Literal, cast
 
@@ -42,7 +42,7 @@ from ._api import (
     _sample_packed_block,
     _unique_state_rows,
 )
-from ._sampling import check_generator, row_events
+from ._sampling import check_generator, direct_events, event_terms, row_events
 
 ActionMethod = Literal["exact", "semistochastic", "direct"]
 
@@ -383,18 +383,12 @@ def _sample_semistochastic_edges(diagonal, offsets, states, values, threshold, d
 
 
 def _event_rows(diagonal, strong, weak, draws):
-    rows, states, values = strong.rows, strong.states, strong.values
-    multiplier = None
-    if weak is not None:
-        assert weak.log_probability is not None
-        order = torch.cat((rows, weak.rows)).argsort(stable=True)
-        rows = torch.cat((rows, weak.rows))[order]
-        states = torch.cat((states, weak.states))[order]
-        values = torch.cat((values, weak.values))[order]
-        reweight = -weak.log_probability - log(draws)
-        multiplier = torch.cat((reweight.new_zeros(len(strong.values)), reweight))[order]
+    rows, states, values, multiplier = event_terms(strong, weak, draws)
+    # Even deterministic events may be grouped by operator path, not by bra.
+    rows, order = rows.sort(stable=True)
     boundaries = torch.arange(len(diagonal) + 1, device=rows.device)
-    return torch.searchsorted(rows, boundaries), states, values, multiplier
+    offsets = torch.searchsorted(rows, boundaries)
+    return offsets, states[order], values[order], None if multiplier is None else multiplier[order]
 
 
 def _packed_action_blocks(
@@ -407,6 +401,8 @@ def _packed_action_blocks(
     budget = 192 << 20 if budget is None else budget
     slots = (provider.packed_slots if direct else provider.slots) + draws
     row_bytes = (event_bytes + pending_bytes) * slots
+    if direct and hasattr(provider, "draw_limit"):
+        row_chunk = min(row_chunk, provider.draw_limit(draws))
     draw_rows = min(row_chunk, len(x))
     row_chunk = min(draw_rows, max(1, budget // row_bytes))
     # Two int64 uniforms per weak draw. Reserve their backing storage while
@@ -565,7 +561,8 @@ def _apply_operator(
             )
             logical = proposal if packed and packed_sampling else None
             limit = (
-                packed_direct_value_budget(x.device) // max(logical.packed_slots, n_draws)
+                packed_direct_value_budget(x.device)
+                // max(getattr(logical, "draw_slots", logical.packed_slots), n_draws)
                 if logical is not None
                 else min(getattr(proposal, "row_chunk", 64), (1 << 17) // max(1, n_draws))
             )
@@ -622,8 +619,7 @@ def _apply_operator(
             codes, diagonal, offsets, nbr_states, values, log_multiplier, _ = block
             packed = codes, logical.bits
         elif proposal is not None:
-            diagonal, strong = proposal.deterministic(centers)
-            weak = proposal.draw(centers, n_draws=n_draws, generator=generator)
+            diagonal, strong, weak = direct_events(proposal, centers, n_draws, generator)
             offsets, nbr_states, values, log_multiplier = _event_rows(
                 diagonal, strong, weak, n_draws
             )

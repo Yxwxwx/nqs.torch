@@ -3,19 +3,23 @@
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
-from resource import RUSAGE_SELF, getrusage
 from time import perf_counter
 
 import torch
 
-from nqs_torch._precision.failure import NumericalFailure, before_collective
+from nqs_torch._precision.failure import (
+    NumericalFailure,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
 from nqs_torch.gradient._log_derivatives import unflatten
 from nqs_torch.stats import EnergyStats, energy_statistics
 
-from ._loop import run_steps
+from ._loop import StepMonitor, apply_direction, chain_acceptance, finite_direction, run_steps
 
 
 class _InvalidUpdate(FloatingPointError, NumericalFailure):
@@ -60,26 +64,7 @@ class VMC:
         """Compute and apply one variational gradient update."""
         device = model_device(self.state.model)
         parallel = getattr(self.state, "parallel", SampleParallel())
-        timings = {}
-
-        def sync():
-            if device.type == "cuda":
-                torch.cuda.synchronize(device)
-
-        def stage(name, fn, *args, **kwargs):
-            start = perf_counter() if diagnostics else 0.0
-            with torch.profiler.record_function(f"vmc::{name}"):
-                value = fn(*args, **kwargs)
-            if diagnostics:
-                sync()
-                timings[name] = perf_counter() - start
-            return value
-
-        if diagnostics:
-            sync()
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
-        start = perf_counter()
+        stage = StepMonitor("vmc", device, diagnostics)
         parameters = trainable_parameters(self.state.model)
         if not parameters:
             raise ValueError("VMC needs at least one trainable parameter")
@@ -88,20 +73,17 @@ class VMC:
         fallback = getattr(self.state, "_retry_reference", None)
         with attempt_scope():
             try:
-                prepared = self._prepare_step(
-                    stage, parameters, parallel, device, diagnostics, timings
-                )
+                prepared = self._prepare_step(stage, parameters, parallel, device, diagnostics)
             except NumericalFailure as exc:
-                if fallback is None or not fallback(exc, seconds=perf_counter() - start):
+                if fallback is None or not fallback(exc, seconds=perf_counter() - stage.start):
                     raise
-                timings.clear()
-                prepared = self._prepare_step(
-                    stage, parameters, parallel, device, diagnostics, timings
-                )
+                stage.timings.clear()
+                prepared = self._prepare_step(stage, parameters, parallel, device, diagnostics)
         energy, norm, direction, solver, statistics, acceptance_rate, sampling = prepared
-        for parameter, derivative in zip(parameters, direction, strict=True):
-            parameter.grad = derivative
-        stage("update", self.optimizer.step)
+        with coordination_scope(parallel, device):
+            stage(
+                "update", before_collective, apply_direction, self.optimizer, parameters, direction
+            )
         self.state.reset()
         invalid = ~torch.stack([torch.isfinite(p.detach()).all() for p in parameters]).all()
         if parallel.max_(invalid.to(torch.int32)):
@@ -109,30 +91,15 @@ class VMC:
                 "VMC optimizer produced nonfinite parameters. Restore the last valid checkpoint."
             )
         self.iteration += 1
-        seconds = perf_counter() - start
-        peak_gpu, peak_cpu, reserved = None, None, None
-        if diagnostics:
-            timed = torch.tensor([*timings.values(), seconds], device=device, dtype=torch.float64)
-            *times, seconds = parallel.max_(timed).tolist()
-            timings = dict(zip(timings, times, strict=True))
-            peak_cpu = getrusage(RUSAGE_SELF).ru_maxrss * 1024
-            if device.type == "cuda":
-                peak_gpu = torch.cuda.max_memory_allocated(device)
-                reserved = torch.cuda.max_memory_reserved(device)
-            peaks = torch.tensor(
-                [peak_cpu, peak_gpu or 0, reserved or 0], device=device, dtype=torch.int64
-            )
-            peak_cpu, _peak_gpu, _reserved = parallel.max_(peaks).tolist()
-            reserved = _reserved if device.type == "cuda" else None
-            peak_gpu = _peak_gpu if device.type == "cuda" else None
+        seconds, timings, peak_cpu, peak_gpu, reserved = stage.finish(parallel)
         return VMCStep(
             self.iteration,
-            energy.item(),
-            norm.item(),
+            energy,
+            norm,
             seconds,
             statistics,
             acceptance_rate,
-            timings if diagnostics else None,
+            timings,
             peak_cpu,
             peak_gpu,
             None if solver is None else solver.residual,
@@ -143,7 +110,7 @@ class VMC:
             getattr(solver, "dual_residual", None),
         )
 
-    def _prepare_step(self, stage, parameters, parallel, device, diagnostics, timings):
+    def _prepare_step(self, stage, parameters, parallel, device, diagnostics):
         statistics, acceptance_rate, solver = None, None, None
         sampling = None
         if hasattr(self.state, "estimate"):
@@ -178,7 +145,7 @@ class VMC:
                 solver, force = combined
                 energy, gradient = estimate.mean, unflatten(force, parameters)
                 if diagnostics:
-                    timings["gradient"] = 0.0  # The force is included in natural_gradient.
+                    stage.timings["gradient"] = 0.0  # The force is included in natural_gradient.
             else:
                 energy, gradient = stage("gradient", self.state.expectation_gradient, estimate)
                 if preconditioner is not None:
@@ -227,15 +194,7 @@ class VMC:
                         n_unique_local_sum=u,
                         compression_ratio=n / u if u else None,
                     )
-                sampler_state = getattr(self.state, "sampler_state", None)
-                if sampler_state is not None and hasattr(sampler_state, "attempts"):
-                    counters = torch.tensor(
-                        [sampler_state.accepted, sampler_state.attempts],
-                        device=device,
-                        dtype=torch.int64,
-                    )
-                    accepted, attempts = parallel.sum_(counters).tolist()
-                    acceptance_rate = accepted / attempts if attempts else None
+                acceptance_rate = chain_acceptance(self.state, parallel, device)
         else:
             energy, gradient = stage("rayleigh_gradient", self.state.expect_and_grad, self.H)
         norm = torch.stack([g.detach().norm() for g in gradient]).norm()
@@ -244,17 +203,22 @@ class VMC:
         def valid():
             finite = torch.isfinite(energy) & torch.isfinite(norm)
             if solver is not None:
-                finite &= torch.isfinite(solver.direction).all()
-                # A finite FP64 direction can overflow when cast to model precision.
-                for update in direction:
-                    if update.dtype != solver.direction.dtype:
-                        finite &= torch.isfinite(update).all()
-            if not finite:
+                finite &= finite_direction(solver.direction, direction)
+            # Copy metrics once, at the mandatory pre-update check.
+            values = (
+                (energy.real, energy.imag, norm, finite)
+                if energy.is_complex()
+                else (energy, norm, finite)
+            )
+            *parts, size, ok = torch.stack(values).tolist()
+            if not ok:
                 raise _InvalidUpdate("VMC energy, gradient and direction must be finite")
+            return (complex(*parts) if len(parts) == 2 else parts[0]), size
 
-        before_collective(valid)
-        return energy, norm, direction, solver, statistics, acceptance_rate, sampling
+        with nullcontext() if coordinated() else coordination_scope(parallel, device):
+            mean, size = before_collective(valid)
+        return mean, size, direction, solver, statistics, acceptance_rate, sampling
 
-    def run(self, n_steps, *, callback=None, log_every=1):
+    def run(self, n_steps, *, callback=None, log=None, log_every=1):
         """Run a fixed number of steps and observe the selected pre-update results."""
-        return run_steps(self, n_steps, callback, log_every)
+        return run_steps(self, n_steps, callback, log_every, log)

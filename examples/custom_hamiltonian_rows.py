@@ -2,7 +2,7 @@
 
 import torch
 
-from nqs_torch import local_energy
+from nqs_torch import Q, exact, local_energy
 from nqs_torch.hamiltonian import (
     Connections,
     PackedConnections,
@@ -10,6 +10,7 @@ from nqs_torch.hamiltonian import (
     PreparedRows,
     prepare_rows,
 )
+from nqs_torch.hilbert import Space
 
 
 class TransverseField:
@@ -17,6 +18,7 @@ class TransverseField:
 
     def __init__(self, sites):
         self.sites = sites
+        self.space = Space([(Q(), Q())] * sites)
 
     def row_data(self, x):
         diagonal = 0.25 * (1 - 2 * x).sum(dim=1, dtype=self.dtype)
@@ -57,3 +59,4 @@ if __name__ == "__main__":
     energy = local_energy(h, log_psi, x)
     torch.testing.assert_close(energy, reference)
     print("Local energies", energy.tolist())
+    print("Ground energy", exact.diagonalize(h).eigenvalues.item())

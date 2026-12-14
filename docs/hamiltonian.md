@@ -28,7 +28,20 @@ Building a Hamiltonian follows four steps:
 
 In the canonical electronic local basis `[0, α, β, αβ]`, spin-orbital modes are interleaved by site (`0α, 0β, 1α, 1β, ...`). Under explicit symmetry groups, local fermion parity is derived as the XOR of the least-significant bits of all `*Fermi` axes; pass `site_parity` to `get_custom_hamiltonian` when defining a custom basis whose parity does not follow that rule. The default driver also retains compatibility with legacy three-component `Q` labels and named sectors. For physically $\mathrm{SU}(2)$-invariant lattice models, specify the Abelian magnetic quantum number ($2S_z$) here.
 
-For multi-term Hamiltonians, `add_term` accepts flattened site tuples, `add_terms` accepts coefficient vectors, and `add_sum_term` accepts coefficient tensors with axis permutations. Passing `cutoff=0` retains all finite coefficients. Constant offsets added via `add_const` enter the diagonal once.
+For multi-term Hamiltonians, `add_term` accepts flat site indices or one row per operator product, `add_terms` accepts coefficient vectors, and `add_sum_term` accepts coefficient tensors with axis permutations. Passing `cutoff=0` retains all finite coefficients. Constant offsets added via `add_const` enter the diagonal once.
+
+## Lattices and boundary conditions
+
+```python
+from nqs_torch.lattice import grid_bonds
+
+bonds = grid_bonds((3, 4), periodic=(False, True))
+terms.add_term("ZZ", bonds, -1.0)
+```
+
+`grid_bonds` numbers sites in row-major order and returns each undirected nearest-neighbor pair once. Use `periodic=False` for open boundaries, `True` for a torus, or one flag per axis. A length-one axis adds no self-loops. A periodic length-two axis adds a single bond per pair. Add both directions for hopping. Arbitrary graphs can supply the same two-column array.
+
+See [transverse-field Ising](../examples/ising.py) and [Hubbard](../examples/hubbard_2d.py). For a cubic Hubbard cluster change `shape` to `(2, 2, 2)`.
 
 ## Querying Hamiltonian rows
 

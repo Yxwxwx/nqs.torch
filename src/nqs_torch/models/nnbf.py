@@ -273,6 +273,8 @@ class NNBF(nn.Module):
         return chunk_size
 
     def _memory_forward_chunk(self, device, cap):
+        if uses_certified_projection(self, device) and cap >= 1024:
+            return min(cap, 2048)
         # A larger tile would miss the measured occupied-row projection on Ada.
         head = self.backflow
         if (
@@ -565,6 +567,15 @@ class NNBF(nn.Module):
             and backflow is not None
             and self._standard_derivatives()
             and certified_projection_layout(backflow.weight, backflow.bias, self.orbitals)
+        )
+
+    def _prefer_certified_projection(self):
+        # The dot kernel pads K to a power of two. Avoid doubling the
+        # integer work on narrow tails, especially on consumer GPUs.
+        return (
+            self.backflow is not None
+            and self.backflow.in_features in (128, 256)
+            and self._supports_certified_projection()
         )
 
     def _certified_log(self, x):

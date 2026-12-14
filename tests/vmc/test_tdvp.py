@@ -1003,6 +1003,14 @@ def test_u3_exact_complex_state_holomorphic_and_frozen_layout():
 
 
 def test_u4_ode_order_time_dependent_quench_and_adaptive():
+    control = integrators.RK23(norm="parameter", atol=0.0, rtol=1e-4)
+    z = torch.zeros(2, dtype=torch.float64)
+    assert (
+        control._error_ratio(
+            z, theta=z, theta_high=z, theta_low=z, raw_metric_matvec=None, context={}
+        )
+        == 0
+    )
     # Part 1: Smooth rotating-field analytical oracle
     # H(t) = cos(w t) X + sin(w t) Y + h_z Z
     # U(t) = exp(-i w t Z / 2) exp(-i t [X + (h_z - w/2) Z])
@@ -1422,6 +1430,12 @@ def test_u4_ode_order_time_dependent_quench_and_adaptive():
 
 def test_u5_regularization_snr_and_unsupported_combinations():
     from nqs_torch.optimizer.solver import spectral_solve
+
+    tiny = torch.tensor([1e-310], dtype=torch.float64)
+    result = spectral_solve(tiny[:, None], 2 * tiny)
+    torch.testing.assert_close(result.direction, torch.full_like(tiny, 2.0))
+    with pytest.raises(ValueError, match="psd_tolerance"):
+        spectral_solve(tiny[:, None], tiny, psd_tolerance=float("nan"))
 
     # Independent NumPy spectral filter oracle (hard + 6th-order smooth, zero spectrum, non-PSD)
     rng = np.random.default_rng(501)

@@ -100,6 +100,8 @@ $$v(x) = \frac{h(x) - E_c f(x)}{N} + \sum_j \beta_j \left[\frac{s_j f_j(x)}{N_j 
   - 分别报告求积权重 ESS、逐态重要性 ESS 和局域 trace 的自相关时间。使用按链分块的 jackknife 时，`state_chain_importance_ess` 衡量每个输入态的范数由多少条链有效支撑，重采样掉秩时仍会报告。 `statistical_status="valid"` 表示分块统计可计算，精度仍须结合误差棒和目标容差判定。
   - **能量平移不变的简并聚类与简并统计边界**：`degenerate_clusters` 采用绝对能量间隔阈值 `degeneracy_gap_tol`（默认 `1e-5`，Hamiltonian 能量单位，对核排斥能 / `ecore` 常数平移严格不变），记录为 `degeneracy_clustering_basis="point_estimate_absolute_gap"`；MC 误差棒区间重叠则单独报告于 `mc_unresolved_adjacent_pairs`，不与物理近简并标签混用。逐根 Bonferroni jackknife 区间适用于间隔充分的非简并根；对精确简并或统计未分辨简并簇，应基于公共测度链块充分统计量 $(S_b, H_b - E_c S_b)$ 构造矩阵层联合名义置信集合并做广义谱确定性传播，不对物理 $S$ 添加正则化也不删根。
 
+初态使用 `state.initialize_chains(tuples)`，输入一个完整的 `[K,L]` tuple 或每条本地链各一个 `[C,K,L]`。对 `[N,K,L]` 加 `weights=probabilities` 可按权重抽取完整 tuple。初次抽样仍执行冷热化。独立 importance 模式没有持续链。固定电子数下，`mode="born"` 未指定规则时，局域提案等概率选择均匀单/双激发池（含空步）或单激发，另保留 `guide_jump_prob` 全局跳转。其他空间沿用扇区提案。重放旧默认值时显式指定 `ConstrainedRule()`。
+
 `NESMetropolis(n_rethermalize=2)` 用当前模型更新持续链，并丢弃两个 sweep。每个 sweep 在每条链上尝试 `K * sweep_size` 次单行移动。冷链使用 `n_discard`，默认 `n_rethermalize=0` 保持原有抽样序列。`ExcitedVMC` 把丢弃和保留的 sweep 放在同一个 step 事务中。相同协议可直接续算。改变协议时可导入模型权重并重新初始化链。
 
 在阶段配置中设置 `warmup_sweeps`，可在阶段开始时额外热化一次。加入 `warmup_seed` 或直接调用 `state.warmup_chains(n_sweeps, seed=seed)`，即可用独立的随机流推进 walker，保持训练采样器和估计器的 RNG 状态不变。省略种子时沿用采样器的随机流。请为每次干预指定不同的种子，并避开训练种子。同一种子会在各 rank 上重启各自的随机流。热化改变下一批采样的起点，是否达到平衡仍需独立检查。

@@ -149,16 +149,53 @@ def _vacant(low, high, mode, WORD: tl.constexpr, WIDE: tl.constexpr):
 
 
 @triton.jit
-def _layout(slot, HEAD: tl.constexpr, SCREEN: tl.constexpr, PAIRS: tl.constexpr):
-    head_end = HEAD * PAIRS
-    front_end = (HEAD + SCREEN) * PAIRS
-    front = slot >= head_end
+def _head_indices(
+    orb,
+    pairs,
+    bounds,
+    addresses,
+    MODES: tl.constexpr,
+    NA: tl.constexpr,
+    BITS: tl.constexpr,
+    PAIRS: tl.constexpr,
+    HEAD: tl.constexpr,
+    SIZE: tl.constexpr,
+    P: tl.constexpr,
+):
+    """Enumerate only each occupied pair's above-threshold prefix."""
+    row = tl.program_id(0)
+    pair = tl.arange(0, P)
+    live = pair < PAIRS
+    _, _, key = _source(orb, pairs, row, pair, live, MODES, NA, BITS)
+    start = tl.load(bounds + 3 * key, live, 0).to(tl.int32)
+    cut = tl.load(bounds + 3 * key + 1, live, 0).to(tl.int32)
+    length = cut - start
+    offset = tl.cumsum(length, 0) - length
+    for rank in range(tl.max(length, 0)):
+        tl.store(addresses + row * SIZE + offset + rank, pair * HEAD + rank, rank < length)
+
+
+@triton.jit
+def _layout(
+    slot,
+    row,
+    addresses,
+    HEAD: tl.constexpr,
+    SIZE: tl.constexpr,
+    SCREEN: tl.constexpr,
+    PAIRS: tl.constexpr,
+):
+    front_end = SIZE + SCREEN * PAIRS
+    front = slot >= SIZE
     bucket = slot >= front_end
-    k = tl.where(front, slot - head_end, slot)
+    index = slot
+    if addresses is not None:
+        index = tl.load(addresses + row * SIZE + slot, (slot >= 0) & ~front, -1)
+    k = tl.where(front, slot - SIZE, index)
     pair = tl.where(front, k // max(SCREEN, 1), k // max(HEAD, 1))
     source = tl.where(bucket, slot - front_end, pair)
     rank = tl.where(front, k % max(SCREEN, 1), k % max(HEAD, 1))
-    return source, rank, front, bucket
+    return source, rank, front, bucket, front | (index >= 0)
 
 
 @triton.jit
@@ -166,6 +203,7 @@ def _candidates(
     codes,
     orb,
     pairs,
+    addresses,
     bounds,
     masses,
     targets,
@@ -178,6 +216,7 @@ def _candidates(
     COMPLEX: tl.constexpr,
     SINGLE: tl.constexpr,
     HEAD: tl.constexpr,
+    SIZE: tl.constexpr,
     SCREEN: tl.constexpr,
     PAIRS: tl.constexpr,
     SLOTS: tl.constexpr,
@@ -186,12 +225,12 @@ def _candidates(
     row = tl.program_id(0)
     k = tl.program_id(1) * B + tl.arange(0, B)
     valid = k < SLOTS - SINGLE
-    source, rank, front, bucket = _layout(k, HEAD, SCREEN, PAIRS)
-    _, _, key = _source(orb, pairs, row, source, valid, MODES, NA, BITS)
+    source, rank, front, bucket, filled = _layout(k, row, addresses, HEAD, SIZE, SCREEN, PAIRS)
+    _, _, key = _source(orb, pairs, row, source, valid & filled, MODES, NA, BITS)
     value = tl.load(masses + key, valid & bucket, 0)
     imag = tl.full((), 0.0, tl.float64)
     if HEAD or SCREEN:
-        visit = valid & ~bucket
+        visit = valid & filled & ~bucket
         begin = tl.load(bounds + 3 * key, visit & ~front, 0).to(tl.int32)
         cut = tl.load(bounds + 3 * key + 1, visit, 0).to(tl.int32)
         stop = tl.load(bounds + 3 * key + 2, visit & front, 0).to(tl.int32)
@@ -214,6 +253,7 @@ def _packed_targets(
     orb,
     singles,
     pairs,
+    addresses,
     bounds,
     targets,
     integral,
@@ -231,6 +271,7 @@ def _packed_targets(
     COMPLEX: tl.constexpr,
     SINGLE: tl.constexpr,
     HEAD: tl.constexpr,
+    SIZE: tl.constexpr,
     SCREEN: tl.constexpr,
     PAIRS: tl.constexpr,
     SLOTS: tl.constexpr,
@@ -245,7 +286,9 @@ def _packed_targets(
     active = (t < count) & (idx >= 0)
     one = active & (slot < SINGLE)
     two = active & (slot >= SINGLE)
-    source, rank, front, bucket = _layout(slot - SINGLE, HEAD, SCREEN, PAIRS)
+    source, rank, front, bucket, _ = _layout(
+        slot - SINGLE, row, addresses, HEAD, SIZE, SCREEN, PAIRS
+    )
     weak = two & bucket
     i, j, key = _source(orb, pairs, row, source, two, MODES, NA, BITS)
     begin = tl.load(bounds + 3 * key, two & ~front, 0).to(tl.int32)
@@ -279,12 +322,28 @@ def _packed_targets(
 
 
 def direct_candidates(
-    codes, tables, pairs, bounds, masses, targets, weights, n, na, nb, bits, head, screen
+    codes, tables, pairs, bounds, masses, targets, weights, n, na, nb, bits, head, size, screen
 ):
     singles, h, f, irrep, d, jk, ecore = tables
     batch = codes.shape[-1]
     diag, orb = occupied_rows(codes, d, jk, ecore, n, na, nb, bits)
-    columns = (head + screen + 1) * len(pairs)
+    columns = size + (screen + 1) * len(pairs)
+    addresses = None
+    if size < head * len(pairs):
+        addresses = torch.full((batch, size), -1, dtype=torch.int32, device=codes.device)
+        _head_indices[(batch,)](
+            orb,
+            pairs,
+            bounds,
+            addresses,
+            n * bits,
+            na,
+            bits,
+            len(pairs),
+            head,
+            size,
+            triton.next_power_of_2(len(pairs)),
+        )
     values = weights.new_empty((batch, len(singles) + columns))
     fill_singles(codes, orb, irrep, singles, h, f, values, n, na, nb, bits)
     if columns:
@@ -292,6 +351,7 @@ def direct_candidates(
             codes,
             orb,
             pairs,
+            addresses,
             bounds,
             masses,
             targets,
@@ -304,12 +364,13 @@ def direct_candidates(
             values.is_complex(),
             len(singles),
             head,
+            size,
             screen,
             len(pairs),
             values.shape[1],
             128,
         )
-    return diag, orb, values
+    return diag, (orb, addresses), values
 
 
 def direct_targets(
@@ -330,9 +391,11 @@ def direct_targets(
     na,
     bits,
     head,
+    size,
     screen,
     tail,
 ):
+    orb, addresses = orb
     count = len(selected)
     keys = codes.new_empty(codes.shape[:-1] + (count,))
     levels = torch.randint(rng_steps, (count,), device=codes.device, generator=generator)
@@ -341,6 +404,7 @@ def direct_targets(
         orb,
         singles,
         pairs,
+        addresses,
         bounds,
         targets,
         torch.view_as_real(weights) if weights.is_complex() else weights,
@@ -358,9 +422,10 @@ def direct_targets(
         values.is_complex(),
         len(singles),
         head,
+        size,
         screen,
         len(pairs),
-        len(singles) + (head + screen + 1) * len(pairs),
+        len(singles) + size + (screen + 1) * len(pairs),
         (max(tail, 1) - 1).bit_length(),
         math.log(rng_steps),
         128,

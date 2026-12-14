@@ -78,15 +78,18 @@ def spectral_solve(
         raise ValueError("hard_cutoff must be finite and nonnegative")
     if not (isfinite(smooth_cutoff) and smooth_cutoff >= 0):
         raise ValueError("smooth_cutoff must be finite and nonnegative")
-    symmetric = 0.5 * (matrix + matrix.T)
+    if not (isfinite(psd_tolerance) and psd_tolerance >= 0):
+        raise ValueError("psd_tolerance must be finite and nonnegative")
+    if rhs.ndim != 1 or matrix.shape != (len(rhs), len(rhs)):
+        raise ValueError("spectral solve requires a square matrix and one RHS vector")
+    symmetric = matrix * 0.5 + matrix.T * 0.5
     if not torch.isfinite(symmetric).all() or not torch.isfinite(rhs).all():
         raise NumericalSolverError("metric or RHS contains nonfinite values")
     if len(rhs) == 0:
         return SolveResult(rhs.clone(), 0.0, 1, effective_rank=0, condition_number=1.0)
     eigenvalues, eigenvectors = torch.linalg.eigh(symmetric)
-    mu_max = float(eigenvalues[-1].item())
-    mu_min = float(eigenvalues[0].item())
-    scale = max(1.0, abs(mu_max))
+    mu_min, mu_max = torch.stack((eigenvalues[0], eigenvalues[-1])).tolist()
+    scale = max(abs(mu_min), abs(mu_max))
     if mu_min < -psd_tolerance * scale:
         raise NumericalSolverError(
             f"metric is significantly non-PSD (min eigenvalue {mu_min:.3e}, max {mu_max:.3e})"
@@ -107,7 +110,7 @@ def spectral_solve(
     threshold = max(hard_cutoff * mu_max, 0.0)
     active = eigenvalues > threshold
     projected = eigenvectors.T @ rhs
-    weights = torch.zeros_like(eigenvalues)
+    coefficients = torch.zeros_like(eigenvalues)
     if active.any():
         mu_active = eigenvalues[active]
         mode_filter = torch.ones_like(mu_active)
@@ -117,7 +120,8 @@ def spectral_solve(
         if snr_filter is not None:
             snr_weights = snr_filter(eigenvectors, eigenvalues, active)
             mode_filter = mode_filter * snr_weights[active]
-        weights[active] = mode_filter / mu_active
+        # Keep the representable quotient even when 1 / mu would overflow.
+        coefficients[active] = (mode_filter * projected[active]) / mu_active
         effective_rank = int(active.sum().item())
         retained_fraction = float(mode_filter.sum().item()) / float(len(eigenvalues))
         mu_low = float(mu_active[0].item())
@@ -126,7 +130,7 @@ def spectral_solve(
         effective_rank = 0
         retained_fraction = 0.0
         condition_number = float("inf")
-    direction = eigenvectors @ (weights * projected)
+    direction = eigenvectors @ coefficients
     if not torch.isfinite(direction).all():
         raise NumericalSolverError("spectral solve produced nonfinite direction")
     res = relative_residual(symmetric.mv, direction, rhs)

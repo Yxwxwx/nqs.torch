@@ -81,8 +81,10 @@ class ExprBuilder:
     def add_term(self, expr, idx, val):
         names = tokens(expr)
         ids, vals = _site_ids(idx, self._n_sites), numeric(val)
+        if ids.ndim == 2 and names and ids.shape[1] == len(names):
+            ids = ids.ravel()
         if ids.ndim != 1:
-            raise ValueError("add_term requires a flat list of site indices")
+            raise ValueError("expected flat site indices or one row per operator product")
         if not names:
             if ids.size or vals.size != 1 or vals.ndim > 1:
                 raise ValueError("empty expression requires no indices and one coefficient")

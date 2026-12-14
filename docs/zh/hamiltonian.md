@@ -28,7 +28,20 @@ python examples/heisenberg.py
 
 在标准电子局域基 `[0, α, β, αβ]` 中，自旋轨道按格点交错排列（`0α, 0β, 1α, 1β, ...`）。显式群模式下，格点的局域费米宇称默认由所有 `*Fermi` 量子数最低位的异或决定；自定义基矢若不符合该规则，可通过 `get_custom_hamiltonian(..., site_parity=...)` 显式指定。默认 driver 同样兼容旧版三元 `Q` 与命名 sector。对于物理上具有 $\mathrm{SU}(2)$ 对称性的格点模型，本 Abelian 接口通过显式磁量子数 $2S_z$ 划分扇区。
 
-除 `add_term`（接收展平的格点元组）外，还可用 `add_terms` 传入系数向量，或用 `add_sum_term` 传入带轴置换的系数张量。传入 `cutoff=0` 会保留所有有限系数。通过 `add_const` 添加的常数偏移只在对角项计入一次。
+除 `add_term`（接收展平的下标或每行一组格点的二维数组）外，还可用 `add_terms` 传入系数向量，或用 `add_sum_term` 传入带轴置换的系数张量。传入 `cutoff=0` 会保留所有有限系数。通过 `add_const` 添加的常数偏移只在对角项计入一次。
+
+## 晶格与边界条件
+
+```python
+from nqs_torch.lattice import grid_bonds
+
+bonds = grid_bonds((3, 4), periodic=(False, True))
+terms.add_term("ZZ", bonds, -1.0)
+```
+
+`grid_bonds` 按行优先编号，每对无向最近邻只出现一次。`periodic=False` 表示开边界，`True` 表示所有方向周期，也可以像上面这样逐轴指定。长度为 1 的方向没有自环，长度为 2 的周期方向不重复计键。hopping 需要同时添加两个方向。任意图也可以直接传入两列的边表。
+
+参见[横场 Ising](../../examples/ising.py) 和 [Hubbard](../../examples/hubbard_2d.py)。将 Hubbard 示例的 `shape` 改成 `(2, 2, 2)` 即可计算三维立方晶格。
 
 ## 查询矩阵行
 

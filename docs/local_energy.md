@@ -33,6 +33,10 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr).$
 
 Null attempts (such as Pauli-blocked excitations in `direct` mode) still count toward `n_draws` and contribute zero; keeping them in the unconditional probability law $p$ ensures the estimator stays unbiased without having to normalize over valid transitions for every configuration. Repeated rows in `x` receive independent random draws. To choose `threshold` and `n_draws` for a new system, benchmark both wall time and estimator error on a small pilot batch against `method="exact"`.
 
+For large systems, start with `semistochastic` and a positive threshold. Try `direct` when forming the full row dominates. If most of the time goes into evaluating distinct neighbors, reducing row construction alone buys little. Compare error **at equal time** against an exact subset. The two proposals can have different variances at the same draw count.
+
+Molecular `direct` evaluates singles from the current occupations. For doubles it uses the sorted pair lists of [heat-bath CI](https://github.com/sanshar/Dice/blob/f0f0850de73f2f02953ff6552315889d47255b6f/SHCI/SHCIgetdeterminants.cpp#L510-L576). The cutoff here is on the matrix element itself. It partitions work, leaving the entire weak tail in the probability law. Eligible GPU plans compact the above-threshold lists of occupied pairs, then use spare slots to reject Pauli conflicts among the largest weak integrals before sampling. A draw outside this prefix can still be blocked. Changes in proposal layout or backend can change individual draws at the same seed.
+
 Fixed-electron RHF, UHF, GHF, and DHF Hamiltonians support molecular direct proposals, including compatible symmetry sectors. For a custom operator string whose symmetry conservation relies on cancellation between distinct paths, use `semistochastic` instead of `direct`. See [examples/semistochastic_local_energy.py](../examples/semistochastic_local_energy.py) (requires `--extra pyscf`) for a side-by-side comparison of per-row estimates and errors.
 
 The same three modes are available for multi-column `apply_operator` and `MultiState.action_method`. Packed molecular semistochastic rows store two-electron interactions by conserved pair charge and can scan large candidate rows in bounded segments. The segmented path uses the original integer CDF and draw probabilities. Direct mode uses the Hamiltonian's proposal across all columns.
@@ -48,6 +52,8 @@ For `semistochastic` estimates in `local_energy` and multi-column `apply_operato
 
 For multi-GPU runs, shard center configurations across ranks and pass a rank-specific `torch.Generator`. The [VMC driver](vmc.md) manages this partitioning and the subsequent weighted reductions automatically. For memory-constrained evaluations, pass a [`MemoryPolicy`](memory.md) to bound row windows and forward chunks independently.
 
+All three methods can lower real local operator strings to occupation tests, bit flips and sign masks on eligible NVIDIA devices. Each local transition must admit a fixed flip and a parity sign over one or two bits per site. Other operators keep their existing row evaluator.
+
 ## Plugging in a custom row provider
 
 For `exact` and `semistochastic`, a custom Hamiltonian needs a `dtype` attribute and `connections(x)` returning [`Connections`](hamiltonian.md#querying-hamiltonian-rows). The query may accept an `execution` keyword. The estimator deduplicates configurations and reuses the shared reduction for eligible compact exact rows. Supplying a compatible `Space` as `H.space` lets deduplication use its local dimensions.
@@ -56,4 +62,9 @@ Provide a `prepare_rows(*, device, execution)` method, or register an adapter wi
 
 The evaluator can return `Connections` or `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`. Packed rows use one signed `int32` or `int64` word per configuration or target. The first site occupies the lowest bits, with one or two bits per site. Keep all tensors on the input device, and use CSR offsets from zero through the total number of off-diagonal coefficients. The estimator handles decoding, wavefunction evaluation, and reduction. [Runnable packed-row adapter](../examples/custom_hamiltonian_rows.py).
 
-For `direct`, implement `prepare_connections(*, threshold, device)` with `deterministic(x)` and `draw(x, *, n_draws, generator)`. `draw` returns `ConnectionEvents` with the actual bra coefficient and the unconditional log probability of each attempt, including null attempts in the probability law.
+For `direct`, implement `prepare_connections(*, threshold, device)` or register an adapter with `nqs_torch.hamiltonian.prepare_connections.register(YourType)`. Return a proposal with two methods.
+
+- `deterministic(x)` returns the diagonal and a `ConnectionEvents` containing all deterministic off-diagonal events.
+- `draw(x, *, n_draws, generator)` returns `None` for an empty tail or `ConnectionEvents` with actual bra coefficients and unconditional log probabilities. Set `count` when merging repeated occurrences of the same event. Both `local_energy` and `apply_operator` accept arbitrary event order and apply the multiplicity once.
+
+A proposal may implement `sample_events(x, *, n_draws, generator)` to return `(diagonal, strong, weak)` in one pass. A full-row provider alone supports `exact` and `semistochastic`. Selecting `direct` requires a proposal.

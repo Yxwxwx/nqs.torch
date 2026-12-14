@@ -24,6 +24,53 @@ class IndependentRule:
 
     @classmethod
     @torch.no_grad()
+    def from_reference(
+        cls, space, reference, model, *, chunk_size=4096, table_probability=0.5, max_rows=65536
+    ):
+        """Freeze a proposal on a determinant and its in-sector single excitations.
+
+        The reference is a local occupation vector [L] on the model device.
+        Limit candidate rows before filtering extra charges. The independent
+        sector component keeps support outside the table.
+        """
+        ref = torch.as_tensor(reference)
+        if ref.ndim != 1:
+            raise ValueError("expected one reference configuration [L]")
+        ref = space.check(ref[None])[0]
+        bits, _, ms2 = space.fermion_layout
+        modes = torch.arange(len(ref) * bits, device=ref.device)
+        occupied = ((ref[modes // bits] >> (modes % bits)) & 1).bool()
+        # Without fixed spin projection, include spin-changing singles too.
+        channels = 1 if ms2 is None else 2
+        pairs = []
+        count = 1
+        for s in range(channels):
+            ids = modes[s::channels]
+            filled = occupied[s::channels]
+            src, dst = ids[filled], ids[~filled]
+            count += len(src) * len(dst)
+            pairs.append((src, dst))
+        if count > index(max_rows):
+            raise MemoryError(f"reference and singles require {count} rows before sector filtering")
+        rows = ref.expand(count, -1).clone()
+        start = 1
+        for src, dst in pairs:
+            stop = start + len(src) * len(dst)
+            row = torch.arange(start, stop, device=ref.device)
+            i, j = src.repeat_interleave(len(dst)), dst.repeat(len(src))
+            rows[row, i // bits] ^= 1 << (i % bits)
+            rows[row, j // bits] ^= 1 << (j % bits)
+            start = stop
+        return cls.from_model(
+            space,
+            rows[space.contains(rows)],
+            model,
+            chunk_size=chunk_size,
+            table_probability=table_probability,
+        )
+
+    @classmethod
+    @torch.no_grad()
     def from_model(
         cls,
         space,

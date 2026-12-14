@@ -33,6 +33,10 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 空抽样（null attempt，例如 `direct` 模式中被泡利不相容阻挡的激发）同样计入 `n_draws` 且贡献为零；将其纳入无条件概率分布 $p$ 可保证估计器严格无偏，而无需为每个组态计算合法跃迁的归一化常数。`x` 中重复出现的中心组态各自使用独立的随机抽样序列。在新体系上选取 `threshold` 和 `n_draws` 时，建议先用一小批样本对比 `method="exact"`，权衡耗时与估计误差。
 
+大体系建议先用 `semistochastic` 和正阈值。若完整矩阵行生成占用大部分时间，再尝试 `direct`。若耗时主要来自不同邻居的波函数前向，只加速矩阵行生成的收益就会有限。两种 proposal 在相同抽样次数下方差可能不同，建议用一小批 `exact` 结果比较**等耗时的误差**。
+
+分子 `direct` 按当前占据计算单激发，双激发借鉴 [heat-bath CI](https://github.com/sanshar/Dice/blob/f0f0850de73f2f02953ff6552315889d47255b6f/SHCI/SHCIgetdeterminants.cpp#L510-L576) 的有序轨道对列表。这里的阈值作用于矩阵元模长，只划分工作，弱尾全部保留在抽样分布中。支持的 GPU 路径压缩各占据轨道对的强项列表，利用空出的槽位提前过滤较大弱积分中的 Pauli 冲突。更远的尾部仍可能抽到无效激发。更换 proposal 布局或后端后，同一种子下的单次结果可能改变。
+
 固定电子数的 RHF、UHF、GHF 与 DHF Hamiltonian 均支持分子 direct proposal（含兼容的对称扇区）。若自定义算符串依赖不同路径相消后才满足对称性守恒，请改用 `semistochastic`。[examples/semistochastic_local_energy.py](../../examples/semistochastic_local_energy.py)（需安装 `pyscf` 可选依赖）展示了逐行估计值与误差的直接对比。
 
 `apply_operator` 和 `MultiState.action_method` 的多列作用支持同样三种模式。Packed 分子 semistochastic 按守恒的轨道对电荷存储双电子矩阵元，可分段扫描大候选行，沿用原整数 CDF 和抽取概率。Direct 在各列共享 Hamiltonian 的提议。
@@ -48,6 +52,8 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 多 GPU 场景下，将中心组态切分到各 rank 并各自传入独立的 `torch.Generator` 即可；[VMC 驱动](vmc.md)会自动完成样本划分与带权归约。显存受限时，可传入 [`MemoryPolicy`](memory.md) 分别约束行去重窗口与前向分块上限。
 
+在兼容的 NVIDIA 设备上，三条路径都可以将实数局域算符串编译为占据条件、位翻转与符号掩码。每个局域跃迁必须能用固定翻转和线性奇偶符号表示，且局域态编码为每站点一位或两位。无法表示时自动使用原有行生成器。
+
 ## 接入自定义矩阵行
 
 `exact` 和 `semistochastic` 接受提供 `dtype` 和 `connections(x)` 的自定义 Hamiltonian。行查询返回 [`Connections`](hamiltonian.md#查询矩阵行)，也可接收 `execution` 参数。估计器会自动对组态去重，并在符合条件的 compact exact rows 上使用共享归约。若提供兼容的 `H.space`，去重可利用各站点的局域维数。
@@ -56,4 +62,9 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 求值器可返回 `Connections` 或 `PackedRows(centers, PackedConnections(diagonal, row_offsets, states, values), bits)`。Packed rows 对每个中心和目标组态各用一个有符号 `int32` 或 `int64` 字，第一站点位于最低位，每站点占一位或两位。所有张量位于输入设备，CSR offsets 从零开始、以非对角项总数结束。解码、波函数求值和归约由估计器完成。 [可运行的 packed row adapter 示例](../../examples/custom_hamiltonian_rows.py)。
 
-`direct` 使用 `prepare_connections(*, threshold, device)` 返回带有 `deterministic(x)` 和 `draw(x, *, n_draws, generator)` 的 proposal。 `draw` 返回 `ConnectionEvents`，提供实际 bra 系数与每次尝试的无条件对数概率，概率分布包含空抽样。
+使用 `direct` 时，实现 `prepare_connections(*, threshold, device)` 或通过 `nqs_torch.hamiltonian.prepare_connections.register(YourType)` 注册 adapter。返回的 proposal 提供两个方法。
+
+- `deterministic(x)` 返回对角项和包含所有确定性非对角事件的 `ConnectionEvents`。
+- `draw(x, *, n_draws, generator)` 在没有弱项时返回 `None`，否则返回带实际 bra 系数及无条件对数概率的 `ConnectionEvents`。合并同一事件的重复抽样时填入 `count`。`local_energy` 和 `apply_operator` 均接受任意事件顺序，重复次数只计入一次。
+
+若要共用中间量，可以额外实现 `sample_events(x, *, n_draws, generator)`，一次返回 `(diagonal, strong, weak)`。只提供完整矩阵行时可用 `exact` 和 `semistochastic`，选择 `direct` 需要 proposal。

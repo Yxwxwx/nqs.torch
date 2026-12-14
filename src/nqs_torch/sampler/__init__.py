@@ -15,6 +15,26 @@ from ._multistate import (
 )
 from ._state import SampleBatch, Sampler
 
+
+def MetropolisFermionHop(space, *, bonds=None, **kwargs) -> MetropolisSampler:
+    """Propose single excitations, optionally restricted to undirected site pairs."""
+    from .rules import FermionHopRule, UniformExcitationRule
+
+    rule = (
+        FermionHopRule(bonds, active=True)
+        if bonds is not None
+        else UniformExcitationRule(include_doubles=False)
+    )
+    return MetropolisSampler(space, rule=rule, **kwargs)
+
+
+def MetropolisHamiltonian(hamiltonian, **kwargs) -> MetropolisSampler:
+    """Draw off-diagonal neighbors of a Hamiltonian with a declared space."""
+    from .rules import HamiltonianRule
+
+    return MetropolisSampler(hamiltonian.space, rule=HamiltonianRule(hamiltonian), **kwargs)
+
+
 __all__ = [
     "AutoregressiveSampler",
     "ExactSampler",
@@ -22,6 +42,8 @@ __all__ = [
     "GuidedMixture",
     "MeasureBatch",
     "MeasureSamplerState",
+    "MetropolisFermionHop",
+    "MetropolisHamiltonian",
     "MetropolisSampler",
     "NESMetropolis",
     "SampleBatch",

@@ -93,3 +93,84 @@ def fermion_moves(x, channel, draws):
             num_warps=2 if sites <= 16 else 4,
         )
     return out
+
+
+@triton.jit
+def _uniform_moves(
+    x,
+    draw,
+    limits,
+    offsets,
+    donors,
+    acceptors,
+    out,
+    batch,
+    up,
+    down,
+    row_stride,
+    site_stride,
+    sites: tl.constexpr,
+    spins: tl.constexpr,
+    groups: tl.constexpr,
+    rows: tl.constexpr,
+    width: tl.constexpr,
+):
+    row = tl.program_id(0) * rows + tl.arange(0, rows)
+    valid = row < batch
+    # Decode the same scalar draw as the portable layout (null, singles, doubles).
+    index = tl.load(draw + row, valid, 0).to(tl.int32)
+    group = tl.full((rows,), 0, tl.int32)
+    for i in tl.static_range(groups - 1):
+        group += (index >= tl.load(limits + i)).to(tl.int32)
+    table = offsets + 4 * group
+    rank = index - tl.load(table).to(tl.int32)
+    stride = tl.load(table + 3).to(tl.int32)
+    src = donors + 2 * (tl.load(table + 1).to(tl.int32) + rank // stride)
+    dst = acceptors + 2 * (tl.load(table + 2).to(tl.int32) + rank % stride)
+    a = tl.load(src).to(tl.int32)
+    b = tl.load(src + 1).to(tl.int32)
+    c = tl.load(dst).to(tl.int32)
+    d = tl.load(dst + 1).to(tl.int32)
+    pos = tl.arange(0, width)
+    mask = valid[:, None] & (pos[None, :] < sites)
+    value = tl.load(x + row[:, None] * row_stride + pos[None, :] * site_stride, mask, 0).to(
+        tl.int32
+    )
+    result = value
+    for spin in tl.static_range(spins):
+        # Invert the occupied-first stable ordering with one prefix scan.
+        occupied = (value >> spin) & 1
+        prefix = tl.cumsum(occupied, 1)
+        count = up if spin == 0 else down
+        idx = spin * sites + tl.where(occupied == 1, prefix - 1, count + pos[None, :] - prefix)
+        flip = (idx == a[:, None]) | (idx == b[:, None]) | (idx == c[:, None]) | (idx == d[:, None])
+        result ^= flip.to(tl.int32) << spin
+    tl.store(out + row[:, None] * sites + pos[None, :], result, mask)
+
+
+def uniform_moves(x, draw, limits, offsets, donors, acceptors, populations):
+    """Select uniform excitations in fixed-population channels without sorting."""
+    out = x.new_empty(x.shape)
+    width = triton.next_power_of_2(x.shape[1])
+    rows = min(16, 128 // width)
+    with torch.cuda.device(x.device):
+        _uniform_moves[(triton.cdiv(len(x), rows),)](
+            x,
+            draw,
+            limits,
+            offsets,
+            donors,
+            acceptors,
+            out,
+            len(x),
+            populations[0],
+            populations[-1],
+            *x.stride(),
+            x.shape[1],
+            len(populations),
+            len(limits),
+            rows,
+            width,
+            num_warps=4,
+        )
+    return out

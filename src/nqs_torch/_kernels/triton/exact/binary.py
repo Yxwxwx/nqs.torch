@@ -26,11 +26,14 @@ def _apply_exchange(
     start=0,
 ):
     # The column axis is contiguous. No full-system connection table is loaded or written.
-    idx = tl.program_id(0) * block + tl.arange(0, block)
+    idx = tl.program_id(0).to(tl.int64) * block + tl.arange(0, block)
     row, column = idx // columns, idx % columns
     valid = row < size
-    code = tl.load(codes + row, valid, 0)
-    origin = idx + start * columns
+    if codes is None:
+        code = (row + start).to(tl.int32)
+    else:
+        code = tl.load(codes + row, valid, 0)
+    origin = (row + start) * columns + column
     diagonal_r = tl.full((block,), 0.0, tl.float64) + tl.load(constant)
     if complex_dtype:
         diagonal_i = tl.full((block,), 0.0, tl.float64) + tl.load(constant + 1)
@@ -38,7 +41,7 @@ def _apply_exchange(
         a = tl.load(diag_shifts + 2 * i)
         b = tl.load(diag_shifts + 2 * i + 1)
         first = (code >> a) & 1
-        pattern = tl.where(b >= 0, first * 2 + ((code >> tl.maximum(b, 0)) & 1), first)
+        pattern = first * 2 + ((code >> b) & 1)
         if complex_dtype:
             diagonal_r += tl.load(diag_value + (4 * i + pattern) * 2)
             diagonal_i += tl.load(diag_value + (4 * i + pattern) * 2 + 1)
@@ -56,10 +59,14 @@ def _apply_exchange(
         b = tl.load(pair_shifts + 2 * i + 1)
         left, right = (code >> a) & 1, (code >> b) & 1
         pattern = left * 2 + right
-        enabled = valid & (left != right)
         other_code = code ^ ((1 << a) | (1 << b))
-        other = tl.load(ranks + other_code, enabled, 0)
-        loc = other * columns + column
+        if ranks is None:
+            enabled = valid
+            other = other_code
+        else:
+            enabled = valid & (left != right)
+            other = tl.load(ranks + other_code, enabled, 0)
+        loc = other.to(tl.int64) * columns + column
         if complex_dtype:
             weight_r = tl.load(pair_value + (4 * i + pattern) * 2)
             weight_i = tl.load(pair_value + (4 * i + pattern) * 2 + 1)
@@ -77,15 +84,14 @@ def _apply_exchange(
         tl.store(output + idx, out_r, valid)
 
 
-def make_apply(codes, ranks, diagonal, exchange, constant, dtype, device, *, start=0):
+def make_apply(codes, ranks, diagonal, exchange, constant, dtype, device, *, start=0, size):
     """Upload sector words, ranks and O(local terms) lookup tables once."""
-    codes = torch.as_tensor(codes.astype(np.int32), device=device)
-    ranks = torch.as_tensor(ranks, device=device)
+    if codes is not None:
+        codes = torch.as_tensor(codes.astype(np.int32), device=device)
+        ranks = torch.as_tensor(ranks, device=device)
 
     def tables(entries):
-        shifts = np.asarray(
-            [key if len(key) == 2 else (key[0], -1) for key in entries], dtype=np.int32
-        )
+        shifts = np.asarray(list(entries), dtype=np.int32)
         values = np.asarray(list(entries.values()), dtype=dtype).view(np.float64)
         return torch.as_tensor(shifts, device=device), torch.as_tensor(values, device=device)
 
@@ -97,7 +103,7 @@ def make_apply(codes, ranks, diagonal, exchange, constant, dtype, device, *, sta
 
     def matmat(v):
         x = v.contiguous()
-        y = x.new_empty((len(codes), x.shape[1]))
+        y = x.new_empty((size, x.shape[1]))
         if not y.numel():
             return y
         components_in, components_out = x, y

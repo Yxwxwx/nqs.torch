@@ -56,6 +56,7 @@ A plain `forward` method is all you need to run any custom PyTorch ansatz. If yo
 | Optional operation | What it reuses |
 | --- | --- |
 | `real_log_derivatives()` | Return `True` only if every trainable phase derivative vanishes away from nodes. MinSR can then omit the imaginary block. |
+| `prepare_metropolis(x)` | Evaluate proposals using [trajectory-local data](sampler.md). |
 | `prepare_recurrent()` | Optional decoder interface. A [decoder step and per-row memory bounds](autoregressive.md) for incremental IID and tree sampling. |
 | `prepare_neighbors(x, *, n_neighbors)` | Center log amplitudes and a batch evaluator `evaluate(parent, y)` for compact exact Hamiltonian rows. |
 | `inference_chunk_size(*, device, chunk_size)` | A model-specific batch-size cap during direct local-energy inference. |
