@@ -1,0 +1,105 @@
+{
+  "base": "752f0635c4dbaee8c127466d46fd221f46bb6a03",
+  "cases": {
+    "n115": {
+      "molecule": "N2",
+      "basis": "sto-3g",
+      "bond": 1.15,
+      "group": "D2h",
+      "core": 2,
+      "roots": [
+        1,
+        2
+      ]
+    },
+    "n165": {
+      "molecule": "N2",
+      "basis": "sto-3g",
+      "bond": 1.65,
+      "group": "D2h",
+      "core": 2,
+      "roots": [
+        1,
+        2
+      ]
+    },
+    "li270": {
+      "molecule": "LiH",
+      "basis": "6-31g",
+      "bond": 2.7,
+      "group": "C2v",
+      "core": 1,
+      "roots": [
+        1,
+        3,
+        5
+      ]
+    },
+    "bent": {
+      "molecule": "H2O",
+      "basis": "sto-3g",
+      "bond": 0.958,
+      "angle": 100.0,
+      "group": "C2v",
+      "core": 1,
+      "roots": [
+        1,
+        2
+      ]
+    }
+  },
+  "seeds": [
+    940,
+    941,
+    942,
+    943,
+    944
+  ],
+  "extra_seeds": [
+    945,
+    946,
+    947,
+    948,
+    949,
+    950,
+    951,
+    952,
+    953,
+    954,
+    955,
+    956,
+    957,
+    958,
+    959
+  ],
+  "primary": [
+    "n115:2",
+    "bent:1"
+  ],
+  "control": [],
+  "matched_total": [],
+  "mc": [],
+  "oracle": "only after freeze, diagnostic upper-bound midpoint, same prior lr",
+  "reference": "S=0 A1 or Ag Ms=0, sorted k from zero, cluster within 1e-8; chemical 1.6mEh, fidelity .999, sigma/gap .05; reference scores after all blind freezes",
+  "protocol": "Prospective cold-start confirmation on new geometries. Exact real singlets only. Same projected extended prior and residual plus overlap monitor every ten steps for all methods. NES maximum sigma over all Ritz levels. No restarts. Adaptive trial uses upper spacing and residual guard, step growth with monotone probes, checked primal correction. 120s/100 steps per training, independent offline identity and variance scoring. No oracle.",
+  "budget_s": 120,
+  "steps": 100,
+  "snapshot": 10,
+  "eta": 0,
+  "ridge": 0.001,
+  "st_factor": 0.09,
+  "lr": 0.1,
+  "beta": 2.0,
+  "width": 16,
+  "draws": 256,
+  "prior": "CIS, restricted CAS6/8 (or projected active truncations for >2 electrons), union, rr adjacent residual pair + 4 more rounds, truncate before full, no external H_QQ, compare added work within NQS time; degenerate cutoffs shrink; missing levels unresolved",
+  "max_dimension": 1000,
+  "methods": [
+    "extend_bt",
+    "adaptive_bt",
+    "nes",
+    "ground"
+  ],
+  "stop_sigma": 0.0001,
+  "stop_overlap": 0.9
+}
