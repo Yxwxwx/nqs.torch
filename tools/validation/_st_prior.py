@@ -334,7 +334,7 @@ class Support:
         self.cost["eigh_s"] += perf_counter() - tic
         return values, self.q @ c, self.hq @ c
 
-    def expand(self, method, k, levels, y, hy, room):
+    def expand(self, method, k, levels, y, hy, room, *, roots=None):
         if method in {"ground", "diag_ground"}:
             ids = [0]
         elif method == "diag_joint":
@@ -345,6 +345,10 @@ class Support:
             ids = [k - 1, k]
         if method.endswith("four"):
             ids = list(range(max(0, k - 2), min(k + 2, len(levels))))
+        if roots is not None:
+            if not roots or any(i < 0 or i >= len(levels) for i in roots):
+                raise ValueError("requested an unavailable Ritz column")
+            ids = sorted(set(roots))
         r = hy[:, ids] - y[:, ids] * levels[ids]
         if method.startswith(("diag", "sci")):
             for _ in self.blocks([i for i in range(len(y)) if i not in self.diag]):

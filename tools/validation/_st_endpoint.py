@@ -1,0 +1,145 @@
+"""Independent, common-row diagnostics of a sealed set of physical wavefunctions."""
+
+from __future__ import annotations
+
+import numpy as np
+from scipy.stats import t
+
+
+def _whiten(columns, cutoff):
+    norms = np.linalg.norm(columns, axis=0)
+    if not np.isfinite(norms).all() or not norms.all():
+        raise ValueError("zero or nonfinite column on a retained set")
+    f = columns / norms
+    gram, rotation = np.linalg.eigh(f.conj().T @ f)
+    keep = gram > cutoff * gram[-1]
+    return f, gram, rotation[:, keep] / np.sqrt(gram[keep])
+
+
+def _spectrum(data, reference, clusters, cutoff):
+    psi, action, spin = data
+    norm = np.linalg.norm(psi, axis=0)
+    f, g, w = _whiten(psi, cutoff)
+    h = action / norm
+    s = spin / norm
+    q = f @ w
+    hq = h @ w
+    b = q.conj().T @ hq
+    e, u = np.linalg.eigh((b + b.conj().T) / 2)
+    q = q @ u
+    hq = hq @ u
+    sq = s @ w @ u
+    diag = np.sum(f.conj() * h, axis=0)
+    result = {
+        "gram": g,
+        "antihermitian": np.linalg.norm(b - b.conj().T),
+        "energy": diag.real,
+        "imaginary": diag.imag,
+        "gap": diag.real - diag.real[0],
+        "ritz": e,
+        "ritz_gap": e - e[0],
+        "rotation": abs(q.conj().T @ f) ** 2,
+    }
+    for prefix, x, y, z, values in (("raw", f, h, s, diag.real), ("rotated", q, hq, sq, e)):
+        spin_diag = np.sum(x.conj() * z, axis=0).real
+        result[prefix + "_sigma"] = np.linalg.norm(y - x * values, axis=0)
+        result[prefix + "_spin"] = spin_diag
+        result[prefix + "_spin_sigma"] = np.linalg.norm(z - x * spin_diag, axis=0)
+    if reference is not None:
+        r, rg, wr = _whiten(reference, cutoff)
+        result["reference_gram"] = rg
+        result["reference_rank"] = wr.shape[1]
+        for label, cols in (("raw", f), ("rotated", q)):
+            result[label + "_overlap"] = abs(cols.conj().T @ r) ** 2
+    for name, (indices, targets) in clusters.items():
+        for prefix, x, y in (("raw", f, h), ("rotated", q, hq)):
+            key = name + "_" + prefix
+            if max(indices) >= x.shape[1]:
+                result[key + "_rank"] = 0
+                continue
+            block, _, transform = _whiten(x[:, indices], cutoff)
+            result[key + "_rank"] = transform.shape[1]
+            if transform.shape[1] != len(indices):
+                continue
+            a = block @ transform
+            image = (y[:, indices] / np.linalg.norm(x[:, indices], axis=0)) @ transform
+            result[key + "_residual"] = np.linalg.norm(image - a @ (a.conj().T @ image), ord=2)
+            if reference is not None:
+                p, _, v = _whiten(reference[:, targets], cutoff)
+                if v.shape[1] == len(targets):
+                    result[key + "_weakest"] = (
+                        np.linalg.svd(a.conj().T @ (p @ v), compute_uv=False)[-1] ** 2
+                    )
+    return q.shape[1], result
+
+
+def evaluate(data, core, *, reference=None, clusters=None, cutoff=1e-10):
+    """Score weighted (ψ,Hψ,S²ψ) and optional independent amplitudes.
+
+    Every column has the same row weights. The core has unit weight and the IID
+    tail already includes 1 / sqrt(m q). Each deletion repeats whitening, the
+    generalized eigenproblem, all overlaps and all gap differences. Intervals
+    are descriptive until calibrated against independent repeats.
+    """
+    data = np.asarray(data)
+    if data.ndim != 3 or data.shape[0] != 3 or not np.isfinite(data).all() or not 0 < cutoff < 1:
+        raise ValueError("invalid physical action")
+    rows, n = data.shape[1:]
+    if n == 0 or (
+        reference is not None
+        and (reference.ndim != 2 or reference.shape[0] != rows or not reference.shape[1])
+    ):
+        raise ValueError("reference and physical rows must align")
+    tail = rows - core
+    if core < 0 or tail < 32 or tail % 16:
+        raise ValueError("reserve sixteen equal tail blocks")
+    clusters = clusters or {}
+    for indices, targets in clusters.values():
+        if (
+            len(indices) != len(targets)
+            or not len(indices)
+            or len(set(indices)) != len(indices)
+            or len(set(targets)) != len(targets)
+            or min(indices) < 0
+            or max(indices) >= n
+            or min(targets) < 0
+            or (reference is not None and max(targets) >= reference.shape[1])
+        ):
+            raise ValueError("expected matching distinct output and reference columns")
+
+    def score(factor):
+        ref = None if reference is None else reference * factor
+        return _spectrum(data * factor, ref, clusters, cutoff)
+
+    rank, central = score(np.ones((rows, 1)))
+    replicas = []
+    ranks = [rank]
+    for i in range(16):
+        factor = np.ones((rows, 1))
+        factor[core:] *= np.sqrt(16 / 15)
+        factor[core + i * (tail // 16) : core + (i + 1) * (tail // 16)] = 0
+        try:
+            rank, d = score(factor)
+        except ValueError:
+            rank, d = 0, {}
+        replicas.append(d)
+        ranks.append(rank)
+    stable = all(r == n for r in ranks)
+    if reference is not None:
+        stable &= all(d.get("reference_rank") == reference.shape[1] for d in [central, *replicas])
+    estimates = {}
+    family = sum(np.size(v) for v in central.values())
+    critical = t.ppf(1 - 0.025 / family, 15)
+    for key, value in central.items():
+        row = dict(value=np.asarray(value).tolist())
+        if all(key in d and np.shape(d[key]) == np.shape(value) for d in replicas):
+            error = np.std([d[key] for d in replicas], axis=0) * np.sqrt(15)
+            row.update(
+                radius=(error * t.ppf(0.975, 15)).tolist(), joint=(error * critical).tolist()
+            )
+        else:
+            stable = False
+        if key.endswith("_rank"):
+            stable &= all(d.get(key) == value for d in replicas)
+        estimates[key] = row
+    return dict(stable=stable, ranks=ranks, family=family, estimates=estimates)

@@ -21,7 +21,7 @@ from _spectral import digest, load, prepared, save, states
 from _st_ground import exact_sparse, fit_column, solve_ground, train_vmc
 from _st_paired import draw, freeze_source, frozen_guide, make_guide, monitor, proposal_record, rows
 from _st_prior import Exhausted, PriorBudget, keys, seeds, tensor
-from _st_training import train_mc
+from _st_training import train_mc, training_memory
 from _st_witness import contract, propose
 from shifted_molecules import model
 
@@ -116,6 +116,17 @@ def train_endpoint(h, a, info, cfg, k, seed, method, out, deadline) -> dict:
                 else "budget_exhausted",
             ),
         )
+    if cfg.get("refine_weak_anchor") and anchor is not None and not isinstance(anchor, tuple):
+        from _st_location import refine_anchor
+
+        start = seeds(h, a["mo"], active=len(a["mo"]) - 1)
+        remaining = left - (perf_counter() - tic)
+        if remaining <= 0:
+            return dict(**rec, status="timeout")
+        refined, anchor = refine_anchor(
+            h, start, k, plan, anchor, PriorBudget(columns=36, rounds=15, seconds=remaining)
+        )
+        rec.update(plan=refined, prior_s=perf_counter() - tic)
     net = model(h, seed, cfg["width"])
     source = freeze_source(out, cfg, anchor)
     rec.update(
@@ -160,7 +171,10 @@ def measure(h, cfg, path, r, seed) -> dict:
         return baseline.physical(h, net, cfg, seed + 1000003, "F", 0)
     guide = frozen_guide(path, h.space, cfg, r["files"])
     state = MultiState(
-        h.space, model=net, sampling=GuidedMixture(mode="importance", guide=guide), memory=None
+        h.space,
+        model=net,
+        sampling=GuidedMixture(mode="importance", guide=guide),
+        memory=training_memory(cfg),
     )
     batch = draw(guide, cfg["F"], seed, r["epoch"], 0, "F")
     omega = r["final_omega"]

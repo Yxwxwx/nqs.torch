@@ -9,13 +9,14 @@ from time import perf_counter
 
 import torch
 from _shifted_steps import ObservedShift, RefinedMinSR
-from _st_paired import compressed, make_guide, monitor, paired, proposal_record, rows
+from _st_paired import make_guide, monitor, paired, proposal_record, rows, training_batch
 from _st_paired import ordered_draw as draw
 from _st_policy import Guard, decide, schedule
 from _st_prior import keys
 
 from nqs_torch._precision.failure import NumericalSolverError, NumericalValueError
 from nqs_torch.driver import ExcitedVMC
+from nqs_torch.memory import MemoryPolicy
 from nqs_torch.objective import ShiftedTarget
 from nqs_torch.sampler import GuidedMixture
 from nqs_torch.vqs import MultiState
@@ -148,6 +149,29 @@ class ConfirmedSGD(torch.optim.SGD):
         raise Reject(self.event["checks"][-1]["decision"])
 
 
+def training_memory(config):
+    """Use the same serialized policy for the optimizer and independent probes."""
+    value = config.get("memory")
+    return MemoryPolicy(value) if isinstance(value, int) else value
+
+
+def training_solver(config):
+    """Keep solver and cap identical across cold starts, relocations and rollbacks."""
+    from nqs_torch.optimizer import MatrixFreeSR
+
+    kind = config.get("solver", "explicit")
+    if kind == "implicit":
+        return MatrixFreeSR(
+            config["ridge"],
+            tolerance=1e-9,
+            max_steps=512,
+            linearization_budget_bytes=config.get("solver_bytes", 128 << 20),
+        )
+    if kind != "explicit":
+        raise ValueError("unknown shifted solver")
+    return RefinedMinSR(config["ridge"], memory_budget_bytes=config.get("solver_bytes", 1 << 28))
+
+
 def train_mc(
     h, head, guide, seed, config, arm, omega, lr, out, deadline, *, reference=None, method="D0"
 ):
@@ -158,7 +182,7 @@ def train_mc(
         sampling=GuidedMixture(mode="importance", guide=guide),
         n_samples=arm[1],
         seed=seed,
-        memory=None,
+        memory=training_memory(config),
     )
     obj = ObservedShift(ShiftedTarget(omega))
     opt = ConfirmedSGD(h, state, obj, lr, guide, seed, config, arm)
@@ -170,7 +194,7 @@ def train_mc(
         ]
         validation = make_guide(h.space, config, source, stream="V")
     driver = ExcitedVMC(
-        h, state=state, objective=obj, optimizer=opt, preconditioner=RefinedMinSR(config["ridge"])
+        h, state=state, objective=obj, optimizer=opt, preconditioner=training_solver(config)
     )
     same = passing = attempt = supported = 0
     status = "budget_exhausted"
@@ -189,7 +213,7 @@ def train_mc(
         opt.epoch += 1
         opt.obj = ObservedShift(ShiftedTarget(w))
         driver.objective = opt.obj
-        driver.preconditioner = RefinedMinSR(config["ridge"])
+        driver.preconditioner = training_solver(config)
 
     with (out / "events.jsonl").open("x") as file:
         for attempt in range(1, config["attempts"] + 1):
@@ -210,7 +234,7 @@ def train_mc(
             opt.event = event
             train = draw(guide, count, seed, opt.epoch, attempt, "T", state.device)
             event["draw"] = proposal_record(train, seed, opt.epoch, attempt, "T")
-            batch, _ = compressed(train)
+            batch = training_batch(train, compress_tail=config.get("compress_tail", False))
             state.n_samples = count
             state.set_fixed_batch(batch)
             event.update(centers=len(batch.configurations), sampling_s=perf_counter() - start)
@@ -379,7 +403,7 @@ def train_mc(
                                 omega = old
                                 opt.obj = ObservedShift(ShiftedTarget(old))
                                 driver.objective = opt.obj
-                                driver.preconditioner = RefinedMinSR(config["ridge"])
+                                driver.preconditioner = training_solver(config)
                                 event.update(action="rollback", restored=fingerprint(head))
                                 last = driver.iteration
                                 bad = conflicts = progress = passing = supported = 0

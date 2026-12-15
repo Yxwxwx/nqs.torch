@@ -119,7 +119,7 @@ def _projection(p):
     return dict(status=p.status, history=p.history, cost=p.costs)
 
 
-def guarded_target(h, hf, k, budget, *, two_s):
+def guarded_target(h, hf, k, budget, *, two_s, protected_budget=None):
     """Empirical intersection check for a fixed ordinal in a high-spin electron basis.
 
     Both CI searches share the same input and their residuals are diagnostics,
@@ -135,9 +135,14 @@ def guarded_target(h, hf, k, budget, *, two_s):
         raise ValueError("expected a positive ordinal and highest-weight sector")
     initial = excitation_seeds(hf)
     project = solve_ground(h, budget, initial=initial, two_s=two_s, joint_root=k, tolerance=1e-5)
-    independent = resolve(
-        h, TargetRequest(root=k), initial, budget, method="sci_norm", two_s=two_s, early=False
-    )
+    if protected_budget is None:
+        independent = resolve(
+            h, TargetRequest(root=k), initial, budget, method="sci_norm", two_s=two_s, early=False
+        )
+    else:
+        from _st_location import project_roots
+
+        independent = project_roots(h, initial, k, two_s, protected_budget, "protected")
     rec: dict = dict(
         first=_projection(project), second=_projection(independent), status="window_unresolved"
     )
@@ -153,19 +158,20 @@ def guarded_target(h, hf, k, budget, *, two_s):
     labels = project.history[-1]["roots"]
     lo, mid, hi = [project.history[-1]["levels"][labels.index(j)] for j in (k - 1, k, k + 1)]
     gap = mid - lo
-    union = sorted(set(project.configurations) | set(independent.configurations))
-    positions = {row: i for i, row in enumerate(union)}
+    from _st_location import local_evidence, spaces
 
-    def embed(p):
-        arr = np.zeros((len(union), k + 2))
-        arr[[positions[x] for x in p.configurations]] = p.vectors[:, : k + 2]
-        return arr
-
-    x, y = embed(project), embed(independent)
+    union, x, y = spaces(project, independent, k)
     # Probe every lower direction, including degenerate partners. Both are low-budget CI.
     match = principal(x[:, :k], y[:, :k])
     overlap = float(abs(x[:, k] @ y[:, k]) ** 2)
     rec.update(lower=match, overlap=overlap)
+    if protected_budget is not None:
+        # A common low-root omission cannot be excluded by agreement alone.
+        # Permit a diagnostic window without promoting the ordinal witness.
+        evidence = local_evidence(x, y, k)
+        rec["protected"] = evidence
+        if not evidence.get("geometric_match"):
+            return rec, None
     if match["ranks"] != [k, k] or min(match["cosines"]) < 0.9 or overlap < 0.9:
         return rec, None
     estimates = []
@@ -192,7 +198,7 @@ def guarded_target(h, hf, k, budget, *, two_s):
         gap,
         mid,
         col(x, k),
-        True,
+        protected_budget is None,
         False,
         col(y, k),
         tuple((float(v[0]), float(v[1]), float(s[1])) for v, s in estimates),

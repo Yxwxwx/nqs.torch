@@ -195,3 +195,68 @@ class ShellGuide:
                     code = code // len(table)
                     result[ids[:, None], take] ^= bit
         return result
+
+
+class TableCoreGuide(CoreGuide):
+    """Mix a frozen sparse law and uniform sampling on the complement only."""
+
+    def __init__(self, space, core, table_ranks, mass, *, uniform):
+        super().__init__(space, core)
+        if (
+            not self.tail
+            or not 0 < uniform < 1
+            or table_ranks.ndim != 1
+            or mass.shape != table_ranks.shape
+            or mass.device != self.ranks.device
+            or table_ranks.device != self.ranks.device
+        ):
+            raise ValueError("expected a nonempty complement and a normalized mixture")
+        if not torch.isfinite(mass).all() or (mass < 0).any() or table_ranks.dtype != torch.long:
+            raise ValueError("invalid frozen masses")
+        unique, inv = table_ranks.unique(sorted=True, return_inverse=True)
+        if (unique < 0).any() or (unique >= space.index.dimension).any():
+            raise ValueError("table rank outside the physical sector")
+        values = torch.zeros_like(unique, dtype=torch.float64).index_add_(0, inv, mass.double())
+        keep = ~torch.isin(unique, self.ranks) & (values > 0)
+        if not keep.any():
+            raise ValueError("no table mass outside the core")
+        self.ids = unique[keep]
+        total = values[keep].sum()
+        if not torch.isfinite(total):
+            raise ValueError("nonfinite table normalization")
+        self.mass = values[keep] / total
+        self.cdf = self.mass.cumsum(0)
+        self.cdf[-1] = 1
+        self.uniform = uniform
+        h = hashlib.sha256(repr((super().fingerprint(), uniform)).encode())
+        for t in (self.ids, self.mass):
+            h.update(t.cpu().numpy().tobytes())
+        self._id = "table_core:" + h.hexdigest()
+
+    def fingerprint(self):
+        return self._id
+
+    def draw(self, n, generator):
+        size = len(self.ranks)
+        m = n - size
+        if m < 32 or m % 16 or generator.device != self.ranks.device:
+            raise ValueError("expected aligned random tail and generator")
+        z = torch.rand((2, m), device=generator.device, dtype=torch.float64, generator=generator)
+        i = torch.randint(self.tail, (m,), device=z.device, generator=generator)
+        broad = i + torch.searchsorted(self.offsets, i, right=True)
+        tail = torch.where(
+            z[0] < self.uniform, broad, self.ids[torch.searchsorted(self.cdf, z[1], right=True)]
+        )
+        pos = torch.searchsorted(self.ids, tail).clamp_max(len(self.ids) - 1)
+        p = self.uniform / self.tail + (1 - self.uniform) * self.mass[pos] * (self.ids[pos] == tail)
+        q = p.new_zeros(n)
+        q[size:] = p.log()
+        measure = q.clone()
+        measure[:size] = -math.log(m)
+        return CoreBatch(
+            self.space.index.unrank(torch.cat([self.ranks, tail])),
+            measure,
+            proposal_log_prob=q,
+            guide_identity=self._id,
+            core_size=size,
+        )

@@ -255,5 +255,10 @@ def test_nonuniform_proposal_and_strict_health(study):
         p.monitor(compressed, 0.5)
     a.diagnostics["near_pole"] = True
     assert not p.monitor(a, 0.5)["healthy"]
+    guide = study.strata.CoreGuide(s.space, x[:1])
+    stratified = p.draw(guide, 65, 9, 0, 3, "T")
+    assert stratified.core_size == 1 and not (stratified.configurations[1:] == 0).any()
     with pytest.raises(ValueError):
-        p.draw(study.strata.CoreGuide(s.space, x[:1]), 65, 9, 0, 3, "T")
+        p.compressed(stratified)
+    with pytest.raises(ValueError):
+        p.draw(guide, 65, 9, 0, 3, "fit")

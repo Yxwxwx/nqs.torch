@@ -116,10 +116,17 @@ def make_guide(space, config, source=None, *, stream="T"):
         return ShellGuide(space, x, weight, choice["uniform"], choice["source"])
     if kind == "sparse":
         return Guide.sparse(space, x, weight, choice["uniform"])
-    if kind == "core" and stream in {"B1", "B2", "V", "F"}:
+    if kind in ("core", "table_core") and stream in roles:
         if not 0 < choice["size"] <= len(x):
             raise ValueError("invalid core size")
-        return CoreGuide(space, x[: choice["size"]])
+        core = x[: choice["size"]]
+        if kind == "table_core":
+            from _st_strata import TableCoreGuide
+
+            return TableCoreGuide(
+                space, core, space.index.rank(x), weight, uniform=choice["uniform"]
+            )
+        return CoreGuide(space, core)
     raise ValueError("unknown or unsupported role proposal")
 
 
@@ -129,7 +136,7 @@ def draw(guide, n, seed, epoch, attempt, stream, device="cpu"):
     key = hashlib.sha256(repr((seed, epoch, attempt, stream)).encode()).digest()
     generator = torch.Generator(device=device).manual_seed(int.from_bytes(key[:8], "big"))
     if isinstance(guide, CoreGuide):
-        if stream not in {"B1", "B2", "V", "F"}:
+        if stream not in {"T", "B1", "B2", "V", "F"}:
             raise ValueError("unsupported deterministic stratum")
         return guide.draw(n, generator)
     x, q = guide.sample(n, generator=generator)
@@ -164,13 +171,43 @@ def compressed(batch):
     return replace(batch, configurations=x, counts=c, log_measure=q, proposal_log_prob=q), inv
 
 
+def training_batch(batch, *, compress_tail=False):
+    """Keep quadrature weights distinct from proposal probabilities in a stratified T."""
+    k = getattr(batch, "core_size", 0)
+    if not k:
+        return compressed(batch)[0]
+    if not compress_tail or len(batch.configurations) == k:
+        return batch
+    if (
+        batch.proposal_log_prob is None
+        or any(
+            v is not None for v in (batch.counts, batch.weights, batch.time_ids, batch.chain_ids)
+        )
+        or not torch.equal(batch.proposal_log_prob[k:], batch.log_measure[k:])
+    ):
+        raise ValueError("ordered core and unweighted random tail required")
+    tail, _ = compressed(MeasureBatch(batch.configurations[k:], batch.log_measure[k:]))
+    if tail.counts is None:
+        raise ValueError("missing tail multiplicities")
+    return replace(
+        batch,
+        configurations=torch.cat((batch.configurations[:k], tail.configurations)),
+        log_measure=torch.cat((batch.log_measure[:k], tail.log_measure)),
+        proposal_log_prob=torch.cat((batch.proposal_log_prob[:k], tail.log_measure)),
+        counts=torch.cat((tail.counts.new_ones(k), tail.counts)),
+    )
+
+
 def rows(h, state, batch, omega):
     if state.parallel.size != 1:
         raise ValueError("ordered IID calibration is single rank")
     probe = copy(state)
     probe.set_fixed_batch(batch)
     probe.n_samples = len(batch.configurations)
-    probe._memory_plan = None
+    if probe.memory is not None:
+        from nqs_torch.objective import ShiftedTarget
+
+        probe.plan_memory(h, objective=ShiftedTarget(omega), need_tangent=False, atomic_step=False)
     return shifted_rows(h, probe, omega, 0.0)
 
 

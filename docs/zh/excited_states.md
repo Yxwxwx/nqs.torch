@@ -98,7 +98,9 @@ from nqs_torch.vqs import MultiState
 
 state = MultiState(H.space, model=model, sampling=ExactSum())
 vmc = ExcitedVMC(
-    H, state=state, objective=ShiftedTarget(omega),
+    H,
+    state=state,
+    objective=ShiftedTarget(omega),
     preconditioner=MinSR(diag_shift=1e-3),
     optimizer=torch.optim.SGD(model.parameters(), lr=0.046),
 )
