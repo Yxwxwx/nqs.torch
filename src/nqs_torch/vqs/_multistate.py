@@ -149,6 +149,7 @@ class MultiState:
             self.sampler_state = None
         self._fixed_measure_batch = None
         self._fixed_tuple_batch = None
+        self._memory_plan = None
 
     def warmup_chains(
         self, n_sweeps: int, *, target=None, seed: int | None = None
@@ -230,6 +231,7 @@ class MultiState:
             self._fixed_tuple_batch = None
         else:
             raise TypeError("expected MeasureBatch, TupleBatch, or None")
+        self._memory_plan = None
 
     def memory_report(self) -> dict[str, Any] | None:
         if self.memory is None:
@@ -304,7 +306,9 @@ class MultiState:
 
         k = self.n_states
         n_sites = len(self.space.dims)
-        is_exact = getattr(self.sampling, "is_exact_sum", False)
+        channels = getattr(objective, "residual_channels", None)
+        fixed = self._fixed_measure_batch
+        is_exact = fixed is None and getattr(self.sampling, "is_exact_sum", False)
         n_params_scalar = sum(p.numel() * (2 if p.is_complex() else 1) for p in params)
 
         # Detect real vs complex residual layout from H and model parameters/attributes
@@ -319,6 +323,9 @@ class MultiState:
                 for m in self.model.modules()
             )
         )
+        # Real parameters do not imply that the wavefunction has a real output.
+        if channels is not None:
+            is_complex_design = True
         ri_factor = 2 if is_complex_design else 1
         is_nes_obj = (
             (objective is not None and type(objective).__name__ == "NES")
@@ -329,7 +336,18 @@ class MultiState:
         effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
         if effective_n_samples < 1:
             raise ValueError("n_samples must be positive")
-        if is_exact:
+        if fixed is not None:
+            local_rows = len(fixed.configurations)
+            physical_eval_rows_local = design_unit_rows = local_rows
+            design_cols_per_unit = 1
+            design_rows_local = ri_factor * local_rows
+            sample_bytes = (
+                _storage_bytes(
+                    device, [v for v in vars(fixed).values() if isinstance(v, torch.Tensor)]
+                )
+                + 128 * local_rows
+            )
+        elif is_exact:
             dim = self.space.index.dimension
             _, local_rows = self.parallel.partition(dim)
             physical_eval_rows_local = local_rows
@@ -368,6 +386,17 @@ class MultiState:
             row_cap = max(1, n_sites)
         h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
 
+        if channels is not None:
+            design_rows_local *= channels
+            design_cols_per_unit *= channels
+            # CSR edges, unpacked targets, unique keys, inverse maps and polar gauges.
+            h_conn_row_bytes = (1 + row_cap) * (32 * n_sites + 256)
+            # Physical moments, projection, realification, cross-rank support and AD vectors.
+            sample_bytes += physical_eval_rows_local * (
+                384 + 128 * channels + 32 * n_sites * self.parallel.size
+            )
+            sample_bytes += 8 * n_params_scalar * (12 if need_tangent else 5)
+
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes
         limit = self.memory._limit(device, resident, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
@@ -403,10 +432,20 @@ class MultiState:
                 f"references, snapshot, optimizer, and sample buffers "
                 f"({persistent + sample_bytes} bytes) plus one work row ({row_bytes} bytes)"
             )
+        ket_cap = cap
+        if channels is not None:
+            cap = min(cap, max(1, physical_eval_rows_local))
+            cap = min(cap, max(1, workspace // (2 * row_bytes)))
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
         action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
-        if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
+        if channels is not None:
+            # A short center batch may touch thousands of distinct kets. Limit
+            # AD tiles by the requested cap and available scratch, not by B.
+            bytes_per_ket = forward_row_bytes + (64 * n_params_scalar if need_tangent else 0)
+            room = (workspace - action_row_bytes) // (2 * bytes_per_ket)
+            neighbor_chunk = max(chunk, min(ket_cap, chunk * (1 + row_cap), room))
+        elif self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
             # Connections scale with bra rows, while forward scratch scales with
             # unique kets. Keep their overlapping workspaces separate.
             capacity = (workspace - action_row_bytes) // forward_row_bytes
@@ -446,6 +485,10 @@ class MultiState:
             if materializes_design
             else 0
         )
+        if channels is not None and materializes_design:
+            design_construction_peak_bytes = (
+                48 * design_rows_local + 64 * neighbor_chunk + 32
+            ) * n_params_scalar
         global_design_rows = design_rows_local * max(1, self.parallel.size)
         solver_extra_bytes = 0
         if prec_name == "SR":
@@ -465,7 +508,17 @@ class MultiState:
 
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
         neighbor_workspace = None
-        if tuned_inference:
+        if channels is not None:
+            # Keep AD activations and one live sparse block outside the solver budget.
+            if raw_cap is None:
+                # Generic providers can have many more targets than sites.
+                slack = max(0, workspace - action_bytes)
+                reserve = min(slack // 4, 64 << 20)
+                action_row_bytes += reserve
+                action_bytes += reserve
+            neighbor_workspace = action_row_bytes
+            workspace -= action_bytes
+        elif tuned_inference:
             exact = self.action_method == "exact" or self.action_threshold <= 0
             neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
         stage_objective_bytes = (
@@ -475,7 +528,7 @@ class MultiState:
             + snapshot_bytes
             + sample_bytes
             + action_bytes
-            + (neighbor_workspace or 0)
+            + ((neighbor_workspace or 0) if channels is None else 0)
         )
         stage_solver_bytes = (
             resident
@@ -484,6 +537,7 @@ class MultiState:
             + snapshot_bytes
             + sample_bytes
             + design_construction_peak_bytes
+            + (action_bytes if channels is not None else 0)
             + solver_extra_bytes
         )
         minsr_bounded = prec_name == "MinSR" and stage_solver_bytes > limit
@@ -516,6 +570,7 @@ class MultiState:
             "sample_and_matrix_bytes": sample_bytes,
             "hamiltonian_row_bytes": h_conn_row_bytes,
             "physical_eval_rows_local": physical_eval_rows_local,
+            "residual_channels": channels,
             "design_rows_local": design_rows_local,
             "is_complex_design": is_complex_design,
             "estimated_design_bytes": estimated_design_bytes,
@@ -550,6 +605,12 @@ class MultiState:
         if self.parallel.group is not None:
             neg = torch.tensor(-solver_budget, dtype=torch.int64, device=self.device)
             solver_budget = -int(self.parallel.max_(neg).item())
+        if plan.get("residual_channels") is not None:
+            counts = self.parallel.row_counts(plan["design_rows_local"], self.device)
+            plan["design_rows_global_bound"] = sum(counts)
+            if plan["preconditioner"] == "MinSR":
+                plan["replicated_gram_peak_bytes"] = 24 * sum(counts) ** 2
+                plan["minsr_bounded_planning"] |= plan["replicated_gram_peak_bytes"] > solver_budget
         plan["solver_budget_bytes"] = solver_budget
         self.chunk_size = int(plan["chunk_size"])
         if not plan["sampler_graph_bytes"]:

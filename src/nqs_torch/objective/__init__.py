@@ -4,6 +4,7 @@ from ._autoregressive import autoregressive_loss
 from ._nes import NES
 from ._overlap import AdaptiveBetaSchedule, OverlapPenalty, SubspaceProjectorPenalty
 from ._protocols import ExcitedObjective, ObjectiveEvaluation
+from ._shifted import ShiftedTarget
 
 __all__ = [
     "AdaptiveBetaSchedule",
@@ -11,6 +12,7 @@ __all__ = [
     "NES",
     "ObjectiveEvaluation",
     "OverlapPenalty",
+    "ShiftedTarget",
     "SubspaceProjectorPenalty",
     "autoregressive_loss",
 ]

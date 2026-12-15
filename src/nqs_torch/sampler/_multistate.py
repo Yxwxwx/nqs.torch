@@ -716,6 +716,8 @@ class GuidedMixture:
                 # Mirror the chain-initialization and chain-sweep rendezvous of non-empty ranks.
                 before_collective(lambda: None)
                 before_collective(lambda: None)
+            elif effective_mode != "metropolis":
+                before_collective(lambda: None)
             empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
             empty_lm = torch.empty(0, dtype=torch.float64, device=device)
             self.diagnostics = {
@@ -725,7 +727,7 @@ class GuidedMixture:
             }
             return MeasureBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
 
-        if effective_mode == "importance":
+        def draw_importance():
             x, log_q = guide.sample(n_samples, generator=generator)
             self.diagnostics = {
                 "mode": "importance",
@@ -744,12 +746,12 @@ class GuidedMixture:
                 None,
             )
 
-        if effective_mode == "ar_mixture":
+        def draw_ar():
             # Exact normalized mixture: alpha_a = w_a / Z, alpha_g = eps / Z
             eps = self.guide_strength
             total_w = float(w_comp.sum().item()) + eps
             probs = torch.cat((w_comp, w_comp.new_tensor([eps]))) / total_w
-            log_probs = probs.clamp_min(1e-300).log()
+            log_probs = probs.log()
             comp_ids = torch.multinomial(
                 probs, num_samples=n_samples, replacement=True, generator=generator
             )
@@ -796,6 +798,11 @@ class GuidedMixture:
                 ),
                 None,
             )
+
+        if effective_mode == "importance":
+            return before_collective(draw_importance)
+        if effective_mode == "ar_mixture":
+            return before_collective(draw_ar)
 
         # General Metropolis-Hastings on common unnormalized measure u(x)
         # Freeze per-component log-scales s_a using current chain states (globally balanced).

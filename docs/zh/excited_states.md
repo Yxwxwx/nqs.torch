@@ -2,10 +2,11 @@
 
 [English](../excited_states.md) · [技术文档](README.md) · [示例脚本](../../examples/nes_sa_nnbf.py)
 
-`nqs.torch` 提供与具体 ansatz 解耦的激发态与多态 VMC 求解层，面向格点多体与分子电子结构 Hamiltonian，在同一基础设施上支持两条互补变分路线：
+各类格点与分子 Hamiltonian 可通过同一套 MultiState 与 ExcitedVMC 接口使用三条变分路线。
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）** — 针对不可变、存储隔离的冻结低态（`FrozenState`）逐态顺序正交惩罚（deflation）。
 - **路线 B（`NES`）** — Natural Excited States 联合子空间优化，最小化迹目标 $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$（或按态平均 $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$，同步缩放梯度力与度量）。
+- **路线 C（`ShiftedTarget`）** 在已知谱窗内优化单态，无需保存低态。
 
 ## 快速上手
 
@@ -43,7 +44,7 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 | 能力 | 普通 `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `Transformer` / `RNN` / `MPSRNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
 | --- | --- | --- | --- | --- |
-| 路线 A（`OverlapPenalty`）与路线 B（`NES`） | 支持 | 支持 | 支持 | 支持 |
+| 路线 A、B、C | 支持 | 支持 | 支持 | 支持 |
 | 实数与复数（`float64` / `complex128`） | 支持 | 支持 | 支持 | 支持 |
 | 节点安全 `amplitude(x, log_scale=...)` | 可选（节点求导必需） | 支持 | 有限 log-softmax | 支持（节点因子提供 `amplitude` 时） |
 | 精确自回归混合提议（`ar_mixture` / `ar_mh`） | 否 | 否 | 支持（配合全支撑 guide） | 仅稠密开边界 MPS（不含 `ProductWavefunction`） |
@@ -81,9 +82,42 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 - **蒙特卡洛（`NESMetropolis`）。** 在显式 `[B, K, L]` `TupleBatch` 上采样（全局样本数 $N$ 计 **tuple 个数**，去重前对应 $NK$ 个物理组态）。启用 `NES(coalesce_tuples=True)` 可按整数重数仅对唯一无权 Born tuple 求值一次，同时保留原始链时序。
 - **`energy_reduction="sum"` 与 `"mean"`。** `"mean"` 将损失、梯度力 $g$ 与联合度量 $G$ 同步乘以 $1/K$；在绝对对角正则 $\lambda I$ 下，保持严格相同的更新方向 $(G + \lambda I)^{-1}g$ 须同步取 $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$。
 
+### 路线 C 单态移位法（`ShiftedTarget`）
+
+使用一个确定性模型，把移位放在目标能级正下方的能隙中。[三格点 Hubbard 示例](../../examples/shifted_target.py) 用 ED 选择谱窗并核验最终结果。目标函数本身不会执行 ED。
+
+```python
+import torch
+
+from nqs_torch.driver import ExcitedVMC
+from nqs_torch.estimator import estimate_shifted_target
+from nqs_torch.objective import ShiftedTarget
+from nqs_torch.optimizer import MinSR
+from nqs_torch.sampler import ExactSum
+from nqs_torch.vqs import MultiState
+
+state = MultiState(H.space, model=model, sampling=ExactSum())
+vmc = ExcitedVMC(
+    H, state=state, objective=ShiftedTarget(omega),
+    preconditioner=MinSR(diag_shift=1e-3),
+    optimizer=torch.optim.SGD(model.parameters(), lr=0.046),
+)
+vmc.run(70)
+result = estimate_shifted_target(H, state, omega=omega)
+print(result.physical_energy, result.variance_phys, result.root_status)
+```
+
+令 $A=\omega I-H$，训练最小化 $\Omega=\operatorname{Re}\langle\psi|A|\psi\rangle/(\|A\psi\|^2+\eta^2\|\psi\|^2)$。每步的 `loss` 是**更新前**的商，训练结束后应独立评价最终参数。度量先把 $(A\psi,\eta\psi)$ 的导数投影到该复向量的正交补，再实化。精确 bra 行及其伴随只需一跳连接。可用 `MatrixFreeSR` 避免显式设计矩阵，样本空间较小时可用 `MinSR`。
+
+- **谱窗与单位**。$H$ 和 $\omega$ 应包含同一能量常数，避开极点和谱顶以上的移位。正的 `eta` 会增加第二通道。设上方最近两个不同能级距移位分别为 $d_1<d_2$，仅当 $\eta^2<d_1d_2$ 时保留第一个能级，等号处并列，越界会换根。求解器的 `diag_shift` 独立设置。续算须匹配移位、正则、求解设置与 Hamiltonian 指纹。
+- **采样支撑**。仅使用 `action_method="exact"` 和物理组态。MC 可设 `sampling=GuidedMixture(mode="auto", guide_strength=0.1)` 并指定 `n_samples`。即便 $\psi=0$，$A\psi$ 仍可能非零，因此 guide 要覆盖整个扇区，节点处须提供可微的 `amplitude`。固定 `MeasureBatch` 按自身权重与计数重放，续算前需在各 rank 设置与保存时完全相同的批次。复中心零方差力与有限批次商的直接导数可能不同。
+- **覆盖不足时**。小扇区优先用 `ExactSum` 校验。若链只访问少数组态，可用 `GuidedMixture(mode="importance")` 从全支撑 guide 独立抽样作对照，比较 `n_distinct_physical_rows_global`、方差和验根结果。大扇区中 guide 可能与目标错配，需同时检查权重集中度。
+- **统计**。除固定批次外，评价器使用独立采样随机流。检查 `statistical_status`、`standard_errors` 以及 `diagnostics` 中物理态和变换态的 ESS。Jackknife 按 IID 块或整条链删除并重算各个比值。链序缺失或链全部冻结时无法给出可信标准误。可计算误差棒也不能证明采样已充分混合。
+- **验根**。错误本征态也能有零方差。无参考谱时返回 `unverified`。可传入同扇区完整升序的 `spectrum` 和从零计数的 `target_index`。MC 仅检查谱窗。精确求和时，以目标本征子空间到最近外部能级的间隙 $\Delta$ 计算上界，满足 $(\sigma_H^2+(E-E_t)^2)/\Delta^2\le10^{-3}$ 才标记为 `consistent`。这一判断依赖所给参考谱，简并时只能识别子空间。无相互作用的旁观片段若自身有方差，即使平移其平均能量也会影响目标函数。
+
 ## 抽样测度、提案混合与链运动诊断
 
-- **物理组态混合测度（`GuidedMixture`）。** 为路线 A 与 `estimate_subspace` 抽取 `[B, L]` 物理样本。基于归一化全支撑 guide $r(x)$（默认 `H.space.constrained_proposal`）与有限非零分量 witness，真实 guide 占比满足与空间维数无关的上界 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$。可通过 `component_weights`（如预采样估算的各态质量倒数）与 `fixed_component_log_scales` 均衡多态评估权重；当所有分量均为归一化自回归模型时，`mode="auto"` 自动启用精确 `ar_mixture`。
+- **物理组态混合测度（`GuidedMixture`）。** 为路线 A、C 与 `estimate_subspace` 抽取 `[B, L]` 物理样本。基于归一化全支撑 guide $r(x)$（默认 `H.space.constrained_proposal`）与有限非零分量 witness，真实 guide 占比满足与空间维数无关的上界 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$。可通过 `component_weights`（如预采样估算的各态质量倒数）与 `fixed_component_log_scales` 均衡多态评估权重；当所有分量均为归一化自回归模型时，`mode="auto"` 自动启用精确 `ar_mixture`。
 - **元组 Metropolis（`NESMetropolis`）。**
   - `mode="guided"`（默认）对 $u(X) = e^{-2s_\Omega}|\det\Phi(X)|^2 + \varepsilon\prod_{i=1}^K r(x_i)$ 采样，存在非零行列式 witness 时严格保证 $\pi_g \le \varepsilon/(K! + \varepsilon)$。若初始链在所有 rank 上均落于节点，采样器从全支撑 guide 执行有界独立探测（`anchor_probe_batches`、`anchor_probe_size`），跨 rank 更新列尺度并冻结唯一一致的 $u$；探测耗尽仍无 witness 时协调抛出 `NumericalValueError("anchor_not_found: ...")`（正常非节点步完全跳过探测，零额外 RNG 或通信开销）。
   - `mode="born"` 为满足非节点支撑条件时的显式快路径（遇到奇异 $\Phi$ 全 rank 协调抛出 `NumericalFailure`）；固定电子数扇区未显式传 `rule` 时自动等权混合单双激发与单粒子跳跃，并按 `guide_jump_prob` 穿插全扇区跳转。

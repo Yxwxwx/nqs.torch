@@ -11,13 +11,14 @@
 
 ## 可运行示例
 
-`examples/` 下的 13 个脚本均为独立完整演示，默认在 CPU 上直接运行。可在仓库根目录执行 `python examples/hubbard_2d.py`；运行量子化学与张量网络示例前请先执行 `pip install '.[pyscf,tensor-network]'`。
+`examples/` 下的 14 个脚本均为独立完整演示，默认在 CPU 上直接运行。可在仓库根目录执行 `python examples/hubbard_2d.py`；运行量子化学与张量网络示例前请先执行 `pip install '.[pyscf,tensor-network]'`。
 
 | 任务 | 脚本 | 可选依赖 |
 | --- | --- | --- |
 | 自定义格点与带点群对称的分子 ED | [hubbard_2d.py](../../examples/hubbard_2d.py) · [molecular_ed.py](../../examples/molecular_ed.py) | — |
 | RHF、UHF、GHF 与 DHF 积分提取与检验 | [qc_hamiltonian.py](../../examples/qc_hamiltonian.py) | `pyscf` |
 | 自旋适配 SA-NNBF 基态与 NES 激发态 | [spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../../examples/nes_sa_nnbf.py) | `pyscf` |
+| 单态移位法 | [shifted_target.py](../../examples/shifted_target.py) | — |
 | 自回归基态（`Transformer`、`RNN`、`MPSRNN`） | [autoregressive_vmc.py](../../examples/autoregressive_vmc.py) | 仅 `--model mps-rnn` 需要 `tensor-network` |
 | 混合 TN + NN 基态训练 | [tensor_network_vmc.py](../../examples/tensor_network_vmc.py) | `tensor-network` |
 | 实时动力学：全求和 TDVP 与抽样 tVMC | [tdvp.py](../../examples/tdvp.py) · [tvmc.py](../../examples/tvmc.py) | — |
@@ -42,7 +43,7 @@
 | `exact`、`semistochastic` 与 heat-bath `direct` 局域能量估计器 | [批量 local energy](local_energy.md) |
 | 扇区感知 Metropolis 提案、独立 Born 抽样与链收敛诊断 | [Sampler](sampler.md) |
 | 基态 VMC、`MinSR` + `AdamW`、多 GPU 并行与续算 | [Variational Monte Carlo](vmc.md) |
-| 顺序重叠惩罚、联合 `NES`、guided/Born 元组抽样与 Ritz 统计诊断 | [激发态与多态 VMC](excited_states.md) |
+| 顺序重叠惩罚、联合 `NES`、单态 `ShiftedTarget`、guided/Born 元组抽样与 Ritz 统计诊断 | [激发态与多态 VMC](excited_states.md) |
 | 实/虚时间 FullSum TDVP、Monte Carlo tVMC 与淬火演化 | [含时变分原理（TDVP / tVMC）](tdvp.md) |
 | 按 rank 工作区显存规划与行分片 / 隐式对偶 `MinSR` | [显存预算](memory.md) |
 | 终端、内存与 JSONL 结构化日志及原子 HDF5 恢复 | [训练日志与恢复](logging.md) |

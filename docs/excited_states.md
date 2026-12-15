@@ -2,10 +2,11 @@
 
 [简体中文](zh/excited_states.md) · [Documentation](README.md) · [Example](../examples/nes_sa_nnbf.py)
 
-`nqs.torch` provides an ansatz-agnostic excited-state layer for lattice and electronic-structure Hamiltonians, supporting two complementary variational routes on one shared infrastructure:
+Lattice and electronic-structure Hamiltonians share three variational routes through `MultiState` and `ExcitedVMC`.
 
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)** — sequential state-by-state deflation against immutable, storage-disjoint frozen lower states (`FrozenState`).
 - **Route B (`NES`)** — joint Natural Excited States optimization minimizing $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$ (or mean-reduced $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$ with matched force and metric scaling).
+- **Route C (`ShiftedTarget`)** optimizes one state in a known spectral window without storing lower states.
 
 ## Quick start
 
@@ -43,7 +44,7 @@ Each step draws 512 $K$-tuples, solves one joint `MinSR` natural-gradient direct
 
 | Capability | Ordinary `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `Transformer` / `RNN` / `MPSRNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
 | --- | --- | --- | --- | --- |
-| Route A (`OverlapPenalty`) & Route B (`NES`) | Yes | Yes | Yes | Yes |
+| Routes A, B and C | Yes | Yes | Yes | Yes |
 | Real & complex (`float64` / `complex128`) | Yes | Yes | Yes | Yes |
 | Node-safe `amplitude(x, log_scale=...)` | Optional (required at nodes) | Yes | Finite log-softmax | Yes (when nodal factors implement `amplitude`) |
 | Exact AR mixture proposal (`ar_mixture` / `ar_mh`) | No | No | Yes (with full-support guide) | Open-boundary MPS only (not `ProductWavefunction`) |
@@ -81,9 +82,42 @@ under a frozen common measure $q(x) = u(x)/Z_u$. Writing $f = \psi/\sqrt{u}$, $f
 - **Monte Carlo (`NESMetropolis`).** Samples `[B, K, L]` `TupleBatch` objects ($N$ global tuples = $NK$ physical rows before deduplication). Pass `NES(coalesce_tuples=True)` to evaluate repeated unweighted Born tuples once via integer multiplicities while preserving chain ordering.
 - **`energy_reduction="sum"` vs `"mean"`.** `"mean"` scales loss, force $g$, and metric $G$ by $1/K$; matching the exact regularized natural-gradient direction $(G + \lambda I)^{-1}g$ requires $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$.
 
+### Route C. One level above a shift (`ShiftedTarget`)
+
+Use one deterministic model and a shift in the gap immediately below the target. The [three-site Hubbard example](../examples/shifted_target.py) uses ED to choose the gap and check the final result. The objective itself never diagonalizes the Hamiltonian.
+
+```python
+import torch
+
+from nqs_torch.driver import ExcitedVMC
+from nqs_torch.estimator import estimate_shifted_target
+from nqs_torch.objective import ShiftedTarget
+from nqs_torch.optimizer import MinSR
+from nqs_torch.sampler import ExactSum
+from nqs_torch.vqs import MultiState
+
+state = MultiState(H.space, model=model, sampling=ExactSum())
+vmc = ExcitedVMC(
+    H, state=state, objective=ShiftedTarget(omega),
+    preconditioner=MinSR(diag_shift=1e-3),
+    optimizer=torch.optim.SGD(model.parameters(), lr=0.046),
+)
+vmc.run(70)
+result = estimate_shifted_target(H, state, omega=omega)
+print(result.physical_energy, result.variance_phys, result.root_status)
+```
+
+With $A=\omega I-H$, training minimizes $\Omega=\operatorname{Re}\langle\psi|A|\psi\rangle/(\|A\psi\|^2+\eta^2\|\psi\|^2)$. A step reports the **pre-update** quotient as `loss`. Evaluate the final parameters separately. The metric projects derivatives of $(A\psi,\eta\psi)$ orthogonally to this complex vector before realification. Exact bra rows and their adjoints require only one hop. Use `MatrixFreeSR` for products without a dense design, or `MinSR` for a small sample space.
+
+- **Shift and units.** Include the energy constant in both $H$ and $\omega$. Avoid poles and shifts above the spectrum. Positive `eta` adds a second channel. For distances $d_1<d_2$ to the nearest distinct levels above the shift, $\eta^2<d_1 d_2$ preserves the first. Equality ties them and larger values change the target. Keep the solver's `diag_shift` separate. Resume with the same shift, regularization, solver settings and Hamiltonian fingerprint.
+- **Support.** Use `action_method="exact"` and physical samples. For MC, set `sampling=GuidedMixture(mode="auto", guide_strength=0.1)` and supply `n_samples`. The guide must cover the sector even where $\psi=0$, since $A\psi$ can be nonzero there. Provide a differentiable `amplitude` at nodes. A fixed `MeasureBatch` replays its own weights and counts. Supply the same batch on each respective rank before resuming. The complex-centered zero-variance force can differ from the derivative of a finite-batch quotient.
+- **Poor coverage.** Check small sectors with `ExactSum`. If chains visit few configurations, try independent draws from the full-support guide with `GuidedMixture(mode="importance")`. Compare `n_distinct_physical_rows_global`, variance and root identity. Watch for concentrated weights when the guide poorly represents a larger sector.
+- **Validation.** The estimator uses a private sampler stream unless the batch is fixed. Check `statistical_status`, `standard_errors`, and physical/action ESS in `diagnostics`. Jackknife replicates remove IID blocks or whole chains and recompute the ratios. Missing chain order or frozen chains can make errors unavailable. A valid error estimate alone cannot establish mixing.
+- **Identity.** A wrong eigenstate can also have zero variance. Without a spectrum the root is `unverified`. Pass a complete sorted `spectrum` in the same sector and optionally a zero-based `target_index`. MC can only check the window. For exact sums, `consistent` requires $(\sigma_H^2+(E-E_t)^2)/\Delta^2\le10^{-3}$ using the gap to the nearest level outside the target eigenspace. This bound depends on the supplied spectrum. Degenerate roots identify a subspace. An approximate spectator fragment can change the objective even after translating its mean energy.
+
 ## Samplers, proposal mixtures, and chain diagnostics
 
-- **Physical mixture (`GuidedMixture`).** Samples single configurations `[B, L]` for Route A and `estimate_subspace`. With a normalized full-support guide $r(x)$ (default `H.space.constrained_proposal`) and finite component witnesses, guide mass satisfies $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$ independent of Hilbert dimension. Pass `component_weights` (e.g. inverse pilot masses) and `fixed_component_log_scales` to balance multi-root evaluation measures; `mode="auto"` selects exact `ar_mixture` when all components are normalized autoregressive decoders.
+- **Physical mixture (`GuidedMixture`).** Samples single configurations `[B, L]` for Routes A and C and for `estimate_subspace`. With a normalized full-support guide $r(x)$ (default `H.space.constrained_proposal`) and finite component witnesses, guide mass satisfies $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$ independent of Hilbert dimension. Pass `component_weights` (e.g. inverse pilot masses) and `fixed_component_log_scales` to balance multi-root evaluation measures; `mode="auto"` selects exact `ar_mixture` when all components are normalized autoregressive decoders.
 - **Tuple Metropolis (`NESMetropolis`).**
   - `mode="guided"` (default) samples $u(X) = e^{-2s_\Omega}|\det\Phi(X)|^2 + \varepsilon\prod_{i=1}^K r(x_i)$, guaranteeing $\pi_g \le \varepsilon/(K! + \varepsilon)$ whenever a nonzero determinant witness exists. If initial chains are all nodal across ranks, bounded full-support probes (`anchor_probe_batches`, `anchor_probe_size`) refresh column scales and freeze one consistent $u$, raising a coordinated `NumericalValueError("anchor_not_found: ...")` if exhausted (normal finite-witness steps incur zero extra RNG draws or collectives).
   - `mode="born"` is an explicit fast path for non-nodal determinant support (singular $\Phi$ raises a coordinated `NumericalFailure`). In fixed-electron spaces without an explicit rule, `"born"` mixes uniform singles/doubles and single hops equally alongside `guide_jump_prob`.

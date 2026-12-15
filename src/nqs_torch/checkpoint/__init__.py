@@ -426,6 +426,16 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
         tdvp.state.reset(operator=True)
 
 
+def _objective_metadata(driver):
+    metadata = getattr(driver.objective, "checkpoint_metadata", None)
+    if metadata is None:
+        return {}
+    result = metadata()
+    if result.get("action_method", driver.state.action_method) != driver.state.action_method:
+        raise ValueError("checkpoint objective and action method disagree")
+    return result
+
+
 def _excited_identity(driver, fingerprint):
     if not fingerprint:
         raise ValueError("supply a stable fingerprint for the operator and excited-state inputs")
@@ -495,6 +505,20 @@ def _excited_identity(driver, fingerprint):
         "reference_fingerprints": [getattr(r, "fingerprint", None) for r in refs],
         "reference_log_scale_offsets": [float(getattr(r, "log_scale_offset", 0.0)) for r in refs],
     }
+    metadata = _objective_metadata(driver)
+    if metadata:
+        identity["objective_metadata"] = metadata
+        identity["fixed_measure"] = driver.state._fixed_measure_batch is not None
+        identity["execution"] = driver.state.execution
+        identity["model_types"] = [name(module) for module in model.modules()]
+        identity["sweep"] = [
+            getattr(sampling, key, None) for key in ("sweep_size", "n_discard", "guide_jump_prob")
+        ]
+        identity["proposal"] = name(getattr(sampling, "rule", None))
+        identity["solver_options"] = [
+            getattr(prec, key, None)
+            for key in ("max_steps", "tolerance", "preconditioner", "verify_blocked_residual")
+        ]
     mod_ids = _module_identities(model)
     if mod_ids:
         identity["module_identities"] = mod_ids
@@ -518,6 +542,16 @@ def _excited_identity(driver, fingerprint):
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
+def _measure_digest(batch):
+    """Check the supplied local replay input without archiving a potentially large batch."""
+    digest = sha256()
+    for key, value in vars(batch).items():
+        if isinstance(value, torch.Tensor):
+            digest.update(f"{key}:{value.dtype}:{tuple(value.shape)}".encode())
+            digest.update(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return digest.hexdigest()
+
+
 def _excited_local_state(driver, device):
     state = driver.state
     result: dict[str, Any] = {
@@ -527,6 +561,8 @@ def _excited_local_state(driver, device):
         "estimator_rng": state.estimator_rng.get_state(),
         "chains": _serialize_sampler_state(state.sampler_state),
     }
+    if _objective_metadata(driver) and state._fixed_measure_batch is not None:
+        result["fixed_measure_digest"] = _measure_digest(state._fixed_measure_batch)
     if device.type == "cuda":
         result["device_rng"] = torch.cuda.get_rng_state(device)
     return result
@@ -620,6 +656,7 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     "iteration": int(driver.iteration),
                     "next_iteration": int(driver.iteration),
                     "objective": {
+                        **_objective_metadata(driver),
                         "type": type(driver.objective).__name__,
                         "mode": getattr(driver.objective, "mode", None),
                         "energy_reduction": getattr(driver.objective, "energy_reduction", None),
@@ -704,7 +741,7 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     published = parallel.broadcast_object(metadata)
     assert published is not None
     target, expected = published
-    shared = local = local_plan = None
+    shared = local = local_plan = fixed = None
     saved_n_samples: int | None = None
     try:
         if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
@@ -726,6 +763,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
             local = _hdf5.read(ranks[str(parallel.rank)])
         if not isinstance(local, dict):
             raise ValueError("checkpoint rank state must be a mapping")
+        fixed = driver.state._fixed_measure_batch if _objective_metadata(driver) else None
+        if fixed is not None and local.get("fixed_measure_digest") != _measure_digest(fixed):
+            raise ValueError("checkpoint fixed measure does not match this rank's physical batch")
         old_chain = local.get("chains")
         if (
             expected["version"] == 1
@@ -743,6 +783,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         if len(refs) != len(shared["references"]):
             raise ValueError("checkpoint reference count does not match objective")
         exc_meta = shared["excited"]
+        for key, value in _objective_metadata(driver).items():
+            if exc_meta["objective"].get(key) != value:
+                raise ValueError(f"excited-state checkpoint objective mismatch for {key}")
         saved_tx = exc_meta.get("transaction")
         if isinstance(saved_tx, dict) and "atomic_step" in saved_tx:
             if bool(saved_tx["atomic_step"]) != bool(getattr(driver, "atomic_step", True)):
@@ -825,6 +868,8 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         local.get("chains"), driver.state.sampler_state, device
     )
     driver.state.reset(chains=False)
+    if fixed is not None:
+        driver.state.set_fixed_batch(fixed)
     if hasattr(driver, "_uncontinuable"):
         driver._uncontinuable = False
         driver._uncontinuable_reason = None

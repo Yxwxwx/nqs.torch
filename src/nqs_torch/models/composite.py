@@ -89,7 +89,8 @@ class ProductWavefunction(nn.Module):
                 value = (log - shift).exp()
             else:
                 with torch.no_grad():
-                    logabs = wavefunction_values(factor, x).real
+                    # no_grad alone leaves forward AD active. Freeze the gauge for both AD modes.
+                    logabs = wavefunction_values(factor, x).real.detach()
                     shift = torch.where(logabs.isfinite(), logabs, 0.0)
                 value = scaled_wavefunction(factor, x, shift)
             total = total + shift

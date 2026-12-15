@@ -11,13 +11,14 @@
 
 ## Runnable examples
 
-All 13 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
+All 14 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
 
 | Task | Scripts | Optional extra |
 | --- | --- | --- |
 | Custom lattice & molecular ED with symmetry | [hubbard_2d.py](../examples/hubbard_2d.py) · [molecular_ed.py](../examples/molecular_ed.py) | — |
 | RHF, UHF, GHF, and DHF molecular integrals | [qc_hamiltonian.py](../examples/qc_hamiltonian.py) | `pyscf` |
 | Spin-adapted NNBF ground and excited states | [spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../examples/nes_sa_nnbf.py) | `pyscf` |
+| Single-state shifted targeting | [shifted_target.py](../examples/shifted_target.py) | — |
 | Autoregressive ground state (`Transformer`, `RNN`, `MPSRNN`) | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` (`--model mps-rnn` only) |
 | Hybrid TN + NN ground state | [tensor_network_vmc.py](../examples/tensor_network_vmc.py) | `tensor-network` |
 | Real-time dynamics via FullSum TDVP and Monte Carlo tVMC | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
@@ -42,7 +43,7 @@ All 13 scripts in `examples/` are self-contained and default to CPU. Run `python
 | `exact`, `semistochastic`, and heat-bath `direct` local-energy estimators | [Batch local energy](local_energy.md) |
 | Sector-aware Metropolis proposals, Born draws, and chain diagnostics | [Samplers](sampler.md) |
 | Ground-state VMC, `MinSR` + `AdamW`, multi-GPU scaling, and checkpoints | [Variational Monte Carlo](vmc.md) |
-| Overlap deflation, joint `NES`, guided/Born tuples, and Ritz statistics | [Excited states and multi-state VMC](excited_states.md) |
+| Overlap deflation, joint `NES`, single-state `ShiftedTarget`, guided/Born tuples, and Ritz statistics | [Excited states and multi-state VMC](excited_states.md) |
 | Real- and imaginary-time FullSum TDVP, Monte Carlo tVMC, and quenches | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
 | Per-rank workspace planning and row-sharded / implicit-dual `MinSR` | [Memory budgets](memory.md) |
 | Console, in-memory, and JSONL logging plus atomic HDF5 restart | [Training logs and restart](logging.md) |
