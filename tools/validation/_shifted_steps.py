@@ -25,6 +25,9 @@ class ObservedShift:
         self.batch = None
         self.initial = None
 
+    def checkpoint_metadata(self):
+        return self.target.checkpoint_metadata()
+
     def evaluate(self, h, state, *, need_tangent=False):
         value = self.target.evaluate(h, state, need_tangent=need_tangent)
         self.batch = value.measure
