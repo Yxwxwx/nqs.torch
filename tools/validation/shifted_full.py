@@ -269,7 +269,7 @@ def localized_head(h, seed, width, device, ref, *, couple_all=False):
 
 @torch.no_grad()
 def sparse_guide(h, model, x, ref, core_size, *, uniform=0.02):
-    """Pool prior, predicted mass and exact one-hop action of a sparse truncation."""
+    """Pool prior, predicted mass and signed off-diagonal paths from selected rows."""
     from _st_strata import TableCoreGuide
 
     device = next(model.parameters()).device
@@ -285,14 +285,23 @@ def sparse_guide(h, model, x, ref, core_size, *, uniform=0.02):
             raise ValueError("nonfinite guide mass")
         return value / total if total > 0 else value
 
+    def pool(ids, values):
+        # Atomic adds of colliding paths can change the frozen proposal hash.
+        # Sort once at construction, never during the repeated IID draws.
+        out = values.new_zeros(len(rows))
+        if ids.numel():
+            order = ids.argsort(stable=True)
+            keys, sizes = torch.unique_consecutive(ids[order], return_counts=True)
+            out[keys] = torch.segment_reduce(values[order], "sum", lengths=sizes)
+        return out
+
     p = amp.square()
     mass = norm(p)
-    v = amp.new_zeros(len(rows))
-    v.index_add_(0, idx[: len(x)], ref.to(device).square())
+    v = pool(idx[: len(x)], ref.to(device).square())
     mass += norm(v)
     use = amp[idx[: len(x)][top.to(device)]]
     edge = coupling * use.repeat_interleave(off.diff(), output_size=len(coupling))
-    field = amp.new_zeros(len(rows)).index_add_(0, idx[len(x) :], edge)
+    field = pool(idx[len(x) :], edge)
     mass += norm(field.square())
     core = mass.topk(core_size).indices
     mask = torch.ones_like(mass)
