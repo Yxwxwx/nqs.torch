@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import numpy as np
 import torch
+from _st_strata import CoreGuide, ShellGuide, delete_blocks, stratified_health
 
 from nqs_torch.estimator._shifted import shifted_rows
 from nqs_torch.sampler import MeasureBatch
@@ -79,16 +80,80 @@ class Guide:
         return x, self.log_probability(x)
 
 
+def proposal_record(batch, seed, epoch, attempt, stream):
+    key = (seed, epoch, attempt, stream)
+    digest = hashlib.sha256(batch.configurations.cpu().numpy().tobytes())
+    digest.update(batch.log_measure.cpu().numpy().tobytes())
+    return dict(
+        stream_key=key,
+        guide=batch.guide_identity,
+        draw_sha=digest.hexdigest(),
+        draws=len(batch.configurations),
+        core=getattr(batch, "core_size", 0),
+    )
+
+
+def make_guide(space, config, source=None, *, stream="T"):
+    """All roles share a specification. Prior weights must be frozen before drawing."""
+    roles = {"T", "V", "F", "B1", "B2"}
+    proposals = config.get("proposals", {})
+    if set(proposals) - roles or stream not in roles | {"fit", "pilot"}:
+        raise ValueError("unknown proposal stream")
+    choice = proposals.get(stream, {"kind": "uniform"})
+    kind = choice["kind"]
+    if kind == "uniform":
+        return Guide(space)
+    if source is None or not source:
+        raise ValueError("missing frozen proposal source")
+    from _st_prior import tensor
+
+    selected = sorted(source, key=lambda k: (-abs(source[k]), k))
+    x = tensor(selected)
+    weight = torch.tensor([abs(source[k]) ** 2 for k in selected], dtype=torch.float64)
+    if not torch.isfinite(weight).all() or not weight.sum() > 0:
+        raise ValueError("invalid source")
+    if kind == "shell":
+        return ShellGuide(space, x, weight, choice["uniform"], choice["source"])
+    if kind == "sparse":
+        return Guide.sparse(space, x, weight, choice["uniform"])
+    if kind == "core" and stream in {"B1", "B2", "V", "F"}:
+        if not 0 < choice["size"] <= len(x):
+            raise ValueError("invalid core size")
+        return CoreGuide(space, x[: choice["size"]])
+    raise ValueError("unknown or unsupported role proposal")
+
+
 def draw(guide, n, seed, epoch, attempt, stream, device="cpu"):
     if stream not in {"T", "B1", "B2", "V", "F", "fit", "pilot"}:
         raise ValueError("unknown stream")
     key = hashlib.sha256(repr((seed, epoch, attempt, stream)).encode()).digest()
     generator = torch.Generator(device=device).manual_seed(int.from_bytes(key[:8], "big"))
+    if isinstance(guide, CoreGuide):
+        if stream not in {"B1", "B2", "V", "F"}:
+            raise ValueError("unsupported deterministic stratum")
+        return guide.draw(n, generator)
     x, q = guide.sample(n, generator=generator)
-    return MeasureBatch(x, q, proposal_log_prob=q)
+    return MeasureBatch(x, q, proposal_log_prob=q, guide_identity=guide.fingerprint())
+
+
+def ordered_draw(guide, n, seed, epoch, attempt, stream, device: str | torch.device = "cpu"):
+    """Replay the same CPU stream across workers, including its exact core."""
+    batch = draw(guide, n, seed, epoch, attempt, stream)
+    if torch.device(device).type == "cpu":
+        return batch
+    if batch.proposal_log_prob is None:
+        raise ValueError("missing sampling density")
+    return replace(
+        batch,
+        configurations=batch.configurations.to(device),
+        log_measure=batch.log_measure.to(device),
+        proposal_log_prob=batch.proposal_log_prob.to(device),
+    )
 
 
 def compressed(batch):
+    if getattr(batch, "core_size", 0):
+        raise ValueError("deterministic centers must retain their stratum")
     if any(v is not None for v in (batch.weights, batch.counts, batch.chain_ids, batch.time_ids)):
         raise ValueError("ordered unweighted IID draws required")
     x, inv, c = torch.unique(batch.configurations, dim=0, return_inverse=True, return_counts=True)
@@ -129,10 +194,12 @@ def contributions(f, a, g, b):
     )
 
 
-def jackknife(blocks, beta):
+def jackknife(blocks, beta, *, core=None):
     """Recompute both ratios for each deletion, batched over leading dimensions."""
     total = blocks.sum(-2, keepdims=True)
     sums = np.concatenate((total, total - blocks), axis=-2)
+    if core is not None:
+        sums = delete_blocks(blocks, core)
     n, d, e, dn, dd, c = np.moveaxis(sums, -1, 0)
     with np.errstate(invalid="ignore", divide="ignore"):
         delta = (dn + beta * c - (n / d) * dd) / e
@@ -158,7 +225,7 @@ def rounding_floor(terms, beta):
         return 64 * np.finfo(float).eps * (u + beta * c + abs(n / d) * v) / e
 
 
-def paired(a, b, beta, critical):
+def paired(a, b, beta, critical) -> dict:
     for row in (a, b):
         batch = row.batch
         if any(
@@ -172,8 +239,9 @@ def paired(a, b, beta, critical):
         or b.diagnostics["eta"]
     ):
         raise ValueError("confirmation requires the same frozen batch, shift and zero eta")
-    n = len(a.f)
-    if n % 16 or n < 32:
+    k = getattr(a.batch, "core_size", 0)
+    n = len(a.f) - k
+    if n and (n % 16 or n < 32):
         raise ValueError("requires 16 equal IID blocks")
     scale = torch.maximum(a.scale, b.scale)
 
@@ -181,25 +249,24 @@ def paired(a, b, beta, critical):
         return tuple((v * (data.scale - scale).exp()).cpu().numpy() for v in (data.f, data.a))
 
     terms = contributions(*pair(a), *pair(b))
-    delta, se, minimum, ok = jackknife(terms.reshape(16, -1, 6).sum(1), beta)
+    if n:
+        delta, se, minimum, ok = jackknife(
+            terms[k:].reshape(16, -1, 6).sum(1), beta, core=terms[:k].sum(0) if k else None
+        )
+    else:
+        numerator, d, e, dn, dd, c = terms.sum(0)
+        delta = (dn + beta * c - numerator / d * dd) / e
+        se, minimum, ok = 0.0, 1.0, np.isfinite(delta) and min(d, e) > 0
     influence = (
         terms[:, 3]
         + beta * terms[:, 5]
         - (terms[:, 0].sum() / terms[:, 1].sum()) * terms[:, 4]
         - delta * terms[:, 2]
     )
-    peak = float(np.max(abs(influence)) / max(np.sum(abs(influence)), 1e-300))
-    healthy = (
-        ok
-        and peak < 0.5
-        and all(
-            not row.diagnostics["near_pole"]
-            and min(row.diagnostics["physical_ess"], row.diagnostics["action_ess"]) >= 2
-            and max(row.diagnostics["physical_max_share"], row.diagnostics["action_max_share"])
-            < 0.5
-            for row in (a, b)
-        )
-    )
+    influence = influence[k:]
+    peak = float(np.max(abs(influence)) / max(np.sum(abs(influence)), 1e-300)) if n else 0.0
+    valid = [stratified_health(row, 2) for row in (a, b)]
+    healthy = ok and peak < 0.5 and all(valid)
 
     def finite(v):
         return float(v) if np.isfinite(v) else None
@@ -231,9 +298,12 @@ def paired(a, b, beta, critical):
 def monitor(data, omega, reference=None):
     """Physical ratios use a centered residual, including at exact nodes."""
     f, a = data.f, data.a
+    k = getattr(data.batch, "core_size", 0)
+    m = len(f) - k
     if (
-        len(f) % 16
-        or len(f) < 32
+        (m and (m % 16 or m < 32))
+        or data.batch.weights is not None
+        or data.batch.time_ids is not None
         or data.batch.counts is not None
         or data.batch.chain_ids is not None
     ):
@@ -248,20 +318,30 @@ def monitor(data, omega, reference=None):
         return torch.stack(y)
 
     full = estimates(f, a, reference)
-    ids = torch.arange(len(f), device=f.device) // (len(f) // 16)
-    reps = []
-    for j in range(16):
-        keep = ids != j
-        reps.append(estimates(f[keep], a[keep], None if reference is None else reference[keep]))
-    se = torch.stack(reps).std(0, correction=0) * math.sqrt(15)
+    if not m:
+        se = torch.zeros_like(full)
+    else:
+        ids = torch.arange(m, device=f.device) // (m // 16)
+        reps = []
+        for j in range(16):
+            keep = torch.cat((torch.ones(k, dtype=torch.bool, device=f.device), ids != j))
+
+            def retained(x):
+                y = x[keep]
+                if k:
+                    y[k:] *= math.sqrt(16 / 15)
+                return y
+
+            reps.append(
+                estimates(
+                    retained(f), retained(a), None if reference is None else retained(reference)
+                )
+            )
+        se = torch.stack(reps).std(0, correction=0) * math.sqrt(15)
     if not torch.isfinite(full).all() or not torch.isfinite(se).all():
         raise ArithmeticError("invalid_monitor")
     d = data.diagnostics
-    healthy = (
-        not d["near_pole"]
-        and min(d["physical_ess"], d["action_ess"]) >= 4
-        and max(d["physical_max_share"], d["action_max_share"]) < 0.5
-    )
+    healthy = stratified_health(data, 4)
     result = dict(healthy=healthy, stats=d)
     for label, value, error in zip(
         ("energy", "sigma", "overlap")[: len(full)], full.tolist(), se.tolist(), strict=True
@@ -269,3 +349,32 @@ def monitor(data, omega, reference=None):
         result[label] = value
         result[label + "_radius"] = 2.13145 * error
     return result
+
+
+def freeze_source(folder, config, reference):
+    """Keep the proposal table with the endpoint. Never rebuild it from final samples."""
+    if not config.get("proposals"):
+        return None
+    source = getattr(reference, "coefficients", None)
+    if not source:
+        raise ValueError("configured proposal requires a frozen witness")
+    with (folder / "proposal.npz").open("xb") as f:
+        np.savez(
+            f,
+            rows=np.asarray([list(x) for x in source], dtype=np.uint8),
+            amplitudes=np.asarray(list(source.values())),
+        )
+    return source
+
+
+def frozen_guide(folder, space, config, hashes, *, stream="F"):
+    source = None
+    if config.get("proposals"):
+        from _spectral import digest
+
+        path = folder / "proposal.npz"
+        if digest(path) != hashes[path.name]:
+            raise ValueError("changed proposal table")
+        with np.load(path) as data:
+            source = dict(zip(map(bytes, data["rows"]), data["amplitudes"], strict=True))
+    return make_guide(space, config, source, stream=stream)

@@ -57,10 +57,13 @@ class Witness:
     dynamic: bool
     second: dict
     checks: tuple
+    competitors: tuple = ()
 
     def amplitude(self, x):
         return torch.tensor(
-            [self.coefficients.get(row, 0.0) for row in keys(x)], dtype=torch.float64
+            [self.coefficients.get(row, 0.0) for row in keys(x.cpu())],
+            dtype=torch.float64,
+            device=x.device,
         )
 
     def __call__(self, batch):
@@ -132,11 +135,17 @@ def propose(h, data, info, k, mode, *, cap=18.0) -> tuple[dict, Witness | tuple 
         cols[[index[x] for x in prop.configurations]] = prop.vectors[:, k - 1 : k + 2]
         return cols
 
+    if witness.vectors.shape[1] <= k + 1 or check.vectors.shape[1] <= k + 1:
+        record["status"] = "missing_guard"
+        return record, None
     left, right = embed(witness), embed(check)
     anchor = left[:, 1]
     score = compete(anchor[:, None], right, np.ones(3, bool), ordinal=1)
+    ranks = [int(np.linalg.matrix_rank(c)) for c in (left, right)]
+    record["competitor_ranks"] = ranks
     trusted = bool(
-        witness.ready
+        ranks == [3, 3]
+        and witness.ready
         and check.ready
         and score.scores[1] >= 0.9
         and score.status == "consistent"
@@ -168,4 +177,5 @@ def propose(h, data, info, k, mode, *, cap=18.0) -> tuple[dict, Witness | tuple 
             (q.history[-1]["levels"][k - 1], q.history[-1]["levels"][k], q.history[-1]["sigma"][k])
             for q in (witness, check)
         ),
+        tuple(dict(zip(joint, right[:, j].tolist(), strict=True)) for j in (0, 2)),
     )

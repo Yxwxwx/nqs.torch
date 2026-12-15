@@ -335,7 +335,14 @@ class Support:
         return values, self.q @ c, self.hq @ c
 
     def expand(self, method, k, levels, y, hy, room):
-        ids = [k - 1, k]
+        if method in {"ground", "diag_ground"}:
+            ids = [0]
+        elif method == "diag_joint":
+            if not 0 < k < len(levels) - 1:
+                raise Exhausted("insufficient_protection")
+            ids = sorted({0, k - 1, k, k + 1})
+        else:
+            ids = [k - 1, k]
         if method.endswith("four"):
             ids = list(range(max(0, k - 2), min(k + 2, len(levels))))
         r = hy[:, ids] - y[:, ids] * levels[ids]

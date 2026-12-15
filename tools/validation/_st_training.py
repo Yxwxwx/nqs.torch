@@ -9,7 +9,8 @@ from time import perf_counter
 
 import torch
 from _shifted_steps import ObservedShift, RefinedMinSR
-from _st_paired import compressed, draw, monitor, paired, rows
+from _st_paired import compressed, make_guide, monitor, paired, proposal_record, rows
+from _st_paired import ordered_draw as draw
 from _st_policy import Guard, decide, schedule
 from _st_prior import keys
 
@@ -18,6 +19,40 @@ from nqs_torch.driver import ExcitedVMC
 from nqs_torch.objective import ShiftedTarget
 from nqs_torch.sampler import GuidedMixture
 from nqs_torch.vqs import MultiState
+
+
+def _competitors(reference, measured, omega):
+    x = keys(measured.batch.configurations.cpu())
+    weight = torch.exp(-0.5 * measured.batch.log_measure)
+    for col in reference.competitors:
+        values = weight.new_tensor([col.get(row, 0.0) for row in x])
+        yield monitor(measured, omega, values * weight)
+
+
+def online_identity(reference, measured, omega, evidence):
+    """An independent V draw tests the ordinal against both adjacent candidates."""
+    if reference is None or not reference.trusted:
+        return "weak_anchor"
+    if len(reference.competitors) != 2 or len(reference.checks) != 2:
+        return "missing_guard"
+    if not all(a < omega < b and 0 <= s < (b - a) / 2 for a, b, s in reference.checks):
+        return "edge_or_conflict"
+    if not evidence["healthy"]:
+        return "invalid_measure"
+    bounds = reference.guard.interval()
+    if bounds is None or not bounds[0] < omega < bounds[1]:
+        return "edge_or_conflict"
+    if evidence["overlap"] - evidence["overlap_radius"] < 0.9:
+        return "weak_overlap"
+    competitors = []
+    for proof in _competitors(reference, measured, omega):
+        if not proof["healthy"]:
+            return "invalid_measure"
+        competitors.append(proof["overlap"] + proof["overlap_radius"])
+    evidence["competitor_upper"] = competitors
+    if max(competitors) >= evidence["overlap"] - evidence["overlap_radius"]:
+        return "competing_overlap"
+    return "identity_supported"
 
 
 class Reject(ArithmeticError):
@@ -43,6 +78,7 @@ class ConfirmedSGD(torch.optim.SGD):
         self.h, self.vstate, self.obj = h, state, obj
         self.base = lr
         self.guide, self.seed, self.config = guide, seed, config
+        self.confirmations = [guide, guide]
         self.strategy, _, self.beta, self.looks = arm
         self.event = {}
         self.epoch = 0
@@ -70,7 +106,10 @@ class ConfirmedSGD(torch.optim.SGD):
                 p.copy_(b - lr * p.grad)
 
         trials = []
-        for factor in (1, 0.5, 0.25):
+        factors = (1, 0.5, 0.25)
+        if self.event.get("extended_grid"):
+            factors += (0.125, 0.0625)
+        for factor in factors:
             lr = top * factor
             set_step(lr)
             probe = rows(self.h, self.vstate, self.obj.batch, omega)
@@ -83,18 +122,22 @@ class ConfirmedSGD(torch.optim.SGD):
         for j in range(self.looks):
             tic = perf_counter()
             batch = draw(
-                self.guide,
+                self.confirmations[j],
                 self.config["B"][j],
                 self.seed,
                 self.epoch,
                 self.event["attempt"],
                 f"B{j + 1}",
+                self.vstate.device,
             )
             set_step(0.0)
             first = rows(self.h, self.vstate, batch, omega)
             set_step(lr)
             second = rows(self.h, self.vstate, batch, omega)
             check = paired(first, second, self.beta, 2.13145 if self.looks == 1 else 2.48988)
+            check["draw"] = proposal_record(
+                batch, self.seed, self.epoch, self.event["attempt"], f"B{j + 1}"
+            )
             check["seconds"] = perf_counter() - tic
             self.event["checks"].append(check)
             if check["decision"] == "accept":
@@ -119,10 +162,17 @@ def train_mc(
     )
     obj = ObservedShift(ShiftedTarget(omega))
     opt = ConfirmedSGD(h, state, obj, lr, guide, seed, config, arm)
+    validation = guide
+    if config.get("proposals"):
+        source = getattr(reference, "coefficients", None)
+        opt.confirmations = [
+            make_guide(h.space, config, source, stream=stream) for stream in ("B1", "B2")
+        ]
+        validation = make_guide(h.space, config, source, stream="V")
     driver = ExcitedVMC(
         h, state=state, objective=obj, optimizer=opt, preconditioner=RefinedMinSR(config["ridge"])
     )
-    same = passing = attempt = 0
+    same = passing = attempt = supported = 0
     status = "budget_exhausted"
     moving = reference is not None and reference.dynamic
     progress = last = shifts = bad = conflicts = 0
@@ -130,6 +180,7 @@ def train_mc(
     cold = driver._snapshot_transaction()
     recovered = 0
     checkpoint = None
+    reproposed = False
 
     def reset(w, base):
         opt.base = base
@@ -152,11 +203,13 @@ def train_mc(
                 epoch=opt.epoch,
                 omega=omega,
                 T=count,
+                extended_grid=bool(config.get("retry_grid") and same >= 3),
                 before=fingerprint(head),
                 seed=seed,
             )
             opt.event = event
-            train = draw(guide, count, seed, opt.epoch, attempt, "T")
+            train = draw(guide, count, seed, opt.epoch, attempt, "T", state.device)
+            event["draw"] = proposal_record(train, seed, opt.epoch, attempt, "T")
             batch, _ = compressed(train)
             state.n_samples = count
             state.set_fixed_batch(batch)
@@ -180,10 +233,20 @@ def train_mc(
                 event.update(decision=decision, exception=str(exc))
                 if decision == "rise":
                     opt.cap = event["lr"] * 0.5
+            if (
+                same == 6
+                and not reproposed
+                and config.get("repropose")
+                and event["decision"] in {"rise", "unresolved"}
+            ):
+                # One extra direction at the same frozen parameters, with fresh T and B keys.
+                reproposed = True
+                event["repropose"] = True
             event.update(after=fingerprint(head), accepted=driver.iteration)
             if (not same and driver.iteration % 5 == 0) or (same and event["decision"] != "rise"):
                 tic = perf_counter()
-                v = draw(guide, config["V"], seed, opt.epoch, attempt, "V")
+                v = draw(validation, config["V"], seed, opt.epoch, attempt, "V", state.device)
+                event["V_draw"] = proposal_record(v, seed, opt.epoch, attempt, "V")
                 try:
                     measured = rows(h, state, v, omega)
                     evidence = monitor(measured, omega, None if reference is None else reference(v))
@@ -192,33 +255,57 @@ def train_mc(
                         evidence["healthy"]
                         and evidence["sigma"] + evidence["sigma_radius"] <= config["stop_sigma"]
                     )
-                    stable = (
+                    no_trusted_conflict = (
                         reference is None
                         or not reference.trusted
                         or evidence["overlap"] - evidence["overlap_radius"] >= 0.90
                     )
-                    passing = passing + 1 if good and stable else 0
+                    # Numerical stopping preserves the old comparison. Identity is a separate gate.
+                    event["numerical_pass"] = good
+                    if good and config.get("strict_identity"):
+                        event["identity_check"] = online_identity(
+                            reference, measured, omega, evidence
+                        )
+                    supported = (
+                        supported + 1 if event.get("identity_check") == "identity_supported" else 0
+                    )
+                    passing = passing + 1 if good and no_trusted_conflict else 0
                     conflicts = (
                         conflicts + 1
                         if good
-                        and not stable
+                        and not no_trusted_conflict
                         and evidence["overlap"] + evidence["overlap_radius"] < 0.10
                         else 0
                     )
                     if conflicts and reference is not None:
                         other = torch.tensor(
-                            [reference.second.get(key, 0.0) for key in keys(v.configurations)],
+                            [
+                                reference.second.get(key, 0.0)
+                                for key in keys(v.configurations.cpu())
+                            ],
                             dtype=torch.float64,
+                            device=v.configurations.device,
                         ) * torch.exp(-0.5 * v.log_measure)
                         proof = monitor(measured, omega, other)
                         event["recheck"] = proof
+                        rivals = list(_competitors(reference, measured, omega))
+                        lower = [r["overlap"] - r["overlap_radius"] for r in rivals if r["healthy"]]
+                        event["competitor_lower"] = lower
                         separated = all(
                             abs(evidence["energy"] - e)
                             > 4 * (evidence["sigma"] + evidence["sigma_radius"] + s)
                             + evidence["energy_radius"]
                             for _, e, s in reference.checks
                         )
-                        if not separated or proof["overlap"] + proof["overlap_radius"] >= 0.10:
+                        if (
+                            not reference.trusted
+                            or len(reference.checks) != 2
+                            or len(lower) != 2
+                            or max(lower) < 0.9
+                            or not proof["healthy"]
+                            or not separated
+                            or proof["overlap"] + proof["overlap_radius"] >= 0.10
+                        ):
                             conflicts = 0
                     if (
                         reference is not None
@@ -235,7 +322,7 @@ def train_mc(
                             omega = 0.5 * (left + right)
                             reset(omega, 0.09 * (right - left))
                             recovered = 1
-                            last = progress = conflicts = passing = same = 0
+                            last = progress = conflicts = passing = supported = same = 0
                             event.update(
                                 action="cold_relocation",
                                 bracket=[left, right],
@@ -256,7 +343,7 @@ def train_mc(
                             omega = proposed
                             reset(omega, lr)
                             shifts += 1
-                            passing = 0
+                            passing = supported = 0
                     if (
                         moving
                         and reference is not None
@@ -270,7 +357,7 @@ def train_mc(
                         valid = (
                             not same
                             and reference.trusted
-                            and stable
+                            and no_trusted_conflict
                             and sigma <= 0.25 * gap
                             and radius <= 0.05 * gap
                             and evidence["healthy"]
@@ -295,7 +382,7 @@ def train_mc(
                                 driver.preconditioner = RefinedMinSR(config["ridge"])
                                 event.update(action="rollback", restored=fingerprint(head))
                                 last = driver.iteration
-                                bad = conflicts = progress = passing = 0
+                                bad = conflicts = progress = passing = supported = 0
                                 checkpoint = None
                         guard = Guard(
                             reference.guard.below_upper,
@@ -349,11 +436,11 @@ def train_mc(
                             omega = decision.omega
                             reset(omega, 0.18 * abs(reference.estimate - omega))
                             last = driver.iteration
-                            progress = passing = bad = 0
+                            progress = passing = supported = bad = 0
                             shifts += 1
                 except (NumericalValueError, ArithmeticError) as exc:
                     event["invalid_V"] = str(exc)
-                    passing = progress = conflicts = 0
+                    supported = passing = progress = conflicts = 0
                 event["monitor_s"] = perf_counter() - tic
             event["seconds"] = perf_counter() - start
             file.write(json.dumps(event, allow_nan=False) + "\n")
@@ -364,7 +451,7 @@ def train_mc(
             if conflicts >= 2:
                 status = "wrong_root_suspected"
                 break
-            if same >= 6:
+            if same >= 6 and not event.get("repropose"):
                 status = event["decision"]
                 break
     if config.get("persist"):
@@ -383,7 +470,9 @@ def train_mc(
                     base=opt.base,
                     cap=opt.cap,
                     same=same,
+                    reproposed=reproposed,
                     passing=passing,
+                    identity_passes=supported,
                     last=last,
                     progress=progress,
                     conflicts=conflicts,
@@ -397,6 +486,10 @@ def train_mc(
             )
     return dict(
         status=status,
+        numerical_stop=passing >= 2,
+        online_identity="identity_supported"
+        if supported >= 2 and passing >= 2
+        else "identity_unresolved",
         recovered=recovered,
         accepted=driver.iteration,
         attempts=attempt,

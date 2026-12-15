@@ -38,6 +38,12 @@ def build(protocol: Path, root: Path):
     cases = cfg["geometry"]
     if cfg["eta"] != 0 or cfg["guide"] != 1 or len(cfg["B"]) != 2:
         raise ValueError("expected the two-look IID protocol with zero eta")
+    proposals = cfg.get("proposals", {})
+    if proposals and (
+        set(proposals) - {"V", "B1", "B2", "F", "T"}
+        or any(set(group["arms"]) - {"D1", "D4"} for group in groups.values())
+    ):
+        raise ValueError("per-stream proposals require tracked D1 or D4")
     if len(set(cfg["seeds"])) != len(cfg["seeds"]):
         raise ValueError("seeds must be distinct")
     files = {x.name: digest(x) for x in Path(__file__).parent.glob("*.py")}

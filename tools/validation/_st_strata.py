@@ -1,0 +1,197 @@
+"""Frozen full-support importance proposals and exact-core IID statistics."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from nqs_torch.sampler import MeasureBatch
+
+
+@dataclass(frozen=True)
+class CoreBatch(MeasureBatch):
+    """The first core_size centers have unit quadrature mass, not a sampling density."""
+
+    core_size: int = 0
+
+
+class CoreGuide:
+    """Uniform complement by compressed sector ranks, even for a one-row tail."""
+
+    def __init__(self, space, x):
+        space.index.require_int64()
+        space.check(x)
+        self.space = space
+        self.ranks = space.index.rank(x).sort().values
+        if not len(x) or len(self.ranks.unique()) != len(x):
+            raise ValueError("nonempty unique core required")
+        self.tail = space.index.dimension - len(x)
+        self.offsets = self.ranks - torch.arange(len(x), device=x.device)
+
+    def fingerprint(self):
+        return "core:" + hashlib.sha256(self.ranks.cpu().numpy().tobytes()).hexdigest()
+
+    def draw(self, n, generator):
+        size = len(self.ranks)
+        m = n - size
+        if m < 0 or (self.tail and (m < 32 or m % 16)):
+            raise ValueError("reserve 16 equal random blocks in addition to the core")
+        ids = self.ranks.to(generator.device)
+        if not self.tail:
+            m = 0
+        if m:
+            r = torch.randint(self.tail, (m,), generator=generator, device=generator.device)
+            tail = r + torch.searchsorted(self.offsets.to(r.device), r, right=True)
+            ids = torch.cat((ids, tail))
+        x = self.space.index.unrank(ids)
+        # LinearRows uses a common 1/n and exp(-log_measure). The relative
+        # factor m on deterministic centers recovers core + tail / m.
+        q = torch.zeros(len(ids), device=ids.device, dtype=torch.float64)
+        if m:
+            q[size:] = -math.log(self.tail)
+        measure = q.clone()
+        measure[:size] = -math.log(max(m, 1))
+        return CoreBatch(
+            x, measure, proposal_log_prob=q, guide_identity=self.fingerprint(), core_size=size
+        )
+
+
+def delete_blocks(tail_blocks, core):
+    """Tail blocks contain contributions divided by the full random sample size."""
+    count = tail_blocks.shape[-2]
+    if count < 2:
+        raise ValueError("at least two blocks required")
+    total = tail_blocks.sum(-2, keepdims=True)
+    return np.concatenate(
+        (total, (total - tail_blocks) * (count / (count - 1))), axis=-2
+    ) + np.expand_dims(core, -2)
+
+
+def stratified_health(data, minimum):
+    d = data.diagnostics
+    k = getattr(data.batch, "core_size", 0)
+    if not k:
+        return (
+            not d["near_pole"]
+            and min(d["physical_ess"], d["action_ess"]) >= minimum
+            and max(d["physical_max_share"], d["action_max_share"]) < 0.5
+        )
+    ok = not d["near_pole"]
+    d.update(core_size=k, random_draws=len(data.f) - k, exact_core_only=len(data.f) == k)
+    for name, x in (("physical", data.f), ("action", data.a)):
+        weights = x.abs().square()
+        mass = float(weights.sum())
+        tail = weights[k:]
+        value = float(tail.sum())
+        d[name + "_tail_fraction"] = value / mass if mass else None
+        if len(tail):
+            p = tail / value if value else tail
+            ess = float(1 / p.square().sum()) if value else 0.0
+            peak = float(p.max())
+            d[name + "_tail_ess"] = ess
+            d[name + "_tail_max"] = peak
+            ok = ok and ess >= minimum and peak < 0.5
+    return ok
+
+
+class ShellGuide:
+    """Small CPU C1 control. Uniform singles/doubles from a frozen weighted table."""
+
+    def __init__(self, space, x, weight, alpha, beta):
+        bits, ne, ms = space.fermion_layout
+        n = len(space.dims)
+        if bits != 2 or ms is None:
+            raise ValueError("spin-resolved occupations required")
+        up, down = (ne + ms) // 2, (ne - ms) // 2
+        if space.index.dimension != math.comb(n, up) * math.comb(n, down):
+            raise ValueError("additional restrictions make this shell irregular")
+        space.check(x)
+        if (
+            not 0 < alpha <= 1
+            or not 0 <= beta <= 1 - alpha
+            or weight.shape != (len(x),)
+            or not torch.isfinite(weight).all()
+            or (weight < 0).any()
+            or not weight.sum() > 0
+        ):
+            raise ValueError("invalid mixture")
+        self.space = space
+        self.x = x.clone()
+        self.mass = weight.double() / weight.double().sum()
+        self.alpha, self.beta = alpha, beta
+        # Each class is indexed by a mixed radix of occupied / empty combinations.
+        self.classes = [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)]
+        self.lengths = [
+            math.comb(up, i) * math.comb(n - up, i) * math.comb(down, j) * math.comb(n - down, j)
+            for i, j in self.classes
+        ]
+        self.degree = sum(self.lengths)
+        if not self.degree:
+            raise ValueError("empty shell")
+
+    def fingerprint(self):
+        h = hashlib.sha256(repr((self.alpha, self.beta, self.degree)).encode())
+        for x in (self.x, self.mass):
+            h.update(x.numpy().tobytes())
+        return "shell:" + h.hexdigest()
+
+    def log_probability(self, x):
+        self.space.check(x)
+        uniq, inv = x.unique(dim=0, return_inverse=True)
+        out = self.mass.new_full((len(uniq),), self.alpha / self.space.index.dimension)
+        for block, prob in zip(self.x.split(128), self.mass.split(128), strict=True):
+            for start in range(0, len(uniq), 256):
+                z = uniq[start : start + 256, None, :] ^ block[None, :, :]
+                dist = ((z & 1) + (z >> 1)).sum(-1)
+                marginal = (dist == 0).double() * self.beta + (
+                    (dist == 2) | (dist == 4)
+                ).double() * ((1 - self.alpha - self.beta) / self.degree)
+                out[start : start + len(z)] += marginal @ prob
+        return out[inv].log()
+
+    def sample(self, n, *, generator):
+        if generator.device.type != "cpu":
+            raise ValueError("shell control is CPU-only")
+        choice = torch.rand(n, generator=generator, dtype=torch.float64)
+        ids = torch.multinomial(self.mass, n, replacement=True, generator=generator)
+        x = self.x[ids]
+        broad = choice < self.alpha
+        x[broad] = self.space.index.unrank(
+            torch.randint(self.space.index.dimension, (int(broad.sum()),), generator=generator)
+        )
+        mask = choice >= self.alpha + self.beta
+        ranks = torch.randint(self.degree, (int(mask.sum()),), generator=generator)
+        x[mask] = self.decode(x[mask], ranks)
+        return x, self.log_probability(x)
+
+    def decode(self, source, ranks):
+        if ((ranks < 0) | (ranks >= self.degree)).any() or len(source) != len(ranks):
+            raise ValueError("invalid shell rank")
+        result = source.clone()
+        lower = 0
+        for pair, width in zip(self.classes, self.lengths, strict=True):
+            ids = torch.where((ranks >= lower) & (ranks < lower + width))[0]
+            code = ranks[ids] - lower
+            lower += width
+            if not len(ids):
+                continue
+            for bit, order in zip((1, 2), pair, strict=True):
+                if not order:
+                    continue
+                for occupied in (True, False):
+                    slots = torch.where(((source[ids] & bit) > 0) == occupied)[1].reshape(
+                        len(ids), -1
+                    )
+                    table = (
+                        torch.arange(slots.shape[1])[:, None]
+                        if order == 1
+                        else torch.triu_indices(slots.shape[1], slots.shape[1], 1).T
+                    )
+                    take = slots.gather(1, table[code % len(table)])
+                    code = code // len(table)
+                    result[ids[:, None], take] ^= bit
+        return result

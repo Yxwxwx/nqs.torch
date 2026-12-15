@@ -8,7 +8,7 @@ from pathlib import Path
 
 from _shifted_steps import ObservedShift, RefinedMinSR
 from _spectral import digest, load, prepared
-from _st_paired import Guide, compressed, draw
+from _st_paired import compressed, draw, frozen_guide, proposal_record
 from _st_training import ConfirmedSGD, fingerprint
 from shifted_molecules import model
 
@@ -47,7 +47,7 @@ def restore(manifest: Path, folder: Path, seal: Path, index: int):
         raise ValueError("missing attempts")
     last = events[-1]
     _, h, info = prepared(Path(cfg["inputs"]) / r["case"], cfg["manifest"], (1 << 63) - 1)
-    guide = Guide(h.space)
+    guide = frozen_guide(path, h.space, cfg, r["extra"], stream="T")
     if info["integrals"] != r["integrals"] or guide.fingerprint() != r["guide"]:
         raise ValueError("integrals or sampling protocol changed")
     cfg.update(integrals=r["integrals"], root=r["k"])
@@ -72,9 +72,19 @@ def restore(manifest: Path, folder: Path, seal: Path, index: int):
         memory=None,
     )
     batch = draw(guide, last["T"], seed, last["epoch"], last["attempt"], "T")
+    if (
+        "draw" in last
+        and last["draw"]["draw_sha"]
+        != proposal_record(batch, seed, last["epoch"], last["attempt"], "T")["draw_sha"]
+    ):
+        raise ValueError("changed training measure")
     state.set_fixed_batch(compressed(batch)[0])
     obj = ObservedShift(ShiftedTarget(omega))
     opt = ConfirmedSGD(h, state, obj, ctrl["base"], guide, seed, cfg, ("adaptive", cfg["T"], 1, 2))
+    if cfg.get("proposals"):
+        opt.confirmations = [
+            frozen_guide(path, h.space, cfg, r["extra"], stream=b) for b in ("B1", "B2")
+        ]
     driver = ExcitedVMC(
         h, state=state, objective=obj, optimizer=opt, preconditioner=RefinedMinSR(cfg["ridge"])
     )

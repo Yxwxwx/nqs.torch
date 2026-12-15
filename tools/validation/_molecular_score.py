@@ -10,26 +10,31 @@ import numpy as np
 from _spectral import digest, load, prepared, save, spin_matrix, states
 
 
-def reference(a, h):
+def reference(a, h, *, two_s=0, ms2=0):
     from pyscf import fci
 
     n, ne = len(a["orb"]), int(a["ne"])
+    if h.index.dimension > 4096 and ms2:
+        raise ValueError("open-shell dense scoring cap")
+    if two_s < abs(ms2) or (two_s - ms2) % 2 or (ne + ms2) % 2:
+        raise ValueError("incompatible spin")
+    na, nb = (ne + ms2) // 2, (ne - ms2) // 2
     x = states(h)
     up = x.numpy() & 1
     dn = x.numpy() >> 1
-    np.testing.assert_array_equal(up.sum(1), ne // 2)
-    np.testing.assert_array_equal(dn.sum(1), ne // 2)
+    np.testing.assert_array_equal(up.sum(1), na)
+    np.testing.assert_array_equal(dn.sum(1), nb)
     np.testing.assert_array_equal(np.bitwise_xor.reduce(((up ^ dn) * a["orb"]), axis=1), 0)
-    strings = fci.cistring.make_strings(range(n), ne // 2)
+    alpha, beta = (fci.cistring.make_strings(range(n), count) for count in (na, nb))
 
-    def addr(bits):
+    def addr(bits, strings):
         return np.searchsorted(strings, bits @ (1 << np.arange(n)))
 
-    i, j = addr(up), addr(dn)
+    i, j = addr(up, alpha), addr(dn, beta)
     # Move grouped beta orbitals through the higher-site alpha occupations.
-    parity = 1 - 2 * ((dn * (ne // 2 - up.cumsum(1))).sum(1) % 2)
-    inputs = np.zeros((len(strings), len(strings)))
-    op = fci.direct_spin1.absorb_h1e(a["h"], a["g"], n, ne) * 0.5
+    parity = 1 - 2 * ((dn * (na - up.cumsum(1))).sum(1) % 2)
+    inputs = np.zeros((len(alpha), len(beta)))
+    op = fci.direct_spin1.absorb_h1e(a["h"], a["g"], n, (na, nb)) * 0.5
     full = np.empty((len(x), len(x)))
     spin = np.empty_like(full)
     mask = np.ones_like(inputs, dtype=bool)
@@ -37,17 +42,17 @@ def reference(a, h):
     leak = 0.0
     for col, (ia, ib, sgn) in enumerate(zip(i, j, parity, strict=True)):
         inputs[ia, ib] = sgn
-        y = fci.direct_spin1.contract_2e(op, inputs, n, ne)
-        sy = fci.spin_op.contract_ss(inputs, n, ne)
+        y = fci.direct_spin1.contract_2e(op, inputs, n, (na, nb))
+        sy = fci.spin_op.contract_ss(inputs, n, (na, nb))
         inputs[ia, ib] = 0
         leak = max(leak, float(abs(y[mask]).max(initial=0)))
         full[:, col] = y[i, j] * parity
         spin[:, col] = sy[i, j] * parity
     full += a["core"] * np.eye(len(x))
     vals, states_s = np.linalg.eigh(spin)
-    singlet = states_s[:, abs(vals) < 1e-8]
-    e, u = np.linalg.eigh(singlet.T @ full @ singlet)
-    refs = singlet @ u
+    sector = states_s[:, abs(vals - two_s * (two_s + 2) / 4) < 1e-8]
+    e, u = np.linalg.eigh(sector.T @ full @ sector)
+    refs = sector @ u
     dense = h.to_scipy_csr().toarray()
     errors = dict(
         operator=float(abs(full - dense).max()),
@@ -61,9 +66,12 @@ def reference(a, h):
     return e, refs, full, spin, errors
 
 
-def level_metrics(ref, y, k) -> dict[str, Any]:
+def level_metrics(ref, y, k, *, two_s=0) -> dict[str, Any]:
     e, refs, h, spin, _ = ref
-    state = y / np.linalg.norm(y)
+    peak = np.abs(y).max()
+    if not 0 < peak < np.inf:
+        raise ValueError("invalid state")
+    state = (y / peak) / np.linalg.norm(y / peak)
     hy = h @ state
     energy = float(np.vdot(state, hy).real)
     spread = float(np.linalg.norm(hy - energy * state))
@@ -75,7 +83,12 @@ def level_metrics(ref, y, k) -> dict[str, Any]:
         raise ValueError("no reference level outside the target cluster")
     err = energy - float(e[k])
     ss = float(np.vdot(state, spin @ state).real)
-    hit = abs(err) <= 0.0016 and fid >= 0.999 and spread <= 0.05 * gap and abs(ss) < 1e-8
+    hit = (
+        abs(err) <= 0.0016
+        and fid >= 0.999
+        and spread <= 0.05 * gap
+        and abs(ss - two_s * (two_s + 2) / 4) < 1e-8
+    )
     return dict(
         hit=hit,
         energy=energy,

@@ -13,7 +13,7 @@ import _st_baseline
 import numpy as np
 import torch
 from _spectral import digest, load, prepared, save
-from _st_paired import Guide, draw, monitor, rows
+from _st_paired import draw, freeze_source, frozen_guide, make_guide, monitor, proposal_record, rows
 from _st_prior import keys, tensor
 from _st_training import train_mc
 from _st_witness import propose
@@ -123,7 +123,9 @@ def train(manifest, folder, index):
                 head = network(h, cfg, record)
                 if assisted:
                     fit_start = perf_counter()
-                    trace = initialize(head, Guide(h.space), reference, seed, cfg["T"])
+                    trace = initialize(
+                        head, make_guide(h.space, cfg, stream="fit"), reference, seed, cfg["T"]
+                    )
                     record.update(fit=trace, fit_s=perf_counter() - fit_start)
                     if trace is None or perf_counter() - tic > cfg["prior_s"]:
                         record.update(status="fit_unresolved")
@@ -134,7 +136,7 @@ def train(manifest, folder, index):
                         train_mc(
                             h,
                             head,
-                            Guide(h.space),
+                            make_guide(h.space, cfg, freeze_source(out, cfg, reference)),
                             seed,
                             dict(cfg, integrals=info["integrals"], root=k),
                             ("adaptive", cfg["T"], 1, 2),
@@ -245,7 +247,7 @@ def evaluate(manifest, folder, out):
                     h, head, cfg, seed + (1000003 if r["arm"] == "ground" else 0), "F", 0
                 )
             else:
-                guide = Guide(h.space)
+                guide = frozen_guide(path, h.space, cfg, r["extra"])
                 state = MultiState(
                     h.space,
                     model=head,
@@ -255,7 +257,11 @@ def evaluate(manifest, folder, out):
                 sample = draw(guide, cfg["F"], seed, r["epoch"], 0, "F")
                 omega = r["final_omega"]
                 ev = monitor(rows(h, state, sample, omega), omega)
-                ev.update(energies=[ev["energy"]], radii=[ev["energy_radius"]])
+                ev.update(
+                    draw=proposal_record(sample, seed, r["epoch"], 0, "F"),
+                    energies=[ev["energy"]],
+                    radii=[ev["energy_radius"]],
+                )
         r.update(F=ev, final_s=perf_counter() - tic)
     save(out / "independent.json", records)
     save(
