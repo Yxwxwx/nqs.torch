@@ -1481,3 +1481,52 @@ def test_residual_cluster_rotation_and_pole(st):
     assert d["physical"]["first"] is None
     assert d["normalized"]["indices"] == []
     assert d["physical"]["compression"] == [0, 0, 0]
+
+
+def test_external_image_prediction_requires_frozen_maps(st):
+    fit = import_module("_st_residual").fit_extension
+    for dtype in (R, C):
+        x = torch.randn(25, 4, dtype=dtype)
+        z = torch.randn(25, 2, dtype=dtype)
+        y = torch.randn(25, 3, dtype=dtype)
+        extra = torch.cat((z, x[:, :1], 5 * z, z * 0), 1)
+        both = torch.cat((x, extra), 1)
+        pre, post, rank = fit(x, extra, y)
+        assert rank == 2
+        _close(both @ pre, x @ torch.linalg.pinv(x) @ y)
+        _close(both @ post, both @ torch.linalg.pinv(both) @ y)
+        pre, post, rank = fit(x, x, y)
+        assert rank == 0
+        _close(pre, post)
+        # The held-out image reverses sign on the new coordinate. Training
+        # explains it perfectly. A fresh least-squares fit would mask failure.
+        eye = torch.eye(3, dtype=dtype)
+        x, z = eye[:, :1], eye[:, 1:2]
+        pre, post, rank = fit(x, z, z)
+        assert rank == 1
+        _close(eye[:, :2] @ post, z)
+        _close((-z - eye[:, :2] @ post).norm(), 2 * (-z - eye[:, :2] @ pre).norm())
+
+
+def test_compressed_restart_preserves_projection_on_both_channels(st):
+    fit = import_module("_st_residual").fit_extension
+    eye = torch.eye(4, dtype=C)
+    # H(e0) = H(e2) = e1. A discarded eigenvector e3 contaminates the new
+    # neural head. It must cancel at arbitrary kets before using its image.
+    h = torch.tensor([[0, 1, 0, 0], [1, 0, 1, 0], [0, 1, 0, 0], [0, 0, 0, 1]], dtype=C)
+    bank = eye[:, [0, 3]]
+    z = eye[:, 2:3] + 3j * bank[:, 1:2]
+    before, after, rank = fit(bank, z, z)
+    assert rank == 1
+    direction = after - before
+    all_cols = torch.cat((bank, z), dim=1)
+    action = h @ all_cols
+    clean = all_cols @ direction
+    _close(clean, eye[:, 2:3])
+    _close(action @ direction, h @ clean)
+    r = action[:, :1]
+    _close(r - action @ direction, torch.zeros_like(r))
+    # Projecting only against the retained state cannot undo this mixing.
+    noisy = h @ z
+    best = r - noisy @ (torch.linalg.pinv(noisy) @ r)
+    _close(best.norm().square(), torch.tensor(0.9, dtype=R))

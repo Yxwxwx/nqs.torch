@@ -169,3 +169,53 @@ def diagnose(x, hx, coeff, omega, *, group=None, noise=None, converged=0.0):
         status="ok" if finite.all() else "infinite_harmonic",
     )
     return result
+
+
+@torch.no_grad()
+def fit_extension(bank, extra, action, *, group=None, rtol=1.0e-10):
+    """Freeze nested projections of centered Ritz images on a training quadrature.
+
+    For independently remeasured [bank, extra] = B and (H - shift) Q = A,
+    compare A - B @ before and A - B @ after without refitting either map.
+    The Ritz coefficients, shift and neural features must also stay fixed.
+    This measures prediction of the missing image, not a change in energy.
+    An independent sample can give a *negative* improvement.
+    """
+    if (
+        bank.dtype not in (torch.float64, torch.complex128)
+        or not 0 < rtol < 1
+        or any(
+            v.ndim != 2
+            or v.shape[1] == 0
+            or v.size(0) != bank.size(0)
+            or v.dtype != bank.dtype
+            or v.device != bank.device
+            for v in (bank, extra, action)
+        )
+    ):
+        raise ValueError("expected common FP64 or complex128 rows with nonempty channels")
+    n, k = bank.size(1), extra.size(1)
+    tri = thin_factor(torch.cat((bank, extra, action), dim=1), group)
+    if not torch.isfinite(tri).all():
+        raise ArithmeticError("nonfinite extension rows")
+    x, z, y = tri.split((n, k, action.size(1)), dim=1)
+    white, _ = whiten(x, rtol=rtol, truncate=True)
+    q = x @ white
+    before = torch.nn.functional.pad(white @ (q.mH @ y), (0, 0, 0, k))
+    # Scale against *original* units. Normalizing after projection can turn
+    # roundoff in a repeated column into a spurious new direction.
+    norms = z.norm(dim=0)
+    scale = torch.where(norms > 0, norms, 1.0)
+    z = z / scale
+    against = white @ (q.mH @ z)
+    innovation = z - x @ against
+    correction = white @ (q.mH @ innovation)
+    against = against + correction
+    innovation = innovation - x @ correction
+    u, s, vh = torch.linalg.svd(innovation, full_matrices=False)
+    rank = int((s > rtol * s[0].clamp_min(1.0)).sum())
+    beta = (vh[:rank].mH / s[:rank]) @ (u[:, :rank].mH @ _remove(y, q))
+    after = before + torch.cat((-against @ beta, beta / scale[:, None]))
+    if not torch.isfinite(after).all() or not torch.isfinite(before).all():
+        raise ArithmeticError("unrepresentable extension readout")
+    return before, after, rank
