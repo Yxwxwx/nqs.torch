@@ -1562,3 +1562,28 @@ def test_spin_pivots_reveal_local_dependencies_beyond_inversion(st):
             assert torch.equal(select(x, scores, torch.zeros_like(seen), 1), torch.tensor([0]))
         with pytest.raises(ValueError, match="sector"):
             select(x.clone().index_fill_(0, torch.tensor([0]), 3), scores, seen, 1)
+
+
+def test_prefix_witnesses_check_the_actual_input(st):
+    ep = import_module("_st_endpoint")
+    rng = torch.Generator().manual_seed(793)
+    for dtype in (R, C):
+        y = torch.randn(17, 7, dtype=dtype, generator=rng)
+        target = torch.linalg.qr(y[:, :2]).Q
+        x = y[:, 2:]
+        gauge = torch.tensor([1e-225, 1e175, -3, 1e-110, 1], dtype=R)
+        for dev in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+            check = ep.prefix_witnesses
+            results = check((x * gauge).to(dev), target.to(dev), [2, 5], coefficient_limit=100.0)
+            for n, entry in zip((2, 5), results, strict=True):
+                # Independent exact full-space projector via an SVD.
+                basis = torch.linalg.svd(x[:, :n], full_matrices=False).U
+                exact = torch.linalg.svdvals(basis.mH @ target)[-1].square()
+                assert entry["ceiling"] == pytest.approx(float(exact), abs=2e-12)
+                assert entry["leakage"] < 1e-13
+            b = torch.cat([x, x, x * 0, x], 1)
+            trial = check(b[:9].to(dev), target[:9].to(dev), [5, 10, 20], coefficient_limit=1e5)
+            assert trial[0]["ceiling"] >= results[1]["ceiling"] - 1e-12
+            assert trial[1]["ceiling"] == trial[2]["ceiling"] == 1.0
+        with pytest.raises(ValueError, match="orthonormal"):
+            ep.prefix_witnesses(x, target * 2, [2], coefficient_limit=1.0)

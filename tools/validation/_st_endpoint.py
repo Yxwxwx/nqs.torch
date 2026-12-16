@@ -241,3 +241,65 @@ def spin_restriction(rows, amplitudes, two_s, *, max_group=256):
         gain[resolved] = 1 / np.sqrt(values[resolved])
         result[ids] = u @ (gain[:, None] * (u.T @ a[ids]))
     return result
+
+
+def prefix_witnesses(columns, reference, widths, *, coefficient_limit):
+    """Check nested trial spaces on a common contraction of physical rows.
+
+    Reference columns are restrictions of globally orthonormal states. Use
+    distinct, unweighted rows or a contraction such as spin_restriction.
+    Keep the full QR completion even on numerical rank loss. For each prefix
+    measure the leakage of an explicit left witness against the input itself.
+
+    For ||a|| <= L in restriction-normalized columns B, a unit witness w and
+    the unit reference combination maximizing |w† V c| give a distance of at
+    least max(0, ||w† V|| - L ||w† B||). The resulting squared-overlap ceiling
+    is conditional on that coefficient limit for the global projection.
+    This is a post-seal check, never a prescription for selecting a readout.
+    """
+    import math
+    import operator
+
+    import torch
+
+    widths = tuple(operator.index(n) for n in widths)
+    if (
+        columns.ndim != 2
+        or reference.ndim != 2
+        or not len(columns)
+        or len(reference) != len(columns)
+        or not reference.size(1)
+        or not widths
+        or min(widths) < 1
+        or max(widths) > columns.size(1)
+        or columns.dtype not in (torch.float64, torch.complex128)
+        or reference.dtype != columns.dtype
+        or reference.device != columns.device
+        or not 0 < coefficient_limit < math.inf
+    ):
+        raise ValueError("expected compatible row banks, prefix widths and a finite positive limit")
+    if not torch.isfinite(columns).all() or not torch.isfinite(reference).all():
+        raise ValueError("nonfinite restricted amplitudes")
+    if torch.linalg.matrix_norm(reference, ord=2) > 1 + 1e-9:
+        raise ValueError("incompatible restriction of orthonormal references")
+
+    # A zero column cannot constrain a completion. Normalize in two stages
+    # to avoid overflowing a norm when the amplitudes have a large gauge.
+    bank = columns[:, : max(widths)]
+    scale = bank.abs().amax(0)
+    bank = bank / torch.where(scale == 0, 1.0, scale)
+    bank = bank / bank.norm(dim=0).clamp_min(1.0)
+    q, r = torch.linalg.qr(torch.cat((bank, reference), 1), mode="reduced")
+    result = []
+    for n in widths:
+        signal = leakage = 0.0
+        if n < q.size(1):
+            tail = r[n:, bank.size(1) :]
+            u = torch.linalg.svd(tail, full_matrices=False).U
+            w = q[:, n:] @ u[:, 0]
+            w = w / w.norm()
+            signal = float((w.conj() @ reference).norm())
+            leakage = float((w.conj() @ bank[:, :n]).norm())
+        distance = max(0.0, signal - coefficient_limit * leakage)
+        result.append(dict(width=n, signal=signal, leakage=leakage, ceiling=1 - distance**2))
+    return result
