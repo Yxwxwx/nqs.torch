@@ -170,14 +170,19 @@ def test_radial_spin_projection_on_open_shells(st):
     from nqs_torch import HamiltonianDriver
     from nqs_torch.estimator import SpinSquaredOperator
 
-    cls = import_module("_st_radial").SpinRadial
+    radial = import_module("_st_radial")
+    cls = radial.SpinRadial
+    charge = import_module("_st_charge")
+    strata = import_module("_st_strata")
+    occ = radial.occupations
+    h1 = torch.randn(6, 6, dtype=R)
+    h1 = h1 + h1.mT
+    eri = torch.randn(231, dtype=R)
     for ne, ms in [(4, 0), (6, 2), (8, 0)]:
         driver = HamiltonianDriver()
         driver.set_symmetry_groups("U1Fermi", "U1")
         driver.initialize_system(6, target=driver.Q(ne, ms))
-        h = driver.get_qc_hamiltonian(
-            h1e=torch.eye(6, dtype=R).numpy(), g2e=torch.zeros(231, dtype=R).numpy()
-        )
+        h = driver.get_qc_hamiltonian(h1e=h1.numpy(), g2e=eri.numpy(), ecore=0.3)
         space = h.space
         x = space.index.unrank(torch.arange(space.index.dimension))
         op = st.response.OneHop.build(SpinSquaredOperator(space), x, torch.ones(len(x), dtype=R))
@@ -185,14 +190,59 @@ def test_radial_spin_projection_on_open_shells(st):
         b, s = op.evaluate(fn, ms * (ms + 2) / 4)
         assert b.norm() > 0 and s.norm() < 1.0e-11
 
+        centers = x[::9]
+        cost = charge.ChargeEnergy(h1, eri, 0.3, ms)
+        op = st.response.OneHop.build(h, x, torch.ones(len(x), dtype=R))
+        mask = (occ(x)[:, None] == occ(centers)[None, :]).all(2)
+        f, minus_hf = op.evaluate(
+            lambda y, fn=fn, centers=centers: (
+                fn(y) * (occ(y)[:, None] == occ(centers)[None, :]).all(2)
+            ),
+            0.0,
+        )
+        _close(f, b * mask)
+        _close(f.norm(dim=0), torch.ones(len(centers), dtype=R))
+        energy = cost.projected(centers)
+        _close(-(f * minus_hf).sum(0), energy)
+        assert cost.projected(cost.descend(centers, projected=True))[0] <= energy.min() + 1e-12
+        required = centers[:2]
+        core = charge.spin_closed_core(centers, -energy, 32, ms, required=required)
+        expected = (occ(x)[:, None] == occ(core)[None, :]).all(2).any(1)
+        assert len(core) == int(expected.sum()) <= 32
+        assert torch.isin(space.index.rank(required), space.index.rank(core)).all()
+        with pytest.raises(ValueError, match="exceed"):
+            charge.spin_closed_core(centers, -energy, 1, ms, required=centers)
+        batch = strata.CoreGuide(space, core).draw(len(core) + 48, torch.Generator())
+        w = batch.quadrature_weights()
+        assert (w[: len(core)] == 1).all()
+        _close(w.sum(), w.new_tensor(len(x)))
+        coef = torch.randn(len(centers), 3, dtype=C)
+        fused = radial.FrozenSpinReadout([(centers[:3], coef[:3]), (centers[3:], coef[3:])], ms)
+        scale = 1 / (1 + cost(x).abs())
+        _close(fused(x, scale), (b * scale[:, None]).to(C) @ coef)
+        if torch.cuda.is_available():
+            expected = fused(x, scale)
+            device_fn = fused.cuda()
+            _close(device_fn(x.cuda(), scale.cuda()).cpu(), expected)
+            # Under torch.func the inner tensor may not expose storage to Triton.
+            mapped = torch.vmap(device_fn)(x.cuda()[None], scale.cuda()[None])
+            _close(mapped[0].cpu(), expected)
+            fused.cpu()
+
+        def channels(rows, weights, h=h, fused=fused):
+            return st.response.OneHop.build(h, rows, weights).evaluate(fused)
+
+        ordered = batch.configurations
+        both = channels(ordered, w)
+        cache = strata.FrozenCore(ordered[: len(core)], both[:, : len(core)], channels)
+        _close(cache(batch), both)
+        cache.rows = cache.rows.flip(0)
+        with pytest.raises(ValueError, match="ordering"):
+            cache(batch)
+
     # On the unique highest-weight spin string for a given charge
     # distribution the trace average must reduce to the physical diagonal.
-    h1 = torch.randn(6, 6, dtype=R)
-    h1 = h1 + h1.mT
-    eri = torch.randn(231, dtype=R)
-    h = driver.get_qc_hamiltonian(h1e=h1.numpy(), g2e=eri.numpy(), ecore=0.3)
     closed = x[((x == 1) | (x == 2)).sum(1) == 0]
-    cost = import_module("_st_charge").ChargeEnergy(h1, eri, 0.3, 0)
     _close(cost(closed), h.connections(closed).diagonal)
 
 
@@ -215,6 +265,17 @@ def test_readout_sr_and_confirmations(st):
         assert sr.paired(data, 5, c, dc * 0, mode, 0.15)["status"] == "rank_loss"
     grams = torch.stack([p[0].mH @ p[0] for p in sr.deletions(data, 5)])
     _close(grams.mean(0), x.mH @ x)
+
+    # A state with variance much larger than its squared shift distance.
+    # Moving probability to the high eigenvalue improves ST but worsens both
+    # physical diagnostics, at almost unchanged wavefunction overlap.
+    x = torch.eye(2, dtype=R)
+    hx = torch.diag(torch.tensor([-1.0, 2.0], dtype=R))
+    start = torch.tensor([[0.65], [0.35]], dtype=R).sqrt()
+    end = torch.tensor([[0.60], [0.40]], dtype=R).sqrt()
+    check = sr.paired(torch.stack([x, hx]), 2, start, end, "st", 0.0)
+    assert check["change"][0] < 0 and check["status"] == "physical_regression"
+    assert check["change"][3] > 0 and check["change"][4] > 0
 
 
 def test_probe_window_and_deletion_status(st):

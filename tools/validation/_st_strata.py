@@ -18,6 +18,45 @@ class CoreBatch(MeasureBatch):
 
     core_size: int = 0
 
+    def quadrature_weights(self):
+        """Unit deterministic masses and inverse-probability IID tail weights."""
+        q = self.proposal_log_prob
+        if q is None or not 0 <= self.core_size <= len(q):
+            raise ValueError("missing proposal or invalid deterministic size")
+        weights = torch.ones_like(q)
+        m = len(q) - self.core_size
+        if m:
+            weights[self.core_size :] = (-q[self.core_size :]).exp() / m
+        return weights
+
+
+class FrozenCore:
+    """Reuse deterministic rows for one immutable operator and neural bank.
+
+    The caller supplies their precomputed [Psi, H Psi] on the ordered core,
+    plus a callback evaluating the identical bank on new weighted tail rows.
+    Build a new instance on any change to the operator or feature functions.
+    """
+
+    def __init__(self, rows, values, evaluate):
+        if values.ndim != 3 or values.shape[:2] != (2, len(rows)) or not len(rows):
+            raise ValueError("expected both channels on every deterministic row")
+        self.rows = rows.detach().clone()
+        self.values = values.detach().clone()
+        self.evaluate = evaluate
+
+    def __call__(self, batch: CoreBatch):
+        n = batch.core_size
+        x = batch.configurations
+        if n != len(self.rows) or not torch.equal(x[:n], self.rows):
+            raise ValueError("deterministic rows or ordering changed")
+        if n == len(x):
+            return self.values.clone()
+        tail = self.evaluate(x[n:], batch.quadrature_weights()[n:])
+        if tail.shape != (2, len(x) - n, self.values.shape[2]) or tail.dtype != self.values.dtype:
+            raise ValueError("incompatible tail channels")
+        return torch.cat((self.values, tail), 1)
+
 
 class CoreGuide:
     """Uniform complement by compressed sector ranks, even for a one-row tail."""

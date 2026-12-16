@@ -104,7 +104,8 @@ def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.1
         e, q, r = physical(part, c)
         en, qn, rn = physical(part, next_c)
         overlap = torch.linalg.svdvals(q.mH @ qn)[-1].square()
-        return torch.stack([new - old, overlap, (en - e).abs().max(), rn - r])
+        delta = en - e
+        return torch.stack([new - old, overlap, delta.abs().max(), rn - r, delta.mean()])
 
     try:
         central = estimate(data)
@@ -121,6 +122,12 @@ def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.1
         return dict(status="nonfinite")
     if low[1] < min_overlap or any(row[1] < min_overlap for row in reps):
         status = "identity_drift"
+    elif mode == "st" and high[0] < 0 and low[3] > 0 and low[4] > 0:
+        # For a broad state, -d/(d²+variance) can decrease merely by
+        # moving the mean d = E - omega farther from the lower edge.
+        # Veto simultaneous resolved growth of the physical spectral
+        # residual and mean Ritz energy on the paired confirmation rows.
+        status = "physical_regression"
     elif high[0] < 0:
         status = "accepted"
     elif low[0] > 0:

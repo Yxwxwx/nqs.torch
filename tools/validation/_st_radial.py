@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -40,13 +41,19 @@ class SpinRadial(nn.Module):
     levels: torch.Tensor
     electrons: torch.Tensor
     radial: torch.Tensor
+    packed: torch.Tensor
+    decay: torch.Tensor
 
     def __init__(self, centers, ms2, *, rho=0.02):
         super().__init__()
-        if not 0 < rho < 1 or centers.ndim != 2 or not len(centers) or ms2 < 0:
+        if not 0 < rho < 1 or centers.ndim != 2 or not centers.numel() or ms2 < 0:
             raise ValueError("invalid spin radial centers")
         x = centers.cpu()
-        if x.dtype != torch.long or not (((x == 1).sum(1) - (x == 2).sum(1)) == ms2).all():
+        if (
+            x.dtype != torch.long
+            or not ((x >= 0) & (x <= 3)).all()
+            or not (((x == 1).sum(1) - (x == 2).sum(1)) == ms2).all()
+        ):
             raise ValueError("requires highest weight electron configurations")
         length = x.shape[1]
         nb = (length - ms2) // 2
@@ -77,9 +84,40 @@ class SpinRadial(nn.Module):
         self.register_buffer("pop", pop)
         self.register_buffer("levels", torch.arange(2))
         self.register_buffer("powers", 1 << torch.arange(length))
+        self.register_buffer(
+            "packed",
+            torch.stack([((occ > k) * self.powers).sum(1) for k in range(2)]).int(),
+        )
+        self.register_buffer(
+            "decay",
+            (torch.arange(2 * length + 1, dtype=torch.float64) * self.log_rho).exp(),
+        )
         self.to(centers.device)
 
     def forward(self, x):
+        if (
+            x.ndim != 2
+            or x.shape[1] != self.length
+            or x.dtype != torch.long
+            or x.device != self.radial.device
+        ):
+            raise ValueError("expected int64 configurations in the prototype sector")
+        if (
+            x.is_cuda
+            and torch.version.cuda is not None
+            and not torch._C._are_functorch_transforms_active()
+            and not torch.compiler.is_compiling()
+            and self.length <= 32
+            and len(x)
+            and find_spec("triton") is not None
+        ):
+            from _st_packed import evaluate
+
+            with torch.cuda.device(x.device):
+                return evaluate(x, self.packed, self.template, self.projector, self.decay)
+        return self._dense(x)
+
+    def _dense(self, x):
         codes = (occupations(x)[:, :, None] > self.levels).flatten(1).double()
         radial = ((self.electrons - codes @ self.radial) * self.log_rho).exp()
         slots = _slots(x)
@@ -90,6 +128,36 @@ class SpinRadial(nn.Module):
         for b in range(8, self.length, 8):
             d = d + self.pop[(different >> b) & 255]
         return radial * self.projector[n[:, None], d]
+
+
+class FrozenSpinReadout(nn.Module):
+    """Replay several fitted radial heads with one shared charge scale per row.
+
+    Each pair consists of prototype rows and the corresponding final readout
+    matrix after all active-space rotations. The common scale must be a
+    function of the physical ket alone, never a quadrature weight.
+    """
+
+    weight: torch.Tensor
+
+    def __init__(self, parts, ms2, *, rho=0.02):
+        super().__init__()
+        centers, matrices = zip(*parts, strict=True)
+        if any(w.ndim != 2 or len(x) != len(w) for x, w in zip(centers, matrices, strict=True)):
+            raise ValueError("one readout row per spin prototype required")
+        self.features = SpinRadial(torch.cat(centers), ms2, rho=rho)
+        weight = torch.cat(matrices).detach()
+        if weight.dtype not in (torch.float64, torch.complex128):
+            raise ValueError("expected FP64 or complex128 neural coefficients")
+        self.register_buffer("weight", weight)
+
+    def forward(self, x, scale=None):
+        hidden = self.features(x)
+        if scale is not None:
+            if scale.shape != (len(x),):
+                raise ValueError("expected one scale per row")
+            hidden = hidden * scale[:, None]
+        return hidden.to(self.weight.dtype) @ self.weight
 
 
 def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8):
