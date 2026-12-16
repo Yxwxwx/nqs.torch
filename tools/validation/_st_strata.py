@@ -52,10 +52,41 @@ class FrozenCore:
             raise ValueError("deterministic rows or ordering changed")
         if n == len(x):
             return self.values.clone()
-        tail = self.evaluate(x[n:], batch.quadrature_weights()[n:])
-        if tail.shape != (2, len(x) - n, self.values.shape[2]) or tail.dtype != self.values.dtype:
-            raise ValueError("incompatible tail channels")
+        tail = self._replay(x[n:], batch.quadrature_weights()[n:])
         return torch.cat((self.values, tail), 1)
+
+    def _replay(self, rows, weights):
+        data = self.evaluate(rows, weights)
+        if (
+            data.shape != (2, len(rows), self.values.shape[-1])
+            or data.dtype != self.values.dtype
+            or data.device != self.values.device
+        ):
+            raise ValueError("incompatible replay channels")
+        return data
+
+    def extend(self, batch: CoreBatch, index):
+        """Replay a frozen bank on a larger core and a freshly drawn tail.
+
+        The old core can be interleaved with new rows in sector rank order.
+        Only its unit-weight measurements can survive a change of proposal.
+        """
+        x, n = batch.configurations, batch.core_size
+        if not len(self.rows) <= n <= len(x):
+            raise ValueError("expected an enlarged deterministic core")
+        ranks = index.rank(x[:n])
+        if (ranks[1:] <= ranks[:-1]).any():
+            raise ValueError("expected unique deterministic rows in rank order")
+        at = torch.searchsorted(ranks, index.rank(self.rows))
+        if (at >= n).any() or not torch.equal(x[at], self.rows) or len(at.unique()) != len(at):
+            raise ValueError("the new core must contain the old rows exactly once")
+        fresh = torch.ones(len(x), dtype=torch.bool, device=x.device)
+        fresh[at] = False
+        data = self.values.new_empty((2, len(x), self.values.shape[-1]))
+        data[:, at] = self.values
+        if len(x) > len(at):
+            data[:, fresh] = self._replay(x[fresh], batch.quadrature_weights()[fresh])
+        return data, at
 
 
 class CoreGuide:

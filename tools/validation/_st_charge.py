@@ -181,14 +181,21 @@ def spin_group_priority(rows, mass, ms2):
 
 
 @torch.no_grad()
-def extend_quadrature(h, guide, charge, rows, data, *, pilot_size, extra_rows, damping=0.02):
-    """Freeze a larger spin-complete core from a current neural pilot.
+def extend_quadrature(
+    h, guide, charge, rows, data, *, pilot_size, extra_rows, damping=0.02, whole_orbits=True
+):
+    """Freeze a larger deterministic stratum from a current neural pilot.
 
     Input rows must be the previous deterministic stratum in its original
     rank order. The two unweighted channels are Psi and H Psi, including
     guards. Only the proposal uses a compact pilot. Solver measurements
     on new rows must use the original wavefunction and complete bra rows.
     No random tail from the old proposal can be reused with the new one.
+
+    Whole spin orbits keep the deterministic contribution spin invariant.
+    With whole_orbits=False, spend the budget on individual rows instead.
+    Their omitted partners stay in the random complement. This changes
+    quadrature only and cannot replace spin projection of the model.
     """
     from _st_response import residual_mass
     from _st_strata import TableCoreGuide
@@ -206,10 +213,15 @@ def extend_quadrature(h, guide, charge, rows, data, *, pilot_size, extra_rows, d
     if not (norms > 0).all() or not torch.isfinite(data).all():
         raise ArithmeticError("empty or nonfinite pilot")
     priority = (phi / norms).abs().square().sum(1)
-    seed = spin_closed_core(rows, priority, min(len(rows), pilot_size), charge.ms2)
-    at = torch.searchsorted(old, rank(seed))
-    if (at >= len(old)).any() or not torch.equal(rows[at], seed):
-        raise ValueError("pilot requires spin-complete input")
+    size = min(len(rows), pilot_size)
+    if whole_orbits:
+        seed = spin_closed_core(rows, priority, size, charge.ms2)
+        at = torch.searchsorted(old, rank(seed))
+        if (at >= len(old)).any() or not torch.equal(rows[at], seed):
+            raise ValueError("pilot requires spin-complete input")
+    else:
+        at = priority.topk(size).indices
+        seed = rows[at]
     states, mass = residual_mass(h, seed, phi[at])
     ids = rank(states)
     outside = ~torch.isin(ids, old)
@@ -222,8 +234,16 @@ def extend_quadrature(h, guide, charge, rows, data, *, pilot_size, extra_rows, d
     # Balance residual norm and near-resonant response without dividing by a pole.
     scaled = mass / (gap.square() + damping**2)
     score = mass / mass.sum() + scaled / scaled.sum()
-    candidates, priority = spin_group_priority(states[outside], score[outside], charge.ms2)
-    extra = spin_closed_core(candidates, priority, extra_rows, charge.ms2)
+    if whole_orbits:
+        candidates, priority = spin_group_priority(states[outside], score[outside], charge.ms2)
+        extra = spin_closed_core(candidates, priority, extra_rows, charge.ms2)
+    else:
+        # Do not fill unused slots with old rows or exhaust the complement.
+        exterior = torch.where(outside & (score > 0))[0]
+        count = min(extra_rows, len(exterior), guide.tail - 1)
+        if count < 1:
+            raise ValueError("no room for a larger core and a random complement")
+        extra = states[exterior[score[exterior].topk(count).indices]]
     enlarged = torch.cat((rows, extra))
     remaining = ~torch.isin(ids, rank(enlarged))
     tail = score[remaining]

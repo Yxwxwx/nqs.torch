@@ -194,7 +194,26 @@ class FrozenRows:
             states = torch.div(key[:, None], self.strides, rounding_mode="floor") % self.dims
             return fn(states)
 
-        f = torch.cat([evaluate_keys(k) for k in self.keys.split(chunk)])
+        # Inference banks can be several GiB. Keep only one output table
+        # alive, rather than all partial results plus their concatenation.
+        if len(self.keys) <= chunk:
+            f = evaluate_keys(self.keys)
+        elif torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
+            f = torch.cat([evaluate_keys(k) for k in self.keys.split(chunk)])
+        else:
+            first = evaluate_keys(self.keys[:chunk])
+            if first.ndim != 2 or len(first) != chunk:
+                raise ValueError("one amplitude vector per unique ket required")
+            f = first.new_empty((len(self.keys), first.shape[1]))
+            f[:chunk] = first
+            del first
+            for start in range(chunk, len(self.keys), chunk):
+                sl = slice(start, start + chunk)
+                value = evaluate_keys(self.keys[sl])
+                if value.shape != f[sl].shape or value.dtype != f.dtype or value.device != f.device:
+                    raise ValueError("inconsistent neural replay channels")
+                f[sl] = value
+                del value
         if f.ndim != 2 or len(f) != len(self.keys):
             raise ValueError("one amplitude vector per unique ket required")
         return torch.cat([block.contract(f, shift) for block in self.blocks], dim=1)

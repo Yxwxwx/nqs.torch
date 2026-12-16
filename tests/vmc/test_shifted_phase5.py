@@ -78,6 +78,12 @@ def test_sparse_joint_node_weights_and_adjoint(st):
 
     _close(replay.evaluate(record, 0.25, chunk=3), direct)
     assert sorted(seen) == list(range(8))
+    seen.clear()
+    with torch.no_grad():
+        _close(replay.evaluate(record, 0.25, chunk=3), direct)
+        assert sorted(seen) == list(range(8))
+        with pytest.raises(ValueError, match="inconsistent"):
+            replay.evaluate(lambda rows: model.amplitude(rows)[:, : len(rows)], chunk=3)
     _close(replay.evaluate(lambda rows: -model.amplitude(rows), 0.25), -direct)
     # A sparse pilot has no support on the other four rows. Check coherent
     # complex propagation, including interference at those exterior nodes.
@@ -306,6 +312,33 @@ def test_radial_spin_projection_on_open_shells(st):
         both = channels(ordered, w)
         cache = strata.FrozenCore(ordered[: len(core)], both[:, : len(core)], channels)
         _close(cache(batch), both)
+        original = cache
+        # A non-closed deterministic subset is valid with a fresh, full-support
+        # complement. Deliberately insert new ranks between the stored rows.
+        guide = prior
+        for added in (7, 5):
+            guide, detail = charge.extend_quadrature(
+                h,
+                guide,
+                cost,
+                cache.rows,
+                cache.values,
+                pilot_size=8,
+                extra_rows=added,
+                whole_orbits=False,
+            )
+            assert len(detail["added"]) == added
+            assert not torch.isin(guide.ids, guide.ranks).any()
+            assert len(guide.ids) + len(guide.ranks) == len(x)
+            n = len(guide.ranks)
+            fresh = guide.draw(n + 48, torch.Generator().manual_seed(n))
+            enlarged, at = cache.extend(fresh, space.index)
+            _close(enlarged, channels(fresh.configurations, fresh.quadrature_weights()))
+            assert torch.equal(enlarged[:, at], cache.values)
+            cache = strata.FrozenCore(fresh.configurations[:n], enlarged[:, :n], channels)
+        with pytest.raises(ValueError, match="enlarged"):
+            cache.extend(batch, space.index)
+        cache = original
         cache.rows = cache.rows.flip(0)
         with pytest.raises(ValueError, match="ordering"):
             cache(batch)
@@ -462,6 +495,21 @@ def test_probe_window_and_deletion_status(st):
     assert history[0]["added"] == 2
     _close(measure(model), block)
     _close(model(eye[[2, 4, 2]]), block[0, [2, 4, 2]])
+    frozen = model(eye).clone()
+    weights = torch.linspace(0.25, 1.75, len(eye), dtype=R)
+    replay, refreshed, _ = heads.learn_columns(
+        block * weights[None, :, None],
+        model,
+        evidence.Request((1, 2)),
+        features=lambda priority: (lambda z: z, eye),
+        measure=measure,
+        diagonal=None,
+        rounds=0,
+        limit=6,
+    )
+    assert len(replay.parts) == len(model.parts)
+    _close(measure(replay) * weights[None, :, None], refreshed)
+    _close(model(eye), frozen)
 
     # A ground-only fit can start from one column without an upper guard.
     # Two distinct eigenvalues make the first response exact.

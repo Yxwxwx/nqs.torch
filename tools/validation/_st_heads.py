@@ -83,13 +83,20 @@ def learn_columns(
     coordinates. The default retains the rank-truncated SVD.
     With request=None only the lowest variational state supplies labels,
     so an independent ground run can start from a single neural column.
+    To continue after changing the row measure, pass the previous
+    ResidualSpace and its two channels on the new measure. Fold the new
+    whitening into the saved readouts without nesting the networks.
     """
     if damping <= 0 or rounds < 0 or limit < 2:
         raise ValueError("invalid response budget")
     t, _ = whiten(data[0], truncate=True)
     if t.shape[1] > limit:
         raise ValueError("initial rank exceeds budget")
-    space = ResidualSpace([(initial, t)])
+    space = (
+        initial.transform(t)
+        if isinstance(initial, ResidualSpace)
+        else ResidualSpace([(initial, t)])
+    )
     block = data @ t
     history = []
     for k in range(rounds + 1):
