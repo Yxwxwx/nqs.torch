@@ -1359,3 +1359,51 @@ def test_spin_restricted_overlap_from_incomplete_orbits(st):
             ep.spin_restriction(rows[[0, 0]].numpy(), phi[:2], spin)
         with pytest.raises(ValueError, match="highest-weight"):
             ep.spin_restriction(rows.numpy(), phi, spin + 2)
+
+
+def test_spin_control_variate_cross_terms(st):
+    from itertools import combinations
+
+    measure = import_module("_st_spin_measure").SpinMeasure
+    for spin in (0, 2):
+        length = spin + 4
+        rows = torch.ones((math.comb(length, 2), length), dtype=torch.long)
+        for i, pair in enumerate(combinations(range(length), 2)):
+            rows[i, list(pair)] = 2
+        raising = (rows == 2).double().T
+        basis = torch.linalg.svd(raising, full_matrices=True).Vh[length:].T
+        # Three charge patterns with different double occupancies, sharing the spin sector.
+        n = len(rows)
+        full = torch.cat(
+            [torch.nn.functional.pad(rows, (0, 1)), torch.nn.functional.pad(rows, (1, 0))]
+        )
+        paired = torch.tensor([[3, 3] + [1] * spin + [0] * 3])
+        full = torch.cat((full, paired))
+        basis = torch.block_diag(basis, basis, torch.ones(1, 1, dtype=R))
+        indices = torch.tensor([0, 1, 2, n, 3, n + 1, 2 * n])
+        tail = torch.where(~torch.isin(torch.arange(len(full)), indices))[0]
+        p = torch.arange(1, 1 + len(tail), dtype=R)
+        p /= p.sum()
+        for dtype in (R, C):
+            cols = basis.to(dtype) @ torch.randn(basis.size(1), 4, dtype=dtype)
+            # A Hermitian spin-preserving operator in the independently
+            # constructed kernel of S+. Check all cross terms at once.
+            h = st.block.herm(torch.randn(basis.size(1), basis.size(1), dtype=dtype))
+            image = basis.to(dtype) @ h @ basis.to(dtype).mH @ cols
+            pair = torch.cat((cols, image), dim=1)
+            for max_group in (2, 256):
+                expected = torch.zeros(8, 8, dtype=dtype)
+                for row, prob in zip(tail, p, strict=True):
+                    take = torch.cat((indices, row.repeat(2)))
+                    w = torch.ones(len(take), dtype=R)
+                    w[-2:] = 0.5 / prob
+                    op = measure(full[take], w, len(indices), max_group=max_group)
+                    z = pair[take] * w.sqrt()[:, None]
+                    y = op(z)
+                    expected += prob * (y.mH @ y)
+                    g = torch.randn_like(y)
+                    _close((y.conj() * g).sum(), (z.conj() * op(g, adjoint=True)).sum())
+                    _close(op(z.T.reshape(2, 4, len(take)).mT).mT.reshape(8, -1), y.T)
+                _close(expected, pair.mH @ pair)
+        with pytest.raises(ValueError, match="disjoint"):
+            measure(full[[0, 1, 0]], torch.ones(3, dtype=R), 2)
