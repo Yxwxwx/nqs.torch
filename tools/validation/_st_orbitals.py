@@ -157,19 +157,7 @@ class SpatialOrbitals:
         return OrbitalFit(u, float(e), tuple(history))
 
 
-@torch.no_grad()
-def orbital_response(x, amplitudes, *, chunk=16384):
-    """Unweighted E_ij |psi> labels in the spatial C1, fixed-Ms basis.
-
-    Return [row, i, j, head] for E_ij = sum_s c†_{is} c_{js}.
-    The frozen callback returns signed amplitudes [row, head], including
-    zeros. Weight the bra rows *after* this map. These labels supervise a
-    new neural head on pilot rows only. Applying H to the readout must
-    never evaluate this map recursively on Hamiltonian neighbors.
-
-    The spin trace makes the generators commute with total spin. Individual
-    generators can change a spatial irrep, hence the C1 restriction.
-    """
+def _pilot_reader(x, amplitudes, chunk):
     if (
         x.ndim != 2
         or x.dtype != torch.int64
@@ -178,7 +166,6 @@ def orbital_response(x, amplitudes, *, chunk=16384):
         or ((x < 0) | (x > 3)).any()
     ):
         raise ValueError("expected spatial rows in 0, alpha, beta, pair order and positive chunk")
-    n, sites = x.shape
 
     def read(rows):
         y = amplitudes(rows)
@@ -193,6 +180,62 @@ def orbital_response(x, amplitudes, *, chunk=16384):
         return y
 
     centers = torch.cat([read(rows) for rows in x.split(chunk)])
+    return centers, read
+
+
+@torch.no_grad()
+def spin_pair_response(x, amplitudes, *, chunk=16384):
+    """Unweighted S_i · S_j responses, with pairs in upper triangle order.
+
+    Return [row, pair, head] in the interleaved spatial basis. A spin flip
+    is local and fermion-even. The two transverse terms exchange opposite
+    singles with coefficient +1/2 including on nodes. Empty and doubly
+    occupied sites carry no spin. These scalar generators preserve total
+    spin and spatial occupations. Use only as supervision on pilot rows,
+    never as functions to be evaluated recursively on H neighbors.
+    """
+    centers, read = _pilot_reader(x, amplitudes, chunk)
+    sites = x.size(1)
+    i, j = torch.triu_indices(sites, sites, offset=1, device=x.device)
+    result = centers.new_empty((len(x), len(i), centers.size(1)))
+    # Bound the list of swapped kets even for long strings and dense spins.
+    tile = max(1, (1 << 20) // max(len(i), 1))
+    for rows, a, out in zip(x.split(tile), centers.split(tile), result.split(tile), strict=True):
+        spin = (rows & 1) - (rows >> 1)
+        sign = spin[:, i] * spin[:, j]
+        out.copy_(sign[:, :, None] * (0.25 * a[:, None]))
+        r, p = (sign < 0).nonzero(as_tuple=True)
+        for ix, pair in zip(r.split(chunk), p.split(chunk), strict=True):
+            if not len(ix):
+                continue
+            ket = rows[ix]
+            k = torch.arange(len(ket), device=x.device)
+            ket[k, i[pair]] ^= 3
+            ket[k, j[pair]] ^= 3
+            y = read(ket)
+            if y.size(1) != centers.size(1) or y.dtype != centers.dtype:
+                raise ValueError("inconsistent amplitude channels")
+            out[ix, pair] += 0.5 * y
+    if not torch.isfinite(result).all():
+        raise ArithmeticError("nonfinite spin response")
+    return result
+
+
+@torch.no_grad()
+def orbital_response(x, amplitudes, *, chunk=16384):
+    """Unweighted E_ij |psi> labels in the spatial C1, fixed-Ms basis.
+
+    Return [row, i, j, head] for E_ij = sum_s c†_{is} c_{js}.
+    The frozen callback returns signed amplitudes [row, head], including
+    zeros. Weight the bra rows *after* this map. These labels supervise a
+    new neural head on pilot rows only. Applying H to the readout must
+    never evaluate this map recursively on Hamiltonian neighbors.
+
+    The spin trace makes the generators commute with total spin. Individual
+    generators can change a spatial irrep, hence the C1 restriction.
+    """
+    centers, read = _pilot_reader(x, amplitudes, chunk)
+    n, sites = x.shape
     result = centers.new_zeros((n, sites, sites, centers.size(1)))
     diag = torch.arange(sites, device=x.device)
     result[:, diag, diag] = occupations(x)[:, :, None] * centers[:, None, :]

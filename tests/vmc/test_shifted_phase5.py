@@ -1646,3 +1646,67 @@ def test_lower_lock_is_a_physical_constraint_with_the_same_ridge(st):
             lock(x, g[:, [0, 0]])
         with pytest.raises(ValueError):
             lock(x, g[:, :0])
+
+
+def test_empirical_guard_partition_with_nonorthogonal_reference_blocks(st):
+    import numpy as np
+
+    partition = import_module("_st_endpoint").guard_defect
+    eye = np.eye(6, dtype=np.complex128)
+    target = eye[:, :2]
+    lo = eye[:, 2:3] + 0.2j * target[:, :1]
+    hi = eye[:, 3:4] + 1j * lo
+    a = target.copy()
+    a[:, 0] = (a[:, 0] + 1j * eye[:, 2]) / math.sqrt(2)
+    a[:, 1] = (a[:, 1] + eye[:, 4]) / math.sqrt(2)
+    d = partition(a, target, lo, hi)
+    assert d == pytest.approx(
+        dict(defect=1.0, worst=0.5, lower=0.375, upper=0.125, outside=0.5, order_spread=0.25)
+    )
+    mix = np.array([[2, 1j], [3, 1]])
+    ref = partition(a @ mix, target @ mix.T, lo * 1e-151, hi * 1e151)
+    assert ref == pytest.approx(d)
+    swapped = partition(a, target, hi, lo)
+    assert swapped["upper"] == pytest.approx(d["lower"])
+    with pytest.raises(ArithmeticError, match="rank"):
+        partition(a, target, lo, lo + 1j * target[:, 1:])
+    with pytest.raises(ValueError):
+        partition(a[:, :1], target, lo, hi)
+
+
+def test_pair_spin_response_against_local_spin_matrices(st):
+    from itertools import combinations, product
+
+    response = import_module("_st_orbitals").spin_pair_response
+    x = torch.tensor(list(product(range(4), repeat=3)))
+    idx = torch.tensor([16, 4, 1])
+    plus = torch.zeros(4, 4, dtype=C)
+    plus[1, 2] = 1
+    axes = [
+        (plus + plus.mH) / 2,
+        (plus - plus.mH) / (2j),
+        torch.diag(torch.tensor([0.0, 0.5, -0.5, 0.0], dtype=C)),
+    ]
+    eye = torch.eye(4, dtype=C)
+    ops = []
+    for pair in combinations(range(3), 2):
+        term = torch.zeros(64, 64, dtype=C)
+        for axis in axes:
+            a, b, c = [axis if k in pair else eye for k in range(3)]
+            term += torch.kron(torch.kron(a, b), c)
+        ops.append(term)
+    total = sum(ops) + torch.diag(0.375 * ((x == 1) | (x == 2)).sum(1).to(C))
+    order = torch.cat((torch.arange(64).flip(0), torch.tensor([6, 6])))
+    for dtype in (R, C):
+        values = torch.randn(len(x), 2, dtype=dtype)
+        values[6] = 0
+
+        def read(rows):
+            assert len(rows) <= 7
+            return values[rows @ idx]
+
+        oracle = torch.stack([op @ values.to(C) for op in ops], 1)
+        result = response(x[order], read, chunk=7)
+        _close(result.to(C), oracle[order])
+        for op in ops:
+            _close(op @ total, total @ op)

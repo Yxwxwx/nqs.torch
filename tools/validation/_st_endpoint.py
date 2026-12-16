@@ -6,6 +6,70 @@ import numpy as np
 from scipy.stats import t
 
 
+def guard_defect(candidate, target, lower, upper, *, rtol=1e-10):
+    """Partition cluster mismatch on common sqrt-weighted rows after sealing.
+
+    A finite quadrature need not make distinct reference states orthogonal.
+    Condition on the target first. Attribute the squared Frobenius loss to
+    the two guard blocks by averaging both orders of orthogonalization.
+    Report their order dependence. The part outside all three reference
+    blocks is unique. None of these traces is a probability per state.
+    """
+    blocks = (candidate, target, lower, upper)
+    if (
+        not 0 < rtol < 1
+        or any(
+            a.ndim != 2
+            or not a.shape[1]
+            or len(a) != len(candidate)
+            or a.dtype not in (np.float64, np.complex128)
+            or not np.isfinite(a).all()
+            for a in blocks
+        )
+        or candidate.shape != target.shape
+    ):
+        raise ValueError("expected matching clusters and guard blocks on common FP64 rows")
+
+    def basis(a):
+        scale = np.abs(a).max(axis=0)
+        if not scale.all():
+            raise ArithmeticError("zero column in cluster or guard")
+        v = a / scale
+        u, s, _ = np.linalg.svd(v / np.linalg.norm(v, axis=0), full_matrices=False)
+        if len(s) != v.shape[1] or s[-1] <= rtol * s[0]:
+            raise ArithmeticError("unresolved cluster or guard rank")
+        return u
+
+    def remove(q, v):
+        for _ in range(2):
+            v = v - q @ (q.conj().T @ v)
+        return v
+
+    q, t0, lo, hi = map(basis, blocks)
+    # Check the joint rank before normalizing any projected differences.
+    basis(np.column_stack((t0, lo, hi)))
+    lo, hi = basis(remove(t0, lo)), basis(remove(t0, hi))
+    error = remove(t0, q)
+    singular = np.linalg.svd(error, compute_uv=False)
+    outside = remove(basis(np.column_stack((lo, hi))), error)
+
+    def shares(a, b):
+        first = np.linalg.norm(a.conj().T @ error) ** 2
+        last = np.linalg.norm(basis(remove(b, a)).conj().T @ error) ** 2
+        return float((first + last) / 2), float(abs(first - last))
+
+    low, variation = shares(lo, hi)
+    high, _ = shares(hi, lo)
+    return dict(
+        defect=float(singular @ singular),
+        worst=float(singular[0] ** 2),
+        lower=low,
+        upper=high,
+        order_spread=variation,
+        outside=float(np.linalg.norm(outside) ** 2),
+    )
+
+
 def _whiten(columns, cutoff):
     norms = np.linalg.norm(columns, axis=0)
     if not np.isfinite(norms).all() or not norms.all():
