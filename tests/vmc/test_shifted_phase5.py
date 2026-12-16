@@ -1276,3 +1276,43 @@ def test_spin_scalar_orbital_response(st):
     wide[0, -1] = 1
     result = response(wide, lambda z: z[:, 0, None].double())
     assert result.count_nonzero() == 1 and result[0, -1, 0, 0] == 1
+
+
+def test_row_constrained_response_modes(st):
+    choose = import_module("_st_compress").supported_modes
+    for dtype in (R, C):
+        phase = 1j if dtype == C else -1
+        # The trace maximum of [[0,phase],[phase*,0]] at |x0|² <= b < 1/2
+        # is exactly 2 sqrt(b (1-b)), via phase alignment.
+        h = torch.tensor(
+            [[0, phase], [complex(phase).conjugate() if dtype == C else phase, 0]], dtype=dtype
+        )
+        tail = torch.eye(2, dtype=dtype)[:1]
+        cap = torch.tensor([1 / 16], dtype=R)
+        exact = 2 * math.sqrt(15) / 16
+        sel = choose(h, tail, cap, 1)
+        assert sel is not None
+        assert sel.score <= exact + 1.0e-12 and exact - sel.score < 5.0e-4
+        assert exact - 1.0e-12 <= sel.upper_bound < exact + 5.0e-4
+        assert (tail @ sel.rotation).abs().square().sum() <= cap[0] + 1.0e-12
+        _close(sel.rotation.mH @ sel.rotation, torch.eye(1, dtype=dtype))
+        u = torch.linalg.qr(torch.randn(2, 2, dtype=dtype)).Q
+        shifted = choose(u.mH @ h @ u + 7 * torch.eye(2, dtype=R), tail @ u, cap, 1)
+        assert shifted is not None
+        assert abs(shifted.score - 7 - sel.score) < 1.0e-6
+        assert choose(h, tail, cap, 2) is None
+        # Exhausted rows force a null space, including redundant constraints.
+        z = choose(h, tail.repeat(4, 1), torch.zeros(4, dtype=R), 1)
+        assert z is not None and abs(z.score) < 1.0e-12
+        _close(tail @ z.rotation, torch.zeros(1, 1, dtype=dtype))
+        assert choose(h, tail, cap * 0, 2) is None
+
+    bank = torch.linalg.qr(torch.randn(80, 6, dtype=C)).Q
+    w = torch.randn(6, 6, dtype=C)
+    h = w + w.mH
+    sel = choose(h, bank, torch.ones(80, dtype=R), 3)
+    assert sel is not None
+    ref = torch.linalg.eigvalsh(h)[-3:].sum()
+    assert abs(sel.upper_bound - ref) < 1.0e-10 and abs(sel.score - ref) < 1.0e-10
+    with pytest.raises(ValueError, match="Hermitian"):
+        choose(w, bank, torch.ones(80, dtype=R), 3)
