@@ -155,3 +155,75 @@ class SpatialOrbitals:
         if not torch.isfinite(e) or e > history[0][0] + 1.0e-11:
             raise ArithmeticError("orbital relaxation failed the energy check")
         return OrbitalFit(u, float(e), tuple(history))
+
+
+@torch.no_grad()
+def orbital_response(x, amplitudes, *, chunk=16384):
+    """Unweighted E_ij |psi> labels in the spatial C1, fixed-Ms basis.
+
+    Return [row, i, j, head] for E_ij = sum_s c†_{is} c_{js}.
+    The frozen callback returns signed amplitudes [row, head], including
+    zeros. Weight the bra rows *after* this map. These labels supervise a
+    new neural head on pilot rows only. Applying H to the readout must
+    never evaluate this map recursively on Hamiltonian neighbors.
+
+    The spin trace makes the generators commute with total spin. Individual
+    generators can change a spatial irrep, hence the C1 restriction.
+    """
+    if (
+        x.ndim != 2
+        or x.dtype != torch.int64
+        or not x.numel()
+        or chunk < 1
+        or ((x < 0) | (x > 3)).any()
+    ):
+        raise ValueError("expected spatial rows in 0, alpha, beta, pair order and positive chunk")
+    n, sites = x.shape
+
+    def read(rows):
+        y = amplitudes(rows)
+        if (
+            y.ndim != 2
+            or y.shape[0] != len(rows)
+            or not y.shape[1]
+            or y.device != rows.device
+            or y.dtype not in (torch.float64, torch.complex128)
+        ):
+            raise ValueError("expected an FP64 or complex128 amplitude matrix")
+        return y
+
+    centers = torch.cat([read(rows) for rows in x.split(chunk)])
+    result = centers.new_zeros((n, sites, sites, centers.size(1)))
+    diag = torch.arange(sites, device=x.device)
+    result[:, diag, diag] = occupations(x)[:, :, None] * centers[:, None, :]
+    # Bound edge work per tile. Packed keys permit deduplication across
+    # all spin transfers without materializing [edge, site] configurations.
+    packed = sites <= 31
+    tile = max(1, (1 << 20) // (sites * sites * (1 if packed else sites)))
+    for rows, out in zip(x.split(tile), result.split(tile), strict=True):
+        occ = torch.stack((rows & 1, rows >> 1), dim=-1)
+        r, i, j, spin = (occ[:, :, None, :] & (1 - occ[:, None, :, :])).nonzero(as_tuple=True)
+        if not len(r):
+            continue
+        # The bra contains i and lacks j. An inclusive prefix difference
+        # counts i exactly when i > j. Remove it to count the open interval.
+        prefix = occ.flatten(1).cumsum(1)
+        parity = (prefix[r, 2 * i + spin] - prefix[r, 2 * j + spin] - (i > j).long()) & 1
+        bit = 1 << spin
+        if packed:
+            factor = 4**diag
+            keys = (rows * factor).sum(1)[r] + bit * (factor[j] - factor[i])
+            unique, inv = torch.unique(keys, return_inverse=True)
+            y = torch.cat([read((k[:, None] // factor) & 3) for k in unique.split(chunk)])[inv]
+        else:
+            kets = rows[r]
+            edge = torch.arange(len(r), device=x.device)
+            kets[edge, i] ^= bit
+            kets[edge, j] ^= bit
+            y = torch.cat([read(z) for z in kets.split(chunk)])
+        if y.shape[1] != centers.shape[1] or y.dtype != centers.dtype:
+            raise ValueError("inconsistent amplitude channels")
+        out.flatten(0, 2).index_add_(0, (r * sites + i) * sites + j, (1 - 2 * parity[:, None]) * y)
+    if not torch.isfinite(result).all():
+        raise ArithmeticError("nonfinite orbital response")
+    return result

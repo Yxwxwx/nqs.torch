@@ -1217,3 +1217,62 @@ def test_table_leverage_is_a_readout_bound(st):
         refresh(x[:, [0, 0]])
     with pytest.raises(ValueError, match="replay"):
         prior.with_leverage(x[core].flip(0), lambda z: x[z[:, 0]])
+
+
+def test_spin_scalar_orbital_response(st):
+    from itertools import product
+
+    response = import_module("_st_orbitals").orbital_response
+    configs = [
+        row
+        for row in product(range(4), repeat=4)
+        if sum(a & 1 for a in row) == sum(a >> 1 for a in row) == 2
+    ]
+    x = torch.tensor(configs)
+    codes = {sum(a << (2 * i) for i, a in enumerate(row)): k for k, row in enumerate(configs)}
+    y = torch.randn(len(x), 2, dtype=C)
+    y[1] = 0
+
+    def read(z):
+        assert len(z) <= 7
+        return y[[codes[sum(a << (2 * i) for i, a in enumerate(row))] for row in z.tolist()]]
+
+    # Independent ket action in the full tiny sector. Remove then create,
+    # counting the fermions below each operator in the intermediate state.
+    oracle = torch.zeros(len(x), 4, 4, 2, dtype=C)
+    for code, k in codes.items():
+        for i, j, s in product(range(4), range(4), range(2)):
+            src, dst = 1 << (2 * j + s), 1 << (2 * i + s)
+            if not code & src:
+                continue
+            mid = code ^ src
+            if mid & dst:
+                continue
+            parity = (code % src).bit_count() + (mid % dst).bit_count()
+            oracle[codes[mid | dst], i, j] += (-1) ** parity * y[k]
+    order = torch.cat((torch.arange(len(x)).flip(0), torch.tensor([1, 1])))
+    result = response(x[order], read, chunk=7)
+    _close(result, oracle[order])
+    _close(result.diagonal(dim1=1, dim2=2).sum(-1), 4 * y[order])
+    # In M_s = 0, S² = S_- S_+. Check the full matrix sum rule
+    # sum_ij E_ij† E_ij = N(L + 2 - N/2) I - 2 S², including cross terms.
+    s2 = torch.zeros(len(x), len(x), dtype=C)
+    for k, row in enumerate(configs):
+        s2[k, k] = row.count(2)
+        for i, j in product(range(4), repeat=2):
+            if row[i] == 1 and row[j] == 2:
+                other = list(row)
+                other[i], other[j] = 2, 1
+                s2[configs.index(tuple(other)), k] = 1
+    paths = result[: len(x)].reshape(-1, 2)
+    _close(paths.mH @ paths, y.mH @ (16 * y - 2 * s2 @ y))
+    # Both spin terms contribute on a doubly occupied site.
+    full = torch.full((1, 4), 3, dtype=torch.long)
+    _close(
+        response(full, lambda z: torch.ones(len(z), 1, dtype=R))[0, :, :, 0],
+        2 * torch.eye(4, dtype=R),
+    )
+    wide = torch.zeros((1, 33), dtype=torch.long)
+    wide[0, -1] = 1
+    result = response(wide, lambda z: z[:, 0, None].double())
+    assert result.count_nonzero() == 1 and result[0, -1, 0, 0] == 1
