@@ -65,6 +65,20 @@ def test_sparse_joint_node_weights_and_adjoint(st):
     direct = torch.stack([f, 0.25 * f - h._mat @ f])[:, x[:, 0]] * w.sqrt()[None, :, None]
     observed = op.evaluate(model.amplitude, 0.25, chunk=3)
     _close(observed, direct)
+    fixed = st.response.FrozenRows
+    assert fixed.prepare(h, x, w, tile=2, max_bytes=1) is None
+    replay = fixed.prepare(h, x, w, tile=2, max_bytes=4096)
+    assert replay is not None and replay.retained_bytes <= 4096
+    seen = []
+
+    def record(rows):
+        assert rows.dtype == torch.long
+        seen.extend(rows[:, 0].tolist())
+        return model.amplitude(rows)
+
+    _close(replay.evaluate(record, 0.25, chunk=3), direct)
+    assert sorted(seen) == list(range(8))
+    _close(replay.evaluate(lambda rows: -model.amplitude(rows), 0.25), -direct)
     # A sparse pilot has no support on the other four rows. Check coherent
     # complex propagation, including interference at those exterior nodes.
     rows = x[1:]
@@ -309,6 +323,47 @@ def test_readout_sr_and_confirmations(st):
     check = sr.paired(torch.stack([x, hx]), 2, start, end, "st", 0.0)
     assert check["change"][0] < 0 and check["status"] == "physical_regression"
     assert check["change"][3] > 0 and check["change"][4] > 0
+
+    # The raw energy can increase during a genuine removal of a lower root.
+    mixed = torch.tensor([[0.03], [0.97]], dtype=R).sqrt()
+    pure = x[:, 1:]
+    check = sr.paired(torch.stack([x, hx]), 2, mixed, pure, "st", 0.0)
+    assert check["status"] == "accepted"
+    assert check["change"][3] < 0 < check["change"][4]
+
+    # A separate broad column can mask regression of another state in
+    # the largest singular value. The trace rises without a resolved gain.
+    block = torch.stack((torch.eye(4, dtype=R), torch.diag(torch.tensor([-1, 2, -4, 5], dtype=R))))
+    wide = torch.tensor([[0.5], [0.5]], dtype=R).sqrt()
+    check = sr.paired(
+        block, 4, torch.block_diag(start, wide), torch.block_diag(end, wide), "st", 0.0
+    )
+    assert check["status"] == "physical_unresolved"
+    assert check["change"][0] < 0 < check["change"][4]
+
+
+def test_paired_fixed_row_compression(st):
+    sr = import_module("_st_readout")
+    for dtype in (R, C):
+        rows = torch.randn(2, 192, 9, dtype=dtype)
+        c = torch.randn(9, 3, dtype=dtype)
+        compressed, n = sr.compact_core(rows, 128)
+        assert n == 18
+        assert torch.equal(compressed[:, n:], rows[:, 128:])
+        for left in range(2):
+            for right in range(2):
+                _close(
+                    rows[left].mH @ rows[right],
+                    compressed[left].mH @ compressed[right],
+                )
+        for mode in ("st", "physical", "fold"):
+            same = sr.paired(rows[:, :128], 128, c, c, mode, 0.5)
+            assert same["status"] == "uncertain" and same["change"][0] == 0
+            a = sr.paired(rows, 128, c, c + 0.02 * c.roll(1, 0), mode, 0.5)
+            b = sr.paired(compressed, n, c, c + 0.02 * c.roll(1, 0), mode, 0.5)
+            assert a["status"] == b["status"]
+            for field in ("change", "radius"):
+                _close(torch.tensor(a[field], dtype=R), torch.tensor(b[field], dtype=R))
 
 
 def test_probe_window_and_deletion_status(st):

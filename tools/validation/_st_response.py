@@ -7,6 +7,7 @@ column supplies amplitudes directly, in a column gauge fixed across all rows.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 
 import torch
 
@@ -39,10 +40,9 @@ def amplitudes(model, x):
 
 
 @dataclass
-class OneHop:
+class _Stencil:
     """Sparse (identity, shift - H) with center weighting and duplicate draws preserved."""
 
-    states: torch.Tensor
     centers: torch.Tensor
     diag: torch.Tensor
     bra: torch.Tensor
@@ -50,6 +50,22 @@ class OneHop:
     values: torch.Tensor
     scale: torch.Tensor
     order: torch.Tensor
+
+    def contract(self, f, shift):
+        x = f[self.centers]
+        y = (shift - self.diag[:, None]) * x
+        y = y.to(torch.promote_types(y.dtype, self.values.dtype))
+        for tile in range(0, len(self.bra), 65536):
+            sl = slice(tile, tile + 65536)
+            y.index_add_(0, self.bra[sl], -self.values[sl, None] * f[self.ket[sl]])
+        return torch.stack((x[self.order], y[self.order])) * self.scale[None, :, None]
+
+
+@dataclass
+class OneHop(_Stencil):
+    """A sparse block with its own unique physical ket configurations."""
+
+    states: torch.Tensor
 
     @classmethod
     def build(cls, h, x, weight):
@@ -65,19 +81,13 @@ class OneHop:
         )
         # Duplicate centers share the same ket evaluations but keep individual weights.
         return cls(
-            states, idx[: len(unique)], diag, bra, idx[len(unique) :], values, weight.sqrt(), order
+            idx[: len(unique)], diag, bra, idx[len(unique) :], values, weight.sqrt(), order, states
         )
 
     def apply(self, f, shift=0.0):
         if f.ndim != 2 or len(f) != len(self.states):
             raise ValueError("one amplitude vector per unique ket required")
-        x = f[self.centers]
-        y = (shift - self.diag[:, None]) * x
-        y = y.to(torch.promote_types(y.dtype, self.values.dtype))
-        for tile in range(0, len(self.bra), 65536):
-            sl = slice(tile, tile + 65536)
-            y.index_add_(0, self.bra[sl], -self.values[sl, None] * f[self.ket[sl]])
-        return torch.stack((x[self.order], y[self.order])) * self.scale[None, :, None]
+        return self.contract(f, shift)
 
     def pull(self, pair, shift=0.0):
         gx, gy = pair * self.scale[None, :, None]
@@ -107,6 +117,87 @@ class OneHop:
         for x, w in zip(self.states.split(chunk), weights.split(chunk), strict=True):
             result.add_(parameter_vjp_from_output(amplitudes(layout.model, x), layout, w))
         return result
+
+
+@dataclass
+class FrozenRows:
+    """Compile fixed bra rows once for successive independent neural heads.
+
+    The Hamiltonian, configurations, ordering and quadrature must all stay
+    fixed. Only the sparse operator and mixed-radix keys persist between
+    calls. A model always receives int64 states. Return to streaming OneHop
+    when the space or retained-storage budget cannot support global reuse.
+    """
+
+    keys: torch.Tensor
+    dims: torch.Tensor
+    strides: torch.Tensor
+    blocks: list[_Stencil]
+    retained_bytes: int
+
+    @classmethod
+    @torch.no_grad()
+    def prepare(cls, h, x, weight, *, tile, max_bytes):
+        """Bound retained tensor storage. Allow extra workspace for sort and model calls."""
+        if tile < 1 or max_bytes < 0 or not len(x) or weight.shape != (len(x),):
+            raise ValueError("invalid fixed-row data or budget")
+        dims = h.space.dims
+        if not max_bytes or prod(dims) >= 2**63:
+            return None
+        radices = x.new_tensor(dims)
+        strides = x.new_tensor([prod(dims[:k]) for k in range(len(dims))])
+        keys = []
+        blocks = []
+        used = radices.nbytes + strides.nbytes
+        entries = 0
+        for start in range(0, len(x), tile):
+            sl = slice(start, start + tile)
+            local = OneHop.build(h, x[sl], weight[sl])
+            entries += len(local.states)
+            if entries >= 2**31:
+                return None
+            # Own compact buffers rather than slices of large intermediate
+            # inverse maps. A single int32 index addresses the full table.
+            block = _Stencil(
+                local.centers.int(),
+                local.diag.clone(),
+                local.bra.int(),
+                local.ket.int(),
+                local.values.clone(),
+                local.scale,
+                local.order.clone(),
+            )
+            used += sum(t.untyped_storage().nbytes() for t in vars(block).values())
+            if used > max_bytes:
+                return None
+            keys.append((local.states * strides).sum(1))
+            blocks.append(block)
+            del local
+        sizes = [len(k) for k in keys]
+        unique, inv = torch.unique(torch.cat(keys), return_inverse=True)
+        del keys
+        used += unique.untyped_storage().nbytes()
+        if used > max_bytes:
+            return None
+        for block, index in zip(blocks, inv.split(sizes), strict=True):
+            codes = index.int()
+            block.centers = codes[block.centers]
+            block.ket = codes[block.ket]
+        return cls(unique, radices, strides, blocks, used)
+
+    def evaluate(self, fn, shift=0.0, *, chunk=8192):
+        """Evaluate each ket once per call, including configurations at nodes."""
+        if chunk < 1:
+            raise ValueError("expected a positive ket chunk")
+
+        def evaluate_keys(key):
+            states = torch.div(key[:, None], self.strides, rounding_mode="floor") % self.dims
+            return fn(states)
+
+        f = torch.cat([evaluate_keys(k) for k in self.keys.split(chunk)])
+        if f.ndim != 2 or len(f) != len(self.keys):
+            raise ValueError("one amplitude vector per unique ket required")
+        return torch.cat([block.contract(f, shift) for block in self.blocks], dim=1)
 
 
 class Responses:

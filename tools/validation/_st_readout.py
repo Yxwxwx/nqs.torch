@@ -85,7 +85,10 @@ def deletions(data, core):
 
 
 def physical(data, c):
-    x, hx = data @ c
+    return _physical_columns(*(data @ c))
+
+
+def _physical_columns(x, hx):
     z, _ = whiten(x)
     q = x @ z
     hq = hx @ z
@@ -94,22 +97,51 @@ def physical(data, c):
     return e, q @ r, torch.linalg.matrix_norm(defect, ord=2)
 
 
+def compact_core(data, core):
+    """Reduce fixed rows jointly, keeping all random rows individually deletable.
+
+    The thin QR of [X, HX] preserves all inner products of any linear
+    readouts, including cross terms between old and new columns. It cannot
+    be used for row-dependent operations such as diagonal preconditioning.
+    """
+    if data.ndim != 3 or data.shape[0] != 2 or not 0 <= core <= data.shape[1]:
+        raise ValueError("expected two channels and a valid deterministic prefix")
+    width = 2 * data.shape[2]
+    if core <= width:
+        return data, core
+    rows = torch.cat(data[:, :core].unbind(), dim=1)
+    r = torch.linalg.qr(rows, mode="r").R
+    fixed = torch.stack(r.chunk(2, dim=1))
+    return torch.cat((fixed, data[:, core:]), dim=1), width
+
+
 def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.13145):
     """Verify one fixed step. Reject drift and rank loss before committing any weights."""
+    if c.shape != next_c.shape:
+        raise ValueError("confirmation requires matching readout shapes")
+    unchanged = torch.equal(c, next_c)
 
     def estimate(part):
-        x, y = channels(part, mode, shift)
-        old = objective(x @ c, y @ c, mode).value
-        new = objective(x @ next_c, y @ next_c, mode).value
-        e, q, r = physical(part, c)
-        en, qn, rn = physical(part, next_c)
+        # A QR of duplicate columns can turn a no-op into a tiny descent.
+        # Still validate rank, including every leave-one-block-out fit.
+        prev, curr = (part, part) if unchanged else part.chunk(2, dim=2)
+        old = objective(*channels(prev, mode, shift), mode).value
+        e, q, r = _physical_columns(*prev)
+        if unchanged:
+            return e.new_tensor([0, 1, 0, 0, 0])
+        new = objective(*channels(curr, mode, shift), mode).value
+        en, qn, rn = _physical_columns(*curr)
         overlap = torch.linalg.svdvals(q.mH @ qn)[-1].square()
         delta = en - e
         return torch.stack([new - old, overlap, delta.abs().max(), rn - r, delta.mean()])
 
     try:
-        central = estimate(data)
-        reps = [estimate(p) for p in deletions(data, core)]
+        # The proposal is fixed before the first deletion. Project once
+        # instead of repeating two full-bank multiplications per replicate.
+        columns = data @ (c if unchanged else torch.cat((c, next_c), dim=1))
+        columns, core = compact_core(columns, core)
+        central = estimate(columns)
+        reps = [estimate(p) for p in deletions(columns, core)]
     except ArithmeticError:
         return dict(status="rank_loss")
     half = (
@@ -122,12 +154,13 @@ def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.1
         return dict(status="nonfinite")
     if low[1] < min_overlap or any(row[1] < min_overlap for row in reps):
         status = "identity_drift"
-    elif mode == "st" and high[0] < 0 and low[3] > 0 and low[4] > 0:
+    elif mode == "st" and high[0] < 0 and low[4] > 0 and high[3] >= 0:
         # For a broad state, -d/(d²+variance) can decrease merely by
         # moving the mean d = E - omega farther from the lower edge.
-        # Veto simultaneous resolved growth of the physical spectral
-        # residual and mean Ritz energy on the paired confirmation rows.
-        status = "physical_regression"
+        # Removing lower-state contamination can legitimately raise the
+        # trace. In that case require a resolved contraction of the physical
+        # residual before accepting the move.
+        status = "physical_regression" if low[3] > 0 else "physical_unresolved"
     elif high[0] < 0:
         status = "accepted"
     elif low[0] > 0:
