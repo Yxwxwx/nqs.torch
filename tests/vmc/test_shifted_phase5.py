@@ -456,3 +456,71 @@ def test_full_row_contour_bound_and_missing_source(st):
     assert overlap.square() <= ceilings[1] + 1e-12
     with pytest.raises(ValueError, match="orthonormal"):
         cap(bank.numpy(), (reference * 2).numpy())
+
+
+def test_orthogonal_orbital_coordinates(st):
+    from nqs_torch import HamiltonianDriver
+
+    orbital = import_module("_st_orbitals")
+    n = 5
+    k = n * (n + 1) // 2
+    h = torch.randn(n, n, dtype=R)
+    h = h + h.mT
+    g = torch.randn(k * (k + 1) // 2, dtype=R)
+    rotation = orbital.SpatialOrbitals(h, g, 0.4)
+    u = torch.linalg.qr(torch.randn(n, n, dtype=R)).Q
+    h1, g1 = rotation.transform(u)
+    back = orbital.SpatialOrbitals(h1, g1, 0.4).transform(u.mT)
+    _close(back[0], h)
+    _close(back[1], g)
+    with pytest.raises(ValueError, match="orthogonal"):
+        rotation.transform(2 * u)
+    for codes, ms in [([1, 1, 2, 2, 0], 0), ([3, 1, 1, 0, 0], 2), ([3, 3, 1, 2, 0], 0)]:
+        x = torch.tensor(codes)
+        ne = int(((x & 1) + (x >> 1)).sum())
+        driver = HamiltonianDriver()
+        driver.set_symmetry_groups("U1Fermi", "U1")
+        driver.initialize_system(n, target=driver.Q(ne, ms))
+        original = driver.get_qc_hamiltonian(h1e=h.numpy(), g2e=g.numpy(), ecore=0.4)
+        rotated = driver.get_qc_hamiltonian(h1e=h1.numpy(), g2e=g1.numpy(), ecore=0.4)
+        size = original.space.index.dimension
+        rows = original.space.index.unrank(torch.arange(size))
+        # The exterior power in the interleaved spin-orbital convention
+        # independently checks every signed matrix element, including ecore.
+        occupied = torch.stack(((rows & 1) > 0, rows > 1), dim=2)
+        indices = occupied.flatten(1).nonzero()[:, 1].reshape(size, ne)
+        orbitals = torch.kron(u.contiguous(), torch.eye(2, dtype=R))
+        transport = torch.linalg.det(orbitals[indices[:, None, :, None], indices[None, :, None, :]])
+
+        def action(op, f, rows=rows, size=size):
+            hop = st.response.OneHop.build(op, rows, torch.ones(size, dtype=R))
+            return -hop.evaluate(lambda y: f[op.space.index.rank(y)])[1]
+
+        _close(action(original, transport), transport @ action(rotated, torch.eye(size, dtype=R)))
+        fit = rotation.fit(x, steps=3)
+        assert fit.energy < fit.evaluations[0][0]
+        _close(fit.rotation.mT @ fit.rotation, rotation.eye)
+        canonical = rotation.semicanonical(fit.rotation, x)
+        charge = import_module("_st_charge").ChargeEnergy(*rotation.transform(canonical), 0.4, ms)
+        assert charge.projected(x[None]).item() == pytest.approx(fit.energy, abs=1e-11)
+
+    prototypes = torch.tensor([[3, 1, 2, 0, 0], [1, 2, 0, 3, 0]])
+    with torch.no_grad():
+        shared = rotation.fit(prototypes, steps=4)
+    assert shared.energy < shared.evaluations[0][0]
+    charge = import_module("_st_charge").ChargeEnergy(*rotation.transform(shared.rotation), 0.4, 0)
+    assert charge.projected(prototypes).mean().item() == pytest.approx(shared.energy, abs=1e-11)
+    with pytest.raises(ValueError, match="distinct"):
+        rotation.fit(torch.tensor([[3, 1, 2, 0, 0], [3, 2, 1, 0, 0]]), steps=1)
+    with pytest.raises(ValueError, match="sector"):
+        rotation.fit(torch.tensor([[3, 1, 2, 0, 0], [1, 1, 0, 3, 0]]), steps=1)
+    if torch.cuda.is_available():
+        device = orbital.SpatialOrbitals(h.cuda(), g.cuda(), 0.4)
+        a, b = device.transform(u.cuda())
+        _close(a.cpu(), h1)
+        _close(b.cpu(), g1)
+        result = device.fit(prototypes.cuda(), steps=4)
+        assert result.energy == pytest.approx(shared.energy, abs=1e-9)
+        fixed = device.semicanonical(u.cuda(), prototypes[0].cuda())
+        # Real eigenvectors can have independent signs across backends.
+        _close(fixed.cpu().abs(), rotation.semicanonical(u, prototypes[0]).abs())
