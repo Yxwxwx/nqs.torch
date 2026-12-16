@@ -6,7 +6,40 @@ from dataclasses import dataclass
 from math import sqrt
 
 import torch
-from _st_block import Metric, herm, objective, whiten
+from _st_block import Metric, herm, objective, thin_factor, whiten
+
+
+@torch.no_grad()
+def locked_frame(x, lower, *, group=None):
+    """Restrict a small readout to the physical complement of frozen lower states.
+
+    X contains sqrt-weighted training amplitudes. For lower readouts L the
+    constraint on any new coefficient C is (XL)†XC = 0. Apply the returned
+    Euclidean isometry to *both* channels before solving the reduced SR
+    problem. This preserves the coefficient ridge. Check an incumbent lies
+    in the complement before using the adjoint to change coordinates.
+
+    Only the training quadrature is constrained. Neither the true identity
+    of L nor a small overlap on a new sample follows from this construction.
+    """
+    if (
+        x.ndim != 2
+        or lower.ndim != 2
+        or lower.size(0) != x.size(1)
+        or not 0 < lower.size(1) < x.size(1)
+        or x.dtype not in (torch.float64, torch.complex128)
+        or x.dtype != lower.dtype
+        or x.device != lower.device
+    ):
+        raise ValueError("expected a proper block of lower readouts on FP64 or complex128 rows")
+    r = thin_factor(x, group)
+    g = r @ lower
+    q = g @ whiten(g)[0]
+    # R†Q = X†(XL)W with W nonsingular. Reject unresolved constraints
+    # rather than silently dropping a lower state from the lock.
+    normals = r.mH @ q
+    basis = normals @ whiten(normals)[0]
+    return torch.linalg.qr(basis, mode="complete").Q[:, lower.size(1) :]
 
 
 def channels(data, mode, shift):

@@ -199,9 +199,20 @@ def fit_extension(bank, extra, action, *, group=None, rtol=1.0e-10):
     if not torch.isfinite(tri).all():
         raise ArithmeticError("nonfinite extension rows")
     x, z, y = tri.split((n, k, action.size(1)), dim=1)
+    white, q, direction, u = _increment(x, z, rtol)
+    before = torch.nn.functional.pad(white @ (q.mH @ y), (0, 0, 0, k))
+    after = before + direction @ (u.mH @ _remove(y, q))
+    rank = direction.shape[1]
+    if not torch.isfinite(after).all() or not torch.isfinite(before).all():
+        raise ArithmeticError("unrepresentable extension readout")
+    return before, after, rank
+
+
+def _increment(x, z, rtol):
+    """Whiten the parent span and map the independent increment to joint readouts."""
     white, _ = whiten(x, rtol=rtol, truncate=True)
     q = x @ white
-    before = torch.nn.functional.pad(white @ (q.mH @ y), (0, 0, 0, k))
+
     # Scale against *original* units. Normalizing after projection can turn
     # roundoff in a repeated column into a spurious new direction.
     norms = z.norm(dim=0)
@@ -214,8 +225,64 @@ def fit_extension(bank, extra, action, *, group=None, rtol=1.0e-10):
     innovation = innovation - x @ correction
     u, s, vh = torch.linalg.svd(innovation, full_matrices=False)
     rank = int((s > rtol * s[0].clamp_min(1.0)).sum())
-    beta = (vh[:rank].mH / s[:rank]) @ (u[:, :rank].mH @ _remove(y, q))
-    after = before + torch.cat((-against @ beta, beta / scale[:, None]))
-    if not torch.isfinite(after).all() or not torch.isfinite(before).all():
-        raise ArithmeticError("unrepresentable extension readout")
-    return before, after, rank
+    beta = vh[:rank].mH / s[:rank]
+    direction = torch.cat((-against @ beta, beta / scale[:, None]))
+    return white, q, direction, u[:, :rank]
+
+
+@torch.no_grad()
+def ritz_coupling(x, hx, extra, h_extra, *, origin=0.0, group=None, rtol=1.0e-10):
+    """Resolve the change in a Ritz problem when adding neural columns.
+
+    Use common sqrt-weighted physical rows and one-hop images. In the basis
+    of parent Ritz vectors Q and orthogonal increments Z, Z†HQ measures
+    coverage of the parent residual. (HZ)†Q can differ on sampled rows.
+    Only their mean enters the Hermitian bordered problem. Return both
+    couplings and the joint readouts for frozen out-of-sample checks.
+
+    Across degenerate clusters compare block norms, not individual entries.
+    A redundant extension leaves the original Ritz space intact.
+    """
+    if (
+        x.ndim != 2
+        or x.dtype not in (torch.float64, torch.complex128)
+        or not math.isfinite(origin)
+        or not 0 < rtol < 1
+        or any(
+            v.ndim != 2
+            or not v.size(1)
+            or v.size(0) != x.size(0)
+            or v.device != x.device
+            or v.dtype != x.dtype
+            for v in (x, hx, extra, h_extra)
+        )
+        or hx.shape != x.shape
+        or h_extra.shape != extra.shape
+    ):
+        raise ValueError("expected two matching FP64 or complex128 one-hop pairs")
+    n, k = x.size(1), extra.size(1)
+    rows = thin_factor(torch.cat((x, extra, hx - origin * x, h_extra - origin * extra), 1), group)
+    if not torch.isfinite(rows).all():
+        raise ArithmeticError("nonfinite Ritz extension")
+    parent, added, action = rows.split((n, k, n + k), dim=1)
+    white, q, direction, u = _increment(parent, added, rtol)
+    energy, rotation = torch.linalg.eigh(herm(q.mH @ (action[:, :n] @ white)))
+    old = torch.nn.functional.pad(white @ rotation, (0, 0, 0, k))
+    q = q @ rotation
+    hq, hu = action @ old, action @ direction
+    forward = u.mH @ hq
+    reverse = hu.mH @ q
+    coupling = (forward + reverse) * 0.5
+    top = torch.cat((torch.diag(energy).to(x.dtype), coupling.mH), 1)
+    bottom = torch.cat((coupling, herm(u.mH @ hu)), 1)
+    extended, mixing = torch.linalg.eigh(torch.cat((top, bottom)))
+    return dict(
+        energy=energy + origin,
+        extended=extended + origin,
+        parent=old,
+        direction=direction,
+        readout=torch.cat((old, direction), 1) @ mixing,
+        forward=forward,
+        reverse=reverse,
+        residual=(hq - q * energy).norm(dim=0),
+    )

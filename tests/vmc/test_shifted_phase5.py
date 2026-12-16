@@ -1587,3 +1587,62 @@ def test_prefix_witnesses_check_the_actual_input(st):
             assert trial[1]["ceiling"] == trial[2]["ceiling"] == 1.0
         with pytest.raises(ValueError, match="orthonormal"):
             ep.prefix_witnesses(x, target * 2, [2], coefficient_limit=1.0)
+
+
+def test_bordered_ritz_distinguishes_residual_and_sampled_coupling(st):
+    border = import_module("_st_residual").ritz_coupling
+    for dtype in (C, R):
+        a = torch.randn(14, 14, dtype=dtype)
+        h = a + a.mH
+        b = torch.randn(14, 6, dtype=dtype)
+        x, z = b[:, :4], b[:, 4:]
+        extra = torch.cat((z, x[:, :1], -5 * z), 1)
+        joint = torch.cat((x, extra), 1)
+        f = border(x, h @ x, extra, h @ extra)
+        _close(f["forward"], f["reverse"])
+        q = torch.linalg.qr(b).Q
+        _close(f["extended"], torch.linalg.eigvalsh(q.mH @ h @ q))
+        u = joint @ f["direction"]
+        old = joint @ f["parent"]
+        _close(u.mH @ u, torch.eye(2, dtype=dtype))
+        _close(x.mH @ u, torch.zeros(4, 2, dtype=dtype))
+        _close(f["forward"], u.mH @ (h @ old - old * f["energy"]))
+        new = joint @ f["readout"]
+        _close(new.mH @ h @ new, torch.diag(f["extended"]).to(dtype))
+        same = border(x, h @ x, x, h @ x)
+        assert same["direction"].shape[1] == 0
+        _close(same["extended"], f["energy"])
+        shifted = border(x, h @ x - 123 * x, extra, h @ extra - 123 * extra, origin=-123)
+        _close(shifted["extended"] + 123, f["extended"])
+        # A sampled image can couple only in the reverse direction.
+        x, z = torch.eye(2, dtype=dtype).split(1, dim=1)
+        skew = border(x, 0 * x, z, 2 * x)
+        _close(skew["forward"].abs(), torch.zeros(1, 1, dtype=R))
+        _close(skew["reverse"].abs(), torch.full((1, 1), 2.0, dtype=R))
+        _close(skew["extended"], torch.tensor([-1.0, 1.0], dtype=R))
+
+
+def test_lower_lock_is_a_physical_constraint_with_the_same_ridge(st):
+    lock = import_module("_st_readout").locked_frame
+    for dtype in (R, C):
+        x = torch.randn(19, 7, dtype=dtype)
+        h = torch.randn_like(x)
+        g = torch.randn(7, 2, dtype=dtype)
+        frame = lock(x, g)
+        _close(frame.mH @ frame, torch.eye(5, dtype=dtype))
+        _close((x @ g).mH @ (x @ frame), torch.zeros(2, 5, dtype=dtype))
+        mix = torch.tensor([[2.0, 3.0], [1.0, 4.0]], dtype=dtype)
+        f = lock(x, g @ mix)
+        _close(frame @ frame.mH, f @ f.mH)
+        # Compare a constrained small least-squares step to a direct KKT solve.
+        b = torch.randn(19, 2, dtype=dtype)
+        a = h.mH @ h + 0.2 * torch.eye(7, dtype=dtype)
+        u = h.mH @ b
+        normals = x.mH @ (x @ g)
+        kkt = torch.cat((torch.cat((a, normals), 1), torch.nn.functional.pad(normals.mH, (0, 2))))
+        expected = torch.linalg.solve(kkt, torch.nn.functional.pad(u, (0, 0, 0, 2)))[:7]
+        _close(frame @ torch.linalg.solve(frame.mH @ a @ frame, frame.mH @ u), expected)
+        with pytest.raises(ArithmeticError, match="rank"):
+            lock(x, g[:, [0, 0]])
+        with pytest.raises(ValueError):
+            lock(x, g[:, :0])
