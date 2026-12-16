@@ -60,6 +60,16 @@ class _Stencil:
             y.index_add_(0, self.bra[sl], -self.values[sl, None] * f[self.ket[sl]])
         return torch.stack((x[self.order], y[self.order])) * self.scale[None, :, None]
 
+    def scatter_adjoint(self, result, pair, shift):
+        gx, gy = pair.to(result.dtype) * self.scale[None, :, None]
+        result.index_add_(
+            0, self.centers[self.order], gx + (shift - self.diag[self.order, None]).conj() * gy
+        )
+        merged = gy.new_zeros((len(self.centers), gy.shape[1])).index_add_(0, self.order, gy)
+        for tile in range(0, len(self.bra), 65536):
+            sl = slice(tile, tile + 65536)
+            result.index_add_(0, self.ket[sl], -self.values[sl, None].conj() * merged[self.bra[sl]])
+
 
 @dataclass
 class OneHop(_Stencil):
@@ -90,15 +100,11 @@ class OneHop(_Stencil):
         return self.contract(f, shift)
 
     def pull(self, pair, shift=0.0):
-        gx, gy = pair * self.scale[None, :, None]
-        result = gy.new_zeros((len(self.states), gy.shape[1]))
-        result.index_add_(
-            0, self.centers[self.order], gx + (shift - self.diag[self.order, None].conj()) * gy
+        dtype = torch.promote_types(pair.dtype, torch.result_type(self.diag, shift))
+        result = pair.new_zeros(
+            (len(self.states), pair.shape[-1]), dtype=torch.promote_types(dtype, self.values.dtype)
         )
-        merged = gy.new_zeros((len(self.centers), gy.shape[1])).index_add_(0, self.order, gy)
-        for tile in range(0, len(self.bra), 65536):
-            sl = slice(tile, tile + 65536)
-            result.index_add_(0, self.ket[sl], -self.values[sl, None].conj() * merged[self.bra[sl]])
+        self.scatter_adjoint(result, pair, shift)
         return result
 
     def evaluate(self, fn, shift=0.0, *, chunk=8192):
@@ -221,14 +227,78 @@ class FrozenRows:
             block.ket = codes[block.ket]
         return cls(unique, radices, strides, blocks, used)
 
+    def _decode(self, key):
+        return torch.div(key[:, None], self.strides, rounding_mode="floor") % self.dims
+
+    @torch.no_grad()
+    def pull(self, pair, shift=0.0):
+        """Pull both weighted channels onto the unique ket table.
+
+        With singlet reuse these are cotangents of the representative
+        amplitudes. Use an uncompressed stencil for physical ket masses.
+        """
+        n = sum(len(b.order) for b in self.blocks)
+        rows = n if self.restore is None else len(self.restore[0])
+        if (
+            pair.ndim != 3
+            or pair.shape[:2] != (2, rows)
+            or not pair.shape[2]
+            or pair.dtype not in (torch.float64, torch.complex128)
+        ):
+            raise ValueError("expected two FP64 or complex128 cotangent channels")
+        if self.restore is not None:
+            inverse, scale = self.restore
+            pair = pair.new_zeros((2, n, pair.shape[2])).index_add_(
+                1, inverse, pair * scale[None, :, None]
+            )
+        block = self.blocks[0]
+        dtype = torch.promote_types(pair.dtype, torch.result_type(block.diag, shift))
+        weights = pair.new_zeros(
+            (len(self.keys), pair.shape[-1]), dtype=torch.promote_types(dtype, block.values.dtype)
+        )
+        start = 0
+        for block in self.blocks:
+            stop = start + len(block.order)
+            block.scatter_adjoint(weights, pair[:, start:stop], shift)
+            start = stop
+        return weights
+
+    @torch.no_grad()
+    def project_heads(self, features, pair, shift=0.0, *, chunk=8192):
+        """Pull both weighted channels onto a fresh linear neural head.
+
+        For head activations B and row map L compute (L B)† pair.
+        Scatter to the shared ket table first. Temporary storage scales
+        with unique kets times output rank, never kets times hidden width.
+        Singlet reuse requires the same symmetry for all new activations.
+        """
+        if chunk < 1:
+            raise ValueError("expected a positive ket chunk")
+        weights = self.pull(pair, shift)
+        result = None
+        for key, w in zip(self.keys.split(chunk), weights.split(chunk), strict=True):
+            b = features(self._decode(key))
+            if (
+                b.ndim != 2
+                or len(b) != len(key)
+                or b.dtype not in (torch.float64, torch.complex128)
+            ):
+                raise ValueError("expected FP64 or complex128 neural activations")
+            dtype = torch.promote_types(b.dtype, w.dtype)
+            if result is None:
+                result = b.new_zeros((b.shape[1], w.shape[1]), dtype=dtype)
+            if b.shape[1] != result.shape[0] or dtype != result.dtype:
+                raise ValueError("inconsistent neural activations")
+            result.addmm_(b.to(dtype).mH, w.to(dtype))
+        return result
+
     def evaluate(self, fn, shift=0.0, *, chunk=8192):
         """Evaluate each ket once per call, including configurations at nodes."""
         if chunk < 1:
             raise ValueError("expected a positive ket chunk")
 
         def evaluate_keys(key):
-            states = torch.div(key[:, None], self.strides, rounding_mode="floor") % self.dims
-            return fn(states)
+            return fn(self._decode(key))
 
         # Inference banks can be several GiB. Keep only one output table
         # alive, rather than all partial results plus their concatenation.

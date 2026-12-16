@@ -1,5 +1,6 @@
 """Independent oracles for the validation-only neural block solver."""
 
+import math
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -106,6 +107,29 @@ def test_sparse_joint_node_weights_and_adjoint(st):
     grad = torch.autograd.grad((g.conj() * direct).sum().real, layout.parameters)
     actual = op.pullback(layout, g, 0.25, chunk=3)
     _close(actual, layout.flatten(grad))
+    # The fresh head can have a different output rank than the hidden bank.
+    # Compare with the dense complex adjoint, including repeated rows.
+    pair = torch.randn(2, len(x), 3, dtype=C)
+    expected = direct.flatten(0, 1).mH @ pair.flatten(0, 1)
+    _close(replay.project_heads(model.amplitude, pair, 0.25, chunk=3), expected)
+    # An uncompressed cache produces physical ket cotangents even outside
+    # the sampled bra set. Complex shifts require conjugation on the pull.
+    shift = 0.25 + 0.2j
+    identity = torch.eye(8, dtype=C)
+    jac = torch.stack((identity, shift * identity - h._mat))[:, x[:, 0]] * w.sqrt()[None, :, None]
+    dense_pull = jac.flatten(0, 1).mH @ pair.flatten(0, 1)
+    _close(replay.pull(pair, shift), dense_pull[replay.keys])
+    _close(op.pull(pair, shift), dense_pull[op.states[:, 0]])
+    # Compare a real ST loss with the independent complex gradient of a
+    # zero-initialized additive readout, without differentiating a QR.
+    readout = torch.zeros(direct.size(2), 2, dtype=C, requires_grad=True)
+    center, shifted = pair[:, :, :2] + direct.detach() @ readout
+    loss = torch.linalg.solve(shifted.mH @ shifted, shifted.mH @ center).trace().real
+    reference = torch.autograd.grad(loss, readout)[0]
+    force = st.block.objective(*pair[:, :, :2]).cotangent
+    _close(replay.project_heads(model.amplitude, force, 0.25, chunk=2), reference)
+    with pytest.raises(ValueError, match="cotangent"):
+        replay.project_heads(model.amplitude, pair[:, :-1])
     _close(actual @ v, (g.conj() * op.push(layout, v, 0.25, chunk=3)).sum().real)
     assert actual[:3].norm() > 0
     block = import_module("_st_tangent").Tangent(
@@ -260,6 +284,23 @@ def test_radial_spin_projection_on_open_shells(st):
         mask = (occ(x)[:, None] == occ(centers)[None, :]).all(2)
         local = cls(centers, ms, rho=radial.response_decay(6, ne, 32))(x)
         assert ((local * ~mask).square().sum(0) <= 1 / 32).all()
+        # The shared-width derivative is a ket function, including off
+        # the sampled centers. Check both channels against full replay.
+        layer = cls(centers, ms, rho=0.15)
+        before = layer(x)
+        tangent = op.evaluate(layer.log_decay_tangent, shift=0.3)
+        assert not tangent[0][mask].any()
+        assert tangent[0].norm() > 0
+        eps = 1.0e-3
+        plus, minus, far, back = (
+            op.evaluate(cls(centers, ms, rho=0.15 * math.exp(t)), shift=0.3)
+            for t in (eps, -eps, 2 * eps, -2 * eps)
+        )
+        _close(tangent, (8 * (plus - minus) - (far - back)) / (12 * eps))
+        _close(layer(x), before)
+        if torch.cuda.is_available():
+            cuda_tangent = layer.cuda().log_decay_tangent(x.cuda())
+            _close(cuda_tangent.cpu(), tangent[0])
         f, minus_hf = op.evaluate(
             lambda y, fn=fn, centers=centers: (
                 fn(y) * (occ(y)[:, None] == occ(centers)[None, :]).all(2)
@@ -835,6 +876,9 @@ def test_singlet_inversion_replay(st):
         cached = prepare(h, x, w, tile=2, max_bytes=1 << 20)
         assert cached is not None and len(cached.blocks) == 2
         _close(cached.evaluate(fn, -0.17, chunk=3).cpu(), expected)
+        pair = torch.randn(2, len(x), 3, dtype=C)
+        projected = cached.project_heads(fn, pair.to(device), -0.17, chunk=3)
+        _close(projected.cpu(), expected.flatten(0, 1).mH @ pair.flatten(0, 1))
         assert prepare(h, x, w, tile=2, max_bytes=cached.retained_bytes - 1) is None
         used = torch.arange(len(x), device=device) == 0
         selected = spin.singlet_pivots(x, w, used, 4)

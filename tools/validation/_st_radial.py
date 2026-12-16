@@ -110,6 +110,18 @@ class SpinRadial(nn.Module):
         self.to(centers.device)
 
     def forward(self, x):
+        return self._evaluate(x, width_tangent=False)
+
+    def log_decay_tangent(self, x):
+        """Differentiate all units along a common change in log(rho).
+
+        At spatial substitution distance d the radial factor becomes
+        d * rho**d. The tangent vanishes on each prototype's own charge
+        pattern, and is a spin-pure amplitude function on arbitrary kets.
+        """
+        return self._evaluate(x, width_tangent=True)
+
+    def _evaluate(self, x, *, width_tangent):
         if (
             x.ndim != 2
             or x.shape[1] != self.length
@@ -129,12 +141,18 @@ class SpinRadial(nn.Module):
             from _st_packed import evaluate
 
             with torch.cuda.device(x.device):
-                return evaluate(x, self.packed, self.template, self.projector, self.decay)
-        return self._dense(x)
+                decay = self.decay
+                if width_tangent:
+                    decay = decay * torch.arange(len(decay), device=x.device)
+                return evaluate(x, self.packed, self.template, self.projector, decay)
+        return self._dense(x, width_tangent=width_tangent)
 
-    def _dense(self, x):
+    def _dense(self, x, *, width_tangent=False):
         codes = (occupations(x)[:, :, None] > self.levels).flatten(1).double()
-        radial = ((self.electrons - codes @ self.radial) * self.log_rho).exp()
+        distance = self.electrons - codes @ self.radial
+        radial = (distance * self.log_rho).exp()
+        if width_tangent:
+            radial = distance * radial
         slots = _slots(x)
         n = slots.sum(1)
         mask = (slots * self.powers).sum(1)
