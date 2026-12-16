@@ -1530,3 +1530,35 @@ def test_compressed_restart_preserves_projection_on_both_channels(st):
     noisy = h @ z
     best = r - noisy @ (torch.linalg.pinv(noisy) @ r)
     _close(best.norm().square(), torch.tensor(0.9, dtype=R))
+
+
+def test_spin_pivots_reveal_local_dependencies_beyond_inversion(st):
+    from itertools import combinations
+
+    select = import_module("_st_radial").spin_pivots
+    for b in (1, 2):
+        # Four singles in either of two different spatial patterns. Construct
+        # the exact highest-weight subspace independently as ker(S+).
+        spins = list(combinations(range(4), b))
+        raised = list(combinations(range(4), b - 1))
+        op = torch.tensor([[set(y).issubset(z) for z in spins] for y in raised], dtype=R)
+        basis = torch.linalg.svd(op, full_matrices=True).Vh[len(raised) :].T
+        rank = basis.size(1)
+        design = torch.block_diag(basis, basis)
+        block = torch.tensor([[2 if i in beta else 1 for i in range(4)] for beta in spins])
+        x = torch.cat(
+            (torch.nn.functional.pad(block, (0, 1)), torch.nn.functional.pad(block, (1, 0)))
+        )
+        scores = torch.arange(len(x), 0, -1, dtype=R)
+        seen = torch.arange(len(x)) < len(block)
+        for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+            ids = select(x.to(device), scores.to(device), seen.to(device), 2 * rank).cpu()
+            assert (ids[:rank] >= len(block)).all()
+            assert torch.linalg.matrix_rank(design[ids]) == 2 * rank
+            assert ids.unique().numel() == len(ids)
+            all_ids = select(x, scores, seen, len(x))
+            assert all_ids.unique().numel() == len(x)
+            assert torch.equal(seen, torch.arange(len(x)) < len(block))
+            assert torch.equal(select(x, scores, torch.zeros_like(seen), 1), torch.tensor([0]))
+        with pytest.raises(ValueError, match="sector"):
+            select(x.clone().index_fill_(0, torch.tensor([0]), 3), scores, seen, 1)

@@ -312,3 +312,84 @@ def fit_targets(x, radial, rhs, *, rtol, core, ridge):
         beta = _supported_fit(q[core:], basis[core:], beta)
     out = (right[:rank].mH / s[:rank]) @ beta
     return -proj @ out, out, torch.linalg.vector_norm(feature @ out - rhs, dim=0)
+
+
+def spin_pivots(rows, priority, used, count, *, max_group=256):
+    """Select spin-radial prototypes on a fixed highest-weight training core.
+
+    Within a spatial occupation, normalized projected spin strings have
+    inner product (-1)^d / binom(n_alpha, d). Pivot their Gram by residual
+    priority, skipping linear dependencies in this local spin space. Reserve
+    half the budget for directions independent of all previous centers, then
+    allow revisits independent of the current selection. A dependent string
+    can still differ on other charges. Use ordinary priority on exhaustion
+    or in oversized groups. This is a selection rule, never a truncation
+    of the physical measure or an identity for merging trained neurons.
+    """
+    import numpy as np
+
+    if (
+        rows.ndim != 2
+        or not rows.size(1)
+        or rows.dtype != torch.long
+        or not 0 < count <= len(rows)
+        or max_group < 1
+        or priority.shape != (len(rows),)
+        or not priority.is_floating_point()
+        or used.shape != (len(rows),)
+        or used.dtype != torch.bool
+        or used.device != rows.device
+        or priority.device != rows.device
+    ):
+        raise ValueError("expected spatial rows, residual priorities and a history mask")
+    x = rows.cpu().numpy()
+    weights = priority.detach().double().cpu().numpy()
+    if not np.isfinite(weights).all() or np.any(weights < 0):
+        raise ValueError("expected finite nonnegative residual priorities")
+    up = (x == 1).sum(1)
+    beta = x == 2
+    down = beta.sum(1)
+    pairs = (x == 3).sum(1)
+    if np.any((x < 0) | (x > 3)) or up[0] < down[0] or np.ptp(up + pairs) or np.ptp(down + pairs):
+        raise ValueError("expected one highest-weight electron sector")
+
+    _, groups, sizes = np.unique(
+        (x & 1) + (x >> 1), return_inverse=True, return_counts=True, axis=0
+    )
+    order = weights.argsort(kind="stable")[::-1]
+    ordered = order[groups.ravel()[order].argsort(kind="stable")]
+    blocks = []
+    for ids in np.split(ordered, sizes.cumsum()[:-1]):
+        if not 1 < len(ids) <= max_group:
+            continue
+        a, b = int(up[ids[0]]), int(down[ids[0]])
+        table = np.array([(-1) ** k / math.comb(a, k) for k in range(b + 1)])
+        masks = beta[ids].astype(np.int64)
+        blocks.append((ids, table[b - masks @ masks.T]))
+
+    def independent(prior):
+        # Order-preserving Cholesky on each small charge block. Process the
+        # history first so a fresh row cannot displace a previous direction.
+        eligible = ~prior
+        for ids, gram in blocks:
+            active = prior[ids]
+            perm = (~active).argsort(kind="stable")
+            factor = np.empty_like(gram)
+            rank = 0
+            for j in perm:
+                coeff = factor[j, :rank]
+                mass = 1 - coeff @ coeff
+                if mass <= 1.0e-9:
+                    eligible[ids[j]] = False
+                    continue
+                factor[:, rank] = (gram[:, j] - factor[:, :rank] @ coeff) / math.sqrt(mass)
+                rank += 1
+        return order[eligible[order]]
+
+    chosen = np.zeros(len(rows), dtype=bool)
+    fresh = independent(used.cpu().numpy())[: count // 2]
+    chosen[fresh] = True
+    more = independent(chosen)[: count - len(fresh)]
+    chosen[more] = True
+    fallback = order[~chosen[order]][: count - len(fresh) - len(more)]
+    return torch.as_tensor(np.concatenate((fresh, more, fallback)), device=rows.device)
