@@ -1316,3 +1316,46 @@ def test_row_constrained_response_modes(st):
     assert abs(sel.upper_bound - ref) < 1.0e-10 and abs(sel.score - ref) < 1.0e-10
     with pytest.raises(ValueError, match="Hermitian"):
         choose(w, bank, torch.ones(80, dtype=R), 3)
+
+
+def test_spin_restricted_overlap_from_incomplete_orbits(st):
+    from itertools import combinations
+
+    import numpy as np
+
+    ep = import_module("_st_endpoint")
+    for spin in (0, 2):
+        # Build the S+ null space without any spin projector formula.
+        length = spin + 4
+        rows = torch.ones((math.comb(length, 2), length), dtype=torch.int64)
+        for row, pair in zip(rows, combinations(range(length), 2), strict=True):
+            row[list(pair)] = 2
+        raising = (rows == 2).double().T
+        basis = torch.linalg.svd(raising, full_matrices=True).Vh[length:].T
+        for dtype in (R, C):
+            u = torch.linalg.qr(torch.randn(basis.size(1), basis.size(1), dtype=dtype)).Q
+            phi = (basis.to(dtype) @ u).numpy()
+            previous = 0.0
+            for n in range(1, len(rows) + 1):
+                block = phi[:n]
+                actual = ep.spin_restriction(rows[:n].numpy(), block, spin)
+                # For any matrix of orthonormal spin columns spanning the sector,
+                # the lifted Gram equals the projector onto the observed row span.
+                _, s, vh = np.linalg.svd(block, full_matrices=False)
+                keep = vh[s > 1.0e-10]
+                gram = actual.conj().T @ actual
+                np.testing.assert_allclose(gram, keep.conj().T @ keep, atol=1.0e-10)
+                assert previous - 1.0e-10 <= gram[0, 0].real <= 1 + 1.0e-10
+                previous = gram[0, 0].real
+                bound = ep.restricted_overlap_bound(actual[:, :1], actual[:, 1:2])
+                baseline = ep.restricted_overlap_bound(block[:, :1], block[:, 1:2])
+                assert -1.0e-10 <= bound <= baseline + 1.0e-10
+                if n == len(rows):
+                    assert bound < 1.0e-10
+            np.testing.assert_allclose(
+                ep.spin_restriction(rows[:2].numpy(), phi[:2], spin, max_group=1), phi[:2]
+            )
+        with pytest.raises(ValueError, match="distinct"):
+            ep.spin_restriction(rows[[0, 0]].numpy(), phi[:2], spin)
+        with pytest.raises(ValueError, match="highest-weight"):
+            ep.spin_restriction(rows.numpy(), phi, spin + 2)

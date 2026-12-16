@@ -174,3 +174,70 @@ def restricted_overlap_bound(columns, reference):
     q = np.linalg.qr(b, mode="reduced")[0]
     defect = r - q @ (q.conj().T @ r)
     return float(1 - np.linalg.norm(defect, ord=2) ** 2)
+
+
+def spin_restriction(rows, amplitudes, two_s, *, max_group=256):
+    """Strengthen a restriction to distinct *unweighted* rows of highest-weight states.
+
+    Apply the same linear map to neural and reference columns before
+    restricted_overlap_bound. Applies only to spin-pure S = Ms in the
+    interleaved spatial basis, with known global reference normalization.
+    For restriction R and spin projector P, (R P R†)^(-1/2) R P has norm
+    at most one on the supported modes. Every resolved eigenvalue below
+    one can therefore recover some omitted spin norm. Retain unit gain
+    for unresolved modes and large groups. This is a one-sided diagnostic,
+    never a replacement for physical quadrature.
+    """
+    from math import comb
+
+    x = np.asarray(rows)
+    a = np.asarray(amplitudes)
+    if (
+        x.ndim != 2
+        or not x.size
+        or not np.issubdtype(x.dtype, np.integer)
+        or np.any((x < 0) | (x > 3))
+        or a.ndim != 2
+        or len(a) != len(x)
+        or a.dtype not in (np.float64, np.complex128)
+        or not np.isfinite(a).all()
+        or not isinstance(two_s, int)
+        or two_s < 0
+        or max_group < 1
+    ):
+        raise ValueError("expected spatial rows, finite amplitudes and a spin sector")
+    beta = x == 2
+    alpha = (x == 1).sum(axis=1)
+    down = beta.sum(axis=1)
+    if np.any(alpha - down != two_s):
+        raise ValueError("expected highest-weight spin rows")
+    if len(np.unique(x, axis=0)) != len(x):
+        raise ValueError("expected distinct rows")
+    _, group, counts = np.unique(
+        (x & 1) + (x >> 1), axis=0, return_inverse=True, return_counts=True
+    )
+    result = a.copy()
+    order = group.ravel().argsort()
+    for ids in np.split(order, counts.cumsum()[:-1]):
+        if len(ids) > max_group:
+            continue
+        up = int(alpha[ids[0]])
+        n = int(down[ids[0]])
+        dimension = comb(up + n, n)
+        if len(ids) == dimension:
+            continue
+        # A single spin exchange gives a factor -1/up relative to
+        # the diagonal. More generally d exchanges give (-1)^d/C(up,d).
+        diag = (two_s + 1) / (up + 1)
+        if len(ids) == 1:
+            result[ids] /= np.sqrt(diag)
+            continue
+        mask = beta[ids].astype(np.int64)
+        distance = n - mask @ mask.T
+        table = np.array([diag * (-1) ** d / comb(up, d) for d in range(n + 1)])
+        values, u = np.linalg.eigh(table[distance])
+        gain = np.ones_like(values)
+        resolved = (values > 1.0e-9) & (values < 1)
+        gain[resolved] = 1 / np.sqrt(values[resolved])
+        result[ids] = u @ (gain[:, None] * (u.T @ a[ids]))
+    return result
