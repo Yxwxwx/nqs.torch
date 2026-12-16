@@ -33,6 +33,45 @@ def residual_pivots(priority, used, count):
     return torch.cat((fresh, other.indices))
 
 
+def _independent_units(x, hidden, count, core, rtol):
+    """Probe a stationary span using normalized hidden units on the same rows.
+
+    Pivot on the mass outside the current span. Limit the total leverage
+    of each stochastic row as in the signed fit. This is a training
+    heuristic only. Every chosen unit is replayed through the full H.
+    """
+    if not 0 < rtol < 1 or (core is not None and not 0 <= core <= len(x)):
+        raise ValueError("invalid rank tolerance or core size")
+    if not hidden.shape[1]:
+        return hidden.new_empty((0, 0)), []
+    scale = hidden.norm(dim=0)
+    if not torch.isfinite(scale).all():
+        raise ArithmeticError("nonfinite hidden feature norm")
+    p = hidden / torch.where(scale > 0, scale, 1.0)
+    for _ in range(2):
+        p -= x @ (x.mH @ p)
+    indices = []
+    tail = len(x) if core is None else core
+    budget = (1 / 16 - x[tail:].abs().square().sum(1)).clamp_min(0)
+    for _ in range(min(count, hidden.shape[1])):
+        mass = p.norm(dim=0).square()
+        if len(budget):
+            unsafe = p[tail:].abs().square() > (budget[:, None] + 1.0e-12) * mass
+            mass = mass.masked_fill(unsafe.any(0), 0)
+        i = int(mass.argmax())
+        if not mass[i] > rtol**2:
+            break
+        indices.append(i)
+        unit = p[:, i : i + 1] / mass[i].sqrt()
+        budget = (budget - unit[tail:, 0].abs().square()).clamp_min(0)
+        p.addmm_(unit, unit.mH @ p, alpha=-1)
+    w = hidden.new_zeros((hidden.shape[1], len(indices)))
+    if indices:
+        cols = torch.arange(len(indices), device=w.device)
+        w[indices, cols] = scale[indices].reciprocal().to(w.dtype)
+    return w, indices
+
+
 @dataclass
 class ResidualSpace:
     """Each pair is a frozen feature function and its *current* readout.
@@ -89,6 +128,8 @@ def learn_columns(
     whitening into the saved readouts without nesting the networks.
     With include_raw, fit the unscaled and damped residuals simultaneously.
     They share the feature budget, quadrature and active rank cap.
+    If all labels vanish, probe independent hidden units before stopping.
+    The callback receives uniform priority in that case.
     """
     if damping <= 0 or rounds < 0 or limit < 2:
         raise ValueError("invalid response budget")
@@ -117,33 +158,49 @@ def learn_columns(
         history.append(record)
         if k == rounds:
             break
+        if stop >= limit:
+            record["stop"] = "no room beyond the guard"
+            break
         focus = slice(max(0, first - 1), stop)
         labels = response_labels(r[:, focus], e[focus], diagonal, damping, include_raw=include_raw)
         target = labels - x @ (x.mH @ labels)
         norms = target.norm(dim=0)
-        if not (norms > 1.0e-12).any():
+        if norms.amax() <= 1.0e-12:
             # A zero diagonal filter can hide a nonzero raw direction.
             labels = r[:, focus]
             target = labels - x @ (x.mH @ labels)
             norms = target.norm(dim=0)
-            if not (norms > 1.0e-12).any():
-                record["stop"] = "stationary"
-                break
             record["raw_fallback"] = True
-        priority = (target / norms.clamp_min(1.0e-12)).norm(dim=1)
+        if not torch.isfinite(norms).all():
+            raise ArithmeticError("nonfinite response norm")
+        stationary = bool(norms.amax() <= 1.0e-12)
+        priority = (
+            norms.new_ones(len(x))
+            if stationary
+            else (target / norms.clamp_min(1.0e-12)).norm(dim=1)
+        )
         fn, hidden = features(priority)
-        try:
-            against, w, error = fit_targets(
-                x,
-                hidden,
-                labels,
-                rtol=fit_rtol,
-                core=core,
-                ridge=ridge,
-            )
-        except ArithmeticError:
-            record["stop"] = "no independent hidden feature"
-            break
+        if stationary:
+            w, ids = _independent_units(x, hidden, min(stop, limit - stop), core, fit_rtol)
+            record["independent_units"] = ids
+            if not ids:
+                record["stop"] = "no supported independent feature"
+                break
+            against = -x.mH @ (hidden @ w)
+        else:
+            try:
+                against, w, error = fit_targets(
+                    x,
+                    hidden,
+                    labels,
+                    rtol=fit_rtol,
+                    core=core,
+                    ridge=ridge,
+                )
+            except ArithmeticError:
+                record["stop"] = "no independent hidden feature"
+                break
+            record["prediction_error"] = error
         # Train on centers; apply H only to the frozen prediction.
         new = measure(lambda z: fn(z) @ w)
         if not torch.allclose(new[0], hidden @ w, rtol=1.0e-8, atol=1.0e-10):
@@ -163,7 +220,6 @@ def learn_columns(
         space.parts.append((fn, torch.nn.functional.pad(w @ z, (keep, 0))))
         block = block @ t + torch.nn.functional.pad(new @ z, (keep, 0))
         record.update(
-            prediction_error=error,
             hidden=hidden.shape[1],
             added=rank,
             retained=keep,

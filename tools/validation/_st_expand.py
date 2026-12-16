@@ -20,6 +20,23 @@ def _complement(x, basis, heads):
     return heads[:, keep] @ whiten(a[:, keep], truncate=True, rtol=1.0e-8)[0]
 
 
+def _competitors(data, current, heads, edge, capacity):
+    """Find transverse directions that lower the prefix trace on these rows.
+
+    A zero residual also occurs at an invariant span that skipped a root.
+    Replacing the guard by an orthogonal unit vector u changes the trace
+    by <u|H|u> - edge. On sampled rows this is a proposal, not a bound.
+    """
+    other = _complement(data[0], current, heads)
+    if not other.shape[1]:
+        return other, edge.new_empty(0)
+    spec = extract(*(data @ other), origin=edge)
+    gap = spec.energy - edge
+    tol = 64 * torch.finfo(edge.dtype).eps * edge.abs().clamp_min(1)
+    count = min(capacity, int((gap < -tol).sum()))
+    return other @ spec.coeff[:, :count], gap
+
+
 def expand(data, start, request, *, diagonal, rounds, limit, heads=None):
     """Train signed heads on one-hop labels, compressing the active space as needed.
 
@@ -50,6 +67,19 @@ def expand(data, start, request, *, diagonal, rounds, limit, heads=None):
         focus = slice(max(0, first - 1), last + 2)
         span = min(len(e), max(last + 2, limit - (last + 2 - focus.start)))
         retained = c[:, :span]
+        if span == limit:
+            entry.update(stop="no room beyond the guard")
+            break
+        # Do not normalize cancellation noise from an invariant span into
+        # an apparently well-resolved signed response.
+        if r[:, focus].norm(dim=0).max() <= 1.0e-12:
+            new, gap = _competitors(data, c, heads, e[last + 1], limit - span)
+            entry.update(competitor_gaps=gap, added=new.shape[1], retained=span)
+            if not new.shape[1]:
+                entry.update(stop="no lower competitor in the available complement")
+                break
+            basis = torch.cat((retained, new), 1)
+            continue
         try:
             against, readout, error = fit_readout(
                 x @ retained,
@@ -65,7 +95,7 @@ def expand(data, start, request, *, diagonal, rounds, limit, heads=None):
         new = retained @ against + heads @ readout
         new = _complement(x, retained, new)
         entry.update(prediction_error=error, added=new.shape[1], retained=span)
-        if not new.shape[1] or span == limit:
+        if not new.shape[1]:
             entry.update(stop="no independent residual direction")
             break
         basis = torch.cat((retained, new[:, : limit - span]), 1)

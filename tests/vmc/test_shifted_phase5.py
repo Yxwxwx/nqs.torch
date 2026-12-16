@@ -1049,3 +1049,78 @@ def test_sealed_columns_and_endpoint_ritz_are_distinct(st):
     projected = torch.diag(levels[1:3]) + 0.5 * d[1:3, 1:3]
     _close(result["physical_ritz"], torch.linalg.eigvalsh(projected))
     assert torch.equal(result["coeff"], sealed[0])
+
+
+def test_stationary_span_with_missing_root(st):
+    heads = import_module("_st_heads")
+    shared = import_module("_st_expand")
+    request = import_module("_st_evidence").Request((1,))
+    for dtype in (R, C):
+        eye = torch.eye(9, dtype=dtype)
+        v = torch.linalg.qr(torch.randn(9, 9, dtype=dtype)).Q
+        levels = torch.arange(9, dtype=R)
+        h = (v * levels) @ v.mH
+        start = v[:, [0, 2, 3]]
+        # The span is exactly invariant, but its first excited state is wrong.
+        _close(h @ start, start * levels[[0, 2, 3]])
+        for offset in (0.0, -150.0):
+            data = torch.stack((eye, h + offset * eye))
+            c, history = shared.expand(data, start, request, diagonal=None, rounds=1, limit=4)
+            assert history[0]["added"] == 1
+            _close(history[0]["competitor_gaps"], levels[[1, 4, 5, 6, 7, 8]] - 3)
+            _close(history[-1]["energy"], levels[:4] + offset)
+            _close(c @ c.mH, v[:, :4] @ v[:, :4].mH)
+            _, done = shared.expand(data, v[:, :3], request, diagonal=None, rounds=1, limit=4)
+            assert done[0]["added"] == 0 and "no lower" in done[0]["stop"]
+            _, limited = shared.expand(data, start, request, diagonal=None, rounds=1, limit=3)
+            assert "no room" in limited[0]["stop"]
+
+        def initial(rows):
+            return rows @ start
+
+        def measure(fn):
+            a = fn(eye)
+            return torch.stack((a, h @ a))
+
+        def features(priority):
+            _close(priority, torch.ones_like(priority))
+            # Include a duplicate and an already represented unit.
+            bank = v[:, [0, 1, 1]] * torch.tensor([1.0, 0.001, 2.0], dtype=dtype)
+            return lambda rows: rows @ bank, bank
+
+        model, block, log = heads.learn_columns(
+            measure(initial),
+            initial,
+            request,
+            features=features,
+            measure=measure,
+            diagonal=None,
+            rounds=1,
+            limit=4,
+            core=len(v),
+        )
+        assert len(log[0]["independent_units"]) == 1
+        _close(log[-1]["energy"], levels[:4])
+        _close(measure(model), block)
+        _close(model(eye[[4, 1, 4]]), block[0, [4, 1, 4]])
+
+
+def test_independent_probes_reject_unsupported_rows(st):
+    heads = import_module("_st_heads")
+    x = torch.eye(35, dtype=C)
+    # An unseen feature supported by a single stochastic draw must not
+    # dominate an expansion. The deterministic column remains admissible.
+    units = x[:, [3, 2, 2, 0]]
+    w, ids = heads._independent_units(x[:, :2], units, 3, 3, 1.0e-8)
+    assert len(ids) == 1
+    _close((units @ w).abs(), x[:, 2:3].abs())
+    # Two individually safe columns together exhaust one row's budget.
+    pair = torch.zeros((35, 2), dtype=C)
+    pair[3:19, 0] = 0.25
+    pair.imag[3:11, 1] = 0.25
+    pair.imag[11:19, 1] = -0.25
+    _, ids = heads._independent_units(x[:, :2], pair, 2, 3, 1.0e-8)
+    assert len(ids) == 1
+    pair[0, 0] = torch.nan
+    with pytest.raises(ArithmeticError, match="nonfinite hidden"):
+        heads._independent_units(x[:, :2], pair, 2, 3, 1.0e-8)
