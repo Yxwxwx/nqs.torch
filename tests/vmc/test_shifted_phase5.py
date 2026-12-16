@@ -1154,3 +1154,66 @@ def test_fixed_shift_readout_capacity(st):
             assert limits(x, hx, 2, None)[1] is None
             with pytest.raises(ArithmeticError, match="rank"):
                 limits(x[:, [0, 0, 2]], hx, 2, (0.0, 3.0))
+
+
+def test_hermitian_core_control(st):
+    cls = import_module("_st_coupling").CoreCoupling
+    batch = import_module("_st_strata").CoreBatch
+    core = torch.tensor([4, 0, 3, 6])
+    tail = torch.tensor([2, 5, 1])
+    p = torch.tensor([0.2, 0.7, 0.1], dtype=R)
+    for complex_h in (False, True):
+        h, _, _ = _system(complex_h, size=7)
+        x = torch.randn(7, 3, dtype=C)
+        x[1] = 0
+        matrix = h._mat.to(C)
+        origin = 0.63
+        values = torch.stack([x, matrix @ x])
+        control = cls(h, core[:, None], values[:, core], tile=2)
+        mean = torch.zeros(3, 3, dtype=C)
+        for i, j in enumerate(tail):
+            ids = torch.cat([core, j.repeat(2)])
+            q = torch.zeros(len(ids), dtype=R)
+            q[-2:] = p[i].log()
+            draws = batch(ids[:, None], q, proposal_log_prob=q, core_size=len(core))
+            obs = values[:, ids] * draws.quadrature_weights().sqrt()[None, :, None]
+            before = obs.clone()
+            moment = control.matrix(draws, obs, origin=origin)
+            _close(moment, moment.mH)
+            _close(obs, before)
+            mean += p[i] * moment
+            with pytest.raises(ValueError, match="frozen core"):
+                control.matrix(draws, obs * 2)
+        _close(mean, x.mH @ (matrix @ x - origin * x))
+        with pytest.raises(ValueError, match="duplicate"):
+            cls(h, core[[0, 0, 2, 3], None], values[:, core])
+
+
+def test_table_leverage_is_a_readout_bound(st):
+    guide = import_module("_st_strata").TableCoreGuide
+    h, _, _ = _system(True, size=10)
+    core = torch.tensor([0, 2, 4, 6])
+    table = torch.tensor([1, 3, 5, 7, 8])
+    prior = guide(h.space, core[:, None], table, torch.ones(5, dtype=R), uniform=0.02)
+    x = torch.randn(10, 3, dtype=C)
+    x[3] = 0
+
+    def refresh(v):
+        return prior.with_leverage(v[core], lambda z: v[z[:, 0]], chunk=2)
+
+    updated, total = refresh(x)
+    mix = 4 * torch.eye(3, dtype=C) + torch.randn(3, 3, dtype=C)
+    other, check = refresh(x @ mix)
+    _close(updated.mass, other.mass)
+    _close(total, check)
+    assert updated.uniform == prior.uniform and torch.equal(updated.ids, table)
+    z = torch.linalg.inv(torch.linalg.qr(x[core]).R)
+    leverage = (x[table] @ z).abs().square().sum(1)
+    _close(total, leverage.sum())
+    _close(updated.mass, (prior.mass + leverage / total) / 2)
+    prob = updated.uniform / updated.tail + (1 - updated.uniform) * updated.mass
+    assert (leverage / prob <= 2 * total / (1 - updated.uniform)).all()
+    with pytest.raises(ArithmeticError, match="rank"):
+        refresh(x[:, [0, 0]])
+    with pytest.raises(ValueError, match="replay"):
+        prior.with_leverage(x[core].flip(0), lambda z: x[z[:, 0]])

@@ -304,6 +304,53 @@ class TableCoreGuide(CoreGuide):
         self._id = "table_core:" + h.hexdigest()
 
     @torch.no_grad()
+    def with_leverage(self, pilot, features, *, chunk=8192):
+        """Cover all linear combinations of a frozen bank on this sparse table.
+
+        Whiten the pilot on unit-weight core rows. For any readout with
+        unit core norm, its squared amplitude at a table row is bounded
+        by the squared norm of that whitened row. Mix the normalized
+        bounds equally with the old table and retain the full-support
+        uniform component. The returned total L gives the per-draw bound
+        2 L / ((1-uniform) m) on the table for m exterior draws, not on
+        unseen rows or H actions. Draw fresh tails after changing guides.
+        """
+        from _st_block import whiten
+
+        if chunk < 1 or pilot.ndim != 2 or len(pilot) != len(self.ranks):
+            raise ValueError("expected one frozen feature row per deterministic configuration")
+        z, _ = whiten(pilot)
+
+        def evaluate(ids):
+            x = self.space.index.unrank(ids.to(pilot.device))
+            value = features(x)
+            if (
+                value.shape != (len(x), len(z))
+                or value.dtype != z.dtype
+                or value.device != z.device
+            ):
+                raise ValueError("inconsistent frozen neural columns")
+            return value
+
+        for ids, expected in zip(self.ranks.split(chunk), pilot.split(chunk), strict=True):
+            if not torch.allclose(evaluate(ids), expected, rtol=1.0e-7, atol=1.0e-9):
+                raise ValueError("pilot must replay in deterministic rank order")
+        score = torch.cat(
+            [(evaluate(ids) @ z).abs().square().sum(1) for ids in self.ids.split(chunk)]
+        )
+        total = score.sum()
+        if not torch.isfinite(total) or total <= 0:
+            raise ArithmeticError("no finite exterior leverage on the table")
+        updated = TableCoreGuide(
+            self.space,
+            self.space.index.unrank(self.ranks),
+            self.ids,
+            0.5 * (self.mass + (score / total).to(self.mass.device)),
+            uniform=self.uniform,
+        )
+        return updated, total
+
+    @torch.no_grad()
     def with_exterior(self, h, rows, amplitudes, *, limit, max_bytes, tile=128):
         """Refresh the sparse proposal using a frozen neural pilot on core rows.
 
