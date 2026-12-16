@@ -134,6 +134,42 @@ class FrozenRows:
     strides: torch.Tensor
     blocks: list[_Stencil]
     retained_bytes: int
+    restore: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @classmethod
+    @torch.no_grad()
+    def prepare_singlet(cls, h, x, weight, *, tile, max_bytes):
+        """Replay only one bra per spin-inversion orbit.
+
+        Opt in only for a spin-scalar spatial Hamiltonian and singlet
+        columns. Both channels transform with the same sign, including
+        at nodes. Restore individual weights and order before statistics.
+        """
+        from _st_singlet import singlet_orbits
+
+        if x.ndim != 2 or tile < 1 or max_bytes < 0 or tuple(h.space.dims) != (4,) * x.shape[1]:
+            raise ValueError("expected spatial fermion sites and a valid storage budget")
+        if (
+            weight.dtype != torch.float64
+            or weight.device != x.device
+            or weight.shape != (len(x),)
+            or not (weight.isfinite() & (weight >= 0)).all()
+        ):
+            raise ValueError("invalid FP64 quadrature weights")
+        if not max_bytes:
+            return None
+        reps, inverse, sign = singlet_orbits(x)
+        scale = sign * weight.sqrt()
+        extra = inverse.untyped_storage().nbytes() + scale.untyped_storage().nbytes()
+        if extra >= max_bytes:
+            return None
+        cache = cls.prepare(
+            h, x[reps], weight.new_ones(len(reps)), tile=tile, max_bytes=max_bytes - extra
+        )
+        if cache is not None:
+            cache.restore = inverse, scale
+            cache.retained_bytes += extra
+        return cache
 
     @classmethod
     @torch.no_grad()
@@ -216,7 +252,11 @@ class FrozenRows:
                 del value
         if f.ndim != 2 or len(f) != len(self.keys):
             raise ValueError("one amplitude vector per unique ket required")
-        return torch.cat([block.contract(f, shift) for block in self.blocks], dim=1)
+        result = torch.cat([block.contract(f, shift) for block in self.blocks], dim=1)
+        if self.restore is not None:
+            inverse, scale = self.restore
+            result = result[:, inverse] * scale[None, :, None]
+        return result
 
 
 class Responses:

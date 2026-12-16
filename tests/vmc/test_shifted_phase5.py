@@ -766,3 +766,63 @@ def test_orthogonal_orbital_coordinates(st):
         fixed = device.semicanonical(u.cuda(), prototypes[0].cuda())
         # Real eigenvectors can have independent signs across backends.
         _close(fixed.cpu().abs(), rotation.semicanonical(u, prototypes[0]).abs())
+
+
+def test_singlet_inversion_replay(st):
+    from nqs_torch import HamiltonianDriver
+
+    spin = import_module("_st_singlet")
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(4, target=driver.Q(4, 0))
+    h1 = torch.randn(4, 4, dtype=R)
+    h = driver.get_qc_hamiltonian(
+        h1e=(h1 + h1.T).numpy(), g2e=torch.randn(55, dtype=R).numpy(), ecore=0.8
+    )
+    rows = torch.tensor(
+        [
+            [2, 1, 3, 0],
+            [1, 2, 3, 0],
+            [3, 3, 0, 0],
+            [2, 2, 1, 1],
+            [1, 1, 2, 2],
+            [2, 1, 3, 0],
+            [2, 3, 0, 1],
+        ]
+    )
+    weight = torch.tensor([0.2, 0.0, 0.3, 1.0, 0.9, 2.0, 0.4], dtype=R)
+
+    # Signed pair on two open shells, a closed shell, and a complex
+    # linear combination. H has nonzero action at sampled nodes.
+    def fn(z):
+        a = (z == rows[0].to(z.device)).all(1).double() - (z == rows[1].to(z.device)).all(
+            1
+        ).double()
+        b = (z == rows[2].to(z.device)).all(1).double()
+        return torch.stack((a + 1j * b, b - 2j * a), 1)
+
+    expected = st.response.OneHop.build(h, rows, weight).evaluate(fn, -0.17)
+    assert expected[1, 3].abs().sum() > 0 and not expected[0, 3].any()
+    prepare = st.response.FrozenRows.prepare_singlet
+    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        x, w = rows.to(device), weight.to(device)
+        reps, inv, sign = spin.singlet_orbits(x)
+        assert len(reps) == 4 and sign.tolist() == [-1, 1, 1, 1, 1, -1, 1]
+        _close(fn(x), fn(x[reps])[inv] * sign[:, None])
+        cached = prepare(h, x, w, tile=2, max_bytes=1 << 20)
+        assert cached is not None and len(cached.blocks) == 2
+        _close(cached.evaluate(fn, -0.17, chunk=3).cpu(), expected)
+        assert prepare(h, x, w, tile=2, max_bytes=cached.retained_bytes - 1) is None
+        used = torch.arange(len(x), device=device) == 0
+        selected = spin.singlet_pivots(x, w, used, 4)
+        assert inv[selected].unique().numel() == 4
+        assert inv[0] not in inv[selected[:2]]
+        assert spin.singlet_pivots(x, w, used, 6).unique().numel() == 6
+        assert used.sum() == 1
+        padded = torch.nn.functional.pad(x, (27, 7))
+        r, i, s = spin.singlet_orbits(padded)
+        assert torch.equal(padded[r[i]], padded[reps[inv]]) and torch.equal(s, sign)
+    with pytest.raises(ValueError, match="Ms=0"):
+        spin.singlet_orbits(torch.tensor([[1, 1]]))
+    with pytest.raises(ValueError, match="weight"):
+        prepare(h, rows, -weight, tile=1, max_bytes=1024)
