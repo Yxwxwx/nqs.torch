@@ -539,6 +539,9 @@ def test_probe_window_and_deletion_status(st):
     _, e = evidence.locate(request, both, [both, both], 6, probe=x)
     assert e["computed_roots"] == [1, 2, 3]
     assert e["readout_residual_floor"] == [0.0, 0.0]
+    for report in e["shifted_readout_limits"]:
+        assert report["margin"] < 0
+        assert report["qth"] == pytest.approx(-1 / (0.07 - e["omega"]))
     assert e["lower_supported"] and e["count_lower"] == 3
     assert e["ordinal_status"] == "empirical" and e["count_status"] == "unresolved"
     _, e = evidence.locate(evidence.Request(window=(-0.2, 0.05)), both, [both, both], 6, probe=x)
@@ -1124,3 +1127,30 @@ def test_independent_probes_reject_unsupported_rows(st):
     pair[0, 0] = torch.nan
     with pytest.raises(ArithmeticError, match="nonfinite hidden"):
         heads._independent_units(x[:, :2], pair, 2, 3, 1.0e-8)
+
+
+def test_fixed_shift_readout_capacity(st):
+    limits = st.block.readout_limits
+    for dev in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        for dtype in (R, C):
+            # H sends the three basis vectors to orthogonal exterior
+            # components of lengths 3,0,2. At shift 0 the ST eigenvalues
+            # are -1/10, -1 and -1/5 despite identical center energies.
+            x = torch.eye(5, 3, dtype=dtype, device=dev)
+            hx = x.clone()
+            hx[3, 0], hx[4, 2] = 3, 2
+            mix = torch.randn(3, 3, dtype=dtype, device=dev) + 5 * x[:3]
+            for a in (0.0, -150.0):
+                shifted = (hx + a * x) @ mix
+                for width in (4.0, 5.0, 6.0):
+                    floor, info = limits(x @ mix, shifted, 2, (a, a + width))
+                    assert floor == pytest.approx(2.0)
+                    assert info["trace_min"] == pytest.approx(-1.2)
+                    assert info["qth"] == pytest.approx(-0.2)
+                    assert info["margin"] == pytest.approx(1.0 - 0.2 * width, abs=1.0e-10)
+                    _, count = st.block.inertia(x @ mix, shifted, (a, a + width))
+                    assert count == (2 if width > 5 else 1)
+            assert limits(x, hx, 2, (1.0, 3.0))[1] is None
+            assert limits(x, hx, 2, None)[1] is None
+            with pytest.raises(ArithmeticError, match="rank"):
+                limits(x[:, [0, 0, 2]], hx, 2, (0.0, 3.0))

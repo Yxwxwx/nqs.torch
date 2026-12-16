@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from math import isfinite, sqrt
 
 import torch
-from _st_block import extract, herm, inertia, residual_floors, whiten
+from _st_block import extract, herm, inertia, readout_limits, whiten
 from _st_readout import deletions
 
 
@@ -282,18 +282,22 @@ def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None,
         reasons.append("unresolved_count")
     # The optimizer may use the entire bank, including columns outside
     # the search basis. A bound for the smaller span would be misleading.
-    floors = []
+    floors, limits = [], []
+    interval = (a, b) if a is not None and a < b else None
     for block in validation:
         try:
-            floors.append(float(residual_floors(*block)[q - 1]))
+            floor, limit = readout_limits(block[0], block[1], q, interval)
         except ArithmeticError:
-            floors.append(None)
+            floor, limit = None, None
+        floors.append(floor)
+        limits.append(limit)
     report = dict(
         requested_roots=list(request.roots),
         computed_roots=list(range(first, last + 1)),
         search_rank=len(e),
         optimized_rank=q,
         readout_residual_floor=floors,
+        shifted_readout_limits=limits,
         window=(a, b) if a is not None else None,
         omega=a,
         count_lower=least,

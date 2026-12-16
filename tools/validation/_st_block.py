@@ -64,6 +64,10 @@ def residual_floors(x, hx, *, group=None):
     large Grams. Never truncate a null center combination here. It can
     have nonzero action on the sampled rows and cancel part of D.
     """
+    return _floors(_joint_factor(x, hx, group), x.shape[1])
+
+
+def _joint_factor(x, hx, group):
     if (
         x.ndim != 2
         or x.shape != hx.shape
@@ -72,16 +76,59 @@ def residual_floors(x, hx, *, group=None):
         or x.dtype not in (torch.float64, torch.complex128)
     ):
         raise ValueError("expected paired FP64 or complex128 feature matrices")
-    n = x.shape[1]
     r = thin_factor(torch.cat((x, hx), dim=1), group)
     if not torch.isfinite(r).all():
         raise ArithmeticError("nonfinite readout channels")
+    return r
+
+
+def _floors(r, n):
     z, _ = whiten(r[:n, :n])
     tail = r[n:, n:]
     if not len(tail):
-        return x.real.new_zeros(n)
+        return r.real.new_zeros(n)
     values = torch.linalg.svdvals(tail @ z).flip(0)
     return torch.nn.functional.pad(values, (n - len(values), 0))
+
+
+def readout_limits(x, hx, q, window, *, group=None):
+    """Residual floor and fixed-shift capacity on the supplied weighted rows.
+
+    For Y = a X - HX, whiten Y Z = U. With T = Herm(U† X Z), the
+    interval form in these coordinates is I + (b-a) T. A rank-q
+    negative space exists iff its qth smallest eigenvalue is negative.
+    This is a statement about this frozen bank, not the number of roots.
+    Return None for a missing window or unresolved shifted rank. Never
+    drop a null direction to manufacture a finite pole estimate.
+    """
+    if x.ndim != 2 or x.shape != hx.shape:
+        raise ValueError("expected paired feature matrices")
+    n = x.shape[1]
+    if not 1 <= q <= n:
+        raise ValueError("invalid requested rank")
+    if window is None:
+        return float(residual_floors(x, hx, group=group)[q - 1]), None
+    a, b = window
+    if not a < b:
+        raise ValueError("expected open interval")
+    # A scalar shift leaves the exterior residual unchanged. Center before
+    # the shared TSQR to avoid subtracting large projected energies.
+    r = _joint_factor(x, a * x - hx, group)
+    floor = float(_floors(r, n)[q - 1])
+    center, shifted = r.split(n, dim=1)
+    try:
+        z, _ = whiten(shifted)
+    except ArithmeticError:
+        return floor, None
+    values = torch.linalg.eigvalsh(herm((shifted @ z).mH @ (center @ z)))
+    if not torch.isfinite(values).all():
+        return floor, None
+    qth = float(values[q - 1])
+    return floor, dict(
+        qth=qth,
+        trace_min=float(values[:q].sum()),
+        margin=1 + (b - a) * qth,
+    )
 
 
 @dataclass
