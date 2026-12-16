@@ -67,6 +67,7 @@ def learn_columns(
     damping=0.02,
     fit_rtol=1.0e-8,
     core=None,
+    ridge=0.0,
 ):
     """Grow an active space from fresh, replayable signed predictions.
 
@@ -78,6 +79,10 @@ def learn_columns(
     may require a coarser resolution than a full sum. If core is given,
     rows before core are deterministic and the remainder are IID draws.
     Restrict new readouts before fitting to prevent one draw from dominating.
+    A positive ridge uses a regularized wide feature fit in normalized
+    coordinates. The default retains the rank-truncated SVD.
+    With request=None only the lowest variational state supplies labels,
+    so an independent ground run can start from a single neural column.
     """
     if damping <= 0 or rounds < 0 or limit < 2:
         raise ValueError("invalid response budget")
@@ -93,15 +98,16 @@ def learn_columns(
         block = block @ spec.coeff
         x, hx = block
         e = spec.energy
-        first, last = request.interval(e)
-        if last < first or last + 1 >= len(e):
+        first, last = (0, 0) if request is None else request.interval(e)
+        stop = 1 if request is None else last + 2
+        if last < first or stop > len(e):
             raise ArithmeticError("missing response guard")
         r = hx - x * e
         record: dict = dict(iteration=k, energy=e, residual=r.norm(dim=0), rank=len(e))
         history.append(record)
         if k == rounds:
             break
-        focus = slice(max(0, first - 1), last + 2)
+        focus = slice(max(0, first - 1), stop)
         target = r[:, focus]
         if diagonal is not None:
             gap = e[focus] - diagonal[:, None]
@@ -124,6 +130,7 @@ def learn_columns(
                 damping=damping,
                 rtol=fit_rtol,
                 core=core,
+                ridge=ridge,
             )
         except ArithmeticError:
             record["stop"] = "no independent hidden feature"
@@ -136,7 +143,7 @@ def learn_columns(
             against = against - x.mH @ (x @ against + new[0])
         pred = x @ against + new[0]
         _, s, vh = torch.linalg.svd(pred, full_matrices=False)
-        rank = min(int((s > 1.0e-10 * s[0].clamp_min(1.0)).sum()), limit - (last + 2))
+        rank = min(int((s > 1.0e-10 * s[0].clamp_min(1.0)).sum()), limit - stop)
         if rank <= 0:
             record["stop"] = "no independent residual direction"
             break

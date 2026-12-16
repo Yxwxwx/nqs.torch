@@ -14,6 +14,21 @@ def occupations(x):
     return (x & 1) + (x >> 1)
 
 
+def response_decay(n_sites, n_electrons, tail_size):
+    """Bound a bare spin-radial unit's mass outside its center charge pattern.
+
+    Each charge pattern has at most D donor/acceptor pairs, so at most
+    D**r patterns occur at substitution distance r. The normalized spin
+    template has unit squared norm per allowed pattern. Summing the
+    geometric bound over r >= 1 gives at most 1/tail_size. This is a width
+    heuristic, not an error bound on a fitted or rescaled superposition.
+    """
+    if n_sites < 1 or not 0 <= n_electrons <= 2 * n_sites or tail_size < 1:
+        raise ValueError("invalid sector or tail size")
+    degree = min(n_sites, n_electrons) * min(n_sites, 2 * n_sites - n_electrons)
+    return 1 / math.sqrt(max(1, degree) * (tail_size + 1))
+
+
 def _slots(x):
     single = (x == 1) | (x == 2)
     beta = x == 2
@@ -170,7 +185,7 @@ class FrozenSpinReadout(nn.Module):
         return hidden.to(self.weight.dtype) @ self.weight
 
 
-def _supported_fit(q, tangent, beta, core):
+def _supported_fit(q_tail, tail, beta):
     """Constrain new directions before compressing them into residual heads.
 
     For orthonormal [q, tangent], row leverage is the maximum squared
@@ -180,10 +195,7 @@ def _supported_fit(q, tangent, beta, core):
     weights never change. Unsupported initial directions still need an
     independent check. This heuristic does not certify root identity.
     """
-    if not 0 <= core <= len(q):
-        raise ValueError("invalid deterministic core size")
-    tail = tangent[core:]
-    leverage = tail.abs().square().sum(1) + q[core:].abs().square().sum(1)
+    leverage = tail.abs().square().sum(1) + q_tail.abs().square().sum(1)
     critical = tail[leverage > 1 / 16]
     if not len(critical):
         return beta
@@ -194,7 +206,34 @@ def _supported_fit(q, tangent, beta, core):
     return beta - bad.mH @ (bad @ beta)
 
 
-def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8, core=None):
+def _ridge_readout(feature, rhs, norms, q, core, ridge):
+    """Whiten an augmented design [B; sqrt(ridge) I] without materializing it.
+
+    Normalize before regularization so units with different physical
+    scales can participate. In the whitened coordinates the tail
+    constraints are orthogonal projections, just as for an SVD fit.
+    """
+    scale = norms.clamp_min(norms.max() * math.sqrt(ridge))
+    b = feature / scale
+    gram = b.mH @ b
+    gram.diagonal().add_(ridge)
+    lower, info = torch.linalg.cholesky_ex(gram)
+    if int(info):
+        raise ArithmeticError("unresolved regularized features")
+    solve = torch.linalg.solve_triangular
+    beta = solve(lower, b.mH @ rhs, upper=False)
+    if core is not None and core < len(q):
+        tail = solve(lower, b[core:].mH, upper=False).mH
+        beta = _supported_fit(q[core:], tail, beta)
+    out = solve(lower.mH, beta, upper=True) / scale[:, None]
+    if not torch.isfinite(out).all():
+        raise ArithmeticError("nonfinite regularized readout")
+    return out
+
+
+def fit_readout(
+    x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8, core=None, ridge=0.0
+):
     """Signed residual supervision only on sampled rows. Return replayable coefficients.
 
     x, hx and radial carry the same square-root weights. The fitted response
@@ -202,8 +241,10 @@ def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.
     """
     from _st_block import whiten
 
-    if not 0 < rtol < 1 or damping <= 0:
+    if not 0 < rtol < 1 or damping <= 0 or not 0 <= ridge < 1:
         raise ValueError("invalid fit resolution or preconditioner damping")
+    if core is not None and not 0 <= core <= len(x):
+        raise ValueError("invalid deterministic core size")
     if not radial.shape[1]:
         raise ArithmeticError("no hidden features")
     rhs = hx @ coeff - (x @ coeff) * e
@@ -216,17 +257,23 @@ def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.
     proj = dual @ radial
     feature = radial - x @ proj
     rhs = rhs - x @ (dual @ rhs)
+    norms = torch.linalg.vector_norm(radial, dim=0)
+    if ridge:
+        if not torch.linalg.vector_norm(feature, dim=0).max() > norms.max() * rtol:
+            raise ArithmeticError("no independent readout")
+        out = _ridge_readout(feature, rhs, norms, q, core, ridge)
+        return -proj @ out, out, torch.linalg.vector_norm(feature @ out - rhs, dim=0)
     left, s, right = torch.linalg.svd(feature, full_matrices=False)
     # A bank entirely in the active span leaves only roundoff after projection.
     # Scale the cutoff against the original features as well. Otherwise the
     # largest singular value of the remainder can itself be numerical noise.
-    scale = torch.linalg.vector_norm(radial, dim=0).max()
+    scale = norms.max()
     rank = int((s > torch.maximum(s[:1], scale) * rtol).sum())
     if not rank:
         raise ArithmeticError("no independent readout")
     basis = left[:, :rank]
     beta = basis.mH @ rhs
     if core is not None:
-        beta = _supported_fit(q, basis, beta, core)
+        beta = _supported_fit(q[core:], basis[core:], beta)
     out = (right[:rank].mH / s[:rank]) @ beta
     return -proj @ out, out, torch.linalg.vector_norm(feature @ out - rhs, dim=0)

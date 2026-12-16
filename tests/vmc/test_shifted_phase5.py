@@ -223,6 +223,8 @@ def test_radial_spin_projection_on_open_shells(st):
         cost = charge.ChargeEnergy(h1, eri, 0.3, ms)
         op = st.response.OneHop.build(h, x, torch.ones(len(x), dtype=R))
         mask = (occ(x)[:, None] == occ(centers)[None, :]).all(2)
+        local = cls(centers, ms, rho=radial.response_decay(6, ne, 32))(x)
+        assert ((local * ~mask).square().sum(0) <= 1 / 32).all()
         f, minus_hf = op.evaluate(
             lambda y, fn=fn, centers=centers: (
                 fn(y) * (occ(y)[:, None] == occ(centers)[None, :]).all(2)
@@ -255,6 +257,27 @@ def test_radial_spin_projection_on_open_shells(st):
         w = batch.quadrature_weights()
         assert (w[: len(core)] == 1).all()
         _close(w.sum(), w.new_tensor(len(x)))
+        prior = strata.TableCoreGuide(
+            space, core, torch.arange(len(x)), torch.ones(len(x), dtype=R), uniform=0.02
+        )
+        ordered = x[prior.ranks]
+        heads = torch.randn(len(core), 2, dtype=C)
+        action = torch.randn_like(heads)
+        data = torch.stack((heads, action))
+        updated, details = charge.extend_quadrature(
+            h, prior, cost, ordered, data, pilot_size=32, extra_rows=32
+        )
+        assert details["covered_after"] > details["covered_before"]
+        assert torch.isin(prior.ranks, updated.ranks).all()
+        assert not torch.isin(updated.ids, updated.ranks).any()
+        assert len(updated.ids) + len(updated.ranks) == len(x)
+        _close(updated.mass.sum(), w.new_tensor(1))
+        phase = torch.exp(1j * torch.tensor([0.35, 1.2], dtype=R))
+        rotated, _ = charge.extend_quadrature(
+            h, prior, cost, ordered, data * phase, pilot_size=32, extra_rows=32
+        )
+        assert torch.equal(rotated.ranks, updated.ranks)
+        _close(updated.mass, rotated.mass)
         coef = torch.randn(len(centers), 3, dtype=C)
         fused = radial.FrozenSpinReadout(
             [
@@ -440,6 +463,27 @@ def test_probe_window_and_deletion_status(st):
     _close(measure(model), block)
     _close(model(eye[[2, 4, 2]]), block[0, [2, 4, 2]])
 
+    # A ground-only fit can start from one column without an upper guard.
+    # Two distinct eigenvalues make the first response exact.
+    def single(z):
+        return z @ (eye[:, :1] + 1j * eye[:, 1:2])
+
+    ground, result, steps = heads.learn_columns(
+        measure(single),
+        single,
+        None,
+        features=lambda priority: (lambda z: z, eye),
+        measure=measure,
+        diagonal=None,
+        rounds=1,
+        limit=2,
+        ridge=1 / 512,
+    )
+    assert steps[0]["rank"] == steps[0]["added"] == 1
+    _close(measure(ground), result)
+    _close(result[0, :, 0].abs(), x[:, 0])
+    _close(steps[-1]["energy"][:1], levels[:1])
+
     # The same unit leverage is safe on an exact row and unsupported on
     # one Monte Carlo draw. Complex changes of tangent basis preserve this.
     mix = torch.linalg.qr(torch.randn(2, 2, dtype=C)).Q
@@ -470,6 +514,38 @@ def test_probe_window_and_deletion_status(st):
     # Do not turn a numerically null complement into a large readout.
     with pytest.raises(ArithmeticError, match="no independent"):
         fit(start, levels[:, None] * start, start, eye[:4, :2], levels[:2])
+
+
+def test_regularized_residual_fit(st):
+    fit = import_module("_st_radial").fit_readout
+    ridge = 1 / 512
+    for dtype in (R, C):
+        # The independent solve retains the unpenalized incumbent in the design.
+        x = torch.randn(48, 4, dtype=dtype)
+        hx = torch.randn_like(x)
+        hidden = torch.randn(48, 13, dtype=dtype)
+        hidden[:, -1] = hidden[:, 0] + hidden[:, 1]
+        c = torch.randn(4, 2, dtype=dtype)
+        e = torch.tensor([-1.4, 0.3], dtype=R)
+        z = torch.randn(48, dtype=R)
+        gap = e - z[:, None]
+        y = (hx @ c - (x @ c) * e) * gap / (gap.square() + 0.02**2)
+        # The response is tangent to the orthogonal complement. Remove
+        # the component of the preconditioned label along the old heads.
+        q = torch.linalg.qr(x).Q
+        y = y - q @ (q.mH @ y)
+        design = torch.cat((x, hidden), dim=1)
+        penalty = torch.diag(hidden.norm(dim=0) * ridge**0.5).to(dtype)
+        augmented = torch.cat((design, torch.nn.functional.pad(penalty, (4, 0))))
+        direct = torch.linalg.lstsq(augmented, torch.nn.functional.pad(y, (0, 0, 0, 13))).solution
+        a, b, err = fit(x, hx, hidden, c, e, diagonal=z, core=len(x), ridge=ridge)
+        _close(torch.cat([a, b]), direct)
+        _close(err, (design @ direct - y).norm(dim=0))
+        # The only stochastic row may not supply an entire direction.
+        a, b, _ = fit(x, hx, hidden, c, e, diagonal=z, core=len(x) - 1, ridge=ridge)
+        _close((x @ a + hidden @ b)[-1], torch.zeros(2, dtype=dtype))
+        with pytest.raises(ArithmeticError, match="no independent"):
+            fit(x, hx, x, c, e, ridge=ridge)
 
 
 def test_full_row_contour_bound_and_missing_source(st):

@@ -178,3 +178,67 @@ def spin_group_priority(rows, mass, ms2):
     singles = ((prototypes == 1) | (prototypes == 2)).sum(1)
     sizes = mass.new_tensor([math.comb(i, max(0, (i - ms2) // 2)) for i in range(length + 1)])
     return prototypes, group / sizes[singles]
+
+
+@torch.no_grad()
+def extend_quadrature(h, guide, charge, rows, data, *, pilot_size, extra_rows, damping=0.02):
+    """Freeze a larger spin-complete core from a current neural pilot.
+
+    Input rows must be the previous deterministic stratum in its original
+    rank order. The two unweighted channels are Psi and H Psi, including
+    guards. Only the proposal uses a compact pilot. Solver measurements
+    on new rows must use the original wavefunction and complete bra rows.
+    No random tail from the old proposal can be reused with the new one.
+    """
+    from _st_response import residual_mass
+    from _st_strata import TableCoreGuide
+
+    if pilot_size < 1 or extra_rows < 1 or not 0 < damping < math.inf:
+        raise ValueError("invalid pilot budget or damping")
+    if data.ndim != 3 or data.shape[:2] != (2, len(rows)) or not data.shape[2]:
+        raise ValueError("expected amplitudes and actions on the deterministic rows")
+    rank = h.space.index.rank
+    old = guide.ranks.to(rows.device)
+    if not torch.equal(rank(rows), old):
+        raise ValueError("expected the original ordered core")
+    phi, action = data
+    norms = phi.norm(dim=0)
+    if not (norms > 0).all() or not torch.isfinite(data).all():
+        raise ArithmeticError("empty or nonfinite pilot")
+    priority = (phi / norms).abs().square().sum(1)
+    seed = spin_closed_core(rows, priority, min(len(rows), pilot_size), charge.ms2)
+    at = torch.searchsorted(old, rank(seed))
+    if (at >= len(old)).any() or not torch.equal(rows[at], seed):
+        raise ValueError("pilot requires spin-complete input")
+    states, mass = residual_mass(h, seed, phi[at])
+    ids = rank(states)
+    outside = ~torch.isin(ids, old)
+    if not mass[outside].sum() > 0:
+        raise ArithmeticError("no exterior residual")
+    energy = (phi.conj() * action).sum(0).real / phi.abs().square().sum(0)
+    gap = torch.cat(
+        [(charge(block)[:, None] - energy).abs().amin(1) for block in states.split(65536)]
+    )
+    # Balance residual norm and near-resonant response without dividing by a pole.
+    scaled = mass / (gap.square() + damping**2)
+    score = mass / mass.sum() + scaled / scaled.sum()
+    candidates, priority = spin_group_priority(states[outside], score[outside], charge.ms2)
+    extra = spin_closed_core(candidates, priority, extra_rows, charge.ms2)
+    enlarged = torch.cat((rows, extra))
+    remaining = ~torch.isin(ids, rank(enlarged))
+    tail = score[remaining]
+    device = guide.ranks.device
+    updated = TableCoreGuide(
+        h.space,
+        enlarged.to(device),
+        torch.cat((guide.ids, ids[remaining].to(device))),
+        torch.cat((guide.mass, (tail / tail.sum().clamp_min(1.0e-300)).to(device))),
+        uniform=guide.uniform,
+    )
+    return updated, dict(
+        pilot=seed,
+        added=extra,
+        energies=energy,
+        covered_before=mass[~outside].sum() / mass.sum(),
+        covered_after=mass[~remaining].sum() / mass.sum(),
+    )
