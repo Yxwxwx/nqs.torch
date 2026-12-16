@@ -1,0 +1,321 @@
+"""Independent oracles for the validation-only neural block solver."""
+
+from importlib import import_module
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from nqs_torch.estimator._shifted import shifted_rows
+from nqs_torch.gradient._amplitude import RealParameterLayout
+from nqs_torch.gradient._linear import LinearDerivatives
+from nqs_torch.sampler import ExactSum
+from nqs_torch.vqs import MultiState
+
+from .test_shifted_target import C, R, _close, _system
+
+
+@pytest.fixture
+def st(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[2] / "tools" / "validation"))
+    with torch.random.fork_rng(devices=[]):
+        torch.random.set_rng_state(torch.Generator().manual_seed(45117).get_state())
+        yield SimpleNamespace(**{k: import_module("_st_" + k) for k in ("response", "block")})
+
+
+def test_unchanged_scalar_rows_and_tangents(st):
+    h, model, state = _system()
+    with pytest.raises(ValueError, match="one state"):
+        shifted_rows(h, MultiState(h.space, model=[model, model], sampling=ExactSum()), 0.5, 0.0)
+    reference = shifted_rows(h, state, 0.5, 0.0)
+    x = reference.batch.configurations
+    w = reference.batch.normalized_weights(state.parallel) * (-reference.batch.log_measure).exp()
+    op = st.response.OneHop.build(h, x, w)
+    actual = op.evaluate(lambda x: st.response.amplitudes(model, x), 0.5)
+    _close(actual[:, :, 0], torch.stack([reference.f, reference.a]) * reference.scale.exp())
+    lin = LinearDerivatives(reference.operator, reference.layout, reference.scale, C)
+    v = torch.arange(reference.layout.n_parameters, dtype=R)
+    _close(
+        op.push(RealParameterLayout(model), v, 0.5)[:, :, 0], lin.push(v) * reference.scale.exp()
+    )
+
+
+def test_sparse_joint_node_weights_and_adjoint(st):
+    h, _, _ = _system(size=8)
+
+    class Shared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.x = nn.Parameter(torch.arange(24, dtype=R).view(8, 3) / 10)
+            with torch.no_grad():
+                self.x[0].zero_()
+            self.head = nn.Parameter(torch.arange(9, dtype=R).view(3, 3))
+
+        def amplitude(self, x):
+            b = torch.tanh(self.x[x[:, 0]])
+            return torch.complex(b @ self.head, b)
+
+    model = Shared()
+    x = torch.tensor([[4], [0], [1], [4], [3]])
+    w = torch.tensor([0.5, 1.0, 0.4, 0.3, 1.1], dtype=R)
+    op = st.response.OneHop.build(h, x, w)
+    f = model.amplitude(torch.arange(8)[:, None])
+    direct = torch.stack([f, 0.25 * f - h._mat @ f])[:, x[:, 0]] * w.sqrt()[None, :, None]
+    observed = op.evaluate(model.amplitude, 0.25, chunk=3)
+    _close(observed, direct)
+    layout = RealParameterLayout(model)
+    v = torch.randn(layout.n_parameters, dtype=R)
+    g = torch.randn_like(observed)
+    grad = torch.autograd.grad((g.conj() * direct).sum().real, layout.parameters)
+    actual = op.pullback(layout, g, 0.25, chunk=3)
+    _close(actual, layout.flatten(grad))
+    _close(actual @ v, (g.conj() * op.push(layout, v, 0.25, chunk=3)).sum().real)
+    assert actual[:3].norm() > 0
+    block = import_module("_st_tangent").Tangent(
+        op, model, mode="fold", shift=0.25, metric="shifted", metric_shift=-0.1, chunk=3
+    )
+    _close(block.pull(block.push(v)) @ v, block.push(v).abs().square().sum())
+    answer = block.solve(0.1)
+    delta = answer.direction
+    assert (
+        block.pull(block.push(delta)) + 0.1 * delta + block.force
+    ).norm() <= 1.0e-8 * block.force.norm()
+    with torch.no_grad():
+        model.head.add_(1)
+    with pytest.raises(RuntimeError, match="model changed"):
+        block.push(v)
+
+
+def test_trace_cotangents_and_gauge(st):
+    g = torch.Generator().manual_seed(365)
+
+    def rnd(*shape):
+        return torch.randn(shape, dtype=C, generator=g)
+
+    x, y = rnd(2, 17, 3).requires_grad_().unbind()
+    t = rnd(3, 3) + 3 * torch.eye(3)
+    for mode in ("st", "fold", "physical"):
+        o = st.block.objective(x, y, mode)
+        _close(o.value, st.block.objective(x @ t, y @ t, mode).value)
+        d, tgt = {
+            "st": (y.mH @ y, x.mH @ y),
+            "fold": (x.mH @ x, y.mH @ y),
+            "physical": (x.mH @ x, x.mH @ y),
+        }[mode]
+        loss = torch.linalg.solve(d, tgt).trace().real
+        _close(loss, o.value)
+        _close(torch.stack(torch.autograd.grad(loss, (x, y))), o.cotangent)
+        _close(st.block.objective(x[:, :1], y[:, :1], mode).value, (tgt[0, 0] / d[0, 0]).real)
+        dx, dy = rnd(2, 17, 3).unbind()
+
+        def value(t):
+            return st.block.objective(x + dx * t, y + dy * t, mode).value
+
+        eps = 1.0e-5
+        fd = (value(eps) - value(-eps)) / (2 * eps)
+        _close(fd, (torch.stack((dx, dy)) * o.cotangent.conj()).sum().real)
+    with pytest.raises(ArithmeticError):
+        st.block.objective(x, y * 0)
+    with pytest.raises(ArithmeticError):
+        st.block.objective(x[:, [1, 1]], y[:, :2])
+
+
+def test_horizontal_force_and_matrix_free_metric(st):
+    x = torch.randn(16, 3, dtype=C)
+    a = st.block.herm(torch.randn(16, 16, dtype=C))
+    y = a @ x
+    u = st.block.objective(x, y)
+    v = st.block.objective(x, y, horizontal=True)
+    _close(u.cotangent[0] + a @ u.cotangent[1], a @ v.cotangent[1])
+    metric = st.block.Metric(y)
+    j = torch.randn(8, 16, 3, dtype=C)
+    b = torch.randn(8, dtype=R)
+    direction = (j * b[:, None, None]).sum(0)
+    design = torch.stack([metric.push(d).flatten() for d in j], dim=1)
+    mv = (j.conj() * metric.matvec(direction)).sum((1, 2)).real
+    _close(mv, (design.mH @ design).real @ b)
+    target = 2 * metric.remove_vertical(x) @ metric.z
+    _close((design.mH @ target.flatten()).real, (j.conj() * v.cotangent[1]).sum((1, 2)).real)
+    p = torch.linalg.qr(x).Q
+    e = torch.tensor([0.1, 0.1, 0.3], dtype=R)
+    mix = torch.randn(3, 3, dtype=C)
+    mix = mix @ torch.diag(torch.tensor([1.0, 0.2, 0.01], dtype=C))
+    w = st.block.objective(p[:6] @ mix, (p[:6] * e) @ mix, horizontal=True)
+    assert w.cotangent.norm() < 1.0e-9
+
+
+def test_extraction_invariance_and_missing_direction(st):
+    levels = torch.tensor([-1.0, 0.1, 0.1, 0.2, 0.4], dtype=R)
+    x = torch.eye(5, dtype=C)
+    h = x * levels
+    mix = torch.randn(5, 5, dtype=C) + 5 * x
+    for method in ("ritz", "ls"):
+        result = st.block.extract(x @ mix, h @ mix, origin=-4.0, required=5, method=method)
+        _close(result.energy.real, levels)
+        assert result.usable
+    _, lower = st.block.inertia(x[:, :3], h[:, :3], (0.0, 0.3))
+    assert lower == 2
+    assert st.block.inertia(x, h, (0.0, 0.3))[1] == 3
+    assert st.block.inertia(x, h + x, (1.0, 1.3))[1] == 3
+    bad = x[:, :2] @ torch.tensor([[0, 1], [-1, 0]], dtype=C)
+    result = st.block.extract(x[:, :2], bad, method="ls")
+    assert not result.usable and result.energy.imag.abs().min() > 0.9
+    with pytest.raises(ArithmeticError):
+        st.block.extract(x[:, [1, 1]], h[:, [1, 1]], required=2)
+
+
+def test_radial_spin_projection_on_open_shells(st):
+    from nqs_torch import HamiltonianDriver
+    from nqs_torch.estimator import SpinSquaredOperator
+
+    cls = import_module("_st_radial").SpinRadial
+    for ne, ms in [(4, 0), (6, 2), (8, 0)]:
+        driver = HamiltonianDriver()
+        driver.set_symmetry_groups("U1Fermi", "U1")
+        driver.initialize_system(6, target=driver.Q(ne, ms))
+        h = driver.get_qc_hamiltonian(
+            h1e=torch.eye(6, dtype=R).numpy(), g2e=torch.zeros(231, dtype=R).numpy()
+        )
+        space = h.space
+        x = space.index.unrank(torch.arange(space.index.dimension))
+        op = st.response.OneHop.build(SpinSquaredOperator(space), x, torch.ones(len(x), dtype=R))
+        fn = cls(x[::9], ms)
+        b, s = op.evaluate(fn, ms * (ms + 2) / 4)
+        assert b.norm() > 0 and s.norm() < 1.0e-11
+
+    # On the unique highest-weight spin string for a given charge
+    # distribution the trace average must reduce to the physical diagonal.
+    h1 = torch.randn(6, 6, dtype=R)
+    h1 = h1 + h1.mT
+    eri = torch.randn(231, dtype=R)
+    h = driver.get_qc_hamiltonian(h1e=h1.numpy(), g2e=eri.numpy(), ecore=0.3)
+    closed = x[((x == 1) | (x == 2)).sum(1) == 0]
+    cost = import_module("_st_charge").ChargeEnergy(h1, eri, 0.3, 0)
+    _close(cost(closed), h.connections(closed).diagonal)
+
+
+def test_readout_sr_and_confirmations(st):
+    sr = import_module("_st_readout")
+    gen = torch.Generator().manual_seed(3246)
+    data = torch.randn(2, 37, 6, generator=gen, dtype=C)
+    c = torch.randn(6, 2, generator=gen, dtype=C)
+    x, h = data
+    y = 0.15 * x - h
+    dc = torch.randn(c.shape, generator=gen, dtype=C)
+    for mode, metric in [("st", "shifted"), ("st", "physical"), ("fold", "center")]:
+        d = sr.direction(data, c, mode=mode, metric=metric, shift=0.15, ridge=0.001, radius=1.0e6)
+        gx, gy = st.block.objective(x @ c, y @ c, mode).cotangent
+        b = x if metric == "physical" else y
+        op = st.block.Metric(b @ c, project=metric != "center")
+        mismatch = b.mH @ op.matvec(b @ d.delta) + 0.001 * d.delta + x.mH @ gx + y.mH @ gy
+        _close(mismatch, torch.zeros_like(mismatch))
+        assert sr.paired(data, 5, c, c, mode, 0.15)["status"] == "uncertain"
+        assert sr.paired(data, 5, c, dc * 0, mode, 0.15)["status"] == "rank_loss"
+    grams = torch.stack([p[0].mH @ p[0] for p in sr.deletions(data, 5)])
+    _close(grams.mean(0), x.mH @ x)
+
+
+def test_probe_window_and_deletion_status(st):
+    evidence = import_module("_st_evidence")
+    levels = torch.tensor([-1.0, 0.0, 0.0, 0.07, 0.6, 1.0], dtype=R)
+    x = torch.eye(6, dtype=R)
+    both = torch.stack([x, x * levels])
+    request = evidence.Request((1, 3))
+    _, e = evidence.locate(request, both, [both, both], 6, probe=x)
+    assert e["computed_roots"] == [1, 2, 3]
+    assert e["lower_supported"] and e["count_lower"] == 3
+    assert e["ordinal_status"] == "empirical" and e["count_status"] == "unresolved"
+    _, e = evidence.locate(evidence.Request(window=(-0.2, 0.05)), both, [both, both], 6, probe=x)
+    assert e["n_inside"] == [[2], [2]]
+    assert e["ordinal_status"] == "unresolved"
+    _, e = evidence.locate(evidence.Request((1, 3), (-0.2, 0.05)), both, [both, both], 6, probe=x)
+    assert "request_conflict" in e["reasons"]
+    _, e = evidence.locate(request, both, [both, both], 6, probe=x[:, [0, 1, 2, 4, 3, 5]])
+    assert e["role"] == "native_probe"
+    with pytest.raises(ValueError):
+        evidence.Request((), (1.0, 1.0))
+
+    api = import_module("_st_subspace")
+    saved = []
+    state = api.NeuralSpace(
+        lambda *_: api.Measurements(both, len(x)),
+        rank=5,
+        pretrain=0,
+        refine=0,
+        expansions=0,
+        save=lambda label, _: saved.append(label),
+    )
+    for labels in (dict(roots=[1, 2]), dict(window=(-0.2, 0.05))):
+        result = api.STNQS(both[1], variational_state=state, **labels).run()
+        assert result["role"] == "native_auto" and result["count_lower"] == 2
+        _close(result["physical_ritz"], levels[1:3])
+        assert saved[-2:] == ["sealed", "endpoint"]
+    failed = api.STNQS(both[1], variational_state=state, roots=[4]).run()
+    assert failed["coeff"] is None and failed["termination"] == "abstained"
+    assert saved[-1] == "sealed"
+
+    def missing_rotation(h, stream, i, scale):
+        return api.Measurements(both * (stream != "rotation"), len(x))
+
+    state.measure = missing_rotation
+    failed = api.STNQS(both[1], variational_state=state, roots=[1, 2]).run()
+    assert failed["coeff"] is None and failed["reasons"][0].startswith("rotation")
+    assert saved[-1] == "sealed"
+
+    # Learn a residual on one quadrature, then replay it at arbitrary kets.
+    heads = import_module("_st_heads")
+    start = torch.randn(6, 4, dtype=C)
+    eye = x.to(C)
+
+    def measure(fn):
+        psi = fn(eye)
+        return torch.stack((psi, levels[:, None] * psi))
+
+    def initial(z):
+        return z @ start
+
+    model, block, history = heads.learn_columns(
+        measure(initial),
+        initial,
+        evidence.Request((1, 2)),
+        features=lambda priority: (lambda z: z, eye),
+        measure=measure,
+        diagonal=None,
+        rounds=1,
+        limit=6,
+    )
+    assert history[0]["added"] == 2
+    _close(measure(model), block)
+    _close(model(eye[[2, 4, 2]]), block[0, [2, 4, 2]])
+
+    # Do not turn a numerically null complement into a large readout.
+    fit = import_module("_st_radial").fit_readout
+    with pytest.raises(ArithmeticError, match="no independent"):
+        fit(start, levels[:, None] * start, start, eye[:4, :2], levels[:2])
+
+
+def test_full_row_contour_bound_and_missing_source(st):
+    circle = import_module("_st_contour").circle
+    gen = torch.Generator().manual_seed(32433)
+    a = torch.randn((12, 12), dtype=C, generator=gen)
+    h = st.block.herm(a)
+    e, v = torch.linalg.eigh(h)
+    rhs = torch.randn((12, 3), dtype=C, generator=gen)
+    for nodes in (4, 8, 16, 32):
+        exact = v @ ((v.mH @ rhs) / (1 + ((e - 0.25) / 1.5) ** nodes)[:, None])
+        for method in ("galerkin", "rows"):
+            for x in (v, v[:, 1:9]):
+                result = circle(torch.stack((x, h @ x)), rhs, (-1.25, 1.75), nodes, method=method)
+                assert (
+                    torch.linalg.matrix_norm(x @ result.coeff - exact, ord=2)
+                    <= result.bound + 1.0e-10
+                )
+                if x is v:
+                    _close(x @ result.coeff, exact)
+                    assert result.bound < 1.0e-10
+                else:
+                    assert result.bound > 0.01
+            y = circle(torch.stack((v, h @ v)), v[:, 2:3], (-1.25, 1.75), nodes, method=method)
+            assert torch.linalg.matrix_rank(y.coeff) == 1

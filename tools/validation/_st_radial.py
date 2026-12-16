@@ -1,0 +1,125 @@
+"""Spin-pure radial readouts for fitting missing neural response directions."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import nn
+
+
+def occupations(x):
+    """Spatial occupancies in the interleaved 0, alpha, beta, pair representation."""
+    return (x & 1) + (x >> 1)
+
+
+def _slots(x):
+    single = (x == 1) | (x == 2)
+    beta = x == 2
+    index = single.long().cumsum(1) - single.long()
+    # The order of the singly occupied orbitals fixes a common spin coordinate.
+    return torch.zeros_like(x).scatter_add_(1, index.clamp_max(x.shape[1] - 1), beta.long())
+
+
+class SpinRadial(nn.Module):
+    """RBF hidden features on charge patterns with a highest-weight spin projector.
+
+    For n beta and n+M alpha singles, the S=Ms projector between spin strings
+    differing by d exchanges has element
+    (M+1)/(n+M+1) * (-1)**d / binom(n+M,d). It follows from the S+ null
+    condition and the diagonal of the projector. Every prototype supplies
+    a reference string for each possible number of singles. We normalize each
+    spin column by dividing by the square root of its diagonal, so features
+    extend beyond the center's occupation class. Only readouts need fitting.
+    """
+
+    powers: torch.Tensor
+    template: torch.Tensor
+    projector: torch.Tensor
+    pop: torch.Tensor
+    levels: torch.Tensor
+    electrons: torch.Tensor
+    radial: torch.Tensor
+
+    def __init__(self, centers, ms2, *, rho=0.02):
+        super().__init__()
+        if not 0 < rho < 1 or centers.ndim != 2 or not len(centers) or ms2 < 0:
+            raise ValueError("invalid spin radial centers")
+        x = centers.cpu()
+        if x.dtype != torch.long or not (((x == 1).sum(1) - (x == 2).sum(1)) == ms2).all():
+            raise ValueError("requires highest weight electron configurations")
+        length = x.shape[1]
+        nb = (length - ms2) // 2
+        if length > 62:
+            raise ValueError("spin masks exceed the int64 range")
+        # Priority is deterministic and reproduces the spin string at the center.
+        priority = _slots(x).argsort(dim=1, descending=True, stable=True)
+        template = torch.zeros((nb + 1, len(x)), dtype=torch.long)
+        proj = torch.zeros((nb + 1, nb + 1), dtype=torch.float64)
+        for n in range(nb + 1):
+            valid = priority < n * 2 + ms2
+            chosen = valid & (valid.long().cumsum(1) <= n)
+            template[n] = ((1 << priority) * chosen).sum(1)
+            for d in range(n + 1):
+                proj[n, d] = (
+                    (-1) ** d * math.sqrt((ms2 + 1) / (n + ms2 + 1)) / math.comb(n + ms2, d)
+                )
+        occ = occupations(x)
+        # L1 distance / 2 counts spatial substitutions for fixed charge.
+        code = (occ[:, :, None] > torch.arange(2)).flatten(1).double()
+        pop = torch.tensor([n.bit_count() for n in range(256)])
+        self.length = length
+        self.log_rho = math.log(rho)
+        self.register_buffer("radial", code.mT.contiguous())
+        self.register_buffer("electrons", code.sum(1))
+        self.register_buffer("template", template)
+        self.register_buffer("projector", proj)
+        self.register_buffer("pop", pop)
+        self.register_buffer("levels", torch.arange(2))
+        self.register_buffer("powers", 1 << torch.arange(length))
+        self.to(centers.device)
+
+    def forward(self, x):
+        codes = (occupations(x)[:, :, None] > self.levels).flatten(1).double()
+        radial = ((self.electrons - codes @ self.radial) * self.log_rho).exp()
+        slots = _slots(x)
+        n = slots.sum(1)
+        mask = (slots * self.powers).sum(1)
+        different = mask[:, None] & ~self.template[n]
+        d = self.pop[different & 255]
+        for b in range(8, self.length, 8):
+            d = d + self.pop[(different >> b) & 255]
+        return radial * self.projector[n[:, None], d]
+
+
+def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8):
+    """Signed residual supervision only on sampled rows. Return replayable coefficients.
+
+    x, hx and radial carry the same square-root weights. The fitted response
+    is x @ against + radial @ readout. No application of H to the labels.
+    """
+    from _st_block import whiten
+
+    if not 0 < rtol < 1 or damping <= 0:
+        raise ValueError("invalid fit resolution or preconditioner damping")
+    if not radial.shape[1]:
+        raise ArithmeticError("no hidden features")
+    rhs = hx @ coeff - (x @ coeff) * e
+    if diagonal is not None:
+        d = e - diagonal[:, None]
+        rhs = rhs * d / (d.square() + damping**2)
+    z, _ = whiten(x, truncate=True)
+    dual = z @ (x @ z).mH
+    proj = dual @ radial
+    feature = radial - x @ proj
+    rhs = rhs - x @ (dual @ rhs)
+    left, s, right = torch.linalg.svd(feature, full_matrices=False)
+    # A bank entirely in the active span leaves only roundoff after projection.
+    # Scale the cutoff against the original features as well. Otherwise the
+    # largest singular value of the remainder can itself be numerical noise.
+    scale = torch.linalg.vector_norm(radial, dim=0).max()
+    rank = int((s > torch.maximum(s[:1], scale) * rtol).sum())
+    if not rank:
+        raise ArithmeticError("no independent readout")
+    out = (right[:rank].mH / s[:rank]) @ (left[:, :rank].mH @ rhs)
+    return -proj @ out, out, torch.linalg.vector_norm(feature @ out - rhs, dim=0)
