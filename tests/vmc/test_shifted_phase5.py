@@ -1407,3 +1407,77 @@ def test_spin_control_variate_cross_terms(st):
                 _close(expected, pair.mH @ pair)
         with pytest.raises(ValueError, match="disjoint"):
             measure(full[[0, 1, 0]], torch.ones(3, dtype=R), 2)
+
+
+def test_physical_and_inverse_residual_blocks(st):
+    probe = import_module("_st_residual").diagnose
+    for dtype in (R, C):
+        h = st.block.herm(torch.randn(19, 19, dtype=dtype))
+        bank = torch.randn(19, 6, dtype=dtype)
+        bank[0] = 0
+        bank[:, 5] = bank[:, 1]
+        c = torch.randn(6, 3, dtype=dtype)
+        hx = h @ bank
+        shift = 0.37
+        d = probe(bank, hx, c, shift)
+        assert d["search_rank"] == 5
+        # Recover Ritz vectors using the reported coefficient rotation, but
+        # check every action independently in the original dense coordinates.
+        q = bank @ d["rotation"]
+        eye = torch.eye(19, dtype=dtype)
+        _close(q.mH @ q, torch.eye(3, dtype=dtype))
+        _close(q.mH @ h @ q, torch.diag(d["energy"]).to(dtype))
+        r = h @ q - q * d["energy"]
+        assert r[0].norm() > 0
+        _close(d["physical"]["gram"], r.mH @ r)
+        _close(d["moment_defect"], torch.zeros(3, 3, dtype=dtype))
+        w = r / r.norm(dim=0)
+        _close(d["normalized"]["matrix"], w.mH @ w)
+        ext = (eye - bank @ torch.linalg.pinv(bank)) @ h @ q
+        _close(d["external"]["gram"], ext.mH @ ext)
+        a = shift * eye - h
+        y = a @ q
+        lam, u = torch.linalg.eigh(y.mH @ y)
+        z = y @ ((u / lam.sqrt()) @ u.mH)
+        inv = torch.linalg.solve(a, z)
+        inv_r = (eye - z @ z.mH) @ inv
+        _close(d["inverse"]["gram"], inv_r.mH @ inv_r)
+        _close(d["harmonic"], shift - 1 / torch.linalg.eigvalsh(z.mH @ inv))
+        mix = torch.randn(3, 3, dtype=dtype)
+        shifted = probe(bank, hx + 10000 * bank, c @ mix, shift + 10000)
+        for key in ("physical", "external", "inverse"):
+            _close(d[key]["singular"], shifted[key]["singular"])
+        # A repeated observation must count twice, but not twice the mass.
+        ids = torch.cat((torch.arange(19), torch.tensor([1, 7])))
+        weights = torch.linspace(0.2, 1.8, 19, dtype=R)
+        scale = (weights[ids] / torch.bincount(ids)[ids]).sqrt()[:, None]
+        xp, hp = bank[ids] * scale, hx[ids] * scale
+        mc = probe(xp, hp, c, shift, noise=torch.full((3,), math.inf))
+        assert mc["normalized"]["excluded"] == ["noise"] * 3
+        b = mc["rotation"]
+        rv = hp @ b - (xp @ b) * mc["energy"]
+        _close(rv.mH @ rv, mc["physical"]["gram"])
+        off = (torch.eye(len(ids), dtype=dtype) - xp @ torch.linalg.pinv(xp)) @ hp @ b
+        _close(off.mH @ off, mc["external"]["gram"])
+        assert mc["skew"] > 0 and mc["moment_defect"].norm() > 0
+        with pytest.raises(ArithmeticError, match="rank"):
+            probe(bank, hx, c[:, [0, 0]], shift)
+
+
+def test_residual_cluster_rotation_and_pole(st):
+    probe = import_module("_st_residual").diagnose
+    x = torch.eye(6, dtype=C)[:, :3]
+    hx = x.clone()
+    hx[3:, 1:] = torch.tensor([[1j, 0], [1, 1], [0, -1j]], dtype=C)
+    u = torch.eye(3, dtype=C)
+    a = probe(x, hx, u, 1.0)
+    assert a["status"] == "unresolved_shift" and a["inverse"] is None
+    assert a["physical"]["numerical_rank"] == 2
+    assert a["normalized"]["excluded"] == ["numerical_zero", "", ""]
+    mix = torch.linalg.qr(torch.randn(3, 3, dtype=C)).Q
+    b = probe(x, hx, mix, 1.0)
+    _close(a["physical"]["singular"], b["physical"]["singular"])
+    d = probe(x, x, u, 0.0)
+    assert d["physical"]["first"] is None
+    assert d["normalized"]["indices"] == []
+    assert d["physical"]["compression"] == [0, 0, 0]
