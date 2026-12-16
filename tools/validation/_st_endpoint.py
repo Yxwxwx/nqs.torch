@@ -143,3 +143,34 @@ def evaluate(data, core, *, reference=None, clusters=None, cutoff=1e-10):
             stable &= all(d.get(key) == value for d in replicas)
         estimates[key] = row
     return dict(stable=stable, ranks=ranks, family=family, estimates=estimates)
+
+
+def restricted_overlap_bound(columns, reference):
+    """Ceiling on weakest squared overlap from any subset of *unique* rows.
+
+    Supply unweighted rows of a candidate bank and the same rows of globally
+    orthonormal reference states. Every vector in the bank has its restriction
+    in the span of columns. Allowing arbitrary completions on omitted rows
+    enlarges that space, hence gives an upper bound for every readout.
+    No empirical normalization, importance weights or tail model enter.
+    """
+    b, r = np.asarray(columns), np.asarray(reference)
+    if (
+        b.ndim != 2
+        or r.ndim != 2
+        or not len(b)
+        or len(b) != len(r)
+        or not b.shape[1]
+        or not r.shape[1]
+    ):
+        raise ValueError("expected two nonempty banks on identical rows")
+    if not np.isfinite(b).all() or not np.isfinite(r).all():
+        raise ValueError("nonfinite restricted amplitudes")
+    if np.linalg.norm(r, ord=2) > 1 + 1e-9:
+        raise ValueError("incompatible restriction of orthonormal references")
+    # Keep all QR columns including any extra null-space completions. A
+    # numerical rank cutoff would discard possible readouts and could turn
+    # an upper bound into an unjustified rejection.
+    q = np.linalg.qr(b, mode="reduced")[0]
+    defect = r - q @ (q.conj().T @ r)
+    return float(1 - np.linalg.norm(defect, ord=2) ** 2)

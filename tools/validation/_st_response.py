@@ -161,3 +161,29 @@ class Responses:
             raise RuntimeError("fit projections on independent rows first")
         psi, j = self.raw(x)
         return torch.cat([psi, (j - psi @ self.before) * self._weight(x) - psi @ self.after], dim=1)
+
+
+@torch.no_grad()
+def residual_mass(h, rows, amplitudes):
+    """Score a one-hop proposal from a compact neural pilot, not a new state.
+
+    The pilot is zero outside its input rows. On the union of neighbors,
+    accumulate the complex signed action before measuring the squared row
+    norms of (I - QQ*) H Q. Whitening makes the score invariant to readout
+    rotations. No truncation is applied to the actual variational state.
+    """
+    from _st_block import whiten
+
+    if amplitudes.ndim != 2 or len(rows) != len(amplitudes):
+        raise ValueError("expected one pilot amplitude vector per row")
+    op = OneHop.build(h, rows, amplitudes.real.new_ones(len(rows)))
+    if len(op.centers) != len(rows):
+        raise ValueError("repeated pilot configurations")
+    q = amplitudes @ whiten(amplitudes, truncate=True)[0]
+    q = q.to(torch.promote_types(q.dtype, op.values.dtype))
+    # Input records are bra rows. The adjoint scatters into the union of
+    # physical kets, including paths with opposite signs to the same ket.
+    action = op.pull(torch.stack((torch.zeros_like(q), -q)))
+    at = op.centers[op.order]
+    action[at] -= q @ (q.mH @ action[at])
+    return op.states, action.abs().square().sum(1)

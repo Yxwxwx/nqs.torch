@@ -65,6 +65,21 @@ def test_sparse_joint_node_weights_and_adjoint(st):
     direct = torch.stack([f, 0.25 * f - h._mat @ f])[:, x[:, 0]] * w.sqrt()[None, :, None]
     observed = op.evaluate(model.amplitude, 0.25, chunk=3)
     _close(observed, direct)
+    # A sparse pilot has no support on the other four rows. Check coherent
+    # complex propagation, including interference at those exterior nodes.
+    rows = x[1:]
+    pilot = torch.randn(4, 2, dtype=C)
+    dense = pilot.new_zeros(8, 2)
+    dense[rows[:, 0]] = pilot
+    q = torch.linalg.qr(dense).Q
+    action = h._mat @ q
+    mass = (action - q @ (q.mH @ action)).abs().square().sum(1)
+    for mix in (torch.eye(2, dtype=C), torch.tensor([[1j, 2], [0, -0.2]], dtype=C)):
+        states, score = st.response.residual_mass(h, rows, pilot @ mix)
+        _close(score, mass[states[:, 0]])
+        _close(score.sum(), mass.sum())
+    with pytest.raises(ValueError, match="repeated"):
+        st.response.residual_mass(h, x, f[x[:, 0]])
     layout = RealParameterLayout(model)
     v = torch.randn(layout.n_parameters, dtype=R)
     g = torch.randn_like(observed)
@@ -204,6 +219,16 @@ def test_radial_spin_projection_on_open_shells(st):
         _close(f.norm(dim=0), torch.ones(len(centers), dtype=R))
         energy = cost.projected(centers)
         _close(-(f * minus_hf).sum(0), energy)
+        # Count the cost of all spin partners even if few are in the sample.
+        # Padding exercises keys longer than one machine word.
+        padded = torch.nn.functional.pad(centers, (30, 10))
+        mass = energy.square()
+        representatives, score = charge.spin_group_priority(padded, mass, ms)
+        patterns = occ(representatives[:, 30:36])
+        matches = (patterns[:, None] == occ(centers)[None, :]).all(2)
+        sizes = (patterns[:, None] == occ(x)[None, :]).all(2).sum(1)
+        assert (matches.sum(0) == 1).all()
+        _close(score * sizes, matches.to(R) @ mass)
         assert cost.projected(cost.descend(centers, projected=True))[0] <= energy.min() + 1e-12
         required = centers[:2]
         core = charge.spin_closed_core(centers, -energy, 32, ms, required=required)
@@ -217,7 +242,15 @@ def test_radial_spin_projection_on_open_shells(st):
         assert (w[: len(core)] == 1).all()
         _close(w.sum(), w.new_tensor(len(x)))
         coef = torch.randn(len(centers), 3, dtype=C)
-        fused = radial.FrozenSpinReadout([(centers[:3], coef[:3]), (centers[3:], coef[3:])], ms)
+        fused = radial.FrozenSpinReadout(
+            [
+                (centers[:3], coef[:3] * 0.25),
+                (centers[:3], coef[:3] * 0.75),
+                (centers[3:], coef[3:]),
+            ],
+            ms,
+        )
+        assert len(fused.weight) == len(centers)
         scale = 1 / (1 + cost(x).abs())
         _close(fused(x, scale), (b * scale[:, None]).to(C) @ coef)
         if torch.cuda.is_available():
@@ -346,13 +379,40 @@ def test_probe_window_and_deletion_status(st):
         diagonal=None,
         rounds=1,
         limit=6,
+        core=len(eye),
     )
     assert history[0]["added"] == 2
     _close(measure(model), block)
     _close(model(eye[[2, 4, 2]]), block[0, [2, 4, 2]])
 
-    # Do not turn a numerically null complement into a large readout.
+    # The same unit leverage is safe on an exact row and unsupported on
+    # one Monte Carlo draw. Complex changes of tangent basis preserve this.
+    mix = torch.linalg.qr(torch.randn(2, 2, dtype=C)).Q
+    directions = eye[:, [1, 5]] @ mix
     fit = import_module("_st_radial").fit_readout
+    incoming = eye[:, :1]
+    action = eye[:, 1:2] + 2j * eye[:, 5:6]
+
+    def extend(core):
+        against, coeff, _ = fit(incoming, action, directions, eye[:1, :1], levels[:1], core=core)
+        return incoming @ against + directions @ coeff
+
+    _close(extend(5), eye[:, 1:2])
+    _close(extend(6), action)
+    with pytest.raises(ArithmeticError, match="supported"):
+        extend(1)
+    with pytest.raises(ValueError, match="core"):
+        extend(7)
+
+    pivots = heads.residual_pivots
+    score = torch.arange(8, dtype=R)
+    used = score >= 3
+    assert pivots(score, used, 4).tolist() == [2, 1, 7, 6]
+    assert pivots(score, score > 0, 4).tolist() == [0, 7, 6, 5]
+    assert pivots(score, torch.ones_like(used), 4).tolist() == [7, 6, 5, 4]
+    assert torch.equal(used, score >= 3)
+
+    # Do not turn a numerically null complement into a large readout.
     with pytest.raises(ArithmeticError, match="no independent"):
         fit(start, levels[:, None] * start, start, eye[:4, :2], levels[:2])
 
@@ -380,3 +440,19 @@ def test_full_row_contour_bound_and_missing_source(st):
                     assert result.bound > 0.01
             y = circle(torch.stack((v, h @ v)), v[:, 2:3], (-1.25, 1.75), nodes, method=method)
             assert torch.linalg.matrix_rank(y.coeff) == 1
+
+    cap = import_module("_st_endpoint").restricted_overlap_bound
+    bank = torch.linalg.qr(rhs).Q
+    reference = v[:, :2]
+    exact = torch.linalg.svdvals(bank.mH @ reference)[-1].square().item()
+    ceilings = [cap(bank[:n].numpy(), reference[:n].numpy()) for n in (3, 7, 12)]
+    assert ceilings[0] == pytest.approx(1)
+    assert ceilings[0] >= ceilings[1] >= ceilings[2]
+    assert ceilings[2] == pytest.approx(exact, abs=1e-12)
+    # Arbitrary missing rows cannot repair the mismatch on known rows.
+    altered = bank.clone()
+    altered[7:] = 3 * rhs[7:]
+    overlap = torch.linalg.svdvals(torch.linalg.qr(altered).Q.mH @ reference)[-1]
+    assert overlap.square() <= ceilings[1] + 1e-12
+    with pytest.raises(ValueError, match="orthonormal"):
+        cap(bank.numpy(), (reference * 2).numpy())

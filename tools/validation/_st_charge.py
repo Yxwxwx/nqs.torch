@@ -142,3 +142,39 @@ def spin_closed_core(rows, priority, limit, ms2, *, required=None):
     if not result:
         raise ValueError("no spin group fits in the deterministic budget")
     return rows.new_tensor(result)
+
+
+def spin_group_priority(rows, mass, ms2):
+    """Rank spatial patterns by total pilot mass per required spin assignment.
+
+    The cost counts the entire spin orbit, including spin rows absent from
+    the one-hop shell. Packed charge keys avoid a sort per orbital, without
+    assuming that the ternary charge code fits into a single int64.
+    """
+    if rows.ndim != 2 or rows.dtype != torch.long or mass.shape != (len(rows),):
+        raise ValueError("expected integer rows and matching masses")
+    if not len(rows) or ms2 < 0 or not (torch.isfinite(mass) & (mass >= 0)).all():
+        raise ValueError("invalid spin projection or masses")
+    length = rows.shape[1]
+    order = torch.arange(len(rows), device=rows.device)
+    start = torch.zeros_like(order, dtype=torch.bool)
+    start[0] = True
+    # Sort stably by successive 31-orbital limbs. Compare keys only in
+    # final order to capture boundaries of the full multi-limb key.
+    keys = []
+    for block in rows.split(31, dim=1):
+        n = block.shape[1]
+        bits = 1 << torch.arange(n, device=rows.device)
+        key = ((block != 0) * bits).sum(1) | (((block == 3) * bits).sum(1) << n)
+        order = order[key[order].argsort(stable=True)]
+        keys.append(key)
+    for key in keys:
+        ordered = key[order]
+        start[1:] |= ordered[1:] != ordered[:-1]
+    ids = torch.where(start)[0]
+    counts = ids.diff(append=ids.new_tensor([len(rows)]))
+    group = torch.segment_reduce(mass[order], "sum", lengths=counts)
+    prototypes = rows[order[ids]]
+    singles = ((prototypes == 1) | (prototypes == 2)).sum(1)
+    sizes = mass.new_tensor([math.comb(i, max(0, (i - ms2) // 2)) for i in range(length + 1)])
+    return prototypes, group / sizes[singles]

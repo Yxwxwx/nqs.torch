@@ -145,10 +145,20 @@ class FrozenSpinReadout(nn.Module):
         centers, matrices = zip(*parts, strict=True)
         if any(w.ndim != 2 or len(x) != len(w) for x, w in zip(centers, matrices, strict=True)):
             raise ValueError("one readout row per spin prototype required")
-        self.features = SpinRadial(torch.cat(centers), ms2, rho=rho)
         weight = torch.cat(matrices).detach()
         if weight.dtype not in (torch.float64, torch.complex128):
             raise ValueError("expected FP64 or complex128 neural coefficients")
+        rows = torch.cat(centers)
+        if rows.device != weight.device:
+            raise ValueError("prototypes and readouts must share a device")
+        # Repeated prototypes have exactly the same spin template and radial
+        # function. Combine their rotated weights once, before any ket replay.
+        unique, inv = torch.unique(rows.cpu(), dim=0, return_inverse=True)
+        if len(unique) < len(rows):
+            merged = torch.zeros(len(unique), weight.shape[1], dtype=weight.dtype, device="cpu")
+            weight = merged.index_add_(0, inv, weight.cpu()).to(rows.device)
+            rows = unique.to(rows.device)
+        self.features = SpinRadial(rows, ms2, rho=rho)
         self.register_buffer("weight", weight)
 
     def forward(self, x, scale=None):
@@ -160,7 +170,31 @@ class FrozenSpinReadout(nn.Module):
         return hidden.to(self.weight.dtype) @ self.weight
 
 
-def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8):
+def _supported_fit(q, tangent, beta, core):
+    """Constrain new directions before compressing them into residual heads.
+
+    For orthonormal [q, tangent], row leverage is the maximum squared
+    amplitude of any normalized readout at that row. If a single IID draw
+    can carry more than one of the 16 deletion blocks' shares, constrain
+    the extension to vanish there. Existing amplitudes and quadrature
+    weights never change. Unsupported initial directions still need an
+    independent check. This heuristic does not certify root identity.
+    """
+    if not 0 <= core <= len(q):
+        raise ValueError("invalid deterministic core size")
+    tail = tangent[core:]
+    leverage = tail.abs().square().sum(1) + q[core:].abs().square().sum(1)
+    critical = tail[leverage > 1 / 16]
+    if not len(critical):
+        return beta
+    _, s, vh = torch.linalg.svd(critical, full_matrices=False)
+    bad = vh[s > 1.0e-10]
+    if len(bad) == len(beta):
+        raise ArithmeticError("no supported extension")
+    return beta - bad.mH @ (bad @ beta)
+
+
+def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8, core=None):
     """Signed residual supervision only on sampled rows. Return replayable coefficients.
 
     x, hx and radial carry the same square-root weights. The fitted response
@@ -177,7 +211,8 @@ def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.
         d = e - diagonal[:, None]
         rhs = rhs * d / (d.square() + damping**2)
     z, _ = whiten(x, truncate=True)
-    dual = z @ (x @ z).mH
+    q = x @ z
+    dual = z @ q.mH
     proj = dual @ radial
     feature = radial - x @ proj
     rhs = rhs - x @ (dual @ rhs)
@@ -189,5 +224,9 @@ def fit_readout(x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.
     rank = int((s > torch.maximum(s[:1], scale) * rtol).sum())
     if not rank:
         raise ArithmeticError("no independent readout")
-    out = (right[:rank].mH / s[:rank]) @ (left[:, :rank].mH @ rhs)
+    basis = left[:, :rank]
+    beta = basis.mH @ rhs
+    if core is not None:
+        beta = _supported_fit(q, basis, beta, core)
+    out = (right[:rank].mH / s[:rank]) @ beta
     return -proj @ out, out, torch.linalg.vector_norm(feature @ out - rhs, dim=0)

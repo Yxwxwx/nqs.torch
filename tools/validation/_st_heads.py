@@ -10,6 +10,29 @@ from _st_block import extract, whiten
 from _st_radial import fit_readout
 
 
+def residual_pivots(priority, used, count):
+    """Retain room for new centers while revisiting unresolved residuals.
+
+    Reserve half of the block for the strongest unused centers, if available.
+    The rest competes on current priority alone. The caller owns the history
+    mask and updates it only after accepting the selected features.
+    """
+    if (
+        priority.ndim != 1
+        or used.shape != priority.shape
+        or used.dtype != torch.bool
+        or not 0 < count <= len(priority)
+        or not priority.is_floating_point()
+        or not torch.isfinite(priority).all()
+    ):
+        raise ValueError("expected finite priorities, a boolean history and a valid block size")
+    reserve = count // 2
+    candidates = priority.masked_fill(used, -torch.inf).topk(reserve)
+    fresh = candidates.indices[candidates.values.isfinite()]
+    other = priority.index_fill(0, fresh, -torch.inf).topk(count - len(fresh))
+    return torch.cat((fresh, other.indices))
+
+
 @dataclass
 class ResidualSpace:
     """Each pair is a frozen feature function and its *current* readout.
@@ -43,6 +66,7 @@ def learn_columns(
     limit,
     damping=0.02,
     fit_rtol=1.0e-8,
+    core=None,
 ):
     """Grow an active space from fresh, replayable signed predictions.
 
@@ -51,7 +75,9 @@ def learn_columns(
     on full bra rows. Both callbacks use the same immutable quadrature.
     Calls to measure never receive Hamiltonian-applied labels. fit_rtol is
     the relative resolution of the hidden feature fit. A finite quadrature
-    may require a coarser resolution than a full sum.
+    may require a coarser resolution than a full sum. If core is given,
+    rows before core are deterministic and the remainder are IID draws.
+    Restrict new readouts before fitting to prevent one draw from dominating.
     """
     if damping <= 0 or rounds < 0 or limit < 2:
         raise ValueError("invalid response budget")
@@ -97,6 +123,7 @@ def learn_columns(
                 diagonal=diagonal,
                 damping=damping,
                 rtol=fit_rtol,
+                core=core,
             )
         except ArithmeticError:
             record["stop"] = "no independent hidden feature"
@@ -113,8 +140,8 @@ def learn_columns(
         if rank <= 0:
             record["stop"] = "no independent residual direction"
             break
-        keep = min(len(e), limit - rank)
         z = vh[:rank].mH / s[:rank]
+        keep = min(len(e), limit - rank)
         t = torch.cat([torch.eye(len(e), device=x.device, dtype=x.dtype)[:, :keep], against @ z], 1)
         space = space.transform(t)
         space.parts.append((fn, torch.nn.functional.pad(w @ z, (keep, 0))))
