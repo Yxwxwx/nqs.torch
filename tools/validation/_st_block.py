@@ -51,6 +51,39 @@ def whiten(x, *, rtol=1.0e-10, truncate=False, group=None):
     return (vh[:rank].mH / scale[:, None]) / s[:rank], s
 
 
+def residual_floors(x, hx, *, group=None):
+    """Lower bounds on the physical residual norm at each readout rank.
+
+    Let Q = X Z be an orthonormal basis and D = (I - QQ†) (H X) Z.
+    Any rank-k readout has orthonormal columns Q C with C†C = I. Its
+    residual includes D C orthogonally, so its spectral norm is at least
+    the kth smallest singular value of D. This holds on the supplied
+    weighted rows only, regardless of the shift or target identity.
+
+    Use the lower-right block of a joint QR to avoid subtracting two
+    large Grams. Never truncate a null center combination here. It can
+    have nonzero action on the sampled rows and cancel part of D.
+    """
+    if (
+        x.ndim != 2
+        or x.shape != hx.shape
+        or not x.shape[1]
+        or x.dtype != hx.dtype
+        or x.dtype not in (torch.float64, torch.complex128)
+    ):
+        raise ValueError("expected paired FP64 or complex128 feature matrices")
+    n = x.shape[1]
+    r = thin_factor(torch.cat((x, hx), dim=1), group)
+    if not torch.isfinite(r).all():
+        raise ArithmeticError("nonfinite readout channels")
+    z, _ = whiten(r[:n, :n])
+    tail = r[n:, n:]
+    if not len(tail):
+        return x.real.new_zeros(n)
+    values = torch.linalg.svdvals(tail @ z).flip(0)
+    return torch.nn.functional.pad(values, (n - len(values), 0))
+
+
 @dataclass
 class BlockLoss:
     value: torch.Tensor

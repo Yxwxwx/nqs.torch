@@ -208,6 +208,28 @@ def test_extraction_invariance_and_missing_direction(st):
         st.block.extract(x[:, [1, 1]], h[:, [1, 1]], required=2)
 
 
+def test_shift_independent_readout_floor(st):
+    floors = st.block.residual_floors
+    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        for dtype in (R, C):
+            # Three orthonormal features. The exterior has just two rows.
+            x = torch.eye(5, 3, dtype=dtype, device=device)
+            hx = x.clone()
+            hx[3, 0], hx[4, 2] = 3, 2
+            expected = x.real.new_tensor([0, 2, 3])
+            mix = torch.randn(3, 3, dtype=dtype, device=device) + 5 * x[:3]
+            _close(floors(x @ mix, (hx - 127 * x) @ mix), expected)
+            # The lower bound is tight for columns 1 and 2.
+            a, b = x[:, 1:], hx[:, 1:]
+            _close(torch.linalg.matrix_norm(b - a @ (a.mH @ b), ord=2), expected[1])
+            trial = torch.linalg.qr(mix[:, :2]).Q
+            a, b = x @ trial, hx @ trial
+            assert torch.linalg.matrix_norm(b - a @ (a.mH @ b), ord=2) >= expected[1] - 1.0e-10
+            # Coincident centers with different actions invalidate truncation.
+            with pytest.raises(ArithmeticError, match="rank"):
+                floors(x[:, [0, 0, 2]], hx)
+
+
 def test_radial_spin_projection_on_open_shells(st):
     from nqs_torch import HamiltonianDriver
     from nqs_torch.estimator import SpinSquaredOperator
@@ -439,6 +461,7 @@ def test_probe_window_and_deletion_status(st):
     request = evidence.Request((1, 3))
     _, e = evidence.locate(request, both, [both, both], 6, probe=x)
     assert e["computed_roots"] == [1, 2, 3]
+    assert e["readout_residual_floor"] == [0.0, 0.0]
     assert e["lower_supported"] and e["count_lower"] == 3
     assert e["ordinal_status"] == "empirical" and e["count_status"] == "unresolved"
     _, e = evidence.locate(evidence.Request(window=(-0.2, 0.05)), both, [both, both], 6, probe=x)
