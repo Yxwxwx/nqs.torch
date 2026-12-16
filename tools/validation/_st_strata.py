@@ -303,6 +303,69 @@ class TableCoreGuide(CoreGuide):
             h.update(t.cpu().numpy().tobytes())
         self._id = "table_core:" + h.hexdigest()
 
+    @torch.no_grad()
+    def with_exterior(self, h, rows, amplitudes, *, limit, max_bytes, tile=128):
+        """Refresh the sparse proposal using a frozen neural pilot on core rows.
+
+        The pilot may cover a subset of the deterministic stratum. Scatter
+        H† times its orthonormal columns to every physical ket and remove the
+        entire core before ranking. Keep the uniform mixture unchanged and
+        mix three parts exterior mass with one part existing sparse law.
+        Truncation affects only the proposal. Draw fresh tails after a change.
+
+        max_bytes bounds the retained stencil. The pull also needs a
+        ket-by-rank buffer. Return None if the stencil cannot be retained.
+        """
+        from _st_block import whiten
+        from _st_response import FrozenRows
+
+        if (
+            limit < 1
+            or rows.ndim != 2
+            or not len(rows)
+            or amplitudes.ndim != 2
+            or amplitudes.device != rows.device
+            or len(rows) != len(amplitudes)
+            or h.space.charges != self.space.charges
+            or h.space.axes != self.space.axes
+            or h.space.target != self.space.target
+        ):
+            raise ValueError("expected one neural pilot per core row and a positive table limit")
+        rank = self.space.index.rank(rows)
+        core = self.ranks.to(rows.device)
+        if rank.unique().numel() != len(rows) or not torch.isin(rank, core).all():
+            raise ValueError("pilot rows must be distinct members of the deterministic core")
+        q = amplitudes @ whiten(amplitudes, truncate=True)[0]
+        # Spin inversion would merge the cotangents of distinct physical kets.
+        cache = FrozenRows.prepare(
+            h, rows, q.real.new_ones(len(rows)), tile=tile, max_bytes=max_bytes
+        )
+        if cache is None:
+            return None
+        action = cache.pull(torch.stack((torch.zeros_like(q), -q)))
+        mass = action.abs().square().sum(1)
+        del action
+        excluded = (self.space.index.unrank(core) * cache.strides).sum(1)
+        pos = torch.searchsorted(cache.keys, excluded).clamp_max(len(cache.keys) - 1)
+        mass[pos[cache.keys[pos] == excluded]] = 0
+        total = mass.sum()
+        if not torch.isfinite(total) or total <= 0:
+            raise ArithmeticError("no finite nonzero exterior mass")
+        scores, order = mass.topk(min(limit, len(mass)))
+        valid = scores > 0
+        scores = scores[valid]
+        keys = cache.keys[order[valid]]
+        ids = torch.cat([self.space.index.rank(cache._decode(k)) for k in keys.split(65536)])
+        kept = scores.sum()
+        updated = TableCoreGuide(
+            self.space,
+            self.space.index.unrank(self.ranks),
+            torch.cat((self.ids, ids.to(self.ids.device))),
+            torch.cat((self.mass, (3 * scores / kept).to(self.mass.device))),
+            uniform=self.uniform,
+        )
+        return updated, kept / total
+
     def fingerprint(self):
         return self._id
 

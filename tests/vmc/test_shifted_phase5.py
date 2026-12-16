@@ -232,6 +232,42 @@ def test_extraction_invariance_and_missing_direction(st):
         st.block.extract(x[:, [1, 1]], h[:, [1, 1]], required=2)
 
 
+def test_exterior_proposal_on_an_enlarged_core(st):
+    guide_type = import_module("_st_strata").TableCoreGuide
+    rows = torch.tensor([[4], [0], [5]])
+    core = torch.cat((rows, torch.tensor([[2]])))
+    tail = torch.tensor([1, 3, 6, 7])
+    weights = torch.arange(1, 5, dtype=R)
+    for complex_h in (False, True):
+        h, _, _ = _system(complex_h, size=8)
+        prior = guide_type(h.space, core, tail, weights, uniform=0.02)
+        fingerprint = prior.fingerprint()
+        f = torch.randn(len(rows), 2, dtype=h._mat.dtype)
+        field = h._mat[tail][:, rows[:, 0]] @ torch.linalg.qr(f).Q
+        mass = field.abs().square().sum(1)
+        sparse = mass.clone()
+        sparse[mass.argsort()[:-2]] = 0
+        expected = 0.25 * prior.mass + 0.75 * sparse / sparse.sum()
+        mix = torch.tensor([[1, 1], [0, 2]], dtype=f.dtype)
+        for phi in (f, f @ mix, torch.cat((f, f[:, :1]), dim=1)):
+            result = prior.with_exterior(h, rows, phi, limit=2, max_bytes=4096, tile=1)
+            assert result is not None
+            updated, coverage = result
+            _close(coverage, sparse.sum() / mass.sum())
+            assert updated.uniform == prior.uniform and torch.equal(updated.ids, tail)
+            _close(updated.mass, expected)
+            draw = updated.draw(len(core) + 64, torch.Generator().manual_seed(17))
+            ids = draw.configurations[len(core) :, 0]
+            law = 0.02 / len(tail) + 0.98 * expected[torch.searchsorted(tail, ids.contiguous())]
+            _close(draw.quadrature_weights()[len(core) :], 1 / (64 * law))
+        assert prior.fingerprint() == fingerprint
+        assert prior.with_exterior(h, rows, f, limit=2, max_bytes=1) is None
+        with pytest.raises(ValueError, match="distinct"):
+            prior.with_exterior(h, rows[[0, 0, 2]], f, limit=2, max_bytes=4096)
+        with pytest.raises(ValueError, match="core"):
+            prior.with_exterior(h, rows + 1, f, limit=2, max_bytes=4096)
+
+
 def test_shift_independent_readout_floor(st):
     floors = st.block.residual_floors
     for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
@@ -893,3 +929,123 @@ def test_singlet_inversion_replay(st):
         spin.singlet_orbits(torch.tensor([[1, 1]]))
     with pytest.raises(ValueError, match="weight"):
         prepare(h, rows, -weight, tile=1, max_bytes=1024)
+
+
+def test_block_variational_bound_and_fixed_batch_slope(st):
+    sr = import_module("_st_readout")
+    h = st.block.herm(torch.randn(9, 9, dtype=C))
+    energies, states = torch.linalg.eigh(h)
+    shift = (energies[2] + energies[3]) / 2
+    lo = (shift - energies[3:5]).reciprocal().sum()
+    a = shift * torch.eye(9, dtype=C) - h
+    target = states[:, 3:5] @ torch.tensor([[1, 1j], [1j, 2]], dtype=C)
+    _close(st.block.objective(target, a @ target).value, lo)
+    x = torch.randn(9, 2, dtype=C)
+    assert st.block.objective(x, a @ x).value >= lo
+
+    # Restricting rows is not a Ritz compression of the inverse. For H
+    # exchanging two configurations and psi=(2,1), one row beats the bound.
+    x = torch.tensor([[2.0], [1.0]], dtype=R)
+    y = -x.flip(0)
+    assert st.block.objective(x, y).value >= -1
+    assert st.block.objective(x[:1], y[:1]).value < -1
+
+    # A symmetric 3x3 operator restricted to two rows. The horizontal
+    # force points uphill even though it is exact on the full three rows.
+    a = torch.tensor([[0, 1, 3], [1, 0, 0], [3, 0, 0]], dtype=C)
+    x = torch.tensor([[1, 0], [0, -2], [0, 1]], dtype=C)
+    data = torch.stack([x, -a @ x])[:, :2]
+    c = torch.eye(2, dtype=C)[:, :1].requires_grad_()
+    u, h = data @ c
+    loss = torch.linalg.solve(h.mH @ h, -h.mH @ u).trace().real
+    grad = torch.autograd.grad(loss, c)[0]
+    opts = dict(mode="st", shift=0.0, metric="shifted", horizontal=True)
+    step = sr.direction(data, c.detach(), ridge=0.01, radius=0.1, **opts)
+    actual = (grad.conj() * step.delta).sum().real
+    assert step.predicted == pytest.approx(float(actual)) and actual > 0
+    assert sr.trial(data, c.detach(), **opts)[0] is None
+
+
+def test_block_gauge_is_not_an_improvement(st):
+    sr = import_module("_st_readout")
+    x = torch.randn(64, 6, dtype=C)
+    h = st.block.herm(torch.randn(64, 64, dtype=C))
+    data = torch.stack((x, h @ x))
+    c = torch.randn(6, 2, dtype=C)
+    rotated = c @ torch.tensor([[1j, 2], [1, 3j]], dtype=C)
+    for mode in ("physical", "fold", "st"):
+        for core in (32, 64):
+            decision = sr.paired(data, core, c, rotated, mode, 0.3)
+            assert decision["status"] == "uncertain"
+            assert decision["change"][0] == 0
+    # Same center amplitudes, different one-hop action on sampled rows.
+    x = torch.tensor([[1, 1], [0, 0]], dtype=R)
+    hx = torch.tensor([[1, 1], [2, 1]], dtype=R)
+    c = torch.eye(2, dtype=R)
+    assert sr.paired(torch.stack([x, hx]), 2, c[:, :1], c[:, 1:], "st", 0.0)["status"] == "accepted"
+
+
+def test_joint_inertia_veto_and_prefix(st):
+    api = import_module("_st_evidence")
+    x = torch.eye(5, dtype=R)
+    basis = x[:, [0, 1, 3, 2]]
+    probe = basis.to(C)
+    basis[:, 3] += x[:, 4]
+    probe[:, 3] -= x[:, 4]
+    probe[:, 1] *= 1j
+    for missing, failure in [
+        (0.1, "additional_lower_direction"),
+        (1.2, "extra_negative_direction"),
+        (3.7, None),
+    ]:
+        h = torch.diag(torch.tensor([0, 1, missing, 4, 10], dtype=R))
+        d = torch.stack((x, h))
+        # Sixteen identical deletion blocks reproduce the same inner products.
+        d = d.repeat(1, 16, 1) / 4
+        _, status = api.locate(api.Request((1,)), d, [d, d], 0, basis=basis, probe=probe)
+        assert all(set(rep) == {1} for rep in status["negative"])
+        if failure:
+            assert failure in status["reasons"] and status["role"] == "native_probe"
+        else:
+            assert status["role"] == "native_auto"
+        for counts in status["bank_counts"]:
+            assert counts["inside"] == [1 + int(missing == 1.2)] * 17
+            assert counts["below_lower"] == [1 + int(missing == 0.1)] * 17
+        if missing == 0.1:
+            _, interval = api.locate(
+                api.Request(window=(0.5, 2.5)), d, [d, d], 0, basis=basis, probe=probe
+            )
+            assert interval["role"] == "native_auto"
+
+
+def test_sealed_columns_and_endpoint_ritz_are_distinct(st):
+    api = import_module("_st_subspace")
+    levels = torch.tensor([-2, 0, 0.2, 2, 3, 5], dtype=R)
+    eye = torch.eye(6, dtype=R)
+    d = torch.zeros_like(eye)
+    d[1, 2] = d[2, 1] = 0.1
+    # The same Hermitian H and features on two quadratures. H is block
+    # diagonal with blocks diag(E) +/- d. The endpoint samples them unevenly.
+    x = eye.repeat(2, 1)
+    hx = torch.cat((eye * levels + d, eye * levels - d))
+    rows = torch.stack((x, hx)) / math.sqrt(2)
+    end = rows.clone()
+    end[:, :6] *= math.sqrt(1.5)
+    end[:, 6:] *= math.sqrt(0.5)
+    sealed = []
+
+    def measure(h, stream, index, multiplier):
+        return api.Measurements(end if stream == "endpoint" else rows, 12)
+
+    def save(tag, record):
+        if tag == "sealed":
+            sealed.append(record["coeff"].clone())
+
+    state = api.NeuralSpace(measure, rank=5, pretrain=0, refine=0, expansions=0, save=save)
+    result = api.STNQS(
+        torch.block_diag(eye * levels + d, eye * levels - d), variational_state=state, roots=[1, 2]
+    ).run()
+    _close(result["frozen_energy"], levels[1:3])
+    projected = torch.diag(levels[1:3]) + 0.5 * d[1:3, 1:3]
+    _close(result["physical_ritz"], torch.linalg.eigvalsh(projected))
+    assert torch.equal(result["coeff"], sealed[0])

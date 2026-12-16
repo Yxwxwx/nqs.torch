@@ -298,9 +298,14 @@ class STNQS:
                 end = self._draw("endpoint")
                 stats = statistics(end.data, result, end.core)
                 evaluation = dict(
-                    physical_ritz=stats["energy"],
-                    residuals=stats["residual"],
-                    uncertainty=stats["radius"],
+                    # The endpoint may re-diagonalize the sealed span for
+                    # reporting. Never feed its rotation back into result.
+                    physical_ritz=stats["ritz"],
+                    residuals=stats["ritz_residual"],
+                    uncertainty=stats["ritz_radius"],
+                    frozen_energy=stats["energy"],
+                    frozen_residuals=stats["residual"],
+                    frozen_uncertainty=stats["radius"],
                     endpoint=stats,
                 )
                 self._save("endpoint", **evaluation)

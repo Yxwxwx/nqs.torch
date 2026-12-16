@@ -74,8 +74,14 @@ def direction(data, c, *, mode, shift, metric, ridge, radius, horizontal=False):
     size = ((step.conj() * image).sum().real.clamp_min(0)).sqrt()
     physical = Metric(x @ c).push(x @ step).norm()
     step = step * (radius / torch.maximum(size, physical).clamp_min(radius))
+    proposal_norm = float(force.norm())
+    if horizontal:
+        # Self-adjointness in the full space need not survive row sampling.
+        # The projected force proposes a step, but cannot predict its slope.
+        gx, gy = objective(x @ c, y @ c, mode).cotangent
+        force = x.mH @ gx + y.mH @ gy
     slope = (force.conj() * step).sum().real
-    return Update(step, float(force.norm()), float(size), float(err), float(slope), float(f.value))
+    return Update(step, proposal_norm, float(size), float(err), float(slope), float(f.value))
 
 
 def deletions(data, core):
@@ -129,33 +135,54 @@ def compact_core(data, core):
     return torch.cat((fixed, data[:, core:]), dim=1), width
 
 
+def _same_span(pair):
+    """Right multiplication by an invertible matrix leaves a block unchanged."""
+    # Both channels matter at nodes. Compare the joint physical columns,
+    # not coefficients in a possibly ill-conditioned feature basis.
+    c, other = pair.flatten(0, 1).chunk(2, dim=1)
+    try:
+        q = c @ whiten(c)[0]
+        p = other @ whiten(other)[0]
+    except ArithmeticError:
+        # Each channel still gets its own mandatory rank checks.
+        return False
+    return bool((p - q @ (q.mH @ p)).norm() <= 32 * torch.finfo(c.real.dtype).eps * q.norm())
+
+
+def _roundoff(value):
+    return 64 * torch.finfo(torch.float64).eps * max(1.0, abs(float(value)))
+
+
 def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.13145):
     """Verify one fixed step. Reject drift and rank loss before committing any weights."""
     if c.shape != next_c.shape:
         raise ValueError("confirmation requires matching readout shapes")
     unchanged = torch.equal(c, next_c)
 
-    def estimate(part):
+    def estimate(part, same):
         # A QR of duplicate columns can turn a no-op into a tiny descent.
         # Still validate rank, including every leave-one-block-out fit.
         prev, curr = (part, part) if unchanged else part.chunk(2, dim=2)
         old = objective(*channels(prev, mode, shift), mode).value
         e, q, r = _physical_columns(*prev)
         if unchanged:
-            return e.new_tensor([0, 1, 0, 0, 0])
+            return e.new_tensor([0, 1, 0, 0, 0]), old
         new = objective(*channels(curr, mode, shift), mode).value
         en, qn, rn = _physical_columns(*curr)
+        if same:
+            return e.new_tensor([0, 1, 0, 0, 0]), old
         overlap = torch.linalg.svdvals(q.mH @ qn)[-1].square()
         delta = en - e
-        return torch.stack([new - old, overlap, delta.abs().max(), rn - r, delta.mean()])
+        return torch.stack([new - old, overlap, delta.abs().max(), rn - r, delta.mean()]), old
 
     try:
         # The proposal is fixed before the first deletion. Project once
         # instead of repeating two full-bank multiplications per replicate.
         columns = data @ (c if unchanged else torch.cat((c, next_c), dim=1))
         columns, core = compact_core(columns, core)
-        central = estimate(columns)
-        reps = [estimate(p) for p in deletions(columns, core)]
+        same = unchanged or _same_span(torch.stack(channels(columns, mode, shift)))
+        central, old = estimate(columns, same)
+        reps = [estimate(p, same)[0] for p in deletions(columns, core)]
     except ArithmeticError:
         return dict(status="rank_loss")
     half = (
@@ -168,16 +195,16 @@ def paired(data, core, c, next_c, mode, shift, *, min_overlap=0.90, critical=2.1
         return dict(status="nonfinite")
     if low[1] < min_overlap or any(row[1] < min_overlap for row in reps):
         status = "identity_drift"
-    elif mode == "st" and high[0] < 0 and low[4] > 0 and high[3] >= 0:
+    elif mode == "st" and high[0] < -_roundoff(old) and low[4] > 0 and high[3] >= 0:
         # For a broad state, -d/(d²+variance) can decrease merely by
         # moving the mean d = E - omega farther from the lower edge.
         # Removing lower-state contamination can legitimately raise the
         # trace. In that case require a resolved contraction of the physical
         # residual before accepting the move.
         status = "physical_regression" if low[3] > 0 else "physical_unresolved"
-    elif high[0] < 0:
+    elif high[0] < -_roundoff(old):
         status = "accepted"
-    elif low[0] > 0:
+    elif low[0] > _roundoff(old):
         status = "uphill"
     else:
         status = "uncertain"
@@ -206,12 +233,18 @@ def trial(data, c, *, mode, shift, metric, ridge=1.0e-5, radius=0.1, horizontal=
     x, y = channels(data, mode, shift)
     if mode == "st":
         info["energy_translation_slope"] = float(energy_translation_slope(x @ c, y @ c))
+    if not step.predicted < 0:
+        return None, dict(info, status="no_descent")
     for i in range(12):
         candidate = c + step.delta * 2.0 ** (-i)
         try:
-            loss = objective(x @ candidate, y @ candidate, mode).value
+            new = torch.stack((x @ candidate, y @ candidate))
+            loss = objective(new[0], new[1], mode).value
         except ArithmeticError:
             continue
-        if loss < step.value + 1.0e-4 * step.predicted * 2.0 ** (-i):
-            return candidate, dict(info, backtrack=i, trial=float(loss))
+        decrease = max(_roundoff(step.value), -1.0e-4 * step.predicted * 2.0 ** (-i))
+        if loss < step.value - decrease:
+            old = torch.stack((x @ c, y @ c))
+            if not _same_span(torch.cat((old, new), dim=2)):
+                return candidate, dict(info, backtrack=i, trial=float(loss))
     return None, dict(info, status="no_descent")

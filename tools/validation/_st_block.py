@@ -93,7 +93,11 @@ class BlockLoss:
 
 
 def objective(x, y, mode="st", *, horizontal=False, group=None):
-    """Explicit real cotangents for weighted X and Y=(s-H)Psi after weighting."""
+    """Real cotangents on fixed weighted rows.
+
+    For ST, horizontal=True returns a projected proposal. Its pullback
+    equals the derivative only with the self-adjoint inner product.
+    """
     if x.shape != y.shape or x.dtype != y.dtype or horizontal and mode != "st":
         raise ValueError("invalid block or incompatible horizontal force")
     zx, sx = whiten(x, group=group)

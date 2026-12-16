@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from math import isfinite, sqrt
 
 import torch
-from _st_block import extract, inertia, residual_floors, whiten
+from _st_block import extract, herm, inertia, residual_floors, whiten
 from _st_readout import deletions
 
 
@@ -47,9 +47,14 @@ def affinity(a, b):
     return float(torch.linalg.svdvals(p.mH @ q)[-1].square())
 
 
+def _apply(data, coeff):
+    dtype = torch.promote_types(data.dtype, coeff.dtype)
+    return data.to(dtype) @ coeff.to(dtype)
+
+
 def statistics(data, coeff, core, *, window=None) -> dict:
     """Check *frozen* columns on a fresh measure; also extract local physical Ritz values."""
-    fixed = data.to(coeff.dtype) @ coeff
+    fixed = _apply(data, coeff)
     x, hx = fixed
     mass = x.abs().square()
     norm = mass.sum(0).sqrt()
@@ -107,6 +112,44 @@ def statistics(data, coeff, core, *, window=None) -> dict:
     )
 
 
+def _bank_counts(data, core, a, b):
+    """Veto missed roots in the entire frozen feature bank, including cross terms.
+
+    D = (H-b)X. On exact rows Herm(X†D) counts directions below b,
+    and D†D + (b-a) Herm(X†D) counts directions inside (a,b).
+    Neither requires inverting X†X or dropping action on sampled nodes.
+    Reuse each stratum's Gram for all leave-block-out estimates.
+    """
+    x, hx = data
+    n = x.shape[1]
+    joint = torch.cat((x, hx - b * x), dim=1)
+    scale = joint.norm(dim=0).reshape(2, n).norm(dim=0)
+    joint = joint / torch.where(scale > 0, scale, 1.0).repeat(2)
+    gram = joint[:core].mH @ joint[:core]
+    tail = joint[core:]
+    copies = []
+    if len(tail):
+        blocks = tail.reshape(16, -1, 2 * n)
+        pieces = blocks.mH @ blocks
+        random = pieces.sum(0)
+        copies = list(gram + (random - pieces) * (16 / 15))
+        gram = gram + random
+    g = torch.stack([gram, *copies])
+    upper = herm(g[:, :n, n:])
+    forms = {"below_upper": upper}
+    if a is not None:
+        forms["below_lower"] = upper + (b - a) * g[:, :n, :n]
+        forms["inside"] = g[:, n:, n:] + (b - a) * upper
+    counts = {}
+    for key, form in forms.items():
+        eigen = torch.linalg.eigvalsh(herm(form))
+        if not eigen.isfinite().all():
+            raise ArithmeticError("nonfinite bank inertia")
+        tol = 1.0e-12 * eigen.abs().amax(dim=1, keepdim=True).clamp_min(1.0)
+        counts[key] = (eigen < -tol).sum(1).tolist()
+    return counts
+
+
 def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None, basis=None):
     """Fit once; verify twice. No knowledge of the exact root count is assumed."""
     if len(checks) != 2:
@@ -114,8 +157,8 @@ def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None,
     needed = (request.roots[-1] + 2) if request.roots else 1
     validation = checks
     if basis is not None:
-        fit = fit @ basis
-        checks = [d @ basis for d in checks]
+        fit = _apply(fit, basis)
+        checks = [_apply(d, basis) for d in checks]
     spec = extract(*fit, origin=origin, required=needed, method=method)
     e = spec.energy.real
     first, last = request.interval(e)
@@ -164,11 +207,13 @@ def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None,
         if len(d[0]) > core and ((stats["tail_ess"] < 8) & (stats["tail_fraction"] > 0.01)).any():
             reasons.append("insufficient_tail_support")
         if probe is not None:
-            x = d[0].to(c.dtype)
+            dtype = torch.promote_types(c.dtype, probe.dtype)
+            candidate = _apply(d[0], c.to(dtype))
+            independent = _apply(full[0], probe.to(dtype))
             for span in [slice(first), slice(first, last + 1)]:
                 agreement = min(
                     agreement,
-                    affinity(x @ c[:, span], full[0].to(c.dtype) @ probe[:, span].to(c.dtype)),
+                    affinity(candidate[:, span], independent[:, span]),
                 )
     if probe is None or agreement < 0.99:
         reasons.append("independent_direction_missing")
@@ -216,8 +261,18 @@ def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None,
             if basis is not None and probe is not None:
                 count.append(statistics(full, probe, core, window=(a, b)))
     q = last - first + 1
+    # Search and probe can both miss the same competitor. The unrestricted
+    # bank is fixed before validation. Its counts only veto, never certify.
+    bank = [_bank_counts(d, core, a, b) for d in validation] if a is None or a < b else []
+    if request.roots:
+        if any(max(r.get("below_lower", [0])) > first for r in bank):
+            reasons.append("additional_lower_direction")
+        if any(max(r["below_upper"]) > last + 1 for r in bank):
+            reasons.append("additional_prefix_direction")
     least = min((min(r["negative"]) for r in count), default=0)
-    excess = any(max(r["negative"]) > q for r in count)
+    excess = any(max(r["negative"]) > q for r in count) or any(
+        max(r.get("inside", [0])) > q for r in bank
+    )
     if excess:
         reasons.append("extra_negative_direction")
     stable = least == q and not excess and all(n == q for r in count for n in r["n_inside"])
@@ -255,5 +310,6 @@ def locate(request, fit, checks, core, *, method="ritz", origin=0.0, probe=None,
         validation=prelim,
         n_inside=[r["n_inside"] for r in count],
         negative=[r["negative"] for r in count],
+        bank_counts=bank,
     )
     return spec, report
