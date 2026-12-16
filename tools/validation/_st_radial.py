@@ -231,6 +231,21 @@ def _ridge_readout(feature, rhs, norms, q, core, ridge):
     return out
 
 
+def response_labels(residual, energy, diagonal, damping, *, include_raw=False):
+    """Keep a raw channel at resonance where the real damped inverse vanishes."""
+    if not 0 < damping < math.inf:
+        raise ValueError("expected positive damping")
+    if diagonal is None:
+        return residual
+    gap = energy - diagonal[:, None]
+    scaled = residual * (gap / (gap.square() + damping**2))
+    if include_raw:
+        return torch.cat((scaled, residual), dim=1)
+    # One resonant root must not lose its only response just because
+    # another root in the same block has an ordinary diagonal gap.
+    return torch.where((scaled == 0).all(dim=0), residual, scaled)
+
+
 def fit_readout(
     x, hx, radial, coeff, e, *, diagonal=None, damping=0.02, rtol=1.0e-8, core=None, ridge=0.0
 ):
@@ -239,18 +254,20 @@ def fit_readout(
     x, hx and radial carry the same square-root weights. The fitted response
     is x @ against + radial @ readout. No application of H to the labels.
     """
+    rhs = response_labels(hx @ coeff - (x @ coeff) * e, e, diagonal, damping)
+    return fit_targets(x, radial, rhs, rtol=rtol, core=core, ridge=ridge)
+
+
+def fit_targets(x, radial, rhs, *, rtol, core, ridge):
+    """Fit several signed labels in the same projected feature coordinates."""
     from _st_block import whiten
 
-    if not 0 < rtol < 1 or damping <= 0 or not 0 <= ridge < 1:
-        raise ValueError("invalid fit resolution or preconditioner damping")
+    if not 0 < rtol < 1 or not 0 <= ridge < 1:
+        raise ValueError("invalid fit resolution or ridge")
     if core is not None and not 0 <= core <= len(x):
         raise ValueError("invalid deterministic core size")
     if not radial.shape[1]:
         raise ArithmeticError("no hidden features")
-    rhs = hx @ coeff - (x @ coeff) * e
-    if diagonal is not None:
-        d = e - diagonal[:, None]
-        rhs = rhs * d / (d.square() + damping**2)
     z, _ = whiten(x, truncate=True)
     q = x @ z
     dual = z @ q.mH

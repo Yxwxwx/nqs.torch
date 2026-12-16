@@ -151,6 +151,13 @@ def test_trace_cotangents_and_gauge(st):
         eps = 1.0e-5
         fd = (value(eps) - value(-eps)) / (2 * eps)
         _close(fd, (torch.stack((dx, dy)) * o.cotangent.conj()).sum().real)
+        if mode == "st":
+            slope = import_module("_st_readout").energy_translation_slope
+            _close(slope(x, y), -(x.conj() * o.cotangent[1]).sum().real)
+            _close(slope(x @ t, y @ t), slope(x, y))
+            upper = st.block.objective(x, y - eps * x).value
+            lower = st.block.objective(x, y + eps * x).value
+            _close(slope(x, y), (upper - lower) / (2 * eps))
     with pytest.raises(ArithmeticError):
         st.block.objective(x, y * 0)
     with pytest.raises(ArithmeticError):
@@ -377,6 +384,7 @@ def test_readout_sr_and_confirmations(st):
     start = torch.tensor([[0.65], [0.35]], dtype=R).sqrt()
     end = torch.tensor([[0.60], [0.40]], dtype=R).sqrt()
     check = sr.paired(torch.stack([x, hx]), 2, start, end, "st", 0.0)
+    assert sr.energy_translation_slope(start, -hx @ start) < 0
     assert check["change"][0] < 0 and check["status"] == "physical_regression"
     assert check["change"][3] > 0 and check["change"][4] > 0
 
@@ -384,6 +392,7 @@ def test_readout_sr_and_confirmations(st):
     mixed = torch.tensor([[0.03], [0.97]], dtype=R).sqrt()
     pure = x[:, 1:]
     check = sr.paired(torch.stack([x, hx]), 2, mixed, pure, "st", 0.0)
+    assert sr.energy_translation_slope(mixed, -hx @ mixed) > 0
     assert check["status"] == "accepted"
     assert check["change"][3] < 0 < check["change"][4]
 
@@ -594,6 +603,60 @@ def test_regularized_residual_fit(st):
         _close((x @ a + hidden @ b)[-1], torch.zeros(2, dtype=dtype))
         with pytest.raises(ArithmeticError, match="no independent"):
             fit(x, hx, x, c, e, ridge=ridge)
+
+
+def test_resonant_neural_response(st):
+    heads = import_module("_st_heads")
+    for dtype in (R, C):
+        eye = torch.eye(3, dtype=dtype)
+        start = eye[:, :1]
+        h = torch.zeros_like(eye)
+        h[0, 1] = torch.tensor(1j if dtype == C else 1.0, dtype=dtype)
+        h[1, 0] = h[0, 1].conj()
+
+        def measure(fn):
+            psi = fn(eye)
+            return torch.stack((psi, h @ psi))
+
+        def solve(include_raw):
+            def initial(z):
+                return z @ start
+
+            return heads.learn_columns(
+                measure(initial),
+                initial,
+                None,
+                features=lambda priority: (lambda z: z, eye),
+                measure=measure,
+                diagonal=h.diagonal().real,
+                rounds=1,
+                limit=3,
+                include_raw=include_raw,
+            )
+
+        # Every preconditioned label vanishes, even though ||H psi|| = 1.
+        net, block, history = solve(False)
+        assert history[0]["added"] == 1
+        _close(measure(net), block)
+        _close(history[-1]["energy"], torch.tensor([-1.0, 1.0], dtype=R))
+
+        # A nonresonant neighbor must retain its own signed damping.
+        radial = import_module("_st_radial")
+        damped = radial.response_labels(
+            eye[:, 1:], torch.tensor([0.0, -1.0], dtype=R), h.diagonal().real, 0.5
+        )
+        _close(damped[:, 0], eye[:, 1])
+        _close(damped[:, 1], -0.8 * eye[:, 2])
+
+        # Only one component is resonant. The two channels span both
+        # independent corrections and can be replayed without calling H.
+        h[0, 2] = h[2, 0] = 0.5
+        h[2, 2] = 2
+        net, block, history = solve(True)
+        assert history[0]["added"] == 2
+        _close(measure(net), block)
+        _close(history[-1]["energy"], torch.linalg.eigvalsh(h))
+        _close(net(eye[[1, 0]]), block[0, [1, 0]])
 
 
 def test_full_row_contour_bound_and_missing_source(st):

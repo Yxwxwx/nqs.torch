@@ -14,6 +14,20 @@ def channels(data, mode, shift):
     return x, hx if mode == "physical" else shift * x - hx
 
 
+def energy_translation_slope(x, y):
+    """Derivative of the block ST loss for H -> H + t I at fixed shift.
+
+    In coordinates with Y†Y = I, set B = Herm(Y†X). Replacing Y by
+    Y - t X changes its Gram by -2 t B and B by -t X†X to first order.
+    A negative derivative flags sensitivity to an upward energy drift.
+    It neither verifies the state identity nor predicts a particular step.
+    """
+    z, _ = whiten(y)
+    u = x @ z
+    b = herm((y @ z).mH @ u)
+    return 2 * b.abs().square().sum() - u.abs().square().sum()
+
+
 @dataclass
 class Update:
     delta: torch.Tensor
@@ -190,6 +204,8 @@ def trial(data, c, *, mode, shift, metric, ridge=1.0e-5, radius=0.1, horizontal=
         value=step.value,
     )
     x, y = channels(data, mode, shift)
+    if mode == "st":
+        info["energy_translation_slope"] = float(energy_translation_slope(x @ c, y @ c))
     for i in range(12):
         candidate = c + step.delta * 2.0 ** (-i)
         try:

@@ -7,7 +7,7 @@ from typing import Callable
 
 import torch
 from _st_block import extract, whiten
-from _st_radial import fit_readout
+from _st_radial import fit_targets, response_labels
 
 
 def residual_pivots(priority, used, count):
@@ -68,6 +68,7 @@ def learn_columns(
     fit_rtol=1.0e-8,
     core=None,
     ridge=0.0,
+    include_raw=False,
 ):
     """Grow an active space from fresh, replayable signed predictions.
 
@@ -86,6 +87,8 @@ def learn_columns(
     To continue after changing the row measure, pass the previous
     ResidualSpace and its two channels on the new measure. Fold the new
     whitening into the saved readouts without nesting the networks.
+    With include_raw, fit the unscaled and damped residuals simultaneously.
+    They share the feature budget, quadrature and active rank cap.
     """
     if damping <= 0 or rounds < 0 or limit < 2:
         raise ValueError("invalid response budget")
@@ -115,26 +118,25 @@ def learn_columns(
         if k == rounds:
             break
         focus = slice(max(0, first - 1), stop)
-        target = r[:, focus]
-        if diagonal is not None:
-            gap = e[focus] - diagonal[:, None]
-            target = target * gap / (gap.square() + damping**2)
-        target = target - x @ (x.mH @ target)
+        labels = response_labels(r[:, focus], e[focus], diagonal, damping, include_raw=include_raw)
+        target = labels - x @ (x.mH @ labels)
         norms = target.norm(dim=0)
         if not (norms > 1.0e-12).any():
-            record["stop"] = "stationary"
-            break
+            # A zero diagonal filter can hide a nonzero raw direction.
+            labels = r[:, focus]
+            target = labels - x @ (x.mH @ labels)
+            norms = target.norm(dim=0)
+            if not (norms > 1.0e-12).any():
+                record["stop"] = "stationary"
+                break
+            record["raw_fallback"] = True
         priority = (target / norms.clamp_min(1.0e-12)).norm(dim=1)
         fn, hidden = features(priority)
         try:
-            against, w, error = fit_readout(
+            against, w, error = fit_targets(
                 x,
-                hx,
                 hidden,
-                torch.eye(len(e), device=x.device, dtype=x.dtype)[:, focus],
-                e[focus],
-                diagonal=diagonal,
-                damping=damping,
+                labels,
                 rtol=fit_rtol,
                 core=core,
                 ridge=ridge,
