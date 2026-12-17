@@ -131,9 +131,12 @@ def family(h, seed, width, m, *, shared=False, sets=3, device="cpu", execution="
 @torch.no_grad()
 def _spatial_pull(spatial, rows, factors, weights, scale, phase, terms):
     """Unit-amplitude cotangent on real occupied rows, including rank N-1 nodes."""
+    from nqs_torch._backend import nvidia_arch
     from nqs_torch._kernels.triton.models.cofactors import cofactors
     from nqs_torch.models._ops._spin_slater import _tiles
 
+    # Keep the pivot reductions within a warp for small FP64 tiles on Ada.
+    warps = 1 if spatial.shape[-1] <= 16 and nvidia_arch(spatial.device) == (8, 9) else 4
     result = torch.zeros_like(spatial)
     sites = rows // 2
     for index, orbitals in enumerate(spatial.unbind(1)):
@@ -141,7 +144,7 @@ def _spatial_pull(spatial, rows, factors, weights, scale, phase, terms):
         occupied = orbitals.gather(1, lookup)
         back = torch.zeros_like(occupied)
         for matrix, spin, w in _tiles(occupied, rows & 1, factors, weights, terms):
-            derivative = cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+            derivative = cofactors(matrix, w.expand(matrix.shape[:2]), scale, num_warps=warps)
             back.add_((derivative * spin).sum(1))
         if phase is not None:
             back.mul_(phase[:, None, None])

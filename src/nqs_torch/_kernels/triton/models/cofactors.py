@@ -96,7 +96,7 @@ def _cofactors(matrix, weight, scale, result, order: tl.constexpr, block: tl.con
     tl.store(result + offset, value, active)
 
 
-def cofactors(matrix, weight, scale):
+def cofactors(matrix, weight, scale, *, num_warps=4):
     """Evaluate signed, weighted cofactors for physical [..., N, N] FP64 batches."""
     count = prod(matrix.shape[:-2])
     order = matrix.shape[-1]
@@ -110,6 +110,6 @@ def cofactors(matrix, weight, scale):
                 result,
                 order,
                 triton.next_power_of_2(order),
-                num_warps=4,
+                num_warps=num_warps,
             )
     return result
