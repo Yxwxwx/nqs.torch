@@ -436,7 +436,7 @@ def _objective_metadata(driver):
     return result
 
 
-def _excited_identity(driver, fingerprint):
+def _excited_identity(driver, fingerprint, *, legacy_block=False):
     if not fingerprint:
         raise ValueError("supply a stable fingerprint for the operator and excited-state inputs")
     model = driver.state.model
@@ -507,7 +507,9 @@ def _excited_identity(driver, fingerprint):
     }
     metadata = _objective_metadata(driver)
     if metadata:
-        identity["objective_metadata"] = metadata
+        identity["objective_metadata"] = dict(metadata)
+        if legacy_block:
+            identity["objective_metadata"].pop("force_estimator", None)
         identity["fixed_measure"] = driver.state._fixed_measure_batch is not None
         identity["execution"] = driver.state.execution
         identity["model_types"] = [name(module) for module in model.modules()]
@@ -744,9 +746,17 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     shared = local = local_plan = fixed = None
     saved_n_samples: int | None = None
     try:
-        if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
-            driver, fingerprint
-        ):
+        matches = expected["identity"] == _excited_identity(driver, fingerprint)
+        meta = _objective_metadata(driver)
+        old_block = (
+            meta.get("loss") == "block_trace_sum_v1"
+            and meta.get("force_estimator") == "frozen_two_channel"
+        )
+        if not matches and old_block:
+            matches = expected["identity"] == _excited_identity(
+                driver, fingerprint, legacy_block=True
+            )
+        if expected["world_size"] != parallel.size or not matches:
             raise ValueError("excited-state checkpoint fingerprint or world size does not match")
         with h5py.File(target, "r") as file:
             if _excited_metadata(file) != expected:
@@ -783,7 +793,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         if len(refs) != len(shared["references"]):
             raise ValueError("checkpoint reference count does not match objective")
         exc_meta = shared["excited"]
-        for key, value in _objective_metadata(driver).items():
+        if old_block:
+            exc_meta["objective"].setdefault("force_estimator", "frozen_two_channel")
+        for key, value in meta.items():
             if exc_meta["objective"].get(key) != value:
                 raise ValueError(f"excited-state checkpoint objective mismatch for {key}")
         saved_tx = exc_meta.get("transaction")

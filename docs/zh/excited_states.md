@@ -117,6 +117,20 @@ print(result.physical_energy, result.variance_phys, result.root_status)
 - **统计**。除固定批次外，评价器使用独立采样随机流。检查 `statistical_status`、`standard_errors` 以及 `diagnostics` 中物理态和变换态的 ESS。Jackknife 按 IID 块或整条链删除并重算各个比值。链序缺失或链全部冻结时无法给出可信标准误。可计算误差棒也不能证明采样已充分混合。
 - **验根**。错误本征态也能有零方差。无参考谱时返回 `unverified`。可传入同扇区完整升序的 `spectrum` 和从零计数的 `target_index`。MC 仅检查谱窗。精确求和时，以目标本征子空间到最近外部能级的间隙 $\Delta$ 计算上界，满足 $(\sigma_H^2+(E-E_t)^2)/\Delta^2\le10^{-3}$ 才标记为 `consistent`。这一判断依赖所给参考谱，简并时只能识别子空间。无相互作用的旁观片段若自身有方差，即使平移其平均能量也会影响目标函数。
 
+### 实验性多态 Block ST
+
+在 `MultiState` 中放入 $m$ 个模型，使用物理组态、全支撑测度与精确一跳作用。将下方的 `target` 传给 `ExcitedVMC(objective=target, ...)`。固定窗指向 $\omega$ 上方最近的 $m$ 个态。窗边界应避开极点和简并簇。
+
+```python
+from nqs_torch.objective._block_shifted import BlockShiftedTarget
+
+target = BlockShiftedTarget(omega, metric="shifted", force_estimator="horizontal_zv")
+```
+
+默认的 `frozen_two_channel` 对固定批次的迹求导。`horizontal_zv` 利用全空间自伴性，先推导力再采样。两者全求和时一致。随机批次下，水平力通常有有限样本偏差，同批 loss 的变化不能可靠判断这一步是否有效。使用限步更新与独立复测。Shifted SR 的切向和 MinSR 目标共用白化基，Physical SR 使用一般右端。
+
+精确不变簇在满秩批次上的水平力为零，错根也满足。正权不同组态数不超过 $m$ 的随机批次会触发 `support_saturated`。检查 `positive_support`、`leverage_ess`、`column_ess` 和独立物理 Ritz 结果。恢复训练时需匹配估计器。缺少该字段的旧 Block ST 检查点按默认值读取。
+
 ## 抽样测度、提案混合与链运动诊断
 
 - **物理组态混合测度（`GuidedMixture`）。** 为路线 A、C 与 `estimate_subspace` 抽取 `[B, L]` 物理样本。基于归一化全支撑 guide $r(x)$（默认 `H.space.constrained_proposal`）与有限非零分量 witness，真实 guide 占比满足与空间维数无关的上界 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$。可通过 `component_weights`（如预采样估算的各态质量倒数）与 `fixed_component_log_scales` 均衡多态评估权重；当所有分量均为归一化自回归模型时，`mode="auto"` 自动启用精确 `ar_mixture`。

@@ -117,6 +117,20 @@ With $A=\omega I-H$, training minimizes $\Omega=\operatorname{Re}\langle\psi|A|\
 - **Validation.** The estimator uses a private sampler stream unless the batch is fixed. Check `statistical_status`, `standard_errors`, and physical/action ESS in `diagnostics`. Jackknife replicates remove IID blocks or whole chains and recompute the ratios. Missing chain order or frozen chains can make errors unavailable. A valid error estimate alone cannot establish mixing.
 - **Identity.** A wrong eigenstate can also have zero variance. Without a spectrum the root is `unverified`. Pass a complete sorted `spectrum` in the same sector and optionally a zero-based `target_index`. MC can only check the window. For exact sums, `consistent` requires $(\sigma_H^2+(E-E_t)^2)/\Delta^2\le10^{-3}$ using the gap to the nearest level outside the target eigenspace. This bound depends on the supplied spectrum. Degenerate roots identify a subspace. An approximate spectator fragment can change the objective even after translating its mean energy.
 
+### Experimental multi-state Block ST
+
+Supply $m$ models in `MultiState`, full-support physical samples and exact one-hop action. Pass the following target to `ExcitedVMC(objective=target, ...)`. A fixed window targets the nearest $m$ states above $\omega$. Avoid poles and boundaries that split a degenerate cluster.
+
+```python
+from nqs_torch.objective._block_shifted import BlockShiftedTarget
+
+target = BlockShiftedTarget(omega, metric="shifted", force_estimator="horizontal_zv")
+```
+
+The default `frozen_two_channel` differentiates the fixed-batch trace. The optional `horizontal_zv` uses self-adjointness before sampling. The forces agree under exact summation. Finite samples generally introduce bias and the same-batch loss can give a misleading step test. Bound steps and check changes on independent rows. Shifted SR shares one whitening frame between the tangent and the MinSR target. Physical SR uses a general right-hand side.
+
+The horizontal force vanishes for every invariant block on full-rank batches, including wrong roots. Random batches with at most $m$ distinct positive-weight configurations raise `support_saturated`. Inspect `positive_support`, `leverage_ess`, `column_ess` and independent physical Ritz estimates. Resume with the same force estimator. Old Block ST checkpoints without this field use the default.
+
 ## Samplers, proposal mixtures, and chain diagnostics
 
 - **Physical mixture (`GuidedMixture`).** Samples single configurations `[B, L]` for Routes A and C and for `estimate_subspace`. With a normalized full-support guide $r(x)$ (default `H.space.constrained_proposal`) and finite component witnesses, guide mass satisfies $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$ independent of Hilbert dimension. Pass `component_weights` (e.g. inverse pilot masses) and `fixed_component_log_scales` to balance multi-root evaluation measures; `mode="auto"` selects exact `ar_mixture` when all components are normalized autoregressive decoders.

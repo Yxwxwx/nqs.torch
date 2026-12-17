@@ -6,7 +6,12 @@ from dataclasses import replace
 
 import torch
 
-from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
+from nqs_torch._precision.failure import (
+    NumericalSolverError,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import realify_residual
 
@@ -366,7 +371,29 @@ def solve_natural_gradient(
             )
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
-        return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
+        if not getattr(tangent, "refine_primal", False):
+            return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
+
+        # A tiny force can be the difference of large lifted terms. Check the
+        # actual RHS even if the reconstructed X.T @ y passed its own check.
+        ridge = diagonal_shift(solver.diag_shift)
+        try:
+            result = solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
+        except NumericalSolverError:
+            if not solver._replicated_cholesky:
+                raise
+        else:
+            residual = relative_residual(
+                lambda d: qgt.matvec(d, diag_shift=ridge), result.direction, force
+            )
+            if residual <= min(1e-8, solver.tolerance):
+                return replace(result, residual=residual)
+            del result
+        del X, qgt
+        refined = _general_minsr(solver, tangent, force, parallel, budget)
+        return replace(
+            refined, residual_check_reason=f"target_refinement:{refined.residual_check_reason}"
+        )
 
     raise TypeError(
         f"unsupported natural-gradient preconditioner {type(preconditioner).__name__}; "

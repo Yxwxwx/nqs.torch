@@ -202,3 +202,42 @@ def inertia(x, hx, window, *, group=None, threshold=0.0):
     width = (b - a) * 0.5
     eigen = torch.linalg.svdvals(r).square() - width**2
     return eigen, int((eigen < -max(threshold, 1.0e-12 * width**2)).sum())
+
+
+def paired_change(old, new, *, group=None, rtol=1e-10):
+    """Raw and locally horizontal changes on identical weighted rows at one shift.
+
+    Rebuild both frames on each resample. The horizontal change is a local
+    comparison, not a scalar potential to integrate along a trajectory.
+    """
+    x, y = old
+    a, b = new
+    if not x.shape == y.shape == a.shape == b.shape:
+        raise ValueError("paired measurements need common rows and head counts")
+    z = whiten(y, group=group)[0]
+    t = whiten(b, group=group)[0]
+    q, u, v, w = y @ z, x @ z, b @ t, a @ t
+    left, sigma, right = torch.linalg.svd(cross(q, v, group))
+    if sigma[-1] <= rtol:
+        raise ArithmeticError("alignment_unresolved")
+    rotation = right.mH @ left.mH
+    v, w = v @ rotation, w @ rotation
+    raw = (cross(v, w, group) - cross(q, u, group)).trace().real
+    horizontal = cross(v - q, w + u, group).trace().real
+    return raw, horizontal, sigma
+
+
+def physical_defect(x, y, *, group=None):
+    """Separate sampled least-squares leakage and skew in the physical frame.
+
+    The returned right map acts in the original column gauge. Independent rows
+    must use that same gauge. Neither diagnostic replaces physical Ritz tests.
+    """
+    z = whiten(x, group=group)[0]
+    q, v = x @ z, y @ z
+    c = cross(q, v, group)
+    ls = v - q @ c
+    skew = (c - c.mH) / 2
+    residual = v - q @ herm(c)
+    mapping = torch.linalg.solve(z, z @ c, left=False)
+    return mapping, cross(ls, ls, group), skew.mH @ skew, cross(residual, residual, group)

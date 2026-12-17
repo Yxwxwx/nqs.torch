@@ -50,9 +50,13 @@ def whiten(x, *, rtol=1.0e-10, truncate=False, group=None):
 class Metric:
     """Apply the Grassmann differential and its adjoint with real parameters."""
 
-    def __init__(self, base, *, project=True, group=None):
+    def __init__(self, base, *, project=True, group=None, whitening=None):
         self.group = group
-        self.z = whiten(base, group=group)[0] if project else None
+        self.z = whitening
+        if project and self.z is None:
+            self.z = whiten(base, group=group)[0]
+        elif not project and whitening is not None:
+            raise ValueError("whitening requires projection")
         self.q = base @ self.z if self.z is not None else None
 
     def remove_vertical(self, d):

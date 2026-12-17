@@ -188,8 +188,11 @@ def _distributed(rank, url):
                 local = ix[:m] if rank == 0 else ix[m:]
                 ref.set_fixed_batch(MeasureBatch(ix[:, None], ix.double()))
                 s.set_fixed_batch(MeasureBatch(local[:, None], local.double()))
-                for geometry in ("physical", "shifted"):
-                    obj = BlockShiftedTarget(-0.5, geometry)
+                for obj in (
+                    BlockShiftedTarget(-0.5, "physical"),
+                    BlockShiftedTarget(-0.5),
+                    BlockShiftedTarget(-0.5, force_estimator="horizontal_zv"),
+                ):
                     ev = obj.evaluate(h, s, need_tangent=True)
                     full = obj.evaluate(h, ref, need_tangent=True)
                     _check(ev.force, full.force)
@@ -285,6 +288,12 @@ def test_wavefunction_families():
 def _check_family(h, columns):
     state = MultiState(h.space, model=columns, sampling=ExactSum())
     ev = BlockShiftedTarget(-1.0).evaluate(h, state, need_tangent=True)
+    zv = BlockShiftedTarget(-1.0, force_estimator="horizontal_zv").evaluate(
+        h, state, need_tangent=True
+    )
+    _check(zv.force, ev.force)
+    assert zv.tangent is not None and zv.target is not None
+    _check(zv.tangent.adjoint_euclidean(zv.target), ev.force)
     op = ev.tangent
     assert op is not None
     u = ev.force / ev.force.norm()

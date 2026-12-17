@@ -147,9 +147,8 @@ class BlockRows:
             raise NumericalValueError("nonfinite block VJP")
         return result
 
-    def tangent(self, base, physical):
+    def tangent(self, base, physical, metric: Metric, *, general_rhs):
         parallel = self.parallel
-        metric = Metric(base, group=parallel.group)
 
         def push(vector):
             with coordination_scope(parallel, base.device):
@@ -199,5 +198,6 @@ class BlockRows:
             design_construction_peak_bytes=8 * (rows + 5) * p,
             residual_shape=tuple(base.shape),
             complex_residual=base.is_complex(),
-            general_rhs=True,
+            general_rhs=general_rhs,
+            refine_primal=not general_rhs,
         )

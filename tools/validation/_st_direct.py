@@ -9,7 +9,7 @@ from shifted_full import molecular_problem
 from torch import nn
 
 from nqs_torch import HamiltonianDriver
-from nqs_torch.gradient._grassmann import Metric
+from nqs_torch._dispatch import use_triton_cofactors
 from nqs_torch.models import SharedBackboneStates, SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin
 from nqs_torch.objective._block_shifted import BlockShiftedTarget
@@ -128,6 +128,27 @@ def family(h, seed, width, m, *, shared=False, sets=3, device="cpu", execution="
     return model.to(device).eval()
 
 
+@torch.no_grad()
+def _spatial_pull(spatial, rows, factors, weights, scale, phase, terms):
+    """Unit-amplitude cotangent on real occupied rows, including rank N-1 nodes."""
+    from nqs_torch._kernels.triton.models.cofactors import cofactors
+    from nqs_torch.models._ops._spin_slater import _tiles
+
+    result = torch.zeros_like(spatial)
+    sites = rows // 2
+    for index, orbitals in enumerate(spatial.unbind(1)):
+        lookup = sites[..., None].expand(-1, -1, orbitals.shape[-1])
+        occupied = orbitals.gather(1, lookup)
+        back = torch.zeros_like(occupied)
+        for matrix, spin, w in _tiles(occupied, rows & 1, factors, weights, terms):
+            derivative = cofactors(matrix, w.expand(matrix.shape[:2]), scale)
+            back.add_((derivative * spin).sum(1))
+        if phase is not None:
+            back.mul_(phase[:, None, None])
+        result[:, index].scatter_add_(1, lookup, back)
+    return result
+
+
 @torch.enable_grad()
 def _factors(head, hidden, x, scale):
     """Rowwise VJP with respect to both affine preactivations, including determinant nodes."""
@@ -143,8 +164,36 @@ def _factors(head, hidden, x, scale):
         outputs.extend((z, u))
         return u.reshape(len(u), *head.backbone.shape)
 
-    value = head._evaluate(x, scale, orbital_fn=decode)
-    grad = torch.autograd.grad(value.sum(), outputs)
+    # Scale is already fixed by BlockRows. No determinant value is needed
+    # for the derivative of a scaled amplitude, even at a node.
+    factors, weights = head._spin_tensors()
+    limit, terms = head._tile_sizes(len(x))
+    if (
+        x.is_cuda
+        and not len(head._core_spin)
+        and head.n_effective_electrons == head.n_spatial_columns
+        and use_triton_cofactors(factors, factors, head.execution)
+    ):
+        occupations, rows, phase = head._encode_rows(x, False)
+        spatial = decode(occupations)
+        cotangent = torch.cat(
+            [
+                _spatial_pull(
+                    spatial[i : i + limit],
+                    rows[i : i + limit],
+                    factors,
+                    weights,
+                    scale,
+                    None if phase is None else phase[i : i + limit],
+                    terms,
+                )
+                for i in range(0, len(x), limit)
+            ]
+        )
+        grad = torch.autograd.grad(spatial, outputs, cotangent)
+    else:
+        value = head._evaluate(x, scale, orbital_fn=decode)
+        grad = torch.autograd.grad(value.sum(), outputs)
     return tuple(torch.cat(parts[i::2]) for parts in (inputs, grad) for i in range(2))
 
 
@@ -229,7 +278,7 @@ def _project(raw, metric):
 class DirectTrial(BlockShiftedTarget):
     """Use bra derivatives to replay a fixed small design, never an edge Jacobian."""
 
-    def _linearize(self, rows, pair, base, need_tangent):
+    def _linearize(self, rows, pair, base, need_tangent, metric, target):
         physical = self.metric == "physical"
         p = rows.layout.n_parameters
         size = base.numel() * p * 8
@@ -245,7 +294,7 @@ class DirectTrial(BlockShiftedTarget):
             or peak > rows.plan["solver_budget_bytes"]
             or rows.plan["preconditioner"] == "MatrixFreeSR"
         ):
-            return super()._linearize(rows, pair, base, need_tangent)
+            return super()._linearize(rows, pair, base, need_tangent, metric, target)
         # The generic planner cannot predict the number of unique neighbor kets.
         # Record the extra solver workspace as soon as the action supplies it.
         plan = rows.plan
@@ -254,11 +303,14 @@ class DirectTrial(BlockShiftedTarget):
         stages["design_and_solver"] = max(stages["design_and_solver"], used)
         plan["planned_peak_bytes"] = max(stages.values())
         plan["bra_factor_workspace_bytes"] = peak
-        tangent = rows.tangent(base, physical)
-        metric = Metric(base)
+        tangent = rows.tangent(base, physical, metric, general_rhs=target is None)
         if physical:
             force = rows.pull(pair)
             raw = _affine_design(rows, base, True)
+        elif target is not None:
+            raw = _affine_design(rows, base, False)
+            force = raw.flatten(0, 1).T @ pair[1].flatten()
+            rows.paths["shifted_only"] = True
         else:
             center = _affine_design(rows, base, True)
             force = center.flatten(0, 1).T @ pair[0].flatten()

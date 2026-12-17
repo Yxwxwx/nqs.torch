@@ -95,7 +95,9 @@ def run(args):
     )
     x = sampler.configurations(h.space, device=torch.device("cpu"))
     rows = OneHop.build(h, x, torch.ones(len(x), dtype=torch.float64))
-    search = _TraceSearch(DirectTrial(args.omega, args.metric), rows, model)
+    search = _TraceSearch(
+        DirectTrial(args.omega, args.metric, force_estimator=args.force_estimator), rows, model
+    )
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05, foreach=False)
     optimizer.register_step_pre_hook(search.choose_rate)
     engine = ExcitedVMC(
@@ -123,6 +125,7 @@ def run(args):
                 row = dict(
                     step=step.iteration,
                     loss_before=step.loss,
+                    force_estimator=step.diagnostics["force_estimator"],
                     ritz_before=step.diagnostics["ritz"].tolist(),
                     rate=group["lr"],
                     backtracks=group["backtracks"],
@@ -142,6 +145,11 @@ if __name__ == "__main__":
     parser.add_argument("--case", default="hubbard")
     parser.add_argument("--omega", type=float, required=True)
     parser.add_argument("--metric", choices=("physical", "shifted"), default="shifted")
+    parser.add_argument(
+        "--force-estimator",
+        choices=("frozen_two_channel", "horizontal_zv"),
+        default="frozen_two_channel",
+    )
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--width", type=int, default=12)
