@@ -333,6 +333,19 @@ class ExcitedVMC:
                     raw_dir = evaluation.force if solver_res is None else solver_res.direction
 
                     def _prepare_update(result):
+                        if self.preconditioner is not None and getattr(
+                            result.tangent, "general_rhs", False
+                        ):
+                            ridge = self.preconditioner.diag_shift
+                            resolved = result.force - ridge * raw_dir
+                            step_diagnostics["regularized_visible_norm"] = resolved.norm()
+                            if (
+                                result.force.norm() > 1e-14
+                                and resolved.norm() <= 1e-8 * result.force.norm()
+                            ):
+                                raise _InvalidExcitedUpdate(
+                                    "force invisible to the projected tangent"
+                                )
                         gradients = result.layout.unflatten(raw_dir)
                         ok = torch.isfinite(result.loss) & torch.isfinite(result.force).all()
                         ok &= finite_direction(raw_dir, gradients)

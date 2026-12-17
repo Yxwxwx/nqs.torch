@@ -446,6 +446,7 @@ class AmplitudeTangentOperator:
     design_block_min_columns: int = 0
     residual_shape: tuple[int, ...] | None = None
     complex_residual: bool = False
+    general_rhs: bool = False
     _design_cache: torch.Tensor | None = None
     _revision: tuple[tuple[int, int], ...] = ()
 

@@ -34,6 +34,10 @@ def validate_shift(omega, eta):
 def _validate_state(state):
     if state.n_states != 1 or state.action_method != "exact":
         raise ValueError("ShiftedTarget requires one state and action_method='exact'")
+    return _physical_layout(state)
+
+
+def _physical_layout(state):
     if state._fixed_tuple_batch is not None or isinstance(state.sampling, NESMetropolis):
         raise TypeError("ShiftedTarget requires physical samples, not NES tuples")
     if state._fixed_measure_batch is None and isinstance(state.sampling, GuidedMixture):
@@ -51,7 +55,7 @@ def _validate_batch(state, batch):
     if not isinstance(batch, MeasureBatch):
         raise TypeError("expected a physical MeasureBatch")
     if (
-        batch.configurations.device != state.sampler_rng.device
+        batch.configurations.device != torch.empty(0, device=state.device).device
         or not batch.log_measure.isfinite().all()
     ):
         raise ValueError("the physical batch must be on the model device with finite log_measure")

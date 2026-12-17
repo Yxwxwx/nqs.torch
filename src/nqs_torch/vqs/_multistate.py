@@ -307,6 +307,9 @@ class MultiState:
         k = self.n_states
         n_sites = len(self.space.dims)
         channels = getattr(objective, "residual_channels", None)
+        block_channels = getattr(objective, "channels_per_state", None)
+        if block_channels is not None:
+            channels = k * block_channels
         fixed = self._fixed_measure_batch
         is_exact = fixed is None and getattr(self.sampling, "is_exact_sum", False)
         n_params_scalar = sum(p.numel() * (2 if p.is_complex() else 1) for p in params)
@@ -327,7 +330,7 @@ class MultiState:
         if channels is not None:
             is_complex_design = True
         ri_factor = 2 if is_complex_design else 1
-        is_nes_obj = (
+        is_nes_obj = block_channels is None and (
             (objective is not None and type(objective).__name__ == "NES")
             or isinstance(self.sampling, NESMetropolis)
             or k > 1
@@ -442,7 +445,10 @@ class MultiState:
         if channels is not None:
             # A short center batch may touch thousands of distinct kets. Limit
             # AD tiles by the requested cap and available scratch, not by B.
-            bytes_per_ket = forward_row_bytes + (64 * n_params_scalar if need_tangent else 0)
+            # Block trace contracts ket cotangents before each VJP. It never
+            # materializes a ket-by-parameter Jacobian, even for an explicit design.
+            per_ket_jacobian = need_tangent and block_channels is None
+            bytes_per_ket = forward_row_bytes + (64 * n_params_scalar if per_ket_jacobian else 0)
             room = (workspace - action_row_bytes) // (2 * bytes_per_ket)
             neighbor_chunk = max(chunk, min(ket_cap, chunk * (1 + row_cap), room))
         elif self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
@@ -487,7 +493,7 @@ class MultiState:
         )
         if channels is not None and materializes_design:
             design_construction_peak_bytes = (
-                48 * design_rows_local + 64 * neighbor_chunk + 32
+                48 * design_rows_local + (64 * neighbor_chunk if block_channels is None else 0) + 32
             ) * n_params_scalar
         global_design_rows = design_rows_local * max(1, self.parallel.size)
         solver_extra_bytes = 0
