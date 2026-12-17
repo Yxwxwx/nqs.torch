@@ -39,6 +39,7 @@ class NeuralSpace:
     save: Callable | None = None
     expansions: int = 1
     max_rank: int = 32
+    outer: Callable | None = None
 
 
 class STNQS:
@@ -275,7 +276,8 @@ class STNQS:
                 self.costs["location"] = perf_counter() - located
             if info["role"] == "native_auto":
                 stage = "refinement"
-                proposal = self.refine(frozen, info)
+                outer = self.state.outer
+                proposal = self.refine(frozen, info) if outer is None else outer(self, frozen, info)
                 stage = "rotation"
                 fit = self._draw(stage)
                 rotation = extract(*(fit.data @ proposal), required=proposal.shape[1])

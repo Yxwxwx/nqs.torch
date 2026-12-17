@@ -61,7 +61,7 @@ class SpinRadial(nn.Module):
 
     def __init__(self, centers, ms2, *, rho=0.02):
         super().__init__()
-        if not 0 < rho < 1 or centers.ndim != 2 or not centers.numel() or ms2 < 0:
+        if not 0 <= rho < 1 or centers.ndim != 2 or not centers.numel() or ms2 < 0:
             raise ValueError("invalid spin radial centers")
         x = centers.cpu()
         if (
@@ -91,7 +91,7 @@ class SpinRadial(nn.Module):
         code = (occ[:, :, None] > torch.arange(2)).flatten(1).double()
         pop = torch.tensor([n.bit_count() for n in range(256)])
         self.length = length
-        self.log_rho = math.log(rho)
+        self.log_rho = math.log(rho) if rho else None
         self.register_buffer("radial", code.mT.contiguous())
         self.register_buffer("electrons", code.sum(1))
         self.register_buffer("template", template)
@@ -105,7 +105,9 @@ class SpinRadial(nn.Module):
         )
         self.register_buffer(
             "decay",
-            (torch.arange(2 * length + 1, dtype=torch.float64) * self.log_rho).exp(),
+            (torch.arange(2 * length + 1, dtype=torch.float64) * self.log_rho).exp()
+            if self.log_rho is not None
+            else (torch.arange(2 * length + 1) == 0).double(),
         )
         self.to(centers.device)
 
@@ -150,7 +152,11 @@ class SpinRadial(nn.Module):
     def _dense(self, x, *, width_tangent=False):
         codes = (occupations(x)[:, :, None] > self.levels).flatten(1).double()
         distance = self.electrons - codes @ self.radial
-        radial = (distance * self.log_rho).exp()
+        radial = (
+            (distance * self.log_rho).exp()
+            if self.log_rho is not None
+            else (distance == 0).double()
+        )
         if width_tangent:
             radial = distance * radial
         slots = _slots(x)

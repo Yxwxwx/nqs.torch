@@ -108,6 +108,8 @@ def learn_columns(
     core=None,
     ridge=0.0,
     include_raw=False,
+    save_maps=False,
+    stop_before_growth=None,
 ):
     """Grow an active space from fresh, replayable signed predictions.
 
@@ -127,6 +129,9 @@ def learn_columns(
     ResidualSpace and its two channels on the new measure. Fold the new
     whitening into the saved readouts without nesting the networks.
     With include_raw, fit the unscaled and damped residuals simultaneously.
+    stop_before_growth may stop at a complete, replayable Ritz frame.
+    With save_maps, retain the input whitening and per-step maps from the
+    untruncated bank for offline replay. No ket table or image is copied.
     They share the feature budget, quadrature and active rank cap.
     If all labels vanish, probe independent hidden units before stopping.
     The callback receives uniform priority in that case.
@@ -155,8 +160,15 @@ def learn_columns(
             raise ArithmeticError("missing response guard")
         r = hx - x * e
         record: dict = dict(iteration=k, energy=e, residual=r.norm(dim=0), rank=len(e))
+        if save_maps:
+            record["ritz_map"] = spec.coeff
+            if k == 0:
+                record["input_map"] = t
         history.append(record)
         if k == rounds:
+            break
+        if stop_before_growth is not None and stop_before_growth(k):
+            record["stop"] = "growth budget"
             break
         if stop >= limit:
             record["stop"] = "no room beyond the guard"
@@ -216,6 +228,8 @@ def learn_columns(
         z = vh[:rank].mH / s[:rank]
         keep = min(len(e), limit - rank)
         t = torch.cat([torch.eye(len(e), device=x.device, dtype=x.dtype)[:, :keep], against @ z], 1)
+        if save_maps:
+            record.update(hidden_map=w, projected=against, innovation_map=z)
         space = space.transform(t)
         space.parts.append((fn, torch.nn.functional.pad(w @ z, (keep, 0))))
         block = block @ t + torch.nn.functional.pad(new @ z, (keep, 0))
@@ -227,3 +241,29 @@ def learn_columns(
             readout_norm=torch.linalg.matrix_norm(w @ z),
         )
     return space, block, history
+
+
+def growth_maps(history):
+    """Yield pre/post restart readouts in the cumulative bare prediction basis.
+
+    Rows of these maps address [initial, hidden_1 @ w_1, ...]. Thus even
+    directions later removed by truncation can be re-evaluated on unseen
+    kets without rerunning a fit or using sampled rows as wavefunctions.
+    """
+    if not history or "input_map" not in history[0]:
+        raise ValueError("learn_columns(..., save_maps=True) required")
+    current = history[0]["input_map"]
+    for record in history:
+        current = current @ record["ritz_map"]
+        if "hidden_map" not in record:
+            yield current, current
+            return
+        k = record["hidden_map"].size(1)
+        keep = record["retained"]
+        extended = torch.nn.functional.pad(current, (0, 0, 0, k))
+        pred = torch.eye(k, device=current.device, dtype=current.dtype)
+        augmented = torch.cat([current @ record["projected"], pred], 0)
+        increment = augmented @ record["innovation_map"]
+        before = torch.cat([extended, increment], 1)
+        current = torch.cat([extended[:, :keep], increment], 1)
+        yield before, current
