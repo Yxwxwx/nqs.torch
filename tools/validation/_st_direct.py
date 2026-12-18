@@ -10,6 +10,7 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch._dispatch import use_triton_cofactors
+from nqs_torch.hamiltonian._local_rows import _row_capacity
 from nqs_torch.models import SharedBackboneStates, SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin
 from nqs_torch.objective._block_shifted import BlockShiftedTarget
@@ -288,19 +289,34 @@ class DirectTrial(BlockShiftedTarget):
         # Include retained unprojected bra derivatives and both affine layers'
         # factors. The independent rank-generic path handles other workloads.
         count = len(base) if physical else rows.stats["kets"]
-        peak = 6 * size + count * 8 * 4096 + (256 << 20)
+        fixed = 6 * size + (256 << 20)
+        per_ket = 8 * 4096
+        peak = fixed + count * per_ket
         if (
             not need_tangent
             or rows.parallel.size != 1
             or base.is_complex()
             or rows.plan is None
-            or peak > rows.plan["solver_budget_bytes"]
             or rows.plan["preconditioner"] == "MatrixFreeSR"
         ):
             return super()._linearize(rows, pair, base, need_tangent, metric, target)
         # The generic planner cannot predict the number of unique neighbor kets.
         # Record the extra solver workspace as soon as the action supplies it.
         plan = rows.plan
+        budget = plan["solver_budget_bytes"]
+        if peak > budget:
+            # The forward pass already fixed the global column scales. Replay
+            # smaller bra stencils for factors only, retaining one joint design.
+            degree = _row_capacity(rows.h)
+            if physical or degree is None:
+                return super()._linearize(rows, pair, base, need_tangent, metric, target)
+            tile = (budget - fixed) // ((degree + 1) * per_ket)
+            if tile < 1:
+                return super()._linearize(rows, pair, base, need_tangent, metric, target)
+            rows.cache = None
+            rows.tile = min(rows.tile, tile)
+            rows.paths["factor_tile"] = rows.tile
+            peak = fixed + rows.tile * (degree + 1) * per_ket
         stages = plan["stage_peaks_bytes"]
         used = stages["objective"] + peak
         stages["design_and_solver"] = max(stages["design_and_solver"], used)

@@ -421,6 +421,14 @@ class TableCoreGuide(CoreGuide):
         m = n - size
         if m < 32 or m % 16 or generator.device != self.ranks.device:
             raise ValueError("expected aligned random tail and generator")
+        return self.draw_iid(n, generator)
+
+    def draw_iid(self, n, generator):
+        """Unblocked quadrature for independent whole-pool replicates."""
+        size = len(self.ranks)
+        m = n - size
+        if m < 1 or generator.device != self.ranks.device:
+            raise ValueError("expected a positive random tail and aligned generator")
         z = torch.rand((2, m), device=generator.device, dtype=torch.float64, generator=generator)
         i = torch.randint(self.tail, (m,), device=z.device, generator=generator)
         broad = i + torch.searchsorted(self.offsets, i, right=True)
