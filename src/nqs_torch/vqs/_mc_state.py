@@ -5,7 +5,7 @@ from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial, wraps
 from operator import index
-from typing import Any, Callable, Concatenate, Literal, cast
+from typing import Any, Callable, Concatenate, Literal
 
 import torch
 
@@ -633,15 +633,8 @@ class MCState:
             return fn(*args, **kwargs)
         if coordinated():
             return before_collective(fn, *args, **kwargs)
-        result = error = None
-        try:
-            result = fn(*args, **kwargs)
-        except Exception as exc:
-            error = exc
-        failed = torch.tensor(error is not None, device=self.sampler_rng.device, dtype=torch.int32)
-        if self.parallel.max_(failed).item():
-            raise RuntimeError("rank-local sample or estimate failed") from error
-        return cast(T, result)
+        with coordination_scope(self.parallel, self.sampler_rng.device):
+            return before_collective(fn, *args, **kwargs)
 
     @_precision_role("value")
     def _sample_for_estimate(self, estimator):

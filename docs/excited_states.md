@@ -2,11 +2,12 @@
 
 [简体中文](zh/excited_states.md) · [Documentation](README.md) · [Example](../examples/nes_sa_nnbf.py)
 
-Lattice and electronic-structure Hamiltonians share three variational routes through `MultiState` and `ExcitedVMC`.
+Lattice and electronic-structure Hamiltonians share a variational interface through `MultiState` and `ExcitedVMC`.
 
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)** — sequential state-by-state deflation against immutable, storage-disjoint frozen lower states (`FrozenState`).
 - **Route B (`NES`)** — joint Natural Excited States optimization minimizing $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$ (or mean-reduced $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$ with matched force and metric scaling).
 - **Route C (`ShiftedTarget`)** optimizes one state in a known spectral window without storing lower states.
+- **Experimental [Block IPI](ipi.md)** tracks an initialized branch or cluster along a Hamiltonian path.
 
 ## Quick start
 

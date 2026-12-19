@@ -2,11 +2,12 @@
 
 [English](../excited_states.md) · [技术文档](README.md) · [示例脚本](../../examples/nes_sa_nnbf.py)
 
-各类格点与分子 Hamiltonian 可通过同一套 MultiState 与 ExcitedVMC 接口使用三条变分路线。
+各类格点与分子 Hamiltonian 可通过同一套 MultiState 与 ExcitedVMC 接口使用以下方法。
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）** — 针对不可变、存储隔离的冻结低态（`FrozenState`）逐态顺序正交惩罚（deflation）。
 - **路线 B（`NES`）** — Natural Excited States 联合子空间优化，最小化迹目标 $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$（或按态平均 $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$，同步缩放梯度力与度量）。
 - **路线 C（`ShiftedTarget`）** 在已知谱窗内优化单态，无需保存低态。
+- **实验性 [Block IPI](ipi.md)** 可沿已知起始分支跟踪单态或目标簇。
 
 ## 快速上手
 
