@@ -470,6 +470,8 @@ def _excited_identity(driver, fingerprint, *, legacy_block=False):
             "gram_storage": getattr(prec, "gram_storage", None),
         }
     )
+    if prec is not None and prec_id is not None and hasattr(prec, "checkpoint_metadata"):
+        prec_id["metadata"] = prec.checkpoint_metadata()
     sched = getattr(driver.objective, "beta_schedule", None)
     fixed_betas = (
         None

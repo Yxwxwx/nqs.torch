@@ -13,7 +13,7 @@ import torch
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import FrozenSnapshot
-from nqs_torch.optimizer import solve_natural_gradient
+from nqs_torch.optimizer import IPISolver, solve_natural_gradient
 
 from ._loop import StepMonitor, apply_direction, chain_acceptance, finite_direction, run_steps
 
@@ -103,6 +103,7 @@ class ExcitedVMC:
         self.objective = objective
         self.optimizer = optimizer
         self.preconditioner = preconditioner
+        self._validate_pair()
         self.max_retries = index(max_retries)
         if self.max_retries < 0:
             raise ValueError("max_retries must be nonnegative")
@@ -114,6 +115,25 @@ class ExcitedVMC:
         self._uncontinuable = False
         self._uncontinuable_reason: str | None = None
         self.last_failure_info: dict[str, Any] | None = None
+
+    def _validate_pair(self):
+        required = getattr(self.objective, "ipi_method", None)
+        solver = self.preconditioner
+        if required is None and not isinstance(solver, IPISolver):
+            return
+        if not isinstance(solver, IPISolver) or solver.method != required:
+            raise TypeError("IPI objective requires a matching IPISolver")
+        if not isinstance(self.optimizer, torch.optim.SGD) or any(
+            group.get(key)
+            for group in self.optimizer.param_groups
+            for key in ("maximize", "momentum", "weight_decay")
+        ):
+            raise TypeError("IPI requires plain SGD without momentum or weight decay")
+        parameters = [p for group in self.optimizer.param_groups for p in group["params"]]
+        if {id(p) for p in parameters} != {
+            id(p) for p in self.state.model.parameters() if p.requires_grad
+        } or len({id(p) for p in parameters}) != len(parameters):
+            raise ValueError("IPI optimizer must contain exactly the trainable parameters")
 
     @property
     def uncontinuable(self) -> bool:
@@ -250,6 +270,7 @@ class ExcitedVMC:
         with coordination_scope(parallel, device):
             # Agree on feasibility before installing a shared memory plan.
             try:
+                before_collective(self._validate_pair)
                 if self.state.memory is not None:
                     local_plan = before_collective(
                         self.state.prepare_memory_plan,
@@ -293,6 +314,11 @@ class ExcitedVMC:
                     def _check_evaluation(result):
                         if result.layout.n_parameters == 0:
                             raise ValueError("ExcitedVMC needs at least one trainable parameter")
+                        if (
+                            isinstance(self.preconditioner, IPISolver)
+                            and getattr(result, "ipi", None) is None
+                        ):
+                            raise TypeError("missing IPI system")
                         info = dict(result.diagnostics)
                         if diagnostics:
                             counts = getattr(result.measure, "local_support_counts", None)
@@ -309,18 +335,32 @@ class ExcitedVMC:
                             if self.state._memory_plan is None
                             else self.state._memory_plan.get("solver_budget_bytes")
                         )
-                        solver_res = stage(
-                            "natural_gradient",
-                            solve_natural_gradient,
-                            self.preconditioner,
-                            force=evaluation.force,
-                            tangent=evaluation.tangent,
-                            target=evaluation.target,
-                            parallel=parallel,
-                            memory_budget_bytes=budget,
-                        )
+                        if isinstance(self.preconditioner, IPISolver):
+                            assert evaluation.ipi is not None
+                            solver_res = stage(
+                                "ipi",
+                                before_collective,
+                                self.preconditioner.solve,
+                                evaluation.ipi,
+                                memory_budget_bytes=budget,
+                            )
+                            step_diagnostics.update(solver_res.diagnostics)
+                        else:
+                            solver_res = stage(
+                                "natural_gradient",
+                                solve_natural_gradient,
+                                self.preconditioner,
+                                force=evaluation.force,
+                                tangent=evaluation.tangent,
+                                target=evaluation.target,
+                                parallel=parallel,
+                                memory_budget_bytes=budget,
+                            )
 
-                        if getattr(solver_res, "estimated_primal_residual", None) is not None:
+                        if (
+                            not isinstance(self.preconditioner, IPISolver)
+                            and getattr(solver_res, "estimated_primal_residual", None) is not None
+                        ):
                             step_diagnostics.update(
                                 estimated_primal_residual=solver_res.estimated_primal_residual,
                                 independently_recomputed_residual=solver_res.independently_recomputed_residual,
@@ -332,9 +372,21 @@ class ExcitedVMC:
 
                     raw_dir = evaluation.force if solver_res is None else solver_res.direction
 
+                    if getattr(evaluation, "ipi", None) is not None:
+                        select = getattr(self.objective, "select_step", None)
+                        if select is not None:
+                            phase = "candidate"
+                            raw_dir = stage(
+                                "candidate", before_collective, select, evaluation, solver_res
+                            )
+                        assert evaluation.ipi is not None
+                        before_collective(evaluation.ipi.verify)
+
                     def _prepare_update(result):
-                        if self.preconditioner is not None and getattr(
-                            result.tangent, "general_rhs", False
+                        if (
+                            getattr(result, "ipi", None) is None
+                            and self.preconditioner is not None
+                            and getattr(result.tangent, "general_rhs", False)
                         ):
                             ridge = self.preconditioner.diag_shift
                             resolved = result.force - ridge * raw_dir

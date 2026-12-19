@@ -42,6 +42,11 @@ from nqs_torch.sampler._multistate import (
 from ._chains import initialize_chains
 
 
+def _ipi_replicated_bytes(rows, parameters):
+    # Global realified channels, horizontal projection, SVD, lift and candidate fit.
+    return 8 * (20 * rows * parameters + 12 * min(rows, parameters) ** 2 + 8 * (rows + parameters))
+
+
 class MultiState:
     """Variational multi-state container owning sampling policy, RNG streams, and memory plan.
 
@@ -512,6 +517,18 @@ class MultiState:
                 # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
                 solver_extra_bytes = 0
 
+        ipi_workspace = 0
+        if getattr(objective, "ipi_method", None) == "projected":
+            # Replicated T and B, both raw channels, TSQR, reduced SVD, lift,
+            # candidate map and the live derivative of a unique ket tile.
+            n, p = design_rows_local, n_params_scalar
+            ket_bound = chunk * (1 + row_cap)
+            if is_exact:
+                ket_bound = min(ket_bound, self.space.index.dimension)
+            # Cross-rank counts are available only after the coordinated preflight.
+            ipi_workspace = _ipi_replicated_bytes(n, p) + 64 * k * ket_bound * p + (16 << 20)
+            solver_extra_bytes += ipi_workspace
+
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
         neighbor_workspace = None
         if channels is not None:
@@ -554,7 +571,7 @@ class MultiState:
         stage_update_bytes = persistent
         planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
 
-        if materializes_design and prec_name == "SR":
+        if ipi_workspace or (materializes_design and prec_name == "SR"):
             min_solver_req = design_construction_peak_bytes + solver_extra_bytes
             if min_solver_req > workspace:
                 raise MemoryError(
@@ -582,6 +599,8 @@ class MultiState:
             "estimated_design_bytes": estimated_design_bytes,
             "design_construction_peak_bytes": design_construction_peak_bytes,
             "solver_extra_bytes": solver_extra_bytes,
+            "ipi_workspace_bytes": ipi_workspace,
+            "ipi_parameters": n_params_scalar if ipi_workspace else 0,
             "minsr_bounded_planning": minsr_bounded,
             "stage_peaks_bytes": {
                 "objective": stage_objective_bytes,
@@ -614,6 +633,22 @@ class MultiState:
         if plan.get("residual_channels") is not None:
             counts = self.parallel.row_counts(plan["design_rows_local"], self.device)
             plan["design_rows_global_bound"] = sum(counts)
+            if plan["ipi_workspace_bytes"] and self.parallel.size > 1:
+                p = plan["ipi_parameters"]
+                extra = _ipi_replicated_bytes(sum(counts), p) - _ipi_replicated_bytes(
+                    plan["design_rows_local"], p
+                )
+                for key in ("ipi_workspace_bytes", "solver_extra_bytes"):
+                    plan[key] += extra
+                peaks = dict(plan["stage_peaks_bytes"])
+                peaks["design_and_solver"] += extra
+                plan.update(stage_peaks_bytes=peaks, planned_peak_bytes=max(peaks.values()))
+                need = plan["design_construction_peak_bytes"] + plan["solver_extra_bytes"]
+                largest = self.parallel.max_(
+                    torch.tensor(need, device=self.device, dtype=torch.long)
+                )
+                if int(largest) > solver_budget:
+                    raise MemoryError("replicated IPI design exceeds the shared budget")
             if plan["preconditioner"] == "MinSR":
                 plan["replicated_gram_peak_bytes"] = 24 * sum(counts) ** 2
                 plan["minsr_bounded_planning"] |= plan["replicated_gram_peak_bytes"] > solver_budget

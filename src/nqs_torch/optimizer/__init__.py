@@ -20,6 +20,7 @@ from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
 from ._bounded_sgd import BoundedSGD
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
+from ._ipi_solver import IPISolver
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift
 from .solver import (
@@ -29,8 +30,6 @@ from .solver import (
     relative_norm,
     relative_residual,
 )
-
-__all__ = ["MatrixFreeSR", "MinSR", "QGT", "SR"]
 
 
 def _derivatives(model, estimate, chunk_size):
@@ -705,4 +704,12 @@ class MatrixFreeSR(_EnergySR):
 
 from ._excited_solver import solve_natural_gradient  # noqa: E402
 
-__all__ = ["BoundedSGD", "MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]
+__all__ = [
+    "BoundedSGD",
+    "IPISolver",
+    "MatrixFreeSR",
+    "MinSR",
+    "QGT",
+    "SR",
+    "solve_natural_gradient",
+]

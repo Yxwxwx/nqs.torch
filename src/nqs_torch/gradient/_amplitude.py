@@ -555,11 +555,11 @@ def parameter_vjp_from_output(
 
 
 @torch.enable_grad()
-def call_functional(
+def call_functional[T](
     model: torch.nn.Module,
     param_dict: dict[str, torch.Tensor],
-    fn: Callable[[torch.nn.Module], torch.Tensor],
-) -> torch.Tensor:
+    fn: Callable[[torch.nn.Module], T],
+) -> T:
     """Invoke ``fn(model)`` with functionally bound parameters without mutating ``p._version``."""
     from torch.func import functional_call
 
