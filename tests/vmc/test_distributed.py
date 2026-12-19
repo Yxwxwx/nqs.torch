@@ -874,7 +874,8 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
     torch.testing.assert_close(got, want, atol=1e-10, rtol=1e-9)
     if parallel.rank == 0:
         replay.state.sampler.memory_budget_bytes = 1
-    with pytest.raises(RuntimeError, match="rank-local"):
+    message = "exceed sampling budget" if parallel.rank == 0 else "exceeded memory on another rank"
+    with pytest.raises(MemoryError, match=message):
         replay.state.sample()
 
 
