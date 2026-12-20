@@ -4,6 +4,42 @@
 
 **Experimental.** Use IPI when you can initialize a known eigenstate or cluster and follow it along a sequence of Hamiltonians. A shift alone cannot identify a root. Check the result against an independent physical measurement, especially near crossings.
 
+## Follow a molecular branch with Monte Carlo
+
+[H₆](../examples/ipi_h6.py) uses one spin-adapted output for the ninth triplet, counting from zero. [O₂](../examples/ipi_o2.py) follows three excited triplets together. Both start from restricted open-shell orbital energies. Set `ne` to the active alpha and beta counts, `c0` to the reference energy minus the active occupied orbital energy sum and `ecore` to the constant in the interacting Hamiltonian. Keep one orbital order throughout.
+
+```python
+from nqs_torch.driver import IPIBranch, IPIPolicy, MolecularPath
+
+path = MolecularPath(eps=eps, ne=(4, 2), c0=c0, h1e=h1e, g2e=g2e, ecore=ecore)
+target = IPIBranch(anchor=(1, 3, 3, 0, 1, 0), root=8)
+support = path.prepare(target)
+rows = support.sampling(64, first=32, capacity=64)
+vmc = support.driver(rows, seed=1801, floor=0.02, rcond=1e-6)
+result = vmc.transport(
+    path=path,
+    target=target,
+    policy=IPIPolicy(controlled=False),
+    max_seconds=600,
+    checkpoint="h6.chk",
+)
+print(result.status, result.coordinate, result.estimates)
+```
+
+Local codes 0, 1, 2 and 3 denote empty, alpha, beta and double occupation. To keep a cluster, use `IPICluster(path.first_shell(), (1, 2, 3))` with the O₂ integrals. The complete initial shell fixes the slopes that separate the three targets from the guard. The builder expects a highest-weight, even-electron sector and a shell of spin-pure configurations. An ambiguous boundary raises `anchor_unresolved`.
+
+The model starts exactly at the anchor. A frozen initial copy cancels the initial network, leaving all live parameters trainable. Each fit draws the core, a sample of high-residual configurations and a uniform tail without replacement. Rank partitions share one global draw. One-hop neighbors enter both the action and its derivative, including rows where the amplitude vanishes. Those neighbors can span the whole sector even when only a few centers are sampled.
+
+```sh
+python examples/ipi_h6.py --attempts 3
+python examples/ipi_h6.py --resume
+NQS_DEVICE=cuda python examples/ipi_o2.py
+```
+
+The scripts use the optional `pyscf` extra or accept `--integrals file.npz` with `eps, ne, c0, h, g, ecore`. Keep the orbital archive and HDF5 checkpoint together. Recreate the same recipe, ranks and time budget with `resume=True`. Pausing consumes the elapsed time. Rejected steps consume fresh samples.
+
+`paused` permits continuation. For `unresolved`, inspect `reason`, the last committed `coordinate` and the Hamiltonian used for the measurement (`estimates["evaluated_at"]` when available). A `candidate` passed empirical checks on independent panels. Verify its spin, branch and residual independently before reporting an excitation. Within a cluster, compare subspaces because the columns can rotate.
+
 ## Choose the equation
 
 All three methods use `ExcitedVMC`. Match the state, objective and solver to the physical task.
@@ -49,11 +85,11 @@ $$
 = -\operatorname{Re} T^\dagger R.
 $$
 
-A scalar shift sets $\Omega=\omega I$. The Ritz option uses the Hermitian part of $L$ at every step. The solver compresses the tangent by thin SVD. Exact sums preserve signed curvature, while sampled rows use a general SVD of the reduced operator. Plain SGD applies the step once. The validation tools add independent trial screening and an optional finite-step correction. A bare `vmc.step()` provides numerical rollback but cannot certify identity or guarantee a smaller residual.
+A scalar shift sets $\Omega=\omega I$. The Ritz option uses the Hermitian part of $L$ at every step. The solver compresses the tangent by thin SVD. Exact sums preserve signed curvature, while sampled rows use a general SVD of the reduced operator. Plain SGD applies the step once. `transport()` checks finite steps on an independent panel. A bare `vmc.step()` provides numerical rollback but cannot certify identity or guarantee a smaller residual.
 
 `physical_energy` is the sum of the Ritz energies. `loss` is the mean squared column residual. The force is the half-gradient of the energy trace. A small linear-system defect or a small residual alone cannot rule out the wrong state.
 
-## Run and size the examples
+## Exact-sum examples and memory
 
 ```sh
 python examples/ipi_tfim.py

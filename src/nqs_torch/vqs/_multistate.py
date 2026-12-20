@@ -518,15 +518,22 @@ class MultiState:
                 solver_extra_bytes = 0
 
         ipi_workspace = 0
-        if getattr(objective, "ipi_method", None) == "projected":
+        if need_tangent and getattr(objective, "ipi_method", None) == "projected":
             # Replicated T and B, both raw channels, TSQR, reduced SVD, lift,
             # candidate map and the live derivative of a unique ket tile.
             n, p = design_rows_local, n_params_scalar
             ket_bound = chunk * (1 + row_cap)
-            if is_exact:
-                ket_bound = min(ket_bound, self.space.index.dimension)
+            # The set of unique neighbors cannot exceed the sector, even for MC.
+            sector = getattr(getattr(self.space, "index", None), "dimension", None)
+            if sector is not None and raw_cap is not None:
+                ket_bound = min(ket_bound, sector)
+            if hasattr(getattr(self.model, "module", None), "amplitude_jacobian_blocks"):
+                # A streamed layer contains at most p real columns, one head at a time.
+                ket_workspace = 32 * ket_bound * p + 16 * chunk * ket_bound
+            else:
+                ket_workspace = 64 * k * ket_bound * p
             # Cross-rank counts are available only after the coordinated preflight.
-            ipi_workspace = _ipi_replicated_bytes(n, p) + 64 * k * ket_bound * p + (16 << 20)
+            ipi_workspace = _ipi_replicated_bytes(n, p) + ket_workspace + (16 << 20)
             solver_extra_bytes += ipi_workspace
 
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes

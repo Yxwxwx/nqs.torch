@@ -451,6 +451,8 @@ class ExcitedVMC:
                     if evaluation is not None and evaluation.tangent is not None:
                         evaluation.tangent.release_cache()
                     self._record_failure(phase=phase, attempt=attempt, exc=exc)
+                    if self.last_failure_info is not None and diagnostics:
+                        self.last_failure_info["stage_seconds"] = dict(stage.timings)
                     if snapshot is not None:
                         # Roll back on ALL ranks; if rollback itself fails on any rank, mark uncontinuable
                         try:
@@ -514,6 +516,40 @@ class ExcitedVMC:
             peak_gpu_reserved_bytes=reserved,
             attempts_used=attempts_used,
             atomic_step=self.atomic_step,
+        )
+
+    def transport(
+        self,
+        *,
+        path,
+        target,
+        policy=None,
+        checkpoint=None,
+        max_seconds=600.0,
+        resume=False,
+        max_attempts=None,
+        callback=None,
+        initial_seconds=0.0,
+    ):
+        """Track a physical branch or cluster with a bounded, resumable MC solve.
+
+        A checkpoint records an unfinished segment and the consumed budget. Set
+        resume=True on an identically constructed driver to continue. The optional
+        max_attempts pauses after that many additional trials.
+        """
+        from ._ipi_transport import transport
+
+        return transport(
+            self,
+            path,
+            target,
+            policy,
+            checkpoint,
+            max_seconds,
+            resume,
+            max_attempts,
+            callback,
+            initial_seconds,
         )
 
     def run(

@@ -11,8 +11,8 @@ from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch.estimator._shifted import _physical_layout, _validate_batch, validate_shift
 from nqs_torch.gradient._amplitude import parameter_jacobian_rows
 from nqs_torch.gradient._block_rows import BlockRows
-from nqs_torch.gradient._grassmann import cross, herm, whiten
-from nqs_torch.gradient._ipi import horizontal_system
+from nqs_torch.gradient._grassmann import cross, herm, total, whiten
+from nqs_torch.gradient._ipi import horizontal_system, partition_mask
 from nqs_torch.hamiltonian._local_rows import split_constant
 
 from ._protocols import ObjectiveEvaluation
@@ -32,9 +32,30 @@ def _design(rows, x, jacobian):
     p = rows.layout.n_parameters
     width = x.shape[1] * p
     pair = x.new_empty((2, len(x), width))
+    module = getattr(rows.layout.model, "module", rows.layout.model)
+    stream = getattr(module, "amplitude_jacobian_blocks", None)
+    if stream is not None:
+        pair.zero_()
     start = 0
     for block in rows.blocks():
         stop = start + len(block.order)
+        if stream is not None:
+            # Each yielded block spans one state and a slice of the real parameter axis.
+            # Apply H before whitening. No edge-by-parameter or full ket-by-m-by-p array.
+            view = pair[:, start:stop].view(2, stop - start, x.shape[1], p)
+            op = x.new_zeros((len(block.centers), len(block.states)))
+            op[torch.arange(len(op), device=x.device), block.centers] = (
+                rows.shift - block.diag
+            ).to(x.dtype)
+            op.index_put_((block.bra, block.ket), -block.values.to(x.dtype), accumulate=True)
+            for j, cols, d in stream(block.states, rows.scale, rows.layout, rows.chunk):
+                d = d.to(x.dtype)
+                view[0, :, j, cols] = d[block.centers[block.order]] * block.scale[:, None]
+                view[1, :, j, cols] = (op @ d)[block.order] * block.scale[:, None]
+                del d
+            rows.stats["jvp_rows"] += len(block.states)
+            start = stop
+            continue
         if rows.plan is not None:
             requested = 4 * x.element_size() * len(block.states) * width
             if requested > rows.plan["solver_budget_bytes"]:
@@ -83,6 +104,10 @@ class BlockIPI:
     def checkpoint_metadata(self):
         return dict(shift=self.shift, equation="physical_horizontal_v1", action_method="exact")
 
+    @property
+    def _groups(self) -> tuple[int, ...]:
+        return ()
+
     def _jacobian(self, rows, block):
         """Differentiate raw amplitudes even at nodes."""
         return parameter_jacobian_rows(
@@ -103,7 +128,7 @@ class BlockIPI:
             if state.memory is not None and not (state._memory_plan or {}).get(
                 "ipi_workspace_bytes"
             ):
-                state.plan_memory(H, objective=self, need_tangent=True, atomic_step=False)
+                state.plan_memory(H, objective=self, need_tangent=need_tangent, atomic_step=False)
             layout = before_collective(_physical_layout, state)
             if not layout.n_parameters:
                 raise ValueError("IPI needs trainable real parameters")
@@ -120,37 +145,73 @@ class BlockIPI:
             _, sigma = split_constant(H)
             rows = BlockRows(H, state, batch, weights, sigma, layout)
             x, y = rows.forward()
-            z, s = whiten(x, rtol=1e-8, group=parallel.group)
+            mask = partition_mask(x, self._groups)
+            if mask is None:
+                z, s = whiten(x, rtol=1e-8, group=parallel.group)
+            else:
+                frames, spectra = zip(
+                    *(
+                        whiten(part, rtol=1e-8, group=parallel.group)
+                        for part in x.split(self._groups, dim=1)
+                    ),
+                    strict=True,
+                )
+                z, s = torch.block_diag(*frames), torch.cat(spectra).sort(descending=True).values
             q = x @ z
             small = cross(q, y @ z, parallel.group)
+            if mask is not None:
+                small = small * mask
             energies = sigma - torch.linalg.eigvalsh(herm(small)).flip(0)
             trace = small.trace()
-            dx, dy = before_collective(_design, rows, x, self._jacobian)
             counts = parallel.row_counts(len(x), state.device)
-            a, b, da, db = (_collect(v, counts, parallel) for v in (x, y, dx, dy))
-            system = before_collective(
-                horizontal_system, a, b, da, db, z, sigma, self.shift, exact=exact, layout=layout
-            )
+            system = None
+            if need_tangent:
+                dx, dy = before_collective(_design, rows, x, self._jacobian)
+                a, b, da, db = (_collect(v, counts, parallel) for v in (x, y, dx, dy))
+                system = before_collective(
+                    horizontal_system,
+                    a,
+                    b,
+                    da,
+                    db,
+                    z,
+                    sigma,
+                    self.shift,
+                    exact=exact,
+                    layout=layout,
+                    groups=self._groups,
+                )
+                loss = system.r.square().sum()
+                force = system.force
+            else:
+                residual = q @ small - y @ z
+                loss = total(residual.abs().square().sum(), parallel.group)
+                force = x.real.new_empty(0)
+                rows.stats["node_residual_sq"] = total(
+                    (residual.abs().square().sum(1) * (q.abs().sum(1) == 0)).sum(), parallel.group
+                )
 
             def check_revision():
-                if revision != system.revision:
+                if revision != layout.version_signature():
                     raise RuntimeError("model changed while constructing IPI system")
 
             before_collective(check_revision)
             info = dict(
                 ritz_energies=energies,
                 physical_singular=s,
+                log_scale=rows.scale,
+                row_scales=rows.weights,
                 shift=self.shift,
                 exact_sum=exact,
                 observations=sum(counts),
-                hj_columns=layout.n_parameters,
+                hj_columns=layout.n_parameters if need_tangent else 0,
                 **rows.stats,
             )
             return ObjectiveEvaluation(
-                loss=system.r.square().sum() / state.n_states,
+                loss=loss / state.n_states,
                 physical_energy=energies.sum(),
                 energy_imag=-trace.imag if trace.is_complex() else trace.new_zeros(()),
-                force=system.force,
+                force=force,
                 layout=layout,
                 diagnostics=info,
                 measure=batch,

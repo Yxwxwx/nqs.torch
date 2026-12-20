@@ -6,6 +6,7 @@ from dataclasses import fields
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from typing import Any, SupportsInt, cast
 from uuid import uuid4
 
@@ -584,6 +585,7 @@ def _excited_metadata(file):
 
 
 def _save_excited_checkpoint(driver, path, *, fingerprint):
+    started = perf_counter()
     if getattr(driver, "uncontinuable", False):
         raise RuntimeError(
             "cannot save checkpoint from an uncontinuable ExcitedVMC driver after rollback failure"
@@ -683,6 +685,8 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     },
                     "user_fingerprint": fingerprint,
                 }
+                if (progress := getattr(driver, "_ipi_progress", None)) is not None:
+                    excited_payload["transport"] = progress
                 ref_payloads = [
                     {
                         "state_dict": ref.state_dict(),
@@ -716,6 +720,10 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                                 if shard.attrs["iteration"] != driver.iteration:
                                     raise ValueError("checkpoint iterations differ across ranks")
                                 shard.copy("local", ranks, name=str(rank))
+                    if progress is not None:
+                        # A restart must also debit the time spent writing this generation.
+                        file.flush()
+                        file.attrs["transport_save_seconds"] = perf_counter() - started
                     file.attrs["complete"] = True
                 with output.open("rb") as stream:
                     os.fsync(stream.fileno())
@@ -769,6 +777,12 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
                 "excited": _hdf5.read(file["excited"]),
                 "references": _hdf5.read(file["references"]),
             }
+            if "transport" in shared["excited"]:
+                progress = shared["excited"]["transport"]
+                duration = float(file.attrs.get("transport_save_seconds", 0.0))
+                progress["elapsed"] += duration
+                progress["costs"]["saving"] += duration
+                progress["save_bound"] = max(progress["save_bound"], duration)
             ranks = file["ranks"]
             if not isinstance(ranks, h5py.Group):
                 raise ValueError("checkpoint ranks must be an HDF5 group")
@@ -869,6 +883,7 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     exc_meta = shared["excited"]
     driver.iteration = int(exc_meta["iteration"])
     driver.root_history = list(exc_meta.get("root_history", ()))
+    driver._ipi_progress = exc_meta.get("transport")
     sched = getattr(driver.objective, "beta_schedule", None)
     if sched is not None and exc_meta.get("beta_schedule") is not None:
         sched.load_state_dict(exc_meta["beta_schedule"])

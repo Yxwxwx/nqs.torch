@@ -4,6 +4,42 @@
 
 **实验接口。** 当你已知起始本征态或目标簇，可以让波函数随 Hamiltonian 连续变化，用 IPI 跟踪目标。只给 shift 无法确定根序。遇到能级交叉时尤其要独立核验物理态的身份。
 
+## 用 Monte Carlo 跟踪分子激发态
+
+[H₆](../../examples/ipi_h6.py) 用一个自旋适配输出跟踪第九个三重态，根号从 0 开始。[O₂](../../examples/ipi_o2.py) 用三个输出联合跟踪三个三重激发态。两例从 ROHF 轨道能出发。`ne` 是活性空间的 α、β 电子数，`c0` 是参考能量减去活性占据轨道能之和，`ecore` 是相互作用 Hamiltonian 的常数项。沿途保持同一轨道顺序。
+
+```python
+from nqs_torch.driver import IPIBranch, IPIPolicy, MolecularPath
+
+path = MolecularPath(eps=eps, ne=(4, 2), c0=c0, h1e=h1e, g2e=g2e, ecore=ecore)
+target = IPIBranch(anchor=(1, 3, 3, 0, 1, 0), root=8)
+support = path.prepare(target)
+rows = support.sampling(64, first=32, capacity=64)
+vmc = support.driver(rows, seed=1801, floor=0.02, rcond=1e-6)
+result = vmc.transport(
+    path=path,
+    target=target,
+    policy=IPIPolicy(controlled=False),
+    max_seconds=600,
+    checkpoint="h6.chk",
+)
+print(result.status, result.coordinate, result.estimates)
+```
+
+局域码 0、1、2、3 依次表示空、α、β、双占据。O₂ 使用 `IPICluster(path.first_shell(), (1, 2, 3))`，由完整初始等能壳的一阶斜率分开三个目标态和保护态。构造器要求偶电子、最高权重扇区和由自旋纯组态构成的起始壳。边界不清时抛出 `anchor_unresolved`。
+
+冻结副本抵消初始网络振幅，使初态恰好等于锚，当前网络的所有参数都能训练。每次拟合保留锚，从高残差组态和均匀尾部无放回抽样，全局抽样后再分给各 rank。Hamiltonian 作用和导数均计入一跳邻居与节点贡献。即使中心很少，邻居仍可能覆盖整个扇区。
+
+```sh
+python examples/ipi_h6.py --attempts 3
+python examples/ipi_h6.py --resume
+NQS_DEVICE=cuda python examples/ipi_o2.py
+```
+
+可安装 `pyscf` extra，或用 `--integrals file.npz` 传入 `eps, ne, c0, h, g, ecore`。一并保存轨道文件和 HDF5 checkpoint。按相同配方、rank 数和总预算重建 driver，设 `resume=True` 续算。暂停保留已用时间，拒绝的试步也消耗抽样。
+
+`paused` 表示可继续。`unresolved` 时查看 `reason`、最后提交的 `coordinate` 和测量位置（如有，见 `estimates["evaluated_at"]`）。`candidate` 表示通过独立样本的经验筛查。报告激发态前仍需独立核验自旋、分支和物理残差。簇内允许列旋转，应比较整体子空间。
+
 ## 如何选择
 
 三种方法都用 `ExcitedVMC`。根据物理任务搭配采样、目标和求解器。
@@ -49,11 +85,11 @@ $$
 = -\operatorname{Re} T^\dagger R.
 $$
 
-实数 shift 对应 $\Omega=\omega I$。Ritz 模式每步用 $L$ 的 Hermitian 部分。求解器先用薄 SVD 压缩切空间，全求和时保留曲率正负号，随机采样时对投影算子做一般 SVD。普通 SGD 将位移应用一次。验证工具另有独立试步和可选的有限步校正。单独调用 `vmc.step()` 有数值失败回滚，不能保证残差下降或身份正确。
+实数 shift 对应 $\Omega=\omega I$。Ritz 模式每步用 $L$ 的 Hermitian 部分。求解器先用薄 SVD 压缩切空间，全求和时保留曲率正负号，随机采样时对投影算子做一般 SVD。普通 SGD 将位移应用一次。`transport()` 在独立样本上筛选有限步长。单独调用 `vmc.step()` 有数值失败回滚，不能保证残差下降或身份正确。
 
 `physical_energy` 是各 Ritz 能量之和，`loss` 是各列残差平方的均值，force 为能量迹梯度的一半。线性方程解得很准或物理残差很小，都不能排除错根。
 
-## 运行与内存
+## 全求和示例与内存
 
 ```sh
 python examples/ipi_tfim.py

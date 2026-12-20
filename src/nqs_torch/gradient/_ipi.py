@@ -60,7 +60,23 @@ def real_rows(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((a.real, a.imag)) if a.is_complex() else a
 
 
-def horizontal_system(x, y, dx, dy, z, sigma, shift, *, exact, layout=None):
+def restore_rows(vector, like):
+    """Invert realify_residual in the original physical column frame."""
+    if like.is_complex():
+        vector = torch.complex(*vector.chunk(2))
+    return vector.reshape_as(like)
+
+
+def partition_mask(x, groups):
+    if not groups:
+        return None
+    if sum(groups) != x.shape[1] or min(groups) < 1:
+        raise ValueError("IPI groups must partition the physical columns")
+    labels = x.real.new_tensor([i for i, n in enumerate(groups) for _ in range(n)])
+    return labels[:, None] == labels
+
+
+def horizontal_system(x, y, dx, dy, z, sigma, shift, *, exact, layout=None, groups=()):
     """Construct the full action before projection. Inputs already include sqrt(W).
 
     y and dy use (sigma I - H). The small vertical term must be subtracted
@@ -68,7 +84,10 @@ def horizontal_system(x, y, dx, dy, z, sigma, shift, *, exact, layout=None):
     """
     q = x @ z
     aq = y @ z
+    mask = partition_mask(x, groups)
     small = q.mH @ aq
+    if mask is not None:
+        small = small * mask
     residual = q @ small - aq
     right = (
         herm(small)
@@ -77,6 +96,8 @@ def horizontal_system(x, y, dx, dy, z, sigma, shift, *, exact, layout=None):
     )
     d = dx.movedim(-1, 0) @ z
     c = q.mH @ d
+    if mask is not None:
+        c = c * mask
     tangent = d - q @ c
     image = aq @ c - dy.movedim(-1, 0) @ z + tangent @ right
     system = IPILinearSystem(
