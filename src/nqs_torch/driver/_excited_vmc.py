@@ -309,6 +309,13 @@ class ExcitedVMC:
                         self.state,
                         need_tangent=need_tangent,
                         **({"diagnostics": diagnostics} if reports else {}),
+                        **(
+                            {"retain_kets": True}
+                            if isinstance(self.preconditioner, IPISolver)
+                            and self.preconditioner.lift != "euclidean"
+                            and "retain_kets" in signature(evaluate).parameters
+                            else {}
+                        ),
                     )
 
                     def _check_evaluation(result):

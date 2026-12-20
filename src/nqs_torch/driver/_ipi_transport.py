@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from math import ceil, cos, isfinite, pi
 from time import perf_counter
@@ -29,9 +29,20 @@ class IPIPolicy:
     predict_shift: bool = False
     refit: bool = False
     groups: tuple[int, ...] = ()
-    version = 2
+    acceptance: str = field(default="legacy", repr=False)
+    start: str = field(default="anchor", repr=False)
+
+    @property
+    def version(self):
+        return 3 if self.acceptance == "paired" else 2
 
     def __post_init__(self):
+        if self.acceptance not in ("legacy", "paired") or self.start not in ("anchor", "predictor"):
+            raise ValueError("unknown IPI policy")
+        if self.acceptance == "paired" and (not self.controlled or self.refit or self.cosine):
+            raise ValueError("paired acceptance requires adaptive controlled steps")
+        if self.version == 2 and self.start != "anchor":
+            raise ValueError("prediction requires paired acceptance")
         if not isinstance(self.segments, int) or self.segments < 1:
             raise ValueError("positive integer segment count required")
         if any(not isinstance(n, int) or n < 1 for n in self.groups):
@@ -112,6 +123,13 @@ def _bind(driver, path, target, policy):
         driver.preconditioner,
         driver.objective.shift,
     )
+    if policy.version == 3:
+        config += (
+            policy.start,
+            policy.acceptance,
+            driver.preconditioner.checkpoint_metadata(),
+            state.parallel.size,
+        )
     return sha256(repr(config).encode()).hexdigest(), layout
 
 
@@ -328,7 +346,11 @@ class _Transport:
         fitting = self.draw("A")
         panel = self.panel("B")
         rate = self.policy.rate(seg["tries"])
+        paired = self.policy.version == 3
+        confirmation = self.panel("C") if paired else None
         trial = Trial(
+            confirmation=confirmation,
+            guard_seed=stream_key(self.state.seed, "guard", p["attempts"]),
             shift=seg["shift"],
             panel=panel,
             groups=self.policy.groups,
@@ -371,6 +393,9 @@ class _Transport:
         for key in ("edges", "kets", "forward_rows"):
             self.costs[key] += stats[key]
         self.costs["centers"] += stats["observations"]
+        if paired:
+            extra = trial.log["solve"].get("guard_extra_rows", 0)
+            self.costs["guard_jacobian_rows"] = self.costs.get("guard_jacobian_rows", 0) + extra
         self.costs["h_actions"] += 1
         self.costs["hj_rows"] += stats["jvp_rows"]
         p["attempts"] += 1
@@ -379,15 +404,32 @@ class _Transport:
             p["reports"] = 0
             seg["hits"] += 1
             p["accepted"] += 1
-            p["coordinate"] = seg["lam"]
+            if not paired:
+                p["coordinate"] = seg["lam"]
             p["consecutive"] = 0
             before = trial.log["before"]["worst"]
             worse = trial.log["trials"][-1]["worst"] > 1.2 * before
             seg["worse"] = seg["worse"] + 1 if worse else 0
         else:
             p["consecutive"] += 1
-        confirm = self.panel("C")
-        current = confirm(self.model)
+        confirm = self.panel("C") if confirmation is None else confirmation
+        current = trial.log.get("c_accepted" if accepted else "c_before")
+        if current is None:
+            current = confirm(self.model)
+        if paired:
+            # Track known connected nodes on the current frozen state. Each
+            # change of parameters invalidates evidence on the preceding state.
+            if accepted:
+                seg.pop("bridges", None)
+            if current.nodes:
+                from nqs_torch.objective._ipi import _collect
+
+                x = _collect(confirm.x, confirm.counts, confirm.parallel)
+                mask = (current.x.abs().sum(1) == 0) & (current.hx.abs().sum(1) > 1e-12)
+                seen = x[mask]
+                seg["bridges"] = torch.unique(
+                    torch.cat((seg.get("bridges", seen[:0]), seen)), dim=0
+                )
         p["confirmed"] = p["confirmed"] + 1 if current.norm < 1e-5 else 0
         p["diagnostics"] = dict(current.summary(), evaluated_at=seg["lam"])
         p["rotation"] = current.rotation
@@ -417,6 +459,7 @@ class _Transport:
             selection=trial.log.get("before"),
             check=check_cost,
             confirmation=current.summary(),
+            c_before=trial.log["c_before"].summary() if "c_before" in trial.log else None,
             c_cost=self.account(confirm),
             seconds=self.time() - start,
             stages=stages,
@@ -516,6 +559,9 @@ class _Transport:
         self.p["save_bound"] = max(self.p["save_bound"], duration)
         self.costs["saving"] += duration
 
+    def fail(self):
+        """Legacy mode retains all accepted individual steps."""
+
     def run(self, max_attempts):
         p = self.p
         first = p["attempts"]
@@ -593,7 +639,12 @@ def transport(
     if max_attempts is not None and (not isinstance(max_attempts, int) or max_attempts < 1):
         raise ValueError("max_attempts must be a positive integer")
     with coordination_scope(driver.state.parallel, driver.state.device):
-        runner = _Transport(
+        runner_type = _Transport
+        if policy is not None and policy.version == 3:
+            from ._ipi_paired import PairedTransport
+
+            runner_type = PairedTransport
+        runner = runner_type(
             driver,
             path,
             target,
@@ -609,6 +660,9 @@ def transport(
             runner.run(max_attempts)
         except (ArithmeticError, NumericalFailure) as error:
             p["reason"] = "rank_loss" if "rank" in str(error) else "numerical_failure"
+            if "guard_solve_unresolved" in str(error):
+                p["reason"] = "guard_solve_unresolved"
+            runner.fail()
             runner.emit("failure", error=str(error))
             runner.save()
         driver._ipi_progress = None

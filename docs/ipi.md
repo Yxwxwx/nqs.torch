@@ -14,12 +14,12 @@ from nqs_torch.driver import IPIBranch, IPIPolicy, MolecularPath
 path = MolecularPath(eps=eps, ne=(4, 2), c0=c0, h1e=h1e, g2e=g2e, ecore=ecore)
 target = IPIBranch(anchor=(1, 3, 3, 0, 1, 0), root=8)
 support = path.prepare(target)
-rows = support.sampling(64, first=32, capacity=64)
-vmc = support.driver(rows, seed=1801, floor=0.02, rcond=1e-6)
+rows = support.sampling(128, first=32, capacity=64)
+vmc = support.driver(rows, seed=32001, floor=0.02, rcond=1e-6, lift="ket", guard_ridge_rel=0.003)
 result = vmc.transport(
     path=path,
     target=target,
-    policy=IPIPolicy(controlled=False),
+    policy=IPIPolicy(segments=16, acceptance="paired"),
     max_seconds=600,
     checkpoint="h6.chk",
 )
@@ -39,6 +39,16 @@ NQS_DEVICE=cuda python examples/ipi_o2.py
 The scripts use the optional `pyscf` extra or accept `--integrals file.npz` with `eps, ne, c0, h, g, ecore`. Keep the orbital archive and HDF5 checkpoint together. Recreate the same recipe, ranks and time budget with `resume=True`. Pausing consumes the elapsed time. Rejected steps consume fresh samples.
 
 `paused` permits continuation. For `unresolved`, inspect `reason`, the last committed `coordinate` and the Hamiltonian used for the measurement (`estimates["evaluated_at"]` when available). A `candidate` passed empirical checks on independent panels. Verify its spin, branch and residual independently before reporting an excitation. Within a cluster, compare subspaces because the columns can rotate.
+
+### Choose how to update the network
+
+Different parameter changes can produce the same tangent on the sampled rows. With `lift="ket"`, the solver chooses the change that minimizes squared horizontal motion on the unique one-hop configurations, including the centers, plus a ridge penalty. It then rebuilds the signed inverse equation in these coordinates. The ridge scale is `guard_ridge_rel` times the RMS row norm of the fitted tangent. The solver uses a direct factorization for small guards and projected conjugate gradients for larger ones. A large guard can still require derivatives on nearly the entire sector.
+
+`lift="sampled_ket", guard_rows=b` keeps all distinct centers and samples up to `b` additional visited configurations with inverse inclusion weights. This reduces the guard cost but can miss important directions. The default `"euclidean"` retains the minimum parameter norm.
+
+With `acceptance="paired"`, one fresh panel chooses the step size and another can veto it. Four fresh panels compare both ends at the same trial Hamiltonian before advancing. A rejected segment restores its initial parameters and may be bisected. A paused checkpoint can contain a trial state beyond the last committed coordinate. Use the same policy on resume. Omit the new options when restarting legacy runs.
+
+For a first-segment prediction, set `start="predictor"` on the paired policy. A temporary first-order amplitude table guides a neural fit. Only the network with its original anchor enters transport. This option adds work and can fail to reproduce the analytic improvement.
 
 ## Choose the equation
 

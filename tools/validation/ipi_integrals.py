@@ -14,8 +14,20 @@ CHAINS = {
     "DI": (0, 0.750, 1.700, 2.580, 3.680, 4.910),
     "TIa": (0, 0.752, 1.699, 2.583, 3.681, 4.914),
     "TIb": (0, 0.770, 1.690, 2.610, 3.700, 4.950),
+    "HA": (0, 0.742, 1.706, 2.575, 3.666, 4.898),
+    "HB": (0, 0.765, 1.694, 2.602, 3.713, 4.969),
 }
-BONDS = {"M1": 0.74, "M2": 1.21, "M3": 1.25, "D6": 1.21, "D9": 1.21, "T6": 1.235, "T9": 1.275}
+BONDS = {
+    "OA": 1.247,
+    "OB": 1.258,
+    "M1": 0.74,
+    "M2": 1.21,
+    "M3": 1.25,
+    "D6": 1.21,
+    "D9": 1.21,
+    "T6": 1.235,
+    "T9": 1.275,
+}
 
 
 def generate(suite, path):
@@ -25,7 +37,7 @@ def generate(suite, path):
     lib.num_threads(1)
     chain = suite in CHAINS
     oxygen = not chain and suite != "M1"
-    large = suite in ("D9", "T9")
+    large = suite in ("D9", "T9", "OB")
     bond = BONDS.get(suite, 0.0)
     positions = CHAINS[suite] if chain else (0.0, BONDS[suite])
     element = "O" if oxygen else "H"

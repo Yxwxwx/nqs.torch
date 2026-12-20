@@ -29,6 +29,10 @@ class Frame:
     coherence: torch.Tensor
     normalized: torch.Tensor
 
+    x: torch.Tensor
+    hx: torch.Tensor
+    constant: float
+
     def retained(self, other, groups=()):
         left = self.q.split(groups, dim=1) if groups else (self.q,)
         right = other.q.split(groups, dim=1) if groups else (other.q,)
@@ -92,6 +96,9 @@ def physical_frame(x, hx, constant, groups=()):
         float(row_mass[density < 1e-10].sum()),
         signed,
         normalized,
+        x,
+        hx,
+        constant,
     )
 
 
@@ -173,6 +180,8 @@ class RejectedStep(ArithmeticError):
 class Trial(BlockIPI):
     panel: PhysicalPanel | None = None
     groups: tuple[int, ...] = ()
+    guard_seed: int = 0
+    confirmation: PhysicalPanel | None = None
     multiplier: float = 1.0
     refit: bool = False
     log: dict = field(default_factory=dict, compare=False)
@@ -217,9 +226,11 @@ class Trial(BlockIPI):
                 raise ArithmeticError("ill-conditioned trial frame")
             return goal @ cross - y
 
+        if self.confirmation is not None:
+            return self.paired(layout, d, predicted, previous)
         for alpha in (self.multiplier, self.multiplier / 2, self.multiplier / 4):
             p = d * alpha
-            record = dict(alpha=alpha, correction="none")
+            record: dict = dict(alpha=alpha, correction="none")
             self.log["trials"].append(record)
             try:
                 if self.refit:
@@ -257,3 +268,54 @@ class Trial(BlockIPI):
                 return -p
             record["reason"] = "identity" if keep < 0.95 else "residual"
         raise RejectedStep("no_acceptable_step")
+
+    def paired(self, layout, d, predicted, previous):
+        """B chooses a single step. C may veto it, never select another."""
+        assert self.panel is not None and self.confirmation is not None
+        lengths = torch.stack((predicted.norm(), d.norm())).tolist()
+        a0 = min(1.0, *(cap / n for n, cap in zip(lengths, (0.19, 1.0), strict=True) if n > 0))
+        for j in range(8):
+            alpha = a0 * 2.0 ** (-j)
+            delta = d * alpha
+            record: dict = dict(alpha=alpha, correction="none")
+            self.log["trials"].append(record)
+            try:
+                value = displaced(layout, delta, self.panel)
+            except ArithmeticError:
+                record["reason"] = "rank"
+                continue
+            record.update(compare_frames(previous, value, self.groups))
+            if record["reason"] != "accepted":
+                continue
+            old = self.confirmation(layout.model)
+            self.log["c_before"] = old
+            try:
+                candidate = displaced(layout, delta, self.confirmation)
+            except ArithmeticError as exc:
+                record["confirmation"] = "rank"
+                raise RejectedStep("confirmation_rank") from exc
+            result = compare_frames(old, candidate, self.groups)
+            record["confirmation"] = result
+            if result["reason"] != "accepted":
+                raise RejectedStep("confirmation_" + str(result["reason"]))
+            self.log["c_accepted"] = candidate
+            return -delta
+        raise RejectedStep("no_acceptable_step")
+
+
+def compare_frames(old, new, groups=()):
+    keep = old.retained(new, groups)
+    reason = "accepted"
+    if keep < 0.95:
+        reason = "identity"
+    elif new.norm >= old.norm:
+        reason = "residual"
+    elif new.worst > 1.2 * old.worst:
+        reason = "spectral_growth"
+    return dict(
+        retained=keep,
+        residual=float(new.norm),
+        worst=float(new.worst),
+        rank_ratio=float(new.singular[-1] / new.singular[0]),
+        reason=reason,
+    )

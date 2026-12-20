@@ -51,17 +51,23 @@ path = MolecularPath(
 # B. Root 8 is zero-based within S = 1. Local codes are empty, alpha, beta, double.
 target = IPIBranch(anchor=(1, 3, 3, 0, 1, 0), root=8)
 support = path.prepare(target)
-sampling = support.sampling(64, first=32, capacity=64)
+sampling = support.sampling(128, first=32, capacity=64)
 driver = support.driver(
-    sampling, seed=1801, floor=0.02, rcond=1.0e-6, device=os.getenv("NQS_DEVICE", "cpu")
+    sampling,
+    seed=32001,
+    floor=0.02,
+    rcond=1.0e-6,
+    lift="ket",
+    guard_ridge_rel=0.003,
+    device=os.getenv("NQS_DEVICE", "cpu"),
 )
 
 # C. Only the independent physical check can confirm the root identity.
 result = driver.transport(
     path=path,
     target=target,
-    policy=IPIPolicy(controlled=False),
-    max_seconds=180,
+    policy=IPIPolicy(segments=16, acceptance="paired"),
+    max_seconds=600,
     checkpoint=args.checkpoint,
     resume=args.resume,
     max_attempts=args.attempts,

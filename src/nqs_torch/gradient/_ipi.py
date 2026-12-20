@@ -31,6 +31,8 @@ class IPILinearSystem:
     # a whitening SVD can rotate an exactly degenerate cluster.
     whitening: torch.Tensor | None = None
     basis: torch.Tensor | None = None
+    vertical: torch.Tensor | None = None
+    guard: object | None = None
 
     def __post_init__(self):
         if self.t.ndim != 2 or self.b.shape != self.t.shape or self.r.shape != self.t.shape[:1]:
@@ -108,6 +110,7 @@ def horizontal_system(x, y, dx, dy, z, sigma, shift, *, exact, layout=None, grou
         layout=layout,
         whitening=z,
         basis=q,
+        vertical=c,
         revision=() if layout is None else layout.version_signature(),
     )
     return system

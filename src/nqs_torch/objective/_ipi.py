@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from typing import Literal
 
 import torch
@@ -13,6 +14,7 @@ from nqs_torch.gradient._amplitude import parameter_jacobian_rows
 from nqs_torch.gradient._block_rows import BlockRows
 from nqs_torch.gradient._grassmann import cross, herm, total, whiten
 from nqs_torch.gradient._ipi import horizontal_system, partition_mask
+from nqs_torch.gradient._ipi_guard import KetSource
 from nqs_torch.hamiltonian._local_rows import split_constant
 
 from ._protocols import ObjectiveEvaluation
@@ -27,7 +29,7 @@ def _collect(tensor, counts, parallel):
 
 
 @torch.no_grad()
-def _design(rows, x, jacobian):
+def _design(rows, x, jacobian, source, retain_kets):
     """Use the same unique kets for both channels. Bound the edge gather."""
     p = rows.layout.n_parameters
     width = x.shape[1] * p
@@ -38,6 +40,7 @@ def _design(rows, x, jacobian):
         pair.zero_()
     start = 0
     for block in rows.blocks():
+        source.states.append(block.states)
         stop = start + len(block.order)
         if stream is not None:
             # Each yielded block spans one state and a slice of the real parameter axis.
@@ -52,6 +55,8 @@ def _design(rows, x, jacobian):
                 d = d.to(x.dtype)
                 view[0, :, j, cols] = d[block.centers[block.order]] * block.scale[:, None]
                 view[1, :, j, cols] = (op @ d)[block.order] * block.scale[:, None]
+                if retain_kets:
+                    source.capture(block, j, cols, d)
                 del d
             rows.stats["jvp_rows"] += len(block.states)
             start = stop
@@ -119,7 +124,7 @@ class BlockIPI:
         ).reshape(len(block.states), -1)
 
     @torch.no_grad()
-    def evaluate(self, H, state, *, need_tangent=True, diagnostics=True):
+    def evaluate(self, H, state, *, need_tangent=True, diagnostics=True, retain_kets=False):
         """Freeze one quadrature, including repeated rows and their full neighborhoods."""
         parallel = state.parallel
         with coordination_scope(parallel, state.device):
@@ -166,7 +171,8 @@ class BlockIPI:
             counts = parallel.row_counts(len(x), state.device)
             system = None
             if need_tangent:
-                dx, dy = before_collective(_design, rows, x, self._jacobian)
+                source = KetSource(rows, state.space.dims, getattr(self, "guard_seed", 0))
+                dx, dy = before_collective(_design, rows, x, self._jacobian, source, retain_kets)
                 a, b, da, db = (_collect(v, counts, parallel) for v in (x, y, dx, dy))
                 system = before_collective(
                     horizontal_system,
@@ -181,6 +187,7 @@ class BlockIPI:
                     layout=layout,
                     groups=self._groups,
                 )
+                system = replace(system, guard=partial(source.build, z, system.vertical))
                 loss = system.r.square().sum()
                 force = system.force
             else:

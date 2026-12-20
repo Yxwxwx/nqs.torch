@@ -39,10 +39,8 @@ def _require_volta_reference(settings, lock):
     }
     if mismatches:
         raise RuntimeError(f"Volta reference environment mismatch: {mismatches}")
-    if len(settings["devices"]) != 4 or any(
-        device["capability"] != (7, 0) for device in settings["devices"]
-    ):
-        raise RuntimeError("Volta qualification requires four SM70 GPUs on one node")
+    if any(device["capability"] != (7, 0) for device in settings["devices"]):
+        raise RuntimeError("Volta qualification requires SM70 on every visible GPU")
 
 
 def _gpu_ids(value: str) -> set[int]:
@@ -109,8 +107,8 @@ def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
         ],
     }
     if volta_reference:
-        if expected != 4 or (allocated is not None and allocated != 4):
-            raise RuntimeError("Volta qualification requires a four-GPU allocation and four ranks.")
+        if actual != expected or (allocated is not None and allocated != expected):
+            raise RuntimeError("Volta qualification requires one rank per allocated GPU.")
         lock = Path(__file__).resolve().parents[1] / "uv.lock"
         _require_volta_reference(settings, tomllib.loads(lock.read_text()))
     print(json.dumps(settings), flush=True)

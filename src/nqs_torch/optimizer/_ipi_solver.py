@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal
 
@@ -11,6 +11,7 @@ import torch
 from nqs_torch._precision.failure import NumericalSolverError
 from nqs_torch.gradient._ipi import IPILinearSystem
 
+from ._ipi_lift import guarded_lift
 from .solver import relative_norm
 
 
@@ -45,7 +46,22 @@ class IPISolver:
     acond: float = 1e-7
     gamma: float = 0.0
 
+    lift: Literal["euclidean", "ket", "sampled_ket"] = field(default="euclidean", repr=False)
+    guard_ridge_rel: float = field(default=0.01, repr=False)
+    guard_rows: int | None = field(default=None, repr=False)
+
     def __post_init__(self):
+        if self.lift not in ("euclidean", "ket", "sampled_ket"):
+            raise ValueError("unknown IPI lift")
+        if self.lift == "sampled_ket":
+            if type(self.guard_rows) is not int or self.guard_rows < 1:
+                raise ValueError("sampled_ket requires positive guard_rows")
+        elif self.guard_rows is not None:
+            raise ValueError("guard_rows requires sampled_ket")
+        if not isfinite(self.guard_ridge_rel) or self.guard_ridge_rel <= 0:
+            raise ValueError("guard_ridge_rel must be positive")
+        if self.method == "author" and self.lift != "euclidean":
+            raise ValueError("ket guards require the projected solver")
         if self.method not in ("author", "projected"):
             raise ValueError("unknown IPI solver")
         if (
@@ -57,9 +73,18 @@ class IPISolver:
             raise ValueError("acond and gamma are author-mode options")
 
     def checkpoint_metadata(self):
-        return dict(
+        meta: dict = dict(
             method=self.method, rcond=self.rcond, acond=self.acond, gamma=self.gamma, version=1
         )
+
+        if self.lift != "euclidean":
+            meta.update(
+                version=2,
+                lift=self.lift,
+                guard_ridge_rel=self.guard_ridge_rel,
+                guard_rows=self.guard_rows,
+            )
+        return meta
 
     @torch.no_grad()
     def solve(self, system: IPILinearSystem, *, memory_budget_bytes=None):
@@ -79,7 +104,17 @@ class IPISolver:
             step, info = self._author(t, b, r, force)
             fit = None
         else:
-            step, info, fit = self._projected(t, b, r, system.exact)
+            guard = None
+            if self.lift != "euclidean":
+                if system.guard is None:
+                    raise ValueError("a ket lift requires physical guard derivatives")
+                guard = system.guard
+                if callable(guard):
+                    guard = guard(
+                        self.guard_rows,
+                        None if memory_budget_bytes is None else memory_budget_bytes - need,
+                    )
+            step, info, fit = self._projected(t, b, r, system.exact, guard)
         if not torch.isfinite(step).all():
             raise NumericalSolverError("nonfinite IPI direction")
         if not torch.count_nonzero(force):
@@ -118,20 +153,30 @@ class IPISolver:
             regularized_defect=relative_norm(t.T @ (b @ step + r) + self.gamma * step, force),
         )
 
-    def _projected(self, t, b, r, exact):
+    def _projected(self, t, b, r, exact, guard=None):
         u, s, vh = _svd(t)
         keep = s > self.rcond * s[0]
+        # A strict cutoff must not split a numerically degenerate multiplet.
+        if guard is not None:
+            tol = 8 * max(t.shape) * torch.finfo(s.dtype).eps * s[0]
+            boundary = torch.where(keep, torch.inf, s).min()
+            keep = keep & (s - boundary > tol if torch.isfinite(boundary) else keep)
         u, v, sv = u[:, keep], vh[keep].T, s[keep]
         info = dict(domain="horizontal", tangent_spectrum=s, effective_rank=len(sv))
         if not len(sv):
             info.update(status="zero_tangent")
             return t.new_zeros(t.shape[1]), info, None
         lift = v / sv
-        fit = (v * (sv / (sv.square() + (1.0e-3 * s[0]).square()))) @ u.T
+        if guard is None:
+            fit = (v * (sv / (sv.square() + (1.0e-3 * s[0]).square()))) @ u.T
+        else:
+            mu = self.guard_ridge_rel * t.norm() / len(t) ** 0.5
+            lift = guarded_lift(v, sv, guard, mu, info)
+            fit = (lift * (sv.square() / (sv.square() + (1e-3 * s[0]).square()))) @ u.T
         k = u.T @ (b @ lift)
         rhs = u.T @ r
         skew = _skew(k)
-        if exact:
+        if exact and (guard is None or skew <= 1e-10):
             if skew > 1e-7 and (k - k.T).norm() > 1e-10:
                 raise NumericalSolverError("asymmetric full-sum IPI curvature")
             vals, left = torch.linalg.eigh((k + k.T) * 0.5)

@@ -258,10 +258,22 @@ def test_ipi_cross_rank_empty_and_rollback(distributed_device):
             a = BlockIPI().evaluate(Rows(), state)
             ref = BlockIPI().evaluate(dense, reference)
             assert a.ipi is not None and ref.ipi is not None
-            d = IPISolver().solve(a.ipi)
-            oracle = IPISolver().solve(ref.ipi)
-            for u, v in [(a.force, ref.force), (a.loss, ref.loss), (d.direction, oracle.direction)]:
-                torch.testing.assert_close(u.cpu(), v, rtol=1e-8, atol=1e-9)
+            for solver in (
+                IPISolver(),
+                IPISolver(lift="ket"),
+                IPISolver(lift="sampled_ket", guard_rows=1),
+            ):
+                d = solver.solve(a.ipi)
+                oracle = solver.solve(ref.ipi)
+                for u, v in [
+                    (a.force, ref.force),
+                    (a.loss, ref.loss),
+                    (d.direction, oracle.direction),
+                ]:
+                    torch.testing.assert_close(u.cpu(), v, rtol=1e-8, atol=1e-9)
+                if solver.lift != "euclidean":
+                    assert d.diagnostics["unique_kets"] == 6
+                    assert d.diagnostics["guard_kets"] == oracle.diagnostics["guard_kets"]
 
         class Fault(BlockIPI):
             def _jacobian(self, rows, block):
@@ -288,3 +300,38 @@ def test_ipi_cross_rank_empty_and_rollback(distributed_device):
         engine.objective = BlockIPI()
         engine.step()
         assert engine.iteration == 1
+
+
+@pytest.mark.distributed
+def test_paired_transport_fixed_global_work(distributed_device):
+    """The full batch and its uneven partition must yield the same physical step."""
+    import torch.distributed as dist
+
+    from nqs_torch.distributed import SampleParallel
+    from nqs_torch.driver import IPIPolicy
+
+    from .test_ipi_transport import _branch
+
+    a = _branch()
+    panel = a.sampling(5, first=2, capacity=3)
+    results = []
+    for team in (SampleParallel(), SampleParallel(dist.group.WORLD)):
+        events = []
+        d = a.driver(
+            panel, seed=14, width=4, sets=1, lift="ket", parallel=team, device=distributed_device
+        )
+        result = d.transport(
+            path=a.path,
+            target=a.target,
+            policy=IPIPolicy(segments=16, acceptance="paired"),
+            max_attempts=4,
+            callback=lambda row, model: events.append(row),
+        )
+        assert result.accepted > 0 and result.status == "paused"
+        assert all(r["design"]["observations"] == 5 for r in events if r["event"] == "step")
+        results.append((result, [r.get("outcome") for r in events]))
+    (ref, local), (other, distributed) = results
+    assert distributed == local
+    assert other.coordinate == ref.coordinate
+    for p, q in zip(ref.model.parameters(), other.model.parameters(), strict=True):
+        torch.testing.assert_close(p, q, atol=1e-8, rtol=1e-7)

@@ -7,6 +7,7 @@ from hashlib import sha256
 from itertools import combinations
 from math import comb
 from operator import index
+from typing import Literal
 
 import numpy as np
 import torch
@@ -167,6 +168,9 @@ class IPISupport:
         floor=1.0,
         shared=True,
         rcond=1e-8,
+        lift: Literal["euclidean", "ket", "sampled_ket"] = "euclidean",
+        guard_ridge_rel=0.01,
+        guard_rows=None,
         device="cpu",
         parallel=None,
         width=32,
@@ -194,7 +198,9 @@ class IPISupport:
             self.path.final,
             state=state,
             objective=BlockIPI(),
-            preconditioner=IPISolver(rcond=rcond),
+            preconditioner=IPISolver(
+                rcond=rcond, lift=lift, guard_ridge_rel=guard_ridge_rel, guard_rows=guard_rows
+            ),
             optimizer=opt,
         )
 
@@ -242,6 +248,18 @@ def stream_key(seed, stream, counter):
     """Independent counter-based streams, invariant to rank and choice of control arm."""
     key = f"ipi-v1/{index(seed)}/{stream}/{index(counter)}".encode()
     return int.from_bytes(sha256(key).digest()[:8], "little") % (2**63 - 1)
+
+
+def _shell_mixing(v, u, slopes, which, outside):
+    """Solve the target/guard Sylvester equation in the slope eigenbasis."""
+    guard = [i for i in range(len(slopes)) if i not in which]
+    if not guard:
+        return torch.zeros_like(u[:, which])
+    gap = slopes[which] - slopes[guard, None]
+    if (gap.abs() <= 1.0e-8).any():
+        raise ValueError("anchor_unresolved: slope boundary")
+    g = u[:, guard]
+    return g @ (((v @ g).mH @ outside) / gap)
 
 
 class MolecularPath:
@@ -344,6 +362,7 @@ class MolecularPath:
         if (denom.abs() <= 1e-9).any():
             raise ValueError("anchor_unresolved: omitted zero denominator")
         z1 = -r / denom[:, None]
+        z1[loc] = _shell_mixing(v, u, slopes, which, z1)
         second = []
         source_rows = second_kets = second_edges = 0
         if second_order:

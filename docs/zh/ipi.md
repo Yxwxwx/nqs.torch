@@ -14,12 +14,12 @@ from nqs_torch.driver import IPIBranch, IPIPolicy, MolecularPath
 path = MolecularPath(eps=eps, ne=(4, 2), c0=c0, h1e=h1e, g2e=g2e, ecore=ecore)
 target = IPIBranch(anchor=(1, 3, 3, 0, 1, 0), root=8)
 support = path.prepare(target)
-rows = support.sampling(64, first=32, capacity=64)
-vmc = support.driver(rows, seed=1801, floor=0.02, rcond=1e-6)
+rows = support.sampling(128, first=32, capacity=64)
+vmc = support.driver(rows, seed=32001, floor=0.02, rcond=1e-6, lift="ket", guard_ridge_rel=0.003)
 result = vmc.transport(
     path=path,
     target=target,
-    policy=IPIPolicy(controlled=False),
+    policy=IPIPolicy(segments=16, acceptance="paired"),
     max_seconds=600,
     checkpoint="h6.chk",
 )
@@ -39,6 +39,16 @@ NQS_DEVICE=cuda python examples/ipi_o2.py
 可安装 `pyscf` extra，或用 `--integrals file.npz` 传入 `eps, ne, c0, h, g, ecore`。一并保存轨道文件和 HDF5 checkpoint。按相同配方、rank 数和总预算重建 driver，设 `resume=True` 续算。暂停保留已用时间，拒绝的试步也消耗抽样。
 
 `paused` 表示可继续。`unresolved` 时查看 `reason`、最后提交的 `coordinate` 和测量位置（如有，见 `estimates["evaluated_at"]`）。`candidate` 表示通过独立样本的经验筛查。报告激发态前仍需独立核验自旋、分支和物理残差。簇内允许列旋转，应比较整体子空间。
+
+### 如何选择参数更新
+
+在采样中心产生同一切向位移的参数更新可能有很多个。`lift="ket"` 对中心和一跳邻居去重，在满足中心约束的前提下，最小化这些组态上的水平位移平方和及参数岭惩罚，再用新映射重建有符号逆迭代方程。岭尺度是 `guard_ridge_rel` 乘拟合切向矩阵行范数的均方根。小规模用直接分解，大规模用投影共轭梯度。保护范围大时，求导仍可能覆盖几乎整个扇区。
+
+`lift="sampled_ket", guard_rows=b` 保留全部不同中心，从已访问的其余组态中最多再抽 `b` 行，按纳入概率的倒数加权。这样可以降低保护成本，也可能遗漏重要方向。默认 `"euclidean"` 保留最小参数范数解。
+
+`acceptance="paired"` 用一批新样本选步长，另一批独立样本可否决该步。推进前另抽四批，用同一个试验 Hamiltonian 比较段首和段尾。失败时恢复段首参数，必要时二分区间。暂停的 checkpoint 可能保存了超出最后提交位置的试验态。续算须保持策略一致，恢复旧版文件时请省略这些新选项。
+
+在配对策略中指定 `start="predictor"`，可用临时一阶振幅表引导首段回拟。后续输运只用带原始锚的网络。回拟会增加开销，也可能无法保留解析预测的改善。
 
 ## 如何选择
 

@@ -333,7 +333,14 @@ class MultiState:
         )
         # Real parameters do not imply that the wavefunction has a real output.
         if channels is not None:
-            is_complex_design = True
+            # A physical amplitude Jacobian has one real channel when both
+            # the model and operator explicitly guarantee a real representation.
+            real_ipi = (
+                getattr(objective, "ipi_method", None) == "projected"
+                and getattr(self.model, "real_amplitudes", False) is True
+                and getattr(H, "dtype", None) == torch.float64
+            )
+            is_complex_design = is_complex_design or not real_ipi
         ri_factor = 2 if is_complex_design else 1
         is_nes_obj = block_channels is None and (
             (objective is not None and type(objective).__name__ == "NES")

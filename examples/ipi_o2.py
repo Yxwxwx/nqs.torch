@@ -50,17 +50,23 @@ path = MolecularPath(
 # B. Resolve the entire first shell before keeping three slope eigenvectors.
 target = IPICluster(anchors=path.first_shell(), roots=(1, 2, 3))
 support = path.prepare(target)
-n, k, cap, seconds = {6: (32, 16, 24, 120), 9: (192, 96, 288, 300)}[len(path.eps)]
+n, k, cap, seconds = {6: (32, 16, 24, 120), 9: (192, 96, 288, 1800)}[len(path.eps)]
 sampling = support.sampling(n, first=k, capacity=cap)
 driver = support.driver(
-    sampling, seed=1801, floor=1.0e-4, rcond=1.0e-3, device=os.getenv("NQS_DEVICE", "cpu")
+    sampling,
+    seed=32101,
+    floor=1.0e-4,
+    rcond=1.0e-3,
+    lift="ket",
+    guard_ridge_rel=0.03,
+    device=os.getenv("NQS_DEVICE", "cpu"),
 )
 
 # C. The three heads represent a subspace. Report sorted physical Ritz energies.
 result = driver.transport(
     path=path,
     target=target,
-    policy=IPIPolicy(controlled=False),
+    policy=IPIPolicy(segments=4, acceptance="paired"),
     max_seconds=seconds,
     checkpoint=args.checkpoint,
     resume=args.resume,
