@@ -46,6 +46,13 @@ def build_sealed_records(lock: dict[str, Any], root: Path) -> list[dict[str, Any
                 continue
 
             summ = json.loads(summary_path.read_text(encoding="utf-8"))
+            if str(summ.get("lock", "")) != lock_digest:
+                raise ValueError(
+                    f"lock mismatch for {arm}/{seed}: summary has {summ.get('lock')!r}, "
+                    f"expected {lock_digest!r}"
+                )
+            if str(summ.get("arm")) != arm or int(summ.get("seed", -1)) != seed:
+                raise ValueError(f"arm/seed identity mismatch in {summary_path}")
             status = str(summ["status"])
             wall_s = float(summ["wall_s"])
             if status not in ("complete", "soft_stop"):

@@ -190,13 +190,24 @@ def build_nwo_tangent_operator(
     complex_residual: bool,
     design_peak_bytes: int | None = None,
 ) -> AmplitudeTangentOperator:
-    """Wrap an explicit realified NWO design matrix X as an AmplitudeTangentOperator."""
+    """Wrap an explicit realified NWO design matrix X as an AmplitudeTangentOperator.
+
+    ``jvp_fn`` maps real parameter vectors to ``residual_shape`` (complex128 when
+    ``complex_residual=True``), while ``adjoint_fn`` accepts either a ``residual_shape``
+    tensor (real or complex, as passed by ``adjoint_euclidean``) or an already realified
+    1D FP64 vector and returns ``X^T y``.
+    """
 
     def jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-        return design @ vec.to(torch.float64)
+        out = design @ vec.to(torch.float64)
+        if complex_residual:
+            half = out.numel() // 2
+            return torch.complex(out[:half], out[half:]).reshape(residual_shape)
+        return out.reshape(residual_shape)
 
     def adjoint_fn(res: torch.Tensor) -> torch.Tensor:
-        return design.T @ res.to(torch.float64).reshape(-1)
+        y = realify_residual(res)
+        return design.T @ y
 
     def design_fn() -> torch.Tensor:
         return design

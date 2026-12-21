@@ -447,14 +447,14 @@ class NWOBlockTrainer:
         self.head_states: list[MultiState] = []
         self._rebuild_head_states()
 
-    def _rebuild_head_states(self) -> None:
-        self.head_states = []
+    def _build_head_states_for(self, block: NWOBlock) -> list[MultiState]:
+        states: list[MultiState] = []
         for i in range(self.n_heads):
             if self.exact:
                 sampling = ExactSum()
                 n_samples = int(self.H.space.index.dimension)
             else:
-                sampling = self.block.build_stratified_policy(self.b_per_head, column=i)
+                sampling = block.build_stratified_policy(self.b_per_head, column=i)
                 n_samples = self.b_per_head
             s_key = stream_seed(
                 {
@@ -463,7 +463,7 @@ class NWOBlockTrainer:
                     "case": self.case_id,
                     "seed": self.seed,
                     "head": i,
-                    "block_version": self.block.version,
+                    "block_version": block.version,
                 }
             )
             ms = MultiState(
@@ -475,7 +475,11 @@ class NWOBlockTrainer:
                 action_threshold=0.0,
                 seed=s_key,
             )
-            self.head_states.append(ms)
+            states.append(ms)
+        return states
+
+    def _rebuild_head_states(self) -> None:
+        self.head_states = self._build_head_states_for(self.block)
 
     def _snapshot(self) -> dict[str, Any]:
         snap: dict[str, Any] = {
@@ -752,9 +756,11 @@ class NWOBlockTrainer:
                     "seconds": perf_counter() - t0,
                 }
 
+            # Construct candidate sampler states BEFORE committing block/refresh_count atomically.
+            candidate_states = self._build_head_states_for(new_block)
             self.block = new_block
+            self.head_states = candidate_states
             self.refresh_count += 1
-            self._rebuild_head_states()
             return {
                 "triggered": True,
                 "accepted": True,
@@ -834,8 +840,8 @@ class NWOBlockTrainer:
             payload["head_estimator_rngs"],
             strict=True,
         ):
-            st.sampler_rng.set_state(sr.to(st.sampler_rng.device))
-            st.estimator_rng.set_state(er.to(st.estimator_rng.device))
+            st.sampler_rng.set_state(sr.to(device="cpu", dtype=torch.uint8))
+            st.estimator_rng.set_state(er.to(device="cpu", dtype=torch.uint8))
 
 
 class DirectRitzTrainer:

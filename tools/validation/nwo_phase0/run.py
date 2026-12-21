@@ -396,7 +396,21 @@ def main() -> None:
     args = ap.parse_args()
 
     lock = json.loads(args.lock.read_text(encoding="utf-8"))
-    if args.config_json is not None:
+    if args.stage == "M4":
+        if args.config_json is not None:
+            raise ValueError("M4 forbids --config-json overrides; use the frozen lock config")
+        if str(lock.get("case_id")) != args.case:
+            raise ValueError(f"M4 lock case_id={lock.get('case_id')!r} != --case {args.case!r}")
+        if args.seed not in [int(s) for s in lock["m4"]["seeds"]]:
+            raise ValueError(f"M4 seed {args.seed} is not in lock['m4']['seeds']")
+        from hashlib import sha256
+
+        bare = {k: v for k, v in lock.items() if k != "lock_digest"}
+        raw = json.dumps(bare, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if sha256(raw).hexdigest() != lock.get("lock_digest"):
+            raise ValueError("M4 lock_digest verification failed")
+        cfg = lock["arms"][args.arm]
+    elif args.config_json is not None:
         cfg = json.loads(args.config_json)
     else:
         cfg = lock["arms"][args.arm]

@@ -333,13 +333,24 @@ def test_nwo_derivative():
         ev_v = obj.evaluate(H, state, need_tangent=False)
         torch.testing.assert_close(ev_t.force, ev_v.force, atol=1e-11, rtol=1e-11)
 
-        # JVP / adjoint consistency: <J v, u> == <v, J^T u>.
+        # JVP / adjoint consistency: <J v, u> == <v, J^T u>, plus adjoint_euclidean == X^T y.
         assert ev_t.tangent is not None and ev_t.target is not None
+        X_t = ev_t.tangent.design_matrix()
         v_rand = torch.randn(layout.n_parameters, dtype=torch.float64)
         u_rand = torch.randn(ev_t.target.shape, dtype=torch.float64)
-        lhs = float((ev_t.tangent.jvp(v_rand) @ u_rand).item())
-        rhs = float((v_rand @ ev_t.tangent.adjoint(u_rand)).item())
+        jvp_v = ev_t.tangent.jvp(v_rand)
+        assert tuple(jvp_v.shape) == ev_t.tangent.residual_shape
+        assert jvp_v.is_complex() == is_complex
+        from nqs_torch.gradient._nwo import realify_residual
+
+        lhs = float((realify_residual(jvp_v) @ u_rand).item())
+        adj_euc = ev_t.tangent.adjoint_euclidean(u_rand)
+        rhs = float((v_rand @ adj_euc).item())
         assert abs(lhs - rhs) < 1e-11
+        torch.testing.assert_close(adj_euc, X_t.T @ u_rand, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(
+            ev_t.tangent.adjoint(u_rand), X_t.T @ u_rand, atol=1e-11, rtol=1e-11
+        )
 
         # Central finite difference on half-Hylleraas loss L(theta).
         eps = 1e-5
@@ -591,6 +602,24 @@ def test_nwo_transaction(tmp_path: Path):
     for k, v in family.state_dict().items():
         if isinstance(v, torch.Tensor):
             torch.testing.assert_close(v, family_b.state_dict()[k], atol=1e-12, rtol=1e-12)
+
+    # Atomic refresh rollback: if rebuilding candidate head_states fails, block & count stay intact.
+    trainer.refresh_period = 1
+    orig_block = trainer.block
+    orig_rc = trainer.refresh_count
+    orig_states = list(trainer.head_states)
+    orig_builder = trainer._build_head_states_for
+
+    def _boom_builder(_blk):
+        raise RuntimeError("injected rebuild failure")
+
+    trainer._build_head_states_for = _boom_builder  # type: ignore[method-assign]
+    r_fail = trainer.maybe_refresh(total_attempts=10, panel_size_joint=20)
+    trainer._build_head_states_for = orig_builder  # type: ignore[method-assign]
+    assert r_fail["triggered"] and not r_fail["accepted"]
+    assert trainer.block is orig_block
+    assert trainer.refresh_count == orig_rc
+    assert trainer.head_states == orig_states
 
     # Reject mismatched Hamiltonian / stale block.
     H_other = _make_tiny_4site_hamiltonian(ecore=9.9)
