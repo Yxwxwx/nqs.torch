@@ -19,6 +19,16 @@ from ._cross_state import (
     subspace_principal_angles,
 )
 from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
+from ._nwo import (
+    NWOBlock,
+    NWOPanelMoments,
+    NWOReadoutResult,
+    NWOReference,
+    estimate_nwo,
+    readout_nwo_ab_panels,
+    solve_nwo_ritz_from_moments,
+    solve_raw_nonhermitian_diagnostic,
+)
 from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
 from ._shifted import ShiftedEstimate, estimate_shifted_target
@@ -28,6 +38,10 @@ __all__ = [
     "GeneralizedRitzResult",
     "LocalEnergyEstimator",
     "NESMatrixEstimate",
+    "NWOBlock",
+    "NWOPanelMoments",
+    "NWOReadoutResult",
+    "NWOReference",
     "Observations",
     "OneBodyOperator",
     "ShiftedEstimate",
@@ -35,10 +49,14 @@ __all__ = [
     "SubspaceEstimate",
     "direct_energy_gradient",
     "estimate_nes_matrix",
+    "estimate_nwo",
     "estimate_shifted_target",
     "estimate_subspace",
     "observe_counts",
+    "readout_nwo_ab_panels",
     "solve_generalized_ritz",
+    "solve_nwo_ritz_from_moments",
+    "solve_raw_nonhermitian_diagnostic",
     "subspace_principal_angles",
 ]
 

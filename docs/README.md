@@ -17,7 +17,7 @@ All 14 scripts in `examples/` are self-contained and default to CPU. Run `python
 | --- | --- | --- |
 | Custom lattice & molecular ED with symmetry | [hubbard_2d.py](../examples/hubbard_2d.py) · [molecular_ed.py](../examples/molecular_ed.py) | — |
 | RHF, UHF, GHF, and DHF molecular integrals | [qc_hamiltonian.py](../examples/qc_hamiltonian.py) | `pyscf` |
-| Spin-adapted NNBF ground and excited states | [spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../examples/nes_sa_nnbf.py) | `pyscf` |
+| Spin-adapted NNBF ground and excited states | [spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) · [nes_sa_nnbf.py](../examples/nes_sa_nnbf.py) · [nwo_sa_nnbf.py](../examples/nwo_sa_nnbf.py) | `pyscf` |
 | Single-state shifted targeting | [shifted_target.py](../examples/shifted_target.py) | — |
 | Autoregressive ground state (`Transformer`, `RNN`, `MPSRNN`) | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` (`--model mps-rnn` only) |
 | Hybrid TN + NN ground state | [tensor_network_vmc.py](../examples/tensor_network_vmc.py) | `tensor-network` |
@@ -44,6 +44,7 @@ All 14 scripts in `examples/` are self-contained and default to CPU. Run `python
 | Sector-aware Metropolis proposals, Born draws, and chain diagnostics | [Samplers](sampler.md) |
 | Ground-state VMC, `MinSR` + `AdamW`, multi-GPU scaling, and checkpoints | [Variational Monte Carlo](vmc.md) |
 | Overlap deflation, joint `NES`, single-state `ShiftedTarget`, guided/Born tuples, and Ritz statistics | [Excited states and multi-state VMC](excited_states.md) |
+| Löwdin partitioning, sourced variational resolvent, and uncentered amplitude `MinSR` | [Neural Wave Operator (NWO)](nwo.md) |
 | Real- and imaginary-time FullSum TDVP, Monte Carlo tVMC, and quenches | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
 | Per-rank workspace planning and row-sharded / implicit-dual `MinSR` | [Memory budgets](memory.md) |
 | Console, in-memory, and JSONL logging plus atomic HDF5 restart | [Training logs and restart](logging.md) |
