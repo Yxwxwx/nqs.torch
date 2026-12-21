@@ -30,6 +30,7 @@ class KetSource:
         self.seed = seed
         self.states = []
         self.cached = []
+        self.cache_limit = None
 
     def capture(self, block, j, cols, d):
         if self.rows.cache is block and self.rows.parallel.size == 1:
@@ -76,6 +77,11 @@ class KetSource:
 
     def build(self, z, c, limit, budget):
         x, w, sel, stats = self.select(limit)
+        if self.cache_limit is not None:
+            if limit != self.cache_limit:
+                self.cached.clear()
+            else:
+                sel = None
         return before_collective(GuardDesign, self, x, w, sel, z, c, stats, budget)
 
 
@@ -152,6 +158,31 @@ class GuardDesign:
             return None
         idx = torch.arange(len(self.x), device=self.x.device)
         return _gather(before_collective(self._dense, idx), self.parallel)
+
+    def column_tiles(self, tile):
+        """Yield horizontal guard columns including all shared-parameter contributions."""
+        for i in range(0, self.p, tile):
+            end = min(self.p, i + tile)
+            jac = self.z.new_zeros((len(self.x), self.m, end - i))
+            for j, cols, d in self.pieces:
+                lo, hi = max(i, cols.start), min(end, cols.stop)
+                if lo < hi:
+                    jac[:, j, lo - i : hi - i] = d[:, lo - cols.start : hi - cols.start]
+            horizontal = (jac.movedim(-1, 0) @ self.z - self.q @ self.c[i:end]).movedim(0, -1)
+            yield slice(i, end), real_rows(horizontal * self.weights[:, None, None])
+
+    def projected_tiles(self):
+        """Keep the small guard Gram on device when the whole design cannot fit."""
+        n = self.stats["guard_kets"] * self.m * (2 if self.z.is_complex() else 1)
+        if not self.pieces or self.parallel.size != 1 or not n:
+            return None
+        # Limit by the remaining workspace after subtracting the cached rows.
+        # For large low-rank designs CG can stagnate even when the dual fits.
+        cap = min(4 << 30, self.budget if self.budget is not None else 1 << 30)
+        tile = min(4096, (cap - 64 * n * n) // (96 * n))
+        if tile < 64:
+            return None
+        return lambda: self.column_tiles(tile)
 
     def leading(self):
         # Select a low-rank preconditioner only. The CG operator still sees all rows.

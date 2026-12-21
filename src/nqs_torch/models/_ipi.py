@@ -138,7 +138,12 @@ class AnchoredAmplitudes(nn.Module):
         return torch.complex(value.abs().log(), value.angle())
 
     def amplitude_jacobian_blocks(self, x, scale, layout, chunk):
-        """Stream one head and affine layer at a time in the shared real layout."""
+        """Materialize one layer for small stencils and sampled guards."""
+        for j, cols, d, f in self.amplitude_jacobian_factors(x, scale, layout, chunk):
+            yield j, cols, (d[:, :, None] * f[:, None, :]).flatten(1)
+
+    def amplitude_jacobian_factors(self, x, scale, layout, chunk=4096):
+        """Yield node-safe affine factors for one bounded ket tile."""
         offsets = {}
         k = 0
         for param in layout.parameters:
@@ -154,10 +159,6 @@ class AnchoredAmplitudes(nn.Module):
             ):
                 back = d * factor
                 if layer.weight.requires_grad:
-                    yield (
-                        j,
-                        offsets[id(layer.weight)],
-                        (back[:, :, None] * f[:, None, :]).flatten(1),
-                    )
+                    yield j, offsets[id(layer.weight)], back, f
                 if layer.bias.requires_grad:
-                    yield j, offsets[id(layer.bias)], back
+                    yield j, offsets[id(layer.bias)], back, f.new_ones((len(f), 1))

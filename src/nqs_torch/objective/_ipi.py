@@ -14,6 +14,7 @@ from nqs_torch.gradient._amplitude import parameter_jacobian_rows
 from nqs_torch.gradient._block_rows import BlockRows
 from nqs_torch.gradient._grassmann import cross, herm, total, whiten
 from nqs_torch.gradient._ipi import horizontal_system, partition_mask
+from nqs_torch.gradient._ipi_affine import contract_affine
 from nqs_torch.gradient._ipi_guard import KetSource
 from nqs_torch.hamiltonian._local_rows import split_constant
 
@@ -29,7 +30,7 @@ def _collect(tensor, counts, parallel):
 
 
 @torch.no_grad()
-def _design(rows, x, jacobian, source, retain_kets):
+def _design(rows, x, jacobian, source, retain_kets, guard_rows=None):
     """Use the same unique kets for both channels. Bound the edge gather."""
     p = rows.layout.n_parameters
     width = x.shape[1] * p
@@ -46,6 +47,14 @@ def _design(rows, x, jacobian, source, retain_kets):
             # Each yielded block spans one state and a slice of the real parameter axis.
             # Apply H before whitening. No edge-by-parameter or full ket-by-m-by-p array.
             view = pair[:, start:stop].view(2, stop - start, x.shape[1], p)
+            factors = getattr(module, "amplitude_jacobian_factors", None)
+            if factors is not None and len(block.states) * p * x.element_size() > 128 << 20:
+                contract_affine(
+                    rows, block, view, factors, source, guard_rows if retain_kets else None
+                )
+                rows.stats["jvp_rows"] += len(block.states)
+                start = stop
+                continue
             op = x.new_zeros((len(block.centers), len(block.states)))
             op[torch.arange(len(op), device=x.device), block.centers] = (
                 rows.shift - block.diag
@@ -172,7 +181,15 @@ class BlockIPI:
             system = None
             if need_tangent:
                 source = KetSource(rows, state.space.dims, getattr(self, "guard_seed", 0))
-                dx, dy = before_collective(_design, rows, x, self._jacobian, source, retain_kets)
+                dx, dy = before_collective(
+                    _design,
+                    rows,
+                    x,
+                    self._jacobian,
+                    source,
+                    retain_kets,
+                    getattr(self, "guard_rows", None),
+                )
                 a, b, da, db = (_collect(v, counts, parallel) for v in (x, y, dx, dy))
                 system = before_collective(
                     horizontal_system,

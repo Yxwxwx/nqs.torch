@@ -64,7 +64,7 @@ class BornProtocol:
             self.enter(max(active), resume=True)
         return self.identity
 
-    def step(self, i):
+    def step(self, i, *, diagnostics=False):
         state = self.engine.state
         recipe = self.recipe
         stage = recipe["stages"][0]
@@ -87,7 +87,7 @@ class BornProtocol:
 
         # This single-process measurement hook observes the actual compact event windows.
         with patch.object(_action, "_sample_packed_block", counted):
-            result = self.engine.step(diagnostics=False, monitor_update=True)
+            result = self.engine.step(diagnostics=diagnostics, monitor_update=True)
         state.sampling.n_rethermalize = recipe["sampler"]["n_rethermalize"]
         work: dict[str, object] = dict(
             chains=state.sampling.n_chains,

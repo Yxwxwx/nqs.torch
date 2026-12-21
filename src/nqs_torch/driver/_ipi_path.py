@@ -47,7 +47,7 @@ def _occupation(x):
     return (x & 1) + (x >> 1)
 
 
-def _shell(eps, ne, ms, energy):
+def _shell(eps, ne, ms, energy, *, coupled=False):
     """Bounded low-energy occupation search with highest-weight multiplicities."""
     order = np.argsort(eps, kind="stable")
     levels = eps[order]
@@ -77,13 +77,13 @@ def _shell(eps, ne, ms, energy):
         multiplicity = comb(single, wrong) - (comb(single, wrong - 1) if wrong else 0)
         if value < energy - tol:
             lower += multiplicity
-        elif wrong:
+        elif wrong and not coupled:
             raise ValueError("anchor_unresolved: shell requires explicit spin coupling")
         else:
             row = [0] * n
             for orbital, count in zip(order, occ, strict=True):
-                row[orbital] = (0, 1, 3)[count]
-            rows.append(tuple(row))
+                row[orbital] = count
+            rows.extend(_partners(row, ms))
 
     visit(0, ne, 0.0, ())
     return lower, tuple(sorted(rows))
@@ -301,6 +301,13 @@ class MolecularPath:
         if not 0 <= lam <= 1:
             raise ValueError("path coordinate must be in [0,1]")
         return self.final if lam == 1 else self._at(lam)
+
+    @torch.no_grad()
+    def coupled(self, roots):
+        """Prepare a block crossing complete spin-coupled H0 shells."""
+        from ._ipi_shell import coupled_support
+
+        return coupled_support(self, tuple(map(index, roots)))
 
     def first_shell(self):
         """Find the entire first excited shell of a gapped independent-particle reference."""

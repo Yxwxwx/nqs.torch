@@ -350,6 +350,7 @@ class _Transport:
         confirmation = self.panel("C") if paired else None
         trial = Trial(
             confirmation=confirmation,
+            guard_rows=getattr(self.driver.preconditioner, "guard_rows", None),
             guard_seed=stream_key(self.state.seed, "guard", p["attempts"]),
             shift=seg["shift"],
             panel=panel,

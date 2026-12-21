@@ -62,6 +62,19 @@ class PairedTransport(_Transport):
         p["streams"][stream] = count + 1
         index = 0 if stream in ("A", "B", "C") else count
         key = stream_key(self.state.seed, name, index)
+        fit = getattr(self.state.sampling, "draw_fit", None)
+        if stream == "A" and fit is not None:
+            tic = self.time()
+            batch, info = before_collective(
+                fit, self.path, self.model, p["segment"], key, self.device, self.parallel
+            )
+            dt = self.time() - tic
+            self.costs["proposal_s"] = self.costs.get("proposal_s", 0.0) + dt
+            self.costs["table_edges"] = self.costs.get("table_edges", 0) + info.get(
+                "table_edges", 0
+            )
+            self.emit("fit_panel", seconds=dt, **info)
+            return batch
         return before_collective(
             self.state.sampling.draw,
             self.path.space,
@@ -88,6 +101,8 @@ class PairedTransport(_Transport):
         if not fresh:
             return
         seg = p["segment"]
+        if "committed_recent" in p:
+            seg["recent"] = p["committed_recent"]
         seg.update(
             iteration=self.driver.iteration,
             saved=p["diagnostics"],
@@ -177,6 +192,8 @@ class PairedTransport(_Transport):
         self.monitor()
         if valid:
             p["coordinate"] = lam
+            if "recent" in seg:
+                p["committed_recent"] = seg["recent"]
         self.emit(
             "segment_end",
             lam=lam,
@@ -197,6 +214,7 @@ class PairedTransport(_Transport):
             else:
                 # Start a new transaction for refinement. A failed refinement
                 # can never replace the last trusted endpoint.
+                seg.pop("parent_epoch", None)
                 seg.update(
                     theta=self.layout.pack_parameters(),
                     hits=0,
@@ -211,6 +229,11 @@ class PairedTransport(_Transport):
         if seg.get("refining"):
             self.fail()
             seg.pop("bridges", None)
+            seg.pop("parent_epoch", None)
+            if "committed_recent" in p:
+                seg["recent"] = p["committed_recent"]
+            else:
+                seg.pop("recent", None)
             p["segment"] = seg
             seg.update(hits=0, tries=0)
             self.h = self.path.final

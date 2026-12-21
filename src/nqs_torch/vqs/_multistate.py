@@ -534,7 +534,12 @@ class MultiState:
             sector = getattr(getattr(self.space, "index", None), "dimension", None)
             if sector is not None and raw_cap is not None:
                 ket_bound = min(ket_bound, sector)
-            if hasattr(getattr(self.model, "module", None), "amplitude_jacobian_blocks"):
+            module = getattr(self.model, "module", None)
+            if hasattr(module, "amplitude_jacobian_factors") and ket_bound * p * 8 > 128 << 20:
+                # Tiled affine HJ, sparse edge permutation and retained sampled guard.
+                guard = getattr(preconditioner, "guard_rows", None) or 0
+                ket_workspace = (512 << 20) + 128 * ket_bound + 16 * p * (guard + chunk)
+            elif hasattr(module, "amplitude_jacobian_blocks"):
                 # A streamed layer contains at most p real columns, one head at a time.
                 ket_workspace = 32 * ket_bound * p + 16 * chunk * ket_bound
             else:

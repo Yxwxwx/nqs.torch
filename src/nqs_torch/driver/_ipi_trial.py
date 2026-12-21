@@ -181,6 +181,7 @@ class Trial(BlockIPI):
     panel: PhysicalPanel | None = None
     groups: tuple[int, ...] = ()
     guard_seed: int = 0
+    guard_rows: int | None = None
     confirmation: PhysicalPanel | None = None
     multiplier: float = 1.0
     refit: bool = False

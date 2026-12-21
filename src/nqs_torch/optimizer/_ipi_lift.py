@@ -62,8 +62,32 @@ def _cg(v, normal, mu, b, *, precondition=lambda x: x, maxiter=64, rtol=1e-6):
     raise NumericalSolverError("guard_solve_unresolved: CG residual")
 
 
+def _tiled_step(tiles, v, s, mu):
+    """Dual Cholesky with explicit projection before forming each Gram contribution."""
+    rhs = None
+    for cols, j in tiles():
+        if rhs is None:
+            rhs = j.new_zeros((len(j), len(s)))
+        rhs.addmm_(j, v[cols])
+    assert rhs is not None
+    gram = v.new_zeros((len(rhs), len(rhs)))
+    for cols, j in tiles():
+        f = j - rhs @ v[cols].T
+        gram.addmm_(f, f.T)
+    gram.diagonal().add_(mu.square())
+    chol, status = torch.linalg.cholesky_ex(gram)
+    if status.any():
+        raise NumericalSolverError("guard_solve_unresolved: tiled projected factor")
+    a = torch.cholesky_solve(rhs / s, chol)
+    result = torch.empty_like(v)
+    for cols, j in tiles():
+        result[cols] = -(j - rhs @ v[cols].T).T @ a
+    return result
+
+
 def guarded_lift(v, s, guard, mu, info):
     """Map the retained coordinates to minimum regularized physical motion."""
+    tiles = None
     w0 = v / s
     if isinstance(guard, torch.Tensor):
         if (
@@ -82,12 +106,17 @@ def guarded_lift(v, s, guard, mu, info):
         info.update(guard.stats)
         j = guard.direct()
         normal = guard.normal
+        if j is None:
+            tiles = guard.projected_tiles()
     if j is not None:
         if not j.numel():
             return w0
         _, solve = _correction(v, j, mu)
         step = -solve(j @ w0)
         info.update(guard_method="projected_cholesky", guard_iterations=1)
+    elif tiles is not None:
+        step = _tiled_step(tiles, v, s, mu)
+        info.update(guard_method="tiled_cholesky", guard_iterations=1)
     else:
         assert not isinstance(guard, torch.Tensor)
         leading = guard.leading()
