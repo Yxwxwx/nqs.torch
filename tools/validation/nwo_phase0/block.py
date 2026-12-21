@@ -369,6 +369,10 @@ class NWOBlockTrainer:
         lr: float,
         relative_ridge: float = 0.002,
         min_ridge: float = 1e-12,
+        damping_denom: int | None = None,
+        fixed_ridges: Sequence[float] | None = None,
+        post_clip_gamma: float = 1.0,
+        post_clip_gamma_start_attempt: int = 1,
         refresh_period: int = 0,
         refresh_panels: int = 4,
         refresh_min_singular: float = 1e-4,
@@ -405,6 +409,18 @@ class NWOBlockTrainer:
         self.lr = float(lr)
         self.relative_ridge = float(relative_ridge)
         self.min_ridge = float(min_ridge)
+        self.damping_denom = None if damping_denom is None else int(damping_denom)
+        if self.damping_denom is not None and self.damping_denom <= 0:
+            raise ValueError(f"damping_denom must be positive, got {self.damping_denom}")
+        self.fixed_ridges = None if fixed_ridges is None else [float(v) for v in fixed_ridges]
+        if self.fixed_ridges is not None and len(self.fixed_ridges) != self.n_heads:
+            raise ValueError(
+                f"fixed_ridges length {len(self.fixed_ridges)} != n_heads {self.n_heads}"
+            )
+        self.post_clip_gamma = float(post_clip_gamma)
+        if self.post_clip_gamma <= 0.0 or not np.isfinite(self.post_clip_gamma):
+            raise ValueError(f"post_clip_gamma must be positive finite, got {post_clip_gamma}")
+        self.post_clip_gamma_start_attempt = int(post_clip_gamma_start_attempt)
         self.refresh_period = int(refresh_period)
         self.refresh_panels = int(refresh_panels)
         self.refresh_min_singular = float(refresh_min_singular)
@@ -572,7 +588,15 @@ class NWOBlockTrainer:
                 X = ev.tangent.design_matrix()
                 n_real_rows = int(X.shape[0])
                 x_frob2 = float((X * X).sum().item())
-                ridge = max(self.min_ridge, self.relative_ridge * x_frob2 / max(1, n_real_rows))
+                if self.fixed_ridges is not None:
+                    ridge = max(self.min_ridge, float(self.fixed_ridges[i]))
+                else:
+                    denom = (
+                        max(1, n_real_rows)
+                        if self.damping_denom is None
+                        else int(self.damping_denom)
+                    )
+                    ridge = max(self.min_ridge, self.relative_ridge * x_frob2 / denom)
 
                 solver = MinSR(diag_shift=ridge, memory_budget_bytes=self.solver_budget_bytes)
                 sol = solve_natural_gradient(
@@ -630,8 +654,14 @@ class NWOBlockTrainer:
                 max_param_step=self.max_param_step,
                 max_rel_tangent_step=self.max_rel_tangent_step,
             )
+            gamma = (
+                self.post_clip_gamma if next_attempt >= self.post_clip_gamma_start_attempt else 1.0
+            )
+            applied_eta = gamma * eta_eff
+            clip_info["gamma"] = gamma
+            clip_info["applied_eta"] = applied_eta
 
-            scaled_dir = eta_eff * global_dir
+            scaled_dir = applied_eta * global_dir
             dir_tensors = self.layout.unflatten(scaled_dir)
             if not bool(finite_direction(scaled_dir, dir_tensors).item()):
                 raise RuntimeError("nonfinite scaled update direction")
@@ -656,6 +686,8 @@ class NWOBlockTrainer:
                 seconds=dt,
                 diagnostics={
                     "clip": clip_info,
+                    "gamma": gamma,
+                    "applied_eta": applied_eta,
                     "heads": head_diags,
                     "block_version": self.block.version,
                 },
