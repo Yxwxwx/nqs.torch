@@ -116,8 +116,13 @@ def main() -> None:
     for k in range(4):
         torch.manual_seed(args.seed + 1000 * k)
         heads.append(
-            SpinAdaptedNNBF(H.space, two_s=0, hidden_dims=(32,), n_orbital_sets=3).to(
-                device=dev, dtype=torch.float64
+            SpinAdaptedNNBF(
+                H.space,
+                two_s=0,
+                hidden_sizes=(32,),
+                n_orbital_sets=3,
+                dtype=torch.float64,
+                device=dev,
             )
         )
     family = StateCollection(heads)
