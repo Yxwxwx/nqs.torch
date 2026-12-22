@@ -721,8 +721,11 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                                     raise ValueError("checkpoint iterations differ across ranks")
                                 shard.copy("local", ranks, name=str(rank))
                     if progress is not None:
-                        # A restart must also debit the time spent writing this generation.
+                        # Flush the payload through the filesystem before recording its cost.
+                        # HDF5 flush alone misses delayed writes on a congested scratch disk.
                         file.flush()
+                        with output.open("rb") as stream:
+                            os.fsync(stream.fileno())
                         file.attrs["transport_save_seconds"] = perf_counter() - started
                     file.attrs["complete"] = True
                 with output.open("rb") as stream:

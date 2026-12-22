@@ -216,3 +216,29 @@ def test_molecular_anchor_identity_and_streamed_action():
         layout.parameters[0].add_(0.1)
     with pytest.raises(RuntimeError, match="changed"):
         IPISolver().solve(system)
+
+
+def test_pause_accounts_for_payload_sync(monkeypatch, tmp_path):
+    """The resumed budget includes the time to persist the last checkpoint payload."""
+    import h5py
+
+    import nqs_torch.checkpoint as checkpoint
+    from nqs_torch.driver import IPIPolicy
+
+    clock = [0.0]
+    sync = checkpoint.os.fsync
+
+    def slow_sync(fd):
+        sync(fd)
+        clock[0] += 0.75
+
+    monkeypatch.setattr(checkpoint, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(checkpoint.os, "fsync", slow_sync)
+    a = _branch(static=True)
+    driver = a.driver(a.sampling(3, first=1, capacity=3), seed=14, width=4, sets=1)
+    path = tmp_path / "state.chk"
+    driver.transport(
+        path=a.path, target=a.target, policy=IPIPolicy(segments=1), checkpoint=path, max_attempts=1
+    )
+    with h5py.File(path) as saved:
+        assert saved.attrs["transport_save_seconds"] == 0.75
