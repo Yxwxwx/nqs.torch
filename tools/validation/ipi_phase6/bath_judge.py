@@ -59,7 +59,8 @@ def restore(folder):
                     0 <= r["upper"] <= min(0.0001, 0.2 * r["gap"])
                     and min(r["ess"], r["norm_ess"]) >= 32
                     and r["rank"] == c["rank"]
-                    and r["sign"] == c["sign"],
+                    and r["sign"] == c["sign"]
+                    and (c.get("guard") != "pole4" or r["inertia"] == c["free_index"]),
                     "failed physical or statistical gate",
                 )
         times.extend([(last + row["end"]) / 2, row["end"]])
@@ -77,7 +78,9 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
     op = pyrazine(c["n"], c["levels"])
     idx = free_index(op, c["target"])
     require(c["sign"] == (-1) ** idx, "orientation mismatch")
-    b = BathResponse(op, idx, capacity=32768)
+    if c.get("guard") == "pole4":
+        require(c["free_index"] == idx, "wrong free index")
+    b = BathResponse(op, idx, capacity=32768, relaxed=c.get("relaxed", False))
     theta = record["theta"]
     net = Features(1, len(theta), torch.Generator().manual_seed(c["seed"]))
     features = net(torch.arange(op.levels, dtype=torch.double)[:, None])

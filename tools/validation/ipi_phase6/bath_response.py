@@ -18,7 +18,7 @@ from nqs_torch.sampler.vibronic import PilotMixture, ProductGuide
 from .surface_response import SurfaceResponse, _local_action
 
 
-def _profiles(frame, w, u, protected):
+def _profiles(frame, w, u, protected, *, relaxed=False):
     """Passive source products for one and two excursions, in inverse eV."""
     a = frame.active
     levels = len(frame.flip)
@@ -33,7 +33,7 @@ def _profiles(frame, w, u, protected):
         p = p * torch.exp(-t * (w - w[:, :1]))
         p = (u @ p.unsqueeze(-1)).squeeze(-1)
         p = p * torch.exp(-s * (frame.diagonal - frame.diagonal[:, :1]))
-        return p / p.norm(dim=1, keepdim=True)
+        return p / p.norm(dim=-1, keepdim=True)
 
     vacuum = torch.zeros_like(initial)
     vacuum[:, 0] = 1
@@ -47,13 +47,53 @@ def _profiles(frame, w, u, protected):
             for t2 in (1.0, 5.0):
                 for s2 in (0.0, 3.0):
                     profiles.append(relax(first, t2, s2))
+    if relaxed:
+        # The first return of every protected source can have weight on
+        # several additional spectators, even for a single target state.
+        distinct = torch.unique(sources, dim=0)
+        for time, lower in ((1.7, 2.4), (4.0, 7.0)):
+            profiles.extend(relax(distinct, time, lower).unbind())
     return torch.stack(profiles)
+
+
+def _grouped_action(rows, products, images, active):
+    """Merge repeated local strings in a bounded batch, without division.
+
+    A child records a product and the sum of its single-site replacements.
+    A parent needs just the distinct pairs of child indices in this block.
+    Pair indices never encode global occupations. The root is left in the
+    caller's order, including repeated rows.
+    """
+    if rows.shape[1] < 3 or not len(rows):
+        return _local_action(rows, products, images, active)
+    blocks = [
+        (rows[:, j], products[:, j].T.contiguous(), images[:, j].T.contiguous())
+        for j in range(rows.shape[1])
+        if j != active
+    ]
+    while len(blocks) > 1:
+        parents = []
+        for j in range(0, len(blocks) - 1, 2):
+            x, left, hleft = blocks[j]
+            y, right, hright = blocks[j + 1]
+            if len(blocks) > 2:
+                keys, order = torch.unique(x * len(right) + y, return_inverse=True)
+                x, y = keys // len(right), keys % len(right)
+            else:
+                order = torch.arange(len(x))
+            a, b = left[x], right[y]
+            parents.append((order, a * b, torch.addcmul(hleft[x] * b, a, hright[y])))
+        if len(blocks) % 2:
+            parents.append(blocks[-1])
+        blocks = parents
+    _, value, action = blocks[0]
+    return value, action
 
 
 class BathResponse:
     """CPU validation frame with a bounded cache of passive products, independent of θ."""
 
-    def __init__(self, op, index, *, poles=20, depth=8, order=48, capacity=8192):
+    def __init__(self, op, index, *, poles=20, depth=8, order=48, capacity=8192, relaxed=False):
         if op.omega.device.type != "cpu" or not (
             0 <= index < 128 and poles > 0 and depth > 0 and order >= 8 and capacity >= 0
         ):
@@ -69,7 +109,7 @@ class BathResponse:
         self.indices = torch.arange(0, min(2 * depth, op.levels), 2)
         upper = f.rotation.mT @ local[1] @ f.rotation
         w, u = torch.linalg.eigh(upper)
-        profiles = _profiles(f, w, u, self.protected)
+        profiles = _profiles(f, w, u, self.protected, relaxed=relaxed)
         self.width = len(self.protected) + len(profiles) * len(self.indices)
         # The positive-gap integral generates profiles, never a replacement
         # for the signed horizontal solve or for evaluation of the H image.
@@ -129,9 +169,9 @@ class BathResponse:
         keys = [tuple(k) for k in y.tolist()]
         vals = [self.cache.get(key) for key in keys]
         missing = [i for i, v in enumerate(vals) if v is None]
-        for j in range(0, len(missing), 96):
-            ids = missing[j : j + 96]
-            v, h = _local_action(y[ids], self.products, self.images, self.site)
+        for j in range(0, len(missing), 256):
+            ids = missing[j : j + 256]
+            v, h = _grouped_action(y[ids], self.products, self.images, self.site)
             pairs = (
                 torch.stack((v, h), 1).reshape(len(ids), 2, -1, self.weights.shape[1])
                 @ self.weights.T

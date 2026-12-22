@@ -15,7 +15,7 @@ from nqs_torch.gradient._product_fit import retract
 from nqs_torch.models.vibronic import Features, Identity, ProductVibronicNQS
 from nqs_torch.optimizer._projected_correction import horizontal_witness, signed_step
 
-from .bath_response import BathResponse, residual_guide, surface_moments
+from .bath_response import BathResponse, residual_guide
 from .path import free_index
 from .response_probe import ResponseBank
 from .systems import pyrazine
@@ -46,9 +46,12 @@ class Bank(ResponseBank):
 
 def values(b, state, data, tau):
     s, e, r = state
-    q, h, d, u = b.split(data, s, e)
-    k = data[2][0]
-    a = r[k]
+    return readout(b.split(data, s, e), r, data, tau)
+
+
+def readout(columns, r, data, tau):
+    q, h, d, u = columns
+    a = r[data[2][0]]
     return (q * a).sum(1), (h * a).sum(1) + tau * (
         (d * r[data[3][0]]).sum(1) + (u * r[data[4][0]]).sum(1)
     )
@@ -70,15 +73,80 @@ def moments(q, h, w):
     return bra @ q, bra @ h
 
 
+class PolePanel:
+    """An exact finite core plus an IID tail, in a common local coordinate system.
+
+    The horizontal witness uses a fixed list of protected lower products and
+    the first paired responses of these products. The larger search chart
+    can vary without changing this diagnostic. Neither projected inertia nor
+    singular separation certifies the physical root number.
+    """
+
+    def __init__(self, b):
+        self.b = b
+        sources = b.protected.clone()
+        sources[:, b.site] = 0
+        sources = torch.unique(sources, dim=0)
+        # No dependence on a Hilbert dimension or global occupation code.
+        steps = torch.eye(sources.shape[1], dtype=torch.long)
+        neighbors = (sources[:, None] + steps).flatten(0, 1)
+        neighbors[:, b.site] = 0
+        neighbors = torch.unique(neighbors[(neighbors < b.levels).all(1)], dim=0)
+
+        def expand(rows, depth):
+            count = min(depth, b.levels)
+            y = rows.repeat_interleave(count, 0)
+            y[:, b.site] = torch.arange(count).repeat(len(rows))
+            return y
+
+        self.core = torch.unique(
+            torch.cat((expand(neighbors, 6), expand(sources, 2 * len(b.indices)))), dim=0
+        )
+        self.keys = set(map(tuple, self.core.tolist()))
+        # _profiles begins with the unique protected spectator sources.
+        first = len(b.protected)
+        stride = (b.width - first) // len(b.indices)
+        offsets = stride * torch.arange(min(4, len(b.indices)))
+        upper = first + offsets[:, None] + torch.arange(len(sources))
+        self.guard = torch.cat((torch.arange(1, first), upper.flatten()))
+
+    def merge(self, x, w):
+        # w already includes multiplicity and the original number of draws.
+        # Hits in the core have zero tail contribution, without resampling.
+        keep = torch.tensor([tuple(z) not in self.keys for z in x.tolist()], dtype=torch.bool)
+        return torch.cat((self.core, x[keep])), torch.cat((w.new_ones(len(self.core)), w[keep]))
+
+    def inspect(self, x, w, state):
+        tau, center, coefficients = state
+        data = self.b.prepare(x)
+        v, a, d, u = self.b.split(data, tau, center)
+        q, h = readout((v, a, d, u), coefficients, data, tau)
+        panel = torch.cat((q[:, None], v[:, self.guard]), 1)
+        image = torch.cat(
+            (h[:, None], a[:, self.guard] + tau * (d[:, self.guard] + u[:, self.guard])), 1
+        )
+        s, k = moments(panel, image, w)
+        wit = horizontal_witness(s, k)
+        # Count negative directions as well. Even changes of inertia are
+        # invisible to determinant sign alone.
+        shifted = 0.5 * (k + k.T) - s * k[0, 0] / s[0, 0]
+        horizontal = torch.eye(len(s), dtype=s.dtype)[:, 1:]
+        horizontal[0] = -s[0, 1:] / s[0, 0]
+        spectrum = torch.linalg.eigvalsh(horizontal.T @ shifted @ horizontal)
+        return wit, int((spectrum < 0).sum())
+
+
 class Trial:
     def __init__(self, n, target, levels, count, seed):
         op = pyrazine(n, levels)
         self.seed = seed
         self.count = count
-        self.b = b = BathResponse(op, free_index(op, target), capacity=32768)
+        self.index = free_index(op, target)
+        self.b = b = BathResponse(op, self.index, capacity=32768, relaxed=True)
+        self.probe = PolePanel(b)
         self.cursor = 0
         self.start = (0.0, b.energy, torch.eye(1, b.width, dtype=torch.double).expand(levels, -1))
-        x, w, _ = self.panel(count=count * 2)
+        x, w = self.coupled(count=count * 2)
         v = b.split(b.prepare(x), 0.0, b.energy)[0]
         s = (v.T * w.square()) @ v
         vals, u = torch.linalg.eigh(s[1:, 1:])
@@ -87,32 +155,20 @@ class Trial:
         mat[0, 0] = 1
         mat[1:, 1:] = u[:, take] * vals[take].rsqrt()
         self.mat = mat
-        x, w, _ = self.panel()
-        v, h, _, _ = b.split(b.prepare(x), 0.0, b.energy)
-        wit = self.witness(x, w, v @ mat, h @ mat, v @ mat, 0.0, lambda q, i: q @ mat)
-        if int(wit.orientation) != (-1) ** free_index(op, target):
+        wit, negative = self.probe.inspect(*self.coupled(), self.start)
+        if int(wit.orientation) != (-1) ** self.index or negative != self.index:
             raise ArithmeticError("wrong free orientation")
         self.sign = int(wit.orientation)
         self.rank = wit.rank
-        if not self.sign or self.rank != mat.shape[1] - 1:
+        if not self.sign or self.rank != len(self.probe.guard):
             raise ValueError(("unresolved initial chart", self.rank, mat.shape))
         self.initial = self.check(self.start, None)
         if self.initial["norm_ess"] < 32 or self.initial["upper"] > 1.0e-4:
             raise ValueError("anchor")
 
-    def witness(self, x, w, q, h, v, tau, fn):
-        keep = x[:, self.b.site] % 2 == 1
-
-        def upper_rows():
-            y, wt, _ = self.panel(self.b.upper_law)
-            ok = y[:, self.b.site] % 2 == 0
-            for z, r in zip(y[ok].split(1024), wt[ok].split(1024), strict=True):
-                a, e = self.b.upper(z)
-                yield fn(a, z[:, self.b.site]), e, r
-
-        return horizontal_witness(
-            *surface_moments(q[keep], h[keep], v[keep], w[keep], tau, upper_rows())
-        )
+    def coupled(self, count=None):
+        x, w, _ = self.panel(count=count)
+        return self.probe.merge(x, w)
 
     def panel(self, law=None, count=None):
         if law is None:
@@ -150,7 +206,7 @@ class Trial:
         )
 
     def distance(self, states):
-        x, w, _ = self.panel()
+        x, w = self.coupled()
         data = self.b.prepare(x)
         vec = []
         for st in states:
@@ -163,13 +219,13 @@ class Trial:
         return [pair(vec[0], v) for v in vec[1:]]
 
     def fit_panel(self):
-        x, _, (_, hits, lp) = self.panel()
-        return x, lp - hits.double().log()
+        x, w = self.coupled()
+        return x, -2 * w.log()
 
     def predictor(self, old, tau, ev):
         b = self.b
         mat = self.mat
-        x, w, _ = self.panel()
+        x, w = self.coupled()
         data = b.prepare(x)
         q, h = values(b, old, data, tau)
         e = float((q * w) @ (h * w) / (q * w).square().sum())
@@ -202,7 +258,7 @@ class Trial:
             Identity(bank.width - 1), bank, 0, bank.width, anchor_tangent=True
         )
         for _ in range(3):
-            x, w, _ = self.panel()
+            x, w = self.coupled()
             q, h, v = bank.action(x, model.theta, False)
             step = signed_step(*moments(q, h + tau * v, w))
             train = self.fit_panel()
@@ -233,13 +289,10 @@ class Trial:
                 r["checks"].append(info)
                 if not (info["upper"] <= 0.0001 and min(info["norm_ess"], info["ess"]) >= 32):
                     break
-                x, w, _ = self.panel()
-                q, h, v = bank.action(x, model.theta, False)
-                wit = self.witness(
-                    x, w, q, h, v, tau, lambda a, i: bank.readout(a @ m, i, model.theta, False)
-                )
+                wit, negative = self.probe.inspect(*self.coupled(), state)
+                info.update(inertia=negative)
                 info.update(rank=wit.rank, gap=float(wit.separation), sign=int(wit.orientation))
-                if wit.rank != self.rank or info["sign"] != self.sign:
+                if negative != self.index or wit.rank != self.rank or info["sign"] != self.sign:
                     ev["reject"] = "orientation"
                     return None
                 if not info["upper"] <= 0.2 * info["gap"]:
@@ -263,6 +316,10 @@ def run(dest, n, target, levels, count, seed, attempts):
     start = time.perf_counter()
     trial = Trial(n, target, levels, count, seed)
     meta = dict(
+        relaxed=True,
+        guard="pole4",
+        free_index=trial.index,
+        core=len(trial.probe.core),
         attempts=attempts,
         job=os.environ["SLURM_JOB_ID"],
         n=n,

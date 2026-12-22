@@ -223,3 +223,91 @@ def test_frozen_bath_readout_and_residual_proposal():
     assert float(prob.sum()) == pytest.approx(1.0, abs=1e-12)
     unique = residual_guide(bath, state, pilot, bath.energy)
     torch.testing.assert_close(prob, unique.log_prob(x).exp())
+
+
+@torch.no_grad()
+def test_selected_vibrational_ci_includes_coherent_exterior():
+    from tools.validation.ipi_phase6.bath_ci import local
+    from tools.validation.ipi_phase6.bath_selected import assemble, seed_rows
+
+    op = pyrazine(4, 4)
+    h, flip, rotation = local(op.modes, op.levels)
+    grid = torch.cartesian_prod(*(torch.arange(4) for _ in range(4)))
+    transform = np.ones((1, 1))
+    for block in rotation:
+        transform = np.kron(transform, block)
+    idx = {tuple(z): i for i, z in enumerate(grid.tolist())}
+    rows = seed_rows(h, 1, 9)
+    assert rows.max(axis=1).max() > 1
+    assert len(rows) > 9 and len(rows) < len(grid)
+    coeff = np.random.default_rng(92).normal(size=len(rows))
+    coeff /= np.linalg.norm(coeff)
+    phi = transform[:, [idx[tuple(x)] for x in rows]] @ coeff
+    state = torch.from_numpy(phi[:, None])
+    for t in (0.0, 0.81):
+        _, image = row_action(op, grid, lambda z: state[[idx[tuple(x)] for x in z.tolist()]], t)
+        exact = transform.T @ image.numpy().ravel()
+        for cut in (1e-11, 0.04):
+            matrix, shell, coupling, bound = assemble(rows, h, flip, t, threshold=cut)
+            assert set(map(tuple, rows)).isdisjoint(map(tuple, shell))
+            assert len(set(map(tuple, shell))) == len(shell)
+            result = np.zeros_like(exact)
+            result[[idx[tuple(x)] for x in rows]] = matrix @ coeff
+            result[[idx[tuple(x)] for x in shell]] = coupling @ coeff
+            assert np.linalg.norm(result - exact) <= bound + 1e-13
+            if cut < 1e-10:
+                assert bound < 1e-9
+                assert np.linalg.norm(coupling @ coeff) > 0
+    with pytest.raises(ValueError, match="duplicate"):
+        assemble(np.concatenate([rows, rows[:1]]), h, flip, 1.0)
+
+
+@torch.no_grad()
+def test_pole_core_weights_and_wrong_branch_rejection():
+    from tools.validation.ipi_phase6.bath_path import PolePanel
+    from tools.validation.ipi_phase6.bath_response import BathResponse
+
+    op = pyrazine(4, 4)
+    b = BathResponse(op, 1, poles=4, depth=2, relaxed=True)
+    probe = PolePanel(b)
+    rows = torch.cartesian_prod(*(torch.arange(4) for _ in range(4)))
+    # Two equal-weight repeats of the full grid must reproduce the dense sum.
+    x, w = probe.merge(rows.repeat(2, 1), torch.full((2 * len(rows),), 2**-0.5, dtype=torch.double))
+    assert 0 < len(probe.core) < len(rows)
+    assert len(x) == 2 * len(rows) - len(probe.core)
+    table = torch.zeros([4] * 4, dtype=torch.double)
+    table.index_put_(tuple(x.T), w.square(), accumulate=True)
+    torch.testing.assert_close(table, torch.ones_like(table))
+    readout = torch.zeros(4, b.width, dtype=torch.double)
+    readout[:, 0] = 1
+    witness, negative = probe.inspect(x, w, (0.0, b.energy, readout))
+    assert witness.rank == len(probe.guard)
+    assert int(witness.orientation) == -1 and negative == 1
+    # A lower free eigenstate has exactly zero residual too. Its presence
+    # in the probe list must expose the lost direction after projection.
+    readout[:, 0] = 0
+    readout[:, 1] = 1
+    other, _ = probe.inspect(x, w, (0.0, b.energy, readout))
+    assert other.rank < witness.rank
+
+
+def test_grouped_local_products_match_uncompressed_rows_at_nodes():
+    from tools.validation.ipi_phase6.bath_response import _grouped_action
+    from tools.validation.ipi_phase6.surface_response import _local_action
+
+    rng = torch.Generator().manual_seed(96)
+    for modes in (2, 3, 8, 24):
+        x = torch.randint(0, 8, (213, modes), generator=rng)
+        x[1::3] = x[0]
+        for dtype in (torch.float64, torch.complex128):
+            p = torch.randn((9, modes, 8), generator=rng, dtype=dtype)
+            p[0, 0] = 0
+            p[1, :2] = 0
+            h = torch.randn(p.shape, generator=rng, dtype=dtype)
+            for rows in (x, x[:0]):
+                torch.testing.assert_close(
+                    _grouped_action(rows, p, h, modes - 1),
+                    _local_action(rows, p, h, modes - 1),
+                    rtol=1e-12,
+                    atol=1e-12,
+                )
