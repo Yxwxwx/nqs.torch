@@ -72,6 +72,15 @@ class IPISolver:
         if self.method == "projected" and (self.gamma or self.acond != 1e-7):
             raise ValueError("acond and gamma are author-mode options")
 
+    @torch.no_grad()
+    def solve_moments(self, metric, action, *, damping=1.0e-8):
+        """Solve on a finite, replayable dictionary with signed Ritz curvature."""
+        from ._projected_correction import signed_step
+
+        if self.method != "projected" or self.lift != "euclidean":
+            raise ValueError("finite response moments need a projected Euclidean solve")
+        return signed_step(metric, action, rtol=self.rcond, damping=damping)
+
     def checkpoint_metadata(self):
         meta: dict = dict(
             method=self.method, rcond=self.rcond, acond=self.acond, gamma=self.gamma, version=1

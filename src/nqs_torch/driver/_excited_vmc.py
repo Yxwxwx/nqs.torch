@@ -545,6 +545,21 @@ class ExcitedVMC:
         max_attempts pauses after that many additional trials.
         """
         from ._ipi_transport import transport
+        from ._product_transport import ProductPolicy, product_transport
+
+        if isinstance(policy, ProductPolicy):
+            return product_transport(
+                self,
+                path=path,
+                target=target,
+                policy=policy,
+                checkpoint=checkpoint,
+                max_seconds=max_seconds,
+                resume=resume,
+                max_attempts=max_attempts,
+                callback=callback,
+                initial_seconds=initial_seconds,
+            )
 
         return transport(
             self,

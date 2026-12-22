@@ -4,6 +4,16 @@
 
 **Experimental.** Use IPI when you can initialize a known eigenstate or cluster and follow it along a sequence of Hamiltonians. A shift alone cannot identify a root. Check the result against an independent physical measurement, especially near crossings.
 
+## Transport one electron–phonon state
+
+[The 30-site PPP–Peierls example](../examples/ipi_peierls.py) attempts one interval in FP64. It starts from an open-chain Hückel singlet and the oscillator vacuum. The optical state adds the two spin excitations coherently. The proposal samples their incoherent mixture and a uniform tail so a node can still contribute to the residual.
+
+`PeierlsChain` takes int64 rows ordered as up occupations, down occupations and phonon numbers. For the separate `TwoSurface` operator, each row contains only the vibrational occupations. Joint parity selects the electronic surface. Both operators generate neighbors on demand.
+
+`VibronicPath.driver(model, samples)` builds a single-state `ExcitedVMC`. The anchor determines the initial branch. The integer in `target=(0,)` labels it for restart. It cannot select an eigenstate by itself. With `ProductPolicy(backend="pools", tolerance=0.004)`, the driver contracts independently sampled electronic and vibrational factors without materializing all pairs. The default `"joint"` uses IID configurations. Both use fresh joint rows to check the realized wavefunction. The tolerance is a residual norm in the energy units of the Hamiltonian.
+
+The experimental driver currently runs in one process. Supply a sample count divisible by eight. To continue, pass `checkpoint="path.pt"`, then recreate the same driver and policy with `resume=True` on the next `transport` call. A rejected interval restores the model and consumes its draws. Inspect `result.coordinate`, `reason` and `estimates`. Only τ = 1 reaches the physical operator. A candidate still needs an independent check of branch identity and precision.
+
 ## Follow a molecular branch with Monte Carlo
 
 [H₆](../examples/ipi_h6.py) uses one spin-adapted output for the ninth triplet, counting from zero. [O₂](../examples/ipi_o2.py) follows three excited triplets together. Both start from restricted open-shell orbital energies. Set `ne` to the active alpha and beta counts, `c0` to the reference energy minus the active occupied orbital energy sum and `ecore` to the constant in the interacting Hamiltonian. Keep one orbital order throughout.

@@ -4,6 +4,16 @@
 
 **实验接口。** 当你已知起始本征态或目标簇，可以让波函数随 Hamiltonian 连续变化，用 IPI 跟踪目标。只给 shift 无法确定根序。遇到能级交叉时尤其要独立核验物理态的身份。
 
+## 单态电子–声子输运
+
+[30 位点 PPP–Peierls 示例](../../examples/ipi_peierls.py) 使用 FP64 尝试一段输运。初态由开链 Hückel 单重态和声子真空组成。光学态将两个自旋激发相干相加，提案使用两者的非相干混合并加入均匀分量，使波函数节点也能贡献残差。
+
+`PeierlsChain` 的 int64 输入每行依次为上自旋占据、下自旋占据和声子数。`TwoSurface` 每行只需振动占据数，电子面由联合宇称决定。两种算符均按需生成邻居。
+
+`VibronicPath.driver(model, samples)` 构造单态 `ExcitedVMC`。初态决定要跟踪的分支，`target=(0,)` 中的编号用于标记分支和核对续算配置，单靠编号无法选根。`ProductPolicy(backend="pools", tolerance=0.004)` 独立抽取电子和声子样本，直接收缩因子，无需展开所有配对。默认的 `"joint"` 对联合组态独立抽样。两者都用新的联合样本检查回拟后的波函数。容差指物理残差范数，单位与 Hamiltonian 的能量单位一致。
+
+实验性 driver 目前使用单进程，样本量需为 8 的倍数。首次调用 `transport` 时传入 `checkpoint="path.pt"`，之后重建相同的 driver 和策略，续算时再传入 `resume=True`。拒绝会回滚模型并保留已消耗的随机序号。请查看 `result.coordinate`、`reason` 和 `estimates`。只有 τ = 1 才到达真实 Hamiltonian，候选态还需独立验根和精度复核。
+
 ## 用 Monte Carlo 跟踪分子激发态
 
 [H₆](../../examples/ipi_h6.py) 用一个自旋适配输出跟踪第九个三重态，根号从 0 开始。[O₂](../../examples/ipi_o2.py) 用三个输出联合跟踪三个三重激发态。两例从 ROHF 轨道能出发。`ne` 是活性空间的 α、β 电子数，`c0` 是参考能量减去活性占据轨道能之和，`ecore` 是相互作用 Hamiltonian 的常数项。沿途保持同一轨道顺序。
