@@ -1,9 +1,9 @@
 """Bounded shifted-surface development path, with independent sampled approvals."""
 
+import argparse
 import hashlib
 import json
 import os
-import sys
 from math import comb
 from pathlib import Path
 from time import perf_counter
@@ -164,7 +164,8 @@ def orient(b, z):
 
 
 class Trial:
-    def __init__(self, op, target, budget, n, seed, *, selected=None):
+    def __init__(self, op, target, budget, n, seed, *, selected=None, linear=False):
+        self.linear = linear
         self.core = c = Core(op, target, budget, selected=selected)
         self.panels = Panels(c, n, seed)
         self.start = np.zeros(len(c.x))
@@ -205,7 +206,12 @@ class Trial:
         z = solve(lhs @ b[idx], lhs @ q[idx], assume_a="pos")
         bank = orient(b, z)
         model = ProductVibronicNQS(
-            Identity(self.rank - 1), Bank(c, bank, self.features), 0, self.rank, anchor_tangent=True
+            Identity(self.rank - 1),
+            Bank(c, bank, self.features),
+            0,
+            self.rank,
+            anchor_tangent=True,
+            linear=self.linear,
         )
         y = bank[:, 0]
         for _ in range(12):
@@ -257,10 +263,12 @@ class Trial:
 
 
 @torch.no_grad()
-def run(dest, target, selected=None):
+def run(dest, target, selected=None, *, budget=2048, seed=104109, linear=False):
     dest.mkdir(exist_ok=False)
     start = perf_counter()
-    trial = Trial(pyrazine(4, 17, shifted=True), target, 2048, 8192, 104109, selected=selected)
+    trial = Trial(
+        pyrazine(4, 17, shifted=True), target, budget, 8192, seed, selected=selected, linear=linear
+    )
     q = trial.start
     records = [(0.0, q)]
     f = dest / "trial.jsonl"
@@ -281,6 +289,9 @@ def run(dest, target, selected=None):
             accepted = distance is not None and ov is not None and distance <= 0.01 and ov >= 0.9
             row = dict(
                 target=target,
+                budget=budget,
+                seed=seed,
+                linear=linear,
                 job=os.environ["SLURM_JOB_ID"],
                 attempt=i + 1,
                 start=t,
@@ -313,4 +324,10 @@ def run(dest, target, selected=None):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]), int(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("target", type=int)
+    parser.add_argument("--budget", type=int, default=2048)
+    parser.add_argument("--seed", type=int, default=104109)
+    parser.add_argument("--linear", action="store_true")
+    run(**vars(parser.parse_args()))

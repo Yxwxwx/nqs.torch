@@ -29,12 +29,15 @@ def check(folder, x):
     records = [json.loads(line) for line in (folder / "trial.jsonl").read_text().splitlines()]
     data = np.load(folder / "path.npz")
     target = records[0]["target"]
+    seed = records[0].get("seed", 104109)
+    linear = records[0].get("linear", False)
     trial = Trial(
         pyrazine(4, 17, shifted=True),
         target,
-        2048,
+        records[0].get("budget", 2048),
         8192,
-        104109,
+        seed,
+        linear=linear,
         selected=torch.from_numpy(data["x"]),
     )
     require(np.array_equal(data["x"], trial.core.x.numpy()), "wrong response keys")
@@ -46,6 +49,9 @@ def check(folder, x):
     for i, r in enumerate(records):
         require(
             r["target"] == target
+            and r.get("budget", 2048) == len(data["x"])
+            and r.get("seed", 104109) == seed
+            and r.get("linear", False) is linear
             and r["attempt"] == i + 1
             and r["start"] == ts[-1]
             and r["cursor"] > cursor
@@ -75,7 +81,7 @@ def check(folder, x):
             frame = trial.core.frame(e["center"])
             bank = Bank(trial.core, orient(frame, np.asarray(e["anchor"])), trial.features)
             model = ProductVibronicNQS(
-                Identity(trial.rank - 1), bank, 0, trial.rank, anchor_tangent=True
+                Identity(trial.rank - 1), bank, 0, trial.rank, anchor_tangent=True, linear=linear
             )
             model.theta.copy_(torch.tensor(e["theta"], dtype=torch.float64))
             y = model.amplitude(trial.core.x).numpy()
@@ -90,6 +96,9 @@ def check(folder, x):
     )
     meta = dict(
         target=target,
+        budget=len(data["x"]),
+        seed=seed,
+        linear=linear,
         job=records[0]["job"],
         seal=receipt["path.npz"],
         elapsed=records[-1]["elapsed"],
@@ -145,6 +154,10 @@ def main(out, paths):
         all_points.extend(series)
     gs = next(r for r in scores if r["target"] == 0)
     for row in scores:
+        require(
+            (gs["budget"], gs["seed"], gs["linear"]) == (row["budget"], row["seed"], row["linear"]),
+            "mismatched ground state",
+        )
         row["passed"] = False
         if gs["tau"] == row["tau"] == 1:
             row["gap_error_meV"] = row["delta_meV"] - gs["delta_meV"]
