@@ -13,8 +13,14 @@ import numpy as np
 import torch
 from scipy import linalg as scipy_linalg
 from scipy import stats as scipy_stats
+from scipy.optimize import linear_sum_assignment
 
-from nqs_torch.local_energy import anchor_action_on_rows, apply_operator, apply_operator_pair
+from nqs_torch.local_energy import (
+    AnchorActionCache,
+    anchor_action_on_rows,
+    apply_operator,
+    apply_operator_pair,
+)
 from nqs_torch.sampler import MeasureBatch
 
 from ._nwo import (
@@ -635,6 +641,61 @@ def select_nwo_a1_a2(
     )
 
 
+def compute_c_screen(
+    nums: np.ndarray | Sequence[Sequence[float]],
+    dens: np.ndarray | Sequence[Sequence[float]],
+    *,
+    looks: int = 1,
+    alpha: float = 0.05,
+    threshold_mEh: float = 10.0,
+) -> dict[str, Any]:
+    """Simultaneous Bonferroni Student-t residual screen and upper bound U_C (mEh).
+
+    Matches the Phase 2 audit contract:
+      - Signed cross-moment ratio N_sum / D_sum is preserved without clamping negative values to 0.
+      - Any nonpositive denominator lower bound or negative numerator upper bound yields status='unresolved'.
+      - ``uc_mEh = 1000 * max_i sqrt(U_num_i / L_den_i)`` provides an online upper-bound metric.
+    """
+    n = np.asarray(nums, dtype=np.float64)
+    d = np.asarray(dens, dtype=np.float64)
+    if (
+        n.ndim != 2
+        or n.shape != d.shape
+        or n.shape[0] < 2
+        or n.shape[1] < 1
+        or not np.isfinite(n).all()
+        or not np.isfinite(d).all()
+        or (d < 0).any()
+        or not isinstance(looks, int)
+        or looks < 1
+        or not (0.0 < float(alpha) < 1.0)
+        or not (0.0 < float(threshold_mEh) < np.inf)
+    ):
+        raise ValueError("invalid C group arrays or thresholds")
+    b, m = n.shape
+
+    def _bound(x: np.ndarray, tail: float, sign: float) -> np.ndarray:
+        return x.mean(axis=0) + sign * scipy_stats.t.isf(tail, b - 1) * x.std(
+            axis=0, ddof=1
+        ) / np.sqrt(b)
+
+    k = float(alpha) / float(looks * m)
+    z = _bound(n - (float(threshold_mEh) / 1000.0) ** 2 * d, k, 1.0)
+    upper = _bound(n, k / 2.0, 1.0)
+    lower = _bound(d, k / 2.0, -1.0)
+    if not np.all(np.isfinite([z, upper, lower])) or np.any(lower <= 0.0) or np.any(upper < 0.0):
+        return {"status": "unresolved", "passed": False, "uc_mEh": None}
+    signed = n.sum(axis=0) / d.sum(axis=0)
+    return {
+        "status": "estimated",
+        "passed": bool((z < 0.0).all()),
+        "uc_mEh": float(1000.0 * np.sqrt(upper / lower).max()),
+        "signed_r2_Eh2": [float(v) for v in signed.tolist()],
+        "point_mEh": [float(1000.0 * np.sqrt(v)) if v >= 0.0 else None for v in signed.tolist()],
+        "z_upper_Eh2": [float(v) for v in z.tolist()],
+    }
+
+
 def _eval_panel_vy(
     H,
     reference: NWOReference,
@@ -643,10 +704,12 @@ def _eval_panel_vy(
     batch: MeasureBatch,
     *,
     anchor: NWOAnalyticAnchor | None,
+    anchor_cache: AnchorActionCache | None = None,
     action_method: str,
     threshold: float,
     n_draws: int,
     generator: torch.Generator | None,
+    generator2: torch.Generator | None = None,
     dual_replica: bool,
     chunk_size: int,
     execution: str,
@@ -669,14 +732,26 @@ def _eval_panel_vy(
         v_mat = torch.cat((t_x.to(z_x.dtype), z_x), dim=1)
 
         if anchor is not None:
-            hz0_x, anc_stats = anchor_action_on_rows(
-                H,
-                anchor.keys,
-                anchor.values,
-                x,
-                chunk_size=min(256, chunk_size),
-                execution=execution,
-            )
+            if anchor_cache is not None:
+                hz0_x, anc_stats = anchor_cache.evaluate(
+                    H,
+                    anchor.keys,
+                    anchor.values,
+                    x,
+                    hamiltonian_digest=ref.hamiltonian_digest,
+                    anchor_digest=anchor.digest,
+                    chunk_size=min(256, chunk_size),
+                    execution=execution,
+                )
+            else:
+                hz0_x, anc_stats = anchor_action_on_rows(
+                    H,
+                    anchor.keys,
+                    anchor.values,
+                    x,
+                    chunk_size=min(256, chunk_size),
+                    execution=execution,
+                )
         else:
             hz0_x = None
             anc_stats = {"n_centers": len(x), "n_candidate_edges": 0, "n_anchor_hits": 0}
@@ -691,7 +766,7 @@ def _eval_panel_vy(
             generator=generator,
         )
         if dual_replica:
-            hf1, hf2 = apply_operator_pair(H, q_family, x, **opts)
+            hf1, hf2 = apply_operator_pair(H, q_family, x, generator2=generator2, **opts)
             hz1 = hf1 if hz0_x is None else (hz0_x.to(hf1.dtype) + hf1)
             hz2 = hf2 if hz0_x is None else (hz0_x.to(hf2.dtype) + hf2)
             y1 = torch.cat((ht_x.to(hz1.dtype), hz1), dim=1)
@@ -713,6 +788,28 @@ def _eval_panel_vy(
     return v_mat, w, y1, y2, stats
 
 
+def _concat_panels(panels: Sequence[MeasureBatch]) -> tuple[MeasureBatch, list[tuple[int, int]]]:
+    """Concatenate panels into one batch for shared ket/anchor inference, returning group slices."""
+    xs = [b.configurations for b in panels]
+    lms = [b.log_measure for b in panels]
+    slices: list[tuple[int, int]] = []
+    off = 0
+    for x in xs:
+        n = len(x)
+        slices.append((off, off + n))
+        off += n
+    cat_x = torch.cat(xs, dim=0)
+    cat_lm = torch.cat(lms, dim=0)
+    merged = MeasureBatch(
+        cat_x,
+        cat_lm,
+        guide_identity=panels[0].guide_identity,
+        n_draws_local=len(cat_x),
+        n_draws_global=len(cat_x),
+    )
+    return merged, slices
+
+
 def audit_nwo_abc(
     H,
     *,
@@ -726,6 +823,9 @@ def audit_nwo_abc(
     panels_c: Sequence[MeasureBatch],
     panels_a1_repeat: Sequence[MeasureBatch] | None = None,
     anchor: NWOAnalyticAnchor | None = None,
+    anchor_cache: AnchorActionCache | None = None,
+    batched_panels: bool = False,
+    panel_batch_size: int = 8,
     action_method: str = "semistochastic",
     threshold: float = 0.02,
     n_draws: int = 256,
@@ -738,6 +838,7 @@ def audit_nwo_abc(
     repeat_min_cos2: float = 0.98,
     residual_gate_Eh: float = 0.010,
     alpha_family: float = 0.05,
+    looks: int = 1,
     chunk_size: int = 1024,
     execution: str = "auto",
 ) -> dict[str, Any]:
@@ -745,6 +846,64 @@ def audit_nwo_abc(
     gens = generators or {}
     q_fam = QProjectedFamily(states, reference)
     m = index(n_roots)
+    pbs = max(1, index(panel_batch_size)) if batched_panels else 1
+
+    def _iter_panel_chunks(
+        panels: Sequence[MeasureBatch],
+        g_key: str,
+        *,
+        dual_replica: bool,
+    ):
+        for start in range(0, len(panels), pbs):
+            sub = panels[start : start + pbs]
+            if len(sub) == 1:
+                v_m, w, y1, y2, st = _eval_panel_vy(
+                    H,
+                    reference,
+                    q_fam,
+                    log_scales,
+                    sub[0],
+                    anchor=anchor,
+                    anchor_cache=anchor_cache,
+                    action_method=action_method,
+                    threshold=threshold,
+                    n_draws=n_draws,
+                    generator=gens.get(g_key),
+                    generator2=gens.get(f"{g_key}_2"),
+                    dual_replica=dual_replica,
+                    chunk_size=chunk_size,
+                    execution=execution,
+                )
+                yield [(v_m, w, y1, y2)], st
+            else:
+                merged, slices = _concat_panels(sub)
+                v_all, w_all, y1_all, y2_all, st = _eval_panel_vy(
+                    H,
+                    reference,
+                    q_fam,
+                    log_scales,
+                    merged,
+                    anchor=anchor,
+                    anchor_cache=anchor_cache,
+                    action_method=action_method,
+                    threshold=threshold,
+                    n_draws=n_draws,
+                    generator=gens.get(g_key),
+                    generator2=gens.get(f"{g_key}_2"),
+                    dual_replica=dual_replica,
+                    chunk_size=chunk_size,
+                    execution=execution,
+                )
+                group_views = [
+                    (
+                        v_all[s:e],
+                        w_all[s:e],
+                        y1_all[s:e],
+                        None if y2_all is None else y2_all[s:e],
+                    )
+                    for s, e in slices
+                ]
+                yield group_views, st
 
     def _mean_sk(panels: Sequence[MeasureBatch], g_key: str):
         s_acc = k_acc = None
@@ -754,27 +913,13 @@ def audit_nwo_abc(
             "n_anchor_hits": 0,
             "n_weak_draws_requested": 0,
         }
-        for bat in panels:
-            v_m, w, y1, _, st = _eval_panel_vy(
-                H,
-                reference,
-                q_fam,
-                log_scales,
-                bat,
-                anchor=anchor,
-                action_method=action_method,
-                threshold=threshold,
-                n_draws=n_draws,
-                generator=gens.get(g_key),
-                dual_replica=False,
-                chunk_size=chunk_size,
-                execution=execution,
-            )
-            wv = w.to(v_m.dtype)[:, None] * v_m
-            sb = v_m.mH @ wv
-            kb = wv.mH @ y1
-            s_acc = sb if s_acc is None else (s_acc + sb)
-            k_acc = kb if k_acc is None else (k_acc + kb)
+        for group_views, st in _iter_panel_chunks(panels, g_key, dual_replica=False):
+            for v_m, w, y1, _ in group_views:
+                wv = w.to(v_m.dtype)[:, None] * v_m
+                sb = v_m.mH @ wv
+                kb = wv.mH @ y1
+                s_acc = sb if s_acc is None else (s_acc + sb)
+                k_acc = kb if k_acc is None else (k_acc + kb)
             for k_s in st_tot:
                 st_tot[k_s] += st[k_s]
         n_p = float(len(panels))
@@ -821,29 +966,15 @@ def audit_nwo_abc(
         "n_anchor_hits": 0,
         "n_weak_draws_requested": 0,
     }
-    for bat in panels_b:
-        v_m, w, y1, _, st = _eval_panel_vy(
-            H,
-            reference,
-            q_fam,
-            log_scales,
-            bat,
-            anchor=anchor,
-            action_method=action_method,
-            threshold=threshold,
-            n_draws=n_draws,
-            generator=gens.get("B"),
-            dual_replica=False,
-            chunk_size=chunk_size,
-            execution=execution,
-        )
-        c_t = torch.from_numpy(coeff_np).to(device=v_m.device, dtype=v_m.dtype)
-        u_b = v_m @ c_t
-        hu_b = y1 @ c_t
-        num = (w[:, None] * (u_b.conj() * hu_b).real).sum(dim=0).detach().cpu().numpy()
-        den = (w[:, None] * (u_b.conj() * u_b).real).sum(dim=0).detach().cpu().numpy()
-        b_nums.append(num)
-        b_dens.append(den)
+    for group_views, st in _iter_panel_chunks(panels_b, "B", dual_replica=False):
+        for v_m, w, y1, _ in group_views:
+            c_t = torch.from_numpy(coeff_np).to(device=v_m.device, dtype=v_m.dtype)
+            u_b = v_m @ c_t
+            hu_b = y1 @ c_t
+            num = (w[:, None] * (u_b.conj() * hu_b).real).sum(dim=0).detach().cpu().numpy()
+            den = (w[:, None] * (u_b.conj() * u_b).real).sum(dim=0).detach().cpu().numpy()
+            b_nums.append(num)
+            b_dens.append(den)
         for k_s in st_b:
             st_b[k_s] += st[k_s]
 
@@ -881,38 +1012,24 @@ def audit_nwo_abc(
         "n_weak_draws_requested": 0,
     }
     e_b_t_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-    for bat in panels_c:
-        v_m, w, y1, y2, st = _eval_panel_vy(
-            H,
-            reference,
-            q_fam,
-            log_scales,
-            bat,
-            anchor=anchor,
-            action_method=action_method,
-            threshold=threshold,
-            n_draws=n_draws,
-            generator=gens.get("C_edges"),
-            dual_replica=True,
-            chunk_size=chunk_size,
-            execution=execution,
-        )
-        assert y2 is not None
-        c_t = torch.from_numpy(coeff_np).to(device=v_m.device, dtype=v_m.dtype)
-        key_eb = (v_m.device, v_m.dtype)
-        if key_eb not in e_b_t_cache:
-            e_b_t_cache[key_eb] = torch.from_numpy(e_b).to(device=v_m.device, dtype=v_m.dtype)
-        eb_t = e_b_t_cache[key_eb]
-        u_c = v_m @ c_t
-        r1 = y1 @ c_t - u_c * eb_t[None, :]
-        r2 = y2 @ c_t - u_c * eb_t[None, :]
-        # Signed unbiased cross-moment numerator (NEVER clamped to zero).
-        num_cross = (w[:, None] * (r1.conj() * r2).real).sum(dim=0).detach().cpu().numpy()
-        num_self = (w[:, None] * (r1.conj() * r1).real).sum(dim=0).detach().cpu().numpy()
-        den_c = (w[:, None] * (u_c.conj() * u_c).real).sum(dim=0).detach().cpu().numpy()
-        c_nums.append(num_cross)
-        c_single_nums.append(num_self)
-        c_dens.append(den_c)
+    for group_views, st in _iter_panel_chunks(panels_c, "C_edges", dual_replica=True):
+        for v_m, w, y1, y2 in group_views:
+            assert y2 is not None
+            c_t = torch.from_numpy(coeff_np).to(device=v_m.device, dtype=v_m.dtype)
+            key_eb = (v_m.device, v_m.dtype)
+            if key_eb not in e_b_t_cache:
+                e_b_t_cache[key_eb] = torch.from_numpy(e_b).to(device=v_m.device, dtype=v_m.dtype)
+            eb_t = e_b_t_cache[key_eb]
+            u_c = v_m @ c_t
+            r1 = y1 @ c_t - u_c * eb_t[None, :]
+            r2 = y2 @ c_t - u_c * eb_t[None, :]
+            # Signed unbiased cross-moment numerator (NEVER clamped to zero).
+            num_cross = (w[:, None] * (r1.conj() * r2).real).sum(dim=0).detach().cpu().numpy()
+            num_self = (w[:, None] * (r1.conj() * r1).real).sum(dim=0).detach().cpu().numpy()
+            den_c = (w[:, None] * (u_c.conj() * u_c).real).sum(dim=0).detach().cpu().numpy()
+            c_nums.append(num_cross)
+            c_single_nums.append(num_self)
+            c_dens.append(den_c)
         for k_s in st_c:
             st_c[k_s] += st[k_s]
 
@@ -924,18 +1041,21 @@ def audit_nwo_abc(
     single_r2 = c_single_arr.sum(axis=0) / c_den_sum
     res_mEh = [float(1e3 * np.sqrt(v)) if v >= 0.0 else None for v in signed_r2.tolist()]
 
-    # One-sided Bonferroni Student-t test on Z_g = N_g - gate^2 * D_g < 0.
+    # Simultaneous Bonferroni Student-t screen and U_C metric.
     nc = len(panels_c)
-    gate2 = float(residual_gate_Eh) ** 2
-    z_g = c_nums_arr - gate2 * c_dens_arr  # [G_c, m]
-    z_mean = z_g.mean(axis=0)
-    t_upper = None
-    gate_pass = None
-    if nc >= 2:
-        z_se = z_g.std(axis=0, ddof=1) / np.sqrt(nc)
-        t_crit = float(scipy_stats.t.ppf(1.0 - float(alpha_family) / m, df=nc - 1))
-        t_upper = (z_mean + t_crit * z_se).tolist()
-        gate_pass = bool(sel.status == "ok" and all(v < 0.0 for v in t_upper))
+    c_screen_res = (
+        compute_c_screen(
+            c_nums_arr,
+            c_dens_arr,
+            looks=int(looks),
+            alpha=float(alpha_family),
+            threshold_mEh=float(residual_gate_Eh) * 1000.0,
+        )
+        if nc >= 2
+        else {"status": "unresolved", "passed": False, "uc_mEh": None}
+    )
+    t_upper = c_screen_res.get("z_upper_Eh2")
+    gate_pass = bool(sel.status == "ok" and c_screen_res.get("passed", False)) if nc >= 2 else None
 
     return {
         "status": sel.status,
@@ -955,6 +1075,8 @@ def audit_nwo_abc(
         "C_group_denominators": c_dens_arr.tolist(),
         "C_gate_z_upper_Eh2": t_upper,
         "C_gate_pass_bonferroni": gate_pass,
+        "C_screen": c_screen_res,
+        "U_C_mEh": c_screen_res.get("uc_mEh"),
         "workload": {
             "A1": st_a1,
             "A1_repeat": st_a1_rep,
@@ -965,12 +1087,256 @@ def audit_nwo_abc(
     }
 
 
+def audit_unmasked_states_abc(
+    H,
+    *,
+    states: torch.nn.Module,
+    log_scales: torch.Tensor,
+    panels_a: Sequence[MeasureBatch],
+    panels_b: Sequence[MeasureBatch],
+    panels_c: Sequence[MeasureBatch],
+    action_method: str = "semistochastic",
+    threshold: float = 0.02,
+    n_draws: int = 256,
+    generators: dict[str, torch.Generator] | None = None,
+    rank_tol: float = 1e-10,
+    residual_gate_Eh: float = 0.010,
+    alpha_family: float = 0.05,
+    looks: int = 1,
+    chunk_size: int = 1024,
+    execution: str = "auto",
+) -> dict[str, Any]:
+    """Unmasked physical-space A/B/C audit for native NES (or any K-state family, NO gifted T).
+
+    Evaluates the raw wavefunction columns ``X = psi_theta`` on full-support panels without
+    any core masking or external reference columns ``T``. Solves the K x K Hermitian generalized
+    eigenproblem on A panels to obtain eigen-combination coefficients ``C [K, K]``, evaluates
+    Rayleigh energies on independent B panels, and evaluates unmasked dual-replica physical
+    residuals ``||H u_i - E_i u_i|| / ||u_i||`` on independent C panels.
+    """
+    if action_method == "semistochastic" and (float(threshold) <= 0.0 or index(n_draws) <= 0):
+        raise ValueError("semistochastic action requires threshold > 0 and n_draws > 0")
+    gens = generators or {}
+    ell = log_scales.to(dtype=torch.float64)
+
+    def _eval_unmasked(bat: MeasureBatch, g_key: str, *, dual_replica: bool):
+        x = bat.configurations
+        w = (-bat.log_measure.to(torch.float64)).exp()
+        ell_d = ell.to(device=x.device)
+        with torch.no_grad():
+            psi = _evaluate_model_amplitudes(states, x, ell_d, chunk_size=chunk_size)
+            opts = dict(
+                log_scale=ell_d.reshape(1, -1),
+                chunk_size=chunk_size,
+                execution=execution,
+                method=action_method,
+                threshold=float(threshold),
+                n_draws=index(n_draws),
+                generator=gens.get(g_key),
+            )
+            if dual_replica:
+                h1, h2 = apply_operator_pair(
+                    H, states, x, generator2=gens.get(f"{g_key}_2"), **opts
+                )
+            else:
+                h1 = apply_operator(H, states, x, **opts)
+                h2 = None
+        return psi, w, h1, h2
+
+    # A: K x K symmetric Rayleigh-Ritz on unmasked states.
+    s_acc = k_acc = None
+    for bat in panels_a:
+        psi, w, h1, _ = _eval_unmasked(bat, "A", dual_replica=False)
+        wp = w.to(psi.dtype)[:, None] * psi
+        sb = psi.mH @ wp
+        kb = wp.mH @ h1
+        s_acc = sb if s_acc is None else (s_acc + sb)
+        k_acc = kb if k_acc is None else (k_acc + kb)
+    assert s_acc is not None and k_acc is not None
+    s_np = (s_acc / float(len(panels_a))).detach().cpu().numpy()
+    k_np = (k_acc / float(len(panels_a))).detach().cpu().numpy()
+    s_sym = 0.5 * (s_np + s_np.conj().T)
+    k_sym = 0.5 * (k_np + k_np.conj().T)
+    diag = np.real(np.diag(s_sym))
+    if np.any(diag <= 0.0) or not np.isfinite(s_sym).all() or not np.isfinite(k_sym).all():
+        return {"status": "unresolved", "reason": "nonpositive_or_nonfinite_gram"}
+    d_inv = 1.0 / np.sqrt(diag)
+    s_norm = s_sym * d_inv[:, None] * d_inv[None, :]
+    evals_s, evecs_s = scipy_linalg.eigh(s_norm)
+    if evals_s[0] <= rank_tol * max(float(evals_s[-1]), 1e-30):
+        return {"status": "unresolved", "reason": "nes_state_rank_loss"}
+    u_w = d_inv[:, None] * evecs_s / np.sqrt(evals_s)
+    h_w = u_w.conj().T @ k_sym @ u_w
+    _, rot = scipy_linalg.eigh(0.5 * (h_w + h_w.conj().T))
+    coeff_np = u_w @ rot  # [K, K]
+
+    # B: independent energies.
+    b_nums, b_dens = [], []
+    for bat in panels_b:
+        psi, w, h1, _ = _eval_unmasked(bat, "B", dual_replica=False)
+        c_t = torch.from_numpy(coeff_np).to(device=psi.device, dtype=psi.dtype)
+        u_b = psi @ c_t
+        hu_b = h1 @ c_t
+        b_nums.append((w[:, None] * (u_b.conj() * hu_b).real).sum(dim=0).detach().cpu().numpy())
+        b_dens.append((w[:, None] * (u_b.conj() * u_b).real).sum(dim=0).detach().cpu().numpy())
+    b_nums_arr = np.stack(b_nums, axis=0)
+    b_dens_arr = np.stack(b_dens, axis=0)
+    b_den_sum = b_dens_arr.sum(axis=0)
+    if np.any(b_den_sum <= 0.0):
+        return {"status": "unresolved", "reason": "nonpositive_B_denominator"}
+    e_b = b_nums_arr.sum(axis=0) / b_den_sum
+    gaps_b = e_b - e_b[0]
+
+    # C: independent unmasked dual-replica physical residuals.
+    c_nums, c_dens, c_single = [], [], []
+    for bat in panels_c:
+        psi, w, h1, h2 = _eval_unmasked(bat, "C_edges", dual_replica=True)
+        assert h2 is not None
+        c_t = torch.from_numpy(coeff_np).to(device=psi.device, dtype=psi.dtype)
+        eb_t = torch.from_numpy(e_b).to(device=psi.device, dtype=psi.dtype)
+        u_c = psi @ c_t
+        r1 = h1 @ c_t - u_c * eb_t[None, :]
+        r2 = h2 @ c_t - u_c * eb_t[None, :]
+        c_nums.append((w[:, None] * (r1.conj() * r2).real).sum(dim=0).detach().cpu().numpy())
+        c_single.append((w[:, None] * (r1.conj() * r1).real).sum(dim=0).detach().cpu().numpy())
+        c_dens.append((w[:, None] * (u_c.conj() * u_c).real).sum(dim=0).detach().cpu().numpy())
+    c_nums_arr = np.stack(c_nums, axis=0)
+    c_single_arr = np.stack(c_single, axis=0)
+    c_dens_arr = np.stack(c_dens, axis=0)
+    c_den_sum = c_dens_arr.sum(axis=0)
+    signed_r2 = c_nums_arr.sum(axis=0) / c_den_sum
+    c_screen_res = (
+        compute_c_screen(
+            c_nums_arr,
+            c_dens_arr,
+            looks=int(looks),
+            alpha=float(alpha_family),
+            threshold_mEh=float(residual_gate_Eh) * 1000.0,
+        )
+        if len(panels_c) >= 2
+        else {"status": "unresolved", "passed": False, "uc_mEh": None}
+    )
+    return {
+        "status": "ok",
+        "reason": "ok",
+        "coefficients": coeff_np,
+        "gram_cond": float(evals_s[-1] / evals_s[0]),
+        "B_energies_Eh": [float(v) for v in e_b.tolist()],
+        "B_gaps_mEh": [float(1e3 * v) for v in gaps_b.tolist()],
+        "C_signed_r2_Eh2": [float(v) for v in signed_r2.tolist()],
+        "C_residual_mEh": [
+            float(1e3 * np.sqrt(v)) if v >= 0.0 else None for v in signed_r2.tolist()
+        ],
+        "C_single_replica_r2_Eh2": [
+            float(v) for v in (c_single_arr.sum(axis=0) / c_den_sum).tolist()
+        ],
+        "C_group_numerators": c_nums_arr.tolist(),
+        "C_group_denominators": c_dens_arr.tolist(),
+        "C_screen": c_screen_res,
+        "U_C_mEh": c_screen_res.get("uc_mEh"),
+        "C_gate_pass_bonferroni": c_screen_res.get("passed", False),
+    }
+
+
+def match_refreshed_uv(
+    old_u: torch.Tensor,
+    c_p: torch.Tensor,
+    c_z: torch.Tensor,
+    *,
+    min_sv_tol: float = 1e-4,
+    min_ov_tol: float = 0.2,
+    max_v_cond: float = 1e3,
+    check_v: bool = True,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    list[int],
+    float,
+    float,
+    float,
+    bool,
+    str,
+]:
+    """Match refreshed [C_P, C_Z] columns to previous U by Hungarian |overlap|^2 and align phases."""
+    m = old_u.shape[1]
+    u_old_np = old_u.detach().cpu().numpy()
+    cp_np = c_p.detach().cpu().numpy()
+    cz_np = c_z.detach().cpu().numpy()
+    eye_m = torch.eye(m, dtype=old_u.dtype, device=old_u.device)
+    if not (np.isfinite(cp_np).all() and np.isfinite(cz_np).all()):
+        return old_u, eye_m, list(range(m)), 0.0, 0.0, float("inf"), False, "nonfinite_ritz_coeffs"
+
+    sv_u = np.linalg.svd(cp_np, compute_uv=False)
+    min_sv = float(sv_u[-1]) if len(sv_u) else 0.0
+    if min_sv < min_sv_tol:
+        return (
+            old_u,
+            eye_m,
+            list(range(m)),
+            min_sv,
+            0.0,
+            float("inf"),
+            False,
+            f"u_rank_loss(min_sv={min_sv:.2e})",
+        )
+
+    on = u_old_np / np.maximum(np.linalg.norm(u_old_np, axis=0, keepdims=True), 1e-30)
+    nn = cp_np / np.maximum(np.linalg.norm(cp_np, axis=0, keepdims=True), 1e-30)
+    ov = on.conj().T @ nn
+    _, perm = linear_sum_assignment(-(np.abs(ov) ** 2))
+    perm_l = [int(i) for i in perm.tolist()]
+    matched = ov[np.arange(m), perm]
+    min_ov = float(np.min(np.abs(matched)))
+    if min_ov < min_ov_tol:
+        return (
+            old_u,
+            eye_m,
+            perm_l,
+            min_sv,
+            min_ov,
+            float("inf"),
+            False,
+            f"low_p_overlap({min_ov:.3f})",
+        )
+
+    if np.iscomplexobj(matched):
+        phase = np.where(np.abs(matched) > 0, matched.conj() / np.abs(matched), 1.0)
+    else:
+        phase = np.where(matched < 0.0, -1.0, 1.0)
+
+    u_matched_np = cp_np[:, perm] * phase[None, :]
+    v_matched_np = cz_np[:, perm] * phase[None, :]
+    v_cond = float(np.linalg.cond(v_matched_np)) if v_matched_np.size else 1.0
+    if check_v and (not np.isfinite(v_cond) or v_cond > max_v_cond):
+        return (
+            old_u,
+            eye_m,
+            perm_l,
+            min_sv,
+            min_ov,
+            v_cond,
+            False,
+            f"v_ill_conditioned(cond={v_cond:.2e})",
+        )
+
+    u_t = torch.from_numpy(np.ascontiguousarray(u_matched_np)).to(
+        device=old_u.device, dtype=old_u.dtype
+    )
+    v_t = torch.from_numpy(np.ascontiguousarray(v_matched_np)).to(
+        device=old_u.device, dtype=old_u.dtype
+    )
+    return u_t, v_t, perm_l, min_sv, min_ov, v_cond, True, "ok"
+
+
 __all__ = [
     "NWOAnalyticAnchor",
     "NWOSelectionResult",
     "QProjectedFamily",
     "audit_nwo_abc",
+    "audit_unmasked_states_abc",
+    "compute_c_screen",
     "estimate_nwo_reference_memory_bytes",
+    "match_refreshed_uv",
     "pattern_mean_diagonal",
     "select_nwo_a1_a2",
 ]

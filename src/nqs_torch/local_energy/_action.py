@@ -832,39 +832,404 @@ def apply_operator_pair(
     threshold: float = 0.0,
     n_draws: int = 100,
     generator: torch.Generator | None = None,
+    generator2: torch.Generator | None = None,
     method: Literal["semistochastic", "direct"] = "semistochastic",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw two independent stochastic action estimates for unbiased cross-variance."""
+    """Draw two conditionally independent stochastic action estimates for unbiased cross-variance.
+
+    In frozen (no-grad) semistochastic mode, fuses connection generation and deduplicated
+    wavefunction evaluation across both replicas while drawing weak edges from strictly
+    independent RNG draws (``generator`` and ``generator2``, or sequential draws from
+    ``generator`` when ``generator2`` is None).
+    """
     if threshold == 0.0:
         exact = apply_operator(
             H, family, x, log_scale=log_scale, chunk_size=chunk_size, execution=execution
         )
         return exact, exact
-    b1 = apply_operator(
-        H,
-        family,
-        x,
-        log_scale=log_scale,
-        chunk_size=chunk_size,
-        execution=execution,
-        method=method,
-        threshold=threshold,
-        n_draws=n_draws,
-        generator=generator,
+    gen1 = generator
+    gen2 = generator if generator2 is None else generator2
+
+    if torch.is_grad_enabled() or method != "semistochastic" or generator2 is None:
+        b1 = apply_operator(
+            H,
+            family,
+            x,
+            log_scale=log_scale,
+            chunk_size=chunk_size,
+            execution=execution,
+            method=method,
+            threshold=threshold,
+            n_draws=n_draws,
+            generator=gen1,
+        )
+        b2 = apply_operator(
+            H,
+            family,
+            x,
+            log_scale=log_scale,
+            chunk_size=chunk_size,
+            execution=execution,
+            method=method,
+            threshold=threshold,
+            n_draws=n_draws,
+            generator=gen2,
+        )
+        return b1, b2
+
+    validate_execution(execution)
+    chunk_size = index(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    threshold = float(threshold)
+    n_draws = index(n_draws)
+    if not isfinite(threshold) or threshold < 0:
+        raise ValueError("threshold must be finite and nonnegative")
+    if n_draws < 0:
+        raise ValueError("n_draws must be nonnegative")
+    x, dims = configurations_for_rows(H, x, execution)
+    check_generator(gen1, x.device)
+    check_generator(gen2, x.device)
+
+    is_multi = hasattr(family, "n_states")
+    n_states = int(getattr(family, "n_states", 1))
+    b = len(x)
+    target_scale = log_scale_axes(log_scale, b, n_states, x.device).expand(b, n_states)
+    if b == 0:
+        empty = torch.empty((0, n_states), dtype=torch.complex128, device=x.device)
+        res = empty if is_multi else empty[:, 0]
+        return res, res.clone()
+
+    packed_sampling = 0 < n_draws <= 4096 and use_nvidia_triton(x.device, execution)
+    row_eval, capacity, logical = semistochastic_rows(H, x, execution, packed_sampling)
+    if logical is not None and not logical.slots:
+        logical = None
+    limit = (
+        (1 << 24) // max(logical.slots, n_draws)
+        if logical is not None
+        else (1 << 20) // max(1, capacity or 64, n_draws)
     )
-    b2 = apply_operator(
+    row_chunk = min(chunk_size, max(1, limit))
+    n_sites = x.shape[1]
+    budget = _inference_budget.get()
+
+    out1_list: list[torch.Tensor] = []
+    out2_list: list[torch.Tensor] = []
+
+    if logical is not None:
+        # Fused packed GPU path: draw independent weak-edge blocks per window, then run ONE
+        # deduplicated _packed_polar forward pass across (centers, nbrs_1, nbrs_2).
+        half_budget = None if budget is None else budget // 2
+        event_bytes = 128 + 64 * n_states
+        pending_bytes = 80
+        eff_budget = 192 << 20 if half_budget is None else half_budget
+        slots = logical.slots + n_draws
+        row_bytes = 2 * (event_bytes + pending_bytes) * slots
+        win_chunk = min(row_chunk, max(1, eff_budget // max(1, row_bytes)))
+        site_amplitudes = _occupation_prior(logical, x, eff_budget) if n_states > 1 else None
+        for start in range(0, b, win_chunk):
+            stop = min(b, start + win_chunk)
+            centers = x[start:stop]
+            scale_chunk = target_scale[start:stop]
+            blk1 = _sample_packed_block(
+                logical,
+                centers,
+                threshold,
+                n_draws,
+                gen1,
+                direct=False,
+                max_events=eff_budget // max(1, event_bytes + pending_bytes),
+                candidate_budget=eff_budget // 4,
+                site_amplitudes=site_amplitudes,
+                levels=None,
+            )
+            blk2 = _sample_packed_block(
+                logical,
+                centers,
+                threshold,
+                n_draws,
+                gen2,
+                direct=False,
+                max_events=eff_budget // max(1, event_bytes + pending_bytes),
+                candidate_budget=eff_budget // 4,
+                site_amplitudes=site_amplitudes,
+                levels=None,
+            )
+            codes, diag1, off1, nbr1, val1, mult1, _ = blk1
+            _, diag2, off2, nbr2, val2, mult2, _ = blk2
+            combined_nbr = torch.cat((nbr1, nbr2), dim=-1)
+            unique, inverse = _distinct_packed_codes(codes, combined_nbr, True)
+            with _inference_workspace(half_budget):
+                amp, scale = _packed_polar(family, unique, chunk_size, (n_sites, logical.bits))
+            bra, ket1, ket2 = inverse.split((len(centers), len(val1), len(val2)))
+            r1, p1 = _reduce_polar_rows(
+                diag1, off1, val1, amp[bra], scale[bra], amp[ket1], scale[ket1], mult1
+            )
+            r2, p2 = _reduce_polar_rows(
+                diag2, off2, val2, amp[bra], scale[bra], amp[ket2], scale[ket2], mult2
+            )
+            out1_list.append(scale_amplitude(r1, p1 - scale_chunk))
+            out2_list.append(scale_amplitude(r2, p2 - scale_chunk))
+            del blk1, blk2, combined_nbr, unique, inverse, amp, scale
+    else:
+        # Fused unpacked path: compute H connections ONCE per chunk, sample weak edges twice
+        # independently, then run ONE deduplicated network forward pass for both replicas.
+        assert row_eval is not None
+        for start in range(0, b, row_chunk):
+            stop = min(b, start + row_chunk)
+            centers = x[start:stop]
+            scale_chunk = target_scale[start:stop]
+            raw_rows = row_eval(centers)
+            connections = raw_rows.connections if isinstance(raw_rows, PackedRows) else None
+            if (
+                isinstance(raw_rows, PackedRows)
+                and isinstance(connections, PackedConnections)
+                and use_nvidia_triton(x.device, execution)
+            ):
+                diagonal, offsets, nbr_raw, values = connections
+                packed_meta: tuple[torch.Tensor, int] | None = (raw_rows.centers, raw_rows.bits)
+                states_base = nbr_raw.movedim(-1, 0)
+            else:
+                diagonal, offsets, states_base, values = _unpack_rows(raw_rows, n_sites)
+                packed_meta = None
+
+            off1, st1, val1, mult1 = _sample_semistochastic_edges(
+                diagonal, offsets, states_base, values, threshold, n_draws, gen1
+            )
+            off2, st2, val2, mult2 = _sample_semistochastic_edges(
+                diagonal, offsets, states_base, values, threshold, n_draws, gen2
+            )
+            if packed_meta is not None:
+                codes, bits = packed_meta
+                nbr1 = st1.movedim(0, -1)
+                nbr2 = st2.movedim(0, -1)
+                unique, inverse = _distinct_packed_codes(
+                    codes, torch.cat((nbr1, nbr2), dim=-1), True
+                )
+                amp, scale = _packed_polar(family, unique, chunk_size, (n_sites, bits))
+            else:
+                all_states = torch.cat((centers, st1, st2), dim=0)
+                unique, inverse = _unique_state_rows(all_states, dims, execution)
+                amp, scale = _eval_family_polar_no_grad(family, unique, chunk_size)
+            bra, ket1, ket2 = inverse.split((len(centers), len(val1), len(val2)))
+            r1, p1 = _reduce_polar_rows(
+                diagonal, off1, val1, amp[bra], scale[bra], amp[ket1], scale[ket1], mult1
+            )
+            r2, p2 = _reduce_polar_rows(
+                diagonal, off2, val2, amp[bra], scale[bra], amp[ket2], scale[ket2], mult2
+            )
+            out1_list.append(scale_amplitude(r1, p1 - scale_chunk))
+            out2_list.append(scale_amplitude(r2, p2 - scale_chunk))
+
+    def _cat_out(parts: list[torch.Tensor]) -> torch.Tensor:
+        dt = parts[0].dtype
+        for part in parts[1:]:
+            dt = torch.promote_types(dt, part.dtype)
+        joined = torch.cat([part.to(dt) for part in parts], dim=0)
+        return joined if is_multi else joined[:, 0]
+
+    return _cat_out(out1_list), _cat_out(out2_list)
+
+
+class AnchorActionCache:
+    """Bounded deterministic cache for exact ``(H Z^0)(x)`` with rank-distance pruning.
+
+    Because the 2-body electronic Hamiltonian connects configurations differing by at most 2
+    electron excitations (|d(x) - d(y)| <= 2), any center x with excitation rank outside
+    ``[min_anchor_rank - 2, max_anchor_rank + 2]`` relative to ``pivot_row`` has exact zero
+    ``(H Z^0)(x)`` and skips Hamiltonian connection generation completely.
+    """
+
+    def __init__(
+        self,
+        *,
+        hamiltonian_digest: str,
+        anchor_digest: str,
+        n_roots: int,
+        dtype: torch.dtype,
+        device: str | torch.device = "cpu",
+        max_entries: int = 131072,
+        pivot_row: tuple[int, ...] | None = None,
+        min_anchor_rank: int | None = None,
+        max_anchor_rank: int | None = None,
+    ) -> None:
+        self.hamiltonian_digest = str(hamiltonian_digest)
+        self.anchor_digest = str(anchor_digest)
+        self.n_roots = index(n_roots)
+        self.dtype = dtype
+        self.device = torch.device(device)
+        self.max_entries = max(1, index(max_entries))
+        self.pivot_row = None if pivot_row is None else tuple(int(v) for v in pivot_row)
+        self.min_anchor_rank = None if min_anchor_rank is None else index(min_anchor_rank)
+        self.max_anchor_rank = None if max_anchor_rank is None else index(max_anchor_rank)
+        self._pivot_t = (
+            None
+            if self.pivot_row is None
+            else torch.tensor(self.pivot_row, dtype=torch.int64, device=self.device)
+        )
+        # Compact sorted key/value store on device (rebuilt only on misses).
+        self._keys = torch.empty(0, dtype=torch.int64, device=self.device)
+        self._vals = torch.empty((0, self.n_roots), dtype=self.dtype, device=self.device)
+        self.stats = {
+            "queries": 0,
+            "unique_queries": 0,
+            "pruned_zero": 0,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "evictions": 0,
+        }
+
+    @classmethod
+    def from_anchor(
+        cls,
+        reference,
+        anchor,
+        *,
+        pivot_row: tuple[int, ...] | None = None,
+        max_entries: int = 131072,
+        device: str | torch.device | None = None,
+    ) -> AnchorActionCache:
+        dev = reference.device if device is None else torch.device(device)
+        min_r = max_r = None
+        if pivot_row is not None and anchor.n_support_rows > 0:
+            piv = torch.tensor(pivot_row, dtype=torch.int64, device=anchor.keys.device)
+            a_rows = reference.space.index.unrank(anchor.keys)
+            da = ((a_rows & 1) != (piv[None, :] & 1)).sum(dim=1) // 2
+            db = (((a_rows >> 1) & 1) != ((piv[None, :] >> 1) & 1)).sum(dim=1) // 2
+            d_anc = da + db
+            min_r = int(d_anc.min().item())
+            max_r = int(d_anc.max().item())
+        return cls(
+            hamiltonian_digest=reference.hamiltonian_digest,
+            anchor_digest=anchor.digest,
+            n_roots=anchor.n_roots,
+            dtype=anchor.dtype,
+            device=dev,
+            max_entries=max_entries,
+            pivot_row=pivot_row,
+            min_anchor_rank=min_r,
+            max_anchor_rank=max_r,
+        )
+
+    @property
+    def size(self) -> int:
+        return int(self._keys.numel())
+
+    def evaluate(
+        self,
         H,
-        family,
-        x,
-        log_scale=log_scale,
-        chunk_size=chunk_size,
-        execution=execution,
-        method=method,
-        threshold=threshold,
-        n_draws=n_draws,
-        generator=generator,
-    )
-    return b1, b2
+        anchor_keys: torch.Tensor,
+        anchor_values: torch.Tensor,
+        x: torch.Tensor,
+        *,
+        hamiltonian_digest: str | None = None,
+        anchor_digest: str | None = None,
+        chunk_size: int = 256,
+        execution: str = "auto",
+    ) -> tuple[torch.Tensor, dict[str, int]]:
+        if hamiltonian_digest is not None and hamiltonian_digest != self.hamiltonian_digest:
+            raise ValueError("AnchorActionCache hamiltonian_digest mismatch")
+        if anchor_digest is not None and anchor_digest != self.anchor_digest:
+            raise ValueError("AnchorActionCache anchor_digest mismatch")
+        b = len(x)
+        if b == 0:
+            return (
+                torch.zeros((0, self.n_roots), dtype=self.dtype, device=x.device),
+                {"n_centers": 0, "n_candidate_edges": 0, "n_anchor_hits": 0},
+            )
+
+        self.stats["queries"] += b
+        dev = x.device
+        if self.device != dev:
+            self._keys = self._keys.to(dev)
+            self._vals = self._vals.to(dev)
+            if self._pivot_t is not None:
+                self._pivot_t = self._pivot_t.to(dev)
+            self.device = dev
+
+        q_keys = H.space.index.rank(x)
+        uniq_keys, inv = torch.unique(q_keys, sorted=True, return_inverse=True)
+        n_u = len(uniq_keys)
+        self.stats["unique_queries"] += n_u
+        first_pos = torch.empty(n_u, dtype=torch.int64, device=dev)
+        first_pos.scatter_(0, inv, torch.arange(b, dtype=torch.int64, device=dev))
+        uniq_x = x[first_pos]
+
+        out_u = torch.zeros((n_u, self.n_roots), dtype=self.dtype, device=dev)
+
+        # 1. Exact rank-distance pruning: |d(x) - d(y)| > 2 => H_{xy} = 0 identically.
+        if (
+            self._pivot_t is not None
+            and self.min_anchor_rank is not None
+            and self.max_anchor_rank is not None
+        ):
+            da = ((uniq_x & 1) != (self._pivot_t[None, :] & 1)).sum(dim=1) // 2
+            db = (((uniq_x >> 1) & 1) != ((self._pivot_t[None, :] >> 1) & 1)).sum(dim=1) // 2
+            d_u = da + db
+            in_range = (d_u >= self.min_anchor_rank - 2) & (d_u <= self.max_anchor_rank + 2)
+            self.stats["pruned_zero"] += int((~in_range).sum().item())
+        else:
+            in_range = torch.ones(n_u, dtype=torch.bool, device=dev)
+
+        cand_idx = in_range.nonzero(as_tuple=False).reshape(-1)
+        if len(cand_idx) == 0:
+            return out_u[inv], {"n_centers": b, "n_candidate_edges": 0, "n_anchor_hits": 0}
+
+        cand_keys = uniq_keys[cand_idx]
+        # 2. Lookup cached entries.
+        if self._keys.numel() > 0:
+            pos = torch.searchsorted(self._keys, cand_keys)
+            clamped = pos.clamp(max=self._keys.numel() - 1)
+            hit = (pos < self._keys.numel()) & (self._keys[clamped] == cand_keys)
+            if bool(hit.any().item()):
+                self.stats["cache_hits"] += int(hit.sum().item())
+                out_u[cand_idx[hit]] = self._vals[clamped[hit]]
+            miss_local = (~hit).nonzero(as_tuple=False).reshape(-1)
+        else:
+            miss_local = torch.arange(len(cand_idx), dtype=torch.int64, device=dev)
+
+        if len(miss_local) == 0:
+            return out_u[inv], {"n_centers": b, "n_candidate_edges": 0, "n_anchor_hits": 0}
+
+        miss_u_idx = cand_idx[miss_local]
+        miss_x = uniq_x[miss_u_idx]
+        miss_keys = uniq_keys[miss_u_idx]
+        self.stats["cache_misses"] += len(miss_u_idx)
+
+        computed, raw_stats = anchor_action_on_rows(
+            H,
+            anchor_keys,
+            anchor_values,
+            miss_x,
+            chunk_size=chunk_size,
+            execution=execution,
+        )
+        computed = computed.to(dtype=self.dtype)
+        out_u[miss_u_idx] = computed
+
+        # 3. Insert into bounded deterministic cache.
+        if self._keys.numel() == 0:
+            new_keys = miss_keys
+            new_vals = computed
+        else:
+            new_keys = torch.cat((self._keys, miss_keys), dim=0)
+            new_vals = torch.cat((self._vals, computed), dim=0)
+            order = torch.argsort(new_keys)
+            new_keys = new_keys[order]
+            new_vals = new_vals[order]
+        if len(new_keys) > self.max_entries:
+            # Deterministic eviction: keep lowest keys (which includes core & low-excitation rows).
+            self.stats["evictions"] += int(len(new_keys) - self.max_entries)
+            new_keys = new_keys[: self.max_entries]
+            new_vals = new_vals[: self.max_entries]
+        self._keys = new_keys.detach()
+        self._vals = new_vals.detach()
+
+        return out_u[inv], {
+            "n_centers": b,
+            "n_candidate_edges": int(raw_stats["n_candidate_edges"]),
+            "n_anchor_hits": int(raw_stats["n_anchor_hits"]),
+        }
 
 
 def anchor_action_on_rows(

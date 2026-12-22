@@ -14,7 +14,7 @@ from ._multistate import (
     TupleSamplerState,
 )
 from ._state import SampleBatch, Sampler
-from ._stratified import ExcitationRankMeasure, StratifiedMeasure
+from ._stratified import ExcitationRankMeasure, LaggedResidualTable, StratifiedMeasure
 
 
 def MetropolisFermionHop(space, *, bonds=None, **kwargs) -> MetropolisSampler:
@@ -42,6 +42,7 @@ __all__ = [
     "ExactSum",
     "ExcitationRankMeasure",
     "GuidedMixture",
+    "LaggedResidualTable",
     "MeasureBatch",
     "MeasureSamplerState",
     "MetropolisFermionHop",

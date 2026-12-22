@@ -454,8 +454,37 @@ class NWOReference:
             eff_tile = min(eff_tile, max_centers)
             tile_workspace = budget
 
-        part_keys_list: list[torch.Tensor] = []
-        part_ht_list: list[torch.Tensor] = []
+        # Stream-merge tiles incrementally so peak memory stays bounded even on large cores (e.g. Fe2S2).
+        acc_keys: torch.Tensor | None = None
+        acc_ht: torch.Tensor | None = None
+        pending_keys: list[torch.Tensor] = []
+        pending_ht: list[torch.Tensor] = []
+        pending_rows = 0
+        merge_threshold = 250_000
+
+        def _flush_pending() -> None:
+            nonlocal acc_keys, acc_ht, pending_rows
+            if not pending_keys:
+                return
+            k_cat = (
+                torch.cat(pending_keys, dim=0)
+                if acc_keys is None
+                else torch.cat([acc_keys, *pending_keys], dim=0)
+            )
+            h_cat = (
+                torch.cat(pending_ht, dim=0)
+                if acc_ht is None
+                else torch.cat([acc_ht, *pending_ht], dim=0)
+            )
+            pending_keys.clear()
+            pending_ht.clear()
+            pending_rows = 0
+            u_keys, inv_idx = torch.unique(k_cat, sorted=True, return_inverse=True)
+            u_ht = torch.zeros((len(u_keys), total_p), dtype=dtype, device=dev)
+            u_ht.index_add_(0, inv_idx, h_cat)
+            acc_keys = u_keys
+            acc_ht = u_ht
+
         for start in range(0, n_core, eff_tile):
             end = min(n_core, start + eff_tile)
             tile_x = core_rows[start:end]
@@ -463,14 +492,18 @@ class NWOReference:
             ones = torch.ones(len(tile_x), dtype=torch.float64, device=dev)
             op = OneHop.build(H, tile_x, ones, execution=execution, workspace=tile_workspace)
             ht_part = -op.pull(torch.stack((torch.zeros_like(tile_T), tile_T)), 0.0)
-            part_keys_list.append(space.index.rank(op.states))
-            part_ht_list.append(ht_part.to(dtype))
+            k_part = space.index.rank(op.states)
+            pending_keys.append(k_part)
+            pending_ht.append(ht_part.to(dtype))
+            pending_rows += int(len(k_part))
+            del op
+            if pending_rows >= merge_threshold:
+                _flush_pending()
 
-        all_keys = torch.cat(part_keys_list, dim=0)
-        all_ht = torch.cat(part_ht_list, dim=0)
-        ht_keys, inv = torch.unique(all_keys, sorted=True, return_inverse=True)
-        HT = torch.zeros((len(ht_keys), total_p), dtype=dtype, device=dev)
-        HT.index_add_(0, inv, all_ht)
+        _flush_pending()
+        assert acc_keys is not None and acc_ht is not None
+        ht_keys = acc_keys
+        HT = acc_ht
 
         # Extract HT on core rows, build A = T^H H T, and B = HT - T A.
         found_core, core_pos = _lookup_sorted_keys(ht_keys, core_keys)
@@ -555,20 +588,27 @@ class NWOReference:
         U: torch.Tensor,
         energies: torch.Tensor,
         *,
+        V: torch.Tensor | None = None,
         downshift: float = 0.0,
         version: int = 1,
     ) -> NWOBlock:
-        """Build a refreshed NWOBlock with R' = B @ U (reusing fixed T and B)."""
+        """Build a refreshed NWOBlock with R' = B @ U and optional exterior mixing V."""
         U_t = U.to(device=self.device, dtype=self.dtype)
         E_t = energies.to(device=self.device, dtype=torch.float64)
         if U_t.ndim != 2 or U_t.shape[0] != self.p:
             raise ValueError(f"U must have shape ({self.p}, m), got {tuple(U_t.shape)}")
-        if E_t.ndim != 1 or E_t.shape[0] != U_t.shape[1]:
+        m = U_t.shape[1]
+        if E_t.ndim != 1 or E_t.shape[0] != m:
             raise ValueError("energies length must match columns of U")
+        V_t = None
+        if V is not None:
+            V_t = V.to(device=self.device, dtype=self.dtype)
+            if V_t.shape != (m, m):
+                raise ValueError(f"V must have shape ({m}, {m}), got {tuple(V_t.shape)}")
         s = float(downshift)
         if not np.isfinite(s) or s < 0.0:
             raise ValueError("downshift must be finite and nonnegative")
-        return self._make_block(U=U_t, energies=E_t, downshift=s, version=version)
+        return self._make_block(U=U_t, energies=E_t, V=V_t, downshift=s, version=version)
 
     def _make_block(
         self,
@@ -577,13 +617,15 @@ class NWOReference:
         energies: torch.Tensor,
         downshift: float,
         version: int,
+        V: torch.Tensor | None = None,
     ) -> NWOBlock:
         sigma = energies - float(downshift)
         R = self.B @ U
         norms = torch.linalg.vector_norm(R, dim=0).to(torch.float64)
         zero_cols = tuple(int(i) for i in range(R.shape[1]) if float(norms[i].item()) <= 1e-14)
+        digest_tensors = (U, energies, sigma, R) if V is None else (U, energies, sigma, R, V)
         digest = _tensor_digest(
-            (U, energies, sigma, R),
+            digest_tensors,
             extra=f"nwo-block-v1|{self.digest}|v={version}|s={downshift:.16g}",
         )
         return NWOBlock(
@@ -597,6 +639,7 @@ class NWOReference:
             zero_source_columns=zero_cols,
             version=int(version),
             digest=digest,
+            V=V,
         )
 
     def check_negative_curvature_probe(
@@ -737,10 +780,16 @@ class NWOBlock:
     zero_source_columns: tuple[int, ...]
     version: int
     digest: str
+    V: torch.Tensor | None = None  # optional [m, m] exterior mixing matrix (None => I_m)
 
     @property
     def n_roots(self) -> int:
         return int(self.U.shape[1])
+
+    def effective_V(self) -> torch.Tensor:
+        if self.V is not None:
+            return self.V
+        return torch.eye(self.n_roots, dtype=self.dtype, device=self.device)
 
     @property
     def device(self) -> torch.device:
@@ -765,7 +814,49 @@ class NWOBlock:
             zero_source_columns=self.zero_source_columns,
             version=self.version,
             digest=self.digest,
+            V=None if self.V is None else self.V.to(dev),
         )
+
+    def build_rank_source_tables(
+        self, rhf_row: Sequence[int], *, ranks: Sequence[int] = (2, 3)
+    ) -> tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...]:
+        """Build per-excitation-rank mixture tables from current source s(x) = sum_i |R_i(x)|^2."""
+        ref = self.reference
+        if ref.n_support_rows == 0:
+            return ()
+        is_core, _ = _lookup_sorted_keys(ref.core_keys, ref.ht_keys)
+        ext = ~is_core
+        if not bool(ext.any().item()):
+            return ()
+        ext_keys = ref.ht_keys[ext]
+        scores = (self.R[ext].conj() * self.R[ext]).real.sum(dim=1).to(torch.float64)
+        nz = scores > 0.0
+        if not bool(nz.any().item()):
+            return ()
+        ext_keys = ext_keys[nz]
+        scores = scores[nz]
+        rows = ref.space.index.unrank(ext_keys)
+        rhf_t = torch.tensor(list(rhf_row), dtype=torch.int64, device=rows.device)
+        da = ((rows & 1) != (rhf_t[None, :] & 1)).sum(dim=1) // 2
+        db = (((rows >> 1) & 1) != ((rhf_t[None, :] >> 1) & 1)).sum(dim=1) // 2
+        exc_rank = da + db
+        tables = []
+        for d in ranks:
+            d_i = index(d)
+            mask = exc_rank == d_i
+            if not bool(mask.any().item()):
+                continue
+            sc = scores[mask]
+            probs = sc / sc.sum()
+            tables.append(
+                (
+                    d_i,
+                    ext_keys[mask].detach().cpu(),
+                    rows[mask].detach().cpu(),
+                    probs.detach().cpu(),
+                )
+            )
+        return tuple(tables)
 
     def source(self, x: torch.Tensor, columns: Sequence[int] | None = None) -> torch.Tensor:
         """Look up R(x, columns) on arbitrary int64[B, L] rows; returns 0 outside support."""

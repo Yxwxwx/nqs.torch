@@ -193,15 +193,24 @@ def _sample_rank_uniform_rows(
 
 @dataclass(frozen=True)
 class ExcitationRankMeasure:
-    """Non-enumerative Hansen-Hurwitz excitation-rank stratified sampler with optional anchor mixture.
+    """Non-enumerative Hansen-Hurwitz excitation-rank stratified sampler with mixture importance.
 
-    Samples with replacement inside each excitation rank d >= rank_start using exact combinatorial
-    counts N_d without ever enumerating the full Hilbert space. On ranks present in
-    ``anchor_tables``, draws from the exact mixture
-        q_d(x) = uniform_floor / N_d + (1 - uniform_floor) * p_anchor_d(x)
-    and computes the exact total mixture probability q_d(x) even when the uniform branch hits
-    the anchor table. Stores ``log_measure = log(b_d * q_d(x))`` (and ``0.0`` for deterministic
-    core rows when ``include_core=True``), with ``weights=None`` and ``counts=None``.
+    Samples with replacement inside each nonempty excitation rank ``d >= rank_start`` using exact
+    combinatorial counts ``N_d`` without ever enumerating the full Hilbert space.
+
+    Supports both:
+      - Phase 1 2-component mixture: ``uniform_floor / N_d + (1 - uniform_floor) * p_anchor_d(x)``
+      - Phase 2 4-component mixture:
+        ``eps_d / N_d + beta_d * p_anchor_d(x) + gamma_d * p_source_d(x) + delta_d * p_lag_d(x)``
+        where any empty component table on rank ``d`` has its share redistributed while preserving
+        ``eps_d >= uniform_floor > 0``.
+
+    For multi-reference cores (``zero_core_in_random_ranks=True`` or ``rank_start < 2``):
+      - Ranks completely contained in ``core_rows`` are skipped from random sampling.
+      - Any random draw that hits ``core_rows`` is NOT rejected or resampled; its random estimator
+        weight is set to 0 (``log_measure = +inf``) so deterministic core rows (added once when
+        ``include_core=True``) are never double-counted and external rows in low ranks (d=0, 1)
+        retain exact full-support unbiasedness.
     """
 
     rhf_row: tuple[int, ...]
@@ -212,6 +221,10 @@ class ExcitationRankMeasure:
     rank_shares: tuple[float, ...] = (0.36, 0.32, 0.13, 0.08, 0.05, 0.04, 0.02)
     uniform_floor: float = 0.2
     anchor_tables: tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...] = ()
+    source_tables: tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...] = ()
+    lagged_tables: tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...] = ()
+    mixture_weights: tuple[float, float, float, float] | None = None
+    zero_core_in_random_ranks: bool = False
     mode: str = "excitation_rank_hh"
 
     def __post_init__(self) -> None:
@@ -222,13 +235,34 @@ class ExcitationRankMeasure:
         if n_outer_i <= 0:
             raise ValueError("n_outer must be positive")
         r_start = index(self.rank_start)
-        if r_start < 1:
-            raise ValueError("rank_start must be >= 1")
+        if r_start < 0:
+            raise ValueError("rank_start must be >= 0")
         u_floor = float(self.uniform_floor)
         if not (0.0 < u_floor <= 1.0):
             raise ValueError("uniform_floor must lie in (0, 1]")
         if self.include_core and (self.core_rows is None or len(self.core_rows) == 0):
             raise ValueError("include_core=True requires nonempty core_rows")
+
+        zero_core = bool(
+            self.zero_core_in_random_ranks or (r_start < 2 and self.core_rows is not None)
+        )
+        core_np = (
+            None
+            if self.core_rows is None
+            else np.ascontiguousarray(self.core_rows.detach().cpu().numpy(), dtype=np.int64)
+        )
+        # Count how many core rows live at each excitation rank relative to rhf_row.
+        core_rank_counts: dict[int, int] = {}
+        core_row_bytes: set[bytes] = set()
+        if core_np is not None and len(core_np) > 0:
+            rhf_arr = np.asarray(rhf, dtype=np.int64)
+            da_c = ((core_np & 1) != (rhf_arr[None, :] & 1)).sum(axis=1) // 2
+            db_c = (((core_np >> 1) & 1) != ((rhf_arr[None, :] >> 1) & 1)).sum(axis=1) // 2
+            d_c = da_c + db_c
+            vals_d, cnts_d = np.unique(d_c, return_counts=True)
+            core_rank_counts = {int(v): int(c) for v, c in zip(vals_d, cnts_d, strict=True)}
+            if zero_core:
+                core_row_bytes = {row.tobytes() for row in core_np}
 
         n_sites = len(rhf)
         na = sum(1 for v in rhf if (v & 1) != 0)
@@ -253,54 +287,76 @@ class ExcitationRankMeasure:
                     pairs.append((i_exc, j_exc, cnt))
                     nd += cnt
             if nd > 0:
+                # Skip ranks that are 100% covered by deterministic core_rows when zero_core is active.
+                if zero_core and core_rank_counts.get(d, 0) >= nd:
+                    continue
                 rank_pairs.append((d, nd, tuple(pairs)))
         if not rank_pairs:
-            raise ValueError("no nonempty excitation ranks above rank_start")
+            raise ValueError("no nonempty exterior excitation ranks at or above rank_start")
 
         ranks_t = tuple(d for d, _, _ in rank_pairs)
         quotas = _apportion_rank_quotas(
             ranks_t, tuple(float(s) for s in self.rank_shares), n_outer_i
         )
 
-        # Normalize and store anchor tables on CPU for O(log N_anc) lookup during draw.
-        anc_map: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
-        for d_anc, keys_t, rows_t, probs_t in self.anchor_tables:
-            d_i = index(d_anc)
-            if d_i not in ranks_t:
-                continue
-            k_np = np.ascontiguousarray(keys_t.detach().cpu().numpy(), dtype=np.int64)
-            r_np = np.ascontiguousarray(rows_t.detach().cpu().numpy(), dtype=np.int64)
-            p_np = np.ascontiguousarray(probs_t.detach().cpu().numpy(), dtype=np.float64)
-            if len(k_np) == 0:
-                continue
-            if len(k_np) != len(r_np) or len(k_np) != len(p_np):
-                raise ValueError("anchor table length mismatch")
-            if np.any(p_np < 0) or not np.isfinite(p_np).all() or float(p_np.sum()) <= 0.0:
-                raise ValueError(
-                    "anchor probabilities must be finite nonnegative with positive sum"
-                )
-            order = np.argsort(k_np)
-            k_np = k_np[order]
-            r_np = r_np[order]
-            p_np = p_np[order] / float(p_np.sum())
-            cdf = np.cumsum(p_np)
-            cdf[-1] = 1.0
-            anc_map[d_i] = (k_np, r_np, p_np, cdf)
+        if self.mixture_weights is not None:
+            mw = tuple(float(v) for v in self.mixture_weights)
+            if (
+                len(mw) != 4
+                or any(v < 0.0 or not np.isfinite(v) for v in mw)
+                or abs(sum(mw) - 1.0) > 1e-9
+            ):
+                raise ValueError("mixture_weights must be 4 nonnegative floats summing to 1.0")
+            if mw[0] < u_floor - 1e-12:
+                raise ValueError(f"mixture_weights[0]={mw[0]} must be >= uniform_floor={u_floor}")
+        else:
+            mw = (u_floor, 1.0 - u_floor, 0.0, 0.0)
+
+        def _normalize_tables(
+            raw_tables: tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...],
+        ) -> dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+            out_map: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            for d_tab, keys_t, rows_t, probs_t in raw_tables:
+                d_i = index(d_tab)
+                if d_i not in ranks_t:
+                    continue
+                k_np = np.ascontiguousarray(keys_t.detach().cpu().numpy(), dtype=np.int64)
+                r_np = np.ascontiguousarray(rows_t.detach().cpu().numpy(), dtype=np.int64)
+                p_np = np.ascontiguousarray(probs_t.detach().cpu().numpy(), dtype=np.float64)
+                if len(k_np) == 0:
+                    continue
+                if len(k_np) != len(r_np) or len(k_np) != len(p_np):
+                    raise ValueError("mixture table length mismatch")
+                if np.any(p_np < 0) or not np.isfinite(p_np).all() or float(p_np.sum()) <= 0.0:
+                    raise ValueError(
+                        "mixture table probabilities must be finite nonnegative with positive sum"
+                    )
+                order = np.argsort(k_np)
+                k_np = k_np[order]
+                r_np = r_np[order]
+                p_np = p_np[order] / float(p_np.sum())
+                cdf = np.cumsum(p_np)
+                cdf[-1] = 1.0
+                out_map[d_i] = (k_np, r_np, p_np, cdf)
+            return out_map
+
+        anc_map = _normalize_tables(self.anchor_tables)
+        src_map = _normalize_tables(self.source_tables)
+        lag_map = _normalize_tables(self.lagged_tables)
 
         object.__setattr__(self, "rhf_row", rhf)
         object.__setattr__(self, "n_outer", n_outer_i)
         object.__setattr__(self, "rank_start", r_start)
         object.__setattr__(self, "uniform_floor", u_floor)
+        object.__setattr__(self, "zero_core_in_random_ranks", zero_core)
         object.__setattr__(self, "_rank_specs", tuple(rank_pairs))
         object.__setattr__(self, "_quotas", quotas)
+        object.__setattr__(self, "_mixture_weights", mw)
         object.__setattr__(self, "_anchor_map", anc_map)
-        object.__setattr__(
-            self,
-            "_core_np",
-            None
-            if self.core_rows is None
-            else np.ascontiguousarray(self.core_rows.detach().cpu().numpy(), dtype=np.int64),
-        )
+        object.__setattr__(self, "_source_map", src_map)
+        object.__setattr__(self, "_lagged_map", lag_map)
+        object.__setattr__(self, "_core_np", core_np)
+        object.__setattr__(self, "_core_row_bytes", core_row_bytes)
 
     @property
     def n_samples(self) -> int:
@@ -322,8 +378,12 @@ class ExcitationRankMeasure:
             "include_core": self.include_core,
             "rank_start": self.rank_start,
             "uniform_floor": self.uniform_floor,
+            "mixture_weights": list(self._mixture_weights),
+            "zero_core_in_random_ranks": self.zero_core_in_random_ranks,
             "allocation": [list(t) for t in self.allocation],
             "anchor_ranks": sorted(self._anchor_map.keys()),
+            "source_ranks": sorted(self._source_map.keys()),
+            "lagged_ranks": sorted(self._lagged_map.keys()),
         }
 
     def draw_with_metadata(
@@ -357,42 +417,93 @@ class ExcitationRankMeasure:
             rows_parts.append(self._core_np)
             log_m_parts.append(np.zeros(nc, dtype=np.float64))
             prop_parts.append(np.zeros(nc, dtype=np.float64))
-            rank_parts.append(np.zeros(nc, dtype=np.int64))
+            rank_parts.append(np.full(nc, -1, dtype=np.int64))
             branch_parts.append(np.zeros(nc, dtype=np.int8))
 
-        alpha = self.uniform_floor
+        mw_eps, mw_anc, mw_src, mw_lag = self._mixture_weights
+        n_random_core_hits = 0
+
         for (d, nd, pairs), bd in zip(self._rank_specs, self._quotas, strict=True):
             anc = self._anchor_map.get(d)
-            if anc is None:
+            src = self._source_map.get(d)
+            lag = self._lagged_map.get(d)
+            # Active component weights on rank d (redistribute empty tables proportionally while keeping eps >= uniform_floor).
+            raw_w = [
+                mw_eps,
+                mw_anc if anc is not None else 0.0,
+                mw_src if src is not None else 0.0,
+                mw_lag if lag is not None else 0.0,
+            ]
+            active_non_u = raw_w[1] + raw_w[2] + raw_w[3]
+            if active_non_u <= 0.0:
+                w_u, w_a, w_s, w_l = 1.0, 0.0, 0.0, 0.0
+            else:
+                rem = 1.0 - mw_eps
+                w_u = mw_eps
+                w_a = rem * raw_w[1] / active_non_u
+                w_s = rem * raw_w[2] / active_non_u
+                w_l = rem * raw_w[3] / active_non_u
+
+            if w_a == 0.0 and w_s == 0.0 and w_l == 0.0:
                 r_d = _sample_rank_uniform_rows(rhf_np, occ_a, vac_a, occ_b, vac_b, pairs, bd, rng)
                 q_d = np.full(bd, 1.0 / float(nd), dtype=np.float64)
                 br = np.ones(bd, dtype=np.int8)
             else:
-                k_anc, r_anc, p_anc, cdf_anc = anc
-                u_sel = rng.random(bd) < alpha
-                n_u = int(u_sel.sum())
-                n_a = bd - n_u
+                u_draw = rng.random(bd)
+                c1 = w_u
+                c2 = c1 + w_a
+                c3 = c2 + w_s
+                br = np.empty(bd, dtype=np.int8)
+                sel_u = u_draw < c1
+                sel_a = (~sel_u) & (u_draw < c2)
+                sel_s = (~sel_u) & (~sel_a) & (u_draw < c3)
+                sel_l = (~sel_u) & (~sel_a) & (~sel_s)
+                br[sel_u] = 1
+                br[sel_a] = 2
+                br[sel_s] = 3
+                br[sel_l] = 4
+
                 r_d = np.empty((bd, len(rhf_np)), dtype=np.int64)
-                br = np.where(u_sel, np.int8(1), np.int8(2))
+                n_u = int(sel_u.sum())
                 if n_u > 0:
-                    r_d[u_sel] = _sample_rank_uniform_rows(
+                    r_d[sel_u] = _sample_rank_uniform_rows(
                         rhf_np, occ_a, vac_a, occ_b, vac_b, pairs, n_u, rng
                     )
-                if n_a > 0:
-                    idx_a = np.searchsorted(cdf_anc, rng.random(n_a), side="right")
-                    idx_a = np.minimum(idx_a, len(r_anc) - 1)
-                    r_d[~u_sel] = r_anc[idx_a]
-                # Exact total mixture probability q_d(x) = alpha/N_d + (1-alpha)*p_anc(x) for ALL rows.
+                for sel_m, tab in ((sel_a, anc), (sel_s, src), (sel_l, lag)):
+                    cnt = int(sel_m.sum())
+                    if cnt > 0:
+                        assert tab is not None
+                        _, r_tab, _, cdf_tab = tab
+                        idx_t = np.searchsorted(cdf_tab, rng.random(cnt), side="right")
+                        idx_t = np.minimum(idx_t, len(r_tab) - 1)
+                        r_d[sel_m] = r_tab[idx_t]
+
+                # Exact total mixture probability q_d(x) across ALL active components for EVERY drawn row.
                 drawn_keys = space.index.rank(torch.from_numpy(r_d)).numpy()
-                pos = np.searchsorted(k_anc, drawn_keys)
-                clamped = np.minimum(pos, len(k_anc) - 1)
-                hit = (pos < len(k_anc)) & (k_anc[clamped] == drawn_keys)
-                q_d = np.full(bd, alpha / float(nd), dtype=np.float64)
-                if np.any(hit):
-                    q_d[hit] += (1.0 - alpha) * p_anc[clamped[hit]]
+                q_d = np.full(bd, w_u / float(nd), dtype=np.float64)
+                for w_comp, tab in ((w_a, anc), (w_s, src), (w_l, lag)):
+                    if w_comp > 0.0 and tab is not None:
+                        k_tab, _, p_tab, _ = tab
+                        pos = np.searchsorted(k_tab, drawn_keys)
+                        clamped = np.minimum(pos, len(k_tab) - 1)
+                        hit = (pos < len(k_tab)) & (k_tab[clamped] == drawn_keys)
+                        if np.any(hit):
+                            q_d[hit] += w_comp * p_tab[clamped[hit]]
+
+            log_m_d = np.log(float(bd) * q_d)
+            if self.zero_core_in_random_ranks and self._core_row_bytes:
+                is_core_d = np.fromiter(
+                    (row.tobytes() in self._core_row_bytes for row in r_d),
+                    dtype=bool,
+                    count=bd,
+                )
+                if np.any(is_core_d):
+                    n_random_core_hits += int(is_core_d.sum())
+                    # Zero weight (exp(-inf) == 0.0) without rejecting/resampling the draw!
+                    log_m_d[is_core_d] = np.inf
 
             rows_parts.append(r_d)
-            log_m_parts.append(np.log(float(bd) * q_d))
+            log_m_parts.append(log_m_d)
             prop_parts.append(np.log(q_d))
             rank_parts.append(np.full(bd, d, dtype=np.int64))
             branch_parts.append(br)
@@ -420,6 +531,7 @@ class ExcitationRankMeasure:
             else 0,
             "n_outer": self.n_outer,
             "n_unique_rows": int(len(np.unique(all_rows, axis=0))),
+            "n_random_core_hits": n_random_core_hits,
         }
         return batch, meta
 
@@ -452,3 +564,145 @@ class ExcitationRankMeasure:
             seed = parallel.broadcast_object(before_collective(key))
             batch = before_collective(self.draw, space, seed, device=device, parallel=parallel)
         return batch, None
+
+
+class LaggedResidualTable:
+    """Bounded, versioned per-rank importance table updated ONLY from committed past panels.
+
+    Maintains a capped number of external configurations per excitation rank scored by
+    exponentially decayed residual energy ``score(x)``. Updating strictly after a step commits
+    guarantees that the sampling distribution ``q_d`` is independent of the current step's panel.
+    """
+
+    def __init__(
+        self,
+        rhf_row: tuple[int, ...],
+        *,
+        max_entries_per_rank: int = 8192,
+        decay: float = 0.85,
+        ranks: tuple[int, ...] = (2, 3, 4),
+    ) -> None:
+        self.rhf_row = tuple(int(v) for v in rhf_row)
+        self.max_entries_per_rank = max(1, index(max_entries_per_rank))
+        self.decay = float(decay)
+        if not (0.0 < self.decay <= 1.0):
+            raise ValueError("decay must lie in (0, 1]")
+        self.ranks = tuple(int(r) for r in ranks)
+        self.version = 0
+        # rank -> {key: (row_np, score)}
+        self._entries: dict[int, dict[int, tuple[np.ndarray, float]]] = {r: {} for r in self.ranks}
+
+    def update(
+        self,
+        space,
+        rows: torch.Tensor,
+        scores: torch.Tensor,
+        *,
+        outside_mask: torch.Tensor | None = None,
+    ) -> int:
+        """Ingest committed external (rows, nonnegative scores) and increment version."""
+        if len(rows) == 0:
+            self.version += 1
+            return self.version
+        r_np = rows.detach().cpu().numpy().astype(np.int64, copy=False)
+        s_np = scores.detach().cpu().numpy().astype(np.float64, copy=False).reshape(-1)
+        if outside_mask is not None:
+            keep = outside_mask.detach().cpu().numpy().astype(bool, copy=False).reshape(-1)
+        else:
+            keep = np.ones(len(r_np), dtype=bool)
+        keep &= np.isfinite(s_np) & (s_np > 0.0)
+        if not np.any(keep):
+            self.version += 1
+            return self.version
+
+        r_np = r_np[keep]
+        s_np = s_np[keep]
+        keys_np = space.index.rank(torch.from_numpy(r_np)).numpy()
+        rhf_arr = np.asarray(self.rhf_row, dtype=np.int64)
+        da = ((r_np & 1) != (rhf_arr[None, :] & 1)).sum(axis=1) // 2
+        db = (((r_np >> 1) & 1) != ((rhf_arr[None, :] >> 1) & 1)).sum(axis=1) // 2
+        exc = da + db
+
+        # Decay existing scores.
+        for d in self.ranks:
+            bucket = self._entries[d]
+            if bucket:
+                for k_old in list(bucket.keys()):
+                    row_old, sc_old = bucket[k_old]
+                    bucket[k_old] = (row_old, sc_old * self.decay)
+
+        # Accumulate new scores (average/max per key in this panel; sum for repeated hits).
+        for row_i, key_i, sc_i, d_i in zip(r_np, keys_np, s_np, exc, strict=True):
+            d_int = int(d_i)
+            if d_int not in self._entries:
+                continue
+            bucket = self._entries[d_int]
+            k_int = int(key_i)
+            prev = bucket.get(k_int)
+            if prev is None:
+                bucket[k_int] = (row_i.copy(), float(sc_i))
+            else:
+                bucket[k_int] = (prev[0], prev[1] + float(sc_i))
+
+        # Prune each rank deterministically to max_entries_per_rank by (-score, key).
+        for d in self.ranks:
+            bucket = self._entries[d]
+            if len(bucket) > self.max_entries_per_rank:
+                top_keys = sorted(bucket.keys(), key=lambda k: (-bucket[k][1], k))[
+                    : self.max_entries_per_rank
+                ]
+                self._entries[d] = {k: bucket[k] for k in top_keys}
+
+        self.version += 1
+        return self.version
+
+    def build_tables(self) -> tuple[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor], ...]:
+        """Export normalized ``(rank_d, keys_d, rows_d, probs_d)`` tuples for ExcitationRankMeasure."""
+        out = []
+        for d in self.ranks:
+            bucket = self._entries[d]
+            if not bucket:
+                continue
+            keys_sorted = sorted(bucket.keys())
+            rows_np = np.stack([bucket[k][0] for k in keys_sorted], axis=0)
+            sc_np = np.array([bucket[k][1] for k in keys_sorted], dtype=np.float64)
+            tot = float(sc_np.sum())
+            if tot <= 0.0 or not np.isfinite(tot):
+                continue
+            out.append(
+                (
+                    d,
+                    torch.tensor(keys_sorted, dtype=torch.int64),
+                    torch.from_numpy(rows_np),
+                    torch.from_numpy(sc_np / tot),
+                )
+            )
+        return tuple(out)
+
+    def state_dict(self) -> dict[str, object]:
+        return {
+            "rhf_row": list(self.rhf_row),
+            "max_entries_per_rank": self.max_entries_per_rank,
+            "decay": self.decay,
+            "ranks": list(self.ranks),
+            "version": self.version,
+            "entries": {
+                int(d): [
+                    (int(k), row.tolist(), float(sc)) for k, (row, sc) in sorted(bucket.items())
+                ]
+                for d, bucket in self._entries.items()
+            },
+        }
+
+    def load_state_dict(self, state: dict[str, object]) -> None:
+        self.version = int(state["version"])  # type: ignore[arg-type]
+        raw_entries = state["entries"]
+        assert isinstance(raw_entries, dict)
+        self._entries = {r: {} for r in self.ranks}
+        for d_raw, items in raw_entries.items():
+            d_int = int(d_raw)
+            if d_int not in self._entries:
+                continue
+            self._entries[d_int] = {
+                int(k): (np.asarray(row, dtype=np.int64), float(sc)) for k, row, sc in items
+            }

@@ -228,13 +228,179 @@ def build_nwo_tangent_operator(
     )
 
 
+def nwo_block_jacobi_metric_and_pullback(
+    residual: torch.Tensor,
+    diag_precond: torch.Tensor,
+    mixing_V: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute per-head block-Jacobi diagonal metric M_a(x) and pullback force G(x) = R(x) V^H.
+
+    For Y = Z V and residual R = Q(R_src + H Y - Y Sigma) with positive diagonal preconditioner
+    D_i(x) = bar{D}_{omega(x)} - sigma_i > 0:
+        M_a(x) = sum_i |V_{ai}|^2 D_i(x) > 0,
+        G_a(x) = sum_i R_i(x) V_{ai}^*.
+    When ``mixing_V`` is None, V = I_m so M = D and G = R.
+    """
+    if residual.ndim != 2 or diag_precond.ndim != 2 or residual.shape != diag_precond.shape:
+        raise ValueError(
+            f"residual {tuple(residual.shape)} and diag_precond {tuple(diag_precond.shape)} "
+            "must be matching 2D [B, m] tensors"
+        )
+    d_real = diag_precond.real.to(torch.float64)
+    if mixing_V is None:
+        return d_real, residual
+    m = residual.shape[1]
+    if mixing_V.shape != (m, m):
+        raise ValueError(f"mixing_V must have shape ({m}, {m}), got {tuple(mixing_V.shape)}")
+    v_t = mixing_V.to(
+        device=residual.device, dtype=torch.promote_types(residual.dtype, mixing_V.dtype)
+    )
+    r_t = residual.to(v_t.dtype)
+    pullback = r_t @ v_t.mH
+    v_abs2 = (v_t.conj() * v_t).real.to(torch.float64)  # [m, m], entry (a, i) = |V_{ai}|^2
+    metric = d_real @ v_abs2.T  # [B, m], entry (x, a) = sum_i D_i(x) |V_{ai}|^2
+    return metric, pullback
+
+
+def build_nwo_preconditioned_design_and_target(
+    model: torch.nn.Module,
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    outside_mask: torch.Tensor,
+    log_scales: torch.Tensor | float,
+    layout: RealParameterLayout,
+    *,
+    metric_col: torch.Tensor,
+    pullback_col: torch.Tensor,
+    space=None,
+    force_complex: bool = False,
+    chunk_size: int = 256,
+    deduplicate_centers: bool = True,
+    min_metric: float = 1e-12,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build preconditioned single-head design matrix X_pre and target t_pre with optional center dedup.
+
+    For head ``a`` on exterior rows (``outside_mask=True``):
+      - Without deduplication: row ``r`` has design ``sqrt(w_r * M_a(x_r)) J_a(x_r)`` and target
+        ``sqrt(w_r / M_a(x_r)) G_a(x_r)``.
+      - With center deduplication: repeated exterior rows ``S_u = {r : x_r = u}`` collapse to
+        total weight ``W_u = sum_{r in S_u} w_r`` and weighted-average pullback
+        ``G_bar(u) = (1 / W_u) sum_{r in S_u} w_r G_{a,r}``, giving algebraically identical
+        ``X_pre^T X_pre`` and ``X_pre^T t_pre = g_a`` while reducing Jacobian and MinSR rows.
+
+    Returns ``(design_pre [R, P], target_pre [R], sqrt_metric_ext [N_ext], unique_ext_weights [N_ext])``
+    so callers can recover exact unpreconditioned physical tangent change
+    ``sqrt(W_u) (J_a(u) d_a) = (design_pre @ d_a) / sqrt_metric_ext`` without extra autograd.
+    """
+    n_params = layout.n_parameters
+    w_f64 = weights.to(device=x.device, dtype=torch.float64).reshape(-1)
+    m_f64 = metric_col.to(device=x.device, dtype=torch.float64).reshape(-1)
+    g_col = pullback_col.reshape(-1)
+    ext_idx = (outside_mask & (w_f64 > 0.0)).nonzero(as_tuple=False).reshape(-1)
+    is_c_req = bool(force_complex or g_col.is_complex())
+
+    if len(ext_idx) == 0:
+        empty_x = torch.zeros((0, n_params), dtype=torch.float64, device=x.device)
+        empty_t = torch.zeros(0, dtype=torch.float64, device=x.device)
+        empty_m = torch.ones(0, dtype=torch.float64, device=x.device)
+        empty_w = torch.zeros(0, dtype=torch.float64, device=x.device)
+        return empty_x, empty_t, empty_m, empty_w
+
+    x_ext = x[ext_idx]
+    w_ext = w_f64[ext_idx]
+    m_ext = m_f64[ext_idx]
+    g_ext = g_col[ext_idx]
+
+    if float(m_ext.min().item()) <= float(min_metric) or not bool(torch.isfinite(m_ext).all()):
+        raise ValueError(
+            f"preconditioned metric must be finite and > {min_metric:.1e}, "
+            f"got min={float(m_ext.min().item()):.3e}"
+        )
+
+    if deduplicate_centers and len(x_ext) > 1:
+        if space is not None and hasattr(space, "index"):
+            keys = space.index.rank(x_ext)
+            uniq_keys, inv = torch.unique(keys, sorted=True, return_inverse=True)
+            n_u = len(uniq_keys)
+            # First occurrence index for each unique key (deterministic).
+            first_pos = torch.empty(n_u, dtype=torch.int64, device=x.device)
+            first_pos.scatter_(0, inv, torch.arange(len(x_ext), device=x.device, dtype=torch.int64))
+            x_u = x_ext[first_pos]
+            m_u = m_ext[first_pos]
+        else:
+            x_u, inv = torch.unique(x_ext, dim=0, return_inverse=True)
+            n_u = len(x_u)
+            first_pos = torch.empty(n_u, dtype=torch.int64, device=x.device)
+            first_pos.scatter_(0, inv, torch.arange(len(x_ext), device=x.device, dtype=torch.int64))
+            m_u = m_ext[first_pos]
+
+        w_u = torch.zeros(n_u, dtype=torch.float64, device=x.device)
+        w_u.index_add_(0, inv, w_ext)
+        wg_dtype = torch.complex128 if is_c_req else torch.float64
+        wg_u = torch.zeros(n_u, dtype=wg_dtype, device=x.device)
+        wg_u.index_add_(0, inv, w_ext.to(wg_dtype) * g_ext.to(wg_dtype))
+        g_u = wg_u / w_u.to(wg_dtype)
+    else:
+        x_u = x_ext
+        w_u = w_ext
+        m_u = m_ext
+        g_u = g_ext.to(torch.complex128 if is_c_req else torch.float64)
+
+    def _eval_chunk(rows: torch.Tensor) -> torch.Tensor:
+        return eval_scaled_amplitudes(model, rows, log_scales)
+
+    def _func_eval(mod: torch.nn.Module, rows: torch.Tensor) -> torch.Tensor:
+        return eval_scaled_amplitudes(mod, rows, log_scales)
+
+    j_u = parameter_jacobian_rows(
+        _eval_chunk,
+        x_u,
+        layout,
+        chunk_size=max(1, int(chunk_size)),
+        functional_eval=_func_eval,
+    ).detach()
+    is_c = bool(j_u.is_complex() or is_c_req)
+    jac_dtype = torch.complex128 if is_c else torch.float64
+    j_u = j_u.reshape(len(x_u), n_params).to(jac_dtype)
+    sqrt_w_u = w_u.sqrt()
+    sqrt_m_u = m_u.sqrt()
+    design_c = j_u * (sqrt_w_u * sqrt_m_u).to(jac_dtype)[:, None]
+    target_c = g_u.to(jac_dtype) * (sqrt_w_u / sqrt_m_u).to(jac_dtype)
+    design_pre = realify_jacobian(design_c, force_complex=is_c)
+    target_pre = realify_residual(target_c)
+    return design_pre, target_pre, sqrt_m_u, w_u
+
+
+def unpreconditioned_tangent_change(
+    design_pre: torch.Tensor,
+    direction: torch.Tensor,
+    sqrt_metric_ext: torch.Tensor,
+    *,
+    is_complex: bool,
+) -> torch.Tensor:
+    """Recover exact weighted unpreconditioned tangent change sqrt(W_u) (J_a(u) d_a) from X_pre @ d."""
+    if design_pre.shape[0] == 0:
+        dtype = torch.complex128 if is_complex else torch.float64
+        return torch.zeros(0, dtype=dtype, device=design_pre.device)
+    xd = design_pre @ direction.to(torch.float64)
+    if is_complex:
+        half = xd.numel() // 2
+        re = xd[:half] / sqrt_metric_ext
+        im = xd[half:] / sqrt_metric_ext
+        return torch.complex(re, im)
+    return xd / sqrt_metric_ext
+
+
 __all__ = [
     "build_nwo_design_matrix",
+    "build_nwo_preconditioned_design_and_target",
     "build_nwo_tangent_operator",
     "eval_scaled_amplitudes",
+    "nwo_block_jacobi_metric_and_pullback",
     "nwo_center_force_vjp",
     "nwo_design_memory_bytes",
     "projected_amplitude",
     "realify_jacobian",
     "realify_residual",
+    "unpreconditioned_tangent_change",
 ]
