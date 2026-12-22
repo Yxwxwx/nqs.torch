@@ -50,3 +50,15 @@ result = estimate_nwo(H, reference=ref, states=family, log_scales=ell, n_roots=2
 - 支持 `ExactSum`、`StratifiedMeasure` 及显式标记的固定面板（要求 `weights=None`、`counts=None`）。
 - 逐头独立求解要求各头参数严格不共享，检测到共享存储时显式拒绝。
 - 独立 A/B 面板读数（`readout_nwo_ab_panels`）分离选系数（A）与物理评估（B），提供分流留一法误差棒及同样本原始非厄米 $K$ 诊断。
+
+## Phase 1 双层随机扩展
+
+面向无法枚举全扇区与精确全邻居收缩的更大活性空间，Phase 1 在完整保留 Phase 0 精确路径与旧 A/B 接口的基础上新增以下非枚举组件：
+
+- **冻结图样平均解析锚点（`NWOAnalyticAnchor`、`pattern_mean_diagonal`）**：利用闭式空间占据图样对角平均 $\bar D_\omega$，仅在初始 $v=0$ 源的非零外空间支撑上构造 $Z_i^0(x) = -R_{0i}(x)/(\bar D_{\omega(x)}-\sigma_{0i})$。分母不安全时直接报错（禁止取绝对值掩盖）。总外空间响应为 $Z = Z^0 + F$，参数导数仅作用于 $F$。
+- **Q 投影包装器（`QProjectedFamily`）**：在 `amplitude(...)` 中将 core 行置为精确零、在 `forward(...)` 中置为实部 $-\infty$ 与零相位，使 `apply_operator` 与 `apply_operator_pair` 严格作用于 $Q$ 且不复制参数。
+- **非枚举激发阶数中心 MC（`ExcitationRankMeasure`）**：按激发阶数 $d \ge 2$ 进行有放回 Hansen–Hurwitz 分层抽样，在 $d \in \{2, 3\}$ 使用混合提议 $q_d(x) = \alpha / N_d + (1-\alpha) a(x)/\sum a$，对每条样本计算精确总混合概率，不构造任何 $O(D)$ 数组。
+- **稀疏锚点行作用（`anchor_action_on_rows`）与半随机弱边**：按需在抽中 bra 行上二分查找 `anchor_keys` 精确收缩 $\sum_y H_{xy} Z^0(y)$，网络部分复用 `apply_operator(..., method="semistochastic", threshold=..., n_draws=...)`。
+- **A1/A2 实 Schur 选态与无偏 A/B/C 审计（`select_nwo_a1_a2`、`audit_nwo_abc`）**：求解单侧白化问题 $F = U^\dagger K_{A1} U$，对每个完整簇独立重排到实 Schur 左上角（拒绝跨边界共轭对与掉秩），在独立 A2 面板定簇内实规范，B 端定比值能量，C 端利用 `apply_operator_pair` 抽取两套条件独立弱边计算保留符号的无偏交叉残差二次矩与 Bonferroni 单侧上界。
+
+完整单文件 H₂O 示例（支持 `W9`、`W12`、`W23`）见 [nwo_h2o_phase1.py](../../examples/nwo_h2o_phase1.py)。

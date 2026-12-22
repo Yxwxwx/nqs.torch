@@ -50,3 +50,15 @@ result = estimate_nwo(H, reference=ref, states=family, log_scales=ell, n_roots=2
 - Supports `ExactSum`, `StratifiedMeasure`, and explicitly tagged fixed panels (`weights=None`, `counts=None`).
 - Per-head independent training requires disjoint trainable parameters (shared-backbone heads are rejected on the per-head path).
 - Independent A/B panel readout (`readout_nwo_ab_panels`) separates coefficient selection (A) from physical evaluation (B) with leave-one-panel-out jackknife intervals and raw non-Hermitian `K` diagnostics.
+
+## Phase 1 Double-Stochastic Extension
+
+For larger active spaces where sector enumeration and exact neighbor contraction are prohibitive, Phase 1 adds non-enumerative building blocks while preserving all Phase 0 exact and A/B paths:
+
+- **Frozen pattern-mean analytic anchor (`NWOAnalyticAnchor`, `pattern_mean_diagonal`)**: builds $Z_i^0(x) = -R_{0i}(x) / (\bar D_{\omega(x)} - \sigma_{0i})$ on the nonzero $Q$ support of the initial $v=0$ source using the closed-form spin-restricted spatial pattern-mean diagonal $\bar D_\omega$. Unsafe denominators ($\le \text{tol}$) raise explicitly rather than taking `abs()`. The total exterior response is $Z = Z^0 + F$, while parameter derivatives differentiate only $F$.
+- **Q-projected wrapper (`QProjectedFamily`)**: masks core rows to exact zero in `amplitude(...)` and $-\infty$ real part (zero phase) in `forward(...)` so `apply_operator` and `apply_operator_pair` operate strictly inside $Q$ without copying parameters.
+- **Non-enumerative excitation-rank MC (`ExcitationRankMeasure`)**: Hansen–Hurwitz with-replacement stratification by excitation rank $d \ge 2$ with an optional mixture anchor proposal $q_d(x) = \alpha / N_d + (1-\alpha) a(x)/\sum a$ on $d \in \{2, 3\}$, computing the exact total mixture probability on every drawn row without constructing $O(D)$ tables.
+- **Sparse anchor action (`anchor_action_on_rows`) & semistochastic edges**: contracts $\sum_y H_{xy} Z^0(y)$ on selected bra rows via binary search over `anchor_keys`, while contracting $H F$ through `apply_operator(..., method="semistochastic", threshold=..., n_draws=...)`.
+- **A1/A2 real-Schur selection & unbiased A/B/C audit (`select_nwo_a1_a2`, `audit_nwo_abc`)**: solves the one-sided whitened eigenproblem $F = U^\dagger K_{A1} U$, extracts each contiguous cluster as a leading real-Schur invariant subspace (rejecting cross-boundary conjugate pairs or rank loss), fixes within-cluster gauge on independent A2 panels, evaluates ratio energies on B, and estimates signed unbiased squared residuals on C via two conditionally independent weak-edge replicas (`apply_operator_pair`).
+
+See [nwo_h2o_phase1.py](../examples/nwo_h2o_phase1.py) for a complete standalone H₂O demonstration (`W9`, `W12`, `W23`).
