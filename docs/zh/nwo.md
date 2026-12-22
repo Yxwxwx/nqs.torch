@@ -74,3 +74,14 @@ Phase 2 在保持 Phase 0 与 Phase 1 全部接口向后兼容的前提下，新
 - **流式参考空间建表**：`NWOReference.from_patterns` 在分块扫描 `OneHop` 时增量归并，控制大核心（如 Fe₂S₂ 252 个 core 行、42 个 CSF）的主机内存峰值。
 
 完整 Phase 2 单文件示例见 [nwo_phase2.py](../../examples/nwo_phase2.py)。
+
+## Phase 3 外列分离读出与 SDS 收缩
+
+Phase 3 将物理读出与训练参数化解耦，并引入受 SDS 启发的一次内部回代收缩（`src/nqs_torch/estimator/_nwo_sds.py`）：
+
+- **外列分离与受保护保秩变换（`eval_split_panel_vy`、`collect_split_panel_moments`、`build_protected_external_transform`）**：每张面板仅求值一次原始 $V = [T, Z^0, F]$ 与 $H V = [HT, HZ^0, HF]$，不再过早合并 $Z^0 + F$。外空间正交化严格先保留 $Z^0$，再通过 Schur 补筛选 $F$ 的独立方向，防止噪声网络列破坏解析锚点。
+- **SDS 一次内部回代（`build_sds_basis_map`、`decompose_p_residual`）**：在独立构基面板 $M$ 上由 $[\Phi, Z^0, F]$ 初步解经一次能量依赖内部回代构造次级静态块 $\Theta = T U_s Q_\theta$（对次级能隙不足显式返回 `sds_unresolved`），将缩减系数映回原始 $(p + 2m)$ 坐标，并将精确 $P$ 空间残差分解为主空间（$\Phi$）、次级块（$\Theta$）与被省略块（$P_s \setminus \Theta$）。
+- **锚点 Galerkin 训练目标（`solve_anchor_galerkin`、`anchor_exact_gram_and_b_overlap`）**：以 $Y_{\mathrm{tr}} = Z^0 a + F$（单位锚点或逐根 Galerkin 解）训练，物理系数 $(A_z, W)$ 不进入自动求导；源刷新配以分裂半组投影曲率检查（`check_projected_curvature`）和基于 $U$ 的匈牙利根追踪（`track_roots_by_u`）。
+- **统一分块 A/B/C 盲审（`audit_nwo_split_abc`、`subspace_overlap_cos2`）**：严格隔离 $M / M'$、$A_1 / A_1'$、$A_2$（规范与留出度量 $S_v$）、$B$（比值能量与留一法误差棒）及双副本 $C$（保留符号的交叉残差、单组占比与删组稳定性诊断），并在同一批原始面板上同步对照 `anchor`、`rigid`、`full`、`preliminary` 与 `sds` 五种读出。
+
+完整 Phase 3 单文件示例见 [nwo_phase3.py](../../examples/nwo_phase3.py)。

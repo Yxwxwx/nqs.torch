@@ -74,3 +74,14 @@ Phase 2 extends the double-stochastic pipeline while keeping all Phase 0 and Pha
 - **Streaming reference construction**: `NWOReference.from_patterns` incrementally merges `OneHop` tiles to bound peak host memory on larger multi-reference cores (e.g., open-shell Fe₂S₂ with 252 core rows and 42 CSFs).
 
 See [nwo_phase2.py](../examples/nwo_phase2.py) for a standalone Phase 2 demonstration.
+
+## Phase 3 Split-Column Readout and SDS Contraction
+
+Phase 3 decouples physical readout from the training parametrization while adding an SDS-inspired one-shot internal contraction (`src/nqs_torch/estimator/_nwo_sds.py`):
+
+- **Separated exterior columns (`eval_split_panel_vy`, `collect_split_panel_moments`, `build_protected_external_transform`)**: evaluates raw $V = [T, Z^0, F]$ and $H V = [HT, HZ^0, HF]$ once per panel without prematurely forming $Z^0 + F$. External orthonormalization strictly protects $Z^0$ before Schur-selecting independent directions of $F$ so noisy neural updates cannot degrade the analytic anchor.
+- **SDS-inspired one-shot back-substitution (`build_sds_basis_map`, `decompose_p_residual`)**: constructs the secondary static relaxation block $\Theta = T U_s Q_\theta$ from an independent $M$-panel preliminary Ritz solution on $[\Phi, Z^0, F]$ with explicit secondary-gap safety checks (`sds_unresolved` on intruder states), maps reduced coefficients back to raw $(p + 2m)$ coordinates, and decomposes exact $P$-space residuals into primary ($\Phi$), secondary ($\Theta$), and omitted ($P_s \setminus \Theta$) components.
+- **Anchor Galerkin training target (`solve_anchor_galerkin`, `anchor_exact_gram_and_b_overlap`)**: trains $Y_{\mathrm{tr}} = Z^0 a + F$ (with $a = I_m$ or per-root anchor Galerkin $a_i$) without differentiating physical readout coefficients $(A_z, W)$, guarded by split-half projected curvature checks (`check_projected_curvature`) and $U$-based Hungarian root tracking (`track_roots_by_u`).
+- **Unified split-column audit (`audit_nwo_split_abc`, `subspace_overlap_cos2`)**: separates independent $M / M'$, $A_1 / A_1'$, $A_2$ (gauge + holdout metric $S_v$), $B$ (ratio energies + jackknife SE), and dual-replica $C$ (signed cross-moment residuals + group-dominance / leave-one-group-out stability) while comparing `anchor`, `rigid`, `full`, `preliminary`, and `sds` modes on the same frozen panels.
+
+See [nwo_phase3.py](../examples/nwo_phase3.py) for a standalone Phase 3 demonstration.

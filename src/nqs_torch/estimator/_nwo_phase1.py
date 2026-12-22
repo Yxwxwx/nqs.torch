@@ -31,6 +31,12 @@ from ._nwo import (
     _lookup_sorted_keys,
     _tensor_digest,
 )
+from ._nwo_sds import (
+    NWOSplitBasisMap,
+    build_sds_basis_map,
+    decompose_p_residual,
+    subspace_overlap_cos2,
+)
 
 
 def estimate_nwo_reference_memory_bytes(
@@ -1095,6 +1101,7 @@ def audit_unmasked_states_abc(
     panels_a: Sequence[MeasureBatch],
     panels_b: Sequence[MeasureBatch],
     panels_c: Sequence[MeasureBatch],
+    panels_a_repeat: Sequence[MeasureBatch] | None = None,
     action_method: str = "semistochastic",
     threshold: float = 0.02,
     n_draws: int = 256,
@@ -1103,6 +1110,7 @@ def audit_unmasked_states_abc(
     residual_gate_Eh: float = 0.010,
     alpha_family: float = 0.05,
     looks: int = 1,
+    max_group_abs_share_warning: float = 0.25,
     chunk_size: int = 1024,
     execution: str = "auto",
 ) -> dict[str, Any]:
@@ -1167,8 +1175,47 @@ def audit_unmasked_states_abc(
         return {"status": "unresolved", "reason": "nes_state_rank_loss"}
     u_w = d_inv[:, None] * evecs_s / np.sqrt(evals_s)
     h_w = u_w.conj().T @ k_sym @ u_w
-    _, rot = scipy_linalg.eigh(0.5 * (h_w + h_w.conj().T))
+    e_a, rot = scipy_linalg.eigh(0.5 * (h_w + h_w.conj().T))
     coeff_np = u_w @ rot  # [K, K]
+
+    repeat_diag: dict[str, Any] | None = None
+    if panels_a_repeat:
+        sr_acc = kr_acc = None
+        for bat in panels_a_repeat:
+            psi, w, h1, _ = _eval_unmasked(bat, "A_repeat", dual_replica=False)
+            wp = w.to(psi.dtype)[:, None] * psi
+            sb = psi.mH @ wp
+            kb = wp.mH @ h1
+            sr_acc = sb if sr_acc is None else (sr_acc + sb)
+            kr_acc = kb if kr_acc is None else (kr_acc + kb)
+        assert sr_acc is not None and kr_acc is not None
+        sr_np = (sr_acc / float(len(panels_a_repeat))).detach().cpu().numpy()
+        kr_np = (kr_acc / float(len(panels_a_repeat))).detach().cpu().numpy()
+        sr_sym = 0.5 * (sr_np + sr_np.conj().T)
+        kr_sym = 0.5 * (kr_np + kr_np.conj().T)
+        dr = np.real(np.diag(sr_sym))
+        if np.all(dr > 0.0) and np.isfinite(sr_sym).all() and np.isfinite(kr_sym).all():
+            dr_inv = 1.0 / np.sqrt(dr)
+            ev_r, vec_r = scipy_linalg.eigh(sr_sym * dr_inv[:, None] * dr_inv[None, :])
+            if ev_r[0] > rank_tol * max(float(ev_r[-1]), 1e-30):
+                ur_w = dr_inv[:, None] * vec_r / np.sqrt(ev_r)
+                er_a, rot_r = scipy_linalg.eigh(
+                    0.5 * (ur_w.conj().T @ kr_sym @ ur_w + (ur_w.conj().T @ kr_sym @ ur_w).conj().T)
+                )
+                coeff_r = ur_w @ rot_r
+                ov = np.abs(coeff_np.conj().T @ s_sym @ coeff_r)
+                repeat_diag = {
+                    "status": "ok",
+                    "A_energies_Eh": [float(v) for v in e_a.tolist()],
+                    "A_repeat_energies_Eh": [float(v) for v in er_a.tolist()],
+                    "max_energy_diff_mEh": float(1e3 * np.max(np.abs(e_a - er_a))),
+                    "min_diag_abs_overlap": float(np.min(np.diag(ov))),
+                    "repeat_gram_cond": float(ev_r[-1] / ev_r[0]),
+                }
+            else:
+                repeat_diag = {"status": "unresolved", "reason": "repeat_gram_rank_loss"}
+        else:
+            repeat_diag = {"status": "unresolved", "reason": "repeat_nonpositive_or_nonfinite"}
 
     # B: independent energies.
     b_nums, b_dens = [], []
@@ -1186,6 +1233,15 @@ def audit_unmasked_states_abc(
         return {"status": "unresolved", "reason": "nonpositive_B_denominator"}
     e_b = b_nums_arr.sum(axis=0) / b_den_sum
     gaps_b = e_b - e_b[0]
+    nb = len(panels_b)
+    e_se = g_se = None
+    if nb >= 2:
+        tot_n = b_nums_arr.sum(axis=0)
+        tot_d = b_dens_arr.sum(axis=0)
+        loo_e = (tot_n[None, :] - b_nums_arr) / (tot_d[None, :] - b_dens_arr)
+        loo_g = loo_e - loo_e[:, 0:1]
+        e_se = np.sqrt(((nb - 1) / nb) * np.sum((loo_e - loo_e.mean(axis=0)) ** 2, axis=0))
+        g_se = np.sqrt(((nb - 1) / nb) * np.sum((loo_g - loo_g.mean(axis=0)) ** 2, axis=0))
 
     # C: independent unmasked dual-replica physical residuals.
     c_nums, c_dens, c_single = [], [], []
@@ -1216,13 +1272,30 @@ def audit_unmasked_states_abc(
         if len(panels_c) >= 2
         else {"status": "unresolved", "passed": False, "uc_mEh": None}
     )
+    dom = (
+        _group_dominance_diagnostics(
+            c_nums_arr,
+            c_dens_arr,
+            tau_Eh=float(residual_gate_Eh),
+            alpha=float(alpha_family),
+            looks=int(looks),
+            share_warning=float(max_group_abs_share_warning),
+        )
+        if len(panels_c) >= 2
+        else None
+    )
     return {
         "status": "ok",
         "reason": "ok",
         "coefficients": coeff_np,
         "gram_cond": float(evals_s[-1] / evals_s[0]),
+        "A_repeat_diagnostics": repeat_diag,
         "B_energies_Eh": [float(v) for v in e_b.tolist()],
         "B_gaps_mEh": [float(1e3 * v) for v in gaps_b.tolist()],
+        "B_energy_se_Eh": None if e_se is None else [float(v) for v in e_se.tolist()],
+        "B_gap_se_mEh": None if g_se is None else [float(1e3 * v) for v in g_se.tolist()],
+        "B_group_numerators": b_nums_arr.tolist(),
+        "B_group_denominators": b_dens_arr.tolist(),
         "C_signed_r2_Eh2": [float(v) for v in signed_r2.tolist()],
         "C_residual_mEh": [
             float(1e3 * np.sqrt(v)) if v >= 0.0 else None for v in signed_r2.tolist()
@@ -1234,7 +1307,11 @@ def audit_unmasked_states_abc(
         "C_group_denominators": c_dens_arr.tolist(),
         "C_screen": c_screen_res,
         "U_C_mEh": c_screen_res.get("uc_mEh"),
-        "C_gate_pass_bonferroni": c_screen_res.get("passed", False),
+        "C_gate_pass_bonferroni": bool(
+            c_screen_res.get("passed", False)
+            and (dom is None or not dom["leave_one_group_out_flipped"])
+        ),
+        "C_group_dominance": dom,
     }
 
 
@@ -1329,14 +1406,779 @@ def match_refreshed_uv(
     return u_t, v_t, perm_l, min_sv, min_ov, v_cond, True, "ok"
 
 
+def anchor_exact_gram_and_b_overlap(
+    reference: NWOReference,
+    anchor: NWOAnalyticAnchor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute exact S_zz = Z0^H Z0 [m, m] and Z0^H B [m, p] directly from sparse tables."""
+    dev = reference.device
+    anc = anchor.to(dev)
+    s_zz = anc.values.mH @ anc.values
+    found, pos = _lookup_sorted_keys(reference.ht_keys, anc.keys)
+    if not bool(found.all().item()):
+        raise ValueError("NWOAnalyticAnchor keys must be a subset of reference.ht_keys")
+    b_on_anc = reference.B[pos].to(anc.values.dtype)
+    z0_dag_b = anc.values.mH @ b_on_anc
+    return s_zz, z0_dag_b
+
+
+def eval_split_panel_vy(
+    H,
+    reference: NWOReference,
+    q_family: QProjectedFamily | None,
+    log_scales: torch.Tensor | None,
+    batch: MeasureBatch,
+    *,
+    anchor: NWOAnalyticAnchor,
+    anchor_cache: AnchorActionCache | None = None,
+    action_method: str = "semistochastic",
+    threshold: float = 0.02,
+    n_draws: int = 256,
+    generator: torch.Generator | None = None,
+    generator2: torch.Generator | None = None,
+    dual_replica: bool = False,
+    include_f: bool = True,
+    energy_shift: float = 0.0,
+    chunk_size: int = 1024,
+    execution: str = "auto",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, dict[str, int]]:
+    """Evaluate raw split-column V=[T, Z^0, F] and Y1=[HT, HZ^0, HF^(1)] (and optional Y2).
+
+    Unlike ``_eval_panel_vy``, never sums ``Z^0 + F`` prematurely. When ``include_f=False``,
+    evaluates ``[T, Z^0, 0]`` with zero neural network forward passes.
+    """
+    if (
+        include_f
+        and action_method == "semistochastic"
+        and (float(threshold) <= 0.0 or index(n_draws) <= 0)
+    ):
+        raise ValueError("semistochastic action requires threshold > 0 and n_draws > 0")
+    x = batch.configurations
+    device = x.device
+    w = (-batch.log_measure.to(torch.float64)).exp()
+    ref = reference.to(device)
+    m = anchor.n_roots
+    shift = float(energy_shift)
+
+    with torch.no_grad():
+        t_x = ref.lookup_T(x)
+        ht_x = ref.lookup_HT(x)
+        z0_x = anchor.lookup(ref.space, x)
+
+        if anchor_cache is not None:
+            hz0_x, anc_stats = anchor_cache.evaluate(
+                H,
+                anchor.keys,
+                anchor.values,
+                x,
+                hamiltonian_digest=ref.hamiltonian_digest,
+                anchor_digest=anchor.digest,
+                chunk_size=min(256, chunk_size),
+                execution=execution,
+            )
+        else:
+            hz0_x, anc_stats = anchor_action_on_rows(
+                H,
+                anchor.keys,
+                anchor.values,
+                x,
+                chunk_size=min(256, chunk_size),
+                execution=execution,
+            )
+
+        if include_f:
+            if q_family is None or log_scales is None:
+                raise ValueError("q_family and log_scales are required when include_f=True")
+            ell = log_scales.to(device=device, dtype=torch.float64)
+            f_x = _evaluate_model_amplitudes(q_family, x, ell, chunk_size=chunk_size)
+            dtype = torch.promote_types(t_x.dtype, f_x.dtype)
+            opts = dict(
+                log_scale=ell.reshape(1, -1),
+                chunk_size=chunk_size,
+                execution=execution,
+                method=action_method,
+                threshold=float(threshold),
+                n_draws=index(n_draws),
+                generator=generator,
+            )
+            if dual_replica:
+                hf1, hf2 = apply_operator_pair(H, q_family, x, generator2=generator2, **opts)
+            else:
+                hf1 = apply_operator(H, q_family, x, **opts)
+                hf2 = None
+        else:
+            dtype = torch.promote_types(t_x.dtype, z0_x.dtype)
+            f_x = torch.zeros((len(x), m), dtype=dtype, device=device)
+            hf1 = torch.zeros((len(x), m), dtype=dtype, device=device)
+            hf2 = torch.zeros((len(x), m), dtype=dtype, device=device) if dual_replica else None
+
+        v_mat = torch.cat((t_x.to(dtype), z0_x.to(dtype), f_x.to(dtype)), dim=1)
+        y1 = torch.cat((ht_x.to(dtype), hz0_x.to(dtype), hf1.to(dtype)), dim=1)
+        y2 = (
+            torch.cat((ht_x.to(dtype), hz0_x.to(dtype), hf2.to(dtype)), dim=1)
+            if hf2 is not None
+            else None
+        )
+        if shift != 0.0:
+            y1 = y1 - shift * v_mat
+            if y2 is not None:
+                y2 = y2 - shift * v_mat
+
+    stats = {
+        "n_centers": int(len(x)),
+        "n_candidate_edges_anchor": int(anc_stats["n_candidate_edges"]),
+        "n_anchor_hits": int(anc_stats["n_anchor_hits"]),
+        "n_weak_draws_requested": int(len(x) * n_draws * (2 if dual_replica else 1))
+        if (include_f and action_method == "semistochastic")
+        else 0,
+    }
+    return v_mat, w, y1, y2, stats
+
+
+def collect_split_panel_moments(
+    H,
+    *,
+    reference: NWOReference,
+    anchor: NWOAnalyticAnchor,
+    q_family: QProjectedFamily | None,
+    log_scales: torch.Tensor | None,
+    panels: Sequence[MeasureBatch],
+    anchor_cache: AnchorActionCache | None = None,
+    batched_panels: bool = True,
+    panel_batch_size: int = 8,
+    action_method: str = "semistochastic",
+    threshold: float = 0.02,
+    n_draws: int = 256,
+    generator: torch.Generator | None = None,
+    include_f: bool = True,
+    energy_shift: float = 0.0,
+    chunk_size: int = 1024,
+    execution: str = "auto",
+) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """Collect per-group raw unsymmetrized (S_g, K_g) of shape [G, p+2m, p+2m]."""
+    pbs = max(1, index(panel_batch_size)) if batched_panels else 1
+    s_groups: list[np.ndarray] = []
+    k_groups: list[np.ndarray] = []
+    st_tot = {
+        "n_centers": 0,
+        "n_candidate_edges_anchor": 0,
+        "n_anchor_hits": 0,
+        "n_weak_draws_requested": 0,
+    }
+    for start in range(0, len(panels), pbs):
+        sub = panels[start : start + pbs]
+        if len(sub) == 1:
+            v_m, w, y1, _, st = eval_split_panel_vy(
+                H,
+                reference,
+                q_family,
+                log_scales,
+                sub[0],
+                anchor=anchor,
+                anchor_cache=anchor_cache,
+                action_method=action_method,
+                threshold=threshold,
+                n_draws=n_draws,
+                generator=generator,
+                dual_replica=False,
+                include_f=include_f,
+                energy_shift=energy_shift,
+                chunk_size=chunk_size,
+                execution=execution,
+            )
+            views = [(v_m, w, y1)]
+        else:
+            merged, slices = _concat_panels(sub)
+            v_all, w_all, y1_all, _, st = eval_split_panel_vy(
+                H,
+                reference,
+                q_family,
+                log_scales,
+                merged,
+                anchor=anchor,
+                anchor_cache=anchor_cache,
+                action_method=action_method,
+                threshold=threshold,
+                n_draws=n_draws,
+                generator=generator,
+                dual_replica=False,
+                include_f=include_f,
+                energy_shift=energy_shift,
+                chunk_size=chunk_size,
+                execution=execution,
+            )
+            views = [(v_all[s:e], w_all[s:e], y1_all[s:e]) for s, e in slices]
+        for v_m, w, y1 in views:
+            wv = w.to(v_m.dtype)[:, None] * v_m
+            s_groups.append((v_m.mH @ wv).detach().cpu().numpy())
+            k_groups.append((wv.mH @ y1).detach().cpu().numpy())
+        for k_s in st_tot:
+            st_tot[k_s] += st[k_s]
+    return np.stack(s_groups, axis=0), np.stack(k_groups, axis=0), st_tot
+
+
+def _group_dominance_diagnostics(
+    nums: np.ndarray,
+    dens: np.ndarray,
+    *,
+    tau_Eh: float,
+    alpha: float,
+    looks: int,
+    share_warning: float = 0.25,
+) -> dict[str, Any]:
+    """Check max single-group absolute share and leave-one-group-out gate stability."""
+    g, m = nums.shape
+    z = nums - (tau_Eh**2) * dens
+    abs_tot = np.sum(np.abs(z), axis=0)
+    max_share = np.where(abs_tot > 0.0, np.max(np.abs(z), axis=0) / np.maximum(abs_tot, 1e-30), 0.0)
+    flagged = bool(np.any(max_share > float(share_warning)))
+    logo_flipped = False
+    if flagged and g >= 3:
+        base_pass = compute_c_screen(
+            nums, dens, looks=looks, alpha=alpha, threshold_mEh=tau_Eh * 1000.0
+        ).get("passed", False)
+        for drop in range(g):
+            mask = np.arange(g) != drop
+            sub_pass = compute_c_screen(
+                nums[mask], dens[mask], looks=looks, alpha=alpha, threshold_mEh=tau_Eh * 1000.0
+            ).get("passed", False)
+            if bool(sub_pass) != bool(base_pass):
+                logo_flipped = True
+                break
+    return {
+        "max_group_abs_share": [float(v) for v in max_share.tolist()],
+        "share_warning_triggered": flagged,
+        "leave_one_group_out_flipped": logo_flipped,
+    }
+
+
+def _select_projected_from_raw(
+    s_a1: np.ndarray,
+    k_a1: np.ndarray,
+    s_a2_gauge: np.ndarray,
+    k_a2_gauge: np.ndarray,
+    s_a2_holdout: np.ndarray,
+    basis_map: NWOSplitBasisMap,
+    *,
+    n_roots: int,
+    n_guard: int,
+    rank_tol: float,
+    guard_tol: float,
+    cluster_tol: float,
+    repeat_a1: tuple[np.ndarray, np.ndarray] | None,
+    repeat_min_cos2: float,
+) -> dict[str, Any]:
+    if basis_map.status != "ok" or basis_map.L is None:
+        return {
+            "status": basis_map.status,
+            "reason": basis_map.reason,
+            "mode": basis_map.mode,
+            "coefficients_raw": None,
+            "basis_map": basis_map,
+        }
+    L = basis_map.L
+    s1_p = L.conj().T @ s_a1 @ L
+    k1_p = L.conj().T @ k_a1 @ L
+    s2_p = L.conj().T @ s_a2_gauge @ L
+    k2_p = L.conj().T @ k_a2_gauge @ L
+    rep_p = (
+        None
+        if repeat_a1 is None
+        else (L.conj().T @ repeat_a1[0] @ L, L.conj().T @ repeat_a1[1] @ L)
+    )
+    eff_guard = min(index(n_guard), max(0, basis_map.total_dim - index(n_roots)))
+    sel = select_nwo_a1_a2(
+        s1_p,
+        k1_p,
+        s2_p,
+        k2_p,
+        n_roots=n_roots,
+        n_guard=eff_guard,
+        rank_tol=rank_tol,
+        guard_tol=guard_tol,
+        cluster_tol=cluster_tol,
+        repeat_moments=None,  # we compute repeat cos^2 in independent holdout S_v below
+        repeat_min_cos2=repeat_min_cos2,
+    )
+    if sel.coefficients is None:
+        return {
+            "status": "unresolved",
+            "reason": sel.reason,
+            "mode": basis_map.mode,
+            "coefficients_raw": None,
+            "selection": {k: v for k, v in sel.__dict__.items() if k != "coefficients"},
+            "basis_map": basis_map,
+        }
+    coeff_raw = L @ sel.coefficients  # [p + 2m, m]
+    rep_cos2 = None
+    status = sel.status
+    reason = sel.reason
+    if rep_p is not None:
+        sel_r = select_nwo_a1_a2(
+            rep_p[0],
+            rep_p[1],
+            s2_p,
+            k2_p,
+            n_roots=n_roots,
+            n_guard=eff_guard,
+            rank_tol=rank_tol,
+            guard_tol=guard_tol,
+            cluster_tol=cluster_tol,
+            repeat_moments=None,
+            repeat_min_cos2=repeat_min_cos2,
+        )
+        if sel_r.coefficients is None:
+            status = "unresolved"
+            reason = f"repeat_a1_failed:{sel_r.reason}"
+        else:
+            coeff_raw_r = L @ sel_r.coefficients
+            try:
+                rep_cos2 = subspace_overlap_cos2(coeff_raw, coeff_raw_r, s_a2_holdout)
+            except Exception as exc:
+                status = "unresolved"
+                reason = f"holdout_cos2_failed:{exc}"
+            else:
+                if rep_cos2 < float(repeat_min_cos2):
+                    status = "unresolved"
+                    reason = f"repeat_min_cos2={rep_cos2:.4f}<{repeat_min_cos2:.4f}"
+    sel_dict = {k: v for k, v in sel.__dict__.items() if k != "coefficients"}
+    sel_dict["repeat_min_cos2_holdout"] = rep_cos2
+    return {
+        "status": status,
+        "reason": reason,
+        "mode": basis_map.mode,
+        "coefficients_raw": coeff_raw,
+        "selection": sel_dict,
+        "basis_map": basis_map,
+    }
+
+
+def audit_nwo_split_abc(
+    H,
+    *,
+    reference: NWOReference,
+    anchor: NWOAnalyticAnchor,
+    states: torch.nn.Module | None,
+    log_scales: torch.Tensor | None,
+    n_roots: int,
+    panels_m: Sequence[MeasureBatch],
+    panels_a1: Sequence[MeasureBatch],
+    panels_a2: Sequence[MeasureBatch],
+    panels_b: Sequence[MeasureBatch],
+    panels_c: Sequence[MeasureBatch],
+    panels_m_repeat: Sequence[MeasureBatch] | None = None,
+    panels_a1_repeat: Sequence[MeasureBatch] | None = None,
+    primary_mode: str = "sds",
+    compare_modes: Sequence[str] = ("anchor", "rigid", "full", "preliminary", "sds"),
+    holdout_a2_groups: int = 4,
+    anchor_cache: AnchorActionCache | None = None,
+    batched_panels: bool = True,
+    panel_batch_size: int = 8,
+    action_method: str = "semistochastic",
+    threshold: float = 0.02,
+    n_draws: int = 256,
+    generators: dict[str, torch.Generator] | None = None,
+    n_guard: int = 2,
+    rank_tol: float = 1e-10,
+    guard_tol: float = 1e-7,
+    cluster_tol: float = 1e-3,
+    secondary_min_gap: float = 1e-6,
+    repeat_min_cos2: float = 0.95,
+    residual_gate_Eh: float = 0.010,
+    alpha_family: float = 0.05,
+    looks: int = 1,
+    max_group_abs_share_warning: float = 0.25,
+    include_f: bool = True,
+    chunk_size: int = 1024,
+    execution: str = "auto",
+) -> dict[str, Any]:
+    """Phase 3 independent split-column audit: M / M' / A1 / A1' / A2(gauge+holdout) / B / C.
+
+    Evaluates raw ``V = [T, Z^0, F]`` and ``HV`` ONCE per panel and projects all requested
+    readout modes (``anchor``, ``rigid``, ``full``, ``preliminary``, ``sds``) from the same
+    frozen raw moments, then scores frozen B energies and dual-replica C residuals.
+    """
+    gens = generators or {}
+    q_fam = QProjectedFamily(states, reference) if (include_f and states is not None) else None
+    m = index(n_roots)
+    p = reference.p
+    evals_a, evecs_a = torch.linalg.eigh(reference.A.detach().cpu())
+    a_evals_np = evals_a.to(torch.float64).numpy()
+    a_evecs_np = evecs_a.numpy()
+    a_mat_np = reference.A.detach().cpu().numpy()
+
+    def _collect(panels: Sequence[MeasureBatch], tag: str):
+        return collect_split_panel_moments(
+            H,
+            reference=reference,
+            anchor=anchor,
+            q_family=q_fam,
+            log_scales=log_scales,
+            panels=panels,
+            anchor_cache=anchor_cache,
+            batched_panels=batched_panels,
+            panel_batch_size=panel_batch_size,
+            action_method=action_method,
+            threshold=threshold,
+            n_draws=n_draws,
+            generator=gens.get(tag),
+            include_f=include_f,
+            chunk_size=chunk_size,
+            execution=execution,
+        )
+
+    sm_g, km_g, st_m = _collect(panels_m, "M")
+    sa1_g, ka1_g, st_a1 = _collect(panels_a1, "A1")
+    sa2_g, ka2_g, st_a2 = _collect(panels_a2, "A2")
+    sa1r_g = ka1r_g = st_a1r = None
+    if panels_a1_repeat:
+        sa1r_g, ka1r_g, st_a1r = _collect(panels_a1_repeat, "A1_repeat")
+    smr_g = kmr_g = st_mr = None
+    if panels_m_repeat:
+        smr_g, kmr_g, st_mr = _collect(panels_m_repeat, "M_repeat")
+
+    sm_mean, km_mean = sm_g.mean(axis=0), km_g.mean(axis=0)
+    sa1_mean, ka1_mean = sa1_g.mean(axis=0), ka1_g.mean(axis=0)
+    n_a2 = len(panels_a2)
+    n_hold = min(max(1, index(holdout_a2_groups)), n_a2 - 1) if n_a2 >= 2 else 0
+    if n_hold > 0:
+        sa2_gauge = sa2_g[:-n_hold].mean(axis=0)
+        ka2_gauge = ka2_g[:-n_hold].mean(axis=0)
+        sa2_holdout = sa2_g[-n_hold:].mean(axis=0)
+    else:
+        sa2_gauge = sa2_g.mean(axis=0)
+        ka2_gauge = ka2_g.mean(axis=0)
+        sa2_holdout = sa2_gauge
+    rep_a1 = None if sa1r_g is None else (sa1r_g.mean(axis=0), ka1r_g.mean(axis=0))
+
+    modes_ordered = list(dict.fromkeys([primary_mode, *compare_modes]))
+    selections: dict[str, dict[str, Any]] = {}
+    for mode in modes_ordered:
+        bmap = build_sds_basis_map(
+            sm_mean,
+            km_mean,
+            a_evals_np,
+            a_evecs_np,
+            m=m,
+            mode=mode,
+            rank_tol=rank_tol,
+            secondary_min_gap=secondary_min_gap,
+        )
+        sel_res = _select_projected_from_raw(
+            sa1_mean,
+            ka1_mean,
+            sa2_gauge,
+            ka2_gauge,
+            sa2_holdout,
+            bmap,
+            n_roots=m,
+            n_guard=n_guard,
+            rank_tol=rank_tol,
+            guard_tol=guard_tol,
+            cluster_tol=cluster_tol,
+            repeat_a1=rep_a1,
+            repeat_min_cos2=repeat_min_cos2,
+        )
+        # Basis construction stability using independent M_repeat if available.
+        m_repeat_cos2 = None
+        if smr_g is not None and sel_res["coefficients_raw"] is not None:
+            bmap_r = build_sds_basis_map(
+                smr_g.mean(axis=0),
+                kmr_g.mean(axis=0),
+                a_evals_np,
+                a_evecs_np,
+                m=m,
+                mode=mode,
+                rank_tol=rank_tol,
+                secondary_min_gap=secondary_min_gap,
+            )
+            sel_mr = _select_projected_from_raw(
+                sa1_mean,
+                ka1_mean,
+                sa2_gauge,
+                ka2_gauge,
+                sa2_holdout,
+                bmap_r,
+                n_roots=m,
+                n_guard=n_guard,
+                rank_tol=rank_tol,
+                guard_tol=guard_tol,
+                cluster_tol=cluster_tol,
+                repeat_a1=None,
+                repeat_min_cos2=repeat_min_cos2,
+            )
+            if sel_mr["coefficients_raw"] is not None:
+                try:
+                    m_repeat_cos2 = subspace_overlap_cos2(
+                        sel_res["coefficients_raw"], sel_mr["coefficients_raw"], sa2_holdout
+                    )
+                except Exception:
+                    m_repeat_cos2 = None
+        sel_res["m_repeat_cos2_holdout"] = m_repeat_cos2
+        selections[mode] = sel_res
+
+    # B: collect per-group raw (S_b, K_b) ONCE and score ALL valid modes identically!
+    sb_g, kb_g, st_b = _collect(panels_b, "B")
+    mode_energies: dict[str, np.ndarray] = {}
+    mode_b_results: dict[str, dict[str, Any]] = {}
+    for mode, sel_res in selections.items():
+        c_raw = sel_res["coefficients_raw"]
+        if c_raw is None:
+            mode_b_results[mode] = {"status": sel_res["status"], "reason": sel_res["reason"]}
+            continue
+        # Per-group Rayleigh numerators and denominators: Re(c^H K_g c) and Re(c^H S_g c).
+        b_nums = np.einsum("ai,gab,bi->gi", c_raw.conj(), kb_g, c_raw).real
+        b_dens = np.einsum("ai,gab,bi->gi", c_raw.conj(), sb_g, c_raw).real
+        den_sum = b_dens.sum(axis=0)
+        if np.any(den_sum <= 0.0) or not (np.isfinite(b_nums).all() and np.isfinite(b_dens).all()):
+            mode_b_results[mode] = {"status": "unresolved", "reason": "nonpositive_B_denominator"}
+            continue
+        e_b = b_nums.sum(axis=0) / den_sum
+        gaps_b = e_b - e_b[0]
+        nb = len(panels_b)
+        e_se = g_se = None
+        if nb >= 2:
+            tot_n = b_nums.sum(axis=0)
+            tot_d = b_dens.sum(axis=0)
+            loo_e = (tot_n[None, :] - b_nums) / (tot_d[None, :] - b_dens)
+            loo_g = loo_e - loo_e[:, 0:1]
+            e_se = np.sqrt(((nb - 1) / nb) * np.sum((loo_e - loo_e.mean(axis=0)) ** 2, axis=0))
+            g_se = np.sqrt(((nb - 1) / nb) * np.sum((loo_g - loo_g.mean(axis=0)) ** 2, axis=0))
+        mode_energies[mode] = e_b
+        mode_b_results[mode] = {
+            "status": "ok",
+            "B_energies_Eh": [float(v) for v in e_b.tolist()],
+            "B_gaps_mEh": [float(1e3 * v) for v in gaps_b.tolist()],
+            "B_energy_se_Eh": None if e_se is None else [float(v) for v in e_se.tolist()],
+            "B_gap_se_mEh": None if g_se is None else [float(1e3 * v) for v in g_se.tolist()],
+            "B_group_numerators": b_nums.tolist(),
+            "B_group_denominators": b_dens.tolist(),
+        }
+
+    # C: evaluate dual-replica panels ONCE and score ALL valid modes simultaneously!
+    active_modes = [md for md in modes_ordered if md in mode_energies]
+    c_nums_by_mode: dict[str, list[np.ndarray]] = {md: [] for md in active_modes}
+    c_single_by_mode: dict[str, list[np.ndarray]] = {md: [] for md in active_modes}
+    c_dens_by_mode: dict[str, list[np.ndarray]] = {md: [] for md in active_modes}
+    st_c = {
+        "n_centers": 0,
+        "n_candidate_edges_anchor": 0,
+        "n_anchor_hits": 0,
+        "n_weak_draws_requested": 0,
+    }
+    pbs = max(1, index(panel_batch_size)) if batched_panels else 1
+    if active_modes and panels_c:
+        for start in range(0, len(panels_c), pbs):
+            sub = panels_c[start : start + pbs]
+            if len(sub) == 1:
+                v_m, w, y1, y2, st = eval_split_panel_vy(
+                    H,
+                    reference,
+                    q_fam,
+                    log_scales,
+                    sub[0],
+                    anchor=anchor,
+                    anchor_cache=anchor_cache,
+                    action_method=action_method,
+                    threshold=threshold,
+                    n_draws=n_draws,
+                    generator=gens.get("C_edges"),
+                    generator2=gens.get("C_edges_2"),
+                    dual_replica=True,
+                    include_f=include_f,
+                    chunk_size=chunk_size,
+                    execution=execution,
+                )
+                views = [(v_m, w, y1, y2)]
+            else:
+                merged, slices = _concat_panels(sub)
+                v_all, w_all, y1_all, y2_all, st = eval_split_panel_vy(
+                    H,
+                    reference,
+                    q_fam,
+                    log_scales,
+                    merged,
+                    anchor=anchor,
+                    anchor_cache=anchor_cache,
+                    action_method=action_method,
+                    threshold=threshold,
+                    n_draws=n_draws,
+                    generator=gens.get("C_edges"),
+                    generator2=gens.get("C_edges_2"),
+                    dual_replica=True,
+                    include_f=include_f,
+                    chunk_size=chunk_size,
+                    execution=execution,
+                )
+                views = [
+                    (v_all[s:e], w_all[s:e], y1_all[s:e], None if y2_all is None else y2_all[s:e])
+                    for s, e in slices
+                ]
+            for v_m, w, y1, y2 in views:
+                assert y2 is not None
+                for md in active_modes:
+                    c_t = torch.from_numpy(selections[md]["coefficients_raw"]).to(
+                        device=v_m.device, dtype=v_m.dtype
+                    )
+                    eb_t = torch.from_numpy(mode_energies[md]).to(
+                        device=v_m.device, dtype=v_m.dtype
+                    )
+                    u_c = v_m @ c_t
+                    r1 = y1 @ c_t - u_c * eb_t[None, :]
+                    r2 = y2 @ c_t - u_c * eb_t[None, :]
+                    c_nums_by_mode[md].append(
+                        (w[:, None] * (r1.conj() * r2).real).sum(dim=0).detach().cpu().numpy()
+                    )
+                    c_single_by_mode[md].append(
+                        (w[:, None] * (r1.conj() * r1).real).sum(dim=0).detach().cpu().numpy()
+                    )
+                    c_dens_by_mode[md].append(
+                        (w[:, None] * (u_c.conj() * u_c).real).sum(dim=0).detach().cpu().numpy()
+                    )
+            for k_s in st_c:
+                st_c[k_s] += st[k_s]
+
+    mode_reports: dict[str, dict[str, Any]] = {}
+    kb_mean = kb_g.mean(axis=0)
+    for md in modes_ordered:
+        sel_res = selections[md]
+        bmap: NWOSplitBasisMap = sel_res["basis_map"]
+        b_res = mode_b_results[md]
+        rep: dict[str, Any] = {
+            "status": sel_res["status"],
+            "reason": sel_res["reason"],
+            "mode": md,
+            "basis_info": {
+                "status": bmap.status,
+                "reason": bmap.reason,
+                "r_z0": bmap.r_z0,
+                "r_f": bmap.r_f,
+                "r_ext": bmap.r_ext,
+                "r_sec": bmap.r_sec,
+                "total_dim": bmap.total_dim,
+                "prelim_energies_Eh": bmap.prelim_energies_Eh,
+                "min_secondary_gap_Eh": bmap.min_secondary_gap_Eh,
+                "secondary_singular_values": bmap.secondary_singular_values,
+                "external_whitening_cond": bmap.external_whitening_cond,
+            },
+            "selection": sel_res.get("selection"),
+            "m_repeat_cos2_holdout": sel_res.get("m_repeat_cos2_holdout"),
+            "coefficients_raw": sel_res["coefficients_raw"],
+        }
+        if md in mode_energies:
+            rep.update({k: v for k, v in b_res.items() if k != "status"})
+            # Exact P-space residual decomposition from B-mean T^H H D.
+            c_raw = sel_res["coefficients_raw"]
+            u_c_mat = c_raw[:p, :]
+            d_c_mat = c_raw[p:, :]
+            b_dag_y = kb_mean[:p, p:] @ d_c_mat
+            state_norms = np.sqrt(
+                np.maximum(np.asarray(b_res["B_group_denominators"]).mean(axis=0), 1e-30)
+            )
+            q_theta = None
+            if md == "sds" and bmap.L is not None and bmap.r_sec > 0:
+                u_s = a_evecs_np[:, m:]
+                q_theta = u_s.conj().T @ bmap.L[:p, m + bmap.r_ext :]
+            rep["P_residual_decomposition"] = decompose_p_residual(
+                a_mat_np,
+                b_dag_y,
+                u_c_mat,
+                mode_energies[md],
+                A_evecs=a_evecs_np,
+                m=m,
+                Q_theta=q_theta,
+                state_norms=state_norms,
+            )
+            if c_nums_by_mode[md]:
+                cn = np.stack(c_nums_by_mode[md], axis=0)
+                cs = np.stack(c_single_by_mode[md], axis=0)
+                cd = np.stack(c_dens_by_mode[md], axis=0)
+                cd_sum = cd.sum(axis=0)
+                signed_r2 = cn.sum(axis=0) / cd_sum
+                single_r2 = cs.sum(axis=0) / cd_sum
+                c_scr = (
+                    compute_c_screen(
+                        cn,
+                        cd,
+                        looks=int(looks),
+                        alpha=float(alpha_family),
+                        threshold_mEh=float(residual_gate_Eh) * 1000.0,
+                    )
+                    if len(cn) >= 2
+                    else {"status": "unresolved", "passed": False, "uc_mEh": None}
+                )
+                dom = _group_dominance_diagnostics(
+                    cn,
+                    cd,
+                    tau_Eh=float(residual_gate_Eh),
+                    alpha=float(alpha_family),
+                    looks=int(looks),
+                    share_warning=float(max_group_abs_share_warning),
+                )
+                rep.update(
+                    {
+                        "C_signed_r2_Eh2": [float(v) for v in signed_r2.tolist()],
+                        "C_residual_mEh": [
+                            float(1e3 * np.sqrt(v)) if v >= 0.0 else None
+                            for v in signed_r2.tolist()
+                        ],
+                        "C_single_replica_r2_Eh2": [float(v) for v in single_r2.tolist()],
+                        "C_group_numerators": cn.tolist(),
+                        "C_group_denominators": cd.tolist(),
+                        "C_screen": c_scr,
+                        "U_C_mEh": c_scr.get("uc_mEh"),
+                        "C_gate_pass_bonferroni": bool(
+                            sel_res["status"] == "ok"
+                            and c_scr.get("passed", False)
+                            and not dom["leave_one_group_out_flipped"]
+                        ),
+                        "C_group_dominance": dom,
+                    }
+                )
+        mode_reports[md] = rep
+
+    prim = mode_reports[primary_mode]
+    return {
+        "schema": "nwo.phase3.split_audit.v1",
+        "primary_mode": primary_mode,
+        "status": prim["status"],
+        "reason": prim["reason"],
+        "primary": prim,
+        "modes": mode_reports,
+        "raw_group_moments": {
+            "S_M": sm_g,
+            "K_M": km_g,
+            "S_A1": sa1_g,
+            "K_A1": ka1_g,
+            "S_A2": sa2_g,
+            "K_A2": ka2_g,
+            "S_B": sb_g,
+            "K_B": kb_g,
+        },
+        "workload": {
+            "M": st_m,
+            "M_repeat": st_mr,
+            "A1": st_a1,
+            "A1_repeat": st_a1r,
+            "A2": st_a2,
+            "B": st_b,
+            "C": st_c,
+        },
+    }
+
+
 __all__ = [
     "NWOAnalyticAnchor",
     "NWOSelectionResult",
     "QProjectedFamily",
+    "anchor_exact_gram_and_b_overlap",
     "audit_nwo_abc",
+    "audit_nwo_split_abc",
     "audit_unmasked_states_abc",
+    "collect_split_panel_moments",
     "compute_c_screen",
     "estimate_nwo_reference_memory_bytes",
+    "eval_split_panel_vy",
     "match_refreshed_uv",
     "pattern_mean_diagonal",
     "select_nwo_a1_a2",
