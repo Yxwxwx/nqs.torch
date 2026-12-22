@@ -23,6 +23,32 @@ from .seal import digest
 from .systems import pyrazine
 
 
+def _mass_stats(mass):
+    total = mass.sum()
+    require(bool(torch.isfinite(total) & (total > 0)), "unresolved importance mass")
+    return float(total.square() / mass.square().sum()), float(mass.max() / total)
+
+
+def _pilot_size(proposal, physical, energy, dest, seed):
+    """Freeze the evaluation budget on four disjoint pilot panels."""
+    pilot = []
+    for j in range(4):
+        y = proposal.draw(8192, torch.Generator().manual_seed(seed + j + 1))
+        z, inv = torch.unique(y, dim=0, return_inverse=True)
+        q, h = physical(z).T
+        inverse = torch.cat([proposal.log_prob(x) for x in z.split(512)]).neg().exp()
+        norm, _ = _mass_stats((q.square() * inverse)[inv])
+        residual, _ = _mass_stats(((h - energy * q).square() * inverse)[inv])
+        pilot.append(min(norm, residual))
+    size = 8192
+    while size < 131072 and min(pilot) * size / 8192 < 256:
+        size *= 2
+    locked = dict(seed=seed, minimum_ess=pilot, size=size, panels=32, family=512)
+    (dest / "budget.json").write_text(json.dumps(locked, allow_nan=False))
+    require(min(pilot) * size / 8192 >= 256, "insufficient pilot ESS for capped budget")
+    return size
+
+
 def restore(folder):
     seal = json.loads((folder / "seal.json").read_text())
     require(set(seal) == {"states.pt", "config.json", "trial.jsonl"}, "incomplete training seal")
@@ -70,7 +96,7 @@ def restore(folder):
 
 
 @torch.no_grad()
-def run(folder, ref, dest, seed, *, ladder_pilot=False):
+def run(folder, ref, dest, seed, *, ladder_pilot=False, confirm=False):
     tic = time.perf_counter()
     c, record = restore(folder)
     require(record["tau"] == 1.0, "path did not reach the full operator")
@@ -80,7 +106,9 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
     require(c["sign"] == (-1) ** idx, "orientation mismatch")
     if c.get("guard") == "pole4":
         require(c["free_index"] == idx, "wrong free index")
-    b = BathResponse(op, idx, capacity=32768, relaxed=c.get("relaxed", False))
+    b = BathResponse(
+        op, idx, capacity=32768, relaxed=c.get("relaxed", False), enriched=c.get("enriched", False)
+    )
     theta = record["theta"]
     net = Features(1, len(theta), torch.Generator().manual_seed(c["seed"]))
     features = net(torch.arange(op.levels, dtype=torch.double)[:, None])
@@ -148,6 +176,10 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
         proposal = residual_guide(b, (1.0, record["center"], coefficients), x, e, base_law=base)
     else:
         proposal = PilotMixture(base, x, w * (h - e * q).square(), mass=0.35, limit=512)
+    if confirm:
+        # Combine a frozen norm proposal with the residual proposal. Each
+        # table contains unique rows, so their squared amplitudes enter once.
+        proposal = PilotMixture(proposal, x, q.square(), mass=0.20, limit=1024)
     target = torch.tensor([table.get(tuple(y), 0.0) for y in x.tolist()], dtype=torch.double)
     scale = (q * w * target).sum() / (q * q * w).sum()
     require(scale.isfinite() and scale.abs() > 0.1, "unresolved pilot overlap")
@@ -163,10 +195,16 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
         cref=float(a_ref.square()),
     )
     estimates = []
+    first = _pilot_size(proposal, physical, e, dest, seed) if confirm else 8192
+    sizes = (first, 2 * first)
+    if confirm:
+        gen.manual_seed(seed + 5)
+        meta["confirm"] = True
     with (dest / "panels.jsonl").open("x") as fp:
-        for size in (8192, 16384):
-            for group in range(8):
-                y = torch.cat([proposal.draw(size, gen) for _ in range(12)])
+        for size in sizes:
+            batch = max(1, min(4, 65536 // size))
+            for group in range(32 // batch):
+                y = torch.cat([proposal.draw(size, gen) for _ in range(3 * batch)])
                 z, inv = torch.unique(y, dim=0, return_inverse=True)
                 prob = torch.cat([proposal.log_prob(part) for part in z.split(512)])
                 weight = (-0.5 * prob).exp()
@@ -176,8 +214,8 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
                 stats = (
                     torch.cat((physical(z), refq[:, None], condon(z)[:, None]), 1) * weight[:, None]
                 )
-                p = stats[inv].reshape(4, 3, size, 4)
-                active = (y[:, b.site] % 2 == 0).reshape(4, 3, size)
+                p = stats[inv].reshape(batch, 3, size, 4)
+                active = (y[:, b.site] % 2 == 0).reshape(batch, 3, size)
                 for i, row in enumerate(p):
                     q, h, _, _ = row[0].T
                     e = (q @ h) / (q @ q)
@@ -190,6 +228,10 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
                         peak=float(r.max() / r.sum()),
                         norm_ess=float((q @ q) ** 2 / q.pow(4).sum()),
                     )
+                    if confirm:
+                        norms = [_mass_stats(panel[:, 0].square()) for panel in row]
+                        info["norm_ess"] = min(s for s, _ in norms)
+                        info["norm_peak"] = max(v for _, v in norms)
                     q, _, v, vacuum = row[2].T
                     # Write the rescaled sampled wavefunction as reference + diff.
                     # Use the known unit reference norm for the control variate.
@@ -204,7 +246,7 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
                     )
                     item = dict(
                         **meta,
-                        panel=4 * group + i,
+                        panel=batch * group + i,
                         size=size,
                         **info,
                         seconds=time.perf_counter() - tic,
@@ -212,7 +254,7 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
                     estimates.append(item)
                     print(json.dumps(item, allow_nan=False), file=fp, flush=True)
     result = []
-    for count in (8192, 16384):
+    for count in sizes:
         rows = [r for r in estimates if r["size"] == count]
         require(len(rows) == 32, "missing panels")
         summary: dict[str, Any] = dict(
@@ -221,10 +263,17 @@ def run(folder, ref, dest, seed, *, ladder_pilot=False):
             min_norm=min(r["norm_ess"] for r in rows),
             peak=max(r["peak"] for r in rows),
         )
+        factor = 3.0
+        if confirm:
+            from scipy.stats import t
+
+            summary["norm_peak"] = max(r["norm_peak"] for r in rows)
+            factor = float(t.isf(0.05 / (2 * 512), len(rows) - 1))
+            summary["factor"] = factor
         for key in ("E", "r2", "F", "s2", "condon"):
             values = [r[key] for r in rows]
             summary[key] = statistics.mean(values)
-            summary[key + "_margin"] = 3 * statistics.stdev(values) / math.sqrt(len(rows))
+            summary[key + "_margin"] = factor * statistics.stdev(values) / math.sqrt(len(rows))
         summary["delta_CI_meV"] = 1000 * (summary["E"] - meta["eref"])
         summary["rms_meV"] = math.sqrt(summary["r2"])
         summary["upper_meV"] = math.sqrt(summary["r2"] + summary["r2_margin"])
@@ -252,4 +301,7 @@ if __name__ == "__main__":
     p.add_argument("dest", type=Path)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--ladder-pilot", action="store_true")
+    p.add_argument(
+        "--confirm", action="store_true", help="Pilot-locked panel sizes and simultaneous intervals"
+    )
     run(**vars(p.parse_args()))

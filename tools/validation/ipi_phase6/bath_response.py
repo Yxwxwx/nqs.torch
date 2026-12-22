@@ -18,7 +18,15 @@ from nqs_torch.sampler.vibronic import PilotMixture, ProductGuide
 from .surface_response import SurfaceResponse, _local_action
 
 
-def _profiles(frame, w, u, protected, *, relaxed=False):
+def _increments(strings, site, levels):
+    """Distinct passive strings after at most one local raising operation."""
+    step = torch.eye(strings.shape[1], dtype=strings.dtype, device=strings.device)
+    rows = (strings[:, None] + step).flatten(0, 1)
+    rows[:, site] = 0
+    return torch.unique(rows[(rows < levels).all(1)], dim=0)
+
+
+def _profiles(frame, w, u, protected, *, relaxed=False, enriched=False):
     """Passive source products for one and two excursions, in inverse eV."""
     a = frame.active
     levels = len(frame.flip)
@@ -53,6 +61,16 @@ def _profiles(frame, w, u, protected, *, relaxed=False):
         distinct = torch.unique(sources, dim=0)
         for time, lower in ((1.7, 2.4), (4.0, 7.0)):
             profiles.extend(relax(distinct, time, lower).unbind())
+    if enriched:
+        # The selected branch and the lowest companion can both generate
+        # single spectator changes. Include each source and its propagated
+        # return without duplicating protected coordinate vectors.
+        rows = _increments(protected[:2], a, levels)
+        candidates = one_hot(rows, levels).double()
+        known = torch.unique(sources, dim=0)
+        present = (candidates[:, None] == known).flatten(2).all(2).any(1)
+        profiles.extend(candidates[~present].unbind())
+        profiles.extend(relax(candidates, 1.0, 3.0).unbind())
     return torch.stack(profiles)
 
 
@@ -93,7 +111,18 @@ def _grouped_action(rows, products, images, active):
 class BathResponse:
     """CPU validation frame with a bounded cache of passive products, independent of θ."""
 
-    def __init__(self, op, index, *, poles=20, depth=8, order=48, capacity=8192, relaxed=False):
+    def __init__(
+        self,
+        op,
+        index,
+        *,
+        poles=20,
+        depth=8,
+        order=48,
+        capacity=8192,
+        relaxed=False,
+        enriched=False,
+    ):
         if op.omega.device.type != "cpu" or not (
             0 <= index < 128 and poles > 0 and depth > 0 and order >= 8 and capacity >= 0
         ):
@@ -109,7 +138,8 @@ class BathResponse:
         self.indices = torch.arange(0, min(2 * depth, op.levels), 2)
         upper = f.rotation.mT @ local[1] @ f.rotation
         w, u = torch.linalg.eigh(upper)
-        profiles = _profiles(f, w, u, self.protected, relaxed=relaxed)
+        self.enriched = enriched
+        profiles = _profiles(f, w, u, self.protected, relaxed=relaxed, enriched=enriched)
         self.width = len(self.protected) + len(profiles) * len(self.indices)
         # The positive-gap integral generates profiles, never a replacement
         # for the signed horizontal solve or for evaluation of the H image.

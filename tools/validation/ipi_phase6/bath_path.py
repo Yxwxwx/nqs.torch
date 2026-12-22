@@ -14,8 +14,9 @@ from nqs_torch.estimator._product_guard import _jk
 from nqs_torch.gradient._product_fit import retract
 from nqs_torch.models.vibronic import Features, Identity, ProductVibronicNQS
 from nqs_torch.optimizer._projected_correction import horizontal_witness, signed_step
+from nqs_torch.sampler.vibronic import PilotMixture
 
-from .bath_response import BathResponse, residual_guide
+from .bath_response import BathResponse, _increments, residual_guide
 from .path import free_index
 from .response_probe import ResponseBank
 from .systems import pyrazine
@@ -88,10 +89,7 @@ class PolePanel:
         sources[:, b.site] = 0
         sources = torch.unique(sources, dim=0)
         # No dependence on a Hilbert dimension or global occupation code.
-        steps = torch.eye(sources.shape[1], dtype=torch.long)
-        neighbors = (sources[:, None] + steps).flatten(0, 1)
-        neighbors[:, b.site] = 0
-        neighbors = torch.unique(neighbors[(neighbors < b.levels).all(1)], dim=0)
+        neighbors = _increments(sources, b.site, b.levels)
 
         def expand(rows, depth):
             count = min(depth, b.levels)
@@ -99,8 +97,14 @@ class PolePanel:
             y[:, b.site] = torch.arange(count).repeat(len(rows))
             return y
 
+        first = _increments(b.protected[:2], b.site, b.levels)
+        inside, outside = (
+            (neighbors, _increments(first, b.site, b.levels))
+            if b.enriched
+            else (sources, neighbors)
+        )
         self.core = torch.unique(
-            torch.cat((expand(neighbors, 6), expand(sources, 2 * len(b.indices)))), dim=0
+            torch.cat((expand(outside, 6), expand(inside, 2 * len(b.indices)))), dim=0
         )
         self.keys = set(map(tuple, self.core.tolist()))
         # _profiles begins with the unique protected spectator sources.
@@ -137,12 +141,12 @@ class PolePanel:
 
 
 class Trial:
-    def __init__(self, n, target, levels, count, seed):
+    def __init__(self, n, target, levels, count, seed, *, enriched=False):
         op = pyrazine(n, levels)
         self.seed = seed
         self.count = count
         self.index = free_index(op, target)
-        self.b = b = BathResponse(op, self.index, capacity=32768, relaxed=True)
+        self.b = b = BathResponse(op, self.index, capacity=32768, relaxed=True, enriched=enriched)
         self.probe = PolePanel(b)
         self.cursor = 0
         self.start = (0.0, b.energy, torch.eye(1, b.width, dtype=torch.double).expand(levels, -1))
@@ -242,10 +246,13 @@ class Trial:
             y = rot @ step.target()
             ne = float(y @ k @ y / (y @ s @ y))
             ev["pilot"].append([e, float(step.coefficients.norm()), ne])
+            e = ne
             if j == 0:
-                e = ne
                 q = a @ y
         assert y is not None
+        # A clipped first displacement may leave the first Rayleigh estimate
+        # far from the second. Rebuild the return denominators at the latest
+        # estimate. The neural corrector and approval both use this new frame.
         return e, orient(mat, y)
 
     def advance(self, old, tau, events):
@@ -284,6 +291,11 @@ class Trial:
             x, q, h, _, _ = self.get(state)
             ee = q @ h / (q @ q)
             guide = residual_guide(b, state, x, ee)
+            if b.enriched:
+                # get() returned importance-weighted amplitudes. The pilot
+                # table uses the physical amplitude exactly once per row.
+                norm = b.ladder(x, *state, tau)[0][torch.arange(len(x)), x[:, b.site]]
+                guide = PilotMixture(guide, x, norm.square(), mass=0.20, limit=1024)
             for _ in range(2):
                 info = self.check(state, guide)
                 r["checks"].append(info)
@@ -309,15 +321,17 @@ class Trial:
 
 
 @torch.no_grad()
-def run(dest, n, target, levels, count, seed, attempts):
+def run(dest, n, target, levels, count, seed, attempts, *, enriched=False):
     if count < 8 or count % 8 or attempts < 1:
         raise ValueError("expected eight equal sample groups and a positive attempt budget")
     dest.mkdir(exist_ok=False)
     start = time.perf_counter()
-    trial = Trial(n, target, levels, count, seed)
+    trial = Trial(n, target, levels, count, seed, enriched=enriched)
     meta = dict(
         relaxed=True,
+        enriched=enriched,
         guard="pole4",
+        predictor_center="last_rayleigh",
         free_index=trial.index,
         core=len(trial.probe.core),
         attempts=attempts,
@@ -388,4 +402,9 @@ if __name__ == "__main__":
     p.add_argument("--count", type=int, default=16384)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--attempts", type=int, default=25)
+    p.add_argument(
+        "--enriched",
+        action="store_true",
+        help="Include passive neighbors and their return profiles",
+    )
     run(**vars(p.parse_args()))

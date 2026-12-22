@@ -264,11 +264,11 @@ def test_selected_vibrational_ci_includes_coherent_exterior():
 
 @torch.no_grad()
 def test_pole_core_weights_and_wrong_branch_rejection():
-    from tools.validation.ipi_phase6.bath_path import PolePanel
+    from tools.validation.ipi_phase6.bath_path import PolePanel, Trial
     from tools.validation.ipi_phase6.bath_response import BathResponse
 
     op = pyrazine(4, 4)
-    b = BathResponse(op, 1, poles=4, depth=2, relaxed=True)
+    b = BathResponse(op, 1, poles=4, depth=2, relaxed=True, enriched=True)
     probe = PolePanel(b)
     rows = torch.cartesian_prod(*(torch.arange(4) for _ in range(4)))
     # Two equal-weight repeats of the full grid must reproduce the dense sum.
@@ -289,6 +289,17 @@ def test_pole_core_weights_and_wrong_branch_rejection():
     readout[:, 1] = 1
     other, _ = probe.inspect(x, w, (0.0, b.energy, readout))
     assert other.rank < witness.rank
+    # The first prediction may be clipped. The return operator must use
+    # the second prediction, even when the first one looks accurate.
+    trial = Trial.__new__(Trial)
+    trial.b, trial.probe, trial.count = b, probe, 512
+    trial.cursor, trial.seed = 0, 8137
+    trial.mat = torch.eye(b.width, dtype=torch.double)[:, :5]
+    event = {}
+    old = (0.0, b.energy, trial.mat[:, 0].expand(b.levels, -1))
+    center, _ = trial.predictor(old, 0.74, event)
+    assert center == event["pilot"][-1][-1]
+    assert abs(center - event["pilot"][0][-1]) > 1e-9
 
 
 def test_grouped_local_products_match_uncompressed_rows_at_nodes():
@@ -311,3 +322,26 @@ def test_grouped_local_products_match_uncompressed_rows_at_nodes():
                     rtol=1e-12,
                     atol=1e-12,
                 )
+
+
+def test_schur_brackets_count_states_of_original_parity_hamiltonian():
+    from tools.validation.ipi_phase6.bath_isolation import counts
+
+    for levels in (3, 4):
+        op = pyrazine(4, levels)
+        x = torch.cartesian_prod(*(torch.arange(levels) for _ in range(op.modes)))
+        position = {tuple(z): i for i, z in enumerate(x.tolist())}
+        eye = torch.eye(len(x), dtype=torch.double)
+        for tau in (0.0, 0.67, 1.0):
+            _, image = row_action(
+                op, x, lambda y: eye[[position[tuple(z)] for z in y.tolist()]], tau
+            )
+            e = torch.linalg.eigvalsh(image).numpy()
+            cuts = 0.5 * (e[:4] + e[1:5])
+            result = counts(4, levels, tau, cuts, count=levels**3 // 2, neighbors=3)
+            for i, entry in enumerate(result["cuts"], start=1):
+                assert entry["lower"]["count"] <= i <= entry["upper"]["count"]
+                if tau == 0:
+                    assert entry["lower"]["count"] == entry["upper"]["count"]
+            with pytest.raises(ArithmeticError, match="discarded space"):
+                counts(4, levels, tau, [e[-1]], count=2, neighbors=0)
