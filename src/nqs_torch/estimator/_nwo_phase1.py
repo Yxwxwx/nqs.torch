@@ -1307,7 +1307,8 @@ def match_refreshed_uv(
     u_matched_np = cp_np[:, perm] * phase[None, :]
     v_matched_np = cz_np[:, perm] * phase[None, :]
     v_cond = float(np.linalg.cond(v_matched_np)) if v_matched_np.size else 1.0
-    if check_v and (not np.isfinite(v_cond) or v_cond > max_v_cond):
+    v_min_row = float(np.min(np.linalg.norm(v_matched_np, axis=1))) if v_matched_np.size else 1.0
+    if check_v and (not np.isfinite(v_cond) or v_cond > max_v_cond or v_min_row < 1e-3):
         return (
             old_u,
             eye_m,
@@ -1316,7 +1317,7 @@ def match_refreshed_uv(
             min_ov,
             v_cond,
             False,
-            f"v_ill_conditioned(cond={v_cond:.2e})",
+            f"v_ill_conditioned(cond={v_cond:.2e},min_row={v_min_row:.2e})",
         )
 
     u_t = torch.from_numpy(np.ascontiguousarray(u_matched_np)).to(

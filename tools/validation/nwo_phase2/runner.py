@@ -19,7 +19,6 @@ from typing import Any, Sequence
 
 import numpy as np
 import torch
-from scipy.optimize import linear_sum_assignment
 
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver._loop import apply_direction, finite_direction
@@ -29,6 +28,7 @@ from nqs_torch.estimator import (
     NWOReference,
     QProjectedFamily,
     audit_nwo_abc,
+    match_refreshed_uv,
     pattern_mean_diagonal,
 )
 from nqs_torch.gradient._amplitude import FrozenSnapshot, RealParameterLayout
@@ -62,104 +62,6 @@ from tools.validation.nwo_phase0.common import (
 )
 
 from .cases import CaseSpec, build_case_spin_heads, load_case_bundle
-
-
-def match_refreshed_uv(
-    old_u: torch.Tensor,
-    c_p: torch.Tensor,
-    c_z: torch.Tensor,
-    *,
-    min_sv_tol: float = 1e-4,
-    min_ov_tol: float = 0.2,
-    max_v_cond: float = 1e3,
-    check_v: bool = True,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    list[int],
-    float,
-    float,
-    float,
-    bool,
-    str,
-]:
-    """Match refreshed [C_P, C_Z] columns to previous U by Hungarian |overlap|^2 and align phases."""
-    m = old_u.shape[1]
-    u_old_np = old_u.detach().cpu().numpy()
-    cp_np = c_p.detach().cpu().numpy()
-    cz_np = c_z.detach().cpu().numpy()
-    if not (np.isfinite(cp_np).all() and np.isfinite(cz_np).all()):
-        return (
-            old_u,
-            torch.eye(m, dtype=old_u.dtype, device=old_u.device),
-            list(range(m)),
-            0.0,
-            0.0,
-            float("inf"),
-            False,
-            "nonfinite_ritz_coeffs",
-        )
-
-    sv_u = np.linalg.svd(cp_np, compute_uv=False)
-    min_sv = float(sv_u[-1]) if len(sv_u) else 0.0
-    if min_sv < min_sv_tol:
-        return (
-            old_u,
-            torch.eye(m, dtype=old_u.dtype, device=old_u.device),
-            list(range(m)),
-            min_sv,
-            0.0,
-            float("inf"),
-            False,
-            f"u_rank_loss(min_sv={min_sv:.2e})",
-        )
-
-    on = u_old_np / np.maximum(np.linalg.norm(u_old_np, axis=0, keepdims=True), 1e-30)
-    nn = cp_np / np.maximum(np.linalg.norm(cp_np, axis=0, keepdims=True), 1e-30)
-    ov = on.conj().T @ nn
-    _, perm = linear_sum_assignment(-(np.abs(ov) ** 2))
-    perm_l = [int(i) for i in perm.tolist()]
-    matched = ov[np.arange(m), perm]
-    min_ov = float(np.min(np.abs(matched)))
-    if min_ov < min_ov_tol:
-        return (
-            old_u,
-            torch.eye(m, dtype=old_u.dtype, device=old_u.device),
-            perm_l,
-            min_sv,
-            min_ov,
-            float("inf"),
-            False,
-            f"low_p_overlap({min_ov:.3f})",
-        )
-
-    if np.iscomplexobj(matched):
-        phase = np.where(np.abs(matched) > 0, matched.conj() / np.abs(matched), 1.0)
-    else:
-        phase = np.where(matched < 0.0, -1.0, 1.0)
-
-    u_matched_np = cp_np[:, perm] * phase[None, :]
-    v_matched_np = cz_np[:, perm] * phase[None, :]
-    v_cond = float(np.linalg.cond(v_matched_np)) if v_matched_np.size else 1.0
-    if check_v and (not np.isfinite(v_cond) or v_cond > max_v_cond):
-        return (
-            old_u,
-            torch.eye(m, dtype=old_u.dtype, device=old_u.device),
-            perm_l,
-            min_sv,
-            min_ov,
-            v_cond,
-            False,
-            f"v_ill_conditioned(cond={v_cond:.2e})",
-        )
-
-    u_t = torch.from_numpy(np.ascontiguousarray(u_matched_np)).to(
-        device=old_u.device, dtype=old_u.dtype
-    )
-    v_t = torch.from_numpy(np.ascontiguousarray(v_matched_np)).to(
-        device=old_u.device, dtype=old_u.dtype
-    )
-    return u_t, v_t, perm_l, min_sv, min_ov, v_cond, True, "ok"
 
 
 def build_case_rank_measure(
@@ -442,6 +344,9 @@ class Phase2NWOTrainer:
             else None
         )
 
+        self._policy_lagged_state: dict[str, Any] | None = (
+            None if self.lagged_table is None else self.lagged_table.state_dict()
+        )
         self._rebuild_train_policy()
         self.step_check_policy = build_case_rank_measure(
             self.spec,
@@ -488,6 +393,8 @@ class Phase2NWOTrainer:
 
     def _rebuild_train_policy(self) -> None:
         mw = self.mixture_weights if self.use_mixture else None
+        if self.lagged_table is not None:
+            self._policy_lagged_state = self.lagged_table.state_dict()
         self.train_policy = build_case_rank_measure(
             self.spec,
             self.reference,
@@ -1323,6 +1230,7 @@ class Phase2NWOTrainer:
                 "digest": self.block.digest,
             },
             "lagged_table": None if self.lagged_table is None else self.lagged_table.state_dict(),
+            "policy_lagged_state": self._policy_lagged_state,
             "train_edge_rng": self.train_edge_rng.get_state().cpu(),
             "step_check_edge_rng": self.step_check_edge_rng.get_state().cpu(),
             "refresh_edge_rng": self.refresh_edge_rng.get_state().cpu(),
@@ -1352,8 +1260,13 @@ class Phase2NWOTrainer:
             version=int(blk["version"]),
         )
         if self.lagged_table is not None and payload.get("lagged_table") is not None:
+            pol_state = payload.get("policy_lagged_state")
+            if pol_state is not None:
+                self.lagged_table.load_state_dict(pol_state)
+                self._rebuild_train_policy()
             self.lagged_table.load_state_dict(payload["lagged_table"])
-            self._rebuild_train_policy()
+            if pol_state is None:
+                self._rebuild_train_policy()
         self.attempt = int(payload["attempt"])
         self.accepted_steps = int(payload["accepted_steps"])
         self.rejected_steps = int(payload["rejected_steps"])

@@ -62,3 +62,15 @@ For larger active spaces where sector enumeration and exact neighbor contraction
 - **A1/A2 real-Schur selection & unbiased A/B/C audit (`select_nwo_a1_a2`, `audit_nwo_abc`)**: solves the one-sided whitened eigenproblem $F = U^\dagger K_{A1} U$, extracts each contiguous cluster as a leading real-Schur invariant subspace (rejecting cross-boundary conjugate pairs or rank loss), fixes within-cluster gauge on independent A2 panels, evaluates ratio energies on B, and estimates signed unbiased squared residuals on C via two conditionally independent weak-edge replicas (`apply_operator_pair`).
 
 See [nwo_h2o_phase1.py](../examples/nwo_h2o_phase1.py) for a complete standalone H₂O demonstration (`W9`, `W12`, `W23`).
+
+## Phase 2 Preconditioning, Multi-Reference Sampling, and Caching
+
+Phase 2 extends the double-stochastic pipeline while keeping all Phase 0 and Phase 1 APIs backward compatible:
+
+- **Block-Jacobi preconditioned MinSR (`nwo_block_jacobi_metric_and_pullback`, `build_nwo_preconditioned_design_and_target`, `unpreconditioned_tangent_change`)**: forms the per-head diagonal metric $M_a(x) = \sum_i |V_{ai}|^2 (\bar D_{\omega(x)} - \sigma_i)$ and pullback residual $G = R V^\dagger$ for $Y = Z V$, collapses repeated exterior centers algebraically (`deduplicate_centers=True`) to identical normal equations, and recovers exact unpreconditioned tangent norms $\|\sqrt{w}(Jd)V\|_F$ for physical step clipping without extra autograd.
+- **Self-consistent `UV` refresh (`match_refreshed_uv`, `NWOBlock.V`)**: aligns refreshed $[C_P, C_Z]$ Ritz columns to the previous block by Hungarian overlap matching and phase alignment, rejecting ill-conditioned mixing matrices $V$ without mutating network weights.
+- **Multi-reference full-support 4-component mixture (`ExcitationRankMeasure`, `LaggedResidualTable`)**: supports `rank_start=0` with `zero_core_in_random_ranks=True` (zeroing random core hits without rejection/resampling while adding deterministic core rows once), combining uniform floor, frozen anchor, current source, and a bounded versioned lagged-residual table updated strictly after committed steps.
+- **Deterministic anchor caching & fused dual-replica action (`AnchorActionCache`, `apply_operator_pair(..., generator2=...)`)**: caches exact $(H Z^0)(x)$ with rank-distance pruning ($|d(x)-d(y)| > 2 \Rightarrow 0$), supports batched panel inference in `audit_nwo_abc`, and exposes `compute_c_screen` ($U_C$) and unmasked physical-residual auditing (`audit_unmasked_states_abc`) for standalone multi-state baselines such as native NES.
+- **Streaming reference construction**: `NWOReference.from_patterns` incrementally merges `OneHop` tiles to bound peak host memory on larger multi-reference cores (e.g., open-shell Fe₂S₂ with 252 core rows and 42 CSFs).
+
+See [nwo_phase2.py](../examples/nwo_phase2.py) for a standalone Phase 2 demonstration.

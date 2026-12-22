@@ -116,16 +116,17 @@ def load_case_bundle(
     dev = torch.device(device)
     spec, manifest = load_case_spec(input_dir)
     H, _ = load_case_hamiltonian(input_dir)
-    ref, anchor = load_reference_and_anchor(input_dir, H.space, device=dev)
+    # Build and verify block0 on CPU so torch.linalg.eigh(A) matches frozen CPU prepare.py bit-for-bit.
+    ref_cpu, anchor_cpu = load_reference_and_anchor(input_dir, H.space, device="cpu")
     if verify_digests:
-        if ref.hamiltonian_digest != spec.hamiltonian_digest:
+        if ref_cpu.hamiltonian_digest != spec.hamiltonian_digest:
             raise ValueError(f"hamiltonian_digest mismatch for {spec.case_id}")
-        if ref.digest != spec.reference_digest:
+        if ref_cpu.digest != spec.reference_digest:
             raise ValueError(f"reference_digest mismatch for {spec.case_id}")
-        if anchor.digest != spec.anchor_digest:
+        if anchor_cpu.digest != spec.anchor_digest:
             raise ValueError(f"anchor_digest mismatch for {spec.case_id}")
-    block0 = load_initial_block(ref, spec, verify_digest=verify_digests)
-    return spec, manifest, H, ref, anchor, block0
+    block0_cpu = load_initial_block(ref_cpu, spec, verify_digest=verify_digests)
+    return spec, manifest, H, ref_cpu.to(dev), anchor_cpu.to(dev), block0_cpu.to(dev)
 
 
 def build_case_spin_heads(
@@ -156,7 +157,7 @@ def build_case_spin_heads(
         two_s=two_s,
         two_sz=active_ms2,
         spin_tree=tree,
-        decomposition="exact_svd",
+        decomposition="fourier",
         representation=spec.representation,
     )
     heads = []

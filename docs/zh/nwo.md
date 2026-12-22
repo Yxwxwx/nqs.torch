@@ -62,3 +62,15 @@ result = estimate_nwo(H, reference=ref, states=family, log_scales=ell, n_roots=2
 - **A1/A2 实 Schur 选态与无偏 A/B/C 审计（`select_nwo_a1_a2`、`audit_nwo_abc`）**：求解单侧白化问题 $F = U^\dagger K_{A1} U$，对每个完整簇独立重排到实 Schur 左上角（拒绝跨边界共轭对与掉秩），在独立 A2 面板定簇内实规范，B 端定比值能量，C 端利用 `apply_operator_pair` 抽取两套条件独立弱边计算保留符号的无偏交叉残差二次矩与 Bonferroni 单侧上界。
 
 完整单文件 H₂O 示例（支持 `W9`、`W12`、`W23`）见 [nwo_h2o_phase1.py](../../examples/nwo_h2o_phase1.py)。
+
+## Phase 2 预条件优化、多参考分层采样与缓存加速
+
+Phase 2 在保持 Phase 0 与 Phase 1 全部接口向后兼容的前提下，新增以下通用能力：
+
+- **块 Jacobi 预条件振幅 MinSR（`nwo_block_jacobi_metric_and_pullback`、`build_nwo_preconditioned_design_and_target`、`unpreconditioned_tangent_change`）**：对 $Y = Z V$ 构造逐头对角度量 $M_a(x) = \sum_i |V_{ai}|^2 (\bar D_{\omega(x)} - \sigma_i)$ 与拉回残差 $G = R V^\dagger$，支持外空间重复中心行的代数精确合并（`deduplicate_centers=True`，保持法方程完全一致），并无需额外自动求导即可恢复未预条件物理切向步长 $\|\sqrt{w}(Jd)V\|_F$ 用于物理截步。
+- **自洽 `UV` 源刷新（`match_refreshed_uv`、`NWOBlock.V`）**：按匈牙利最大重叠与相位对齐将刷新后的 $[C_P, C_Z]$ 与上轮参考块匹配，对病态混合矩阵 $V$ 显式拒收，且不旋转网络参数。
+- **多参考全支撑四分量混合采样（`ExcitationRankMeasure`、`LaggedResidualTable`）**：支持 `rank_start=0` 与 `zero_core_in_random_ranks=True`（随机层命中 core 行直接置零而不拒收重抽，确定性 core 仅加入一次），混合均匀保底、冻结锚点、当前源与仅在提交后更新的有界版本化滞后残差表。
+- **有界锚点缓存与双副本融合作用（`AnchorActionCache`、`apply_operator_pair(..., generator2=...)`）**：对精确 $(H Z^0)(x)$ 提供按激发阶数距离剪枝（$|d(x)-d(y)| > 2 \Rightarrow 0$）的确定性缓存；`audit_nwo_abc` 支持批量面板推理与 `compute_c_screen`（$U_C$ 上界）；并提供面向原生 NES 等无参考基线的无遮罩物理残差审计入口 `audit_unmasked_states_abc`。
+- **流式参考空间建表**：`NWOReference.from_patterns` 在分块扫描 `OneHop` 时增量归并，控制大核心（如 Fe₂S₂ 252 个 core 行、42 个 CSF）的主机内存峰值。
+
+完整 Phase 2 单文件示例见 [nwo_phase2.py](../../examples/nwo_phase2.py)。

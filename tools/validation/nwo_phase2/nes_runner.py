@@ -105,7 +105,7 @@ def run_native_nes_cli(argv: Sequence[str] | None = None) -> dict[str, Any]:
         memory=MemoryPolicy(budget_bytes=2 * 1024**3),
         action_method=args.action_method,
         action_threshold=args.threshold if args.action_method == "semistochastic" else 0.0,
-        action_n_draws=args.train_weak_draws if args.action_method == "semistochastic" else 0,
+        action_draws=args.train_weak_draws if args.action_method == "semistochastic" else 0,
     )
     engine = ExcitedVMC(
         H,
