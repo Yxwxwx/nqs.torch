@@ -131,10 +131,19 @@ def test_repeated_product_rows_and_chunked_jacobian():
     chart = model.chart(torch.tensor([0, 3]))
     (e, p), (v, q) = vmc.state.sampling.pools()
     e[-1], p[-1] = e[0], p[0]
+    # Repeated oscillator strings with distinct importance weights must
+    # retain both contributions, including when all draws coincide.
+    v[-1] = v[0]
+    q[-1] = q[0] - math.log(2)
     x = torch.cat((e.repeat_interleave(len(v), 0), v.repeat(len(e), 1)), 1)
     a = pool_forms(vmc.H, chart.left, chart.right, chart.mix, (e, p), (v, q), 0.41)
     b = joint_forms(vmc.H, chart, x, (p[:, None] + q).flatten(), 0.41, chunk=3)
     torch.testing.assert_close(a, b)
+    from nqs_torch.estimator._product_forms import _merge_occupations
+
+    rows, weights = _merge_occupations(v[:1].expand_as(v), (-q).exp())
+    assert torch.equal(rows, v[:1])
+    torch.testing.assert_close(weights, (-q).exp().sum().reshape(1))
     from nqs_torch.estimator._product_forms import row_action
     from nqs_torch.estimator._product_guard import physical_rows
 

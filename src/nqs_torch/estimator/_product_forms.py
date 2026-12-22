@@ -56,12 +56,28 @@ def joint_forms(operator, values, x, log_prob, tau, *, chunk=128, group=None):
     return _sum(s, group), _sum(k, group)
 
 
+def _merge_occupations(rows, weights):
+    """Sum individual quadrature weights of repeated oscillator strings on this rank."""
+    if len(rows) < 2 or not rows.numel() or rows.device.type not in ("cpu", "cuda"):
+        return rows, weights
+    unique, inverse, counts = torch.unique(rows, dim=0, return_inverse=True, return_counts=True)
+    if len(unique) == len(rows):
+        return rows, weights
+    # Keep a fixed addition order within each string. The segment lengths
+    # come from this same inverse map and sum to the original local size.
+    order = inverse.argsort(stable=True)
+    return unique, torch.segment_reduce(weights[order], "sum", lengths=counts, unsafe=True)
+
+
 @torch.no_grad()
 def pool_forms(operator, electronic, vibration, cores, e_pool, v_pool, tau, *, group=None):
     """Reduce each side globally before contracting. The Cartesian grid is implicit."""
     d, le = e_pool
     y, lv = v_pool
     we, wv = _weight(le, group), _weight(lv, group)
+    # Only the Cartesian form permits independent regrouping. Normalize
+    # with the global number of draws before evaluating each distinct row.
+    y, wv = _merge_occupations(y, wv)
     u, v = electronic(d), vibration(y)
     lhs = u.mH * we
     rhs = v.mH * wv

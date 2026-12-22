@@ -34,6 +34,8 @@ def main():
         chart = model.chart()
         (d, p), (y, q) = driver.state.sampling.pools()
         d[-1], p[-1] = d[0], p[0]
+        y[1], y[-1] = y[0], y[0]
+        q[1], q[-1] = q[0] - 0.25, q[0] - 0.5
         x = torch.cat((d.repeat_interleave(len(y), 0), y.repeat(len(d), 1)), 1)
         logp = (p[:, None] + q).flatten()
         ref = joint_forms(driver.H, chart, x, logp, 0.412, chunk=27)
