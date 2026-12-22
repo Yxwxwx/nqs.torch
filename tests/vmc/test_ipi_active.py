@@ -92,3 +92,134 @@ def test_separable_lift_matches_rotated_dense_hamiltonian():
         assert z.shape == (0, 3)
     with pytest.raises(ValueError, match="strictly above"):
         SurfaceResponse(TwoSurface([0.1], [[0], [0]], [0.2], [0.1, 0], levels=4), (1,))
+
+
+@torch.no_grad()
+def test_coupled_bath_returns_on_new_rows_and_poles():
+    from nqs_torch.hamiltonian.vibronic import TwoSurface
+    from tools.validation.ipi_phase6.bath_response import BathResponse, surface_moments
+
+    op = TwoSurface(
+        [0.084, 0.102, 0.065],
+        [[0.051, 0.0, -0.037], [-0.102, 0.0, 0.089]],
+        [0.0, -0.151, 0.0],
+        [-0.43, 0.36],
+        levels=4,
+    )
+    bath = BathResponse(op, 1, poles=3, depth=1, capacity=2)
+    x = torch.cartesian_prod(*(torch.arange(op.levels) for _ in range(op.modes)))
+    rotation = torch.ones((1, 1), dtype=torch.float64)
+    for u in bath.frame.rotation:
+        rotation = torch.kron(rotation, u.contiguous())
+    pos = {tuple(z): i for i, z in enumerate(x.tolist())}
+    data = bath.prepare(x)
+    for tau in (0.0, 0.47, 1.0):
+        b, h, lo, hi = bath.split(data, tau, bath.energy)
+        w = torch.linspace(0.7, 1.2, op.levels, dtype=b.dtype)
+        i = x[:, bath.site]
+        original = rotation @ (w[i, None] * b)
+        _, action = row_action(op, x, lambda y: original[[pos[tuple(z)] for z in y.tolist()]], tau)
+        reference = rotation.T @ action
+        coeff = w[:, None] * torch.linspace(-0.5, 0.8, bath.width, dtype=b.dtype)
+        qa, ha = bath.ladder(x, tau, bath.energy, coeff, tau)
+        for value, ref in [(qa, original), (ha, action)]:
+            expected = (rotation.T @ ref) @ coeff[0] / w[0]
+            torch.testing.assert_close(
+                value[torch.arange(len(x)), i], expected, atol=3e-13, rtol=1e-11
+            )
+        independent = torch.randn(
+            (op.levels, bath.width), generator=torch.Generator().manual_seed(58), dtype=b.dtype
+        )
+        qa, ha = bath.ladder(x, tau, bath.energy, independent, tau)
+        original_q = rotation @ (b * independent[i]).sum(1)
+        _, independent_h = row_action(
+            op, x, lambda y: original_q[[pos[tuple(z)] for z in y.tolist()], None], tau
+        )
+        torch.testing.assert_close(
+            ha[torch.arange(len(x)), i], rotation.T @ independent_h[:, 0], atol=3e-13, rtol=1e-11
+        )
+        actual = w[i, None] * h + tau * (
+            w[(i - 1).clamp_min(0), None] * lo + w[(i + 1).clamp_max(op.levels - 1), None] * hi
+        )
+        torch.testing.assert_close(actual, reference, atol=2e-13, rtol=1e-12)
+        lower = i % 2 == 1
+        upper, levels = bath.upper(x[~lower])
+        w0 = w[i[lower], None]
+        coupling = (
+            w[(i - 1).clamp_min(0), None] * lo + w[(i + 1).clamp_max(op.levels - 1), None] * hi
+        )
+        gram, weak = surface_moments(
+            b[lower] * w0,
+            h[lower] * w0,
+            coupling[lower],
+            torch.ones_like(w0[:, 0]),
+            tau,
+            [(upper * w[i[~lower], None], levels, torch.ones_like(levels))],
+        )
+        torch.testing.assert_close(gram, original.T @ original, rtol=1e-12, atol=2e-13)
+        torch.testing.assert_close(weak, original.T @ action, rtol=1e-12, atol=2e-13)
+        assert (actual[b.abs().sum(1) == 0].abs().sum() > 0) == (tau > 0)
+        outside = (i % 2 == 1) & (~(x[:, None] == bath.protected).all(2).any(1))
+        torch.testing.assert_close(
+            (h + tau * (lo + hi) - bath.energy * b)[outside, 3:],
+            torch.zeros_like(b[outside, 3:]),
+            atol=1e-13,
+            rtol=0,
+        )
+        ix = [4, 13, 4, 10, 1]
+        torch.testing.assert_close(bath.split(bath.prepare(x[ix]), tau, bath.energy)[0], b[ix])
+        assert len(bath.cache) <= 2
+        assert bath.split(bath.prepare(x[:0]), tau, bath.energy)[0].shape == (0, bath.width)
+
+
+def test_passive_floor_is_an_ordered_lower_bound():
+    from tools.validation.ipi_phase6.bath_bound import ground_bounds, lower_spectrum
+
+    for levels in (3, 4):
+        op = pyrazine(4, levels)
+        x = torch.cartesian_prod(*(torch.arange(levels) for _ in range(op.modes)))
+        positions = {tuple(z): i for i, z in enumerate(x.tolist())}
+        eye = torch.eye(len(x), dtype=torch.float64)
+        for tau in (0.0, 0.5, 1.0):
+            _, h = row_action(op, x, lambda y: eye[[positions[tuple(z)] for z in y.tolist()]], tau)
+            actual = torch.linalg.eigvalsh(h).numpy()
+            bound = lower_spectrum(4, levels, tau, 16)
+            assert np.all(bound <= actual[:16] + 1e-12)
+            assert (
+                bound[0] == pytest.approx(actual[0], abs=1e-12) if not tau else bound[0] < actual[0]
+            )
+            q = ground_bounds(4, levels, tau, energy_upper=float(actual[0]), rho_upper=1e-5)
+            assert 0 < q["separation_eV"] <= actual[1] - actual[0] + 1.0e-12
+            with pytest.raises(ArithmeticError):
+                ground_bounds(4, levels, tau, energy_upper=bound[1], rho_upper=1e-5)
+
+
+@torch.no_grad()
+def test_frozen_bath_readout_and_residual_proposal():
+    from tools.validation.ipi_phase6.bath_path import Bank as ConditionalBath
+    from tools.validation.ipi_phase6.bath_path import values
+    from tools.validation.ipi_phase6.bath_response import BathResponse, residual_guide
+
+    op = pyrazine(4, 4)
+    bath = BathResponse(op, 0, poles=3, depth=1, capacity=32)
+    x = torch.cartesian_prod(*(torch.arange(op.levels) for _ in range(op.modes)))
+    tau = 0.68
+    frame = torch.randn(
+        bath.width, 7, dtype=torch.double, generator=torch.Generator().manual_seed(414)
+    )
+    bank = ConditionalBath(bath, tau, bath.energy, frame, 19)
+    model = ProductVibronicNQS(Identity(6), bank, 0, 7, anchor_tangent=True)
+    model.theta.copy_(torch.linspace(-0.4, 0.3, 6, dtype=torch.double))
+    q, h, v = bank.action(x, model.theta, False)
+    torch.testing.assert_close(q, model.chart()(x))
+    state = bank.freeze(model.theta)
+    amp, image = values(bath, state, bath.prepare(x), tau)
+    torch.testing.assert_close(amp, model.amplitude(x))
+    torch.testing.assert_close(image, (h + tau * v)[:, 0])
+    pilot = x[::3]
+    law = residual_guide(bath, state, torch.cat((pilot, pilot)), bath.energy)
+    prob = law.log_prob(x).exp()
+    assert torch.all(prob > 0)
+    assert float(prob.sum()) == pytest.approx(1.0, abs=1e-12)
+    unique = residual_guide(bath, state, pilot, bath.energy)
+    torch.testing.assert_close(prob, unique.log_prob(x).exp())

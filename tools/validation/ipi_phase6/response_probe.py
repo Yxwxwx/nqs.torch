@@ -49,19 +49,22 @@ class ResponseBank(torch.nn.Module):
             values = self.columns(x)[0]
         return values, self.hidden[x[:, self.site]]
 
+    def readout(self, z, site, theta, linear):
+        occ = site.clamp(0, len(self.hidden) - 1)
+        f = self.hidden[occ]
+        v = (theta * f).tanh()
+        if linear:
+            v.zero_()
+        amp = (z[:, 1:] * (theta * (1 + 0.1 * v))).sum(1) + z[:, 0]
+        der = 1 + 0.1 * (v + theta * f * (1 - v * v)) if not linear else 1.0
+        return torch.cat([amp[:, None], z[:, 1:] * der], 1)
+
     def action(self, x, theta, linear):
         """Amplitude and tangent on one panel, keeping ladder activations on the ket."""
         b, h0, down, up = self.columns(x)
 
         def readout(z, site):
-            occ = site.clamp(0, len(self.hidden) - 1)
-            f = self.hidden[occ]
-            v = (theta * f).tanh()
-            if linear:
-                v.zero_()
-            amp = (z[:, 1:] * (theta * (1 + 0.1 * v))).sum(1) + z[:, 0]
-            der = 1 + 0.1 * (v + theta * f * (1 - v * v)) if not linear else 1.0
-            return torch.cat([amp[:, None], z[:, 1:] * der], 1)
+            return self.readout(z, site, theta, linear)
 
         a = x[:, self.site]
         return readout(b, a), readout(h0, a), readout(down, a - 1) + readout(up, a + 1)
