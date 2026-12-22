@@ -12,6 +12,8 @@
 
 `VibronicPath.driver(model, samples)` builds a single-state `ExcitedVMC`. The anchor determines the initial branch. The integer in `target=(0,)` labels it for restart. It cannot select an eigenstate by itself. With `ProductPolicy(backend="pools", tolerance=0.004)`, the driver contracts independently sampled electronic and vibrational factors without materializing all pairs. The default `"joint"` uses IID configurations. Both use fresh joint rows to check the realized wavefunction. The tolerance is a residual norm in the energy units of the Hamiltonian.
 
+If one vibration dominates the fluctuations, try `ProductPolicy(tolerance=0.004, sum_mode=0)`. The joint backend sums all levels of the first vibrational mode in the projected equation. Count from zero, excluding electronic sites. This costs up to one row per level for each draw of the other coordinates. Fitting and approval still use independent joint samples. Use a product guide with per-mode cutoffs and no total occupation cutoff.
+
 The experimental driver currently runs in one process. Supply a sample count divisible by eight. To continue, pass `checkpoint="path.pt"`, then recreate the same driver and policy with `resume=True` on the next `transport` call. A rejected interval restores the model and consumes its draws. Inspect `result.coordinate`, `reason` and `estimates`. Only τ = 1 reaches the physical operator. A candidate still needs an independent check of branch identity and precision.
 
 ## Follow a molecular branch with Monte Carlo

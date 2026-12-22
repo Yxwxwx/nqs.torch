@@ -12,6 +12,8 @@
 
 `VibronicPath.driver(model, samples)` 构造单态 `ExcitedVMC`。初态决定要跟踪的分支，`target=(0,)` 中的编号用于标记分支和核对续算配置，单靠编号无法选根。`ProductPolicy(backend="pools", tolerance=0.004)` 独立抽取电子和声子样本，直接收缩因子，无需展开所有配对。默认的 `"joint"` 对联合组态独立抽样。两者都用新的联合样本检查回拟后的波函数。容差指物理残差范数，单位与 Hamiltonian 的能量单位一致。
 
+若某个振动模式引起的统计波动较大，可用 `ProductPolicy(tolerance=0.004, sum_mode=0)`。模式从 0 编号，不计电子位点。联合抽样后端在投影方程中对第一个振动模式的全部能级求和。其余坐标每抽一次，最多需要计算该模式每个能级对应的一行。回拟与验收仍分别使用独立的联合样本。此选项要求使用按模式截断的乘积提案，不支持总占据数截断。
+
 实验性 driver 目前使用单进程，样本量需为 8 的倍数。首次调用 `transport` 时传入 `checkpoint="path.pt"`，之后重建相同的 driver 和策略，续算时再传入 `resume=True`。拒绝会回滚模型并保留已消耗的随机序号。请查看 `result.coordinate`、`reason` 和 `estimates`。只有 τ = 1 才到达真实 Hamiltonian，候选态还需独立验根和精度复核。
 
 ## 用 Monte Carlo 跟踪分子激发态

@@ -13,11 +13,13 @@ from typing import Any
 
 import torch
 
-from nqs_torch.estimator._product_forms import joint_forms, pool_forms
+from nqs_torch.estimator._conditional import conditional_forms
+from nqs_torch.estimator._product_forms import joint_forms, pool_forms, row_action
 from nqs_torch.estimator._product_guard import observe, residual_pilot, weighted_distance
 from nqs_torch.gradient._product_fit import retract
 from nqs_torch.objective import BlockIPI
 from nqs_torch.optimizer import IPISolver
+from nqs_torch.sampler._marginal import spectator_guide
 from nqs_torch.sampler.vibronic import PilotMixture
 from nqs_torch.vqs import MultiState
 
@@ -73,6 +75,8 @@ class VibronicPath:
 
 @dataclass(frozen=True)
 class ProductPolicy:
+    """Optionally sum one zero-based vibrational mode in the joint projected solve."""
+
     tolerance: float
     backend: str = "joint"
     increment: float = 1 / 32
@@ -80,8 +84,13 @@ class ProductPolicy:
     corrections: int = 12
     minimum_ess: int = 32
     width: int | None = None
+    sum_mode: int | None = None
 
     def __post_init__(self):
+        if self.sum_mode is not None and (
+            self.backend != "joint" or type(self.sum_mode) is not int or self.sum_mode < 0
+        ):
+            raise ValueError("sum_mode requires a nonnegative mode index and the joint backend")
         if (
             self.backend not in ("joint", "pools")
             or not 0 < self.tolerance < 1
@@ -98,7 +107,20 @@ class Rejected(ArithmeticError):
     pass
 
 
-def _solve(op, chart, panels, tau, backend):
+def _solve(op, chart, panels, tau, backend, sum_mode=None):
+    if sum_mode is not None:
+        # A pilot may have selected several occupations of the same spectator.
+        # Marginalize the actual proposal, then restore it for fitting and approval.
+        guide = panels.vibration
+        try:
+            panels.vibration = spectator_guide(guide, sum_mode)
+            rows, log_prob = panels.joint()
+        finally:
+            panels.vibration = guide
+        site = rows.shape[1] - op.modes + sum_mode
+        return conditional_forms(
+            lambda x: row_action(op, x, chart, tau), rows, log_prob, site, op.levels, chunk=128
+        )
     if backend == "joint":
         return joint_forms(op, chart, *panels.joint(), tau=tau)
     return pool_forms(op, chart.left, chart.right, chart.mix, *panels.pools(), tau=tau)
@@ -133,7 +155,7 @@ def _advance(driver, tau, policy, events, deadline):
                 if e is not None:
                     panels.electronic = PilotMixture(e, rows[:, :split], mass)
                 panels.vibration = PilotMixture(v, rows[:, split:], mass)
-            s, k = _solve(op, chart, panels, tau, policy.backend)
+            s, k = _solve(op, chart, panels, tau, policy.backend, policy.sum_mode)
             step = driver.preconditioner.solve_moments(s, k)
             event.update(
                 rank=len(step.spectrum),
@@ -217,7 +239,19 @@ def product_transport(
         raise ValueError("sample count must match the state and support eight equal groups")
     if policy.backend == "pools" and panels.electronic is None:
         raise ValueError("factor pools require separate electronic and vibrational proposals")
+    if policy.sum_mode is not None:
+        if getattr(driver.H, "total", None) is not None:
+            raise ValueError("sum_mode requires independent local cutoffs")
+        if policy.sum_mode >= driver.H.modes or panels.vibration.tables.shape[1:] != (
+            driver.H.modes,
+            driver.H.levels,
+        ):
+            raise ValueError("sum_mode or proposal does not match the oscillator layout")
     start = perf_counter()
+    # Preserve the original configuration for version 3 checkpoints.
+    settings = asdict(policy)
+    if policy.sum_mode is None:
+        settings.pop("sum_mode")
     config = dict(
         version=3,
         model=_signature(*model.modules()),
@@ -229,7 +263,7 @@ def product_transport(
         else _signature(panels.vibration),
         path=path.fingerprint,
         target=target,
-        policy=asdict(policy),
+        policy=settings,
         seed=panels.seed,
         count=panels.count,
         device=str(model.theta.device),
