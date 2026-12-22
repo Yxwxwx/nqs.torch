@@ -21,14 +21,14 @@ class SignedStep:
         return self.base + self.displacement * (cap / self.coefficients.norm()).clamp_max(1.0)
 
 
-def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=None):
+def _horizontal(s, k, rtol, energy):
     if s.ndim != 2 or s.shape != k.shape or s.shape[0] != s.shape[1] or len(s) < 2:
         raise ValueError("expected matching square moment matrices")
     if s.dtype not in (torch.float64, torch.complex128) or k.dtype != s.dtype:
         raise ValueError("projected correction requires FP64 or complex128")
     if not (torch.isfinite(s).all() and torch.isfinite(k).all() and s[0, 0].real > 0):
         raise ArithmeticError("invalid moment estimate")
-    if rtol < 0 or damping < 0:
+    if rtol < 0:
         raise ValueError("negative tolerance")
     scale = s[0, 0].real.sqrt()
     e = (k[0, 0] / s[0, 0]).real if energy is None else s.real.new_tensor(energy)
@@ -43,6 +43,36 @@ def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=No
     t = j @ (u[:, keep] * vals[keep].rsqrt()).to(j.dtype)
     z = k - e * s
     matrix = (t.mH @ z @ t).real
+    return a, t, e, matrix, z
+
+
+@dataclass(frozen=True)
+class HorizontalWitness:
+    rank: int
+    orientation: torch.Tensor
+    separation: torch.Tensor
+
+
+def horizontal_witness(s, k, *, rtol=1.0e-9):
+    """Test a fixed real tangent space on an independent quadrature panel.
+
+    Congruence preserves the determinant sign even for a nonsymmetric weak
+    form. It detects odd changes of inertia in the self-adjoint limit. Never
+    infer an absolute root index from this sign or compare unrelated charts.
+    The smallest singular value measures distance to singularity in whitened
+    coordinates, not a certified physical gap. Zero sign means unresolved.
+    """
+    _, _, _, matrix, _ = _horizontal(s, k, rtol, None)
+    sv = torch.linalg.svdvals(matrix)
+    sign = torch.linalg.slogdet(matrix).sign
+    floor = len(matrix) * torch.finfo(sv.dtype).eps * sv[0]
+    return HorizontalWitness(len(matrix), torch.where(sv[-1] > floor, sign, 0.0), sv[-1])
+
+
+def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=None):
+    if damping < 0:
+        raise ValueError("negative tolerance")
+    a, t, e, matrix, z = _horizontal(s, k, rtol, energy)
     rhs = -(t.mH @ (z @ a)).real
     sym = 0.5 * (matrix + matrix.T)
     if hermitian:

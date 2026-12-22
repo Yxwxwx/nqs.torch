@@ -10,7 +10,7 @@ import torch
 from nqs_torch.driver._product_transport import ProductPolicy
 from nqs_torch.estimator._product_forms import joint_forms, pool_forms
 from nqs_torch.models.vibronic import orbital_frame, singlet_components
-from nqs_torch.optimizer._projected_correction import signed_step
+from nqs_torch.optimizer._projected_correction import horizontal_witness, signed_step
 from nqs_torch.sampler.vibronic import DeterminantGuide, PilotMixture, ProductGuide, stencil_guide
 from tools.validation.ipi_phase6.step import make
 
@@ -70,6 +70,23 @@ def test_signed_curvature_and_frozen_complex_map():
         assert int((step.spectrum < 0).sum()) == 1
     assert signed_step(s, k.diag().diag()).target().equal(s[:, 0])
 
+    # A row-weighted form can be strongly skew even for a Hermitian H.
+    # Symmetrizing this triangular example introduces a false negative mode.
+    weak = torch.diag(torch.tensor([0.0, 0.01, 1.0, 2.0], dtype=s.dtype))
+    weak[1, 2] = 0.5
+    assert int((signed_step(s, weak).spectrum < 0).sum()) == 1
+    j[1, 2] = -0.5
+    j[2, 2] = -1.5
+    for shift in (0.0, 200.0):
+        info = horizontal_witness(j.mH @ s @ j, j.mH @ (weak + shift * s) @ j)
+        assert info.rank == 3 and info.orientation == 1
+        torch.testing.assert_close(info.separation, torch.linalg.svdvals(weak[1:, 1:])[-1])
+    weak[1, 1] = -0.01
+    assert horizontal_witness(s, weak).orientation == -1
+    weak[1, 1] = 0.0
+    assert horizontal_witness(s, weak).orientation == 0
+    assert horizontal_witness(torch.diag(s[0] + s[1]), weak).rank == 1
+
 
 def test_large_space_no_enumeration_or_full_jacobian(monkeypatch):
     def forbidden(*args, **kwargs):
@@ -79,6 +96,7 @@ def test_large_space_no_enumeration_or_full_jacobian(monkeypatch):
 
     import nqs_torch.objective._ipi as legacy
     from nqs_torch.hilbert import Space
+    from nqs_torch.models._vibronic_response import complete_oscillator_bank
 
     monkeypatch.setattr(legacy, "_design", forbidden)
     monkeypatch.setattr(Space, "index", property(forbidden), raising=False)
@@ -89,6 +107,13 @@ def test_large_space_no_enumeration_or_full_jacobian(monkeypatch):
     for case in [("ppp", 30, 6, "opt0"), ("pyra", 24, 24, "nu1")]:
         vmc = make(case, SimpleNamespace(device="cpu", m=12, seed=104109, count=48))
         model = vmc.state.model.state_view(0)
+        if not model.n_electronic:
+            op = vmc.H
+            bank = model.vibration.products
+            updated = complete_oscillator_bank(bank, op.local_matrices(), op.offset, op.parity)
+            assert updated.shape == bank.shape and updated[0].equal(bank[0])
+            assert updated[1].abs().amin(1).prod().square() > 0
+            bank.copy_(updated)
         x, log_prob = vmc.state.sampling.joint()
         model.theta.data.fill_(0.02)
         vec = torch.linspace(-1.0, 1.0, 12, dtype=D)
@@ -204,6 +229,9 @@ def test_bond_differentials_keep_nodes_spin_and_inversion():
 def test_force_response_free_equation_and_symmetries():
     from nqs_torch.hamiltonian.vibronic import PeierlsChain
     from nqs_torch.models.vibronic import peierls_state
+    from tools.validation.ipi_phase6.coulomb import CoulombResponse
+    from tools.validation.ipi_phase6.dressed import centered_interaction
+    from tools.validation.ipi_phase6.linked import creations, fields
 
     n = 6
     h = PeierlsChain(n)
@@ -224,13 +252,34 @@ def test_force_response_free_equation_and_symmetries():
         ans = values(d)
         q, b = frame(d)
         hop = torch.zeros_like(ans)
+        response2 = CoulombResponse(h, optical)
+        u = response2(d)
+        hu = torch.zeros_like(u)
         for i in range(2 * n - 1):
             if i == n - 1:
                 continue
             z = d.clone()
             z[:, i : i + 2] = d[:, i : i + 2].flip(1)
             hop -= h.t * ((d[:, i] != d[:, i + 1])[:, None] * values(z))
+            hu -= h.t * ((d[:, i] != d[:, i + 1]) * response2(z))
         energy = -h.t * (q @ b.sum(1))
+        v = h.electronic_diagonal(d)
+        _, avg = centered_interaction(h, optical)
+        torch.testing.assert_close(avg - n * h.u / 4, q.square() @ v)
+        torch.testing.assert_close(
+            hu - energy * u, (v - q.square() @ v) * q, rtol=1e-10, atol=2e-13
+        )
+        # Independent creation paths. Repeated, adjacent and disjoint
+        # bonds have different boson factors and ordering multiplicities.
+        _, displacement, pairs = fields(h, optical)
+        occupations = torch.tensor(list(itertools.product(range(3), repeat=n)))
+        _, _, square = creations(occupations, displacement, pairs)
+        expected = torch.zeros_like(square)
+        for i, j in itertools.product(range(n - 1), repeat=2):
+            counts = torch.bincount(torch.tensor([i, i + 1, j, j + 1]), minlength=n)
+            coeff = math.sqrt(math.prod(math.factorial(k) for k in counts.tolist()))
+            expected[(occupations == counts).all(1)] += coeff * pairs[i] * pairs[j]
+        torch.testing.assert_close(square, expected)
         force = torch.nn.functional.pad(b, (0, 1)) - torch.nn.functional.pad(b, (1, 0))
         delta = h.omega
         if optical:

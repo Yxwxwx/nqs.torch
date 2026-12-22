@@ -310,3 +310,72 @@ def conditioned_chain(n, levels, width, excited_end, *, device):
             if len(roles) == width:
                 break
     return torch.stack(factors), roles
+
+
+@torch.no_grad()
+def complete_oscillator_bank(products, local, offsets, flips, *, total=None):
+    """Reserve channels for low-energy products and a nonvanishing envelope.
+
+    The readout multiplies each separable profile. Any common zero is then
+    a fixed node for every value of the trainable parameters. A finite
+    ladder expansion alone can impose such nodes on entire surfaces.
+    Keep the analytic anchor and the channel count fixed. The implicit
+    electronic state still enforces the requested joint parity at every row.
+    """
+    from .vibronic import low_products
+
+    width, modes, levels = products.shape
+    if width < 2 or levels < 2:
+        raise ValueError("a trainable oscillator bank needs a second channel and two levels")
+    # Use a local envelope rather than a global tuple index. The one-quantum
+    # decay is set by the number of modes, with a nonzero tail at each site.
+    n = torch.arange(levels, device=products.device, dtype=products.dtype)
+    # Even the squared profile at the far corner must remain representable.
+    exponent = min(
+        log(1 + modes), -0.75 * log(torch.finfo(products.dtype).tiny) / (modes * (levels - 1))
+    )
+    envelope = torch.exp(-0.5 * n * exponent)
+    envelope = envelope / envelope.norm()
+    src = products.cpu()
+    if float(envelope[-1]) ** (2 * modes) < torch.finfo(products.dtype).tiny:
+        raise ArithmeticError("product density needs a scaled representation")
+    result = [src[0], envelope.cpu().expand(modes, -1)]
+    e, u = torch.linalg.eigh(local.cpu())
+    flip = flips.cpu()
+    sites = torch.arange(modes)
+    count = min(width - 2, width // 3)
+    added = 0
+    # Keep oscillator neighbors close to the anchor, and include competing
+    # low-energy eigenproducts before filling from more remote ladder shells.
+    prefix = max(1, (width - 1 - count) // 2)
+    result.extend(src[1:prefix])
+
+    def key(z):
+        # Canonicalize column signs without enumerating the product basis.
+        largest = z.gather(1, z.abs().argmax(1, keepdim=True))
+        return (z * largest.sign() + 0.0).numpy().tobytes()
+
+    known = {key(z) for z in result}
+    for _, occ in low_products(e, offsets.cpu(), flip, 2 * width) if count else ():
+        if total is not None and sum(occ) > total:
+            continue
+        side = 1 - sum(i for i, on in zip(occ, flip.tolist(), strict=True) if on) % 2
+        column = u[side, sites, :, list(occ)]
+        stamp = key(column)
+        if stamp in known:
+            continue
+        result.append(column)
+        known.add(stamp)
+        added += 1
+        if added == count:
+            break
+    for z in src[prefix:]:
+        if len(result) == width:
+            break
+        stamp = key(z)
+        if stamp not in known:
+            known.add(stamp)
+            result.append(z)
+    if len(result) < width:
+        result.extend(src[-(width - len(result)) :])
+    return torch.stack(result).to(products.device)
