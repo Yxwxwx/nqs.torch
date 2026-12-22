@@ -865,3 +865,96 @@ def apply_operator_pair(
         generator=generator,
     )
     return b1, b2
+
+
+def anchor_action_on_rows(
+    H,
+    anchor_keys: torch.Tensor,
+    anchor_values: torch.Tensor,
+    x: torch.Tensor,
+    *,
+    chunk_size: int = 256,
+    execution: str = "auto",
+) -> tuple[torch.Tensor, dict[str, int]]:
+    """Exact row-wise contraction sum_y H_{x y} Z^0(y) against a sparse sorted anchor table.
+
+    Reuses the Hamiltonian's exact Slater-Condon row generator in chunks without ever
+    building a full-sector H Z^0 vector or enumerating the Hilbert space.
+    Returns ``(hz0 [B, m], stats)``.
+    """
+    validate_execution(execution)
+    chunk_size = index(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    x, _ = configurations_for_rows(H, x, execution)
+    device = x.device
+    keys_sorted = anchor_keys.to(device=device, dtype=torch.int64)
+    vals = anchor_values.to(device=device)
+    if vals.ndim != 2 or keys_sorted.ndim != 1 or len(keys_sorted) != len(vals):
+        raise ValueError("anchor_keys [Ns] and anchor_values [Ns, m] shape mismatch")
+    b = len(x)
+    m = int(vals.shape[1])
+    n_keys = int(keys_sorted.numel())
+    out_dtype = torch.promote_types(
+        getattr(H, "dtype", torch.float64),
+        vals.dtype,
+    )
+    if out_dtype == torch.float32:
+        out_dtype = torch.float64
+    elif out_dtype == torch.complex64:
+        out_dtype = torch.complex128
+    if b == 0 or n_keys == 0:
+        return (
+            torch.zeros((b, m), dtype=out_dtype, device=device),
+            {"n_centers": b, "n_candidate_edges": 0, "n_anchor_hits": 0},
+        )
+
+    vals_c = vals.to(out_dtype)
+    nvidia = is_nvidia(device)
+    row_plan = exact_rows(H, x, chunk_size, execution, nvidia)
+    row_eval = row_plan.evaluate
+    row_chunk = min(chunk_size, max(1, row_plan.row_chunk))
+    n_sites = int(x.shape[1])
+
+    def _lookup(q_keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pos = torch.searchsorted(keys_sorted, q_keys)
+        clamped = pos.clamp(max=n_keys - 1)
+        found = (pos < n_keys) & (keys_sorted[clamped] == q_keys)
+        return found, clamped
+
+    out = torch.zeros((b, m), dtype=out_dtype, device=device)
+    total_edges = 0
+    total_hits = 0
+    with torch.no_grad():
+        for start in range(0, b, row_chunk):
+            stop = min(b, start + row_chunk)
+            centers = x[start:stop]
+            raw_rows = row_eval(centers)
+            diagonal, offsets, nbr_states, edge_vals = _unpack_rows(raw_rows, n_sites)
+            diag_c = diagonal.to(out_dtype)
+            # Diagonal contribution: H_{xx} Z^0(x)
+            c_keys = H.space.index.rank(centers)
+            c_found, c_pos = _lookup(c_keys)
+            total_edges += len(centers) + len(edge_vals)
+            if bool(c_found.any().item()):
+                total_hits += int(c_found.sum().item())
+                out[start:stop][c_found] += diag_c[c_found, None] * vals_c[c_pos[c_found]]
+            # Off-diagonal contribution: sum_{y != x} H_{xy} Z^0(y)
+            if len(edge_vals) > 0:
+                k_keys = H.space.index.rank(nbr_states)
+                k_found, k_pos = _lookup(k_keys)
+                if bool(k_found.any().item()):
+                    total_hits += int(k_found.sum().item())
+                    bra = torch.repeat_interleave(
+                        torch.arange(len(centers), device=device, dtype=torch.int64),
+                        offsets.diff(),
+                        output_size=len(edge_vals),
+                    )
+                    hit_bra = bra[k_found]
+                    hit_terms = edge_vals[k_found].to(out_dtype)[:, None] * vals_c[k_pos[k_found]]
+                    out[start:stop].index_add_(0, hit_bra, hit_terms)
+    return out, {
+        "n_centers": b,
+        "n_candidate_edges": int(total_edges),
+        "n_anchor_hits": int(total_hits),
+    }
