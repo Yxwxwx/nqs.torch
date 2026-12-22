@@ -47,6 +47,16 @@ def run(a):
         if not (chain and a.conditioned):
             raise ValueError("Coulomb probes require conditioned chain channels")
         with_coulomb(model, vmc.H)
+    if getattr(a, "charge_products", False):
+        from .coulomb import add_charge_products
+
+        if (
+            not getattr(a, "coulomb", False)
+            or getattr(a, "linked", False)
+            or getattr(a, "dressed", False)
+        ):
+            raise ValueError("reserve surplus channels exclusively for the Coulomb products")
+        add_charge_products(model, vmc.H)
     if getattr(a, "linked", False):
         from .linked import add_linked
 
@@ -59,6 +69,14 @@ def run(a):
         if not (chain and a.conditioned):
             raise ValueError("dressed probes require conditioned chain channels")
         add_dressing(model, vmc.H)
+    if getattr(a, "mixed_response", False):
+        from .mixed_response import attach, fit
+
+        if not (chain and getattr(a, "dressed", False) and getattr(a, "cross", False)):
+            raise ValueError("mixed probes require dressed vacuum profiles with the linked product")
+        transform, info = fit(vmc.H, model, vmc.state.sampling.electronic, a.count, a.seed + 751)
+        attach(model, vmc.H, transform)
+        print(json.dumps(dict(pilot=info), allow_nan=False), flush=True)
     if getattr(a, "cross", False) or hasattr(a, "gram_rtol"):
         from nqs_torch.optimizer import IPISolver
 
@@ -164,9 +182,11 @@ if __name__ == "__main__":
     parser.add_argument("--m", type=int, default=12)
     parser.add_argument("--seed", type=int, default=104109)
     parser.add_argument("--response", action="store_true")
+    parser.add_argument("--charge-products", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--coulomb", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--linked", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--dressed", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--mixed-response", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--cross", action="store_true", default=argparse.SUPPRESS)
     parser.add_argument("--gram-rtol", type=float, default=argparse.SUPPRESS)
     parser.add_argument("--complete", action="store_true", default=argparse.SUPPRESS)

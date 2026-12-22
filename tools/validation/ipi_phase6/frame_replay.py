@@ -43,6 +43,10 @@ def restore(folder):
         from .coulomb import with_coulomb
 
         with_coulomb(model, op)
+    if cfg.get("charge_products"):
+        from .coulomb import add_charge_products
+
+        add_charge_products(model, op)
     if cfg.get("linked"):
         from .linked import add_linked
 
@@ -51,6 +55,10 @@ def restore(folder):
         from .dressed import add_dressing
 
         add_dressing(model, op)
+    if cfg.get("mixed_response"):
+        from .mixed_response import attach
+
+        attach(model, op, data["electronic.transform"])
     if cfg.get("cross"):
         from .cross import CrossState
 

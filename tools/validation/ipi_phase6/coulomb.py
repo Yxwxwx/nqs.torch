@@ -117,3 +117,65 @@ def with_coulomb(model, op):
     if v.characters[slot + 1] != 1 or not torch.equal(v.products[0], v.products[slot + 1]):
         raise ValueError("incompatible vibrational partner")
     model.electronic = ResponseFeatures(el, op, slot)
+
+
+class ChargeProducts(nn.Module):
+    """Pair the first electronic correction with spin-scalar density correlations.
+
+    No ratio to the optical anchor is taken, including on its cancellation nodes.
+    Each feature is even under charge conjugation and spatial reflection.
+    """
+
+    kernel: torch.Tensor
+    mean: torch.Tensor
+    scale: torch.Tensor
+    slots: torch.Tensor
+
+    def __init__(self, base, op, slots):
+        super().__init__()
+        from .dressed import centered_interaction
+
+        self.base = base
+        kernel, mean = centered_interaction(op, base.bank.bonds.optical)
+        self.register_buffer("kernel", kernel)
+        self.register_buffer("mean", mean)
+        self.register_buffer("slots", slots)
+        self.register_buffer(
+            "scale", torch.arange(op.n, 0, -1, device=kernel.device, dtype=kernel.dtype).rsqrt()
+        )
+
+    def forward(self, d):
+        data, hidden = self.base(d)
+        up, down = d.chunk(2, 1)
+        z = (up + down - 1).double()
+        n = z.shape[1]
+        # Lag l = sum_i z_i z_(i+l). Zero padding keeps the open ends.
+        shifted = torch.nn.functional.pad(z, (0, n - 1)).unfold(1, n, 1)
+        pairs = (shifted * z[:, None, :]).sum(2) * self.scale
+        dv = 0.5 * ((z @ self.kernel) * z).sum(1, keepdim=True) - self.mean
+        c = data[:, self.base.slot + 1, None]
+        vq = dv * data[:, :1]
+        out = data.clone()
+        out[:, self.slots] = torch.cat((c * pairs, c * dv, vq, dv * vq), 1)
+        return out, hidden
+
+
+@torch.no_grad()
+def add_charge_products(model, op):
+    """Retain all first-order profiles and reuse only surplus channels."""
+    base = model.electronic
+    vibration = model.vibration
+    if (
+        not isinstance(base, ResponseFeatures)
+        or base.bank.response is None
+        or (vibration.products[0, :, 0] != 1).any()
+    ):
+        raise ValueError("charge products require a conditioned Coulomb vacuum bank")
+    n = op.n
+    slots = torch.arange(7 * n // 2, len(model.theta), device=model.theta.device)
+    slots = slots[slots != base.slot][: n + 3] + 1
+    if len(slots) != n + 3:
+        raise ValueError("insufficient surplus channels for charge products")
+    vibration.products[slots] = vibration.products[0].clone()
+    vibration.characters[slots] = 1
+    model.electronic = ChargeProducts(base, op, slots)
