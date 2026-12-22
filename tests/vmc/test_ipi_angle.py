@@ -4,6 +4,7 @@ from itertools import product
 
 import numpy as np
 import pytest
+import torch
 
 from tools.validation.ipi_phase6 import bath_angle
 
@@ -90,7 +91,6 @@ def test_ambiguous_or_missing_support_cannot_certify(monkeypatch):
 
 
 def test_fixed_shift_audit_counts_nodes_and_repeats_at_actual_coupling():
-    import torch
 
     from tools.validation.ipi_phase6.bath_track import _panel, _summary
 
@@ -117,3 +117,59 @@ def test_fixed_shift_audit_counts_nodes_and_repeats_at_actual_coupling():
     report = _summary([row] * 32)
     assert report["upper"] == pytest.approx((row["residual"] / row["norm"]) ** 0.5)
     assert not report["stats_ok"]
+
+
+@torch.no_grad()
+def test_additive_response_matches_original_coordinates_and_rejects_invalid_sources():
+    from nqs_torch.estimator._product_forms import row_action
+    from tools.validation.ipi_phase6.bath_residual import FrozenBath
+    from tools.validation.ipi_phase6.bath_response import BathResponse
+    from tools.validation.ipi_phase6.systems import pyrazine
+
+    op = pyrazine(4, 4)
+    cfg = dict(free_index=0, seed=307, poles=3, relaxed=False, enriched=False)
+    bath = BathResponse(op, 0, poles=3)
+    rng = torch.Generator().manual_seed(339)
+
+    def draw(*shape):
+        return 0.04 * torch.randn(*shape, generator=rng, dtype=torch.float64)
+
+    n = len(bath.protected)
+    strings = torch.tensor([[0, 0, 1, 0], [0, 1, 0, 0]])
+    coeff = torch.zeros(n + len(strings) * len(bath.indices), 3, dtype=torch.float64)
+    coeff[n:, 1:] = draw(len(coeff) - n, 2)
+    patch = dict(strings=strings, theta=draw(2), coeff=coeff)
+    # Include a sparse correction whose image extends beyond its own support.
+    sparse = dict(
+        patch, coeff=coeff[: n + len(bath.indices)], profiles=draw(len(strings), len(bath.indices))
+    )
+    item = dict(
+        frame=draw(bath.width, 4),
+        theta=draw(3),
+        center=bath.energy - 0.012,
+        tau=0.71,
+        patches=[patch, dict(patch, theta=draw(2)), sparse],
+    )
+    frozen = FrozenBath(op, cfg, item)
+    x = torch.cartesian_prod(*(torch.arange(op.levels) for _ in range(op.modes)))
+    rotation = torch.ones(1, 1, dtype=torch.float64)
+    for u in bath.frame.rotation:
+        rotation = torch.kron(rotation, u.contiguous())
+    pos = {tuple(z): i for i, z in enumerate(x.tolist())}
+    q, h = frozen.ladder(x, *frozen.state, 0.83)
+    i = torch.arange(len(x)), x[:, bath.site]
+    psi = rotation @ q[i]
+    _, image = row_action(op, x, lambda y: psi[[pos[tuple(z)] for z in y.tolist()], None], 0.83)
+    torch.testing.assert_close(h[i], rotation.T @ image[:, 0], rtol=1e-11, atol=3e-13)
+    plain = FrozenBath(op, cfg, dict(item, patches=[]))
+    assert (q - plain.ladder(x, *plain.state, 0.83)[0]).norm() > 1e-8
+    with pytest.raises(ValueError, match="positive gap"):
+        FrozenBath(op, cfg, dict(item, center=float(bath.upper_floor) + 0.1))
+    with pytest.raises(ValueError, match="passive string"):
+        FrozenBath(op, cfg, dict(item, patches=[dict(patch, strings=strings + 1)]))
+    with pytest.raises(ValueError, match="duplicate passive"):
+        FrozenBath(
+            op, cfg, dict(item, patches=[dict(sparse, strings=strings[:1].expand_as(strings))])
+        )
+    with pytest.raises(ValueError, match="duplicate anchor"):
+        FrozenBath(op, cfg, dict(item, patches=[dict(patch, coeff=coeff + 1)]))

@@ -8,9 +8,18 @@ from ._product_forms import row_action
 def _paired_action(op, model, d, y, tau, *, core=None):
     """Contract matched rows, optionally alongside a common list of oscillator words."""
     words = y if core is None else torch.cat((core, y))
+    # Keep one observation per pair. Only the oscillator evaluations can
+    # be shared, including those reached by raising or lowering a mode.
+    inverse = None
+    if len(words) > 1 and words.numel() and words.device.type in ("cpu", "cuda"):
+        unique, ids = torch.unique(words, dim=0, return_inverse=True)
+        if len(unique) < len(words):
+            words, inverse = unique, ids
     u, v, electronic, vibration = model.factor_values(d, words)
 
     def contract(a, b):
+        if inverse is not None:
+            b = b.index_select(0, inverse)
         if core is None:
             return (a * b).sum(1)
         fixed, tail = b.split((len(core), len(y)))

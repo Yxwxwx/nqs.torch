@@ -145,7 +145,7 @@ def test_repeated_product_rows_and_chunked_jacobian():
     assert torch.equal(rows, v[:1])
     torch.testing.assert_close(weights, (-q).exp().sum().reshape(1))
     from nqs_torch.estimator._product_forms import row_action
-    from nqs_torch.estimator._product_guard import physical_rows
+    from nqs_torch.estimator._product_guard import _paired_action, physical_rows
 
     with torch.no_grad():
         model.theta.fill_(0.02)
@@ -153,6 +153,14 @@ def test_repeated_product_rows_and_chunked_jacobian():
         torch.testing.assert_close(
             physical_rows(vmc.H, model, x, 0.41, 11), tuple(z.flatten() for z in direct)
         )
+        # The same word can occur in the exact core and the sampled tail.
+        # Sharing its evaluation must preserve each electronic partner.
+        core = [0, 2, -1]
+        paired = _paired_action(vmc.H, model, e, v, 0.41, core=v[core])
+        for actual, values in zip(paired, direct, strict=True):
+            grid = values.reshape(len(e), len(v))
+            expected = torch.cat((grid[:, core], grid.diagonal()[:, None]), dim=1)
+            torch.testing.assert_close(actual, expected)
 
 
 def test_checkpoint_resume_preserves_rejection_and_cursor(tmp_path):
