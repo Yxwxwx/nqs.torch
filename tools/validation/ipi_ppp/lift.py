@@ -166,6 +166,8 @@ def resume(base, origin, parent, seen=()):
 def main(case, parent=None, arm="refresh", implementation="recursive"):
     if implementation not in ("recursive", "shared"):
         raise ValueError("unknown evaluation strategy")
+    if implementation == "shared":
+        torch.use_deterministic_algorithms(True)
     t = clock()
     cfg, op, base, _, old, _, origin = latest(case)
     key = 757300000 + 10000 * int(case == "opt")

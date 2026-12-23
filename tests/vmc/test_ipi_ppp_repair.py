@@ -93,6 +93,55 @@ def test_factor_actions_and_decoupling():
             assert normal < 1e-10
         else:
             assert normal > 1e-3
+    from tools.validation.ipi_ppp.charge_forms import charge_forms
+    from tools.validation.ipi_ppp.ground_charge import ChargeEnvelope, direction
+
+    class Source(torch.nn.Module):
+        n_electronic = 2 * n
+        theta = torch.zeros(1, dtype=torch.float64)
+
+        def _columns(self, z, left, t):
+            return torch.view_as_real(factor(z)).flatten(1)
+
+        def amplitude(self, z):
+            return (factor(z[:, : 2 * n]) * factor(z[:, 2 * n :]).conj()).real.flatten()
+
+    model = ChargeEnvelope(Source())
+    with torch.no_grad():
+        model.weight.copy_(torch.arange(n, dtype=torch.float64) / 20)
+
+    def columns(z):
+        val = model(z)[:, None]
+        return torch.cat((val, val * model.features(z[:, : 2 * n])), 1)
+
+    psi = columns(x)
+    hp = (rows.diagonal[:, None] * psi).index_add(
+        0, owners, rows.values[:, None] * columns(rows.states)
+    )
+    we = torch.linspace(0.2, 1, len(d), dtype=torch.float64)
+    wv = torch.linspace(1, 0.1, len(y), dtype=torch.float64)
+    left = psi.T * torch.outer(we, wv).flatten()
+    s, k = charge_forms(op, model, d, y, we, wv, 0.23, chunk=7)
+    torch.testing.assert_close(s, left @ psi)
+    torch.testing.assert_close(k, left @ hp)
+
+    def gated(z):
+        cols = columns(z)
+        masks = torch.nn.functional.one_hot(z[:, 2 * n :].sum(1).clamp_max(2), 3)
+        return torch.cat((cols[:, :1], (masks[:, :, None] * cols[:, None, 1:]).flatten(1)), 1)
+
+    vec = gated(x)
+    hv = (rows.diagonal[:, None] * vec).index_add(
+        0, owners, rows.values[:, None] * gated(rows.states)
+    )
+    left = vec.T * torch.outer(we, wv).flatten()
+    sg, kg = charge_forms(op, model, d, y, we, wv, 0.23, chunk=7, shells=3)
+    torch.testing.assert_close(sg, left @ vec)
+    torch.testing.assert_close(kg, left @ hv)
+    lag = model.features(d)
+    den = torch.ones(len(d), dtype=torch.double)
+    delta, rec = direction(lag, lag[:, 0], den, 4.0)
+    assert delta[0] < 0 and rec["distance"] <= 0.150000001
     with pytest.raises(ValueError):
         Coupling(0.2, -0.1, 0.0)
 
@@ -270,3 +319,20 @@ def test_ground_direct_defaults_to_energy_sr():
     assert protocol("gs", "direct", "ipi") == "ipi"
     with pytest.raises(ValueError):
         protocol("gs", "direct", "invalid")
+
+
+def test_frozen_ground_line():
+    from tools.validation.ipi_ppp.ground_line import held_fraction
+
+    a = torch.tensor([1.0, 0.0], dtype=torch.float64)
+    b = torch.tensor([1.0, 1.0], dtype=torch.float64)
+    frame = torch.tensor([[1.0, 0.25], [0.0, 0.75]], dtype=a.dtype)
+    g = frame.T @ frame
+    v = frame @ (a + (b - a) / 3)
+    h = frame.T @ (-torch.outer(v, v)) @ frame
+    skew = torch.tensor([[0.0, 1.0], [-1.0, 0.0]], dtype=a.dtype)
+    assert held_fraction(a, b, g, h + skew + 99 * g) == pytest.approx(1 / 3)
+    assert held_fraction(a, b, g, torch.diag(b - a)) == 0.0
+    assert held_fraction(a, b, g, -torch.diag(b - a)) == 1.0
+    with pytest.raises(ArithmeticError):
+        held_fraction(a, a, g, h)
