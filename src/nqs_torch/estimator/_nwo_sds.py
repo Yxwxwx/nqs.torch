@@ -659,3 +659,78 @@ def decompose_p_residual(
             float(1e3 * v) for v in (np.linalg.norm(c_omitted, axis=0) / norms).tolist()
         ],
     }
+
+
+def apply_anchor_orthogonal_control(
+    S_groups: Any,
+    K_groups: Any,
+    *,
+    S_zz: Any,
+    K_zz: Any,
+    S_zf: Any,
+    K_td: Any,
+    p: int,
+    energy_center: float,
+    rank_tol: float = 1e-10,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Apply exact anchor-orthogonal moment replacement R = F - Z0 L on [T, Z0, F] group moments.
+
+    Preserves the empirical ``R^H R`` Gram block, sets ``Z0^H R = 0`` exactly, inserts exact
+    ``(S_zz, K_zz - c S_zz)`` and exact ``K_td``, and transforms back to ``[T, Z0, F]``.
+    Never clamps negative Gram eigenvalues to zero; reports explicit rank and condition numbers.
+    """
+    sg = np.array(_to_np(S_groups), copy=True)
+    kg = np.array(_to_np(K_groups), copy=True)
+    szz = _herm(_to_np(S_zz))
+    kzz = _herm(_to_np(K_zz))
+    szf = _to_np(S_zf)
+    ktd = _to_np(K_td)
+    m = szz.shape[0]
+    if sg.ndim != 3 or kg.ndim != 3 or sg.shape != kg.shape:
+        raise ValueError("S_groups and K_groups must have matching shape [G, p+2m, p+2m]")
+    dim = sg.shape[1]
+    if dim != p + 2 * m:
+        raise ValueError(f"Expected moment dim {p + 2 * m}, got {dim}")
+
+    ev_zz = scipy_linalg.eigvalsh(szz)
+    if ev_zz[0] <= rank_tol * max(float(ev_zz[-1]), 1e-30):
+        raise ValueError(f"Anchor Gram S_zz is rank-deficient (min_eig={ev_zz[0]:.3e})")
+    cond_zz = float(ev_zz[-1] / ev_zz[0])
+
+    proj = scipy_linalg.solve(szz, szf, assume_a="pos")
+    rot = np.eye(dim, dtype=sg.dtype)
+    rot[p : p + m, p + m :] = -proj
+    inv = np.eye(dim, dtype=sg.dtype)
+    inv[p : p + m, p + m :] = proj
+
+    s_rot = np.einsum("ij,gjk,kl->gil", _adj(rot), sg, rot)
+    k_rot = np.einsum("ij,gjk,kl->gil", _adj(rot), kg, rot)
+    h_rot = k_rot - float(energy_center) * s_rot
+
+    z_sl = slice(p, p + m)
+    f_sl = slice(p + m, None)
+    s_rot[:, z_sl, z_sl] = szz
+    s_rot[:, z_sl, f_sl] = 0.0
+    s_rot[:, f_sl, z_sl] = 0.0
+    h_rot[:, z_sl, z_sl] = kzz - float(energy_center) * szz
+    ktd_rot = ktd @ rot[p:, p:]
+    h_rot[:, :p, p:] = ktd_rot
+    h_rot[:, p:, :p] = _adj(ktd_rot)
+    k_rot = h_rot + float(energy_center) * s_rot
+
+    s_out = np.einsum("ij,gjk,kl->gil", _adj(inv), s_rot, inv)
+    k_out = np.einsum("ij,gjk,kl->gil", _adj(inv), k_rot, inv)
+
+    ext_s = _herm(s_out[:, p:, p:].mean(axis=0))
+    ev_ext = scipy_linalg.eigvalsh(ext_s)
+    max_ev = max(float(ev_ext[-1]), 1e-30)
+    ext_rank = int(np.sum(ev_ext > rank_tol * max_ev))
+    ext_cond = float(ev_ext[-1] / ev_ext[0]) if ev_ext[0] > 0.0 else None
+    diag = {
+        "anchor_gram_cond": cond_zz,
+        "external_rank": ext_rank,
+        "external_full_rank": bool(ext_rank == 2 * m),
+        "external_min_eig": float(ev_ext[0]),
+        "external_gram_cond": ext_cond,
+    }
+    return s_out, k_out, diag

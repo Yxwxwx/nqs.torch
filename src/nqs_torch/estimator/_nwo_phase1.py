@@ -516,7 +516,13 @@ def _select_single_a1_a2(
         if sc_eigs[0] <= rank_tol * max(float(np.linalg.norm(sc, ord=2)), 1e-30):
             raise ValueError(f"A2 rank loss in cluster [{start}:{end}]")
         e_a2, rot = scipy_linalg.eigh(kc, sc)
-        coeff_blocks.append(c_blk @ rot)
+        c_rot = c_blk @ rot
+        for col_idx in range(c_rot.shape[1]):
+            col = c_rot[:, col_idx]
+            pivot = int(np.argmax(np.abs(col)))
+            if col[pivot] < 0.0:
+                c_rot[:, col_idx] = -col
+        coeff_blocks.append(c_rot)
         block_info.append(
             {
                 "start": int(start),

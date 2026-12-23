@@ -391,10 +391,81 @@ def unpreconditioned_tangent_change(
     return xd / sqrt_metric_ext
 
 
+def compensated_source_pullback(
+    bu: torch.Tensor,
+    y_theta: torch.Tensor,
+    hy_theta: torch.Tensor,
+    y_frozen: torch.Tensor,
+    energies: torch.Tensor,
+    shifts: torch.Tensor,
+    w_mix: torch.Tensor,
+    *,
+    outside_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Plan 3.1 compensated-source residual and pullback force on Q-projected neural columns F.
+
+    For frozen physical columns ``y_frozen = Z0 @ A_z + F_k @ W`` and trial parameterization
+    ``y_theta = Z0 @ A_z + F_theta @ W = y_frozen + (F_theta - F_k) @ W``, the proximal
+    compensated-source functional
+
+        L_comp(F) = sum_i [ 0.5 * y_i^H (C - E_i) y_i + Re(y_i^H B u_i)
+                            + 0.5 * s_i * ||y_i - y_{k,i}||^2 ]
+
+    has exact Q-space residual and pullback onto ``F_theta`` (never inverting ``W``):
+
+        d_theta = Q (B U + H Y_theta - Y_theta diag(E) + (Y_theta - Y_frozen) diag(s))
+        g_F     = d_theta @ W^H
+
+    Supports real ``float64`` and complex ``complex128`` tensors. At ``Y_theta == Y_frozen``
+    (or ``shifts == 0``), ``d_theta`` reduces identically to the exact unshifted physical
+    Q-residual ``Q(B U + (H - E) Y_frozen)``.
+
+    Returns ``(g_F [B, m_heads], d_theta [B, m_roots])``.
+    """
+    if bu.ndim != 2 or y_theta.ndim != 2 or hy_theta.ndim != 2 or y_frozen.ndim != 2:
+        raise ValueError("bu, y_theta, hy_theta, y_frozen must all be 2D [B, m_roots]")
+    if not (bu.shape == y_theta.shape == hy_theta.shape == y_frozen.shape):
+        raise ValueError(
+            f"Shape mismatch: bu={bu.shape}, y_theta={y_theta.shape}, "
+            f"hy_theta={hy_theta.shape}, y_frozen={y_frozen.shape}"
+        )
+    b_rows, m_roots = bu.shape
+    if w_mix.ndim != 2 or w_mix.shape[1] != m_roots:
+        raise ValueError(f"Expected w_mix [m_heads, {m_roots}], got {tuple(w_mix.shape)}")
+
+    dtype = torch.result_type(bu, y_theta)
+    dtype = torch.result_type(torch.empty(0, dtype=dtype), hy_theta)
+    dtype = torch.result_type(torch.empty(0, dtype=dtype), y_frozen)
+    dtype = torch.result_type(torch.empty(0, dtype=dtype), w_mix)
+    if dtype.is_complex:
+        dtype = torch.complex128
+    else:
+        dtype = torch.float64
+
+    e_vec = torch.as_tensor(energies, device=bu.device, dtype=torch.float64).reshape(1, m_roots)
+    s_vec = torch.as_tensor(shifts, device=bu.device, dtype=torch.float64).reshape(1, m_roots)
+    if not (torch.isfinite(e_vec).all() and torch.isfinite(s_vec).all()):
+        raise ValueError("energies and shifts must be finite")
+
+    d_theta = (
+        bu.to(dtype)
+        + hy_theta.to(dtype)
+        - y_theta.to(dtype) * e_vec.to(dtype)
+        + (y_theta.to(dtype) - y_frozen.to(dtype)) * s_vec.to(dtype)
+    )
+    if outside_mask is not None:
+        if outside_mask.ndim != 1 or len(outside_mask) != b_rows:
+            raise ValueError("outside_mask must be 1D bool tensor matching batch size")
+        d_theta = d_theta.masked_fill(~outside_mask[:, None], 0.0)
+    g_f = d_theta @ w_mix.to(dtype).mH
+    return g_f, d_theta
+
+
 __all__ = [
     "build_nwo_design_matrix",
     "build_nwo_preconditioned_design_and_target",
     "build_nwo_tangent_operator",
+    "compensated_source_pullback",
     "eval_scaled_amplitudes",
     "nwo_block_jacobi_metric_and_pullback",
     "nwo_center_force_vjp",
