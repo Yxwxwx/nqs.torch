@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -14,12 +15,13 @@ from nqs_torch.estimator._product_guard import _jk
 from nqs_torch.gradient._product_fit import retract
 from nqs_torch.models.vibronic import Features, Identity, ProductVibronicNQS
 from nqs_torch.optimizer._projected_correction import horizontal_witness, signed_step
+from nqs_torch.optimizer._transport_metric import MetricBudget, SpeedEstimate, path_response
 from nqs_torch.sampler.vibronic import PilotMixture
 
 from .bath_response import BathResponse, _increments, residual_guide
 from .path import free_index
 from .response_probe import ResponseBank
-from .systems import pyrazine
+from .systems import PYRA_BANDS, pyrazine
 
 
 class Bank(ResponseBank):
@@ -140,6 +142,15 @@ class PolePanel:
         return wit, int((spectrum < 0).sum())
 
 
+def _metric_cursor(attempt, probe):
+    # CPU MT19937 may ignore the high 32 seed bits. Partition the low
+    # word instead. The odd panel stride permutes this word bijectively.
+    start = (1 << 31) + 12 * attempt + 4 * probe
+    if attempt < 0 or not 0 <= probe < 3 or start + 4 >= 1 << 32:
+        raise ValueError("metric panel stream exhausted")
+    return start
+
+
 class Trial:
     def __init__(self, n, target, levels, count, seed, *, enriched=False):
         op = pyrazine(n, levels)
@@ -225,6 +236,52 @@ class Trial:
     def fit_panel(self):
         x, w = self.coupled()
         return x, -2 * w.log()
+
+    def metric(self, state, cursor):
+        """Hold the fitted ket fixed, including the readout on both neighbor rows."""
+        saved = self.cursor
+        if not 0 <= saved < 1 << 31 or not 1 << 31 <= cursor < (1 << 32) - 4:
+            raise ValueError("overlapping or exhausted panel stream")
+        self.cursor = cursor
+        try:
+            return self._measure_metric(state)
+        finally:
+            self.cursor = saved
+
+    def _measure_metric(self, state):
+        tau, center, readout_matrix = state
+        x, w = self.coupled()
+        data = self.b.prepare(x)
+        cols = self.b.split(data, tau, center)
+        q, h = readout(cols, readout_matrix, data, tau)
+        v, h0, down, up = cols
+        # Differentiate H alone. Taking a derivative of the return
+        # denominators here would differentiate the ket as well.
+        dq = (down * readout_matrix[data[3][0]]).sum(1) + (up * readout_matrix[data[4][0]]).sum(1)
+        values = torch.cat((q[:, None], v @ self.mat), 1)
+        deriv = torch.cat((dq[:, None], (down + up) @ self.mat), 1)
+        action = torch.cat((h[:, None], h0 @ self.mat + tau * deriv[:, 1:]), 1)
+        s, k = moments(values, action, w)
+        response = path_response(s, k, (values.T * w.square()) @ deriv)
+        if response.unresolved:
+            return SpeedEstimate(0.0, (), unresolved=True)
+        assert response.pencil_rate is not None
+        del data, cols, v, h0, down, up, values, action, deriv
+        # Only two columns are needed on new rows. Never build a
+        # dictionary-sized evaluation Gram for the single response.
+        coeff = torch.stack((response.base, response.velocity), 1)
+        effective = self.mat @ coeff[1:]
+        check = []
+        for _ in range(3):
+            x, w = self.coupled()
+            data = self.b.prepare(x)
+            v = self.b.split(data, tau, center)[0]
+            q = (v * readout_matrix[data[2][0]]).sum(1)
+            y = (q[:, None] * coeff[0] + v @ effective) * w[:, None]
+            check.append(float(response.speed_from_columns(y)))
+        return SpeedEstimate(
+            float(response.speed(s)), tuple(check), pencil_rate=float(response.pencil_rate)
+        )
 
     def predictor(self, old, tau, ev):
         b = self.b
@@ -321,7 +378,7 @@ class Trial:
 
 
 @torch.no_grad()
-def run(dest, n, target, levels, count, seed, attempts, *, enriched=False):
+def run(dest, n, target, levels, count, seed, attempts, *, enriched=False, metric=False):
     if count < 8 or count % 8 or attempts < 1:
         raise ValueError("expected eight equal sample groups and a positive attempt budget")
     dest.mkdir(exist_ok=False)
@@ -346,25 +403,71 @@ def run(dest, n, target, levels, count, seed, attempts, *, enriched=False):
         initial=trial.initial,
         initial_seconds=time.perf_counter() - start,
     )
+    budget = MetricBudget() if metric else None
+    if budget:
+        meta["metric"] = asdict(budget)
     (dest / "config.json").write_text(json.dumps(meta))
     print(meta, flush=True)
     old = trial.start
     dt = 0.125
     records = []
     with (dest / "trial.jsonl").open("x") as out:
-        for _ in range(attempts):
+        for attempt in range(attempts):
             t0 = old[0]
             if t0 == 1 or dt < 1 / 32768:
                 break
+            probes = []
+
+            def measure(state):
+                # Reserve nonoverlapping four-panel pilot streams per probe.
+                key = _metric_cursor(attempt, len(probes))
+                est = trial.metric(state, key)
+                probes.append(dict(cursor=key, tau=state[0], **asdict(est)))
+                return est
+
+            if budget:
+                left = measure(old)
+                cap = budget.propose(min(1 - t0, dt), left)
+                while dt > cap and dt >= 1 / 32768:
+                    dt *= 0.5
+                if dt < 1 / 32768:
+                    print(
+                        json.dumps(
+                            dict(
+                                start=t0,
+                                accept=False,
+                                reason="metric unresolved",
+                                metric=probes,
+                                cursor=trial.cursor,
+                                elapsed=time.perf_counter() - start,
+                            ),
+                            allow_nan=False,
+                        ),
+                        file=out,
+                        flush=True,
+                    )
+                    break
             end = min(1.0, t0 + dt)
             events = []
             full = trial.advance(old, end, events)
             half = trial.advance(old, (t0 + end) / 2, events) if full is not None else None
-            fine = trial.advance(half[0], end, events) if half is not None else None
+            refused = (
+                budget is not None
+                and half is not None
+                and budget.veto(dt, measure(half[0]), remaining=dt / 2)
+            )
+            fine = trial.advance(half[0], end, events) if half is not None and not refused else None
+            refused = refused or (
+                budget is not None
+                and fine is not None
+                and budget.veto(dt, measure(fine[0]), remaining=0.0)
+            )
             dist = ov = None
             if fine is not None and full is not None:
                 (dist, _), (_, ov) = trial.distance([fine[0], full[0], old])
-            accept = dist is not None and ov is not None and ov >= 0.9 and dist <= 0.01
+            accept = (
+                not refused and dist is not None and ov is not None and ov >= 0.9 and dist <= 0.01
+            )
             row = dict(
                 start=t0,
                 end=end,
@@ -375,6 +478,8 @@ def run(dest, n, target, levels, count, seed, attempts, *, enriched=False):
                 events=events,
                 elapsed=time.perf_counter() - start,
             )
+            if budget:
+                row.update(metric=probes, metric_veto=refused)
             print(json.dumps(row, allow_nan=False), file=out, flush=True)
             print(t0, end, accept, events[-1].get("reject"), row["elapsed"], flush=True)
             if accept:
@@ -397,7 +502,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("dest", type=Path)
     p.add_argument("n", type=int)
-    p.add_argument("target", choices=["plus0", "nu1", "nu6a_nu1"])
+    p.add_argument("target", choices=tuple(PYRA_BANDS))
     p.add_argument("--levels", type=int, default=16)
     p.add_argument("--count", type=int, default=16384)
     p.add_argument("--seed", type=int, required=True)
@@ -406,5 +511,10 @@ if __name__ == "__main__":
         "--enriched",
         action="store_true",
         help="Include passive neighbors and their return profiles",
+    )
+    p.add_argument(
+        "--metric",
+        action="store_true",
+        help="Limit steps by frozen-chart response and check the realized midpoint and endpoint",
     )
     run(**vars(p.parse_args()))

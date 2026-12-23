@@ -18,6 +18,8 @@ from nqs_torch.models.vibronic import (
 )
 from nqs_torch.sampler.vibronic import DeterminantGuide, ProductGuide
 
+from .systems import pyrazine_label
+
 
 class ChargeFeatures(nn.Module):
     frame: torch.Tensor
@@ -74,7 +76,7 @@ def _surface_products(op, target, m, *, response=False):
     elif target in ("gs", "16"):
         label = (0,) * op.modes
     else:
-        label = (1, int(target == "nu6a_nu1"), int(target != "plus0")) + (0,) * (op.modes - 3)
+        label = pyrazine_label(target, op.modes)
     if response:
         return oscillator_responses(h, op.offset, op.parity, label, m + 1, total=op.total)
     device = e.device

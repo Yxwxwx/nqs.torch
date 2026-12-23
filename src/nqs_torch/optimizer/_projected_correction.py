@@ -69,11 +69,7 @@ def horizontal_witness(s, k, *, rtol=1.0e-9):
     return HorizontalWitness(len(matrix), torch.where(sv[-1] > floor, sign, 0.0), sv[-1])
 
 
-def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=None):
-    if damping < 0:
-        raise ValueError("negative tolerance")
-    a, t, e, matrix, z = _horizontal(s, k, rtol, energy)
-    rhs = -(t.mH @ (z @ a)).real
+def _factor(matrix, hermitian, damping):
     sym = 0.5 * (matrix + matrix.T)
     if hermitian:
         eig, v = torch.linalg.eigh(sym)
@@ -84,6 +80,15 @@ def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=No
         left, right = left_vectors.T, r.T
     den = sigma.square() + damping**2
     inverse = torch.where(den > 0, sigma / den, 0.0)
+    return eig, left, right, sigma, inverse
+
+
+def signed_step(s, k, *, hermitian=False, rtol=1.0e-9, damping=1.0e-8, energy=None):
+    if damping < 0:
+        raise ValueError("negative tolerance")
+    a, t, e, matrix, z = _horizontal(s, k, rtol, energy)
+    rhs = -(t.mH @ (z @ a)).real
+    eig, left, right, _, inverse = _factor(matrix, hermitian, damping)
     coeff = right @ ((left @ rhs) * inverse)
     skew = (matrix - matrix.T).norm() / matrix.norm().clamp_min(1.0e-16)
     return SignedStep(

@@ -22,7 +22,7 @@ from .bath_response import BathResponse, residual_guide
 from .ledger import emit, require
 from .path import free_index
 from .seal import digest
-from .systems import pyrazine
+from .systems import PYRA_BANDS, pyrazine
 
 
 def measures(energy_stream, residual_stream, observable_stream, scale, p_ref, a_ref):
@@ -90,9 +90,7 @@ class Control:
 def run(folder, ref, dest, seed):
     tic = time.perf_counter()
     c, last = restore(folder)
-    require(
-        last["tau"] == 1.0 and c["target"] in ("nu1", "plus0"), "need a complete paired bath state"
-    )
+    require(last["tau"] == 1.0 and c["target"] in PYRA_BANDS, "need a complete paired bath state")
     op = pyrazine(c["n"], c["levels"])
     idx = free_index(op, c["target"])
     require(c["free_index"] == idx and c["sign"] == (-1) ** idx, "wrong anchor")

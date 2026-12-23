@@ -23,7 +23,7 @@ from .bath_response import BathResponse
 from .ledger import emit, require
 from .path import free_index
 from .seal import digest
-from .systems import pyrazine
+from .systems import PYRA_BANDS, pyrazine
 
 
 def sparse_reference(rows, amplitudes, rotation):
@@ -116,7 +116,7 @@ def run(folder, ref, dest, seed):
     n, levels = c["n"], c["levels"]
     op = pyrazine(n, levels)
     index = free_index(op, c["target"])
-    require(index == c["free_index"] and c["target"] in ("plus0", "nu1"), "wrong endpoint")
+    require(index == c["free_index"] and c["target"] in PYRA_BANDS, "wrong endpoint")
     b = BathResponse(op, index, capacity=32768, relaxed=c["relaxed"], enriched=c["enriched"])
     state = Bank(b, 1.0, last["center"], last["frame"], c["seed"]).freeze(last["theta"])
     rotation = b.frame.rotation

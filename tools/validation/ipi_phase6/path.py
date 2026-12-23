@@ -14,17 +14,18 @@ from nqs_torch.models.vibronic import low_products
 from nqs_torch.sampler.vibronic import stencil_guide
 
 from .step import make, sync
+from .systems import PYRA_BANDS, pyrazine_label
 
 
 def free_index(op, target):
-    if target in ("nu1", "nu6a_nu1"):
-        label = (1, int(target == "nu6a_nu1"), 1) + (0,) * (op.modes - 3)
+    if target in PYRA_BANDS:
+        label = pyrazine_label(target, op.modes)
         values = torch.linalg.eigvalsh(op.local_matrices())
         for index, (_, occ) in enumerate(low_products(values, op.offset, op.parity, 128)):
             if occ == label:
                 return index
         raise ValueError("anchor absent from the first 128 free branches")
-    if target in ("gs", "plus0", "opt0", "opt1"):
+    if target in ("gs", "opt0", "opt1"):
         return int(target == "opt1")
     return int(target)
 

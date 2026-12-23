@@ -21,6 +21,23 @@ def bedt(negative=False, device=None):
     )
 
 
+# Occupations in the displaced S1 normal modes (10a, 6a, 1, 9a).
+# On the positive joint parity branch the 10a occupation must be odd.
+PYRA_BANDS = {
+    "plus0": (1, 0, 0, 0),
+    "nu6a": (1, 1, 0, 0),
+    "nu1": (1, 0, 1, 0),
+    "nu6a_nu1": (1, 1, 1, 0),
+}
+
+
+def pyrazine_label(target: str, modes: int) -> tuple[int, ...]:
+    """Specify a free product, without prescribing its final spectral order."""
+    if target not in PYRA_BANDS or not 4 <= modes <= 24:
+        raise ValueError("unknown pyrazine band or unsupported bath size")
+    return PYRA_BANDS[target] + (0,) * (modes - 4)
+
+
 def pyrazine(n, levels, *, shifted=False, device=None):
     # Heidelberg pyrmod.op linear bath in file order. S1 first.
     freq = [
