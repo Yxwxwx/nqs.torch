@@ -266,7 +266,7 @@ def build_rescore_csv(repair_out: Path, dmrg_e: np.ndarray) -> list[dict[str, An
             cres = blk.get("C_residual_mEh") or [None, None, None]
             valid_c = [float(v) for v in cres if v is not None]
             diag = aud.get("diagnostics", {}).get(arm, {})
-            shares = diag.get("max_group_denominator_share") or []
+            shares = diag.get("B", {}).get("max_group_denominator_share") or []
             rows.append(
                 {
                     "run_tag": run_tag,
@@ -304,9 +304,9 @@ def build_matched_budget_csv(repair_out: Path, dmrg_e: np.ndarray) -> list[dict[
     entries = [
         ("orig10_pre500", "judge_orig10_pre500", "original_shifted_nwo"),
         ("trace4_pre500", "judge_trace4_pre500", "physical_trace_correct"),
-        ("comp10_pre500", "judge_comp10_pre500", "compensated_source_s0.6"),
+        ("comp10_pre500", "judge_comp10_pre500", "compensated_source"),
         ("trace4_final", "judge_trace4_final", "physical_trace_correct"),
-        ("comp10_final", "judge_comp10_final", "compensated_source_s0.6"),
+        ("comp10_final", "judge_comp10_final", "compensated_source"),
     ]
     for run_name, judge_name, method in entries:
         sp = repair_out / run_name / "summary.json"
@@ -330,8 +330,11 @@ def build_matched_budget_csv(repair_out: Path, dmrg_e: np.ndarray) -> list[dict[
                 {
                     "run_name": run_name,
                     "method": method,
-                    "start_attempt": s.get("start_attempt"),
-                    "steps": s.get("steps"),
+                    "downshift_Eh": s.get("downshift_Eh"),
+                    "source_schema": s.get("schema"),
+                    "start_attempt": s.get("start_attempt", s.get("source_attempt")),
+                    "steps": s.get("steps", s.get("correction_attempts")),
+                    "wall_match_verified": False,
                     "accepted_steps": s.get("accepted_steps", s.get("accepted")),
                     "train_seconds": s.get("seconds", s.get("seconds_excluding_load_io")),
                     "judge_law": law,

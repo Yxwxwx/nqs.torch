@@ -1,12 +1,11 @@
 """Plan 3.1 compensated-source NWO development trainer.
 
-Minimizes the proximal shifted half-Hylleraas functional with frozen physical columns
+Uses bounded trial steps for the proximal shifted half-Hylleraas functional with frozen physical columns
 ``Y_k = Z^0 A_{z,k} + F_k W_k`` and trial parameterization ``Y_theta = Y_k + (F_theta - F_k) W_k``:
 
     (C - E_i + s_i) y_{k+1,i} = -B u_i + s_i y_{k,i}
 
-so that a safely positive-definite downshift ``s_i > 0`` stabilizes the inner problem
-while vanishing identically at the fixed point ``Y_theta = Y_k``.
+The proximal force vanishes at Y_theta = Y_k. No claim of global positivity.
 
 Development runner only: no DMRG access, no modification of historical Phase 3 locks.
 """
@@ -32,7 +31,9 @@ from tools.validation.nwo_phase0.common import model_parameter_digest
 from tools.validation.nwo_phase3.cli import _build_nwo_trainer_from_cfg
 from tools.validation.nwo_phase3.lock import load_and_verify_lock
 
-from .correct import Correction, filehash, rayleigh
+from .binding import bind, restore_development
+from .correct import Correction, filehash
+from .trust import head_metric, paired_trace, ritz_rotation, trusted_step
 
 
 class CompensatedSourceCorrection(Correction):
@@ -43,6 +44,7 @@ class CompensatedSourceCorrection(Correction):
         trainer,
         *,
         downshift: float = 0.6,
+        accept_se: float = 1.0,
         groups: int = 4,
         outer: int = 512,
         pool: int = 4,
@@ -65,6 +67,10 @@ class CompensatedSourceCorrection(Correction):
         )
         if not np.isfinite(downshift) or downshift < 0.0:
             raise ValueError("downshift must be finite and non-negative")
+        if not np.isfinite(accept_se) or accept_se < 0:
+            raise ValueError("accept_se must be finite and nonnegative")
+        self.frozen_a = None
+        self.accept_se = accept_se
         self.downshift = float(downshift)
         self.shifts = torch.full((self.m,), self.downshift, dtype=torch.float64, device=self.dev)
         self.e_k: torch.Tensor | None = None
@@ -83,40 +89,72 @@ class CompensatedSourceCorrection(Correction):
 
     @torch.no_grad()
     def fit(self, i: int) -> dict:
-        info = super().fit(i)
+        if self.frozen_a is None:
+            info = super().fit(i)
+        else:
+            if i != 0:
+                raise ValueError("frozen A is valid only at the block origin")
+            self.a, primary, mats, info = self.frozen_a
         # Freeze current neural heads for Y_k = Z0 @ A_z + F_k @ W (no H F_k needed).
         self.frozen_family = copy.deepcopy(self.t.family).to(self.dev)
         self.frozen_family.eval()
         for p in self.frozen_family.parameters():
             p.requires_grad_(False)
 
-        # Estimate frozen root energies E_k on an independent pilot panel.
-        mats = self.moments(self.panels(i, "comp_fit_e", self.groups), i, "comp_fit_e", self.a)
-        g, k = mats.mean(0)
-        _, lam, cond = rayleigh(g, k)
-        e_diag = (torch.diagonal(k).real / torch.diagonal(g).real.clamp_min(1e-30)) + self.c
-        self.e_k = e_diag.detach().to(torch.float64)
+        # Whiten in one common metric and rotate T, Z and F together. The
+        # legacy pilot is independent. Frozen-A mode deliberately keeps the A fit
+        # and both of its split estimates; none is independent validation.
+        if self.frozen_a is None:
+            mats = self.moments(self.panels(i, "comp_fit_e", self.groups), i, "comp_fit_e")
+            g, k = mats.mean(0)
+        else:
+            g, k = primary
+        e, rot, cond = ritz_rotation(self.a.mH @ g @ self.a, self.a.mH @ k @ self.a)
+        self.a = (self.a @ rot).detach()
+        self.e_k = e + self.c
+        p = self.t.reference.p
+        d = self.a[p:]
+        wn = self.a[-self.m :]
+        az = self.a[p : p + self.m]
 
-        # Report normalized W contribution on the frozen columns.
-        p_dim = self.t.reference.p
-        w_mix = self.a[p_dim + self.m :]
-        az = self.a[p_dim : p_dim + self.m]
-        b = self.panels(i, "comp_w_diag", 1)[0]
-        v, w, _ = self.rows(b, i, "comp_w_diag", 0)
-        x_tot = v @ self.a
-        f_part = v[:, p_dim + self.m :] @ w_mix
-        z_part = v[:, p_dim : p_dim + self.m] @ az
-        tot_norm = torch.sqrt((w[:, None] * x_tot.square()).sum(dim=0).clamp_min(1e-30))
-        f_norm = torch.sqrt((w[:, None] * f_part.square()).sum(dim=0))
-        z_norm = torch.sqrt((w[:, None] * z_part.square()).sum(dim=0))
+        def norm(c, G):
+            return (c.mH @ G @ c).diagonal().real.clamp_min(0.0).sqrt().cpu().tolist()
+
+        # This diagnostic does not assign LMCT character or infer full-Q definiteness.
+        def spectrum(G, K):
+            return ritz_rotation(G[p:, p:], K[p:, p:])[0] + self.c
+
+        try:
+            lam = spectrum(g, k)
+            half = [float(spectrum(*x.mean(0))[0]) for x in torch.tensor_split(mats, 2)]
+            margins = lam[0] - self.e_k + self.shifts
+            diagnostics = {
+                "status": "pilot_only",
+                "spectrum_Eh": lam.tolist(),
+                "min_halves_Eh": half,
+                "per_root_shifted_margin_Eh": margins.tolist(),
+                "minimum_half_margin_Eh": min(half) - float((self.e_k - self.shifts).max()),
+                "n_low_modes_per_root": (lam[:, None] < self.e_k - self.shifts).sum(0).tolist(),
+            }
+        except ValueError:
+            diagnostics = {"status": "unresolved_gram"}
+        gdd = g[p:, p:]
+        ev = torch.linalg.eigvalsh((d.mH @ gdd @ d + (d.mH @ gdd @ d).mH) * 0.5)
         info.update(
             downshift_Eh=self.downshift,
-            frozen_energies_Eh=self.e_k.cpu().tolist(),
+            frozen_energies_Eh=self.e_k.tolist(),
             fit_G_cond=cond,
-            w_norm_fraction=(f_norm / tot_norm).cpu().tolist(),
-            z0_norm_fraction=(z_norm / tot_norm).cpu().tolist(),
+            W_singular_values=torch.linalg.svdvals(wn).tolist(),
+            w_norm_fraction=norm(wn, g[-self.m :, -self.m :]),
+            z0_norm_fraction=norm(az, g[p : p + self.m, p : p + self.m]),
+            y_singular_values=ev.clamp_min(0).sqrt().tolist(),
+            physical_reference_singular_values=torch.linalg.svdvals(self.a[:p]).tolist(),
+            projected_curvature=diagnostics,
         )
         return info
+
+    def step(self, i):
+        return trusted_step(self, i)
 
     def propose(self, i: int):
         t = self.t
@@ -156,7 +194,9 @@ class CompensatedSourceCorrection(Correction):
         # Positive pattern-mean diagonal preconditioner for C - E_i + s_i.
         d_pat = pattern_mean_diagonal(t.H, x)
         w_row_sq = (w_k.square()).sum(dim=1)  # [m_heads]
-        floor = max(float(w_row_sq.max()) * 1e-4, 1e-8, self.metric_inertia)
+        metric = head_metric(
+            d_pat, self.e_k, self.shifts, w_k, self.metric_floor, self.metric_inertia
+        )
 
         directions = []
         slopes = []
@@ -167,8 +207,7 @@ class CompensatedSourceCorrection(Correction):
                 slopes.append(0.0)
                 caps.append(0.0)
                 continue
-            diag_shift = (d_pat - self.e_k[a] + self.shifts[a]).clamp_min(self.metric_floor)
-            metric_col = diag_shift * w_row_sq[a].clamp_min(floor)
+            metric_col = metric[:, a]
             design, y, sqrt_m, _ = build_nwo_preconditioned_design_and_target(
                 t.heads[a],
                 x,
@@ -218,6 +257,7 @@ def run_compensated(trainer, args, out: Path, meta: dict) -> dict:
     pilot = CompensatedSourceCorrection(
         trainer,
         downshift=args.downshift,
+        accept_se=args.accept_se,
         groups=args.groups,
         outer=args.outer,
         pool=args.pool,
@@ -227,8 +267,12 @@ def run_compensated(trainer, args, out: Path, meta: dict) -> dict:
         repeat=args.repeat,
         readout=args.readout,
     )
+    if args.balanced_a is not None:
+        pilot.frozen_a = bind(args.balanced_a, pilot, meta)
     fits = [pilot.fit(0)]
-    start_a = pilot.a.cpu().numpy()
+    start_a = pilot.a.detach().clone()
+    held = pilot.panels(0, "outer-fixed-holdout", pilot.groups)
+    pre = pilot.moments(held, 0, "outer-fixed-holdout", start_a)
     before = pilot.measure(0, "check-before")
     records = []
     with (out / "steps.jsonl").open("w", encoding="utf-8") as log:
@@ -240,14 +284,21 @@ def run_compensated(trainer, args, out: Path, meta: dict) -> dict:
                 fits.append(pilot.fit(i))
             records.append(rec)
             log.write(json.dumps(rec, allow_nan=False) + "\n")
+            log.flush()
+    post = pilot.moments(held, 0, "outer-fixed-holdout", start_a)
+    paired = paired_trace(pre, post)
+    pilot.a = start_a
     after_same = pilot.measure(args.steps + 1, "check-same")
-    end_fit = pilot.fit(args.steps + 2)
-    end_a = pilot.a.cpu().numpy()
-    after_refit = pilot.measure(args.steps + 3, "check-refit")
+    if pilot.frozen_a is None:
+        fits.append(pilot.fit(args.steps + 2))
+        after_refit = pilot.measure(args.steps + 3, "check-refit")
+    else:
+        after_refit = None
+    end_a = pilot.a.detach().cpu().clone()
     if trainer.device.type == "cuda":
         torch.cuda.synchronize(trainer.device)
     summary = {
-        "schema": "nwo.repair.compensated.v1",
+        "schema": "nwo.repair.compensated.v2",
         "scope": "development only; Plan 3.1 compensated-source NWO; not a blind audit",
         "parent": {
             "lock": meta["lock"],
@@ -270,7 +321,10 @@ def run_compensated(trainer, args, out: Path, meta: dict) -> dict:
         "metric_inertia": args.metric_inertia,
         "period": args.period,
         "repeat": args.repeat,
-        "fits": fits + [end_fit],
+        "fits": fits,
+        "terminal_columns": "refit" if pilot.frozen_a is None else "held_start_only",
+        "accept_se": args.accept_se,
+        "paired_held_start_gauge": paired,
         "before_fixed_trace": before,
         "after_same_columns_trace": after_same,
         "after_refit_trace": after_refit,
@@ -294,7 +348,7 @@ def run_compensated(trainer, args, out: Path, meta: dict) -> dict:
         "model_digest": summary["model_digest"],
         "log_scales": trainer.log_scales,
         "coefficients_raw": end_a,
-        "initial_coefficients_raw": start_a,
+        "initial_coefficients_raw": start_a.cpu(),
         "summary": summary,
     }
     torch.save(checkpoint, out / "development.pt")
@@ -311,6 +365,10 @@ def main() -> None:
     parser.add_argument("--readout", choices=("sds", "full"), default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--balanced-a", type=Path, help="One short block on checked, frozen A. No implicit re-fit."
+    )
+    parser.add_argument("--accept-se", type=float, default=1.0)
     parser.add_argument("--downshift", type=float, default=0.6)
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--outer", type=int, default=512)
@@ -324,6 +382,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.out_dir.exists() or args.out_dir.is_symlink():
         raise FileExistsError(args.out_dir)
+    if args.balanced_a is not None and args.steps > args.period:
+        parser.error("a frozen A requires steps <= period; run a fresh A between blocks")
     if args.steps < 1 or args.period < 1:
         raise ValueError("invalid branch length")
     lock = load_and_verify_lock(args.lock, arm=args.arm, seed=args.seed)
@@ -335,10 +395,14 @@ def main() -> None:
     t, _ = _build_nwo_trainer_from_cfg(
         directory, cfg, arm=args.arm, seed=args.seed, device=torch.device(args.device)
     )
-    ck = t.load_checkpoint(args.checkpoint)
+    ck = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    if ck.get("schema") == "nwo.repair.development.v1":
+        restore_development(t, ck, filehash(args.lock), cfg)
+    else:
+        ck = t.load_checkpoint(args.checkpoint)
     if (
         ck["case_id"] != t.spec.case_id
-        or ck["target"] != t.target
+        or ck.get("target", t.target) != t.target
         or ck["width"] != cfg["model"]["width"]
         or ck["sets"] != cfg["model"]["sets"]
         or ck["model_digest"] != model_parameter_digest(t.family)

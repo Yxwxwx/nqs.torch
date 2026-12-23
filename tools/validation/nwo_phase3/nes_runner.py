@@ -20,6 +20,7 @@ from nqs_torch.memory import MemoryPolicy
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import BoundedSGD, MinSR
 from nqs_torch.sampler import NESMetropolis
+from nqs_torch.sampler._multistate import MeasureSamplerState, TupleSamplerState
 from nqs_torch.sampler.rules import CompositeRule, ConstrainedRule, UniformExcitationRule
 from nqs_torch.vqs import MultiState
 from tools.validation.nwo_phase0.common import (
@@ -152,18 +153,15 @@ class Phase3NESRunner:
             }
 
     def save_checkpoint(self, path: Path, *, extra: dict[str, Any] | None = None) -> None:
-        # Capture sampler chain state and RNG states for exact segmented resume.
+        # Capture sampler chain state (with explicit kind) and RNG states for exact segmented resume.
         sampler_state = None
         if hasattr(self.state, "sampler_state") and self.state.sampler_state is not None:
             st = self.state.sampler_state
-            sampler_state = (
-                {
-                    k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
-                    for k, v in st.__dict__.items()
-                }
-                if hasattr(st, "__dict__")
-                else st
-            )
+            raw_st = st.get_state() if hasattr(st, "get_state") else dict(st.__dict__)
+            sampler_state = {
+                k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
+                for k, v in raw_st.items()
+            }
         rng_states: dict[str, Any] = {}
         for attr in ("_sampler_rng", "_estimator_rng", "sampler_rng", "estimator_rng"):
             g = getattr(self.state, attr, None)
@@ -180,6 +178,7 @@ class Phase3NESRunner:
             "accepted_steps": self.accepted_steps,
             "rejected_steps": self.rejected_steps,
             "exception_steps": self.exception_steps,
+            "consecutive_exceptions": self.consecutive_exceptions,
             "engine_iteration": int(getattr(self.engine, "iteration", 0)),
             "model_state_dict": {
                 k: (v.detach().cpu().clone() if isinstance(v, torch.Tensor) else v)
@@ -203,6 +202,14 @@ class Phase3NESRunner:
             raise ValueError(f"Unsupported NES checkpoint schema: {ckpt.get('schema')}")
         if int(ckpt["seed"]) != self.seed:
             raise ValueError(f"NES checkpoint seed mismatch: {ckpt['seed']} != {self.seed}")
+        if "case_id" in ckpt and str(ckpt["case_id"]) != self.spec.case_id:
+            raise ValueError(
+                f"NES checkpoint case_id mismatch: {ckpt['case_id']} != {self.spec.case_id}"
+            )
+        if "width" in ckpt and int(ckpt["width"]) != self.width:
+            raise ValueError(f"NES checkpoint width mismatch: {ckpt['width']} != {self.width}")
+        if "sets" in ckpt and int(ckpt["sets"]) != self.sets:
+            raise ValueError(f"NES checkpoint sets mismatch: {ckpt['sets']} != {self.sets}")
 
         self.family.load_state_dict(
             {
@@ -210,20 +217,69 @@ class Phase3NESRunner:
                 for k, v in ckpt["model_state_dict"].items()
             }
         )
+        if "model_digest" in ckpt:
+            actual_digest = model_parameter_digest(self.family)
+            if str(ckpt["model_digest"]) != actual_digest:
+                raise ValueError(
+                    f"NES checkpoint model_digest mismatch: {ckpt['model_digest']} != {actual_digest}"
+                )
         self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        for st_val in self.optimizer.state.values():
+            if isinstance(st_val, dict):
+                for k, v in st_val.items():
+                    if isinstance(v, torch.Tensor):
+                        st_val[k] = v.to(self.device)
+
         self.attempt = int(ckpt["attempt"])
         self.accepted_steps = int(ckpt["accepted_steps"])
         self.rejected_steps = int(ckpt["rejected_steps"])
         self.exception_steps = int(ckpt["exception_steps"])
+        self.consecutive_exceptions = int(ckpt.get("consecutive_exceptions", 0))
         if hasattr(self.engine, "iteration"):
             self.engine.iteration = int(ckpt.get("engine_iteration", self.accepted_steps))
 
-        if ckpt.get("sampler_state") is not None and hasattr(self.state, "sampler_state"):
-            saved_st = ckpt["sampler_state"]
-            cur_st = self.state.sampler_state
-            if isinstance(saved_st, dict) and cur_st is not None and hasattr(cur_st, "__dict__"):
-                for k, v in saved_st.items():
-                    setattr(cur_st, k, v.to(self.device) if isinstance(v, torch.Tensor) else v)
+        saved_st = ckpt.get("sampler_state")
+        if saved_st is not None and hasattr(self.state, "sampler_state"):
+            if not isinstance(saved_st, dict):
+                raise TypeError(
+                    f"Expected dict for NES sampler_state, got {type(saved_st).__name__}"
+                )
+            # Legacy v1 checkpoints omitted 'kind'; migrate bare dicts explicitly as TupleSamplerState.
+            kind = str(saved_st.get("kind", "TupleSamplerState"))
+            if kind == "TupleSamplerState":
+                cfg = saved_st["configurations"]
+                if not isinstance(cfg, torch.Tensor) or cfg.ndim != 3:
+                    raise ValueError(
+                        f"TupleSamplerState configurations must be 3D [C, K, L], got {getattr(cfg, 'shape', None)}"
+                    )
+                n_sites = len(self.H.space.dims)
+                if cfg.shape[1] != self.spec.n_roots or cfg.shape[2] != n_sites:
+                    raise ValueError(
+                        f"TupleSamplerState shape {tuple(cfg.shape)} incompatible with "
+                        f"(n_roots={self.spec.n_roots}, n_sites={n_sites})"
+                    )
+                rebuilt = TupleSamplerState(
+                    configurations=cfg.to(device=self.device, dtype=torch.int64).clone(),
+                    sweeps=int(saved_st.get("sweeps", 0)),
+                    accepted=int(saved_st.get("accepted", 0)),
+                    attempts=int(saved_st.get("attempts", 0)),
+                    guide_identity=saved_st.get("guide_identity"),
+                    needs_burn_in=bool(saved_st.get("needs_burn_in", False)),
+                )
+                self.state.sampler_state = rebuilt
+            elif kind == "MeasureSamplerState":
+                cfg = saved_st["configurations"]
+                rebuilt_m = MeasureSamplerState(
+                    configurations=cfg.to(device=self.device, dtype=torch.int64).clone(),
+                    sweeps=int(saved_st.get("sweeps", 0)),
+                    accepted=int(saved_st.get("accepted", 0)),
+                    attempts=int(saved_st.get("attempts", 0)),
+                    guide_identity=saved_st.get("guide_identity"),
+                    needs_burn_in=bool(saved_st.get("needs_burn_in", False)),
+                )
+                self.state.sampler_state = rebuilt_m
+            else:
+                raise ValueError(f"Unsupported NES sampler_state kind: {kind!r}")
 
         for attr, st_bytes in (ckpt.get("rng_states") or {}).items():
             g = getattr(self.state, attr, None)
