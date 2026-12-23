@@ -173,3 +173,38 @@ def test_additive_response_matches_original_coordinates_and_rejects_invalid_sour
         )
     with pytest.raises(ValueError, match="duplicate anchor"):
         FrozenBath(op, cfg, dict(item, patches=[dict(patch, coeff=coeff + 1)]))
+
+
+def test_schur_window_matches_ordered_roots_and_clips_one_sided_bounds(monkeypatch):
+    from tools.validation.ipi_phase6 import bath_window
+
+    h, flip, tau, matrix = _fixture()
+    monkeypatch.setattr(bath_window, "local", lambda modes, levels: (h, flip, None))
+    rows, _ = bath_angle._low_strings(np.diagonal(h[0, 1:], axis1=1, axis2=2), 32, 0)
+    exact = np.linalg.eigvalsh(matrix)
+    window = 0.005
+
+    def measure(words, energy):
+        return bath_window.spectral_window(
+            4, 4, tau, passive=words, low_count=32, energy=energy, window=window, first=0, last=4
+        )
+
+    for offset in (-0.001, 0.001):
+        energy = exact[2] + offset
+        result = measure(rows, energy)
+        assert result["derivative"] >= 1
+        bounds = result["intervals"]
+        assert [r["index"] for r in bounds] == list(range(5))
+        for i, record in enumerate(bounds):
+            a, b = record["low"], record["high"]
+            if a is not None:
+                assert -window <= a <= window and a <= exact[i] - energy
+            if b is not None:
+                assert -window <= b <= window and b >= exact[i] - energy
+        left, right = bounds[2]["low"], bounds[2]["high"]
+        assert left is not None and right is not None
+        assert left <= -offset <= right and left * right > 0
+        assert (bounds[0]["low"], bounds[0]["high"]) == (None, -window)
+        assert (bounds[4]["low"], bounds[4]["high"]) == (window, None)
+    with pytest.raises(ValueError, match="invalid"):
+        measure(rows * 0, exact[2])
