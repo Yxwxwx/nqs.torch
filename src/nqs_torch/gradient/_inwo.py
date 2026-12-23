@@ -88,6 +88,7 @@ class INWOProjectedSystem:
     n_params: int
     n_rows: int
     is_complex: bool
+    u_tilde: torch.Tensor | None = None  # [B, r_B] frozen weighted projector basis
 
 
 def inwo_projected_design_and_force(
@@ -140,6 +141,9 @@ def inwo_projected_design_and_force(
             n_params=n_params,
             n_rows=n_rows,
             is_complex=is_c,
+            u_tilde=torch.empty(
+                (n_rows, 0), dtype=torch.complex128 if is_c else torch.float64, device=x.device
+            ),
         )
 
     x_ext = x[ext_idx]
@@ -204,6 +208,7 @@ def inwo_projected_design_and_force(
             n_params=n_params,
             n_rows=n_rows,
             is_complex=is_c,
+            u_tilde=u_tilde.detach(),
         )
 
     # Nested two-stage common-projector force:
@@ -224,6 +229,247 @@ def inwo_projected_design_and_force(
         n_params=n_params,
         n_rows=n_rows,
         is_complex=is_c,
+        u_tilde=u_tilde.detach(),
+    )
+
+
+def compute_dual_clip_step(
+    d: torch.Tensor,
+    Ad: torch.Tensor,
+    *,
+    base_lr: float = 1.0,
+    max_param_step: float = 0.4,
+    max_amp_change: float = 0.4,
+) -> tuple[float, float, float]:
+    """Compute simultaneous dual-clipped initial step ``eta_0`` on UNSCALED ``d`` and ``Ad``.
+
+    Returns ``(eta_0, d_norm, ad_norm)`` where:
+        ``eta_0 = min(base_lr, max_param_step / ||d||, max_amp_change / ||Ad||)``.
+    Returns ``(0.0, d_norm, ad_norm)`` if ``d`` or ``Ad`` is non-finite or ``||d|| == 0``.
+    """
+    if not (bool(torch.isfinite(d).all()) and bool(torch.isfinite(Ad).all())):
+        return 0.0, float("nan"), float("nan")
+    d_norm = float(d.norm().item())
+    ad_norm = float(Ad.norm().item())
+    if d_norm <= 0.0 or not (d_norm < float("inf")) or not (ad_norm < float("inf")):
+        return 0.0, d_norm, ad_norm
+    eta = float(base_lr)
+    if max_param_step > 0.0 and d_norm > 0.0:
+        eta = min(eta, float(max_param_step) / d_norm)
+    if max_amp_change > 0.0 and ad_norm > 0.0:
+        eta = min(eta, float(max_amp_change) / ad_norm)
+    return max(0.0, eta), d_norm, ad_norm
+
+
+@torch.no_grad()
+def evaluate_inwo_projected_loss(
+    model_head: torch.nn.Module,
+    x: torch.Tensor,
+    u_tilde: torch.Tensor,
+    h_src: torch.Tensor,
+    M_diag: torch.Tensor,
+    weights: torch.Tensor,
+    outside_mask: torch.Tensor,
+    log_scale: torch.Tensor | float,
+    *,
+    source_multiplier: torch.Tensor | None = None,
+    chunk_size: int = 256,
+    force_complex: bool = False,
+) -> float:
+    """Evaluate exact nonlinear projected functional ``L(theta)`` on a frozen pool.
+
+    ``xi(theta) = Q_w sqrt(w) F_theta`` (zero on core rows), and
+    ``L(theta) = 0.5 * xi^H M xi + Re[ xi^H (sqrt(w) h_src * mult) ]``.
+    Requires ONLY network forward passes (zero HF and zero Jacobian).
+    Its directional derivative along ``theta + eta d`` at ``eta = 0`` is ``-g^T d``.
+    """
+    n_rows = len(x)
+    ext_idx = outside_mask.nonzero(as_tuple=False).reshape(-1)
+    if len(ext_idx) == 0:
+        return 0.0
+    x_ext = x[ext_idx]
+    f_ext = torch.cat(
+        [
+            eval_scaled_amplitudes(model_head, chunk, log_scale)
+            for chunk in x_ext.split(max(1, int(chunk_size)))
+        ],
+        dim=0,
+    ).reshape(-1)
+    is_c = bool(force_complex or f_ext.is_complex() or u_tilde.is_complex() or h_src.is_complex())
+    dtype = torch.complex128 if is_c else torch.float64
+
+    f_full = torch.zeros(n_rows, dtype=dtype, device=x.device)
+    f_full[ext_idx] = f_ext.to(dtype)
+
+    sw = weights.to(device=x.device, dtype=torch.float64).sqrt().to(dtype)
+    m_t = M_diag.to(device=x.device, dtype=torch.float64).to(dtype)
+    h_t = h_src.to(device=x.device, dtype=dtype).reshape(-1)
+    u_t = u_tilde.to(device=x.device, dtype=dtype)
+
+    xi = _apply_thin_project(u_t, sw * f_full)
+    quad = 0.5 * (xi.conj() * (m_t * xi)).real.sum()
+    if source_multiplier is not None:
+        mult = source_multiplier.to(device=x.device, dtype=torch.float64).reshape(-1).to(dtype)
+        lin = (xi.conj() * (sw * h_t * mult)).real.sum()
+    else:
+        lin = (xi.conj() * (sw * h_t)).real.sum()
+    return float((quad + lin).item())
+
+
+@dataclass(frozen=True)
+class INWOStepAcceptanceResult:
+    """Diagnostics for dual-clipped step with actual nonlinear functional backtracking."""
+
+    accepted: bool
+    eta_0: float
+    eta_applied: float
+    d_norm: float
+    ad_norm: float
+    g_dot_d: float
+    loss_before: float
+    loss_after: float
+    backtracks: int
+    reason: str
+
+
+def backtrack_inwo_head_step(
+    model_head: torch.nn.Module,
+    layout: RealParameterLayout,
+    sys: INWOProjectedSystem,
+    d: torch.Tensor,
+    x: torch.Tensor,
+    h_src: torch.Tensor,
+    M_diag: torch.Tensor,
+    weights: torch.Tensor,
+    outside_mask: torch.Tensor,
+    log_scale: torch.Tensor | float,
+    *,
+    source_multiplier: torch.Tensor | None = None,
+    base_lr: float = 1.0,
+    max_param_step: float = 0.4,
+    max_amp_change: float = 0.4,
+    backtrack_factors: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125),
+    armijo_c1: float = 1e-4,
+    use_backtracking: bool = True,
+    chunk_size: int = 256,
+) -> INWOStepAcceptanceResult:
+    """Apply dual-clipped step with Armijo backtracking on the true nonlinear functional ``L(theta)``.
+
+    Verifies ``g^T d > 0``, computes ``eta_0 = min(base_lr, p_max/||d||, a_max/||Ad||)`` on
+    unscaled ``d`` and ``Ad``, and tries ``eta_0 * factor`` in order. Accepts the first step
+    satisfying ``L(theta + eta d) - L(theta) <= -armijo_c1 * eta * (g^T d)``. On failure,
+    restores the original parameters atomically.
+    """
+    if sys.u_tilde is None:
+        raise ValueError("sys.u_tilde is required for nonlinear functional backtracking")
+    ad = sys.A_real @ d
+    eta_0, d_norm, ad_norm = compute_dual_clip_step(
+        d,
+        ad,
+        base_lr=base_lr,
+        max_param_step=max_param_step,
+        max_amp_change=max_amp_change,
+    )
+    g_dot_d = float((sys.g_real @ d).item()) if torch.isfinite(d).all() else float("nan")
+    if eta_0 <= 0.0 or not (g_dot_d > 0.0):
+        return INWOStepAcceptanceResult(
+            accepted=False,
+            eta_0=eta_0,
+            eta_applied=0.0,
+            d_norm=d_norm,
+            ad_norm=ad_norm,
+            g_dot_d=g_dot_d,
+            loss_before=float("nan"),
+            loss_after=float("nan"),
+            backtracks=0,
+            reason="non_descent_or_zero_step",
+        )
+
+    orig_vec = layout.pack_parameters().clone()
+    loss_before = evaluate_inwo_projected_loss(
+        model_head,
+        x,
+        sys.u_tilde,
+        h_src,
+        M_diag,
+        weights,
+        outside_mask,
+        log_scale,
+        source_multiplier=source_multiplier,
+        chunk_size=chunk_size,
+        force_complex=sys.is_complex,
+    )
+    if not (loss_before == loss_before and abs(loss_before) < float("inf")):
+        return INWOStepAcceptanceResult(
+            accepted=False,
+            eta_0=eta_0,
+            eta_applied=0.0,
+            d_norm=d_norm,
+            ad_norm=ad_norm,
+            g_dot_d=g_dot_d,
+            loss_before=loss_before,
+            loss_after=loss_before,
+            backtracks=0,
+            reason="nonfinite_loss_before",
+        )
+
+    factors = backtrack_factors if use_backtracking else (1.0,)
+    last_loss = loss_before
+    for bt_idx, factor in enumerate(factors):
+        eta = eta_0 * float(factor)
+        trial_vec = orig_vec + eta * d
+        if not bool(torch.isfinite(trial_vec).all()):
+            continue
+        with torch.no_grad():
+            for p0, val in zip(layout.parameters, layout.unflatten(trial_vec), strict=True):
+                p0.copy_(val)
+        loss_after = evaluate_inwo_projected_loss(
+            model_head,
+            x,
+            sys.u_tilde,
+            h_src,
+            M_diag,
+            weights,
+            outside_mask,
+            log_scale,
+            source_multiplier=source_multiplier,
+            chunk_size=chunk_size,
+            force_complex=sys.is_complex,
+        )
+        last_loss = loss_after
+        if not (loss_after == loss_after and abs(loss_after) < float("inf")):
+            continue
+        if (not use_backtracking) or (
+            loss_after - loss_before <= -float(armijo_c1) * eta * g_dot_d
+        ):
+            return INWOStepAcceptanceResult(
+                accepted=True,
+                eta_0=eta_0,
+                eta_applied=eta,
+                d_norm=d_norm,
+                ad_norm=ad_norm,
+                g_dot_d=g_dot_d,
+                loss_before=loss_before,
+                loss_after=loss_after,
+                backtracks=bt_idx,
+                reason="ok",
+            )
+
+    # All factors failed -> atomic restore.
+    with torch.no_grad():
+        for p0, val in zip(layout.parameters, layout.unflatten(orig_vec), strict=True):
+            p0.copy_(val)
+    return INWOStepAcceptanceResult(
+        accepted=False,
+        eta_0=eta_0,
+        eta_applied=0.0,
+        d_norm=d_norm,
+        ad_norm=ad_norm,
+        g_dot_d=g_dot_d,
+        loss_before=loss_before,
+        loss_after=last_loss,
+        backtracks=len(factors),
+        reason="armijo_backtrack_exhausted",
     )
 
 

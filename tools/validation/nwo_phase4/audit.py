@@ -20,12 +20,12 @@ from nqs_torch.estimator import (
     NWOAnalyticAnchor,
     NWOReference,
     compute_cross_replica_residual,
+    draw_fixed_quota_full_support_panel,
     evaluate_inwo_action,
     evaluate_inwo_action_pair,
     evaluate_inwo_state,
 )
 from nqs_torch.estimator._nwo import _evaluate_model_amplitudes
-from nqs_torch.gradient._inwo import merge_duplicate_rows
 from nqs_torch.local_energy import AnchorActionCache, apply_operator, apply_operator_pair
 from tools.validation.nwo_phase0.common import stream_seed
 from tools.validation.nwo_phase3_repair.born_audit import Independence, _rhat, chains
@@ -57,35 +57,10 @@ def _draw_full_support_stratified_group(
     gen: torch.Generator,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Draw a full-support stratified panel (exact core + 0.80 anchor / 0.20 uniform outer)."""
-    core_rows = ref.space.index.unrank(ref.core_keys.cpu()).to(device)
-    n_core = len(core_rows)
-    anc_keys = anchor.keys.cpu()
-    anc_mass = anchor.values.detach().abs().square().sum(dim=-1).double().cpu()
-    anc_prob = anc_mass / anc_mass.sum().clamp_min(1e-30)
-    dim = int(ref.space.index.dimension)
-
-    n_anc = int(round(0.80 * n_outer))
-    n_uni = max(1, int(n_outer) - n_anc)
-    a_idx = torch.multinomial(anc_prob, max(1, n_anc), replacement=True, generator=gen)
-    outer_keys = torch.cat(
-        (anc_keys[a_idx], torch.randint(0, dim, (n_uni,), dtype=torch.int64, generator=gen)), dim=0
+    """Draw a full-support fixed-quota stratified panel (exact core + 0.80 anchor / 0.20 uniform)."""
+    return draw_fixed_quota_full_support_panel(
+        ref, anchor, int(n_outer), gen, device, anchor_fraction=0.80
     )
-    outer_rows = ref.space.index.unrank(outer_keys).to(device)
-    is_core = ref.is_core_mask(outer_rows)
-    outer_rows = outer_rows[~is_core]
-    outer_keys = outer_keys[~is_core.cpu()]
-
-    pos = torch.searchsorted(anc_keys, outer_keys).clamp_max(len(anc_keys) - 1)
-    in_anc = anc_keys[pos] == outer_keys
-    p_anc = torch.where(in_anc, anc_prob[pos], torch.zeros_like(anc_prob[pos]))
-    q_prob = 0.80 * p_anc + 0.20 / float(dim)
-    w_outer = (1.0 / (float(max(1, len(outer_rows))) * q_prob.clamp_min(1e-300))).to(device)
-
-    x_all = torch.cat((core_rows, outer_rows), dim=0)
-    w_all = torch.cat((torch.ones(n_core, dtype=torch.float64, device=device), w_outer), dim=0)
-    x_m, w_m, _ = merge_duplicate_rows(x_all, w_all)
-    return x_m, w_m
 
 
 @torch.no_grad()
@@ -140,45 +115,97 @@ def audit_frozen_columns_bc(
     # rows_b shape: [n_chains, n_samples, L]
     c_num = np.zeros((b_chains, n_roots), dtype=np.float64)
     c_den = np.zeros((b_chains, n_roots), dtype=np.float64)
-    chain_e_series = np.zeros((b_chains, b_samples, n_roots), dtype=np.float64)
+    c_S = np.zeros((b_chains, n_roots, n_roots), dtype=np.float64)
+    c_K = np.zeros((b_chains, n_roots, n_roots), dtype=np.float64)
+    chain_num_series = np.zeros((b_chains, b_samples, n_roots), dtype=np.float64)
+    chain_den_series = np.zeros((b_chains, b_samples, n_roots), dtype=np.float64)
 
     for ci in range(b_chains):
         x_c = rows_b[ci]
         X_c, HX_c = eval_act(x_c, gen_b_act)
         g_b = (X_c.conj() * X_c).real.sum(dim=-1).clamp_min(1e-300)
-        num_s = ((X_c.conj() * HX_c).real / g_b[:, None]).cpu().numpy()
-        den_s = ((X_c.conj() * X_c).real / g_b[:, None]).cpu().numpy()
+        inv_g = 1.0 / g_b
+        num_s = ((X_c.conj() * HX_c).real * inv_g[:, None]).cpu().numpy()
+        den_s = ((X_c.conj() * X_c).real * inv_g[:, None]).cpu().numpy()
         c_num[ci] = num_s.mean(axis=0)
         c_den[ci] = den_s.mean(axis=0)
-        chain_e_series[ci] = num_s / np.maximum(den_s, 1e-12)
+        chain_num_series[ci] = num_s
+        chain_den_series[ci] = den_s
+        xw = X_c * inv_g.sqrt()[:, None]
+        hxw = HX_c * inv_g.sqrt()[:, None]
+        s_ci = (xw.mH @ xw).real.cpu().numpy() / float(len(x_c))
+        k_ci = (xw.mH @ hxw).real.cpu().numpy() / float(len(x_c))
+        c_S[ci] = 0.5 * (s_ci + s_ci.T)
+        c_K[ci] = 0.5 * (k_ci + k_ci.T)
 
     tot_num = c_num.sum(axis=0)
     tot_den = np.maximum(c_den.sum(axis=0), 1e-30)
     e_b = tot_num / tot_den
     gaps_b = (e_b[1:] - e_b[0]) * 1000.0
     trace_b = float(e_b.sum())
-    exc_centroid_gap_b = float((e_b[1:].mean() - e_b[0]) * 1000.0) if n_roots > 1 else 0.0
+    exc_mean_b = float(e_b[1:].mean()) if n_roots > 1 else float(e_b[0])
+    exc_centroid_gap_b = float((exc_mean_b - e_b[0]) * 1000.0) if n_roots > 1 else 0.0
 
-    # Leave-one-chain-out jackknife for joint energies, gaps, trace, and excited centroid gap.
+    # Leave-one-chain-out jackknife for joint energies, gaps, trace, excited mean, and centroid gap.
     jack_e = np.stack(
         [(tot_num - c_num[ci]) / np.maximum(tot_den - c_den[ci], 1e-30) for ci in range(b_chains)],
         axis=0,
     )
     jack_gaps = (jack_e[:, 1:] - jack_e[:, :1]) * 1000.0
     jack_trace = jack_e.sum(axis=1)
+    jack_exc_mean = jack_e[:, 1:].mean(axis=1) if n_roots > 1 else jack_e[:, 0]
+    jack_centroid_gap = (
+        (jack_exc_mean - jack_e[:, 0]) * 1000.0 if n_roots > 1 else np.zeros(b_chains)
+    )
     scale_jk = np.sqrt(b_chains - 1.0)
     e_se_mEh = (jack_e.std(axis=0, ddof=0) * scale_jk * 1000.0).tolist()
     gap_se_mEh = (jack_gaps.std(axis=0, ddof=0) * scale_jk).tolist()
     trace_se_mEh = float(jack_trace.std(ddof=0) * scale_jk * 1000.0)
+    exc_mean_se_mEh = float(jack_exc_mean.std(ddof=0) * scale_jk * 1000.0)
+    exc_centroid_gap_se_mEh = float(jack_centroid_gap.std(ddof=0) * scale_jk)
     max_group_share = float((c_den / tot_den[None, :]).max())
 
-    # Split-Rhat & ESS on gap series (or ground state if n_roots==1).
+    # Generalized subspace trace & excited-block generalized trace (accounts for non-orthogonality).
+    tot_S = c_S.sum(axis=0)
+    tot_K = c_K.sum(axis=0)
+    try:
+        gen_trace_b = float(np.trace(np.linalg.solve(tot_S, tot_K)))
+        if n_roots > 1:
+            # Ground-projected 2D excited generalized trace:
+            s_exc_proj = tot_S[1:, 1:] - np.outer(tot_S[1:, 0], tot_S[0, 1:]) / max(
+                tot_S[0, 0], 1e-30
+            )
+            k_exc_proj = (
+                tot_K[1:, 1:]
+                - (np.outer(tot_S[1:, 0], tot_K[0, 1:]) + np.outer(tot_K[1:, 0], tot_S[0, 1:]))
+                / max(tot_S[0, 0], 1e-30)
+                + (tot_K[0, 0] / max(tot_S[0, 0], 1e-30) ** 2)
+                * np.outer(tot_S[1:, 0], tot_S[0, 1:])
+            )
+            gen_exc_mean_b = float(
+                np.trace(np.linalg.solve(s_exc_proj, k_exc_proj)) / (n_roots - 1)
+            )
+        else:
+            gen_exc_mean_b = float(e_b[0])
+    except np.linalg.LinAlgError:
+        gen_trace_b = float("nan")
+        gen_exc_mean_b = float("nan")
+
+    # Split-Rhat & ESS on ratio influence series (u_i - E_i v_i) / mean(v_i) and gap differences!
+    mean_v = np.maximum(chain_den_series.mean(axis=(0, 1)), 1e-30)
+    infl_e = (chain_num_series - e_b[None, None, :] * chain_den_series) / mean_v[None, None, :]
     rhats = []
     esses = []
     for r in range(n_roots):
-        rh, es = _split_rhat_and_ess(chain_e_series[:, :, r])
+        rh, es = _split_rhat_and_ess(infl_e[:, :, r])
         rhats.append(rh)
         esses.append(es)
+    gap_rhats = []
+    gap_esses = []
+    for r in range(1, n_roots):
+        rh, es = _split_rhat_and_ess(infl_e[:, :, r] - infl_e[:, :, 0])
+        gap_rhats.append(rh)
+        gap_esses.append(es)
     t_b = perf_counter() - t_b0
 
     # --- Role C: Full-support two-replica signed cross-residual with frozen E_B ---
@@ -214,12 +241,23 @@ def audit_frozen_columns_bc(
             "max_gap_se_mEh": float(max(gap_se_mEh)) if gap_se_mEh else 0.0,
             "trace_Eh": trace_b,
             "trace_se_mEh": trace_se_mEh,
+            "gen_trace_Eh": gen_trace_b,
+            "exc_mean_Eh": exc_mean_b,
+            "exc_mean_se_mEh": exc_mean_se_mEh,
+            "gen_exc_mean_Eh": gen_exc_mean_b,
             "exc_centroid_gap_mEh": exc_centroid_gap_b,
+            "exc_centroid_gap_se_mEh": exc_centroid_gap_se_mEh,
             "max_group_share": max_group_share,
             "split_rhat": rhats,
-            "max_split_rhat": float(np.nanmax(rhats)),
+            "gap_split_rhat": gap_rhats,
+            "max_split_rhat": float(np.nanmax(rhats + gap_rhats)),
             "ess": esses,
+            "gap_ess": gap_esses,
             "min_ess": float(np.nanmin(esses)),
+            "min_gap_ess": float(np.nanmin(gap_esses)) if gap_esses else float(np.nanmin(esses)),
+            "chain_num": c_num.tolist(),
+            "chain_den": c_den.tolist(),
+            "jack_e_Eh": jack_e.tolist(),
             "accept_stats": accept_stats,
             "seconds": t_b,
         },

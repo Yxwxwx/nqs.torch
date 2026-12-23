@@ -25,6 +25,7 @@ from nqs_torch.estimator import (
     NWOReference,
     QProjectedFamily,
     compute_residual_coupling,
+    physical_subspace_angles,
 )
 from nqs_torch.local_energy import AnchorActionCache, apply_operator
 from tools.validation.nwo_phase0.common import stream_seed
@@ -46,16 +47,18 @@ def exact_b0_ritz(blocks: dict[str, np.ndarray], n_roots: int) -> dict[str, Any]
     """Compute exact [T, Z^0] Ritz energies and eigenvectors C_0 = [D_T; D_Z]."""
     A, S_ZZ, K_ZZ, K_TZ = blocks["A"], blocks["S_ZZ"], blocks["K_ZZ"], blocks["K_TZ"]
     p, m = A.shape[0], S_ZZ.shape[0]
-    S = np.eye(p + m, dtype=np.float64)
-    S[p:, p:] = 0.5 * (S_ZZ + S_ZZ.T)
-    K = np.zeros((p + m, p + m), dtype=np.float64)
-    K[:p, :p] = 0.5 * (A + A.T)
+    dtype = np.result_type(A, S_ZZ, K_ZZ, K_TZ, np.float64)
+    S = np.eye(p + m, dtype=dtype)
+    S[p:, p:] = 0.5 * (S_ZZ + S_ZZ.conj().T)
+    K = np.zeros((p + m, p + m), dtype=dtype)
+    K[:p, :p] = 0.5 * (A + A.conj().T)
     K[:p, p:] = K_TZ
-    K[p:, :p] = K_TZ.T
-    K[p:, p:] = 0.5 * (K_ZZ + K_ZZ.T)
+    K[p:, :p] = K_TZ.conj().T
+    K[p:, p:] = 0.5 * (K_ZZ + K_ZZ.conj().T)
     ev, vec = np.linalg.eigh(S)
     w = vec / np.sqrt(np.maximum(ev, 1e-14))[None, :]
-    e, r = np.linalg.eigh(0.5 * (w.T @ K @ w + (w.T @ K @ w).T))
+    kw = w.conj().T @ K @ w
+    e, r = np.linalg.eigh(0.5 * (kw + kw.conj().T))
     c = w @ r[:, :n_roots]
     return {
         "S_B0": S,
@@ -471,11 +474,11 @@ def select_exact_block_balanced(
     sol = _assemble_and_solve(raw_S.mean(axis=0), raw_K_centered.mean(axis=0))
 
     # Split-half repeatability check on A (first half vs second half chains).
+    # Slice target physical columns BEFORE whitening each subspace (gs, exc, all).
     h1, h2 = np.array_split(np.arange(n_chains), 2)
     try:
         s1 = _assemble_and_solve(raw_S[h1].mean(axis=0), raw_K_centered[h1].mean(axis=0))
         s2 = _assemble_and_solve(raw_S[h2].mean(axis=0), raw_K_centered[h2].mean(axis=0))
-        # Overlap in full S metric between half-1 and half-2 full48 subspaces:
         S_m = sol.get("S_full")
         if S_m is not None and sol["neural_rank"] > 0:
             c1 = np.vstack(
@@ -484,19 +487,16 @@ def select_exact_block_balanced(
             c2 = np.vstack(
                 (s2["full48_D_T"], s2["full48_D_Z"] + L_proj @ s2["full48_W"], s2["full48_W"])
             )
-            g1 = np.linalg.eigh(0.5 * (c1.T @ S_m @ c1 + (c1.T @ S_m @ c1).T))
-            g2 = np.linalg.eigh(0.5 * (c2.T @ S_m @ c2 + (c2.T @ S_m @ c2).T))
-            u1 = c1 @ (g1[1] / np.sqrt(np.maximum(g1[0], 1e-14))[None, :])
-            u2 = c2 @ (g2[1] / np.sqrt(np.maximum(g2[0], 1e-14))[None, :])
-            sv_all = np.linalg.svd(u1.T @ S_m @ u2, compute_uv=False)
-            half_min_cos2 = float(np.min(sv_all**2))
-            half_exc_cos2 = float(
-                np.min(np.linalg.svd(u1[:, 1:].T @ S_m @ u2[:, 1:], compute_uv=False) ** 2)
-            )
+            ang = physical_subspace_angles(c1, c2, S_m, m)
+            half_gs_cos2 = ang["gs"]
+            half_min_cos2 = ang["all"]
+            half_exc_cos2 = ang["exc"]
         else:
+            half_gs_cos2 = 1.0
             half_min_cos2 = 1.0
             half_exc_cos2 = 1.0
     except Exception:
+        half_gs_cos2 = float("nan")
         half_min_cos2 = float("nan")
         half_exc_cos2 = float("nan")
 
@@ -534,6 +534,7 @@ def select_exact_block_balanced(
         "full48_guard_Eh": sol.get("full48_guard_Eh"),
         "sds9_energies_Eh": sol["sds9_energies_Eh"].tolist(),
         "sds9_guard_Eh": sol.get("sds9_guard_Eh"),
+        "half_split_gs_cos2": half_gs_cos2,
         "half_split_min_cos2": half_min_cos2,
         "half_split_exc_cos2": half_exc_cos2,
         "sparse_coupling_s": t_sp,

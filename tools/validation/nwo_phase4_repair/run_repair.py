@@ -32,6 +32,7 @@ from nqs_torch.estimator import (
 )
 from nqs_torch.gradient._amplitude import RealParameterLayout
 from nqs_torch.gradient._inwo import (
+    backtrack_inwo_head_step,
     inwo_projected_design_and_force,
     merge_duplicate_rows,
     solve_inwo_linear_step,
@@ -614,7 +615,7 @@ def run_sec4_fe20_cycle1_nested(
                         e_se = aud["B"]["energies_se_mEh"]
                         new_exc = 0.5 * (e_b[1] + e_b[2])
                         g_exc = 1000.0 * (exact_exc - new_exc)
-                        exc_se = 0.5 * math.sqrt(e_se[1] ** 2 + e_se[2] ** 2)
+                        exc_se = float(aud["B"]["exc_mean_se_mEh"])
                         gs_drift = 1000.0 * (e_b[0] - b0["energies_Eh"][0])
                         jg = score_against_reference(e_b, dmrg_ref)
                         rec.update(
@@ -698,18 +699,26 @@ def run_sec4_fe20_cycle1_nested(
                             sys.A_real, sys.g_real, ridge=ridge, y_same_panel=sys.y_same_panel
                         )
                         d = sol.step
-                        dn = float(d.norm().item())
-                        if torch.isfinite(d).all() and dn > 0.0:
-                            scale = min(1.0, 0.4 / dn)
-                            amp_c = float((sys.A_real @ (d * scale)).norm().item())
-                            if amp_c > 0.4 and amp_c > 0.0:
-                                scale = min(scale, 0.4 / amp_c)
-                            with torch.no_grad():
-                                new_v = lay.pack_parameters() + scale * d
-                                for p0, val in zip(
-                                    lay.parameters, lay.unflatten(new_v), strict=True
-                                ):
-                                    p0.copy_(val)
+                        backtrack_inwo_head_step(
+                            head,
+                            lay,
+                            sys,
+                            d,
+                            x_pool,
+                            h_src_pool[:, i],
+                            M_pool[:, i],
+                            w_pool,
+                            outside_mask,
+                            log_scales[i],
+                            source_multiplier=source_mult,
+                            base_lr=1.0,
+                            max_param_step=0.4,
+                            max_amp_change=0.4,
+                            backtrack_factors=(1.0, 0.5, 0.25, 0.125),
+                            armijo_c1=1e-4,
+                            use_backtracking=True,
+                            chunk_size=128,
+                        )
                     t_jac_tot += perf_counter() - tj0
                     step_done = step_k
 

@@ -10,10 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 
 from nqs_torch.estimator._nwo import NWOReference, _evaluate_model_amplitudes
 from nqs_torch.estimator._nwo_phase1 import NWOAnalyticAnchor, QProjectedFamily
+from nqs_torch.estimator._nwo_sds import subspace_overlap_cos2
 from nqs_torch.local_energy import AnchorActionCache, apply_operator, apply_operator_pair
 
 
@@ -1049,3 +1051,162 @@ def evaluate_paired_validation_groups(
         teacher_rayleigh_Eh=r_t.cpu().tolist(),
         student_rayleigh_Eh=r_s.cpu().tolist(),
     )
+
+
+def physical_subspace_angles(
+    c1: Any,
+    c2: Any,
+    metric: Any,
+    m: int,
+    *,
+    rank_tol: float = 1e-12,
+) -> dict[str, float]:
+    """Compute metric-weighted minimum cos^2 principal angles for gs, exc, and all slices.
+
+    Slices the target physical columns BEFORE whitening each subspace separately, preventing
+    spurious zero overlaps caused by arbitrary Gram-eigenvalue ordering when whitening all
+    ``m`` columns jointly and slicing afterward. Supports real FP64 and complex128.
+    """
+    a1 = c1.detach().cpu().numpy() if hasattr(c1, "detach") else np.asarray(c1)
+    a2 = c2.detach().cpu().numpy() if hasattr(c2, "detach") else np.asarray(c2)
+    sm = metric.detach().cpu().numpy() if hasattr(metric, "detach") else np.asarray(metric)
+    if a1.ndim != 2 or a2.ndim != 2 or a1.shape != a2.shape:
+        raise ValueError(f"c1 and c2 must have identical 2D shapes, got {a1.shape} vs {a2.shape}")
+    if a1.shape[1] < m or m < 2:
+        raise ValueError(f"Expected c1.shape[1] >= m >= 2, got shape={a1.shape}, m={m}")
+    if sm.shape != (a1.shape[0], a1.shape[0]):
+        raise ValueError(f"metric shape {sm.shape} incompatible with column rows {a1.shape[0]}")
+    if not (np.isfinite(a1).all() and np.isfinite(a2).all() and np.isfinite(sm).all()):
+        raise ValueError("non-finite inputs to physical_subspace_angles")
+    sm_h = 0.5 * (sm + sm.conj().T)
+
+    def _check_slice(cols: np.ndarray, name: str) -> None:
+        g = cols.conj().T @ sm_h @ cols
+        g = 0.5 * (g + g.conj().T)
+        ev = np.linalg.eigvalsh(g)
+        if not np.isfinite(ev).all() or float(ev[-1]) <= 1e-30:
+            raise ValueError(f"unresolved rank in {name}: zero/non-finite Gram")
+        if float(ev[0]) <= float(rank_tol) * float(ev[-1]):
+            raise ValueError(
+                f"unresolved rank in {name}: min_eig/max_eig={float(ev[0] / ev[-1]):.3e}"
+            )
+
+    out: dict[str, float] = {}
+    for key, sl in (("gs", slice(0, 1)), ("exc", slice(1, m)), ("all", slice(0, m))):
+        _check_slice(a1[:, sl], f"c1[{key}]")
+        _check_slice(a2[:, sl], f"c2[{key}]")
+        val = float(subspace_overlap_cos2(a1[:, sl], a2[:, sl], sm_h, rank_tol=rank_tol))
+        if not np.isfinite(val):
+            raise ValueError(f"non-finite principal angle in {key}")
+        out[key] = val
+    return out
+
+
+@torch.no_grad()
+def draw_fixed_quota_full_support_panel(
+    ref: NWOReference,
+    anchor: NWOAnalyticAnchor,
+    n_outer: int,
+    gen: torch.Generator,
+    device: torch.device,
+    *,
+    anchor_fraction: float = 0.80,
+    return_diagnostics: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+    """Draw a full-support fixed-quota stratified panel (exact core + anchor/uniform outer).
+
+    Uses exact pre-draw integer quotas ``(n_anc, n_uni)`` with replacement. Any random draw
+    hitting the core contributes zero weight (dropped without renormalizing by surviving
+    count), while deterministic core rows enter exactly once with weight ``1.0``.
+    On every surviving non-core draw ``x``:
+        ``w(x) = 1.0 / (n_anc * p_anc(x) + n_uni / D_sector)``.
+    Duplicate rows are merged by summing their weights, preserving exact unbiasedness for
+    all non-core sums ``E[sum_r w(x_r) f(x_r) 1_out(x_r)] = sum_{x in out} f(x)``.
+    """
+    n_tot = int(n_outer)
+    if n_tot <= 0:
+        raise ValueError(f"n_outer must be positive, got {n_outer}")
+    frac = float(anchor_fraction)
+    if not (0.0 <= frac <= 1.0):
+        raise ValueError(f"anchor_fraction must lie in [0, 1], got {frac}")
+
+    core_rows = ref.space.index.unrank(ref.core_keys.cpu()).to(device)
+    n_core = len(core_rows)
+    anc_keys = anchor.keys.cpu()
+    dim = int(ref.space.index.dimension)
+
+    has_anchor = len(anc_keys) > 0 and frac > 0.0
+    if has_anchor:
+        anc_mass = anchor.values.detach().abs().square().sum(dim=-1).double().cpu()
+        mass_sum = float(anc_mass.sum().item())
+        if mass_sum <= 1e-30:
+            has_anchor = False
+        else:
+            anc_prob = anc_mass / mass_sum
+
+    if not has_anchor:
+        n_anc = 0
+        n_uni = n_tot
+    elif frac >= 1.0:
+        n_anc = n_tot
+        n_uni = 0
+    else:
+        n_anc = int(round(frac * n_tot))
+        n_anc = min(max(0, n_anc), n_tot - 1)
+        n_uni = n_tot - n_anc
+
+    key_parts: list[torch.Tensor] = []
+    if n_anc > 0:
+        a_idx = torch.multinomial(anc_prob, n_anc, replacement=True, generator=gen)
+        key_parts.append(anc_keys[a_idx])
+    if n_uni > 0:
+        key_parts.append(torch.randint(0, dim, (n_uni,), dtype=torch.int64, generator=gen))
+    drawn_keys = torch.cat(key_parts, dim=0)
+
+    outer_rows = ref.space.index.unrank(drawn_keys).to(device)
+    is_core = ref.is_core_mask(outer_rows)
+    n_core_hits = int(is_core.sum().item())
+    keep = ~is_core
+    outer_rows = outer_rows[keep]
+    outer_keys = drawn_keys[keep.cpu()]
+
+    if len(outer_keys) > 0:
+        if has_anchor and n_anc > 0:
+            pos = torch.searchsorted(anc_keys, outer_keys).clamp_max(len(anc_keys) - 1)
+            in_anc = anc_keys[pos] == outer_keys
+            p_anc = torch.where(in_anc, anc_prob[pos], torch.zeros_like(anc_prob[pos]))
+            n_in_anc = int(in_anc.sum().item())
+        else:
+            p_anc = torch.zeros(len(outer_keys), dtype=torch.float64)
+            n_in_anc = 0
+        density = float(n_anc) * p_anc + float(n_uni) / float(dim)
+        w_outer = (1.0 / density.clamp_min(1e-300)).to(device=device, dtype=torch.float64)
+        n_out_anc = int(len(outer_keys) - n_in_anc)
+        x_all = torch.cat((core_rows, outer_rows), dim=0)
+        w_all = torch.cat((torch.ones(n_core, dtype=torch.float64, device=device), w_outer), dim=0)
+    else:
+        n_in_anc = 0
+        n_out_anc = 0
+        x_all = core_rows
+        w_all = torch.ones(n_core, dtype=torch.float64, device=device)
+
+    uniq, inv = torch.unique(x_all, dim=0, return_inverse=True, sorted=True)
+    w_sum = torch.zeros(len(uniq), dtype=torch.float64, device=device)
+    w_sum.index_add_(0, inv, w_all)
+
+    if return_diagnostics:
+        diag = {
+            "n_outer_requested": n_tot,
+            "n_anc_quota": n_anc,
+            "n_uni_quota": n_uni,
+            "n_core": n_core,
+            "n_core_hits": n_core_hits,
+            "n_surviving_outer_draws": int(len(outer_keys)),
+            "n_unique_total": int(len(uniq)),
+            "n_unique_outer": int(len(uniq) - n_core),
+            "in_anchor_draws": n_in_anc,
+            "outside_anchor_draws": n_out_anc,
+            "max_weight": float(w_sum.max().item()) if len(w_sum) else 0.0,
+        }
+        return uniq, w_sum, diag
+    return uniq, w_sum

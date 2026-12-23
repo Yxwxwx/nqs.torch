@@ -28,6 +28,7 @@ import torch
 from nqs_torch.estimator._inwo import (
     INWODeployState,
     build_secondary_columns,
+    draw_fixed_quota_full_support_panel,
     evaluate_inwo_action,
     evaluate_inwo_state,
     evaluate_paired_validation_groups,
@@ -44,8 +45,8 @@ from nqs_torch.estimator._nwo_phase1 import (
 from nqs_torch.gradient._amplitude import RealParameterLayout
 from nqs_torch.gradient._inwo import (
     align_teacher_clusters_procrustes,
+    backtrack_inwo_head_step,
     inwo_projected_design_and_force,
-    merge_duplicate_rows,
     solve_distill_linear_coefficients,
     solve_inwo_linear_step,
 )
@@ -87,7 +88,9 @@ class INWOCorrectionConfig:
     micro_steps: int = 4
     max_param_step: float = 0.5
     max_amp_change: float = 0.5
-    backtrack_factors: tuple[float, ...] = (1.0, 0.5, 0.25)
+    backtrack_factors: tuple[float, ...] = (1.0, 0.5, 0.25, 0.125)
+    armijo_c1: float = 1e-4
+    use_backtracking: bool = True
     jacobian_chunk_size: int = 256
     cluster_mean_precond: bool = False
     rtol: float = 1e-9
@@ -263,40 +266,10 @@ class IterativeNeuralWaveOperator:
         if self._panel_sampler is not None:
             return self._panel_sampler(int(n_outer), gen, role)
 
-        # Built-in non-enumerative stratified panel: exact core + anchor/uniform mixture outer.
-        core_rows = self.ref.space.index.unrank(self.ref.core_keys.cpu()).to(self.device)
-        n_core = len(core_rows)
-        anc_keys = self.anchor.keys.cpu()
-        anc_mass = self.anchor.values.detach().abs().square().sum(dim=-1).double().cpu()
-        anc_prob = anc_mass / anc_mass.sum().clamp_min(1e-30)
-        dim = int(self.ref.space.index.dimension)
-
-        # Mixture on outer: 0.80 anchor support + 0.20 uniform sector (excluding core via rejection).
-        n_anc_draw = int(round(0.80 * n_outer))
-        n_uni_draw = max(1, int(n_outer) - n_anc_draw)
-        anc_idx = torch.multinomial(anc_prob, max(1, n_anc_draw), replacement=True, generator=gen)
-        drawn_anc = anc_keys[anc_idx]
-        drawn_uni = torch.randint(0, dim, (n_uni_draw,), dtype=torch.int64, generator=gen)
-        outer_keys = torch.cat((drawn_anc, drawn_uni), dim=0)
-        outer_rows = self.ref.space.index.unrank(outer_keys).to(self.device)
-        is_core = self.ref.is_core_mask(outer_rows)
-        outer_rows = outer_rows[~is_core]
-        outer_keys = outer_keys[~is_core.cpu()]
-
-        # Compute exact mixture point probability q(k) = 0.80 * p_anc(k) + 0.20 / dim.
-        pos = torch.searchsorted(anc_keys, outer_keys).clamp_max(len(anc_keys) - 1)
-        in_anc = anc_keys[pos] == outer_keys
-        p_anc = torch.where(in_anc, anc_prob[pos], torch.zeros_like(anc_prob[pos]))
-        q_prob = 0.80 * p_anc + 0.20 / float(dim)
-        w_outer = (1.0 / (float(max(1, len(outer_rows))) * q_prob.clamp_min(1e-300))).to(
-            self.device
+        # Built-in non-enumerative fixed-quota stratified panel: exact core + anchor/uniform outer.
+        x_m, w_m = draw_fixed_quota_full_support_panel(
+            self.ref, self.anchor, int(n_outer), gen, self.device, anchor_fraction=0.80
         )
-
-        x_all = torch.cat((core_rows, outer_rows), dim=0)
-        w_all = torch.cat(
-            (torch.ones(n_core, dtype=torch.float64, device=self.device), w_outer), dim=0
-        )
-        x_m, w_m, _ = merge_duplicate_rows(x_all, w_all)
         return x_m, w_m
 
     @torch.no_grad()
@@ -545,38 +518,29 @@ class IterativeNeuralWaveOperator:
                 )
                 last_rel_res = sol.rel_residual
                 d = sol.step
-                d_norm = float(d.norm().item())
-                if not torch.isfinite(d).all() or d_norm == 0.0:
-                    break
-                # Dual clip: parameter norm and linearized amplitude change.
-                scale = 1.0
-                if d_norm > cfg.max_param_step:
-                    scale = min(scale, cfg.max_param_step / d_norm)
-                amp_chg = float((sys.A_real @ (d * scale)).norm().item())
-                if amp_chg > cfg.max_amp_change and amp_chg > 0.0:
-                    scale = min(scale, cfg.max_amp_change / amp_chg)
-
-                # Apply step with simple finite-value safeguard and backtracking.
-                orig_vec = layout.pack_parameters().clone()
-                applied = False
-                for factor in cfg.backtrack_factors:
-                    trial_vec = orig_vec + (scale * float(factor)) * d
-                    if not torch.isfinite(trial_vec).all():
-                        continue
-                    with torch.no_grad():
-                        for p0, val in zip(
-                            layout.parameters, layout.unflatten(trial_vec), strict=True
-                        ):
-                            p0.copy_(val)
+                bt = backtrack_inwo_head_step(
+                    head,
+                    layout,
+                    sys,
+                    d,
+                    x_pool,
+                    h_src_pool[:, i],
+                    M_pool[:, i],
+                    w_pool,
+                    outside_mask,
+                    log_scales[i],
+                    source_multiplier=source_multiplier,
+                    base_lr=1.0,
+                    max_param_step=cfg.max_param_step,
+                    max_amp_change=cfg.max_amp_change,
+                    backtrack_factors=cfg.backtrack_factors,
+                    armijo_c1=cfg.armijo_c1,
+                    use_backtracking=cfg.use_backtracking,
+                    chunk_size=cfg.jacobian_chunk_size,
+                )
+                if bt.accepted:
                     accepted_micro += 1
-                    applied = True
-                    break
-                if not applied:
-                    with torch.no_grad():
-                        for p0, val in zip(
-                            layout.parameters, layout.unflatten(orig_vec), strict=True
-                        ):
-                            p0.copy_(val)
+                else:
                     break
             head_diags.append(
                 {
@@ -1023,9 +987,68 @@ class IterativeNeuralWaveOperator:
                 )
                 timings["validate_s"] = perf_counter() - t0_val
             else:
-                # Cycle >= 2: Evaluate old and teacher on shared V1 panels BEFORE overwriting
-                # work_model in-place (keeps <= 2 live network groups at all times!).
+                # Cycle >= 2: Strictly isolate V0 (pre-screen old vs teacher) from V1 (fresh
+                # shared panel for old, teacher, and student) while keeping <= 2 live model groups.
                 t0_val = perf_counter()
+                old_v0: list[tuple[torch.Tensor, torch.Tensor]] = []
+                teach_v0: list[tuple[torch.Tensor, torch.Tensor]] = []
+                with torch.no_grad():
+                    for g in range(n_val_groups):
+                        x_v0, w_v0 = self._draw_panel(
+                            self.sampling_cfg.eval_outer, f"V0_g{g}_a{att}"
+                        )
+                        gen_v0 = self._next_stream_gen(f"V0_act_g{g}_a{att}", device=self.device)
+                        V_v0, HV_v0, Xo_v0, HXo_v0 = _eval_V_and_HV(x_v0, gen_v0)
+                        Xt_v0 = V_v0 @ C_teacher.to(V_v0.dtype)
+                        HXt_v0 = HV_v0 @ C_teacher.to(HV_v0.dtype)
+                        old_v0.append(_group_sk(Xo_v0, HXo_v0, w_v0))
+                        teach_v0.append(_group_sk(Xt_v0, HXt_v0, w_v0))
+
+                pv_v0 = evaluate_paired_validation_groups(
+                    old_v0, teach_v0, teach_v0, keep_fraction=float(self.compression_cfg.min_keep)
+                )
+                teacher_has_gain = pv_v0.status == "ok" and (
+                    pv_v0.L_trace_mEh > float(self.compression_cfg.accept_tolerance_mEh)
+                    if self.sampling_cfg.mode == "exact"
+                    else pv_v0.L_trace_lcb95_mEh > 0.0
+                )
+                if not teacher_has_gain:
+                    timings["compress_s"] = 0.0
+                    timings["validate_s"] = perf_counter() - t0_val
+                    timings["total_s"] = perf_counter() - t_cycle0
+                    self._restore_rngs(rng_snap)
+                    return INWOCycleReport(
+                        attempt=att,
+                        cycle_before=cycle_before,
+                        cycle_after=cycle_before,
+                        commit_version=self.commit_version,
+                        status="unresolved" if pv_v0.status != "ok" else "rejected",
+                        reason=(
+                            f"v0_unresolved:{pv_v0.reason}"
+                            if pv_v0.status != "ok"
+                            else f"v0_teacher_no_gain:L={pv_v0.L_trace_mEh:.3f}mEh,lcb95={pv_v0.L_trace_lcb95_mEh:.3f}mEh"
+                        ),
+                        folded_lossless=False,
+                        old_energies_Eh=pv_v0.old_rayleigh_Eh,
+                        teacher_energies_Eh=pv_v0.teacher_rayleigh_Eh,
+                        student_energies_Eh=pv_v0.old_rayleigh_Eh,
+                        L_trace_gain_mEh=pv_v0.L_trace_mEh,
+                        N_trace_gain_mEh=0.0,
+                        L_exc_gain_mEh=pv_v0.L_exc_mEh,
+                        N_exc_gain_mEh=0.0,
+                        ground_drift_mEh=0.0,
+                        timings_s=timings,
+                        diagnostics={
+                            "correction": corr_diag,
+                            "train_ritz_Eh": ritz_A.energies.cpu().tolist(),
+                            "skipped_distillation": True,
+                            "v0_L_trace_lcb95_mEh": pv_v0.L_trace_lcb95_mEh,
+                            "v0_L_exc_lcb95_mEh": pv_v0.L_exc_lcb95_mEh,
+                        },
+                    )
+
+                # V0 passed -> draw BRAND-NEW V1 panels and evaluate old + teacher BEFORE
+                # overwriting work_model in-place during student distillation!
                 v1_panels: list[tuple[torch.Tensor, torch.Tensor]] = []
                 old_v1 = []
                 teach_v1: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -1041,47 +1064,6 @@ class IterativeNeuralWaveOperator:
                         HXt_vg = HV_vg @ C_teacher.to(HV_vg.dtype)
                         old_v1.append(_group_sk(Xo_vg, HXo_vg, w_vg))
                         teach_v1.append(_group_sk(Xt_vg, HXt_vg, w_vg))
-
-                pv_pre = evaluate_paired_validation_groups(
-                    old_v1, teach_v1, teach_v1, keep_fraction=float(self.compression_cfg.min_keep)
-                )
-                teacher_has_gain = pv_pre.status == "ok" and (
-                    pv_pre.L_trace_mEh > float(self.compression_cfg.accept_tolerance_mEh)
-                    if self.sampling_cfg.mode == "exact"
-                    else pv_pre.L_trace_lcb95_mEh > 0.0
-                )
-                if not teacher_has_gain:
-                    timings["compress_s"] = 0.0
-                    timings["validate_s"] = perf_counter() - t0_val
-                    timings["total_s"] = perf_counter() - t_cycle0
-                    self._restore_rngs(rng_snap)
-                    return INWOCycleReport(
-                        attempt=att,
-                        cycle_before=cycle_before,
-                        cycle_after=cycle_before,
-                        commit_version=self.commit_version,
-                        status="unresolved" if pv_pre.status != "ok" else "rejected",
-                        reason=(
-                            f"v0_unresolved:{pv_pre.reason}"
-                            if pv_pre.status != "ok"
-                            else f"v0_teacher_no_gain:L={pv_pre.L_trace_mEh:.3f}mEh,lcb95={pv_pre.L_trace_lcb95_mEh:.3f}mEh"
-                        ),
-                        folded_lossless=False,
-                        old_energies_Eh=pv_pre.old_rayleigh_Eh,
-                        teacher_energies_Eh=pv_pre.teacher_rayleigh_Eh,
-                        student_energies_Eh=pv_pre.old_rayleigh_Eh,
-                        L_trace_gain_mEh=pv_pre.L_trace_mEh,
-                        N_trace_gain_mEh=0.0,
-                        L_exc_gain_mEh=pv_pre.L_exc_mEh,
-                        N_exc_gain_mEh=0.0,
-                        ground_drift_mEh=0.0,
-                        timings_s=timings,
-                        diagnostics={
-                            "correction": corr_diag,
-                            "train_ritz_Eh": ritz_A.energies.cpu().tolist(),
-                            "skipped_distillation": True,
-                        },
-                    )
                 t_val_part1 = perf_counter() - t0_val
 
                 t0_d = perf_counter()
@@ -1176,11 +1158,14 @@ class IterativeNeuralWaveOperator:
                     )
                 reason_str = "ok" if accept else ";".join(reason_parts)
             else:
+                l_ok = True if folded_lossless else (pv.L_trace_lcb95_mEh > 0.0)
                 keep_ok = True if folded_lossless else (pv.D_trace_070_lcb95_mEh >= 0.0)
                 n_ok = pv.N_trace_lcb95_mEh > float(self.compression_cfg.accept_tolerance_mEh)
                 gs_ok = pv.gs_drift_ucb95_mEh <= float(self.compression_cfg.ground_tolerance_mEh)
-                accept = n_ok and gs_ok and keep_ok
+                accept = l_ok and n_ok and gs_ok and keep_ok
                 reason_parts = []
+                if not l_ok:
+                    reason_parts.append(f"L_lcb95={pv.L_trace_lcb95_mEh:.3f}mEh<=0")
                 if not n_ok:
                     reason_parts.append(f"N_lcb95={pv.N_trace_lcb95_mEh:.3f}mEh<=tol")
                 if not gs_ok:
