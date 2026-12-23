@@ -58,7 +58,9 @@ Do not run different experiments in one output directory.
 ## Independent ground state
 
 The ground state uses energy minimization at the final Hamiltonian. For a
-matched cold start use `split.py gs direct 144 sr`. The first six updates
+matched cold start use `split.py gs direct 144`. This defaults to energy SR and
+constructs no IPI driver. Explicit modes remain available for archived comparisons.
+The first six updates
 produce `leg1.pt` and `log.json`. Stage those two artifacts under
 `runs/ipi_ppp_repair/validation/<job>/` and use
 `ground.py gs <job> 24` to continue to a total of 24 steps. This is a fixed

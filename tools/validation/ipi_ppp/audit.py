@@ -168,7 +168,7 @@ def ground_trace(folder, data):
 def branch(folder, data, events):
     tau = data["origin"]["tau"]
     j = data["job"]
-    method = "refresh" if "initial_check" in data else "retained"
+    method = data.get("arm", "refresh" if "initial_check" in data else "retained")
     for i, step in enumerate(data["events"]):
         if step["start"] != tau:
             raise ValueError("branch continuity")
@@ -334,11 +334,20 @@ def main():
     write("segments", events)
     write("judge", checks)
     write("ground", ground)
-    controls = {x["seed"]: x for x in checks if x["method"] == "refresh"}
+    control, variant = (
+        ("fixed", "refresh")
+        if any(x["method"] == "fixed" for x in checks)
+        else ("refresh", "retained")
+    )
+
+    def key(row):
+        return row["target"], row["tau"], row["seed"], row["observations"]
+
+    controls = {key(x): x for x in checks if x["method"] == control}
     matches = [
-        paired_gain(controls[x["seed"]], x)
+        paired_gain(controls[key(x)], x)
         for x in checks
-        if x["method"] == "retained" and x["seed"] in controls
+        if x["method"] == variant and key(x) in controls
     ]
     write("paired", matches)
     print(len(jobs), "jobs", sum(x["elapsed_slurm"] for x in jobs) / 3600, "GPU h")

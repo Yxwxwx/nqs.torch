@@ -19,6 +19,7 @@ from nqs_torch.sampler.vibronic import ProductPanels
 from tools.validation.ipi_phase6.seal import digest
 from tools.validation.ipi_ppp.continuation import latest
 from tools.validation.ipi_ppp.retained import generate
+from tools.validation.ipi_ppp.shared import evaluate
 from tools.validation.ipi_ppp.trial import clock
 
 
@@ -30,6 +31,9 @@ class WithHeads(nn.Module):
     anchor_tangent = True
     linear = False
     anchor: torch.Tensor
+    left_map: torch.Tensor
+    right_map: torch.Tensor
+    share_features = False
 
     def __init__(self, model, left, right):
         super().__init__()
@@ -49,24 +53,30 @@ class WithHeads(nn.Module):
             self.left_map if left else self.right_map
         )
 
-    def factors(self, x, left, t):
+    @property
+    def profiles(self):
+        return self.model.profiles
+
+    def _columns(self, x, left, t):
+        if self.share_features:
+            return evaluate(self, x, left, t)
         u = self.model._columns(x, left, t[: self.size])
         v = self.head(x, left)
         return torch.cat((u, v if left else v * t[self.size :]), 1)
 
     def factor_values(self, d, y):
         def el(x):
-            return self.factors(x, True, self.theta)
+            return self._columns(x, True, self.theta)
 
         def vib(x):
-            return self.factors(x, False, self.theta)
+            return self._columns(x, False, self.theta)
 
         return el(d), vib(y), el, vib
 
     def amplitude(self, x, theta=None, *, log_scale=0.0):
         t = self.theta if theta is None else theta
         i = self.n_electronic
-        return (self.factors(x[:, :i], True, t) * self.factors(x[:, i:], False, t)).sum(
+        return (self._columns(x[:, :i], True, t) * self._columns(x[:, i:], False, t)).sum(
             1
         ) * torch.exp(-torch.as_tensor(log_scale, device=x.device, dtype=t.dtype))
 
@@ -101,9 +111,13 @@ class ExtendedChart:
         )
 
     def left(self, x):
+        if self.m.share_features:
+            return evaluate(self.m, x, True, self.theta, self)
         return torch.cat((self.base.left(x), self.m.head(x, True)), 1)
 
     def right(self, x):
+        if self.m.share_features:
+            return evaluate(self.m, x, False, self.theta, self)
         return torch.cat((self.base.right(x), self.m.head(x, False)), 1)
 
     def __call__(self, x):
@@ -111,18 +125,75 @@ class ExtendedChart:
         return (self.left(x[:, :i]) * self.right(x[:, i:])) @ self.mix
 
 
+def resume(base, origin, parent, seen=()):
+    if parent in seen or not parent.isdecimal():
+        raise ValueError("invalid checkpoint lineage")
+    folder = Path("runs/ipi_ppp_repair/validation") / parent
+    log = json.loads((folder / "log.json").read_bytes())
+    generation = 1
+    if "sha" in log["origin"]:
+        base, prior, origin = resume(base, origin, log["origin"]["parent"], (*seen, parent))
+        generation += prior["generation"]
+    assert log["job"] == parent and log["origin"] == origin
+    ev = log["events"][-1]
+    path = folder / f"step{len(log['events']) - 1}.pt"
+    before = folder / "before.pt"
+    assert ev["checkpoint"] == digest(path) and log["initial"] == digest(before)
+    accepted = [x["trial"] for x in log["events"] if x["accepted"]]
+    if not accepted or log["end"] != accepted[-1]:
+        raise ValueError("no accepted transport endpoint")
+    state = torch.load(path, map_location=base.theta.device, weights_only=True)
+    state["generation"] = generation
+    init = torch.load(before, map_location=base.theta.device, weights_only=True)
+    if log.get("arm") == "fixed":
+        m = base
+        torch.testing.assert_close(m.left_map, init["left"])
+        torch.testing.assert_close(m.right_map, init["right"])
+    else:
+        m = WithHeads(base, init["left"], init["right"])
+    torch.testing.assert_close(m.theta, init["theta"])
+    m.theta.copy_(state["theta"])
+    assert state["seed"] == log["seed"]
+    assert state["cursor"] == ev["next_cursor"] and state["tau"] == log["end"]
+    return (
+        m,
+        state,
+        dict(parent=parent, tau=state["tau"], delta=state["delta"], sha=ev["checkpoint"]),
+    )
+
+
 @torch.no_grad()
-def main(case):
+def main(case, parent=None, arm="refresh", implementation="recursive"):
+    if implementation not in ("recursive", "shared"):
+        raise ValueError("unknown evaluation strategy")
     t = clock()
     cfg, op, base, _, old, _, origin = latest(case)
-    tau = origin["tau"]
     key = 757300000 + 10000 * int(case == "opt")
+    cursor = generation = 0
+    if parent is not None:
+        base, state, origin = resume(base, origin, parent)
+        key, cursor = state["seed"], state["cursor"]
+        generation = state["generation"]
+    stream = key + 100000 * generation
+    tau = origin["tau"]
     p = ProductPanels(old.electronic, old.vibration, old.count, key)
+    p.cursor = cursor
     sign = -1 if base.profiles.new.feats.ref.frame.frame.optical else 1
-    bank, _, record = generate(op, base, p, tau, key + 80000, sign, width=2)
-    m = WithHeads(base, bank.coef, bank.vib)
+    trial = min(1.0, tau + origin["delta"]) if parent else tau
     x = p.joint()[0][:256]
-    torch.testing.assert_close(m.amplitude(x), base.amplitude(x))
+    old_amp = base.amplitude(x)
+    record = {}
+    if arm == "refresh":
+        if isinstance(base, WithHeads) and isinstance(base.model, WithHeads):
+            raise ValueError("two generations already retained, use the fixed chart")
+        bank, _, record = generate(op, base, p, trial, stream + 80000, sign, width=2)
+        m = WithHeads(base, bank.coef, bank.vib)
+    elif arm == "fixed" and parent:
+        m = base
+    else:
+        raise ValueError("invalid lift arm")
+    m.share_features = implementation == "shared"
+    torch.testing.assert_close(m.amplitude(x), old_amp)
     direction = torch.randn(
         m.theta.shape,
         device=x.device,
@@ -136,7 +207,7 @@ def main(case):
     ) / (2.0e-6)
     torch.testing.assert_close(jac[:, 1:] @ direction, diff, atol=1.0e-12, rtol=1.0e-5)
     path = Path("out/before.pt")
-    torch.save(dict(theta=m.theta.detach(), left=bank.coef, right=bank.vib), path)
+    torch.save(dict(theta=m.theta.detach(), left=m.left_map, right=m.right_map), path)
     drv = VibronicPath(op).driver(m, p, solver=IPISolver(rcond=cfg["gram_rtol"]))
     drv._validate_pair()
     policy = ProductPolicy(0.004, backend="pools", width=None)
@@ -146,6 +217,9 @@ def main(case):
         initial=digest(path),
         seed=key,
         pilot=record,
+        arm=arm,
+        implementation=implementation,
+        stream=stream,
         events=[],
     )
 
@@ -156,7 +230,7 @@ def main(case):
     print("ready", origin, record, flush=True)
     save()
     delta = origin["delta"]
-    for j in range(2):
+    for j in range(3 if parent else 2):
         begin = m.theta.clone()
         old_amp = m.amplitude(x)
         end = min(1.0, tau + delta)
@@ -207,11 +281,11 @@ def main(case):
         op,
         m,
         tau,
-        ProductPanels(old.electronic, old.vibration, 16384, key + 90000),
+        ProductPanels(old.electronic, old.vibration, 16384, stream + 90000),
         core=base.profiles.new.y,
     )
     save()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

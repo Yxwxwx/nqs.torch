@@ -11,7 +11,7 @@ import torch
 from nqs_torch.sampler.vibronic import ProductPanels
 from tools.validation.ipi_phase6.seal import digest
 from tools.validation.ipi_ppp.continuation import latest
-from tools.validation.ipi_ppp.lift import WithHeads
+from tools.validation.ipi_ppp.lift import WithHeads, resume
 from tools.validation.ipi_ppp.trial import clock
 
 
@@ -112,6 +112,8 @@ def main(case, job, seed, index=None, count="8192"):
     log = json.loads((folder / "log.json").read_bytes())
     if index == "last":
         index = None
+    if "sha" in log["origin"]:
+        m, _, origin = resume(m, origin, log["origin"]["parent"])
     assert log["origin"] == origin and job == log["job"]
     last = (
         max(i for i, ev in enumerate(log["events"]) if "checkpoint" in ev)
@@ -132,7 +134,8 @@ def main(case, job, seed, index=None, count="8192"):
     else:
         assert digest(folder / "before.pt") == log["initial"]
         before = torch.load(folder / "before.pt", weights_only=True, map_location="cuda")
-        m = WithHeads(m, before["left"], before["right"])
+        if log.get("arm") != "fixed":
+            m = WithHeads(m, before["left"], before["right"])
         torch.testing.assert_close(before["theta"], m.theta)
         m.theta.copy_(state["theta"])
     n = int(count)

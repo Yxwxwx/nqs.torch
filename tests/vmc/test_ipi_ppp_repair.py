@@ -183,7 +183,7 @@ def test_complex_creation_at_zero():
     torch.testing.assert_close(m(words), coeff.new_tensor([1, 1j, 0.25j, 0]))
 
 
-def test_lifted_readout_checkpoint_and_reordered_columns():
+def test_lifted_readout_checkpoint_and_reordered_columns(tmp_path, monkeypatch):
     from copy import deepcopy
     from types import SimpleNamespace
 
@@ -223,3 +223,50 @@ def test_lifted_readout_checkpoint_and_reordered_columns():
     assert torch.linalg.matrix_rank(jac) == 4
     m.load_state_dict(saved)
     torch.testing.assert_close(amp, m.amplitude(x))
+
+    # A second pilot must leave the old coefficients live and its own template frozen.
+    mapping = torch.eye(4, dtype=u.dtype)[:, :1]
+    nested = WithHeads(m, mapping, mapping.roll(1, 0))
+    with torch.no_grad():
+        nested.theta.add_(0.02)
+    chart = nested.chart()
+    exact = torch.func.jacfwd(lambda t: nested.amplitude(x, t))(nested.theta)
+    torch.testing.assert_close(chart(x)[:, 1:], exact)
+    torch.testing.assert_close(chart(x)[:, 0], nested.amplitude(x))
+    assert list(dict(nested.named_parameters())) == ["theta"]
+
+    import json
+
+    from tools.validation.ipi_phase6.seal import digest
+    from tools.validation.ipi_ppp.lift import resume
+
+    monkeypatch.chdir(tmp_path)
+    origin = {"tau": 0.0}
+    prior = origin
+    for j, layer in enumerate((nested.model, nested), 1):
+        folder = tmp_path / "runs/ipi_ppp_repair/validation" / str(j)
+        folder.mkdir(parents=True)
+        init = folder / "before.pt"
+        start = torch.cat((layer.anchor, layer.theta.new_zeros(layer.left_map.shape[1])))
+        torch.save(dict(theta=start, left=layer.left_map, right=layer.right_map), init)
+        out = folder / "step0.pt"
+        tau = j / 8
+        torch.save(dict(theta=layer.theta.detach(), seed=2, cursor=j, delta=0.125, tau=tau), out)
+        event = dict(checkpoint=digest(out), accepted=True, next_cursor=j, trial=tau)
+        log = dict(job=str(j), origin=prior, initial=digest(init), events=[event], seed=2, end=tau)
+        (folder / "log.json").write_text(json.dumps(log))
+        prior = dict(parent=str(j), tau=tau, delta=0.125, sha=event["checkpoint"])
+    with torch.no_grad():
+        restored, state, info = resume(Pair(), origin, "2")
+        assert info == prior and state["generation"] == 2
+        torch.testing.assert_close(restored.amplitude(x), nested.amplitude(x))
+
+
+def test_ground_direct_defaults_to_energy_sr():
+    from tools.validation.ipi_ppp.split import protocol
+
+    assert protocol("gs", "direct", None) == "sr"
+    assert protocol("opt", "direct", None) == "ipi"
+    assert protocol("gs", "direct", "ipi") == "ipi"
+    with pytest.raises(ValueError):
+        protocol("gs", "direct", "invalid")

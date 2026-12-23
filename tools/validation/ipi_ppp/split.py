@@ -68,8 +68,17 @@ def advance(op, m, p, steps, solver, width, mode):
         p.electronic, p.vibration = el, vib
 
 
+def protocol(case, arm, mode):
+    if mode is None:
+        return "sr" if case == "gs" and arm == "direct" else "ipi"
+    if mode not in ("sr", "ipi"):
+        raise ValueError(mode)
+    return mode
+
+
 @torch.no_grad()
-def main(case, arm, width="96", mode="ipi"):
+def main(case, arm, width="96", mode=None):
+    mode = protocol(case, arm, mode)
     t = clock()
     op, model, old, meta, _ = restore(case, 0)
     # Only the original free-start basis is shared. Discard every fitted readout and profile.
@@ -108,13 +117,15 @@ def main(case, arm, width="96", mode="ipi"):
             m.theta.zero_()
         theta = m.theta.clone()
         h = Coupling(*abc).apply(op)
-        drv = VibronicPath(h).driver(m, p, solver=IPISolver(rcond=meta["rtol"]))
-        drv._validate_pair()
+        solver = None
+        if mode == "ipi":
+            solver = IPISolver(rcond=meta["rtol"])
+            VibronicPath(h).driver(m, p, solver=solver)._validate_pair()
         leg: dict[str, Any] = dict(abc=abc, steps=[])
         data["legs"].append(leg)
         try:
             for j in range(3):
-                advance(h, m, p, leg["steps"], drv.preconditioner, int(width), mode)
+                advance(h, m, p, leg["steps"], solver, int(width), mode)
                 leg["steps"][-1].update(elapsed=clock() - t)
         except ArithmeticError as exc:
             leg.update(rejected=str(exc))
