@@ -109,11 +109,18 @@ from ._amplitude import (  # noqa: E402
     realify_residual,
     row_replacement_det_action,
 )
+from ._vnwo import (  # noqa: E402
+    VNWOJointStepResult,
+    apply_vnwo_dual_cap,
+    vnwo_fixed_coeff_joint_step,
+)
 
 __all__ = [
     "AmplitudeTangentOperator",
     "FrozenSnapshot",
     "RealParameterLayout",
+    "VNWOJointStepResult",
+    "apply_vnwo_dual_cap",
     "det_action",
     "energy_gradient",
     "node_safe_det",
@@ -122,5 +129,6 @@ __all__ = [
     "row_replacement_det_action",
     "trainable_parameters",
     "vjp",
+    "vnwo_fixed_coeff_joint_step",
     "weighted_vjp",
 ]

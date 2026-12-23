@@ -83,6 +83,13 @@ from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
 from ._shifted import ShiftedEstimate, estimate_shifted_target
 from ._spin import OneBodyOperator, SpinSquaredOperator
+from ._vnwo import (
+    VNWODeployState,
+    evaluate_vnwo_action,
+    evaluate_vnwo_action_pair,
+    evaluate_vnwo_state,
+    solve_full_vnwo_ritz_from_moments,
+)
 
 __all__ = [
     "CrossReplicaResidualResult",
@@ -109,6 +116,7 @@ __all__ = [
     "ShiftedEstimate",
     "SpinSquaredOperator",
     "SubspaceEstimate",
+    "VNWODeployState",
     "anchor_exact_gram_and_b_overlap",
     "audit_nwo_abc",
     "audit_nwo_split_abc",
@@ -134,6 +142,9 @@ __all__ = [
     "evaluate_inwo_action_pair",
     "evaluate_inwo_state",
     "evaluate_paired_validation_groups",
+    "evaluate_vnwo_action",
+    "evaluate_vnwo_action_pair",
+    "evaluate_vnwo_state",
     "fit_frozen_projection",
     "fold_first_cycle_coefficients",
     "match_refreshed_uv",
@@ -145,6 +156,7 @@ __all__ = [
     "select_nwo_a1_a2",
     "solve_anchor_galerkin",
     "solve_exact_external_correction",
+    "solve_full_vnwo_ritz_from_moments",
     "solve_generalized_ritz",
     "solve_inwo_variational_ritz",
     "solve_nwo_ritz_from_moments",
