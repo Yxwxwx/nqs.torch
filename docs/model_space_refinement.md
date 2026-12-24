@@ -11,9 +11,9 @@ Given a frozen wavefunction (single-state `MCState` / `FullSumState` / `nn.Modul
 
 Selection is strictly separated across three independent panels:
 
-1. **Panel A (fit only)**: Assembles centered, column-balanced `S = B†B` and `K_c = B†(H - cI)B` (using exact `DD` on `T` and real MC / semistochastic `apply_operator` on outer rows without enumerating the Hilbert space) and freezes candidate `RefinedWavefunction` objects.
-2. **Panel V (paired selection only)**: Evaluates frozen candidates on a fresh common defensive proposal with shared centers and paired weak-edge RNGs, applying joint leave-one-group-out jackknife with Bonferroni family-wise error control (5%) and ground-state drift protection. Falls back automatically to the frozen bare baseline whenever improvement is not statistically resolvable.
-3. **Panel B (independent report only)**: Reports final energies, SEs, paired differences, and optional cross-replica physical residuals (`apply_operator_pair`) and $\langle S^2 \rangle$ on a brand-new panel without re-selecting.
+1. **Panel A (fit only)**: Assembles centered, column-balanced `S = B†B` and `K_c = B†(H - cI)B` (using exact `DD` on `T`, unbiased source-side semistochastic `DO` across the core boundary, and outer MC `OO` without enumerating the Hilbert space) and freezes candidate `RefinedWavefunction` objects.
+2. **Panel V (paired selection only)**: Evaluates frozen candidates on a fresh common defensive proposal (mean-calibrated proposal scale + symmetric single/opposite-spin-double fermion hops) with shared centers and paired weak-edge RNGs, applying joint leave-one-group-out jackknife with Bonferroni family-wise error control (5%), ground-state drift protection, and chain-level quality gates (`split-Rhat`, chain ESS, weight concentration). Falls back automatically to the frozen bare baseline whenever improvement is not statistically resolvable or any quality gate fails.
+3. **Panel B (independent report only)**: Reports final energies, SEs, paired differences, real chain diagnostics, and optional cross-fitted cross-replica physical residuals (`apply_operator_pair`) and non-negative $\langle S^2 \rangle$ upper bounds on a brand-new panel without re-selecting. If Panel B fails a quality gate, the solver falls back to the bare state and marks `status="unresolved"`.
 
 ## Minimal Usage
 
@@ -33,8 +33,10 @@ psi = ground.state          # Frozen, mutation-isolated RefinedWavefunction
 ground.save("refined.pt")   # SHA-256 verified serialization
 ```
 
-## Notes and Scope
+## Notes, Guarantees, and Boundaries
 
 - Calling `refiner.solve(...)` never modifies the caller's model parameters, buffers, training mode, optimizer, sampler chains, or RNG state.
+- Single-root `RefinedWavefunction` follows the ordinary 1D `[B]` operator contract (does not expose `n_states`); multi-root `RefinedWavefunction` exposes `n_states == n_roots` and follows the `[B, M]` contract.
 - A `RefinedWavefunction` combining `T` with an autoregressive model is no longer normalized in Born space and therefore does not expose `conditional_log_probs`.
+- On already well-converged mature multi-state NES wavefunctions, post-processing refinement typically yields no statistically resolvable gain and safely returns the frozen bare state. Explicit large-support anchors `Z0` should only be deployed after passing Panel V selection and ground-state drift protection.
 - Complete standalone example: [examples/model_space_refinement.py](../examples/model_space_refinement.py).

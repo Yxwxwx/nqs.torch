@@ -167,8 +167,12 @@ class SparseBasis:
         if len(keys_s) > 1 and bool((keys_s[1:] == keys_s[:-1]).any()):
             raise ValueError("SparseBasis rows must be unique")
         if orthonormalize and vals_s.shape[1] > 0:
-            q, _ = torch.linalg.qr(vals_s, mode="reduced")
-            vals_s = _canonicalize_columns(q.to(dtype))
+            u, sv, _ = torch.linalg.svd(vals_s, full_matrices=False)
+            if sv.numel() > 0 and float(sv[0].item()) > 0.0:
+                keep = sv > (1e-12 * float(sv[0].item()))
+                vals_s = _canonicalize_columns(u[:, keep].to(dtype))
+            else:
+                vals_s = torch.empty((len(rows_s), 0), dtype=dtype, device=dev)
         return cls(
             space=space,
             rows=rows_s,
@@ -495,9 +499,15 @@ def _propose_single_hop(
     nb_m = prior.n_beta * (ns - prior.n_beta)
     if na_m + nb_m == 0:
         return out
+    can_double = na_m > 0 and nb_m > 0
+    do_double = (
+        torch.rand(nc, device=dev, generator=gen) < 0.5
+        if can_double
+        else torch.zeros(nc, dtype=torch.bool, device=dev)
+    )
     choose_a = torch.rand(nc, device=dev, generator=gen) < (float(na_m) / float(na_m + nb_m))
-    for is_a, bit in ((True, 1), (False, 2)):
-        sel = choose_a if is_a else ~choose_a
+    # Symmetric proposal: 50% single-spin hop (1a or 1b), 50% opposite-spin double-hop (1a + 1b).
+    for bit, sel in ((1, do_double | choose_a), (2, do_double | (~choose_a))):
         cnt = int(sel.sum().item())
         if cnt == 0:
             continue
@@ -525,10 +535,12 @@ def _sample_defensive_mh(
     alpha: float,
     gen: torch.Generator,
     jump_prob: float = 0.25,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    return_trace: bool = False,
+) -> tuple[Any, ...]:
     """Sample ``n_samples`` via hybrid MH from ``s(x) = alpha * density_fn(x) + (1-alpha) * pi(x)``.
 
-    Returns ``(uniq_x, counts, s_val, pi_val, rho_hat)``.
+    Returns ``(uniq_x, counts, s_val, pi_val, rho_hat)`` (plus chain-ordered ``trace`` dict
+    when ``return_trace=True``).
     """
     dev = prior.device
     nc = min(max(1, n_chains), max(1, n_samples))
@@ -542,10 +554,16 @@ def _sample_defensive_mh(
         return alpha * d + (1.0 - alpha) * pi, pi
 
     cur_s, cur_pi = _s_pi(chains)
+    acc_total = 0
+    prop_total = 0
 
-    def _step() -> None:
-        nonlocal chains, cur_s, cur_pi
+    def _step(record_acc: bool = False) -> None:
+        nonlocal chains, cur_s, cur_pi, acc_total, prop_total
         do_jmp = torch.rand(nc, device=dev, generator=gen) < jump_prob
+        if not prior.is_fermion:
+            # Generic "local" proposals also draw from the nonuniform prior,
+            # so every row requires the independence Hastings correction.
+            do_jmp.fill_(True)
         prop = chains.clone()
         nj = int(do_jmp.sum().item())
         if nj > 0:
@@ -557,27 +575,38 @@ def _sample_defensive_mh(
         if nj > 0:
             ratio = torch.where(do_jmp, ratio * (cur_pi / ppi.clamp_min(1e-300)), ratio)
         acc = torch.rand(nc, device=dev, generator=gen) < ratio.clamp(max=1.0)
+        if record_acc:
+            acc_total += int(acc.sum().item())
+            prop_total += nc
         chains = torch.where(acc[:, None], prop, chains)
         cur_s = torch.where(acc, ps, cur_s)
         cur_pi = torch.where(acc, ppi, cur_pi)
 
     for _ in range(n_discard):
-        _step()
+        _step(record_acc=False)
     n_waves = (n_samples + nc - 1) // nc
     collected = []
     for _ in range(n_waves):
         for _ in range(max(1, thin)):
-            _step()
+            _step(record_acc=True)
         collected.append(chains.clone())
     raw = torch.cat(collected, dim=0)[:n_samples]
-    uniq, counts = torch.unique(raw, dim=0, return_counts=True)
+    uniq, inv, counts = torch.unique(raw, dim=0, return_inverse=True, return_counts=True)
     s_val, pi_val = _s_pi(uniq)
     rho_hat = float(
         (
             (counts.to(torch.float64) * (pi_val / s_val.clamp_min(1e-300))).sum() / float(len(raw))
         ).item()
     )
-    return uniq, counts, s_val, pi_val, rho_hat
+    if not return_trace:
+        return uniq, counts, s_val, pi_val, rho_hat
+    trace = {
+        "inv": inv,
+        "n_chains": nc,
+        "n_waves": len(raw) // nc,
+        "accept_rate": float(acc_total / max(prop_total, 1)),
+    }
+    return uniq, counts, s_val, pi_val, rho_hat, trace
 
 
 @torch.no_grad()
@@ -603,6 +632,11 @@ def _evaluate_sparse_action(
         xb = x[start : start + chunk_size]
         nb = len(xb)
         conn = H.connections(xb)
+        h_cplx = conn.diagonal.is_complex() or (len(conn.values) > 0 and conn.values.is_complex())
+        if h_cplx and not dtype.is_complex:
+            dtype = torch.complex128
+            out = out.to(dtype)
+            v_s = v_s.to(dtype)
         x_keys = H.space.index.rank(xb)
         f_d, p_d = _lookup_sorted_keys(s_keys, x_keys)
         chunk = torch.zeros((nb, m), dtype=dtype, device=dev)
@@ -636,7 +670,6 @@ def _evaluate_refined_action(
     """Evaluate ``(X(x), (HX)(x))`` of shape ``[B, n_roots]`` for a frozen :class:`RefinedWavefunction`."""
     dev = x.device
     X = wf.amplitude_matrix(x)
-    dtype = X.dtype
     HX = torch.zeros_like(X)
     if len(x) == 0:
         return X, HX
@@ -651,13 +684,15 @@ def _evaluate_refined_action(
         ref_b = SparseBasis(
             wf.space, wf.ref_rows.to(dev), wf.ref_keys.to(dev), wf.ref_values.to(dev)
         )
-        HX = HX + _evaluate_sparse_action(
+        hr = _evaluate_sparse_action(
             H,
             ref_b,
             wf.ref_values.to(dev) @ wf.coef_ref.to(dev),
             x,
             chunk_size=min(512, chunk_size),
-        ).to(dtype)
+        )
+        tdtype = torch.promote_types(HX.dtype, hr.dtype)
+        HX = HX.to(tdtype) + hr.to(tdtype)
 
     if wf.has_anchor:
         assert (
@@ -669,13 +704,15 @@ def _evaluate_refined_action(
         anc_b = SparseBasis(
             wf.space, wf.anchor_rows.to(dev), wf.anchor_keys.to(dev), wf.anchor_values.to(dev)
         )
-        HX = HX + _evaluate_sparse_action(
+        ha = _evaluate_sparse_action(
             H,
             anc_b,
             wf.anchor_values.to(dev) @ wf.coef_anchor.to(dev),
             x,
             chunk_size=min(512, chunk_size),
-        ).to(dtype)
+        )
+        tdtype = torch.promote_types(HX.dtype, ha.dtype)
+        HX = HX.to(tdtype) + ha.to(tdtype)
 
     if wf.has_network:
         assert wf.network is not None and wf.coef_network is not None
@@ -693,8 +730,8 @@ def _evaluate_refined_action(
         )
         if hf.ndim == 1:
             hf = hf.unsqueeze(1)
-        hf_t = hf.real.to(dtype) if (hf.is_complex() and not dtype.is_complex) else hf.to(dtype)
-        HX = HX + hf_t @ wf.coef_network.to(device=dev, dtype=dtype)
+        tdtype = torch.promote_types(HX.dtype, hf.dtype)
+        HX = HX.to(tdtype) + hf.to(tdtype) @ wf.coef_network.to(device=dev, dtype=tdtype)
 
     if wf.has_extra:
         assert wf.extra_modules is not None and wf.coef_extra is not None
@@ -720,11 +757,14 @@ def _evaluate_refined_action(
             )
             if hm.ndim == 1:
                 hm = hm.unsqueeze(1)
-            cols.append(
-                hm.real.to(dtype) if (hm.is_complex() and not dtype.is_complex) else hm.to(dtype)
-            )
+            cols.append(hm)
             offset += km
-        HX = HX + torch.cat(cols, dim=1) @ wf.coef_extra.to(device=dev, dtype=dtype)
+        tdtype = HX.dtype
+        for c in cols:
+            tdtype = torch.promote_types(tdtype, c.dtype)
+        HX = HX.to(tdtype) + torch.cat([c.to(tdtype) for c in cols], dim=1) @ wf.coef_extra.to(
+            device=dev, dtype=tdtype
+        )
 
     return X, HX
 
@@ -800,8 +840,10 @@ def _evaluate_refined_action_pair(
             )
             if hf.ndim == 1:
                 hf = hf.unsqueeze(1)
-            hf_t = hf.real.to(dtype) if (hf.is_complex() and not dtype.is_complex) else hf.to(dtype)
-            term = hf_t @ wf.coef_network.to(device=dev, dtype=dtype)
+            tdtype = torch.promote_types(HX_a.dtype, hf.dtype)
+            if HX_a.dtype != tdtype:
+                HX_a, HX_b = HX_a.to(tdtype), HX_b.to(tdtype)
+            term = hf.to(tdtype) @ wf.coef_network.to(device=dev, dtype=tdtype)
             HX_a = HX_a + term
             HX_b = HX_b + term
         else:
@@ -820,11 +862,56 @@ def _evaluate_refined_action_pair(
                 ha = ha.unsqueeze(1)
             if hb.ndim == 1:
                 hb = hb.unsqueeze(1)
-            ha_t = ha.real.to(dtype) if (ha.is_complex() and not dtype.is_complex) else ha.to(dtype)
-            hb_t = hb.real.to(dtype) if (hb.is_complex() and not dtype.is_complex) else hb.to(dtype)
-            cw = wf.coef_network.to(device=dev, dtype=dtype)
-            HX_a = HX_a + ha_t @ cw
-            HX_b = HX_b + hb_t @ cw
+            tdtype = torch.promote_types(HX_a.dtype, torch.promote_types(ha.dtype, hb.dtype))
+            if HX_a.dtype != tdtype:
+                HX_a, HX_b = HX_a.to(tdtype), HX_b.to(tdtype)
+            cw = wf.coef_network.to(device=dev, dtype=tdtype)
+            HX_a = HX_a + ha.to(tdtype) @ cw
+            HX_b = HX_b + hb.to(tdtype) @ cw
+
+    if wf.has_extra:
+        assert wf.extra_modules is not None and wf.coef_extra is not None
+        cols_a: list[torch.Tensor] = []
+        cols_b: list[torch.Tensor] = []
+        offset = 0
+        for mod in wf.extra_modules:
+            km = int(getattr(mod, "n_states", 1))
+            ls_m = (
+                wf.extra_log_scales[offset : offset + km].to(dev)
+                if wf.extra_log_scales is not None
+                else 0.0
+            )
+            if method == "exact" or threshold <= 0.0:
+                he = apply_operator(
+                    H, mod, x, log_scale=ls_m, method="exact", chunk_size=chunk_size
+                )
+                if he.ndim == 1:
+                    he = he.unsqueeze(1)
+                cols_a.append(he)
+                cols_b.append(he)
+            else:
+                hea, heb = apply_operator_pair(
+                    H,
+                    mod,
+                    x,
+                    log_scale=ls_m,
+                    method=method,  # type: ignore[arg-type]
+                    threshold=threshold,
+                    n_draws=n_draws,
+                    generator=gen_a,
+                    chunk_size=chunk_size,
+                )
+                cols_a.append(hea.unsqueeze(1) if hea.ndim == 1 else hea)
+                cols_b.append(heb.unsqueeze(1) if heb.ndim == 1 else heb)
+            offset += km
+        tdtype = HX_a.dtype
+        for t in (*cols_a, *cols_b):
+            tdtype = torch.promote_types(tdtype, t.dtype)
+        if HX_a.dtype != tdtype:
+            HX_a, HX_b = HX_a.to(tdtype), HX_b.to(tdtype)
+        ce = wf.coef_extra.to(device=dev, dtype=tdtype)
+        HX_a = HX_a + torch.cat([t.to(tdtype) for t in cols_a], dim=1) @ ce
+        HX_b = HX_b + torch.cat([t.to(tdtype) for t in cols_b], dim=1) @ ce
 
     return X, HX_a, HX_b
 
@@ -1007,17 +1094,57 @@ def _solve_balanced_subspace_ritz(
     }
 
 
-def _split_rhat(vals: np.ndarray) -> float:
-    g = len(vals)
-    if g < 4 or not np.isfinite(vals).all():
-        return float("nan")
-    h = g // 2
-    a, b = vals[:h], vals[h : 2 * h]
-    vw = 0.5 * (a.var(ddof=1) + b.var(ddof=1))
-    vb = h * np.array([a.mean(), b.mean()]).var(ddof=1)
-    if vw <= 0.0:
-        return 1.0
-    return float(np.sqrt(max(((h - 1.0) / h) * vw + vb / h, vw) / vw))
+def _chain_split_rhat_and_ess(
+    chains_2d: np.ndarray,
+) -> tuple[float | None, float | None, str]:
+    """Compute real chain-level split-Rhat and autocorrelation ESS on ``[M, N]`` chain traces.
+
+    Explicitly reports ``insufficient_samples_per_chain`` when ``N < 4`` or ``M < 2`` instead
+    of fabricating convergence from group means or deduplicated importance weights.
+    """
+    arr = np.asarray(chains_2d, dtype=np.float64)
+    if arr.ndim != 2:
+        return None, None, "invalid_trace_shape"
+    m_ch, n_st = arr.shape
+    if m_ch < 2 or n_st < 4:
+        return None, None, "insufficient_samples_per_chain"
+    if not np.isfinite(arr).all():
+        return None, None, "nonfinite_trace"
+
+    half = n_st // 2
+    split = np.concatenate([arr[:, :half], arr[:, half : 2 * half]], axis=0)  # [2M, half]
+    ms, ns = split.shape
+    chain_means = split.mean(axis=1)
+    chain_vars = split.var(axis=1, ddof=1)
+    w_var = float(chain_vars.mean())
+    b_var = float(ns * chain_means.var(ddof=1))
+    var_hat = ((ns - 1.0) / float(ns)) * w_var + b_var / float(ns)
+
+    if w_var <= 1e-300:
+        if b_var <= 1e-300:
+            return 1.0, float(m_ch * n_st), "constant_trace"
+        return float("inf"), 1.0, "zero_within_chain_variance"
+
+    rhat = float(np.sqrt(max(var_hat, w_var) / w_var))
+
+    # Geyer initial positive sequence ESS across split chains
+    centered = split - chain_means[:, None]
+    max_lag = min(ns - 1, 64)
+    rho_vals: list[float] = []
+    for lag in range(1, max_lag + 1):
+        cov_l = float(np.mean(np.sum(centered[:, :-lag] * centered[:, lag:], axis=1) / float(ns)))
+        # Multi-chain autocorrelation estimator (Vehtari et al. 2021)
+        rho_l = 1.0 - (w_var - cov_l) / max(var_hat, 1e-300)
+        rho_vals.append(rho_l)
+    tau = 1.0
+    for k in range(0, len(rho_vals) - 1, 2):
+        pair_sum = rho_vals[k] + rho_vals[k + 1]
+        if pair_sum <= 0.0:
+            break
+        tau += 2.0 * pair_sum
+    tau = max(tau, 1.0)
+    ess = float((ms * ns) / tau)
+    return rhat, ess, "ok"
 
 
 @dataclass
@@ -1067,6 +1194,9 @@ class ModelSpaceRefinement:
         exact_tol_Eh: float = 1e-12,
         compute_residual: bool = False,
         compute_spin: bool = False,
+        max_group_mass: float = 0.50,
+        max_rhat: float = 1.25,
+        min_ess: float = 16.0,
     ) -> None:
         self.H = H
         self.space = H.space
@@ -1090,6 +1220,9 @@ class ModelSpaceRefinement:
         self.exact_tol_Eh = float(exact_tol_Eh)
         self.compute_residual = bool(compute_residual)
         self.compute_spin = bool(compute_spin)
+        self.max_group_mass = float(max_group_mass)
+        self.max_rhat = float(max_rhat)
+        self.min_ess = float(min_ess)
 
         # Lazily cached exact H_DD block for SparseBasis reference (never builds global HT)
         self._ref_hdd_cache: tuple[str, torch.Tensor, float] | None = None
@@ -1130,6 +1263,12 @@ class ModelSpaceRefinement:
         H_DD = torch.zeros((nc, nc), dtype=dtype, device=device)
         if nc > 0:
             conn = self.H.connections(rb.rows)
+            h_cplx = conn.diagonal.is_complex() or (
+                len(conn.values) > 0 and conn.values.is_complex()
+            )
+            if h_cplx and not dtype.is_complex:
+                dtype = torch.complex128
+                H_DD = H_DD.to(dtype)
             H_DD.diagonal().copy_(conn.diagonal.to(dtype))
             if len(conn.values) > 0:
                 dk = self.space.index.rank(conn.states)
@@ -1142,9 +1281,10 @@ class ModelSpaceRefinement:
                         (bra[found], pos[found]), conn.values[found].to(dtype), accumulate=True
                     )
             H_DD = 0.5 * (H_DD + H_DD.mH)
-            A = rb.values.mH @ H_DD @ rb.values
+            rb_vals = rb.values.to(dtype)
+            A = rb_vals.mH @ H_DD @ rb_vals
             A = 0.5 * (A + A.mH)
-            S_t = rb.values.mH @ rb.values
+            S_t = rb_vals.mH @ rb_vals
             S_t = 0.5 * (S_t + S_t.mH)
             ev_s, U_s = torch.linalg.eigh(S_t)
             keep = ev_s > 1e-12 * ev_s[-1].clamp_min(1e-300)
@@ -1166,8 +1306,9 @@ class ModelSpaceRefinement:
         anc_sparse: SparseBasis | None,
         frozen_net: nn.Module,
         net_log_scales: torch.Tensor,
-        extra_mods: Sequence[nn.Module],
-        extra_log_scales: torch.Tensor | None,
+        extra_mods: Sequence[nn.Module] = (),
+        extra_log_scales: torch.Tensor | None = None,
+        extra_slice_keys: Sequence[str] = ("extra",),
         device: torch.device,
         label: str,
         metadata: dict[str, Any],
@@ -1180,6 +1321,11 @@ class ModelSpaceRefinement:
             if s is None or s.start == s.stop:
                 return None
             return c_t[s, :]
+
+        coef_ext: torch.Tensor | None = None
+        if extra_mods:
+            parts = [p for k in extra_slice_keys if (p := _sl(k)) is not None]
+            coef_ext = torch.cat(parts, dim=0) if parts else None
 
         return RefinedWavefunction(
             self.space,
@@ -1196,7 +1342,7 @@ class ModelSpaceRefinement:
             coef_network=_sl("net"),
             network_log_scales=net_log_scales.to(device),
             extra_modules=extra_mods,
-            coef_extra=_sl("extra") if extra_mods else None,
+            coef_extra=coef_ext,
             extra_log_scales=extra_log_scales.to(device) if extra_log_scales is not None else None,
             chunk_size=self.chunk_size,
             label=label,
@@ -1212,8 +1358,10 @@ class ModelSpaceRefinement:
         anc_sparse: SparseBasis | None,
         frozen_net: nn.Module,
         net_log_scales: torch.Tensor,
-        extra_mods: Sequence[nn.Module],
-        extra_log_scales: torch.Tensor | None,
+        extra_mods: Sequence[nn.Module] = (),
+        extra_log_scales: torch.Tensor | None = None,
+        extra_anc_mods: Sequence[nn.Module] = (),
+        extra_anc_log_scales: torch.Tensor | None = None,
         c_shift: float,
         device: torch.device,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, slice]]:
@@ -1248,28 +1396,28 @@ class ModelSpaceRefinement:
             slices["anchor"] = slice(col, col + ab.n_cols)
             col += ab.n_cols
 
-        if extra_mods:
-            ecols, hecols = [], []
-            off = 0
-            for m in extra_mods:
-                km = int(getattr(m, "n_states", 1))
-                ls_m = (
-                    extra_log_scales[off : off + km].to(device)
-                    if extra_log_scales is not None
-                    else 0.0
-                )
-                ecols.append(evaluate_raw_columns(m, rows, ls_m, chunk_size=self.chunk_size))
-                hm = apply_operator(
-                    self.H, m, rows, log_scale=ls_m, method="exact", chunk_size=self.chunk_size
-                )
-                hecols.append(hm.unsqueeze(1) if hm.ndim == 1 else hm)
-                off += km
-            b_e = torch.cat(ecols, dim=1)
-            hb_e = torch.cat(hecols, dim=1)
-            b_parts.append(b_e)
-            hb_parts.append(hb_e)
-            slices["extra"] = slice(col, col + b_e.shape[1])
-            col += b_e.shape[1]
+        for sl_key, m_list, ls_vec in (
+            ("extra", extra_mods, extra_log_scales),
+            ("extra_anchor", extra_anc_mods, extra_anc_log_scales),
+        ):
+            if m_list:
+                ecols, hecols = [], []
+                off = 0
+                for m in m_list:
+                    km = int(getattr(m, "n_states", 1))
+                    ls_m = ls_vec[off : off + km].to(device) if ls_vec is not None else 0.0
+                    ecols.append(evaluate_raw_columns(m, rows, ls_m, chunk_size=self.chunk_size))
+                    hm = apply_operator(
+                        self.H, m, rows, log_scale=ls_m, method="exact", chunk_size=self.chunk_size
+                    )
+                    hecols.append(hm.unsqueeze(1) if hm.ndim == 1 else hm)
+                    off += km
+                b_e = torch.cat(ecols, dim=1)
+                hb_e = torch.cat(hecols, dim=1)
+                b_parts.append(b_e)
+                hb_parts.append(hb_e)
+                slices[sl_key] = slice(col, col + b_e.shape[1])
+                col += b_e.shape[1]
 
         f_all = evaluate_raw_columns(frozen_net, rows, net_log_scales, chunk_size=self.chunk_size)
         hf_all = apply_operator(
@@ -1303,22 +1451,24 @@ class ModelSpaceRefinement:
         anc_sparse: SparseBasis | None,
         frozen_net: nn.Module,
         net_log_scales: torch.Tensor,
-        extra_mods: Sequence[nn.Module],
-        extra_log_scales: torch.Tensor | None,
+        extra_mods: Sequence[nn.Module] = (),
+        extra_log_scales: torch.Tensor | None = None,
+        extra_anc_mods: Sequence[nn.Module] = (),
+        extra_anc_log_scales: torch.Tensor | None = None,
         prior: _DefensiveFermionPrior,
         c_shift: float,
         seed: int,
         device: torch.device,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, slice], dict[str, Any]]:
         """Assemble joint MC moments ``(S, K_c)`` on panel A using exact DD + source-side DO + outer OO."""
-        # Calibrate proposal scale tau on an independent pilot
+        # Calibrate proposal scale tau = E_pi[|f|^2 / pi] ~ Z_f on an independent pilot
+        # so that alpha * (|f|^2 / tau) and (1 - alpha) * pi remain balanced.
         gen_p = _make_gen(device, _derive_seed(seed, "a_pilot"))
-        x_pil = prior.sample(min(256, max(64, self.n_centers_a // 2)), gen_p)
+        x_pil = prior.sample(min(512, max(128, self.n_centers_a // 2)), gen_p)
         pi_pil = prior.prob(x_pil).clamp_min(1e-300)
         f_pil = evaluate_raw_columns(frozen_net, x_pil, net_log_scales, chunk_size=self.chunk_size)
         sq_pil = (f_pil.abs().square().mean(dim=1)).to(torch.float64)
-        nz = sq_pil > 0
-        tau = float(torch.median(sq_pil[nz] / pi_pil[nz]).item()) if bool(nz.any()) else 1.0
+        tau = float((sq_pil / pi_pil).mean().item())
         tau = tau if (tau > 0.0 and np.isfinite(tau)) else 1.0
 
         # Check if normalized single-state autoregressive model -> direct exact mixture (rho = 1)
@@ -1382,10 +1532,11 @@ class ModelSpaceRefinement:
         n_tot = float(counts.sum().item())
         w_all = counts.to(torch.float64) / (n_tot * s_val.clamp_min(1e-300))
 
-        # Partition columns: [ref?, anchor?, extra?, net]
+        # Partition columns: [ref?, anchor?, extra?, extra_anchor?, net]
         n_ref = ref_sparse.n_cols if ref_sparse is not None else 0
         n_anc = anc_sparse.n_cols if anc_sparse is not None else 0
         n_ext = sum(int(getattr(m, "n_states", 1)) for m in extra_mods)
+        n_ext_anc = sum(int(getattr(m, "n_states", 1)) for m in extra_anc_mods)
         n_net = int(getattr(frozen_net, "n_states", 1))
         slices: dict[str, slice] = {}
         col = 0
@@ -1398,6 +1549,9 @@ class ModelSpaceRefinement:
         if n_ext > 0:
             slices["extra"] = slice(col, col + n_ext)
             col += n_ext
+        if n_ext_anc > 0:
+            slices["extra_anchor"] = slice(col, col + n_ext_anc)
+            col += n_ext_anc
         slices["net"] = slice(col, col + n_net)
         dim_tot = col + n_net
 
@@ -1435,8 +1589,13 @@ class ModelSpaceRefinement:
         K_c = torch.zeros((dim_tot, dim_tot), dtype=work_dtype, device=device)
 
         # 1. Exact DD block on core support of T (scaled by rho_hat)
+        Y_D: torch.Tensor | None = None
         if rb is not None:
             H_DD, _ = self._build_ref_hdd(rb, device)
+            if H_DD.is_complex() and not work_dtype.is_complex:
+                work_dtype = torch.complex128
+                S = S.to(work_dtype)
+                K_c = K_c.to(work_dtype)
             C_DD = H_DD.to(work_dtype) - c_shift * torch.eye(
                 rb.n_rows, dtype=work_dtype, device=device
             )
@@ -1445,25 +1604,53 @@ class ModelSpaceRefinement:
                 ab = anc_sparse.to(device)
                 a_d, _ = ab.lookup(rb.rows)
                 y_d_cols.append(a_d.to(work_dtype))
-            if extra_mods:
-                off = 0
-                for m in extra_mods:
-                    km = int(getattr(m, "n_states", 1))
-                    ls_m = (
-                        extra_log_scales[off : off + km].to(device)
-                        if extra_log_scales is not None
-                        else 0.0
-                    )
-                    y_d_cols.append(
-                        evaluate_raw_columns(m, rb.rows, ls_m, chunk_size=self.chunk_size).to(
-                            work_dtype
-                        )
-                    )
-                    off += km
+            for m_list, ls_vec in (
+                (extra_mods, extra_log_scales),
+                (extra_anc_mods, extra_anc_log_scales),
+            ):
+                if m_list:
+                    off = 0
+                    for m in m_list:
+                        km = int(getattr(m, "n_states", 1))
+                        ls_m = ls_vec[off : off + km].to(device) if ls_vec is not None else 0.0
+                        em_d = evaluate_raw_columns(m, rb.rows, ls_m, chunk_size=self.chunk_size)
+                        if em_d.is_complex() and not work_dtype.is_complex:
+                            work_dtype = torch.complex128
+                            S = S.to(work_dtype)
+                            K_c = K_c.to(work_dtype)
+                            C_DD = C_DD.to(work_dtype)
+                            y_d_cols = [c.to(work_dtype) for c in y_d_cols]
+                        y_d_cols.append(em_d.to(work_dtype))
+                        off += km
             y_d_cols.append(f_D.to(work_dtype))
             Y_D = torch.cat(y_d_cols, dim=1)
             S = S + rho_hat * (Y_D.mH @ Y_D)
             K_c = K_c + rho_hat * (Y_D.mH @ C_DD @ Y_D)
+
+            # Source-side DO cross-block: always computed when core D exists (never dropped if len(x_o)==0!)
+            gen_do = _make_gen(device, _derive_seed(seed, "a_do"))
+            d_mat = self._estimate_source_do_matrix(
+                rb=rb,
+                anc_sparse=anc_sparse,
+                frozen_net=frozen_net,
+                net_log_scales=net_log_scales,
+                extra_mods=list(extra_mods),
+                extra_log_scales=extra_log_scales,
+                extra_anc_mods=list(extra_anc_mods),
+                extra_anc_log_scales=extra_anc_log_scales,
+                slices=slices,
+                dim_tot=dim_tot,
+                work_dtype=work_dtype,
+                generator=gen_do,
+                device=device,
+            )
+            if d_mat.is_complex() and not work_dtype.is_complex:
+                work_dtype = torch.complex128
+                S = S.to(work_dtype)
+                K_c = K_c.to(work_dtype)
+                Y_D = Y_D.to(work_dtype)
+            K_do = rho_hat * (Y_D.mH @ d_mat.to(work_dtype))
+            K_c = K_c + K_do + K_do.mH
 
         # 2. Outer O rows: evaluate all columns B_O and (H - cI) B_O (subtracting H_{OD} B_D where needed)
         if len(x_o) > 0:
@@ -1477,49 +1664,42 @@ class ModelSpaceRefinement:
                 hc_o_parts.append(
                     _evaluate_sparse_action(
                         self.H, rb, rb.values, x_o, chunk_size=min(512, self.chunk_size)
-                    ).to(work_dtype)
+                    )
                 )
             if anc_sparse is not None and n_anc > 0:
                 ab = anc_sparse.to(device)
                 a_o, _ = ab.lookup(x_o)
                 ha_o = _evaluate_sparse_action(
                     self.H, ab, ab.values, x_o, chunk_size=min(512, self.chunk_size)
-                ).to(work_dtype)
-                b_o_parts.append(a_o.to(work_dtype))
-                hc_o_parts.append(ha_o - c_shift * a_o.to(work_dtype))
-            if extra_mods:
-                off = 0
-                for m in extra_mods:
-                    km = int(getattr(m, "n_states", 1))
-                    ls_m = (
-                        extra_log_scales[off : off + km].to(device)
-                        if extra_log_scales is not None
-                        else 0.0
-                    )
-                    eo = evaluate_raw_columns(m, x_o, ls_m, chunk_size=self.chunk_size).to(
-                        work_dtype
-                    )
-                    heo = apply_operator(
-                        self.H,
-                        m,
-                        x_o,
-                        log_scale=ls_m,
-                        method=self.method,  # type: ignore[arg-type]
-                        threshold=self.threshold,
-                        n_draws=self.n_draws,
-                        generator=gen_oo,
-                        chunk_size=self.chunk_size,
-                    )
-                    if heo.ndim == 1:
-                        heo = heo.unsqueeze(1)
-                    heo_t = (
-                        heo.real.to(work_dtype)
-                        if (heo.is_complex() and not work_dtype.is_complex)
-                        else heo.to(work_dtype)
-                    )
-                    b_o_parts.append(eo)
-                    hc_o_parts.append(heo_t - c_shift * eo)
-                    off += km
+                )
+                b_o_parts.append(a_o)
+                hc_o_parts.append(ha_o - c_shift * a_o.to(ha_o.dtype))
+            for m_list, ls_vec in (
+                (extra_mods, extra_log_scales),
+                (extra_anc_mods, extra_anc_log_scales),
+            ):
+                if m_list:
+                    off = 0
+                    for m in m_list:
+                        km = int(getattr(m, "n_states", 1))
+                        ls_m = ls_vec[off : off + km].to(device) if ls_vec is not None else 0.0
+                        eo = evaluate_raw_columns(m, x_o, ls_m, chunk_size=self.chunk_size)
+                        heo = apply_operator(
+                            self.H,
+                            m,
+                            x_o,
+                            log_scale=ls_m,
+                            method=self.method,  # type: ignore[arg-type]
+                            threshold=self.threshold,
+                            n_draws=self.n_draws,
+                            generator=gen_oo,
+                            chunk_size=self.chunk_size,
+                        )
+                        if heo.ndim == 1:
+                            heo = heo.unsqueeze(1)
+                        b_o_parts.append(eo)
+                        hc_o_parts.append(heo - c_shift * eo.to(heo.dtype))
+                        off += km
 
             hf_o = apply_operator(
                 self.H,
@@ -1534,53 +1714,33 @@ class ModelSpaceRefinement:
             )
             if hf_o.ndim == 1:
                 hf_o = hf_o.unsqueeze(1)
-            hf_o_t = (
-                hf_o.real.to(work_dtype)
-                if (hf_o.is_complex() and not work_dtype.is_complex)
-                else hf_o.to(work_dtype)
-            )
-            b_o_parts.append(f_O.to(work_dtype))
-            hc_o_parts.append(hf_o_t - c_shift * f_O.to(work_dtype))
+            b_o_parts.append(f_O)
+            hc_o_parts.append(hf_o - c_shift * f_O.to(hf_o.dtype))
 
-            B_O = torch.cat(b_o_parts, dim=1)  # [n_o, dim_tot]
-            HC_O = torch.cat(hc_o_parts, dim=1)  # [n_o, dim_tot]
-            # Note: HC_O already includes H_{OD} B_D + (H_{OO} - cI) B_O!
-            # Wait: for S, B_O^H W_O B_O is strictly OO.
-            # For K_c: B_O^H W_O HC_O = B_O^H W_O H_{OD} B_D + B_O^H W_O C_{OO} B_O.
-            # So to keep K_c strictly Hermitian with single DO estimate (B_O^H W_O H_{OD} B_D + its conjugate):
-            # Subtract H_{OD} B_D from HC_O on the non-ref columns so we get pure C_{OO} B_O,
-            # and add the DO cross-block once symmetrically!
+            for t in (*b_o_parts, *hc_o_parts):
+                work_dtype = torch.promote_types(work_dtype, t.dtype)
+            S = S.to(work_dtype)
+            K_c = K_c.to(work_dtype)
+            B_O = torch.cat([t.to(work_dtype) for t in b_o_parts], dim=1)
+            HC_O = torch.cat([t.to(work_dtype) for t in hc_o_parts], dim=1)
             S = S + (B_O.mH * w_o.to(work_dtype)[None, :]) @ B_O
             if rb is not None:
-                # Exact H_{OD} Y_D on x_o to subtract from HC_O so C_OO_BO is strictly OO
+                assert Y_D is not None
+                # Subtract exact H_{OD} Y_D on x_o so C_OO_BO is strictly OO; DO was added via source-side K_do
                 h_od_yd = _evaluate_sparse_action(
-                    self.H, rb, Y_D, x_o, chunk_size=min(512, self.chunk_size)
+                    self.H, rb, Y_D.to(work_dtype), x_o, chunk_size=min(512, self.chunk_size)
                 ).to(work_dtype)
                 C_OO_BO = HC_O - h_od_yd
                 K_oo = (B_O.mH * w_o.to(work_dtype)[None, :]) @ C_OO_BO
-                # Source-side DO cross-block: traverse small core D -> off-core O once with deduplicated forwards
-                gen_do = _make_gen(device, _derive_seed(seed, "a_do"))
-                d_mat = self._estimate_source_do_matrix(
-                    rb=rb,
-                    anc_sparse=anc_sparse,
-                    frozen_net=frozen_net,
-                    net_log_scales=net_log_scales,
-                    extra_mods=extra_mods,
-                    extra_log_scales=extra_log_scales,
-                    slices=slices,
-                    dim_tot=dim_tot,
-                    work_dtype=work_dtype,
-                    generator=gen_do,
-                    device=device,
-                )
-                K_do = rho_hat * (Y_D.mH @ d_mat)
-                K_c = K_c + K_oo + K_do + K_do.mH
+                K_c = K_c + K_oo
             else:
                 K_c = K_c + (B_O.mH * w_o.to(work_dtype)[None, :]) @ HC_O
 
+        outer_exists = rb is not None and int(self.space.index.dimension) > rb.n_rows
         diag_info = {
             "n_unique": int(len(uniq_x)),
             "n_outer": int(len(x_o)),
+            "outer_unestimated": bool(outer_exists and len(x_o) == 0),
             "rho_hat": float(rho_hat),
             "tau": float(tau),
             "normalized_ar": bool(is_ar),
@@ -1597,6 +1757,8 @@ class ModelSpaceRefinement:
         net_log_scales: torch.Tensor,
         extra_mods: list[nn.Module],
         extra_log_scales: torch.Tensor | None,
+        extra_anc_mods: list[nn.Module] = [],
+        extra_anc_log_scales: torch.Tensor | None = None,
         slices: dict[str, slice],
         dim_tot: int,
         work_dtype: torch.dtype,
@@ -1610,6 +1772,15 @@ class ModelSpaceRefinement:
         multiplicity compression, deduplicates all off-core destinations across the core,
         and evaluates each non-reference column once on the unique off-core support.
         """
+        if anc_sparse is not None and anc_sparse.n_cols > 0:
+            if "anchor" not in slices:
+                raise KeyError("explicit anc_sparse supplied without 'anchor' slice registration")
+            sl_a = slices["anchor"]
+            if (sl_a.stop - sl_a.start) != anc_sparse.n_cols:
+                raise ValueError(
+                    f"anchor slice width {sl_a.stop - sl_a.start} != anc_sparse.n_cols {anc_sparse.n_cols}"
+                )
+
         nc = rb.n_rows
         d_mat = torch.zeros((nc, dim_tot), dtype=work_dtype, device=device)
         if nc == 0:
@@ -1629,6 +1800,10 @@ class ModelSpaceRefinement:
             conn = self.H.connections(rows_b)
             if len(conn.values) == 0:
                 continue
+            if conn.values.is_complex() and not work_dtype.is_complex:
+                work_dtype = torch.complex128
+                d_mat = d_mat.to(work_dtype)
+                w_parts = [wp.to(work_dtype) for wp in w_parts]
             dk = self.space.index.rank(conn.states)
             in_core, _ = _lookup_sorted_keys(rb.keys, dk)
             off_mask = ~in_core
@@ -1641,10 +1816,7 @@ class ModelSpaceRefinement:
             ).repeat_interleave(row_counts, output_size=len(conn.values))
             off_bra = bra_local[off_mask]
             off_dst = conn.states[off_mask]
-            off_val = conn.values[off_mask]
-            if off_val.is_complex() and not work_dtype.is_complex:
-                off_val = off_val.real
-            off_val = off_val.to(work_dtype)
+            off_val = conn.values[off_mask].to(work_dtype)
 
             if exact_edges:
                 bra_parts.append(off_bra)
@@ -1710,28 +1882,28 @@ class ModelSpaceRefinement:
         uniq_dst, inv = torch.unique(all_dst, dim=0, return_inverse=True)
         b_uniq = torch.zeros((len(uniq_dst), dim_tot), dtype=work_dtype, device=device)
 
-        if anc_sparse is not None and "anc" in slices:
+        if anc_sparse is not None and anc_sparse.n_cols > 0:
             ab = anc_sparse.to(device)
             a_u, _ = ab.lookup(uniq_dst)
-            b_uniq[:, slices["anc"]] = a_u.to(work_dtype)
+            b_uniq[:, slices["anchor"]] = a_u.to(work_dtype)
 
-        if extra_mods and "extra" in slices:
-            off = 0
-            e_parts: list[torch.Tensor] = []
-            for m in extra_mods:
-                km = int(getattr(m, "n_states", 1))
-                ls_m = (
-                    extra_log_scales[off : off + km].to(device)
-                    if extra_log_scales is not None
-                    else 0.0
-                )
-                e_parts.append(
-                    evaluate_raw_columns(m, uniq_dst, ls_m, chunk_size=self.chunk_size).to(
-                        work_dtype
+        for sl_key, m_list, ls_vec in (
+            ("extra", extra_mods, extra_log_scales),
+            ("extra_anchor", extra_anc_mods, extra_anc_log_scales),
+        ):
+            if m_list and sl_key in slices:
+                off = 0
+                e_parts: list[torch.Tensor] = []
+                for m in m_list:
+                    km = int(getattr(m, "n_states", 1))
+                    ls_m = ls_vec[off : off + km].to(device) if ls_vec is not None else 0.0
+                    e_parts.append(
+                        evaluate_raw_columns(m, uniq_dst, ls_m, chunk_size=self.chunk_size).to(
+                            work_dtype
+                        )
                     )
-                )
-                off += km
-            b_uniq[:, slices["extra"]] = torch.cat(e_parts, dim=1)
+                    off += km
+                b_uniq[:, slices[sl_key]] = torch.cat(e_parts, dim=1)
 
         f_u = evaluate_raw_columns(
             frozen_net, uniq_dst, net_log_scales, chunk_size=self.chunk_size
@@ -1770,9 +1942,9 @@ class ModelSpaceRefinement:
         m = next(iter(candidates.values())).n_roots
         spin_op = SpinSquaredOperator(self.space) if compute_spin else None
 
-        # Calibrate per-candidate scale tau_k on an independent pilot
+        # Calibrate per-candidate scale tau_k = E_pi[|X_k|^2 / pi] ~ Z_k on an independent pilot
         x_pil = prior.sample(
-            min(256, max(64, per_group)),
+            min(512, max(128, per_group)),
             _make_gen(device, _derive_seed(seed, f"{panel_role}_pilot")),
         )
         pi_pil = prior.prob(x_pil).clamp_min(1e-300)
@@ -1780,8 +1952,7 @@ class ModelSpaceRefinement:
         for k, wf in candidates.items():
             amp = wf.amplitude_matrix(x_pil)
             sq = amp.abs().square().mean(dim=1).to(torch.float64)
-            nz = sq > 0
-            tk = float(torch.median(sq[nz] / pi_pil[nz]).item()) if bool(nz.any()) else 1.0
+            tk = float((sq / pi_pil).mean().item())
             taus[k] = tk if (tk > 0.0 and np.isfinite(tk)) else 1.0
 
         def _common_density(xq: torch.Tensor) -> torch.Tensor:
@@ -1791,26 +1962,43 @@ class ModelSpaceRefinement:
                 acc = acc + sq / taus[k]
             return acc / float(len(candidates))
 
-        # Per-group frozen-column numerator/denominator [G, m]
+        # Per-group frozen-column moments [G, m]
         num_e = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
         den_e = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
-        c_num = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
+        hh_c = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
+        xha_c = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
+        xhb_c = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
         s2_num = {k: np.zeros((n_groups, m), dtype=np.float64) for k in names}
-        ess_g = {k: np.zeros(n_groups, dtype=np.float64) for k in names}
-        e_tilde = {k: np.full(m, c_shift, dtype=np.float64) for k in names}
+        # Chain-ordered per-step numerator & denominator traces [G, nc_g, n_waves] for real Rhat/ESS
+        nc_g = (
+            min(max(2, self.n_chains), max(2, per_group // 4))
+            if per_group >= 8
+            else max(1, per_group)
+        )
+        n_waves_g = per_group // nc_g
+        trace_num: dict[str, list[np.ndarray]] = {k: [] for k in names}
+        trace_den: dict[str, list[np.ndarray]] = {k: [] for k in names}
+        acc_rates: list[float] = []
 
         for g_idx in range(n_groups):
-            uniq_x, counts, s_val, _, _ = _sample_defensive_mh(
+            uniq_x, counts, s_val, _, _, tr = _sample_defensive_mh(
                 prior,
                 _common_density,
                 n_samples=per_group,
-                n_chains=min(self.n_chains, per_group),
-                n_discard=max(32, self.n_discard // 2),
+                n_chains=nc_g,
+                n_discard=max(64, self.n_discard),
                 thin=self.thin,
                 alpha=self.alpha,
                 gen=_make_gen(device, _derive_seed(seed, f"{panel_role}_sample", g_idx)),
+                return_trace=True,
             )
-            w = counts.to(torch.float64) / s_val.clamp_min(1e-300)
+            acc_rates.append(float(tr["accept_rate"]))
+            inv_idx = tr["inv"]
+            nw_act = int(tr["n_waves"])
+            nc_act = int(tr["n_chains"])
+            n_full_tr = nw_act * nc_act
+            w_uniq = 1.0 / s_val.clamp_min(1e-300)
+            w = counts.to(torch.float64) * w_uniq
             act_seed_a = _derive_seed(seed, f"{panel_role}_act_a", g_idx)
             act_seed_b = _derive_seed(seed, f"{panel_role}_act_b", g_idx)
 
@@ -1841,26 +2029,46 @@ class ModelSpaceRefinement:
                     )
                     HXa = HXb = HX
 
-                d_w = w[:, None] * (X.conj() * X).real.to(torch.float64)  # [B, m]
-                n_w = w[:, None] * (X.conj() * (HX - c_shift * X)).real.to(torch.float64)
-                d_sum = d_w.sum(dim=0).detach().cpu().numpy()
-                n_sum = n_w.sum(dim=0).detach().cpu().numpy()
-                den_e[k][g_idx] = d_sum
-                num_e[k][g_idx] = n_sum
+                d_per_u = w_uniq[:, None] * (X.conj() * X).real.to(torch.float64)  # [U, m]
+                hx_sh = HX - c_shift * X
+                n_per_u = w_uniq[:, None] * (X.conj() * hx_sh).real.to(torch.float64)  # [U, m]
+                d_w = counts.to(torch.float64)[:, None] * d_per_u
+                n_w = counts.to(torch.float64)[:, None] * n_per_u
+                den_e[k][g_idx] = d_w.sum(dim=0).detach().cpu().numpy()
+                num_e[k][g_idx] = n_w.sum(dim=0).detach().cpu().numpy()
 
-                dw_mean = d_w.mean(dim=1)
-                ds1 = float(dw_mean.sum().item())
-                ds2 = float((dw_mean * dw_mean).sum().item())
-                ess_g[k][g_idx] = (ds1 * ds1 / ds2) if ds2 > 0 else 0.0
+                if n_full_tr > 0 and nw_act >= 1:
+                    # Reconstruct [nc_act, nw_act] chain-ordered per-step series via inverse index
+                    inv_tr = inv_idx[:n_full_tr]
+                    tr_d = (
+                        d_per_u.mean(dim=1)[inv_tr].reshape(nw_act, nc_act).T.detach().cpu().numpy()
+                    )
+                    tr_n = (
+                        n_per_u.mean(dim=1)[inv_tr].reshape(nw_act, nc_act).T.detach().cpu().numpy()
+                    )
+                    trace_den[k].append(tr_d)
+                    trace_num[k].append(tr_n)
 
                 if compute_residual:
-                    if g_idx == 0 and np.all(d_sum > 0):
-                        e_tilde[k] = c_shift + n_sum / d_sum
-                    et = torch.tensor(e_tilde[k], dtype=X.dtype, device=device)[None, :]
-                    ra = HXa - et * X
-                    rb = HXb - et * X
-                    c_num[k][g_idx] = (
-                        (w[:, None] * (ra.conj() * rb).real.to(torch.float64))
+                    # Raw shifted cross-moments for unbiased leave-one-group-out cross-fitted R^2
+                    ra_sh = HXa - c_shift * X
+                    rb_sh = HXb - c_shift * X
+                    hh_c[k][g_idx] = (
+                        (w[:, None] * (ra_sh.conj() * rb_sh).real.to(torch.float64))
+                        .sum(dim=0)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                    xha_c[k][g_idx] = (
+                        (w[:, None] * (X.conj() * ra_sh).real.to(torch.float64))
+                        .sum(dim=0)
+                        .detach()
+                        .cpu()
+                        .numpy()
+                    )
+                    xhb_c[k][g_idx] = (
+                        (w[:, None] * (X.conj() * rb_sh).real.to(torch.float64))
                         .sum(dim=0)
                         .detach()
                         .cpu()
@@ -1885,7 +2093,7 @@ class ModelSpaceRefinement:
                         .numpy()
                     )
 
-        # Summarize per-candidate energies & leave-one-group-out jackknife tables
+        # Summarize per-candidate energies, real chain diagnostics, quality gates, & jackknife tables
         fac = (n_groups - 1.0) / float(n_groups)
         cand_out: dict[str, dict[str, Any]] = {}
         jk_E: dict[str, np.ndarray] = {}
@@ -1894,35 +2102,64 @@ class ModelSpaceRefinement:
         for k in names:
             tot_d = den_e[k].sum(axis=0)
             tot_n = num_e[k].sum(axis=0)
-            if not (np.all(tot_d > 0) and np.isfinite(tot_d).all() and np.isfinite(tot_n).all()):
-                cand_out[k] = {"status": "unresolved", "energies_Eh": [float("nan")] * m}
+            loo_d = tot_d[None, :] - den_e[k]  # [G, m]
+            if not (
+                np.all(tot_d > 0)
+                and np.all(loo_d > 0)
+                and np.isfinite(tot_d).all()
+                and np.isfinite(tot_n).all()
+            ):
+                cand_out[k] = {
+                    "status": "unresolved",
+                    "quality_issues": ["nonpositive_or_nonfinite_denominator"],
+                    "energies_Eh": [float("nan")] * m,
+                }
                 full_E[k] = np.full(m, np.nan)
                 jk_E[k] = np.full((n_groups, m), np.nan)
                 continue
             e_full = c_shift + tot_n / tot_d
-            jk = np.array(
-                [
-                    c_shift + (tot_n - num_e[k][g]) / np.maximum(tot_d - den_e[k][g], 1e-300)
-                    for g in range(n_groups)
-                ]
-            )
+            jk = c_shift + (tot_n[None, :] - num_e[k]) / loo_d
             full_E[k] = e_full
             jk_E[k] = jk
             se_e = 1000.0 * np.sqrt(
                 fac * np.sum((jk - jk.mean(axis=0, keepdims=True)) ** 2, axis=0)
             )
             max_mass = float(np.max(den_e[k].sum(axis=1) / max(float(tot_d.sum()), 1e-300)))
-            group_mean_e = c_shift + num_e[k].mean(axis=1) / np.maximum(
-                den_e[k].mean(axis=1), 1e-300
-            )
+
+            # Real chain-level split-Rhat and chain ESS on the energy-ratio influence series
+            # u_{c,t} = n_{c,t} - (E_mean - c_shift) * d_{c,t}
+            rhat_val: float | None = None
+            ess_val: float | None = None
+            diag_status = "insufficient_samples_per_chain"
+            if trace_num[k] and len(trace_num[k]) == n_groups:
+                tr_n_all = np.concatenate(trace_num[k], axis=0)  # [G*nc, nw]
+                tr_d_all = np.concatenate(trace_den[k], axis=0)
+                delta_mean = float(tot_n.sum() / max(float(tot_d.sum()), 1e-300))
+                infl = tr_n_all - delta_mean * tr_d_all
+                rhat_val, ess_val, diag_status = _chain_split_rhat_and_ess(infl)
+
+            quality_issues: list[str] = []
+            if not (np.isfinite(e_full).all() and np.isfinite(se_e).all()):
+                quality_issues.append("nonfinite_energy_or_se")
+            if max_mass > self.max_group_mass:
+                quality_issues.append(f"weight_concentration({max_mass:.3f}>{self.max_group_mass})")
+            if rhat_val is not None and (not np.isfinite(rhat_val) or rhat_val > self.max_rhat):
+                quality_issues.append(f"poor_mixing_rhat({rhat_val:.3f}>{self.max_rhat})")
+            if ess_val is not None and ess_val < self.min_ess:
+                quality_issues.append(f"low_chain_ess({ess_val:.1f}<{self.min_ess})")
+
             entry: dict[str, Any] = {
-                "status": "ok",
+                "status": "unresolved" if quality_issues else "ok",
+                "quality_issues": quality_issues,
                 "energies_Eh": [float(v) for v in e_full],
                 "se_mEh": [float(v) for v in se_e],
                 "mean_energy_Eh": float(e_full.mean()),
                 "max_group_mass": max_mass,
-                "ess": float(ess_g[k].sum()),
-                "rhat": _split_rhat(group_mean_e),
+                "ess": ess_val,
+                "rhat": rhat_val,
+                "chain_diag_status": diag_status,
+                "n_waves_per_chain": int(n_waves_g),
+                "mean_accept_rate": float(np.mean(acc_rates)) if acc_rates else float("nan"),
             }
             if m > 1:
                 j_val = float(e_full[1:].mean())
@@ -1932,23 +2169,29 @@ class ModelSpaceRefinement:
                     1000.0 * np.sqrt(fac * np.sum((jk_j - jk_j.mean()) ** 2))
                 )
             if compute_residual:
-                r2 = c_num[k].sum(axis=0) / tot_d
-                entry["r2_signed_Eh2"] = [float(v) for v in r2]
-            if compute_spin:
-                s2 = s2_num[k].sum(axis=0) / tot_d
-                jk_s2 = np.array(
-                    [
-                        (s2_num[k].sum(axis=0) - s2_num[k][g])
-                        / np.maximum(tot_d - den_e[k][g], 1e-300)
-                        for g in range(n_groups)
-                    ]
+                # Strictly out-of-group cross-fitted energy delta_{-g} = (tot_n - n_g)/(tot_d - d_g)
+                delta_loo = (tot_n[None, :] - num_e[k]) / loo_d  # [G, m]
+                c_num_cf = hh_c[k] - delta_loo * (xha_c[k] + xhb_c[k]) + (delta_loo**2) * den_e[k]
+                tot_c = c_num_cf.sum(axis=0)
+                r2 = tot_c / tot_d
+                jk_r2 = (tot_c[None, :] - c_num_cf) / loo_d
+                se_r2 = np.sqrt(
+                    fac * np.sum((jk_r2 - jk_r2.mean(axis=0, keepdims=True)) ** 2, axis=0)
                 )
+                entry["r2_signed_Eh2"] = [float(v) for v in r2]
+                entry["r2_se_Eh2"] = [float(v) for v in se_r2]
+                entry["r2_definition"] = "cross_fitted_variance_cross_replica"
+            if compute_spin:
+                tot_s2 = s2_num[k].sum(axis=0)
+                s2 = tot_s2 / tot_d
+                jk_s2 = (tot_s2[None, :] - s2_num[k]) / loo_d
                 se_s2 = np.sqrt(
                     fac * np.sum((jk_s2 - jk_s2.mean(axis=0, keepdims=True)) ** 2, axis=0)
                 )
                 t95 = float(student_t.ppf(0.95, max(n_groups - 1, 1)))
                 entry["s2_mean"] = [float(v) for v in s2]
-                entry["s2_upper"] = [float(v) for v in (s2 + t95 * se_s2)]
+                entry["s2_se"] = [float(v) for v in se_s2]
+                entry["s2_upper"] = [float(max(0.0, v)) for v in (s2 + t95 * se_s2)]
             cand_out[k] = entry
 
         # Paired differences between all ordered candidate pairs (a - b: positive => b is lower energy!)
@@ -2020,41 +2263,51 @@ class ModelSpaceRefinement:
         frozen_net = freeze_wavefunction_module(raw_mod)
         net_log_scales = torch.zeros(n_net_cols, dtype=torch.float64, device=device)
 
-        # Normalize reference and anchors into SparseBasis or extra nn.Module list
+        # Normalize reference and anchors into SparseBasis or separate extra nn.Module lists
         ref_sparse: SparseBasis | None = None
         anc_sparse: SparseBasis | None = None
-        extra_mods: list[nn.Module] = []
+        extra_ref_mods: list[nn.Module] = []
+        extra_anc_mods: list[nn.Module] = []
         if isinstance(self.reference, SparseBasis):
             if not _same_space(self.space, self.reference.space):
                 raise ValueError("reference SparseBasis Space does not match Hamiltonian Space")
             ref_sparse = self.reference.to(device)
         elif isinstance(self.reference, nn.Module):
-            extra_mods.append(freeze_wavefunction_module(self.reference))
+            extra_ref_mods.append(freeze_wavefunction_module(self.reference))
         elif self.reference is not None:
             for item in self.reference:
                 if not isinstance(item, nn.Module):
                     raise TypeError("reference sequence must contain nn.Module instances")
-                extra_mods.append(freeze_wavefunction_module(item))
+                extra_ref_mods.append(freeze_wavefunction_module(item))
 
         if isinstance(anchors, SparseBasis):
             if not _same_space(self.space, anchors.space):
                 raise ValueError("anchors SparseBasis Space does not match Hamiltonian Space")
             anc_sparse = anchors.to(device)
         elif isinstance(anchors, nn.Module):
-            extra_mods.append(freeze_wavefunction_module(anchors))
+            extra_anc_mods.append(freeze_wavefunction_module(anchors))
         elif anchors is not None:
             for item in anchors:
                 if not isinstance(item, nn.Module):
                     raise TypeError("anchors sequence must contain nn.Module instances")
-                extra_mods.append(freeze_wavefunction_module(item))
+                extra_anc_mods.append(freeze_wavefunction_module(item))
 
-        extra_log_scales = (
+        extra_ref_log_scales = (
             torch.zeros(
-                sum(int(getattr(em, "n_states", 1)) for em in extra_mods),
+                sum(int(getattr(em, "n_states", 1)) for em in extra_ref_mods),
                 dtype=torch.float64,
                 device=device,
             )
-            if extra_mods
+            if extra_ref_mods
+            else None
+        )
+        extra_anc_log_scales = (
+            torch.zeros(
+                sum(int(getattr(em, "n_states", 1)) for em in extra_anc_mods),
+                dtype=torch.float64,
+                device=device,
+            )
+            if extra_anc_mods
             else None
         )
 
@@ -2074,6 +2327,15 @@ class ModelSpaceRefinement:
 
         # 2. Panel A: assemble joint moments ONCE and extract nested subblocks
         t_a0 = perf_counter()
+        prior_ref_row: torch.Tensor | None = None
+        if not use_exact and ref_sparse is not None and ref_sparse.n_rows > 0:
+            # Center the defensive excitation ladder on the highest-amplitude core determinant
+            f_core = evaluate_raw_columns(
+                frozen_net, ref_sparse.rows, net_log_scales, chunk_size=self.chunk_size
+            )
+            core_sq = f_core.abs().square().mean(dim=1)
+            best_i = int(torch.argmax(core_sq).item()) if bool((core_sq > 0).any()) else 0
+            prior_ref_row = ref_sparse.rows[best_i]
         prior = (
             None
             if use_exact
@@ -2081,7 +2343,7 @@ class ModelSpaceRefinement:
                 self.space,
                 core_rows=ref_sparse.rows if ref_sparse is not None else None,
                 core_keys=ref_sparse.keys if ref_sparse is not None else None,
-                ref_row=None,
+                ref_row=prior_ref_row,
                 device=device,
             )
         )
@@ -2091,8 +2353,10 @@ class ModelSpaceRefinement:
                 anc_sparse=anc_sparse,
                 frozen_net=frozen_net,
                 net_log_scales=net_log_scales,
-                extra_mods=extra_mods,
-                extra_log_scales=extra_log_scales,
+                extra_mods=extra_ref_mods,
+                extra_log_scales=extra_ref_log_scales,
+                extra_anc_mods=extra_anc_mods,
+                extra_anc_log_scales=extra_anc_log_scales,
                 c_shift=c_shift,
                 device=device,
             )
@@ -2104,8 +2368,10 @@ class ModelSpaceRefinement:
                 anc_sparse=anc_sparse,
                 frozen_net=frozen_net,
                 net_log_scales=net_log_scales,
-                extra_mods=extra_mods,
-                extra_log_scales=extra_log_scales,
+                extra_mods=extra_ref_mods,
+                extra_log_scales=extra_ref_log_scales,
+                extra_anc_mods=extra_anc_mods,
+                extra_anc_log_scales=extra_anc_log_scales,
                 prior=prior,
                 c_shift=c_shift,
                 seed=seed,
@@ -2113,27 +2379,38 @@ class ModelSpaceRefinement:
             )
         t_a_s = perf_counter() - t_a0
 
-        # Define nested candidate index subsets
+        # Define nested candidate index subsets (strictly separating reference vs anchor modules!)
         net_idx = list(range(slices["net"].start, slices["net"].stop))
         ref_idx = list(range(slices["ref"].start, slices["ref"].stop)) if "ref" in slices else []
-        ext_idx = (
+        ext_ref_idx = (
             list(range(slices["extra"].start, slices["extra"].stop)) if "extra" in slices else []
         )
         anc_idx = (
             list(range(slices["anchor"].start, slices["anchor"].stop)) if "anchor" in slices else []
         )
+        ext_anc_idx = (
+            list(range(slices["extra_anchor"].start, slices["extra_anchor"].stop))
+            if "extra_anchor" in slices
+            else []
+        )
 
         subspaces: list[tuple[str, list[int]]] = [("bare", net_idx)]
-        if ref_idx or ext_idx:
-            subspaces.append(("reference", ref_idx + ext_idx + net_idx))
-        if anc_idx:
-            subspaces.append(("reference_anchor", ref_idx + anc_idx + ext_idx + net_idx))
+        if ref_idx or ext_ref_idx:
+            subspaces.append(("reference", ref_idx + ext_ref_idx + net_idx))
+        if anc_idx or ext_anc_idx:
+            subspaces.append(
+                ("reference_anchor", ref_idx + anc_idx + ext_ref_idx + ext_anc_idx + net_idx)
+            )
 
         a_fits: dict[str, dict[str, Any]] = {}
         candidates: dict[str, RefinedWavefunction] = {}
         dim_all = S_all.shape[0]
+        outer_unestimated = bool(a_diag.get("outer_unestimated", False))
 
         for name, idxs in subspaces:
+            if outer_unestimated:
+                a_fits[name] = {"status": "unresolved", "reason": "outer_space_unestimated"}
+                continue
             idx_arr = np.array(idxs, dtype=np.int64)
             bare_pos = [idxs.index(bi) for bi in net_idx]
             fit = _solve_balanced_subspace_ritz(
@@ -2152,6 +2429,25 @@ class ModelSpaceRefinement:
             if fit["status"] == "ok":
                 c_embed = np.zeros((dim_all, m), dtype=fit["coeffs"].dtype)
                 c_embed[idx_arr, :] = fit["coeffs"]
+                if name == "bare":
+                    cand_extras: list[nn.Module] = []
+                    cand_ext_ls: torch.Tensor | None = None
+                    cand_ext_keys: tuple[str, ...] = ()
+                elif name == "reference":
+                    cand_extras = list(extra_ref_mods)
+                    cand_ext_ls = extra_ref_log_scales
+                    cand_ext_keys = ("extra",) if extra_ref_mods else ()
+                else:
+                    cand_extras = list(extra_ref_mods) + list(extra_anc_mods)
+                    ls_parts = [
+                        t for t in (extra_ref_log_scales, extra_anc_log_scales) if t is not None
+                    ]
+                    cand_ext_ls = torch.cat(ls_parts, dim=0) if ls_parts else None
+                    cand_ext_keys = tuple(
+                        k
+                        for k, ml in (("extra", extra_ref_mods), ("extra_anchor", extra_anc_mods))
+                        if ml
+                    )
                 candidates[name] = self._build_candidate_wf(
                     n_roots=m,
                     coeffs=c_embed,
@@ -2160,8 +2456,9 @@ class ModelSpaceRefinement:
                     anc_sparse=anc_sparse if name == "reference_anchor" else None,
                     frozen_net=frozen_net,
                     net_log_scales=net_log_scales,
-                    extra_mods=extra_mods if name != "bare" else (),
-                    extra_log_scales=extra_log_scales if name != "bare" else None,
+                    extra_mods=cand_extras,
+                    extra_log_scales=cand_ext_ls,
+                    extra_slice_keys=cand_ext_keys,
                     device=device,
                     label=name,
                     metadata={

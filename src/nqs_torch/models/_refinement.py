@@ -14,6 +14,7 @@ from torch import nn
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
     log_scale_axes,
+    scale_amplitude,
     scaled_wavefunction,
 )
 
@@ -97,9 +98,10 @@ def evaluate_raw_columns(
     if n == 0:
         return torch.empty((0, n_states), dtype=torch.float64, device=x.device)
 
-    scale_t = log_scale_axes(
-        torch.as_tensor(log_scales, dtype=torch.float64, device=x.device), n, n_states, x.device
-    )
+    ls_t = torch.as_tensor(log_scales, dtype=torch.float64, device=x.device)
+    if ls_t.ndim == 1 and len(ls_t) == n_states and n_states > 1:
+        ls_t = ls_t[None, :]
+    scale_t = log_scale_axes(ls_t, n, n_states, x.device)
     amp_fn = getattr(model, "amplitude", None)
 
     def _eval_chunk(xb: torch.Tensor, sb: torch.Tensor) -> torch.Tensor:
@@ -120,7 +122,11 @@ def evaluate_raw_columns(
     parts: list[torch.Tensor] = []
     for start in range(0, n, chunk_size):
         xb = x[start : start + chunk_size]
-        sb = scale_t[start : start + len(xb)] if scale_t.shape[0] > 1 else scale_t
+        sb = (
+            scale_t[start : start + len(xb)]
+            if (scale_t.ndim > 0 and scale_t.shape[0] > 1)
+            else scale_t
+        )
         parts.append(_eval_chunk(xb, sb))
     dtype = parts[0].dtype
     for p in parts[1:]:
@@ -186,6 +192,10 @@ class RefinedWavefunction(nn.Module):
         self._n_roots = int(n_roots)
         if self._n_roots < 1:
             raise ValueError(f"n_roots must be >= 1, got {self._n_roots}")
+        # Expose ``n_states`` ONLY for multi-root wavefunctions so single-root states
+        # follow the ordinary 1D ``[B]`` public operator contract.
+        if self._n_roots > 1:
+            self.n_states = self._n_roots
         self.chunk_size = int(chunk_size)
         self.label = str(label)
         self.metadata: dict[str, Any] = copy.deepcopy(metadata or {})
@@ -245,10 +255,6 @@ class RefinedWavefunction(nn.Module):
 
     @property
     def n_roots(self) -> int:
-        return self._n_roots
-
-    @property
-    def n_states(self) -> int:
         return self._n_roots
 
     @property
@@ -363,19 +369,9 @@ class RefinedWavefunction(nn.Module):
                 out = out.to(tdtype)
             out = out + e_vals.to(tdtype) @ self.coef_extra.to(device=dev, dtype=tdtype)
 
-        scale_t = torch.as_tensor(log_scale, dtype=torch.float64, device=dev)
+        scale_t = log_scale_axes(log_scale, n, self._n_roots, dev)
         if bool((scale_t != 0).any().item()):
-            if scale_t.ndim == 0:
-                out = out * torch.exp(-scale_t)
-            elif scale_t.ndim == 1:
-                if len(scale_t) == self._n_roots:
-                    out = out * torch.exp(-scale_t)[None, :]
-                elif len(scale_t) == n:
-                    out = out * torch.exp(-scale_t)[:, None]
-                else:
-                    out = out * torch.exp(-scale_t)
-            else:
-                out = out * torch.exp(-scale_t)
+            out = scale_amplitude(out, -scale_t)
         return out
 
     @torch.no_grad()

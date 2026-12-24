@@ -11,9 +11,9 @@
 
 全过程严格隔离三张独立面板：
 
-1. **A 面板（仅拟合）**：在中心化与列平衡下组装 `S = B†B` 和 `K_c = B†(H - cI)B`（`T` 核内 `DD` 精确计算，外部使用真实 MC 与节点安全的半随机 `apply_operator`，不枚举全 Hilbert 空间），冻结所有候选 `RefinedWavefunction`。
-2. **V 面板（仅配对选择）**：在独立于 A 的共同防御性提议上共享中心与配对弱边随机数，用联合整组 jackknife 与 5% 家族错误率 Bonferroni 校验及基态漂移保护完成选择；无统计可分辨收益或未解析时自动回退至冻结裸基线。
-3. **B 面板（仅独立报告）**：在全新独立面板上报告终审能量、SE、同板配对差以及可选双副本物理残差（`apply_operator_pair`）与 $\langle S^2 \rangle$，绝不二次选态。
+1. **A 面板（仅拟合）**：在中心化与列平衡下组装 `S = B†B` 和 `K_c = B†(H - cI)B`（`T` 核内 `DD` 精确计算，跨核 `DO` 采用源端无偏半随机估计，外部使用真实 MC 与节点安全的半随机 `apply_operator`，不枚举全 Hilbert 空间），冻结所有候选 `RefinedWavefunction`。
+2. **V 面板（仅配对选择）**：在独立于 A 的共同防御性提议（均值尺度标定 + 对称单跳/异自旋双跳）上共享中心与配对弱边随机数，用联合整组 jackknife、5% 家族错误率 Bonferroni 校验、基态漂移保护以及链级质量门（真实 `split-Rhat`、链 ESS、权重集中度）完成选择；无统计可分辨收益或质量不达标时自动回退至冻结裸基线。
+3. **B 面板（仅独立报告）**：在全新独立面板上报告终审能量、SE、同板配对差、真实链诊断以及可选交叉拟合双副本物理残差（`apply_operator_pair`）与非负 $\langle S^2 \rangle$ 上界，绝不二次选态；若 B 面板质量不达标则自动回退裸态并标记 `status="unresolved"`。
 
 ## 最小用法
 
@@ -33,8 +33,10 @@ psi = ground.state          # 冻结且存储隔离的 RefinedWavefunction
 ground.save("refined.pt")   # 带逐张量 SHA-256 校验的序列化
 ```
 
-## 注意事项
+## 保证与统计边界
 
 - 调用 `refiner.solve(...)` 不会修改调用方的模型参数、缓冲区、训练模式、优化器、采样链或随机流。
+- 单根 `RefinedWavefunction` 遵循普通单态一维 `[B]` 算符协议（不暴露 `n_states`）；多根 `RefinedWavefunction` 暴露 `n_states == n_roots` 并遵循 `[B, M]` 协议。
 - 线性组合后的 `RefinedWavefunction` 不再保持自回归模型的 Born 精确归一化，因此不暴露 `conditional_log_probs`。
+- 对已充分收敛的成熟多态 NES，后处理精化通常无统计显著增益，求解器会自动保留冻结裸态；显式大支撑锚点 `Z0` 必须经由独立 V 面板与基态漂移保护检验后方可部署。
 - 完整独立示例见 [examples/model_space_refinement.py](../../examples/model_space_refinement.py)。

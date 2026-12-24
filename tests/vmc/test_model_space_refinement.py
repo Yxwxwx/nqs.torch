@@ -372,3 +372,391 @@ def test_msr_5_non_enumeration_sentinel_and_space_guard():
     T_wrong = SparseBasis.from_patterns(h2.space, [[2, 0, 0, 0]], two_s=0)
     with pytest.raises(ValueError, match="Space"):
         ModelSpaceRefinement(H, reference=T_wrong).solve(net, exact=True)
+
+
+def test_msr_6_anchor_cross_block_complex_and_module_separation():
+    """Verifies Bug A (anchor DO cross-block, real & complex) and Bug B (extra_modules pair & split)."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from nqs_torch.estimator import _refinement as msr
+
+    class _Table(torch.nn.Module):
+        def __init__(self, vals):
+            super().__init__()
+            self.register_buffer("values", torch.as_tensor(vals))
+
+        def amplitude(self, x, *, log_scale=0.0):
+            ls = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
+            return self.values[x[:, 0]] * torch.exp(-ls)
+
+    class _SmallH:
+        def __init__(self, h):
+            self.h = h
+            self.space = SimpleNamespace(
+                dims=(3,),
+                index=SimpleNamespace(
+                    dimension=3,
+                    rank=lambda x: x[:, 0],
+                    unrank=lambda i: i[:, None],
+                ),
+            )
+
+        def connections(self, rows):
+            ids = rows[:, 0]
+            h = self.h[ids]
+            mask = (h != 0) & (ids[:, None] != torch.arange(3))
+            i, j = mask.nonzero(as_tuple=True)
+            return SimpleNamespace(
+                diagonal=self.h.diagonal()[ids],
+                values=h[i, j],
+                states=j[:, None],
+                row_offsets=torch.cat((torch.zeros(1, dtype=torch.long), mask.sum(1).cumsum(0))),
+            )
+
+    def _dense_act(H, model, x, **kwargs):
+        return (
+            H.h.to(torch.promote_types(H.h.dtype, model.values.dtype))
+            @ model.values.to(torch.promote_types(H.h.dtype, model.values.dtype))
+        )[x[:, 0]]
+
+    def _quad(*args, **kwargs):
+        s = torch.full((3,), 1.0 / 3.0, dtype=torch.float64)
+        return torch.arange(3)[:, None], torch.ones(3, dtype=torch.long), s, s, 1.0
+
+    # 1. Real 3-state exact anchor cross-block (T=e1, Z=e2, f=(1,1,0.1))
+    h_real = torch.tensor([[1.0, 0.2, 0.0], [0.2, 1.0, 0.0], [0.0, 0.0, 2.0]], dtype=torch.float64)
+    H_r = _SmallH(h_real)
+    t_r = SparseBasis.from_arrays(H_r.space, [[0]], torch.ones(1, 1, dtype=torch.float64))
+    z_r = SparseBasis.from_arrays(H_r.space, [[1]], torch.ones(1, 1, dtype=torch.float64))
+    f_r = _Table(torch.tensor([1.0, 1.0, 0.1], dtype=torch.float64))
+    prior_r = msr._DefensiveFermionPrior(
+        H_r.space, core_rows=t_r.rows, core_keys=t_r.keys, ref_row=None, device=torch.device("cpu")
+    )
+    ref_r = ModelSpaceRefinement(H_r, reference=t_r, method="exact")
+    with (
+        patch.object(msr, "apply_operator", _dense_act),
+        patch.object(msr, "_sample_defensive_mh", _quad),
+    ):
+        s_mc, k_mc, slices, _ = ref_r._assemble_mc_moments_a(
+            ref_sparse=t_r,
+            anc_sparse=z_r,
+            frozen_net=f_r,
+            net_log_scales=torch.zeros(1, dtype=torch.float64),
+            extra_mods=[],
+            extra_log_scales=None,
+            prior=prior_r,
+            c_shift=1.0,
+            seed=19,
+            device=torch.device("cpu"),
+        )
+        s_ex, k_ex, _ = ref_r._assemble_exact_moments(
+            ref_sparse=t_r,
+            anc_sparse=z_r,
+            frozen_net=f_r,
+            net_log_scales=torch.zeros(1, dtype=torch.float64),
+            extra_mods=[],
+            extra_log_scales=None,
+            c_shift=1.0,
+            device=torch.device("cpu"),
+        )
+    np.testing.assert_allclose(s_mc, s_ex, atol=1e-12)
+    np.testing.assert_allclose(k_mc, k_ex, atol=1e-12)
+    assert abs(k_mc[0, 1] - 0.2) < 1e-12
+
+    # 2. Complex Hermitian H with nonzero core+outer anchor Z and non-trivial phases
+    h_c = torch.tensor(
+        [[1.0, 0.2 - 0.15j, 0.05j], [0.2 + 0.15j, 1.5, 0.1], [-0.05j, 0.1, 2.0]],
+        dtype=torch.complex128,
+    )
+    H_c = _SmallH(h_c)
+    t_c = SparseBasis.from_arrays(
+        H_c.space, [[0]], torch.tensor([[1.0 + 0.0j]], dtype=torch.complex128)
+    )
+    z_c = SparseBasis.from_arrays(
+        H_c.space, [[0], [1]], torch.tensor([[0.3 + 0.4j], [0.8 - 0.2j]], dtype=torch.complex128)
+    )
+    f_c = _Table(torch.tensor([0.5 - 0.1j, 0.7 + 0.3j, 0.2j], dtype=torch.complex128))
+    prior_c = msr._DefensiveFermionPrior(
+        H_c.space, core_rows=t_c.rows, core_keys=t_c.keys, ref_row=None, device=torch.device("cpu")
+    )
+    ref_c = ModelSpaceRefinement(H_c, reference=t_c, method="exact")
+    with (
+        patch.object(msr, "apply_operator", _dense_act),
+        patch.object(msr, "_sample_defensive_mh", _quad),
+    ):
+        sc_mc, kc_mc, _, _ = ref_c._assemble_mc_moments_a(
+            ref_sparse=t_c,
+            anc_sparse=z_c,
+            frozen_net=f_c,
+            net_log_scales=torch.zeros(1, dtype=torch.float64),
+            extra_mods=[],
+            extra_log_scales=None,
+            prior=prior_c,
+            c_shift=1.0,
+            seed=23,
+            device=torch.device("cpu"),
+        )
+        sc_ex, kc_ex, _ = ref_c._assemble_exact_moments(
+            ref_sparse=t_c,
+            anc_sparse=z_c,
+            frozen_net=f_c,
+            net_log_scales=torch.zeros(1, dtype=torch.float64),
+            extra_mods=[],
+            extra_log_scales=None,
+            c_shift=1.0,
+            device=torch.device("cpu"),
+        )
+    np.testing.assert_allclose(sc_mc, sc_ex, atol=1e-12)
+    np.testing.assert_allclose(kc_mc, kc_ex, atol=1e-12)
+    np.testing.assert_allclose(kc_mc, kc_mc.conj().T, atol=1e-12)
+
+    # 3. Bug B: _evaluate_refined_action_pair includes extra_modules & solve separates module ref vs anchors
+    H_id = _SmallH(torch.eye(3, dtype=torch.float64))
+    x3 = torch.arange(3)[:, None]
+    wf_ext = RefinedWavefunction(
+        H_id.space,
+        n_roots=1,
+        extra_modules=[_Table(torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))],
+        coef_extra=torch.ones(1, 1, dtype=torch.float64),
+        already_frozen=True,
+    )
+    with patch.object(msr, "apply_operator", _dense_act):
+        y, hy = msr._evaluate_refined_action(
+            wf_ext, H_id, x3, method="exact", threshold=0.0, n_draws=0
+        )
+        yp, ha, hb = msr._evaluate_refined_action_pair(
+            wf_ext, H_id, x3, method="exact", threshold=0.0, n_draws=0, gen_a=None, gen_b=None
+        )
+    torch.testing.assert_close(y, yp)
+    torch.testing.assert_close(ha, y)
+    torch.testing.assert_close(hb, y)
+
+    # Module reference vs module anchor must stay separated in NT vs N+
+    ref_mod = _Table(torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))
+    anc_mod = _Table(torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64))
+    with patch.object(msr, "apply_operator", _dense_act):
+        res_mod = ModelSpaceRefinement(H_r, reference=ref_mod, method="exact").solve(
+            f_r, anchors=anc_mod, seed=29, exact=True
+        )
+    assert (
+        "reference" in res_mod.candidate_states and "reference_anchor" in res_mod.candidate_states
+    )
+    assert len(res_mod.candidate_states["reference"].extra_modules or ()) == 1
+    assert len(res_mod.candidate_states["reference_anchor"].extra_modules or ()) == 2
+    assert abs(res_mod.a_fits["subspaces"]["reference"]["energies_Eh"][0] - 0.805881492) < 1e-6
+    assert abs(res_mod.a_fits["subspaces"]["reference_anchor"]["energies_Eh"][0] - 0.8) < 1e-10
+
+
+def test_msr_7_mh_hastings_nonuniform_and_non_eigenstate_mc():
+    """Verifies Bug C (non-fermion MH Hastings ratio) and non-eigenstate MC diagnostics."""
+    from types import SimpleNamespace
+
+    from nqs_torch.estimator import _refinement as msr
+
+    # 1. Non-fermion 3-state non-uniform prior 1-step stationarity
+    space3 = SimpleNamespace(
+        dims=(3,),
+        index=SimpleNamespace(dimension=3, rank=lambda x: x[:, 0], unrank=lambda i: i[:, None]),
+    )
+    prior3 = msr._DefensiveFermionPrior(
+        space3,
+        core_rows=torch.tensor([[0]]),
+        core_keys=torch.tensor([0]),
+        ref_row=None,
+        device=torch.device("cpu"),
+    )
+    n = 60_000
+    x, counts, _, _, _ = msr._sample_defensive_mh(
+        prior3,
+        lambda xq: prior3.prob(xq),
+        n_samples=n,
+        n_chains=n,
+        n_discard=0,
+        thin=1,
+        alpha=0.8,
+        gen=torch.Generator().manual_seed(904),
+    )
+    expected = float(prior3.prob(torch.tensor([[0]]))[0])
+    actual = float(counts[x[:, 0] == 0].sum()) / n
+    assert abs(actual - expected) < 0.01
+
+    # 2. Non-eigenstate H4 MC audit: real chain Rhat/ESS, cross-fitted R^2 + SE, non-negative S^2 upper
+    H = _build_h4_hamiltonian(71)
+    T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0]], two_s=0)
+    torch.manual_seed(72)
+    net = SpinAdaptedNNBF(
+        H.space,
+        two_s=0,
+        two_sz=0,
+        hidden_sizes=(8,),
+        n_orbital_sets=1,
+        spin_tree=Couple(Spin(2), Spin(2), 0),
+        decomposition="fourier",
+        representation="hole",
+        dtype=torch.float64,
+    )
+    refiner = ModelSpaceRefinement(
+        H,
+        reference=T,
+        method="exact",
+        threshold=0.0,
+        n_draws=0,
+        n_centers_a=128,
+        n_centers_v=256,
+        n_centers_b=256,
+        v_groups=8,
+        b_groups=8,
+        n_chains=8,
+        n_discard=64,
+        thin=2,
+        compute_residual=True,
+        compute_spin=True,
+    )
+    res = refiner.solve(net, seed=73, exact=False)
+    b_bare = res.b_audit["candidates"]["bare"]
+    assert b_bare["rhat"] is not None and b_bare["ess"] is not None
+    assert b_bare["chain_diag_status"] == "ok"
+    assert b_bare["r2_definition"] == "cross_fitted_variance_cross_replica"
+    assert len(b_bare["r2_se_Eh2"]) == 1 and np.isfinite(b_bare["r2_se_Eh2"][0])
+    assert b_bare["s2_upper"][0] >= 0.0
+
+
+def test_msr_8_quality_gates_fault_injection_and_outer_empty():
+    """Fault injection proving V/B quality gates change selection and outer-empty returns unresolved."""
+    from unittest.mock import patch
+
+    from nqs_torch.estimator import _refinement as msr
+
+    H = _build_h4_hamiltonian(81)
+    T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0]], two_s=0)
+    torch.manual_seed(82)
+    net = SpinAdaptedNNBF(
+        H.space,
+        two_s=0,
+        two_sz=0,
+        hidden_sizes=(8,),
+        n_orbital_sets=1,
+        spin_tree=Couple(Spin(2), Spin(2), 0),
+        decomposition="fourier",
+        representation="hole",
+        dtype=torch.float64,
+    )
+    # 1. Impossible max_group_mass=0.01 must gate V/B and force unresolved fallback to bare
+    ref_strict = ModelSpaceRefinement(
+        H,
+        reference=T,
+        method="exact",
+        threshold=0.0,
+        n_draws=0,
+        n_centers_a=64,
+        n_centers_v=128,
+        n_centers_b=128,
+        v_groups=4,
+        b_groups=4,
+        n_chains=4,
+        n_discard=32,
+        thin=1,
+        max_group_mass=0.01,
+    )
+    res_gated = ref_strict.solve(net, seed=83, exact=False)
+    assert res_gated.selected == "bare"
+    assert res_gated.status == "unresolved"
+
+    # 2. Outer-empty on A (only core rows sampled) must return explicit unresolved
+    def _core_only(*args, **kwargs):
+        cnt = torch.ones(len(T.rows), dtype=torch.long)
+        s = torch.full((len(T.rows),), 1.0 / len(T.rows), dtype=torch.float64)
+        if kwargs.get("return_trace"):
+            tr = {
+                "inv": torch.arange(len(T.rows), dtype=torch.long),
+                "n_chains": 1,
+                "n_waves": len(T.rows),
+                "accept_rate": 1.0,
+            }
+            return T.rows, cnt, s, s, 1.0, tr
+        return T.rows, cnt, s, s, 1.0
+
+    ref_norm = ModelSpaceRefinement(
+        H,
+        reference=T,
+        method="exact",
+        threshold=0.0,
+        n_draws=0,
+        n_centers_a=64,
+        n_centers_v=128,
+        n_centers_b=128,
+        v_groups=4,
+        b_groups=4,
+        n_chains=4,
+        n_discard=32,
+        thin=1,
+    )
+    with patch.object(msr, "_sample_defensive_mh", _core_only):
+        res_empty = ref_norm.solve(net, seed=84, exact=False)
+    assert res_empty.a_fits["diagnostics"]["outer_unestimated"] is True
+    assert res_empty.selected == "bare"
+    assert res_empty.status == "unresolved"
+
+
+def test_msr_9_interface_edge_cases_qr_complex_and_scales():
+    """Verifies rank-deficient SparseBasis SVD, complex H with real basis, and single/multi operator contracts."""
+    from nqs_torch.local_energy import apply_operator
+
+    H = _build_h4_hamiltonian(91)
+    all_rows = H.space.index.unrank(torch.arange(H.space.index.dimension, dtype=torch.int64))
+
+    # 1. Rank-deficient SparseBasis orthonormalization must NOT invent spurious columns
+    dup_vals = torch.tensor(
+        [[1.0, 2.0, 0.0], [0.0, 0.0, 0.0], [1.0, 2.0, 0.0]], dtype=torch.float64
+    )
+    sb = SparseBasis.from_arrays(H.space, all_rows[:3], dup_vals, orthonormalize=True)
+    assert sb.n_cols == 1
+    assert abs(float((sb.values[:, 0] ** 2).sum()) - 1.0) < 1e-12
+
+    # 2. Single-root RefinedWavefunction has NO n_states attribute and works with public apply_operator
+    T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0]], two_s=0)
+    torch.manual_seed(92)
+    net = SpinAdaptedNNBF(
+        H.space,
+        two_s=0,
+        two_sz=0,
+        hidden_sizes=(8,),
+        n_orbital_sets=1,
+        spin_tree=Couple(Spin(2), Spin(2), 0),
+        decomposition="fourier",
+        representation="hole",
+        dtype=torch.float64,
+    )
+    res1 = ModelSpaceRefinement(H, reference=T).solve(net, seed=93, exact=True)
+    assert not hasattr(res1.state, "n_states")
+    h_psi = apply_operator(H, res1.state, all_rows[:5], method="exact")
+    assert h_psi.shape == (5,)
+
+    # 3. Multi-root with B == n_roots rejects ambiguous 1D log_scale, accepts explicit [1, M] and [B, 1]
+    heads = StateCollection(
+        [
+            SpinAdaptedNNBF(
+                H.space,
+                two_s=0,
+                two_sz=0,
+                hidden_sizes=(8,),
+                n_orbital_sets=1,
+                spin_tree=Couple(Spin(2), Spin(2), 0),
+                decomposition="fourier",
+                representation="hole",
+                dtype=torch.float64,
+            )
+            for _ in range(2)
+        ]
+    )
+    res2 = ModelSpaceRefinement(H, reference=T).solve(heads, n_roots=2, seed=94, exact=True)
+    assert res2.state.n_states == 2
+    x2 = all_rows[:2]
+    with pytest.raises(ValueError, match="ambiguous 1D log_scale"):
+        res2.state.amplitude(x2, log_scale=torch.tensor([0.1, 0.2]))
+    a_col = res2.state.amplitude(x2, log_scale=torch.tensor([[0.1, 0.2]]))
+    a_row = res2.state.amplitude(x2, log_scale=torch.tensor([[0.1], [0.2]]))
+    a_raw = res2.state.amplitude(x2)
+    torch.testing.assert_close(a_col, a_raw * torch.exp(-torch.tensor([[0.1, 0.2]])))
+    torch.testing.assert_close(a_row, a_raw * torch.exp(-torch.tensor([[0.1], [0.2]])))
