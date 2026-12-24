@@ -1,6 +1,7 @@
 """Built-in wavefunctions implementing the ordinary PyTorch module contract."""
 
 from ._phase import MLPPhase, phase_spread_diagnostics
+from ._refinement import RefinedWavefunction
 from .autoregressive import Autoregressive
 from .composite import ProductWavefunction
 from .jastrow import Jastrow
@@ -37,6 +38,7 @@ __all__ = [
     "ProductWavefunction",
     "RBM",
     "RNN",
+    "RefinedWavefunction",
     "SharedBackboneStates",
     "Slater",
     "SpinAdaptedNNBF",

@@ -21,14 +21,22 @@ from ._cross_state import (
 from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
 from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
+from ._refinement import (
+    ModelSpaceRefinement,
+    ModelSpaceRefinementResult,
+    SparseBasis,
+)
 from ._spin import OneBodyOperator, SpinSquaredOperator
 
 __all__ = [
     "GeneralizedRitzResult",
     "LocalEnergyEstimator",
+    "ModelSpaceRefinement",
+    "ModelSpaceRefinementResult",
     "NESMatrixEstimate",
     "Observations",
     "OneBodyOperator",
+    "SparseBasis",
     "SpinSquaredOperator",
     "SubspaceEstimate",
     "direct_energy_gradient",
