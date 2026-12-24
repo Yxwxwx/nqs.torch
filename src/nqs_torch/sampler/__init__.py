@@ -14,7 +14,6 @@ from ._multistate import (
     TupleSamplerState,
 )
 from ._state import SampleBatch, Sampler
-from ._stratified import StratifiedMeasure
 
 
 def MetropolisFermionHop(space, *, bonds=None, **kwargs) -> MetropolisSampler:
@@ -50,7 +49,6 @@ __all__ = [
     "SampleBatch",
     "Sampler",
     "SamplerState",
-    "StratifiedMeasure",
     "TupleBatch",
     "TupleSamplerState",
     "born_log_marginal_bound",

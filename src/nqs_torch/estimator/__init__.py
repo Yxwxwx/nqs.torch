@@ -21,7 +21,6 @@ from ._cross_state import (
 from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
 from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
-from ._shifted import ShiftedEstimate, estimate_shifted_target
 from ._spin import OneBodyOperator, SpinSquaredOperator
 
 __all__ = [
@@ -30,12 +29,10 @@ __all__ = [
     "NESMatrixEstimate",
     "Observations",
     "OneBodyOperator",
-    "ShiftedEstimate",
     "SpinSquaredOperator",
     "SubspaceEstimate",
     "direct_energy_gradient",
     "estimate_nes_matrix",
-    "estimate_shifted_target",
     "estimate_subspace",
     "observe_counts",
     "solve_generalized_ritz",

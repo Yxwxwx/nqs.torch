@@ -1,7 +1,6 @@
 """Slater–Condon rows for spatial and spin-orbital chemist integrals."""
 
 from collections import defaultdict
-from copy import copy
 from functools import cached_property
 from itertools import combinations, product
 from math import comb
@@ -201,14 +200,6 @@ class MolecularRows:
         max_singles = na * va + nb * vb
         max_doubles = comb(na, 2) * comb(va, 2) + comb(nb, 2) * comb(vb, 2) + na * nb * va * vb
         return min(self.n_singles, max_singles) + min(self.n_doubles, max_doubles)
-
-    @cached_property
-    def electronic(self):
-        """Share integrals and excitation tables, but build packed rows with zero offset."""
-        rows = copy(self)
-        rows.constant = 0.0
-        vars(rows).pop("logical", None)
-        return rows
 
     @cached_property
     def logical(self):

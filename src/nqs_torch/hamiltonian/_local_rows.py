@@ -1,6 +1,5 @@
 """Resolve Hamiltonian row providers independently of the wavefunction consumer."""
 
-from copy import copy
 from functools import partial
 from operator import index
 from typing import Callable, NamedTuple
@@ -133,15 +132,6 @@ def _compiled_evaluator(h, execution, *, padded=False):
         return h._plan.rows(x)
 
     return evaluate
-
-
-def split_constant(h):
-    """Expose an electronic row provider without adding and subtracting ecore."""
-    if _uses_compiled_rows(h) and h._definition is None and h._plan.constant:
-        electronic = copy(h)
-        electronic._plan = h._plan.electronic
-        return electronic, h._plan.constant
-    return h, 0.0
 
 
 def exact_rows(h, x, chunk_size, execution, nvidia):

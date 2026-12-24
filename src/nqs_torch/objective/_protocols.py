@@ -8,7 +8,6 @@ from typing import Any, Protocol
 import torch
 
 from nqs_torch.gradient._amplitude import AmplitudeTangentOperator, RealParameterLayout
-from nqs_torch.gradient._ipi import IPILinearSystem
 
 
 def _rank_tolerance(value):
@@ -36,7 +35,6 @@ class ObjectiveEvaluation:
     measure: Any = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
     revision: tuple = ()
-    ipi: IPILinearSystem | None = None
 
 
 class ExcitedObjective(Protocol):

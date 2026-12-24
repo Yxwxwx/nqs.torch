@@ -6,7 +6,6 @@ from dataclasses import fields
 from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import perf_counter
 from typing import Any, SupportsInt, cast
 from uuid import uuid4
 
@@ -427,17 +426,7 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
         tdvp.state.reset(operator=True)
 
 
-def _objective_metadata(driver):
-    metadata = getattr(driver.objective, "checkpoint_metadata", None)
-    if metadata is None:
-        return {}
-    result = metadata()
-    if result.get("action_method", driver.state.action_method) != driver.state.action_method:
-        raise ValueError("checkpoint objective and action method disagree")
-    return result
-
-
-def _excited_identity(driver, fingerprint, *, legacy_block=False):
+def _excited_identity(driver, fingerprint):
     if not fingerprint:
         raise ValueError("supply a stable fingerprint for the operator and excited-state inputs")
     model = driver.state.model
@@ -508,22 +497,6 @@ def _excited_identity(driver, fingerprint, *, legacy_block=False):
         "reference_fingerprints": [getattr(r, "fingerprint", None) for r in refs],
         "reference_log_scale_offsets": [float(getattr(r, "log_scale_offset", 0.0)) for r in refs],
     }
-    metadata = _objective_metadata(driver)
-    if metadata:
-        identity["objective_metadata"] = dict(metadata)
-        if legacy_block:
-            identity["objective_metadata"].pop("force_estimator", None)
-        identity["fixed_measure"] = driver.state._fixed_measure_batch is not None
-        identity["execution"] = driver.state.execution
-        identity["model_types"] = [name(module) for module in model.modules()]
-        identity["sweep"] = [
-            getattr(sampling, key, None) for key in ("sweep_size", "n_discard", "guide_jump_prob")
-        ]
-        identity["proposal"] = name(getattr(sampling, "rule", None))
-        identity["solver_options"] = [
-            getattr(prec, key, None)
-            for key in ("max_steps", "tolerance", "preconditioner", "verify_blocked_residual")
-        ]
     mod_ids = _module_identities(model)
     if mod_ids:
         identity["module_identities"] = mod_ids
@@ -547,16 +520,6 @@ def _excited_identity(driver, fingerprint, *, legacy_block=False):
     return sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
 
-def _measure_digest(batch):
-    """Check the supplied local replay input without archiving a potentially large batch."""
-    digest = sha256()
-    for key, value in vars(batch).items():
-        if isinstance(value, torch.Tensor):
-            digest.update(f"{key}:{value.dtype}:{tuple(value.shape)}".encode())
-            digest.update(value.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
-    return digest.hexdigest()
-
-
 def _excited_local_state(driver, device):
     state = driver.state
     result: dict[str, Any] = {
@@ -566,8 +529,6 @@ def _excited_local_state(driver, device):
         "estimator_rng": state.estimator_rng.get_state(),
         "chains": _serialize_sampler_state(state.sampler_state),
     }
-    if _objective_metadata(driver) and state._fixed_measure_batch is not None:
-        result["fixed_measure_digest"] = _measure_digest(state._fixed_measure_batch)
     if device.type == "cuda":
         result["device_rng"] = torch.cuda.get_rng_state(device)
     return result
@@ -585,7 +546,6 @@ def _excited_metadata(file):
 
 
 def _save_excited_checkpoint(driver, path, *, fingerprint):
-    started = perf_counter()
     if getattr(driver, "uncontinuable", False):
         raise RuntimeError(
             "cannot save checkpoint from an uncontinuable ExcitedVMC driver after rollback failure"
@@ -662,7 +622,6 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     "iteration": int(driver.iteration),
                     "next_iteration": int(driver.iteration),
                     "objective": {
-                        **_objective_metadata(driver),
                         "type": type(driver.objective).__name__,
                         "mode": getattr(driver.objective, "mode", None),
                         "energy_reduction": getattr(driver.objective, "energy_reduction", None),
@@ -685,8 +644,6 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                     },
                     "user_fingerprint": fingerprint,
                 }
-                if (progress := getattr(driver, "_ipi_progress", None)) is not None:
-                    excited_payload["transport"] = progress
                 ref_payloads = [
                     {
                         "state_dict": ref.state_dict(),
@@ -720,13 +677,6 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                                 if shard.attrs["iteration"] != driver.iteration:
                                     raise ValueError("checkpoint iterations differ across ranks")
                                 shard.copy("local", ranks, name=str(rank))
-                    if progress is not None:
-                        # Flush the payload through the filesystem before recording its cost.
-                        # HDF5 flush alone misses delayed writes on a congested scratch disk.
-                        file.flush()
-                        with output.open("rb") as stream:
-                            os.fsync(stream.fileno())
-                        file.attrs["transport_save_seconds"] = perf_counter() - started
                     file.attrs["complete"] = True
                 with output.open("rb") as stream:
                     os.fsync(stream.fileno())
@@ -756,20 +706,12 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     published = parallel.broadcast_object(metadata)
     assert published is not None
     target, expected = published
-    shared = local = local_plan = fixed = None
+    shared = local = local_plan = None
     saved_n_samples: int | None = None
     try:
-        matches = expected["identity"] == _excited_identity(driver, fingerprint)
-        meta = _objective_metadata(driver)
-        old_block = (
-            meta.get("loss") == "block_trace_sum_v1"
-            and meta.get("force_estimator") == "frozen_two_channel"
-        )
-        if not matches and old_block:
-            matches = expected["identity"] == _excited_identity(
-                driver, fingerprint, legacy_block=True
-            )
-        if expected["world_size"] != parallel.size or not matches:
+        if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
+            driver, fingerprint
+        ):
             raise ValueError("excited-state checkpoint fingerprint or world size does not match")
         with h5py.File(target, "r") as file:
             if _excited_metadata(file) != expected:
@@ -780,21 +722,12 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
                 "excited": _hdf5.read(file["excited"]),
                 "references": _hdf5.read(file["references"]),
             }
-            if "transport" in shared["excited"]:
-                progress = shared["excited"]["transport"]
-                duration = float(file.attrs.get("transport_save_seconds", 0.0))
-                progress["elapsed"] += duration
-                progress["costs"]["saving"] += duration
-                progress["save_bound"] = max(progress["save_bound"], duration)
             ranks = file["ranks"]
             if not isinstance(ranks, h5py.Group):
                 raise ValueError("checkpoint ranks must be an HDF5 group")
             local = _hdf5.read(ranks[str(parallel.rank)])
         if not isinstance(local, dict):
             raise ValueError("checkpoint rank state must be a mapping")
-        fixed = driver.state._fixed_measure_batch if _objective_metadata(driver) else None
-        if fixed is not None and local.get("fixed_measure_digest") != _measure_digest(fixed):
-            raise ValueError("checkpoint fixed measure does not match this rank's physical batch")
         old_chain = local.get("chains")
         if (
             expected["version"] == 1
@@ -812,11 +745,6 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         if len(refs) != len(shared["references"]):
             raise ValueError("checkpoint reference count does not match objective")
         exc_meta = shared["excited"]
-        if old_block:
-            exc_meta["objective"].setdefault("force_estimator", "frozen_two_channel")
-        for key, value in meta.items():
-            if exc_meta["objective"].get(key) != value:
-                raise ValueError(f"excited-state checkpoint objective mismatch for {key}")
         saved_tx = exc_meta.get("transaction")
         if isinstance(saved_tx, dict) and "atomic_step" in saved_tx:
             if bool(saved_tx["atomic_step"]) != bool(getattr(driver, "atomic_step", True)):
@@ -886,7 +814,6 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     exc_meta = shared["excited"]
     driver.iteration = int(exc_meta["iteration"])
     driver.root_history = list(exc_meta.get("root_history", ()))
-    driver._ipi_progress = exc_meta.get("transport")
     sched = getattr(driver.objective, "beta_schedule", None)
     if sched is not None and exc_meta.get("beta_schedule") is not None:
         sched.load_state_dict(exc_meta["beta_schedule"])
@@ -900,8 +827,6 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         local.get("chains"), driver.state.sampler_state, device
     )
     driver.state.reset(chains=False)
-    if fixed is not None:
-        driver.state.set_fixed_batch(fixed)
     if hasattr(driver, "_uncontinuable"):
         driver._uncontinuable = False
         driver._uncontinuable_reason = None

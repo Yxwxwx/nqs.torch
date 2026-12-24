@@ -42,11 +42,6 @@ from nqs_torch.sampler._multistate import (
 from ._chains import initialize_chains
 
 
-def _ipi_replicated_bytes(rows, parameters):
-    # Global realified channels, horizontal projection, SVD, lift and candidate fit.
-    return 8 * (20 * rows * parameters + 12 * min(rows, parameters) ** 2 + 8 * (rows + parameters))
-
-
 class MultiState:
     """Variational multi-state container owning sampling policy, RNG streams, and memory plan.
 
@@ -311,12 +306,7 @@ class MultiState:
 
         k = self.n_states
         n_sites = len(self.space.dims)
-        channels = getattr(objective, "residual_channels", None)
-        block_channels = getattr(objective, "channels_per_state", None)
-        if block_channels is not None:
-            channels = k * block_channels
-        fixed = self._fixed_measure_batch
-        is_exact = fixed is None and getattr(self.sampling, "is_exact_sum", False)
+        is_exact = getattr(self.sampling, "is_exact_sum", False)
         n_params_scalar = sum(p.numel() * (2 if p.is_complex() else 1) for p in params)
 
         # Detect real vs complex residual layout from H and model parameters/attributes
@@ -331,18 +321,8 @@ class MultiState:
                 for m in self.model.modules()
             )
         )
-        # Real parameters do not imply that the wavefunction has a real output.
-        if channels is not None:
-            # A physical amplitude Jacobian has one real channel when both
-            # the model and operator explicitly guarantee a real representation.
-            real_ipi = (
-                getattr(objective, "ipi_method", None) == "projected"
-                and getattr(self.model, "real_amplitudes", False) is True
-                and getattr(H, "dtype", None) == torch.float64
-            )
-            is_complex_design = is_complex_design or not real_ipi
         ri_factor = 2 if is_complex_design else 1
-        is_nes_obj = block_channels is None and (
+        is_nes_obj = (
             (objective is not None and type(objective).__name__ == "NES")
             or isinstance(self.sampling, NESMetropolis)
             or k > 1
@@ -351,18 +331,7 @@ class MultiState:
         effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
         if effective_n_samples < 1:
             raise ValueError("n_samples must be positive")
-        if fixed is not None:
-            local_rows = len(fixed.configurations)
-            physical_eval_rows_local = design_unit_rows = local_rows
-            design_cols_per_unit = 1
-            design_rows_local = ri_factor * local_rows
-            sample_bytes = (
-                _storage_bytes(
-                    device, [v for v in vars(fixed).values() if isinstance(v, torch.Tensor)]
-                )
-                + 128 * local_rows
-            )
-        elif is_exact:
+        if is_exact:
             dim = self.space.index.dimension
             _, local_rows = self.parallel.partition(dim)
             physical_eval_rows_local = local_rows
@@ -401,17 +370,6 @@ class MultiState:
             row_cap = max(1, n_sites)
         h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
 
-        if channels is not None:
-            design_rows_local *= channels
-            design_cols_per_unit *= channels
-            # CSR edges, unpacked targets, unique keys, inverse maps and polar gauges.
-            h_conn_row_bytes = (1 + row_cap) * (32 * n_sites + 256)
-            # Physical moments, projection, realification, cross-rank support and AD vectors.
-            sample_bytes += physical_eval_rows_local * (
-                384 + 128 * channels + 32 * n_sites * self.parallel.size
-            )
-            sample_bytes += 8 * n_params_scalar * (12 if need_tangent else 5)
-
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes
         limit = self.memory._limit(device, resident, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
@@ -447,23 +405,10 @@ class MultiState:
                 f"references, snapshot, optimizer, and sample buffers "
                 f"({persistent + sample_bytes} bytes) plus one work row ({row_bytes} bytes)"
             )
-        ket_cap = cap
-        if channels is not None:
-            cap = min(cap, max(1, physical_eval_rows_local))
-            cap = min(cap, max(1, workspace // (2 * row_bytes)))
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
         action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
-        if channels is not None:
-            # A short center batch may touch thousands of distinct kets. Limit
-            # AD tiles by the requested cap and available scratch, not by B.
-            # Block trace contracts ket cotangents before each VJP. It never
-            # materializes a ket-by-parameter Jacobian, even for an explicit design.
-            per_ket_jacobian = need_tangent and block_channels is None
-            bytes_per_ket = forward_row_bytes + (64 * n_params_scalar if per_ket_jacobian else 0)
-            room = (workspace - action_row_bytes) // (2 * bytes_per_ket)
-            neighbor_chunk = max(chunk, min(ket_cap, chunk * (1 + row_cap), room))
-        elif self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
+        if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
             # Connections scale with bra rows, while forward scratch scales with
             # unique kets. Keep their overlapping workspaces separate.
             capacity = (workspace - action_row_bytes) // forward_row_bytes
@@ -503,10 +448,6 @@ class MultiState:
             if materializes_design
             else 0
         )
-        if channels is not None and materializes_design:
-            design_construction_peak_bytes = (
-                48 * design_rows_local + (64 * neighbor_chunk if block_channels is None else 0) + 32
-            ) * n_params_scalar
         global_design_rows = design_rows_local * max(1, self.parallel.size)
         solver_extra_bytes = 0
         if prec_name == "SR":
@@ -524,43 +465,9 @@ class MultiState:
                 # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
                 solver_extra_bytes = 0
 
-        ipi_workspace = 0
-        if need_tangent and getattr(objective, "ipi_method", None) == "projected":
-            # Replicated T and B, both raw channels, TSQR, reduced SVD, lift,
-            # candidate map and the live derivative of a unique ket tile.
-            n, p = design_rows_local, n_params_scalar
-            ket_bound = chunk * (1 + row_cap)
-            # The set of unique neighbors cannot exceed the sector, even for MC.
-            sector = getattr(getattr(self.space, "index", None), "dimension", None)
-            if sector is not None and raw_cap is not None:
-                ket_bound = min(ket_bound, sector)
-            module = getattr(self.model, "module", None)
-            if hasattr(module, "amplitude_jacobian_factors") and ket_bound * p * 8 > 128 << 20:
-                # Tiled affine HJ, sparse edge permutation and retained sampled guard.
-                guard = getattr(preconditioner, "guard_rows", None) or 0
-                ket_workspace = (512 << 20) + 128 * ket_bound + 16 * p * (guard + chunk)
-            elif hasattr(module, "amplitude_jacobian_blocks"):
-                # A streamed layer contains at most p real columns, one head at a time.
-                ket_workspace = 32 * ket_bound * p + 16 * chunk * ket_bound
-            else:
-                ket_workspace = 64 * k * ket_bound * p
-            # Cross-rank counts are available only after the coordinated preflight.
-            ipi_workspace = _ipi_replicated_bytes(n, p) + ket_workspace + (16 << 20)
-            solver_extra_bytes += ipi_workspace
-
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
         neighbor_workspace = None
-        if channels is not None:
-            # Keep AD activations and one live sparse block outside the solver budget.
-            if raw_cap is None:
-                # Generic providers can have many more targets than sites.
-                slack = max(0, workspace - action_bytes)
-                reserve = min(slack // 4, 64 << 20)
-                action_row_bytes += reserve
-                action_bytes += reserve
-            neighbor_workspace = action_row_bytes
-            workspace -= action_bytes
-        elif tuned_inference:
+        if tuned_inference:
             exact = self.action_method == "exact" or self.action_threshold <= 0
             neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
         stage_objective_bytes = (
@@ -570,7 +477,7 @@ class MultiState:
             + snapshot_bytes
             + sample_bytes
             + action_bytes
-            + ((neighbor_workspace or 0) if channels is None else 0)
+            + (neighbor_workspace or 0)
         )
         stage_solver_bytes = (
             resident
@@ -579,7 +486,6 @@ class MultiState:
             + snapshot_bytes
             + sample_bytes
             + design_construction_peak_bytes
-            + (action_bytes if channels is not None else 0)
             + solver_extra_bytes
         )
         minsr_bounded = prec_name == "MinSR" and stage_solver_bytes > limit
@@ -590,7 +496,7 @@ class MultiState:
         stage_update_bytes = persistent
         planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
 
-        if ipi_workspace or (materializes_design and prec_name == "SR"):
+        if materializes_design and prec_name == "SR":
             min_solver_req = design_construction_peak_bytes + solver_extra_bytes
             if min_solver_req > workspace:
                 raise MemoryError(
@@ -612,14 +518,11 @@ class MultiState:
             "sample_and_matrix_bytes": sample_bytes,
             "hamiltonian_row_bytes": h_conn_row_bytes,
             "physical_eval_rows_local": physical_eval_rows_local,
-            "residual_channels": channels,
             "design_rows_local": design_rows_local,
             "is_complex_design": is_complex_design,
             "estimated_design_bytes": estimated_design_bytes,
             "design_construction_peak_bytes": design_construction_peak_bytes,
             "solver_extra_bytes": solver_extra_bytes,
-            "ipi_workspace_bytes": ipi_workspace,
-            "ipi_parameters": n_params_scalar if ipi_workspace else 0,
             "minsr_bounded_planning": minsr_bounded,
             "stage_peaks_bytes": {
                 "objective": stage_objective_bytes,
@@ -649,28 +552,6 @@ class MultiState:
         if self.parallel.group is not None:
             neg = torch.tensor(-solver_budget, dtype=torch.int64, device=self.device)
             solver_budget = -int(self.parallel.max_(neg).item())
-        if plan.get("residual_channels") is not None:
-            counts = self.parallel.row_counts(plan["design_rows_local"], self.device)
-            plan["design_rows_global_bound"] = sum(counts)
-            if plan["ipi_workspace_bytes"] and self.parallel.size > 1:
-                p = plan["ipi_parameters"]
-                extra = _ipi_replicated_bytes(sum(counts), p) - _ipi_replicated_bytes(
-                    plan["design_rows_local"], p
-                )
-                for key in ("ipi_workspace_bytes", "solver_extra_bytes"):
-                    plan[key] += extra
-                peaks = dict(plan["stage_peaks_bytes"])
-                peaks["design_and_solver"] += extra
-                plan.update(stage_peaks_bytes=peaks, planned_peak_bytes=max(peaks.values()))
-                need = plan["design_construction_peak_bytes"] + plan["solver_extra_bytes"]
-                largest = self.parallel.max_(
-                    torch.tensor(need, device=self.device, dtype=torch.long)
-                )
-                if int(largest) > solver_budget:
-                    raise MemoryError("replicated IPI design exceeds the shared budget")
-            if plan["preconditioner"] == "MinSR":
-                plan["replicated_gram_peak_bytes"] = 24 * sum(counts) ** 2
-                plan["minsr_bounded_planning"] |= plan["replicated_gram_peak_bytes"] > solver_budget
         plan["solver_budget_bytes"] = solver_budget
         self.chunk_size = int(plan["chunk_size"])
         if not plan["sampler_graph_bytes"]:

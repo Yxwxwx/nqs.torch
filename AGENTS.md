@@ -23,3 +23,7 @@ nqs.torch is an independent Python/PyTorch package for neural quantum states, la
 Keep the README introductory. Keep public guides in `docs/`, Simplified Chinese mirrors in `docs/zh/`, and complete standalone demonstrations in `examples/`. Keep development inputs in `runs/`, evidence in `logs/`, and local benchmark and profiling drivers in their ignored directories.
 
 Preserve unrelated work. Commit substantial, verified improvements together. External publication, pushes, and merges require authorization.
+
+## Branch policy
+
+Keep `main` release-ready. Develop IPI-NQS on `feat/ipi`, including its examples, validation tools and tests. Keep experimental ST-NQS work on `feat/st-nqs`. Land reusable core improvements on `main` as separate changes after verifying them without either experimental branch.

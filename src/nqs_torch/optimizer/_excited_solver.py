@@ -6,12 +6,7 @@ from dataclasses import replace
 
 import torch
 
-from nqs_torch._precision.failure import (
-    NumericalSolverError,
-    before_collective,
-    coordinated,
-    coordination_scope,
-)
+from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import realify_residual
 
@@ -131,77 +126,6 @@ def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, bl
     return SolveResult(vector, residual, solution.iterations, solution.residual)
 
 
-def _general_minsr(solver, tangent, force, parallel, memory_budget_bytes):
-    """Woodbury on the unmodified parameter RHS, with primal refinement and CG fallback."""
-    before_collective(_check_tangent, tangent)
-    ridge = diagonal_shift(solver.diag_shift)
-    budget = solver.memory_budget_bytes
-    if budget == "auto":
-        if memory_budget_bytes is None:
-            raise ValueError("auto MinSR needs a memory budget")
-        budget = memory_budget_bytes
-    elif memory_budget_bytes is not None:
-        budget = min(budget, memory_budget_bytes)
-    local = tangent.design_rows_local
-    counts = parallel.row_counts(local, force.device)
-    p, n = force.numel(), sum(counts)
-    peak = max(
-        _design_peak_bytes(tangent, None),
-        8
-        * (
-            2 * local * p
-            + n * ((p + parallel.size - 1) // parallel.size)
-            + 3 * n * n
-            + 8 * p
-            + 8 * n
-        ),
-    )
-    free = parallel.max_(force.new_tensor([peak - budget, 128 * p - budget], dtype=torch.int64))
-    if free[1] > 0:
-        raise MemoryError("insufficient workspace for parameter-space CG")
-
-    def apply(v):
-        return tangent.matvec(v) + ridge * v
-
-    tol = min(1e-8, solver.tolerance)
-    if free[0] <= 0 and solver.gram_storage != "sharded" and solver.solver != "cg":
-        design = tangent.design_matrix()
-        columns = parallel.shard_columns(design, counts, prepare=before_collective)
-        gram = parallel.sum_(before_collective(symmetric_gram, columns))
-        del columns
-        gram.diagonal().add_(ridge)
-        L, info = torch.linalg.cholesky_ex(gram)
-        if not parallel.max_(info):
-            start = sum(counts[: parallel.rank])
-            error = force
-            d = torch.zeros_like(force)
-            for step in range(1, 4):
-                rhs = parallel.gather_vector(design @ error, counts)
-                a = torch.cholesky_solve(rhs[:, None], L).flatten()
-                projection = parallel.sum_(design.T @ a[start : start + local])
-                d.add_((error - projection) / ridge)
-                error = force - apply(d)
-                residual = float(relative_norm(error, force))
-                if residual <= tol:
-                    return SolveResult(
-                        d,
-                        residual,
-                        step,
-                        independently_recomputed_residual=residual,
-                        residual_check_reason="woodbury",
-                    )
-                if not residual < 1:
-                    break
-        tangent.release_cache()
-        del gram, L, design
-    result = conjugate_gradient(
-        apply, force, tolerance=tol, max_steps=solver.max_steps, reuse_workspace=force.is_cuda
-    )
-    return replace(
-        result, independently_recomputed_residual=result.residual, residual_check_reason="primal_cg"
-    )
-
-
 def solve_natural_gradient(
     preconditioner,
     *,
@@ -276,8 +200,6 @@ def solve_natural_gradient(
         )
 
     if isinstance(preconditioner, MinSR):
-        if target is None and getattr(tangent, "general_rhs", False):
-            return _general_minsr(preconditioner, tangent, force, parallel, memory_budget_bytes)
 
         def _check_minsr_inputs():
             _check_tangent(tangent)
@@ -371,29 +293,7 @@ def solve_natural_gradient(
             )
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
-        if not getattr(tangent, "refine_primal", False):
-            return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
-
-        # A tiny force can be the difference of large lifted terms. Check the
-        # actual RHS even if the reconstructed X.T @ y passed its own check.
-        ridge = diagonal_shift(solver.diag_shift)
-        try:
-            result = solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
-        except NumericalSolverError:
-            if not solver._replicated_cholesky:
-                raise
-        else:
-            residual = relative_residual(
-                lambda d: qgt.matvec(d, diag_shift=ridge), result.direction, force
-            )
-            if residual <= min(1e-8, solver.tolerance):
-                return replace(result, residual=residual)
-            del result
-        del X, qgt
-        refined = _general_minsr(solver, tangent, force, parallel, budget)
-        return replace(
-            refined, residual_check_reason=f"target_refinement:{refined.residual_check_reason}"
-        )
+        return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
 
     raise TypeError(
         f"unsupported natural-gradient preconditioner {type(preconditioner).__name__}; "

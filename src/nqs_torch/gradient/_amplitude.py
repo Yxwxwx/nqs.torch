@@ -446,8 +446,6 @@ class AmplitudeTangentOperator:
     design_block_min_columns: int = 0
     residual_shape: tuple[int, ...] | None = None
     complex_residual: bool = False
-    general_rhs: bool = False
-    refine_primal: bool = False
     _design_cache: torch.Tensor | None = None
     _revision: tuple[tuple[int, int], ...] = ()
 
@@ -581,8 +579,6 @@ def parameter_jvp_functional(
     eval_fn: Callable[[torch.nn.Module], torch.Tensor],
     layout: RealParameterLayout,
     vector: torch.Tensor,
-    *,
-    paths: dict | None = None,
 ) -> torch.Tensor:
     """Compute directional derivative (d eval_fn(model) / d theta) v without mutating parameters."""
     params = layout.parameters
@@ -593,19 +589,14 @@ def parameter_jvp_functional(
     model = layout.model
     base = tuple(p.detach() for p in params)
     try:
-        jvp = func_jvp(
+        return func_jvp(
             lambda p_tuple: call_functional(model, dict(zip(names, p_tuple, strict=True)), eval_fn),
             (base,),
             (direction,),
         )[1]
-        if paths is not None:
-            paths["forward"] = paths.get("forward", 0) + 1
-        return jvp
     except Exception as exc:
         if not _is_ad_capability_error(exc):
             raise
-        if paths is not None:
-            paths["reverse"] = paths.get("reverse", 0) + 1
         # Legitimate fallback only for modules lacking forward-mode AD rules (e.g. sparse symmray blocks)
         # compute exact reverse-mode rows and contract with vector.
         values = eval_fn(model)
