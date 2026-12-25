@@ -11,7 +11,7 @@
 
 ## Runnable examples
 
-All 16 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
+All 17 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
 
 | Task | Scripts | Optional extra |
 | --- | --- | --- |
@@ -23,7 +23,7 @@ All 16 scripts in `examples/` are self-contained and default to CPU. Run `python
 | Real-time dynamics via FullSum TDVP and Monte Carlo tVMC | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
 | Custom Metropolis proposal rule and custom PyTorch ansatz | [custom_sampler.py](../examples/custom_sampler.py) · [custom_vmc.py](../examples/custom_vmc.py) | — |
 | Explicit memory budgets and two-stage mixed precision | [memory_budget_vmc.py](../examples/memory_budget_vmc.py) · [mixed_precision_vmc.py](../examples/mixed_precision_vmc.py) | — |
-| Finite-group symmetry projection & opt-in post-VMC refinement | [symmetry_projected.py](../examples/symmetry_projected.py) · [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
+| Finite-group symmetry projection & opt-in post-VMC refinement | [symmetry_projected.py](../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../examples/symmetry_projected_qc.py) · [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
 
 ## Topic guides
 

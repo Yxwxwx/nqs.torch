@@ -43,14 +43,6 @@ from .multistate import _same_space
 SymmetryLayout = Literal["unsigned", "sgf", "sz"]
 
 
-def _phase_key(row: np.ndarray, *, decimals: int = 8) -> tuple[tuple[int, int], ...]:
-    """Quantized hashable key for a 1D complex/real phase vector."""
-    scale = 10**decimals
-    re = np.rint(np.real(row) * scale).astype(np.int64)
-    im = np.rint(np.imag(row) * scale).astype(np.int64)
-    return tuple(zip(re.tolist(), im.tolist()))
-
-
 def _validate_group_and_characters(
     permutations: torch.Tensor,
     characters: torch.Tensor,
@@ -128,39 +120,68 @@ def _validate_group_and_characters(
             )
         flips_cpu = spin_flips.detach().to(device="cpu", dtype=torch.bool).contiguous()
 
-    # Check every permutation row is a bijection of 0..L-1 and every group element is unique
+    # Group elements are indexed by exact (perm, flip) buckets with tolerance-based phase matching
+    # (no raw floating-point hashing of complex phases).
     expected_range = tuple(range(n_sites))
     perms_np = perms_cpu.numpy()
     chi_np = chi_cpu.numpy()
     phases_np = phases_cpu.numpy() if phases_cpu is not None else None
     flips_np = flips_cpu.numpy() if flips_cpu is not None else None
+    ambig_tol = 100.0 * tol
 
-    ones_key = _phase_key(np.ones(n_sites, dtype=np.float64)) if phases_np is not None else None
-
-    def _elem_key(perm_row: np.ndarray, flip_val: bool, phase_row: np.ndarray | None) -> tuple:
-        p_t = tuple(int(v) for v in perm_row.tolist())
-        if phase_row is None:
-            return (p_t, bool(flip_val))
-        return (p_t, bool(flip_val), _phase_key(phase_row))
-
-    elem_to_idx: dict[tuple, int] = {}
+    buckets: dict[tuple[tuple[int, ...], bool], list[int]] = {}
     for g in range(n_g):
         row = tuple(int(v) for v in perms_np[g].tolist())
         if tuple(sorted(row)) != expected_range:
             raise ValueError(f"permutation row {g} is not a bijection of 0..{n_sites - 1}: {row}")
         f_g = bool(flips_np[g]) if flips_np is not None else False
-        ph_g = phases_np[g] if phases_np is not None else None
-        key = _elem_key(perms_np[g], f_g, ph_g)
-        if key in elem_to_idx:
-            raise ValueError(
-                f"duplicate symmetry group element at indices {elem_to_idx[key]} and {g}"
-            )
-        elem_to_idx[key] = g
+        bkey = (row, f_g)
+        existing = buckets.setdefault(bkey, [])
+        if phases_np is None:
+            if existing:
+                raise ValueError(
+                    f"duplicate symmetry group element at indices {existing[0]} and {g}"
+                )
+        else:
+            ph_g = phases_np[g]
+            for prev in existing:
+                dist = float(np.max(np.abs(phases_np[prev] - ph_g)))
+                if dist <= tol:
+                    raise ValueError(f"duplicate symmetry group element at indices {prev} and {g}")
+                if dist < ambig_tol:
+                    raise ValueError(
+                        f"ambiguous near-duplicate orbital_phases at indices {prev} and {g} "
+                        f"(max diff={dist:.3e})"
+                    )
+        existing.append(g)
 
-    id_key = (expected_range, False) if phases_np is None else (expected_range, False, ones_key)
-    if id_key not in elem_to_idx:
-        raise ValueError("symmetry group must contain the identity element")
-    id_idx = elem_to_idx[id_key]
+    def _find_element(
+        perm_row: np.ndarray, flip_val: bool, phase_row: np.ndarray | None
+    ) -> int | None:
+        bkey = (tuple(int(v) for v in perm_row.tolist()), bool(flip_val))
+        cands = buckets.get(bkey)
+        if not cands:
+            return None
+        if phase_row is None or phases_np is None:
+            return cands[0]
+        matches: list[int] = []
+        for idx in cands:
+            dist = float(np.max(np.abs(phases_np[idx] - phase_row)))
+            if dist <= tol:
+                matches.append(idx)
+            elif dist < ambig_tol:
+                raise ValueError(
+                    f"ambiguous near-match in orbital_phases (index={idx}, max diff={dist:.3e})"
+                )
+        if len(matches) > 1:
+            raise ValueError(f"ambiguous group element match across indices {matches}")
+        return matches[0] if matches else None
+
+    id_perm_np = np.arange(n_sites, dtype=np.int64)
+    id_phase_np = np.ones(n_sites, dtype=np.float64) if phases_np is not None else None
+    id_idx = _find_element(id_perm_np, False, id_phase_np)
+    if id_idx is None:
+        raise ValueError("symmetry group must contain the identity element (id, 1, False)")
     if abs(complex(chi_np[id_idx]) - 1.0) > tol:
         raise ValueError(f"character of identity must be 1, got {chi_np[id_idx]}")
 
@@ -179,15 +200,9 @@ def _validate_group_and_characters(
             comp_ph = (
                 (pha[pb] * phases_np[b]) if (pha is not None and phases_np is not None) else None
             )
-            c_idx = elem_to_idx.get(_elem_key(comp_p, comp_f, comp_ph))
+            c_idx = _find_element(comp_p, comp_f, comp_ph)
             if c_idx is None:
                 raise ValueError(f"symmetry group is not closed under composition ({a} o {b})")
-            if comp_ph is not None and phases_np is not None:
-                ph_err = float(np.max(np.abs(phases_np[c_idx] - comp_ph)))
-                if ph_err > tol:
-                    raise ValueError(
-                        f"orbital_phases violate group composition at ({a} o {b}): max err={ph_err:.3e}"
-                    )
             if c_idx == id_idx:
                 has_inv[a] = True
             err = abs(complex(chi_np[c_idx]) - complex(ca) * complex(chi_np[b]))
@@ -200,6 +215,67 @@ def _validate_group_and_characters(
         raise ValueError("symmetry group is missing inverse elements")
 
     return perms_cpu, chi_cpu, is_cplx, phases_cpu, phases_is_cplx, flips_cpu
+
+
+def _build_orbital_phase_table(phases: torch.Tensor, layout: SymmetryLayout) -> torch.Tensor:
+    """Precompute per-group, per-site local occupation phase lookup table.
+
+    - ``layout="sgf"``: shape ``[G, L, 2]`` -> ``[1, eta]``
+    - ``layout="sz"``: shape ``[G, L, 4]`` -> ``[1, eta, eta, eta^2]``
+    """
+    ones = torch.ones_like(phases)
+    if layout == "sgf":
+        return torch.stack([ones, phases], dim=-1).contiguous()
+    if layout == "sz":
+        return torch.stack([ones, phases, phases, phases * phases], dim=-1).contiguous()
+    raise ValueError(f"orbital_phases is only supported for 'sgf' and 'sz', got {layout!r}")
+
+
+def _validate_space_closure(
+    space: Any,
+    perms: torch.Tensor,
+    flips: torch.Tensor | None,
+    layout: SymmetryLayout,
+) -> None:
+    """Verify that group operations preserve the Hilbert Space sector constraints."""
+    local = getattr(space, "local", None)
+    axes = getattr(space, "axes", ())
+    target = getattr(space, "target", ())
+    if not axes or local is None:
+        return
+
+    # 1. Check that site permutations preserve constrained local quantum numbers across sites
+    perms_np = perms.detach().cpu().numpy()
+    n_g, n_sites = perms_np.shape
+    for g in range(n_g):
+        pg = perms_np[g]
+        for i in range(n_sites):
+            j = int(pg[i])
+            if j != i and local[i] != local[j]:
+                raise ValueError(
+                    f"permutation {g} maps site {i} to site {j} with incompatible local "
+                    f"sector charges ({local[i]} != {local[j]})"
+                )
+
+    # 2. Check that spin-flip preserves fixed-Ms (and any spin-odd) sector constraints
+    if flips is not None and bool(flips.any()) and layout == "sz":
+        for axis_i, tgt_val in enumerate(target):
+            # In canonical SZ basis, local states 1 (alpha) and 2 (beta) swap under spin-flip.
+            # If swapping 1 <-> 2 negates the local charge on every site (e.g., two_sz),
+            # sector closure requires target == 0.
+            negates_all = all(
+                len(site_q) == 4
+                and site_q[0][axis_i] == 0
+                and site_q[3][axis_i] == 0
+                and site_q[1][axis_i] == -site_q[2][axis_i]
+                and site_q[1][axis_i] != 0
+                for site_q in local
+            )
+            if negates_all and int(tgt_val) != 0:
+                raise ValueError(
+                    f"spin_flips requires zero target on spin-odd sector axis {axes[axis_i]} "
+                    f"(got target={tgt_val})"
+                )
 
 
 def _build_inversion_matrices(perms: torch.Tensor) -> torch.Tensor:
@@ -248,6 +324,11 @@ class SymmetryProjected(nn.Module):
 
         phases_t: torch.Tensor | None = None
         if orbital_phases is not None:
+            if layout == "unsigned":
+                raise ValueError(
+                    "orbital_phases is only supported for fermionic layouts ('sgf' or 'sz'), "
+                    "not layout='unsigned'"
+                )
             phases_t = torch.as_tensor(orbital_phases)
             if not phases_t.is_complex():
                 phases_t = phases_t.to(torch.float64)
@@ -326,6 +407,7 @@ class SymmetryProjected(nn.Module):
                 raise ValueError(f"layout='sgf' requires local dim 2, got {d0}")
             if layout == "sz" and d0 != 4:
                 raise ValueError(f"layout='sz' requires local dim 4, got {d0}")
+            _validate_space_closure(resolved_space, perms_val, flips_val, layout)
 
         if group_chunk_size is not None and int(group_chunk_size) < 1:
             raise ValueError("group_chunk_size must be >= 1")
@@ -347,19 +429,31 @@ class SymmetryProjected(nn.Module):
         self.batch_chunk_size = int(batch_chunk_size) if batch_chunk_size is not None else 0
         self._chi_is_complex = chi_is_cplx
         self._phases_is_complex = phases_is_cplx
+        id_row = torch.arange(n_sites, dtype=torch.int64)
+        all_id_perm = bool((perms_val == id_row.unsqueeze(0)).all().item())
+        has_any_flip = bool(flips_val is not None and bool(flips_val.any().item()))
+        self._is_pure_diagonal = all_id_perm and not has_any_flip
 
         self.register_buffer("permutations", perms_val.to(dev))
         self.register_buffer("characters", chi_val.to(dev))
         self.register_buffer("characters_conj", chi_val.conj().to(dev))
         if phases_val is not None:
             self.register_buffer("orbital_phases", phases_val.to(dev))
+            self.register_buffer(
+                "orbital_phase_table", _build_orbital_phase_table(phases_val, layout).to(dev)
+            )
         else:
             self.register_buffer("orbital_phases", None)
+            self.register_buffer("orbital_phase_table", None)
         if flips_val is not None:
             self.register_buffer("spin_flips", flips_val.to(dev))
+            self.register_buffer(
+                "_spin_flip_lut", torch.tensor([0, 2, 1, 3], dtype=torch.int64, device=dev)
+            )
         else:
             self.register_buffer("spin_flips", None)
-        if layout in ("sgf", "sz"):
+            self.register_buffer("_spin_flip_lut", None)
+        if layout in ("sgf", "sz") and not self._is_pure_diagonal:
             self.register_buffer("inversion_matrices", _build_inversion_matrices(perms_val).to(dev))
         else:
             self.register_buffer("inversion_matrices", None)
@@ -477,43 +571,76 @@ class SymmetryProjected(nn.Module):
             -torch.ones_like(counts),
         )
 
-    def _apply_spin_flips(
-        self, y: torch.Tensor, g_start: int, g_end: int
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Apply spin-flip ``1 <-> 2`` and return doubly-occupied sign ``(-1)^{N_d}`` of shape ``[K, B]``."""
+    def _transform_configs(
+        self, x: torch.Tensor, g_start: int, g_end: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Shared inverse configuration transform ``y = g^{-1} x`` for chunk ``[g_start:g_end]``.
+
+        Returns ``(y_perm, y_model, flip_signs)`` where ``y_perm`` is the spatially permuted
+        configuration ``[K, B, L]``, ``y_model`` additionally applies spin-flip ``[0, 2, 1, 3]``
+        where ``spin_flips`` is True, and ``flip_signs`` is ``(-1)^{N_double}`` of shape ``[K, B]``.
+        """
+        perms = self.permutations[g_start:g_end].to(device=x.device)  # [K, L]
+        y_perm = x[:, perms].permute(1, 0, 2).contiguous()  # [K, B, L]
         if self.spin_flips is None:
-            return y, None
-        flips = self.spin_flips[g_start:g_end].to(device=y.device)  # [K]
-        if not bool(flips.any()):
-            return y, None
-        fmask = flips[:, None, None]  # [K, 1, 1]
-        y_flipped = torch.where(
-            y == 1, torch.full_like(y, 2), torch.where(y == 2, torch.full_like(y, 1), y)
-        )
-        y_out = torch.where(fmask, y_flipped, y)
-        n_doubly = (y == 3).sum(dim=-1)  # [K, B]
+            return y_perm, y_perm, None
+        flips = self.spin_flips[g_start:g_end].to(device=x.device)  # [K]
+        assert self._spin_flip_lut is not None
+        lut = self._spin_flip_lut.to(device=x.device)
+        y_flipped = lut[y_perm]
+        y_model = torch.where(flips[:, None, None], y_flipped, y_perm)
+        n_doubly = (y_perm == 3).sum(dim=-1)  # [K, B]
         flip_sign = torch.where(
             flips[:, None] & ((n_doubly & 1) == 1),
-            torch.full(n_doubly.shape, -1.0, dtype=torch.float64, device=y.device),
-            torch.ones(n_doubly.shape, dtype=torch.float64, device=y.device),
+            torch.full(n_doubly.shape, -1.0, dtype=torch.float64, device=x.device),
+            torch.ones(n_doubly.shape, dtype=torch.float64, device=x.device),
         )
-        return y_out, flip_sign
+        return y_perm, y_model, flip_sign
 
     def _orbital_phase_factors(
         self, y: torch.Tensor, g_start: int, g_end: int
     ) -> torch.Tensor | None:
-        """Compute ``prod_i eta_g(i)^{n_i(y)}`` of shape ``[K, B]`` for chunk ``[g_start:g_end]``."""
-        if self.orbital_phases is None:
+        """Compute ``prod_i eta_g(i)^{n_i(y)}`` of shape ``[K, B]`` using precomputed LUT."""
+        if self.orbital_phase_table is None:
             return None
-        ph = self.orbital_phases[g_start:g_end].to(device=y.device)  # [K, L]
-        if self.layout == "sgf":
-            occ = (y == 1).to(torch.int64)
-        elif self.layout == "sz":
-            occ = ((y == 1) | (y == 2)).to(torch.int64) + 2 * (y == 3).to(torch.int64)
-        else:
-            occ = y.to(torch.int64)
-        # ph[:, None, :] ** occ -> [K, B, L], then product over sites
-        return torch.pow(ph[:, None, :], occ).prod(dim=-1)
+        table = self.orbital_phase_table[g_start:g_end].to(device=y.device)  # [K, L, D]
+        k = table.shape[0]
+        g_idx = torch.arange(k, device=y.device)[:, None, None]
+        s_idx = torch.arange(self.n_sites, device=y.device)[None, None, :]
+        return table[g_idx, s_idx, y].prod(dim=-1)
+
+    def _diagonal_weights(self, x: torch.Tensor) -> torch.Tensor:
+        """Compute ``W_chi(x) = (1/|G|) sum_g conj(chi(g)) prod_i eta_g(i)^{n_i(x)}`` of shape ``[B]``."""
+        n = len(x)
+        dev = x.device
+        chi_conj = self.characters_conj.to(dev)
+        if self.orbital_phase_table is None:
+            # Trivial identity-only group
+            w_scalar = chi_conj.mean()
+            return w_scalar.expand(n)
+        g_step = min(self.group_chunk_size, self.group_size)
+        s_idx = torch.arange(self.n_sites, device=dev)[None, None, :]
+        acc: torch.Tensor | None = None
+        for g0 in range(0, self.group_size, g_step):
+            g1 = min(self.group_size, g0 + g_step)
+            k = g1 - g0
+            table = self.orbital_phase_table[g0:g1].to(dev)  # [K, L, D]
+            g_idx = torch.arange(k, device=dev)[:, None, None]
+            # x[None, :, :] -> [1, B, L] broadcast against [K, 1, 1] and [1, 1, L]
+            phase_prod = table[g_idx, s_idx, x.unsqueeze(0)].prod(dim=-1)  # [K, B]
+            w_chunk = chi_conj[g0:g1][:, None]  # [K, 1]
+            tdtype = torch.promote_types(phase_prod.dtype, w_chunk.dtype)
+            term = (phase_prod.to(tdtype) * w_chunk.to(tdtype)).sum(dim=0)
+            if acc is None:
+                acc = term
+            else:
+                out_dt = torch.promote_types(acc.dtype, term.dtype)
+                acc = acc.to(out_dt) + term.to(out_dt)
+        assert acc is not None
+        w = acc / float(self.group_size)
+        # Clean numerical cancellation residual for exact 0/1 1D irrep mask
+        zero = torch.zeros_like(w)
+        return torch.where(w.abs() < 1e-11, zero, w)
 
     def _eval_model_amp(self, y_flat: torch.Tensor, shift_flat: torch.Tensor) -> torch.Tensor:
         amp_fn = getattr(self.model, "amplitude", None)
@@ -524,9 +651,15 @@ class SymmetryProjected(nn.Module):
 
     def _projected_amp_batch(self, x: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
         """Evaluate ``e^{-shift} (P_chi f)(x)`` of shape ``[B]`` with group chunking."""
+        if self._is_pure_diagonal:
+            # Pure-diagonal fast path: single base-model forward regardless of |G|
+            w = self._diagonal_weights(x)
+            vals = self._eval_model_amp(x, shift)
+            tdtype = torch.promote_types(vals.dtype, w.dtype)
+            return vals.to(tdtype) * w.to(tdtype)
+
         n = len(x)
         dev = x.device
-        perms = self.permutations.to(dev)
         chi_conj = self.characters_conj.to(dev)
         g_step = min(self.group_chunk_size, self.group_size)
 
@@ -534,11 +667,8 @@ class SymmetryProjected(nn.Module):
         for g0 in range(0, self.group_size, g_step):
             g1 = min(self.group_size, g0 + g_step)
             k = g1 - g0
-            p_chunk = perms[g0:g1]  # [K, L]
-            # y_perm[k, b, i] = x[b, p_chunk[k, i]] -> shape [K, B, L]
-            y_perm = x[:, p_chunk].permute(1, 0, 2).contiguous()
-            y, flip_signs = self._apply_spin_flips(y_perm, g0, g1)
-            y_flat = y.reshape(k * n, self.n_sites)
+            y_perm, y_model, flip_signs = self._transform_configs(x, g0, g1)
+            y_flat = y_model.reshape(k * n, self.n_sites)
             s_flat = shift.unsqueeze(0).expand(k, n).reshape(k * n)
             vals = self._eval_model_amp(y_flat, s_flat).reshape(k, n)
 
@@ -567,17 +697,18 @@ class SymmetryProjected(nn.Module):
     def _estimate_row_shift(self, x: torch.Tensor) -> torch.Tensor:
         """Detached per-row real log shift ``max_g Re(log f(g^{-1} x))`` for stable coherent sum."""
         with torch.no_grad():
+            if self._is_pure_diagonal:
+                re = self.model(x).real.to(torch.float64)
+                return torch.where(torch.isfinite(re), re, torch.zeros_like(re))
             n = len(x)
             dev = x.device
-            perms = self.permutations.to(dev)
             g_step = min(self.group_chunk_size, self.group_size)
             max_re = torch.full((n,), -torch.inf, dtype=torch.float64, device=dev)
             for g0 in range(0, self.group_size, g_step):
                 g1 = min(self.group_size, g0 + g_step)
                 k = g1 - g0
-                y_perm = x[:, perms[g0:g1]].permute(1, 0, 2).contiguous()
-                y, _ = self._apply_spin_flips(y_perm, g0, g1)
-                logs = self.model(y.reshape(k * n, self.n_sites)).reshape(k, n)
+                _, y_model, _ = self._transform_configs(x, g0, g1)
+                logs = self.model(y_model.reshape(k * n, self.n_sites)).reshape(k, n)
                 re = logs.real.to(torch.float64)
                 max_re = torch.maximum(max_re, re.amax(dim=0))
             return torch.where(torch.isfinite(max_re), max_re, torch.zeros_like(max_re))
@@ -668,24 +799,31 @@ class SymmetryProjected(nn.Module):
         return h.hexdigest()
 
     def to_state_dict_payload(self) -> dict[str, Any]:
-        return {
-            "format": "nqs_torch.SymmetryProjected.v1",
+        has_ext = (self.orbital_phases is not None) or (self.spin_flips is not None)
+        payload: dict[str, Any] = {
+            "format": "nqs_torch.SymmetryProjected.v2"
+            if has_ext
+            else "nqs_torch.SymmetryProjected.v1",
             "layout": self.layout,
             "n_sites": self.n_sites,
             "group_chunk_size": self.group_chunk_size,
             "batch_chunk_size": self.batch_chunk_size,
             "permutations": self.permutations.detach().cpu(),
             "characters": self.characters.detach().cpu(),
-            "orbital_phases": (
-                self.orbital_phases.detach().cpu() if self.orbital_phases is not None else None
-            ),
-            "spin_flips": self.spin_flips.detach().cpu() if self.spin_flips is not None else None,
             "model_state_dict": {
                 k: (v.detach().cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
                 for k, v in self.model.state_dict().items()
             },
             "deploy_digest": self.deploy_digest(),
         }
+        if has_ext:
+            payload["orbital_phases"] = (
+                self.orbital_phases.detach().cpu() if self.orbital_phases is not None else None
+            )
+            payload["spin_flips"] = (
+                self.spin_flips.detach().cpu() if self.spin_flips is not None else None
+            )
+        return payload
 
     def save(self, path: str | Path) -> Path:
         p = Path(path)
@@ -704,8 +842,9 @@ class SymmetryProjected(nn.Module):
         verify: bool = True,
     ) -> SymmetryProjected:
         payload = torch.load(Path(path), map_location="cpu", weights_only=False)
-        if payload.get("format") != "nqs_torch.SymmetryProjected.v1":
-            raise ValueError(f"unsupported SymmetryProjected format: {payload.get('format')!r}")
+        fmt = payload.get("format")
+        if fmt not in ("nqs_torch.SymmetryProjected.v1", "nqs_torch.SymmetryProjected.v2"):
+            raise ValueError(f"unsupported SymmetryProjected format: {fmt!r}")
         dev = torch.device(device)
         mod = (
             model()
@@ -718,12 +857,16 @@ class SymmetryProjected(nn.Module):
         if space is not None and getattr(mod, "space", None) is not None:
             if not _same_space(space, mod.space):
                 raise ValueError("loaded model Space does not match supplied Space")
+        orbital_phases = (
+            payload.get("orbital_phases") if fmt == "nqs_torch.SymmetryProjected.v2" else None
+        )
+        spin_flips = payload.get("spin_flips") if fmt == "nqs_torch.SymmetryProjected.v2" else None
         obj = cls(
             mod,
             permutations=payload["permutations"],
             characters=payload["characters"],
-            orbital_phases=payload.get("orbital_phases"),
-            spin_flips=payload.get("spin_flips"),
+            orbital_phases=orbital_phases,
+            spin_flips=spin_flips,
             layout=payload["layout"],
             space=space,
             group_chunk_size=payload.get("group_chunk_size") or None,

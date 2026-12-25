@@ -11,7 +11,7 @@
 
 ## 可运行示例
 
-`examples/` 下的 16 个脚本均为独立完整演示，默认在 CPU 上直接运行。可在仓库根目录执行 `python examples/hubbard_2d.py`；运行量子化学与张量网络示例前请先执行 `pip install '.[pyscf,tensor-network]'`。
+`examples/` 下的 17 个脚本均为独立完整演示，默认在 CPU 上直接运行。可在仓库根目录执行 `python examples/hubbard_2d.py`；运行量子化学与张量网络示例前请先执行 `pip install '.[pyscf,tensor-network]'`。
 
 | 任务 | 脚本 | 可选依赖 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@
 | 实时动力学：全求和 TDVP 与抽样 tVMC | [tdvp.py](../../examples/tdvp.py) · [tvmc.py](../../examples/tvmc.py) | — |
 | 自定义 Metropolis 提案规则与自定义 PyTorch 波函数 | [custom_sampler.py](../../examples/custom_sampler.py) · [custom_vmc.py](../../examples/custom_vmc.py) | — |
 | 显存预算管理与两阶段混合精度精修 | [memory_budget_vmc.py](../../examples/memory_budget_vmc.py) · [mixed_precision_vmc.py](../../examples/mixed_precision_vmc.py) | — |
-| 有限群对称性投影与可选后处理精化 | [symmetry_projected.py](../../examples/symmetry_projected.py) · [one_step_lanczos.py](../../examples/one_step_lanczos.py) · [model_space_refinement.py](../../examples/model_space_refinement.py) | — |
+| 有限群对称性投影与可选后处理精化 | [symmetry_projected.py](../../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../../examples/symmetry_projected_qc.py) · [one_step_lanczos.py](../../examples/one_step_lanczos.py) · [model_space_refinement.py](../../examples/model_space_refinement.py) | — |
 
 ## 专题指南
 

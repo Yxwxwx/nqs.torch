@@ -42,10 +42,18 @@ amp = projected.amplitude(x, log_scale=0.0)
 projected.save("projected.pt")
 ```
 
+## When to Use Which Symmetry Layer
+
+- **Hilbert `Space` (`Q` / `AbelianPG`)**: prefer for already-diagonalized Abelian quantum numbers ($N_e$, $2S_z$, $L_z$, $J_z$, canonical-MO point-group irreps) enforced directly in row compilation and sampling.
+- **`SymmetryProjected`**: use for discrete site/orbital permutations, signed/complex orbital-phase permutations, pure-diagonal orbital-phase masks (using a single base-model forward pass regardless of $|G|$), and discrete $S_z=0$ spin-flip parity.
+- **`SpinAdaptedNNBF`**: use for exact continuous $SU(2)$ total-spin adaptation. Discrete spin-flip (`F = (-1)^{N_e/2 - S}` at $S_z=0$) only separates even/odd $S$ parities and does **not** replace full $SU(2)$ spin adaptation.
+
 ## Notes and Scope
 
-- Preserves standard PyTorch autograd and `train()/eval()` semantics without mutating the wrapped model; supports group and batch chunking.
+- `layout="unsigned"` supports pure site permutations only and rejects fermionic `orbital_phases` and `spin_flips`.
+- `spin_flips` requires `layout="sz"` and rejects fixed non-zero $M_s$ sectors (`two_sz != 0`).
+- Preserves standard PyTorch autograd and `train()/eval()` semantics without mutating the wrapped model; supports group and batch chunking, and backward-compatible `v1`/`v2` checkpoint loading.
 - Does not expose autoregressive `conditional_log_probs` or multi-state `n_states`.
 - Optional energy and sector-weight diagnostic: `nqs_torch.estimator.projected_energy_diagnostic(H, projected, commuting=...)` (returns `status="zero_sector_weight"` when $\|Pf\|^2 = 0$).
-- Scope: closed finite monomial symmetry groups (site/orbital permutations, per-orbital unitary phases, and spin-flip) with 1D unitary characters; excludes non-Abelian higher-dimensional irreps and continuous $SU(2)$ integration (handled by `SpinAdaptedNNBF`).
-- Standalone CPU example: [examples/symmetry_projected.py](../examples/symmetry_projected.py).
+- Scope: closed finite monomial representations (site/orbital permutations, per-orbital unitary phases, and spin-flip) with 1D unitary characters; excludes non-Abelian higher-dimensional irreps, general dense orbital rotations, and continuous $SU(2)$ integration.
+- Standalone CPU examples: [examples/symmetry_projected.py](../examples/symmetry_projected.py) (lattice) and [examples/symmetry_projected_qc.py](../examples/symmetry_projected_qc.py) (quantum chemistry).

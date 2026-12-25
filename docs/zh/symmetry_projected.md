@@ -42,10 +42,18 @@ amp = projected.amplitude(x, log_scale=0.0)
 projected.save("projected.pt")
 ```
 
+## 不同对称性层次的分工
+
+- **Hilbert `Space`（`Q` / `AbelianPG`）**：对于已经在轨道基下对角化的阿贝尔量子数（$N_e$、$2S_z$、$L_z$、$J_z$、正则分子轨道点群不可约表示），优先在 Hilbert 空间和采样层直接约束。
+- **`SymmetryProjected`**：适用于离散站点/轨道置换、带符号或复相位的轨道置换、纯对角轨道相位投影（无论群阶 $|G|$ 多大仅执行一次基础模型前向）以及 $S_z=0$ 扇区的离散自旋反转宇称投影。
+- **`SpinAdaptedNNBF`**：适用于严格的连续 $SU(2)$ 总自旋适配。离散自旋反转（$S_z=0$ 下本征值为 $(-1)^{N_e/2 - S}$）只能区分偶/奇自旋宇称，**不能**替代总自旋适配。
+
 ## 边界与注意事项
 
-- 默认保持通用 PyTorch 自动微分与 `train()/eval()` 语义，不修改原模型；支持群与 batch 双重分块。
+- `layout="unsigned"` 仅支持纯站点置换，拒绝费米子 `orbital_phases` 与 `spin_flips`。
+- `spin_flips` 仅支持 `layout="sz"`，并显式拒绝固定非零 $M_s$（`two_sz != 0`）扇区。
+- 默认保持通用 PyTorch 自动微分与 `train()/eval()` 语义，不修改原模型；支持群与 batch 双重分块，并向后兼容 `v1`/`v2` 序列化文件。
 - 不暴露自回归 `conditional_log_probs` 或多态 `n_states`。
 - 可选能量与扇区权重诊断见 `nqs_torch.estimator.projected_energy_diagnostic(H, projected, commuting=...)`（当 $\|Pf\|^2 = 0$ 时明确返回 `status="zero_sector_weight"`）。
-- 适用范围：支持有限单项式对称群（站点/轨道置换、每轨道酉相位、自旋反转及直积群）的一维酉表示；不含高维非阿贝尔表示或连续 $SU(2)$ 积分（后者由 `SpinAdaptedNNBF` 负责）。
-- 完整独立 CPU 示例见 [examples/symmetry_projected.py](../../examples/symmetry_projected.py)。
+- 适用范围：有限单项式表示（站点/轨道置换、每轨道酉相位、自旋反转及直积群）的一维酉表示；不支持高维非阿贝尔表示、一般稠密轨道酉混合或连续 $SU(2)$ 积分。
+- 完整独立 CPU 示例：[examples/symmetry_projected.py](../../examples/symmetry_projected.py)（格点）与 [examples/symmetry_projected_qc.py](../../examples/symmetry_projected_qc.py)（量子化学）。
