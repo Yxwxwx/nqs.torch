@@ -530,7 +530,8 @@ def test_spin_product_matches_strided_orbitals_and_spin_tables():
 
 @pytest.mark.gpu
 @torch.no_grad()
-def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch):
+@pytest.mark.parametrize("sets", [1, 2])
+def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch, sets):
     if not torch.cuda.is_available():
         pytest.skip("requires an allocated CUDA device")
     from nqs_torch.models._ops import _determinant, _spin_slater
@@ -544,7 +545,7 @@ def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch):
 
     monkeypatch.setattr(_determinant, "_consume_real_tile", observe)
     generator = torch.Generator().manual_seed(397)
-    batch, sets, terms = 513, 2, 4
+    batch, terms = 1024 // sets + 1, 4
     for order in (8, 11, 16):
         spatial = torch.randn(batch, sets, order, order, dtype=torch.float64, generator=generator)
         spatial[:, :, range(order), range(order)] += order
@@ -557,7 +558,16 @@ def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch):
         inputs = (spatial, spins, factors, weights)
         gpu = [t.cuda() for t in inputs]
         result = _spin_slater.spin_slater(
-            gpu[0], gpu[1], gpu[2], gpu[3], None, terms, "auto", False, None, batch * sets * terms
+            gpu[0].squeeze(1),
+            gpu[1],
+            gpu[2],
+            gpu[3],
+            None,
+            terms,
+            "auto",
+            False,
+            None,
+            batch * sets * terms,
         )
         for a, b in zip(gpu, inputs, strict=True):
             assert torch.equal(a.cpu(), b)
@@ -565,7 +575,8 @@ def test_disposable_real_spin_tiles_preserve_nodes_and_inputs(monkeypatch):
         expected = np.linalg.det(spatial.numpy()).sum(axis=1) * 0.5 ** (order // 2)
         assert result[0].real.isneginf() and result[0].imag == 0
         np.testing.assert_allclose(result.cpu().exp().numpy(), expected, atol=0, rtol=2e-12)
-    assert len(consumed) == (3 if torch.cuda.get_device_capability() == (8, 9) else 0)
+    target = (7, 0) if sets == 1 else (8, 9)
+    assert len(consumed) == (3 if torch.cuda.get_device_capability() == target else 0)
 
 
 @pytest.mark.gpu
@@ -725,3 +736,24 @@ def test_gpu_real_spin_cofactors_and_custom_hamiltonian(monkeypatch):
     torch.testing.assert_close(
         force, state.expectation_gradient(estimate)[1], atol=1e-10, rtol=1e-10
     )
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_large_complex_spin_tile_matches_triangular_reference():
+    if not torch.cuda.is_available():
+        pytest.skip("requires an allocated CUDA device")
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    order, batch = 10, 4096
+    spatial = torch.eye(order, dtype=torch.float64, device="cuda").expand(batch, order, order)
+    spins = torch.arange(batch, device="cuda")[:, None] % 2
+    factors = torch.ones((4, 2, order), dtype=torch.complex128, device="cuda")
+    factors[:, 1, 0] = 1j
+    factors[2, :, -1] = 0
+    weights = factors.new_tensor([1, -0.5, 3, 0.25j])
+    result = spin_slater(
+        spatial, spins.expand(-1, order), factors, weights, 0.0, 4, "auto", False, None, 0
+    )
+    expected = weights.new_tensor([0.5 + 0.25j, -0.25 + 0.5j])
+    torch.testing.assert_close(result, expected[spins[:, 0]], rtol=1e-12, atol=1e-12)

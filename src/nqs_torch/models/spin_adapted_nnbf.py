@@ -410,7 +410,7 @@ class SpinAdaptedNNBF(nn.Module):
             and len(batch) >= 1024
             and order > 0
             and batch.shape[1] <= 64
-            and nvidia_arch(batch.device) == (8, 9)
+            and nvidia_arch(batch.device) in {(7, 0), (8, 9)}
         ):
             from nqs_torch._kernels.triton.models.occupations import spin_rows
 
@@ -470,9 +470,8 @@ class SpinAdaptedNNBF(nn.Module):
             len(x), sample_chunk, term_chunk, factors, weights, can_group, budget
         )
         backbone = self.backbone if orbital_fn is None else orbital_fn
-        reuse = (
+        fast_rows = (
             backbone is not None
-            and getattr(backbone, "rowwise_occupations", False) is True
             and len(x) >= 1024
             and x.shape[1] > 0
             and not torch.is_grad_enabled()
@@ -480,9 +479,9 @@ class SpinAdaptedNNBF(nn.Module):
             and not torch._C._are_functorch_transforms_active()
             and use_nvidia_triton(x.device, self.execution)
         )
-        if reuse:
+        if fast_rows:
             with torch.cuda.device(x.device):
-                reuse = not torch.cuda.is_current_stream_capturing()
+                fast_rows = not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
         result = []
@@ -491,10 +490,12 @@ class SpinAdaptedNNBF(nn.Module):
             if isinstance(log_scale, torch.Tensor) and log_scale.ndim
             else None
         )
+        deduplicate = fast_rows and getattr(backbone, "rowwise_occupations", False) is True
+        fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) == (7, 0))
         for ib, batch in enumerate(x.split(inference_chunk)):
-            occupations, rows, basis_phase = self._encode_rows(batch, reuse)
+            occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
             inverse = None
-            if reuse and occupations is not None and len(batch) >= 1024:
+            if deduplicate and occupations is not None and len(batch) >= 1024:
                 from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
 
                 codes = pack_cuda(occupations, 2)

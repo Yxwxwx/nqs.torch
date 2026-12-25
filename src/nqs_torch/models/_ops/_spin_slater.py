@@ -187,24 +187,37 @@ def spin_slater(
         accelerator = cofactors
     if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
         execution = "torch"
-    group_sets = inference_capacity // max(1, len(spatial) * min(len(weights), chunk))
+    matrices_per_set = len(spatial) * min(len(weights), chunk)
+    group_sets = inference_capacity // max(1, matrices_per_set)
+    single = spatial.ndim == 3
+    # Large complex spin tiles saturate batched PyTorch LU on Volta.
     if (
-        spatial.ndim == 4
-        and len(spatial) > 0
-        and group_sets >= 2
+        execution == "auto"
+        and dtype == torch.complex128
+        and matrices_per_set >= 16384
+        and 8 <= spatial.shape[-1] <= 16
+        and not torch.compiler.is_compiling()
+        and nvidia_arch(spatial.device) == (7, 0)
+    ):
+        execution = "torch"
+    eligible = (
+        matrices_per_set > 0
+        and group_sets >= (1 if single else 2)
         and spatial.dtype == factors.dtype
         and grouped_spin_inference(spatial.device, spatial.dtype, execution)
-    ):
-        # Share the occupied spin factors and one batched LU launch across orbital sets.
+    )
+    reuse_lu = (
+        eligible
+        and 8 <= spatial.shape[-1] <= 16
+        and nvidia_arch(spatial.device) == ((7, 0) if single else (8, 9))
+        and torch.autograd.forward_ad._current_level < 0
+    )
+    if eligible and (not single or (reuse_lu and matrices_per_set > 4096)):
+        # A single orbital set can use the same disposable LU tile on Volta.
+        if single:
+            spatial = spatial[:, None]
         peak = spatial.new_full((len(spatial), 1), -torch.inf)
         total = spatial.new_zeros(len(spatial))
-        # Large real tiles are disposable here. Keep the usual backend for
-        # smaller batches, forward AD and unqualified device families.
-        reuse_lu = (
-            8 <= spatial.shape[-1] <= 16
-            and nvidia_arch(spatial.device) == (8, 9)
-            and torch.autograd.forward_ad._current_level < 0
-        )
         fuse_spin = reuse_lu and use_nvidia_triton(spatial.device, execution)
         for orbitals in spatial.split(group_sets, dim=1):
             sets = orbitals.shape[1]
