@@ -50,6 +50,8 @@ See [Samplers](sampler.md) for initial chain placement, proposal construction, l
 
 ### Natural-gradient preconditioners (`SR`, `MinSR`, `MatrixFreeSR`)
 
+For explicit single-state MC loops, call `fixed, pending = solver.propose_damping(model, estimate, step=committed, state=cache, parallel=parallel)` on a relative `MatrixFreeSR`. Start with `cache=None`. Use `fixed.direction` on the same batch and persist `pending` only after the optimizer succeeds. The default eight Rademacher probes refresh every ten committed updates and use geometric smoothing. Reset the cache when changing the model or sampling measure. The ordinary relative solve still computes the exact trace.
+
 | Preconditioner | Linear system solved | Target regime |
 | --- | --- | --- |
 | `SR` | Dense $P \times P$ parameter-space quantum geometric tensor | Moderate parameter counts ($P \lesssim N_s$) |

@@ -1,6 +1,6 @@
 """Natural-gradient directions independent of the parameter-update optimizer."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from math import isfinite
 from operator import index
@@ -727,6 +727,73 @@ class MatrixFreeSR(_EnergySR):
     tolerance: float = 1e-6
     max_steps: int = 100
     linearization_budget_bytes: int = 128 << 20
+
+    def propose_damping(
+        self,
+        model,
+        estimate,
+        *,
+        step,
+        state=None,
+        chunk_size=128,
+        parallel=None,
+        num_probes=8,
+        update_interval=10,
+        seed=0,
+    ):
+        """Return a fixed-shift solver and a proposed Hutchinson cache for one MC update.
+
+        Call with the number of committed updates. Save the returned mapping only
+        after a successful update. Rank-local rows concatenate in process order.
+        """
+        from nqs_torch.distributed import SampleParallel
+
+        if self.damping_mode != "relative":
+            raise ValueError("propose_damping requires relative damping")
+        if any(type(v) is not int or v < 1 for v in (num_probes, update_interval, chunk_size)):
+            raise ValueError(
+                "probe count, update interval and chunk size must be positive integers"
+            )
+        if type(step) is not int or step < 0 or type(seed) is not int:
+            raise ValueError("expected a nonnegative integer step and integer seed")
+        parallel = SampleParallel() if parallel is None else parallel
+        weights = estimate.weights
+        derivatives = _derivatives(model, estimate, chunk_size)
+        counts = parallel.row_counts(len(weights), weights.device)
+        count = sum(counts)
+        if not count:
+            raise ValueError("relative damping requires a nonempty global sample")
+        signature = (num_probes, update_interval, chunk_size, seed, derivatives.n_parameters, count)
+        previous = None
+        refreshes = 0
+        if state is not None and state["signature"] == signature:
+            previous = diagonal_shift(state["scale"])
+            refreshes = state["refreshes"]
+            if type(refreshes) is not int or refreshes < 1 or state["step"] >= step:
+                raise ValueError("invalid trace cache or uncommitted step")
+        scale = previous
+        if previous is None or step % update_interval == 0:
+            generator = torch.Generator(device="cpu").manual_seed((seed + refreshes) % 2**63)
+            start = sum(counts[: parallel.rank])
+            root = weights.sqrt()
+            trace = weights.new_zeros((), dtype=torch.float64)
+            # Probe real and phase blocks separately, with O(N) workspace.
+            for _ in range(num_probes):
+                bits = torch.randint(2, (count,), generator=generator)
+                signs = bits.narrow(0, start, len(weights)).to(root).mul_(2).sub_(1)
+                weighted = root * signs
+                target = weighted - weights * parallel.sum_(weighted.sum())
+                for z in (target, 1j * target):
+                    v = parallel.sum_(flatten(before_collective(derivatives.adjoint, z)))
+                    trace.add_(v.dot(v))
+            scale = max(float(trace) / (num_probes * count), torch.finfo(torch.float64).tiny)
+            if previous is not None:
+                scale = previous**0.5 * scale**0.5
+            refreshes += 1
+        shift = diagonal_shift(diagonal_shift(self.diag_shift) * scale)
+        return replace(self, damping_mode="absolute", diag_shift=shift), dict(
+            scale=scale, signature=signature, refreshes=refreshes, step=step
+        )
 
     def _metric(self, derivatives, weights, parallel, *, allow_zero=False):
         def apply(vector):

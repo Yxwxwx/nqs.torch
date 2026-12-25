@@ -164,3 +164,48 @@ def test_factored_relative_trace(distributed_device, monkeypatch):
         result, force = solver._direction_with_force(model, est, chunk_size=2, parallel=parallel)
         torch.testing.assert_close(force, rhs, rtol=1e-9, atol=1e-10)
         torch.testing.assert_close(result.direction, expected, rtol=1e-8, atol=1e-9)
+
+
+@pytest.mark.distributed
+def test_probe_cache(distributed_device):
+    import io
+
+    parallel = SampleParallel(dist.group.WORLD)
+    device = distributed_device
+    rows = torch.arange(7, device=device)
+    local = rows[parallel.rank :: parallel.size]
+    w = (rows + 1).double() / 28
+    table = torch.stack((rows + 1j * rows.square(), rows.square() - 1j * rows), 1).to(
+        torch.complex128
+    )
+    est = SimpleNamespace(weights=w[local], samples=SampleBatch(local[:, None]))
+    model = Linear(table)
+    solver = MatrixFreeSR(0.03, damping_mode="relative")
+    design = w.sqrt()[:, None] * (table - w @ table.real - 1j * (w @ table.imag))
+    order = torch.cat([rows[i :: parallel.size] for i in range(parallel.size)])
+
+    def reference(seed):
+        z = torch.randint(2, (8, 7), generator=torch.Generator().manual_seed(seed))
+        return ((2 * z - 1).to(table) @ design[order]).abs().square().sum() / 56
+
+    def propose(step, cache=None, seed=0):
+        return solver.propose_damping(
+            model, est, step=step, state=cache, parallel=parallel, seed=seed
+        )
+
+    locked, cache = propose(0)
+    assert locked.diag_shift == pytest.approx(float(0.03 * reference(0)), rel=1e-12)
+    buffer = io.BytesIO()
+    torch.save(cache, buffer)
+    buffer.seek(0)
+    cached, next_state = propose(1, torch.load(buffer, weights_only=True))
+    assert cached == locked and cache["step"] == 0
+    updated, proposal = propose(10, next_state)
+    assert proposal["refreshes"] == 2
+    assert updated.diag_shift == pytest.approx(
+        float(0.03 * (reference(0) * reference(1)).sqrt()), rel=1e-12
+    )
+    assert propose(10, next_state) == (updated, proposal)
+    assert propose(11, proposal, seed=2)[1]["refreshes"] == 1
+    with pytest.raises(ValueError, match="cache"):
+        propose(10, proposal)

@@ -50,6 +50,8 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 
 ### 自然梯度预条件器（`SR`、`MinSR`、`MatrixFreeSR`）
 
+单态 MC 显式循环可以在相对阻尼的 `MatrixFreeSR` 上调用 `fixed, pending = solver.propose_damping(model, estimate, step=committed, state=cache, parallel=parallel)`。初始 `cache=None`，用同批样本执行 `fixed.direction`，仅在更新成功后保存 `pending` 作为缓存。默认每十次已提交更新刷新八个 Rademacher 探针，按几何均值平滑。换模型或测度时重置缓存。直接调用相对阻尼求解仍计算精确迹。
+
 | 预条件器 | 求解的线性系统 | 适用规模 |
 | --- | --- | --- |
 | `SR` | 参数空间稠密 $P \times P$ 量子几何张量（QGT） | 参数量适中（$P \lesssim N_s$） |
