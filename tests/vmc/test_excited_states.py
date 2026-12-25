@@ -161,6 +161,13 @@ def test_born_random_replica_updates_walkers_independently():
     assert sampler.diagnostics["chains_moved_local"] == len(walkers)
     assert sampler.diagnostics["acceptance_rate"] == 1.0
     assert torch.equal(batch.configurations, draw().configurations)
+    # Positive but below every jump draw in this stream. The tracked guide
+    # and disabled guide must consume identical random numbers.
+    sampler.guide_jump_prob = 1e-25
+    tracked = draw()
+    sampler.guide_jump_prob = 0
+    assert torch.equal(tracked.configurations, batch.configurations)
+    assert torch.equal(tracked.log_measure, batch.log_measure)
     changed = (batch.configurations != walkers).sum(dim=(1, 2))
     assert (changed == 0).any() and (changed == 2).any()
     assert sampler.diagnostics["chains_changed_local"] == int(changed.count_nonzero())

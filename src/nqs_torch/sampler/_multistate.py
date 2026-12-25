@@ -1568,6 +1568,8 @@ class NESMetropolis:
         random_replica = self.replica_order == "random" and k > 1
         walker_ids = torch.arange(n_chains, device=device) if random_replica else slice(None)
 
+        track_guide = self.mode != "born" or self.guide_jump_prob > 0.0
+
         def one_sweep(
             cur_x: torch.Tensor,
             cur_lu: torch.Tensor,
@@ -1592,10 +1594,11 @@ class NESMetropolis:
                         corr = cur_lq - prop_lq
                         legal = torch.ones(n_chains, dtype=torch.bool, device=device)
                     else:
+                        # Preserve the proposal stream even when guide jumps are disabled.
                         u_jump = torch.rand(
                             1, dtype=torch.float64, device=device, generator=generator
-                        ).item()
-                        if u_jump < self.guide_jump_prob:
+                        )
+                        if self.guide_jump_prob and u_jump.item() < self.guide_jump_prob:
                             prop_row, prop_row_lr = guide.sample(n_chains, generator=generator)
                             prop_row_lr = prop_row_lr.to(torch.float64)
                             corr = lr_rows[rows] - prop_row_lr
@@ -1611,7 +1614,8 @@ class NESMetropolis:
                             _check_move(cur_row, prop_raw, corr)
                             legal = space.contains(prop_raw)
                             prop_row = torch.where(legal[:, None], prop_raw, cur_row)
-                            prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
+                            if track_guide:
+                                prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
                     # Evaluate ONLY the single proposed replica row [n_chains, K]
                     new_phi_row = (
                         _eval_family_rows_scaled(family, prop_row, col_scales, chunk_size)
@@ -1626,7 +1630,9 @@ class NESMetropolis:
                     if row_scales is not None:
                         prop_scales = row_scales.clone()
                         prop_scales[rows] = 0
-                    prop_lr_sum = lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr
+                    prop_lr_sum = (
+                        lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr if track_guide else cur_lu
+                    )
                     prop_det_log = _det_log_abs_from_phi(
                         prop_phi, None, family, None, col_scales, chunk_size
                     )
@@ -1697,8 +1703,9 @@ class NESMetropolis:
                         cur_x = cur_x.clone()
                         cur_x[rows] = torch.where(accept[:, None], prop_row, cur_row)
                         phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
-                        lr_rows = lr_rows.clone()
-                        lr_rows[rows] = torch.where(accept, prop_row_lr, lr_rows[rows])
+                        if track_guide:
+                            lr_rows = lr_rows.clone()
+                            lr_rows[rows] = torch.where(accept, prop_row_lr, lr_rows[rows])
                         cur_lu = torch.where(accept, prop_lu, cur_lu)
                         if prop_scales is not None:
                             merged = (
