@@ -144,6 +144,36 @@ def test_joint_penalty():
                 f.mH @ h @ columns, (f.mH @ columns) * roots, atol=1e-10, rtol=1e-10
             )
 
+    # The symmetric physical H below projects to a real skew matrix under the tilted batch.
+    from .test_excited_states import _TableState
+
+    real = torch.float64
+    wave = torch.eye(2, dtype=real).repeat(2, 1)
+    heads = [_TableState(space, col) for col in wave.T]
+    for head in heads:
+        head.real_amplitudes = True
+    models = StateCollection(heads)
+    skew = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=real)
+    a = torch.zeros(4, 4, dtype=real)
+    a[:2, 2:] = skew
+    a[2:, :2] = skew.T
+    op = Dense(space, a)
+    sampled = MultiState(space, model=models, sampling=GuidedMixture(), n_samples=4)
+    sampled.set_fixed_batch(
+        MeasureBatch(ids, torch.zeros(4, dtype=real), weights=a.new_tensor([3.0, 3.0, 1.0, 1.0]))
+    )
+    with pytest.raises(ValueError, match="complex projected eigenvectors"):
+        JointPenalty(mixing="projected").evaluate(op, sampled)
+    ref = JointPenalty().evaluate(op, sampled)
+    keep = JointPenalty(mixing="projected", complex_mixing="keep")
+    with pytest.warns(RuntimeWarning, match="keeping the current basis"):
+        ev = keep.evaluate(op, sampled, diagnostics=False)
+    assert not ev.diagnostics["mixing_applied"]
+    assert ev.diagnostics["mixing_skip_reason"] == "complex_projected_eigenvectors"
+    torch.testing.assert_close(ev.force, ref.force)
+    keep.commit()
+    torch.testing.assert_close(keep.mixing_matrix, torch.eye(2, dtype=real))
+
 
 @pytest.mark.distributed
 def test_joint_distributed(distributed_device):

@@ -4,7 +4,7 @@ import warnings
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import asdict, replace
-from math import isfinite
+from math import isfinite, log
 
 import torch
 
@@ -167,12 +167,6 @@ def _projected_basis(gram, projected, rank_tol, *, independent=False):
     roots, vectors, condition, residual = _ordered_eigensystem(torch.linalg.solve(overlap, action))
     if not bool(condition.isfinite() & (condition * rank_tol < 1) & residual.isfinite()):
         raise NumericalValueError("unresolved projected eigenvectors")
-    if not gram.is_complex():
-        if vectors.imag.abs().max() > 1e-8:
-            raise NumericalValueError(
-                "real wavefunctions cannot mix complex projected eigenvectors"
-            )
-        vectors = vectors.real
     return (
         vectors / lengths[:, None],
         roots.real,
@@ -245,6 +239,36 @@ def _independent_basis(packed, norms, rank_tol, mode):
     return factors[0, :, None] * vectors, roots, info, correction
 
 
+def _compose_basis(basis, scales, mix, dtype, policy):
+    """Check the candidate in the unscaled current basis before composing it."""
+    info = {"mixing_applied": True}
+    if not dtype.is_complex and basis.is_complex():
+        # The reference column fixes the common scale in the raw coefficients.
+        peak = (basis.imag.abs().log() + (scales[0] - scales)[:, None]).amax()
+        info["mixing_max_abs_imag"] = float(peak.exp())
+        if peak > log(1e-8):
+            if policy == "raise":
+                raise NumericalValueError(
+                    "real wavefunctions cannot mix complex projected eigenvectors"
+                )
+            warnings.warn(
+                "keeping the current basis because projected eigenvectors are complex",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            info.update(mixing_applied=False, mixing_skip_reason="complex_projected_eigenvectors")
+            if mix is None:
+                mix = torch.eye(len(basis), dtype=dtype, device=basis.device)
+            return mix.cpu(), info
+        basis = basis.real
+    candidate = basis * (scales.min() - scales).exp()[:, None]
+    if mix is not None:
+        candidate = mix.to(dtype) @ candidate
+    if not bool(candidate.isfinite().all() & (candidate.abs().amax(0) > 0).all()):
+        raise NumericalValueError("unresolved composed mixing basis")
+    return candidate.cpu(), info
+
+
 class JointPenalty:
     """Train all heads with a common physical measure or independent Born chains.
 
@@ -268,6 +292,7 @@ class JointPenalty:
         energy_mode="diagonal",
         mixing=None,
         subspace_hermitian=False,
+        complex_mixing="raise",
         rank_tol=1e-12,
     ):
         if sides not in ("one", "both") or sampling not in ("common", "independent"):
@@ -276,6 +301,10 @@ class JointPenalty:
             )
         if energy_mode not in ("diagonal", "subspace") or mixing not in (None, "ritz", "projected"):
             raise ValueError("invalid joint energy mode or mixing")
+        if complex_mixing not in ("raise", "keep") or (
+            complex_mixing == "keep" and mixing != "projected"
+        ):
+            raise ValueError("complex_mixing='keep' requires projected mixing")
         if subspace_hermitian and energy_mode != "subspace":
             raise ValueError("subspace_hermitian requires subspace energy")
         if mixing == "projected" and energy_mode == "subspace":
@@ -293,6 +322,7 @@ class JointPenalty:
         self.spin_operator = spin_operator
         self.energy_mode = energy_mode
         self.mixing = mixing
+        self.complex_mixing = complex_mixing
         self.subspace_hermitian = bool(
             subspace_hermitian or (sampling == "independent" and energy_mode == "subspace")
         )
@@ -311,6 +341,7 @@ class JointPenalty:
             energy_mode=self.energy_mode,
             mixing=self.mixing,
             rank_tol=self.rank_tol,
+            **({"complex_mixing": self.complex_mixing} if self.complex_mixing != "raise" else {}),
             **({"subspace_hermitian": True} if self.subspace_hermitian else {}),
         )
 
@@ -547,12 +578,15 @@ class JointPenalty:
                         )
                         source += mass * ((h - f @ (inv @ matrix)) @ inv) * lengths
                 if self.mixing:
-                    next_mix = basis * (scales.min() - scales).exp()[:, None]
-                    if mix is not None:
-                        next_mix = mix.to(dtype) @ next_mix
-                    next_mix = parallel.broadcast_object(
-                        next_mix.cpu() if parallel.rank == 0 else None
-                    ).to(x.device)
+
+                    def propose():
+                        if parallel.rank == 0:
+                            return _compose_basis(basis, scales, mix, dtype, self.complex_mixing)
+                        return None
+
+                    proposal, decision = parallel.broadcast_object(before_collective(propose))
+                    next_mix = proposal.to(x.device)
+                    ritz_info.update(decision)
             if self.energy_mode == "diagonal":
                 source += scale * h * ew
             loss = energy + penalty + beta * spin_values.real.sum()
@@ -561,7 +595,7 @@ class JointPenalty:
             drift = parallel.sum_((unit.conj() * source).sum(0))
             target = 2 * (source - unit * drift)
             tangent = joint_tangent(state, x, amplitude, unit, scale)
-            info = {}
+            info = dict(ritz_info) if self.mixing else {}
             if diagnostics:
                 probs = unit.abs().square()
                 info = {
