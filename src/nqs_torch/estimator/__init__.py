@@ -18,6 +18,7 @@ from ._cross_state import (
     solve_generalized_ritz,
     subspace_principal_angles,
 )
+from ._distribution import ConfigurationDistribution
 from ._lanczos import (
     LanczosWavefunction,
     OneStepLanczos,
@@ -32,9 +33,10 @@ from ._refinement import (
     ModelSpaceRefinementResult,
     SparseBasis,
 )
-from ._spin import OneBodyOperator, SpinSquaredOperator
+from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 
 __all__ = [
+    "ConfigurationDistribution",
     "GeneralizedRitzResult",
     "LanczosWavefunction",
     "LocalEnergyEstimator",
@@ -46,6 +48,7 @@ __all__ = [
     "OneStepLanczos",
     "OneStepLanczosResult",
     "SparseBasis",
+    "SpinCorrelationOperator",
     "SpinSquaredOperator",
     "SubspaceEstimate",
     "direct_energy_gradient",

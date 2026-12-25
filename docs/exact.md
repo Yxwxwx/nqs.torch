@@ -41,3 +41,9 @@ torchrun --standalone --nproc-per-node=4 \
 ```
 
 Each rank stores only its row shard (`result.basis_slice`) of the matrix and Krylov vectors, gathering the active vector block during matvecs and reducing inner products and residuals globally (use `--device cpu` to test the exact same sharded path over Gloo).
+
+## Finite-support measurements
+
+`nqs_torch.estimator.ConfigurationDistribution(space, x, psi)` normalizes a complete amplitude vector on distinct rows. Omitted rows have zero amplitude. Its `ipr` and `entropy` are the sum of squared Born probabilities and Shannon entropy. Use `occupations()` for spin-orbital means and `renyi2(sites)` for the second Rényi entropy of tensor factors in the supplied occupation basis, in nats. The latter checks a dense matrix budget. Gather distributed rows first. Do not pass unweighted chain samples as amplitudes.
+
+`SpinCorrelationOperator(space, left, right)` supplies exact bra rows for the spin dot product between disjoint groups of spatial orbitals. Use `SpinSquaredOperator(space)` for total spin squared.

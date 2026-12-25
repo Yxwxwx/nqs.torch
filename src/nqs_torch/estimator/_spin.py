@@ -30,8 +30,6 @@ class SpinSquaredOperator:
 
     def connections(self, x: torch.Tensor, *, execution: str = "auto") -> Connections:
         x = self.space.check(x, execution=execution)
-        b, n_sites = x.shape
-        device = x.device
         alpha_only = x == 1
         beta_only = x == 2
         n_alpha_single = alpha_only.sum(dim=1)
@@ -40,27 +38,72 @@ class SpinSquaredOperator:
         diagonal = ms * ms + 0.5 * (n_alpha_single + n_beta_single).to(torch.float64)
 
         counts = n_alpha_single * n_beta_single
-        offsets = torch.zeros(b + 1, dtype=torch.int64, device=device)
-        if b > 0:
-            offsets[1:] = counts.cumsum(0)
-        total_edges = int(offsets[-1].item())
-        if total_edges == 0:
-            return Connections(
-                diagonal=diagonal,
-                row_offsets=offsets,
-                states=torch.empty((0, n_sites), dtype=torch.int64, device=device),
-                values=torch.empty(0, dtype=torch.float64, device=device),
-            )
+        return _spin_rows(x, diagonal, counts, alpha_only, beta_only)
 
-        # Build swapped configurations: for each row i, each pair (p with x[i,p]==1, q with x[i,q]==2)
-        pair_mask = alpha_only[:, :, None] & beta_only[:, None, :]  # [B, L, L]
-        row_idx, p_idx, q_idx = pair_mask.nonzero(as_tuple=True)
-        out_states = x[row_idx].clone()
-        edge_ids = torch.arange(len(row_idx), device=device)
-        out_states[edge_ids, p_idx] = 2
-        out_states[edge_ids, q_idx] = 1
-        values = torch.ones(len(row_idx), dtype=torch.float64, device=device)
-        return Connections(diagonal=diagonal, row_offsets=offsets, states=out_states, values=values)
+
+class SpinCorrelationOperator:
+    """S_A dot S_B for two disjoint groups of spatial orbital indices."""
+
+    hermitian = True
+    dtype = torch.float64
+
+    def __init__(self, space, left, right):
+        from operator import index
+
+        self.space = space
+        if space.fermion_layout[0] != 2:
+            raise ValueError("spin correlations require a spatial-orbital SZ space")
+        self.left, self.right = tuple(map(index, left)), tuple(map(index, right))
+        ids = self.left + self.right
+        if (
+            not self.left
+            or not self.right
+            or len(ids) != len(set(ids))
+            or min(ids) < 0
+            or max(ids) >= len(space.dims)
+        ):
+            raise ValueError("expected disjoint nonempty orbital groups in range")
+
+    def connections(self, x, *, execution="auto"):
+        x = self.space.check(x, execution=execution)
+        spin = (x & 1) - (x >> 1)
+        diagonal = 0.25 * spin[:, self.left].sum(1).double() * spin[:, self.right].sum(1)
+        groups = x.new_zeros(x.shape[1])
+        groups[list(self.left)] = 1
+        groups[list(self.right)] = 2
+        cross = groups[:, None] + groups[None, :] == 3
+        return _spin_rows(x, diagonal, None, x == 1, x == 2, cross)
+
+
+def _spin_rows(x, diagonal, counts, alpha_only, beta_only, cross=None):
+    b, n_sites = x.shape
+    device = x.device
+    weight = 1.0 if cross is None else 0.5
+    if cross is not None:
+        pair_mask = alpha_only[:, :, None] & beta_only[:, None, :]
+        pair_mask &= cross
+        counts = pair_mask.sum((1, 2))
+    offsets = torch.zeros(b + 1, dtype=torch.int64, device=device)
+    if b > 0:
+        offsets[1:] = counts.cumsum(0)
+    total_edges = int(offsets[-1].item())
+    if total_edges == 0:
+        return Connections(
+            diagonal=diagonal,
+            row_offsets=offsets,
+            states=torch.empty((0, n_sites), dtype=torch.int64, device=device),
+            values=torch.empty(0, dtype=torch.float64, device=device),
+        )
+
+    if cross is None:
+        pair_mask = alpha_only[:, :, None] & beta_only[:, None, :]
+    row_idx, p_idx, q_idx = pair_mask.nonzero(as_tuple=True)
+    out_states = x[row_idx].clone()
+    edge_ids = torch.arange(len(row_idx), device=device)
+    out_states[edge_ids, p_idx] = 2
+    out_states[edge_ids, q_idx] = 1
+    values = torch.full((len(row_idx),), weight, dtype=torch.float64, device=device)
+    return Connections(diagonal=diagonal, row_offsets=offsets, states=out_states, values=values)
 
 
 class OneBodyOperator:

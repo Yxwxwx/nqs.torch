@@ -41,3 +41,9 @@ torchrun --standalone --nproc-per-node=4 \
 ```
 
 每个 rank 仅持有本地行分片（`result.basis_slice`）的矩阵与 Krylov 向量，矩阵–向量乘时跨卡收集当前向量块，内积与残差做全局归约（传 `--device cpu` 可在 Gloo 后端上做本地多进程正确性对拍）。
+
+## 有限支持集上的物理量
+
+`nqs_torch.estimator.ConfigurationDistribution(space, x, psi)` 归一化无重复组态上的完整振幅向量。未列组态视作零振幅。`ipr` 为 Born 概率平方和，`entropy` 为香农熵。`occupations()` 返回自旋轨道平均占据，`renyi2(sites)` 在给定占据基的张量分解下计算二阶 Rényi 熵，使用自然对数并检查稠密矩阵内存预算。分布式数据须先汇总。不能把无权链样本直接当作振幅。
+
+`SpinCorrelationOperator(space, left, right)` 提供两个不相交空间轨道组间自旋内积的精确 bra 行。总自旋平方使用 `SpinSquaredOperator(space)`。
