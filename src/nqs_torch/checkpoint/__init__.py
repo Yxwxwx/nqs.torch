@@ -76,6 +76,11 @@ def _identity(vmc, fingerprint):
         "optimizer": name(optimizer),
         "state": name(vmc.state),
     }
+    sampler = getattr(vmc.state, "sampler", None)
+    if hasattr(sampler, "checkpoint_metadata"):
+        identity["sampler_metadata"] = dict(
+            type=name(sampler), config=sampler.checkpoint_metadata()
+        )
     if hasattr(optimizer, "checkpoint_metadata"):
         metadata = optimizer.checkpoint_metadata()
         if metadata:

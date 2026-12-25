@@ -19,7 +19,13 @@ from nqs_torch.hamiltonian import Connections
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.local_energy import _api
 from nqs_torch.models import NNBF
-from nqs_torch.sampler import ExactSampler, MetropolisSampler, SampleBatch, SamplerState
+from nqs_torch.sampler import (
+    ExactSampler,
+    MetropolisSampler,
+    ParallelTempering,
+    SampleBatch,
+    SamplerState,
+)
 from nqs_torch.sampler.rules import (
     CompositeRule,
     ConstrainedRule,
@@ -470,7 +476,8 @@ def test_uniform_excitation_counts_every_small_sz_and_sgf_move_once(monkeypatch)
         torch.testing.assert_close(observed, expected.long())
 
 
-def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
+@pytest.mark.parametrize("tempered", [False, True])
+def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path, tempered):
     H = single_site(torch.tensor([[0, -1.0], [-1.0, 0.3]], dtype=torch.float64))
 
     class Model(nn.Module):
@@ -483,7 +490,8 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
 
     def make():
         model = Model()
-        sampler = MetropolisSampler(H.space, rule=LocalRule(), n_chains=17, n_discard=3)
+        factory = partial(ParallelTempering, betas=(1, 0.5, 0)) if tempered else MetropolisSampler
+        sampler = factory(H.space, rule=LocalRule(), n_chains=17, n_discard=3)
         state = MCState(model, sampler, n_samples=73, seed=207)
         return VMC(
             H,
@@ -505,7 +513,7 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path):
         configs = saved["ranks/0/chains/configurations"]
         assert isinstance(theta, h5py.Dataset) and isinstance(configs, h5py.Dataset)
         assert theta.dtype.name == "float64"
-        assert configs.shape == (17, 1)
+        assert configs.shape == (51 if tempered else 17, 1)
     rng = torch.get_rng_state()
     expected = vmc.step()
     resumed = make()
@@ -716,3 +724,38 @@ def test_reference_proposal_has_exact_single_excitation_support():
             assert actual.fingerprint() == expected.fingerprint()
             with pytest.raises(MemoryError, match="rows"):
                 IndependentRule.from_reference(space, ref, model, max_rows=0)
+
+
+@pytest.mark.distributed
+def test_parallel_tempering_marginals(distributed_device):
+    space = Space([[Q(), Q()]])
+    rng = torch.Generator(device=distributed_device).manual_seed(578)
+    sampler = ParallelTempering(
+        space, betas=(1, 0.5, 0), rule=LocalRule(), n_chains=2048, n_discard=16
+    )
+
+    def model(x):
+        b = x[:, 0].double()
+        return torch.complex(b * log(3), b)
+
+    samples, state = sampler.sample(model, n_samples=32768, generator=rng)
+    torch.testing.assert_close(samples.log_psi, model(samples.configurations), atol=0, rtol=0)
+    assert samples.configurations.double().mean().item() == pytest.approx(0.9, abs=0.015)
+    torch.testing.assert_close(
+        state.configurations.view(3, -1).double().mean(1),
+        torch.tensor([0.9, 0.75, 0.5], device=distributed_device, dtype=torch.float64),
+        atol=0.04,
+        rtol=0,
+    )
+    assert state.attempts == 3 * 32768
+
+    def nodal(x):
+        return torch.where(x[:, 0] == 0, 0.0, -torch.inf).double()
+
+    initial = sampler.initial_state([0], device=distributed_device)
+    samples, state = sampler.sample(nodal, n_samples=4097, generator=rng, state=initial)
+    assert not samples.configurations.any()
+    assert state.configurations.view(3, -1)[-1].any()
+    for betas in ((1,), (0, 1), (1, 0.5, 0.5), (1, -1)):
+        with pytest.raises(ValueError, match="betas"):
+            ParallelTempering(space, betas=betas)

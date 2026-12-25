@@ -238,7 +238,7 @@ class MetropolisSampler:
             raise ValueError("complex proposal phases require complex log amplitudes for all rows")
         return candidate, new_logs.to(logs.dtype), legal, correction
 
-    def _trial(self, model, x, logs, generator, rule=None, evaluate=None):
+    def _trial(self, model, x, logs, generator, rule=None, evaluate=None, *, power=None):
         """Evaluate the log Hastings ratio, with zero weight for forbidden trials."""
         candidate, new_logs, legal, correction = self._proposal(
             model, x, logs, generator, rule, evaluate
@@ -246,7 +246,13 @@ class MetropolisSampler:
         valid = _valid_log(new_logs)
         invalid = (~valid).any()
         nonzero = valid & (new_logs.real != -torch.inf)
-        log_alpha = self.sampling_power * (new_logs.real - logs.real)
+        delta = new_logs.real - logs.real
+        if power is None:
+            log_alpha = self.sampling_power * delta
+        else:
+            # A zero-temperature-exponent replica has uniform support, including nodes.
+            nonzero |= valid & (power == 0)
+            log_alpha = torch.where(power == 0, 0.0, power * delta)
         if correction is not None:
             correction_valid = torch.isfinite(correction) | (correction == -torch.inf)
             invalid |= (~correction_valid & legal).any()
@@ -433,3 +439,104 @@ class MetropolisSampler:
 def _valid_log(logs):
     valid = torch.isfinite(logs.real) | (logs.real == -torch.inf)
     return valid & torch.isfinite(logs.imag) if logs.is_complex() else valid
+
+
+class ParallelTempering(MetropolisSampler):
+    """Exchange neighboring inverse temperatures, retaining only beta=1.
+
+    Each rank stores every replica in beta-major order. Acceptance counts
+    measure local proposals across all replicas, excluding exchanges.
+    """
+
+    def __init__(self, space, *, betas, **kwargs):
+        super().__init__(space, **kwargs)
+        self.betas = tuple(map(float, betas))
+        if (
+            len(self.betas) < 2
+            or self.betas[0] != 1
+            or not all(a > b >= 0 for a, b in zip(self.betas, self.betas[1:], strict=False))
+        ):
+            raise ValueError("betas must decrease strictly from 1 to a nonnegative value")
+
+    @property
+    def sampling_key(self):
+        return (*super().sampling_key, self.betas)
+
+    def checkpoint_metadata(self):
+        return dict(
+            betas=self.betas,
+            chains=self.n_chains,
+            power=self.sampling_power,
+            sweep_size=self.sweep_size,
+            discard=self.n_discard,
+            refresh=self.n_rethermalize,
+        )
+
+    def storage_rows(self, draws):
+        return super().storage_rows(draws) + 3 * self.n_chains * len(self.betas)
+
+    def initial_state(self, configurations, *, device):
+        base = super().initial_state(configurations, device=device)
+        return SamplerState(base.configurations.repeat(len(self.betas), 1))
+
+    def _draw(self, model, n_samples, generator, state):
+        if not n_samples:
+            return super()._draw(model, n_samples, generator, state)
+        n = self.n_chains
+        r = len(self.betas)
+        if state is None:
+            x, logs = self._initial(model, generator)
+            x, logs = x.repeat(r, 1), logs.repeat(r)
+            sweep = 0
+        else:
+            x = self.space.check(state.configurations)
+            if len(x) != n * r or x.device != torch.empty(0, device=generator.device).device:
+                raise ValueError("persistent replicas do not match sampler and generator")
+            logs = wavefunction_values(model, x)
+            sweep = state.sweeps
+        beta = torch.tensor(self.betas, device=x.device, dtype=torch.float64)
+        power = self.sampling_power * beta.repeat_interleave(n)
+        steps = -(-n_samples // n)
+        discard = self.n_discard if not sweep else self.n_rethermalize
+        count = x.new_zeros(())
+        invalid = ~_valid_log(logs).all()
+        rows, values = [], []
+        for t in range(steps + discard):
+            for rule in _sweep_rules(self.rule, self.sweep_size):
+                y, new, ratio, allowed, bad = self._trial(
+                    model, x, logs, generator, rule, power=power
+                )
+                invalid |= bad
+                accept = allowed & (
+                    torch.rand(
+                        r * n, device=x.device, dtype=torch.float64, generator=generator
+                    ).log()
+                    < ratio
+                )
+                if t >= discard:
+                    count += accept.sum()
+                x = torch.where(accept[:, None], y, x)
+                logs = torch.where(accept, new, logs)
+            start = (sweep + t) % 2 if r > 2 else 0
+            a = slice(start, r - 1, 2)
+            b = slice(start + 1, r, 2)
+            z = logs.view(r, n)
+            states = x.view(r, n, -1)
+            ratio = self.sampling_power * (beta[a] - beta[b])[:, None] * (z[b].real - z[a].real)
+            swap = (
+                torch.rand(
+                    ratio.shape, device=x.device, dtype=torch.float64, generator=generator
+                ).log()
+                < ratio
+            )
+            for v, m in ((states, swap[..., None]), (z, swap)):
+                v[a], v[b] = torch.where(m, v[b], v[a]), torch.where(m, v[a], v[b])
+            if t >= discard:
+                rows.append(x[:n].clone())
+                values.append(logs[:n].clone())
+                invalid |= (logs[:n].real == -torch.inf).any()
+        if invalid:
+            raise NumericalValueError("invalid tempered proposal or retained wavefunction node")
+        before = sweep + discard
+        result = SamplerState(x, before + steps, int(count), steps * n * r * self.sweep_size)
+        return torch.cat(rows)[:n_samples], torch.cat(values)[:n_samples], invalid, before, result

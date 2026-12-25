@@ -80,3 +80,7 @@ print(evaluation.sampling_statistics(occupation))
 ## GPU fast paths and incremental proposal hooks
 
 On eligible NVIDIA batches, `UniformExcitationRule` locates occupied and virtual orbitals via a Triton prefix scan over PyTorch random draws, active bond hops fuse edge selection and reverse-degree counting in Triton, and supported `(model, rule, device)` combinations replay Metropolis sweeps as CUDA Graphs (inspect `sampler.graph_report()`). Models or [external `nqs_torch.wavefunction` adapters](models.md#accelerating-a-custom-ansatz-without-subclassing) can also implement `prepare_metropolis(x)` to evaluate proposed log amplitudes incrementally along a trajectory (for example, large `float64` `Jastrow` batches reuse a triangular coupling matrix across sweeps).
+
+## Single-state parallel tempering
+
+Use `ParallelTempering(space, betas=(1, 0.5, 0), n_chains=64)` from `nqs_torch.sampler` with the same rules and sweep settings as `MetropolisSampler`. Inverse temperatures decrease strictly from one. Proposals keep the Hastings correction unscaled. The zero endpoint admits nodes. Neighbor exchanges alternate after each sweep and only the first replica contributes samples. The state stores all replicas in temperature order. Acceptance counts include all local proposals and exclude swaps. Restoring training requires the same ladder, rule and chain layout.

@@ -3,7 +3,7 @@
 from ._autoregressive import AutoregressiveSampler
 from ._born import born_log_marginal_bound
 from ._exact import ExactSampler
-from ._metropolis import MetropolisSampler, SamplerState
+from ._metropolis import MetropolisSampler, ParallelTempering, SamplerState
 from ._multistate import (
     ExactSum,
     GuidedMixture,
@@ -46,6 +46,7 @@ __all__ = [
     "MetropolisHamiltonian",
     "MetropolisSampler",
     "NESMetropolis",
+    "ParallelTempering",
     "SampleBatch",
     "Sampler",
     "SamplerState",
