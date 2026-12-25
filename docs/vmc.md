@@ -110,3 +110,9 @@ See [Training logs and restart](logging.md) for `vmc.run(..., log=..., log_every
 ---
 
 Related: [SA-NNBF VMC](../examples/spin_adapted_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets](memory.md) · [Wavefunction compute precision](precision.md) · [TDVP / tVMC](tdvp.md)
+
+### Selected determinants and CI supervision
+
+Use `state = FullSumState(space, model, configurations=rows, max_row_entries=bound)` for a finite determinant list. Replicate the same ordered, distinct rows on every rank. The bound covers **all** off-diagonal entries per bra before restriction. The row provider must honor it during generation. The state recomputes amplitudes, gathers the ket coefficients and drops edges outside the list. Energies and variances refer to the projected operator. Omit both arguments to enumerate the entire sector.
+
+For a CI vector in the same order, `loss, grads = state.infidelity_and_grad(coefficients)` minimizes one minus normalized squared overlap, including phase and movable nodes. Supply gradients in trainable parameter order to a PyTorch optimizer. Use a fresh full-sector or sampled state for subsequent unrestricted VMC. Include the ordered support in the checkpoint fingerprint.

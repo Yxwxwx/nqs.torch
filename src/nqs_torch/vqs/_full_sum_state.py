@@ -8,7 +8,7 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import check_wavefunction_values, model_device, wavefunction_logs
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
@@ -16,7 +16,7 @@ from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
 from nqs_torch.hamiltonian._sector_rows import SectorRows
-from nqs_torch.hilbert._configuration import bounded_dimension
+from nqs_torch.hilbert._configuration import bounded_dimension, lookup_packed, pack_ids
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import prepare_log_adjoint
 
@@ -38,7 +38,12 @@ class FullSumEvaluation:
 
 
 class FullSumState:
-    """Evaluate the exact Rayleigh quotient using bounded, independent matrix rows."""
+    """Evaluate a bounded Rayleigh quotient using independent matrix rows.
+
+    Optional distinct configurations in caller order define a projected
+    Hamiltonian on that support. Supply a bound on the original off-diagonal
+    entries per row. Each rank provides the same support and owns a slice.
+    """
 
     def __init__(
         self,
@@ -47,6 +52,8 @@ class FullSumState:
         *,
         chunk_size=None,
         max_states=100_000,
+        configurations=None,
+        max_row_entries=None,
         memory_budget_bytes=1 << 30,
         execution="auto",
         parallel=SampleParallel(),
@@ -62,12 +69,49 @@ class FullSumState:
         if self.chunk_size < 1:
             raise ValueError("chunk_size must be positive")
         self._state_bytes = 8 * len(space.dims) + 128
-        self._dimension = bounded_dimension(
-            space,
-            max_states=max_states,
-            memory_budget_bytes=memory_budget_bytes,
-            bytes_per_state=self._state_bytes,
-        )
+        self._selected = None
+        if configurations is None:
+            if max_row_entries is not None:
+                raise ValueError("max_row_entries requires selected configurations")
+            self._dimension = bounded_dimension(
+                space,
+                max_states=max_states,
+                memory_budget_bytes=memory_budget_bytes,
+                bytes_per_state=self._state_bytes,
+            )
+            self._row_bound = self._dimension
+        else:
+            if max_row_entries is None or index(max_row_entries) < 1:
+                raise ValueError("supply max_row_entries bounding each unprojected row")
+            self._row_bound = index(max_row_entries)
+            self._dimension = len(configurations)
+            if not self._dimension:
+                raise ValueError("selected configurations cannot be empty")
+            # Include retained rows, key table, permutation and sorting scratch.
+            self._state_bytes += 32 * len(space.dims) + 96
+            if (
+                self._dimension > index(max_states)
+                or self._dimension * self._state_bytes > self.memory_budget_bytes
+            ):
+                raise MemoryError("selected configurations exceed the enumeration budget")
+            device = model_device(model)
+            with coordination_scope(parallel, device):
+                rows = before_collective(
+                    space.check, torch.as_tensor(configurations, device=device)
+                ).clone()
+            if parallel.group is not None:
+                counts = parallel.row_counts(len(rows), device)
+                if min(counts) != max(counts):
+                    raise ValueError("selected configurations differ across ranks")
+                maximum = parallel.max_(rows.clone())
+                if parallel.max_((rows != maximum).any().int()):
+                    raise ValueError("selected configurations differ across ranks")
+            self._bits = max(1, (max(space.dims) - 1).bit_length())
+            keys = pack_ids(rows, self._bits)
+            if len(torch.unique(keys, dim=0)) != len(keys):
+                raise ValueError("selected configurations must be distinct")
+            order = keys[:, 0].argsort()
+            self._selected = (rows, keys[order], order)
         self._offset, self._count = parallel.partition(self._dimension)
         q, r = divmod(self._dimension, parallel.size)
         self._counts = tuple(q + (i < r) for i in range(parallel.size))
@@ -87,7 +131,7 @@ class FullSumState:
 
     @torch.no_grad()
     def sample(self):
-        """Recompute the local lexicographic slice with a common Born weight scale."""
+        """Recompute the local enumeration slice with a common Born weight scale."""
         samples = self._samples()[0]
         return SampleBatch(
             samples.configurations.clone(),
@@ -96,6 +140,11 @@ class FullSumState:
         )
 
     def _configurations(self, device):
+        if self._selected is not None:
+            rows, _, _ = self._selected
+            if rows.device != device:
+                raise ValueError("rebuild the selected support after moving the model")
+            return rows.narrow(0, self._offset, self._count).clone()
         cached = self._cached_configs
         if cached is not None and cached[0] == device:
             return cached[1]
@@ -254,7 +303,9 @@ class FullSumState:
 
     def _row_workspace(self):
         # A bra has at most one coalesced coefficient per ket in the sector.
-        per_row = self._dimension * (8 * len(self.space.dims) + 72)
+        per_row = self._row_bound * (8 * len(self.space.dims) + 72)
+        if self._selected is not None:
+            per_row += self._row_bound * (24 * len(self.space.dims) + 64)
         budget = self._available() - self._csr_bytes
         if budget < per_row:
             self._csr = None
@@ -274,7 +325,8 @@ class FullSumState:
         ):
             raise ValueError("operator and variational space differ")
         if (
-            self.execution != "auto"
+            self._selected is not None
+            or self.execution != "auto"
             or not _uses_compiled_rows(H)
             or (device.type != "cpu" and not use_nvidia_csr(device, self.execution))
         ):
@@ -327,13 +379,23 @@ class FullSumState:
                 rows.diagonal.to(dtype) * amplitude[self._offset + start : self._offset + stop]
             )
             if rows.values.numel():
-                indices = self.space.index.rank(rows.states)
+                if self._selected is None:
+                    indices = self.space.index.rank(rows.states)
+                else:
+                    if rows.row_offsets.diff().max() > self._row_bound:
+                        raise MemoryError("operator exceeded max_row_entries")
+                    _, keys, order = self._selected
+                    indices = lookup_packed(pack_ids(rows.states, self._bits), keys)
                 bra = torch.repeat_interleave(
                     torch.arange(len(batch), device=batch.device),
                     rows.row_offsets.diff(),
                     output_size=rows.values.numel(),
                 )
-                diagonal.index_add_(0, bra, rows.values * amplitude[indices])
+                values = rows.values
+                if self._selected is not None:
+                    keep = indices >= 0
+                    bra, values, indices = bra[keep], values[keep], order[indices[keep]]
+                diagonal.index_add_(0, bra, values * amplitude[indices])
             result[start:stop] = diagonal
             start = stop
         return result
@@ -348,7 +410,11 @@ class FullSumState:
 
     def _rayleigh(self, H, samples, amplitude, scale):
         across = self.parallel.gather_vector(amplitude, self._counts)
-        applied = self._apply(H, samples.configurations, across)
+        if self._selected is None:
+            applied = self._apply(H, samples.configurations, across)
+        else:
+            with coordination_scope(self.parallel, across.device):
+                applied = before_collective(self._apply, H, samples.configurations, across)
         norm = amplitude.abs().square().sum()
         numerator = torch.vdot(amplitude.to(applied.dtype), applied)
         total_norm, total_energy = self.parallel.sum_(torch.stack((norm, numerator)))
@@ -447,6 +513,40 @@ class FullSumState:
             return joint
         samples, amplitude, scale, applied, norm, energy, has_node = self._evaluate(H)
         force = 2 * (applied - energy.real * amplitude) / norm
+        return energy, self._pullback(samples, amplitude, scale, has_node, force)
+
+    def infidelity_and_grad(self, target):
+        """Return one minus squared normalized CI overlap and its real-parameter gradient.
+
+        Supply one finite, nonzero vector in global enumeration order on every rank.
+        The training loss is invariant to a global complex phase.
+        """
+        with torch.no_grad():
+            samples, amplitude, scale, has_node = self._samples()
+            target = torch.as_tensor(target, dtype=torch.complex128, device=amplitude.device)
+            invalid = target.shape != (self._dimension,)
+            if self.parallel.max_(target.real.new_tensor(int(invalid))):
+                raise ValueError("expected a CI coefficient per configuration")
+            if self.parallel.group is not None:
+                parts = torch.view_as_real(target.resolve_conj())
+                largest = self.parallel.max_(parts.contiguous().clone())
+                if self.parallel.max_((parts != largest).any().int()):
+                    raise ValueError("CI coefficients differ across ranks")
+            peak = target.abs().max()
+            if not torch.isfinite(peak) or not peak:
+                raise ValueError("CI coefficients must be finite and nonzero in norm")
+            ref = target.narrow(0, self._offset, self._count) / peak
+            cross = torch.vdot(ref, amplitude.to(ref.dtype))
+            stats = self.parallel.sum_(
+                torch.stack((cross, ref.abs().square().sum(), amplitude.abs().square().sum()))
+            )
+            overlap = stats[0]
+            ref_norm, norm = stats[1:].real
+            fidelity = overlap.abs().square() / ref_norm / norm
+            force = (2 / norm) * (fidelity * amplitude - ref * overlap / ref_norm)
+        return 1 - fidelity, self._pullback(samples, amplitude, scale, has_node, force)
+
+    def _pullback(self, samples, amplitude, scale, has_node, force):
         if not has_node:
             call = self.model
             force = force * amplitude.conj()
@@ -459,7 +559,7 @@ class FullSumState:
         gradient = vjp(call, parameters, samples.configurations, force, chunk_size=self.chunk_size)
         if gradient and self.parallel.group is not None:
             gradient = unflatten(self.parallel.sum_(flatten(gradient)), parameters)
-        return energy, gradient
+        return gradient
 
     def reset(self, *, operator=False):
         """Refresh parameter-dependent values per call; optionally drop cached CSR rows."""

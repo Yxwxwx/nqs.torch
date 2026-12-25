@@ -110,3 +110,9 @@ python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk 
 ---
 
 相关示例与指南：[SA-NNBF 基态](../../examples/spin_adapted_vmc.py) · [自定义 VMC](../../examples/custom_vmc.py) · [Autoregressive VMC](../../examples/autoregressive_vmc.py) · [显存预算](memory.md) · [波函数计算精度](precision.md) · [含时变分原理（TDVP / tVMC）](tdvp.md)
+
+### 选定行列式与 CI 监督
+
+有限行列式列表可用 `state = FullSumState(space, model, configurations=rows, max_row_entries=bound)`。每个进程提供相同顺序的无重复行。上限覆盖投影前每个 bra 的全部非对角项，行生成器须在生成时遵守上限。每次重新计算振幅，汇集 ket 系数并丢弃列表外的边。能量与方差均对应投影后的算符。省略两个参数可枚举整个扇区。
+
+给定同顺序的 CI 向量，调用 `loss, grads = state.infidelity_and_grad(coefficients)` 最小化一减归一化重叠模方，保留相位和可移动节点贡献。将梯度按可训练参数顺序传给 PyTorch 优化器。后续无限制 VMC 应另建全扇区或采样状态。检查点指纹应包含带顺序的支持集。
