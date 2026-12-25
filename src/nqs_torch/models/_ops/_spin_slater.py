@@ -212,14 +212,22 @@ def spin_slater(
         and nvidia_arch(spatial.device) == (7, 0)
     ):
         execution = "torch"
+    complex_group = (
+        dtype == torch.complex128
+        and not single
+        and 8 <= spatial.shape[-1] <= 16
+        and nvidia_arch(spatial.device) == (7, 0)
+        and torch.autograd.forward_ad._current_level < 0
+    )
     eligible = (
         matrices_per_set > 0
         and group_sets >= (1 if single else 2)
-        and spatial.dtype == factors.dtype
+        and (spatial.dtype == factors.dtype or complex_group)
         and grouped_spin_inference(spatial.device, spatial.dtype, execution)
     )
     reuse_lu = (
         eligible
+        and not complex_group
         and 8 <= spatial.shape[-1] <= 16
         and nvidia_arch(spatial.device) == ((7, 0) if single else (8, 9))
         and torch.autograd.forward_ad._current_level < 0
@@ -229,7 +237,7 @@ def spin_slater(
         if single:
             spatial = spatial[:, None]
         peak = spatial.new_full((len(spatial), 1), -torch.inf)
-        total = spatial.new_zeros(len(spatial))
+        total = spatial.new_zeros(len(spatial), dtype=dtype)
         fuse_spin = reuse_lu and use_nvidia_triton(spatial.device, execution)
         for orbitals in spatial.split(group_sets, dim=1):
             sets = orbitals.shape[1]
@@ -253,7 +261,7 @@ def spin_slater(
                     overwrite=reuse_lu and large and matrices.is_contiguous(),
                 )
                 del matrices
-        value, peak = finish_sum(total, peak, scale)
+        value, peak = finish_sum(total.real if real_projection else total, peak, scale)
     else:
         value, peak = _SpinSum.apply(
             spatial, spins, factors, weights, scale, chunk, execution, real_projection, accelerator

@@ -800,3 +800,31 @@ def test_complex_spin_cofactors_and_nodal_derivatives(distributed_device, order)
         return gradient, jac
 
     torch.testing.assert_close(derivatives("auto"), derivatives("torch"), atol=1e-7, rtol=1e-9)
+
+
+@pytest.mark.distributed
+def test_grouped_complex_inference(distributed_device):
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    gen = torch.Generator(device=distributed_device).manual_seed(926)
+
+    def random(*shape, dtype=torch.float64):
+        return torch.randn(*shape, device=distributed_device, dtype=dtype, generator=gen)
+
+    spatial = random(57, 5, 10, 10)
+    spins = (random(57, 10) > 0).long()
+    factors = random(5, 2, 10, dtype=torch.complex128)
+    weights = random(5, dtype=torch.complex128)
+    with torch.no_grad():
+        for real in (True, False):
+
+            def value(mode, budget):
+                return spin_slater(
+                    spatial, spins, factors, weights, 0.0, 3, mode, real, None, budget
+                )
+
+            expected = value("torch", 0)
+            for sets in (1, 2, 5):
+                torch.testing.assert_close(
+                    value("auto", 57 * 3 * sets), expected, atol=1e-8, rtol=1e-10
+                )
