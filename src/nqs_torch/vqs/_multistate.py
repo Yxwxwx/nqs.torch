@@ -364,6 +364,32 @@ class MultiState:
             design_unit_rows = local_rows
             design_cols_per_unit = 1
 
+        if getattr(objective, "physical_columns", False):
+            if isinstance(self.sampling, NESMetropolis):
+                raise TypeError("a physical-column objective cannot use tuple sampling")
+            if not is_exact and objective.sampling == "independent":
+                physical_eval_rows_local *= k
+            elif self._fixed_measure_batch is not None:
+                physical_eval_rows_local = len(self._fixed_measure_batch.configurations)
+            design_cols_per_unit = k
+            design_unit_rows = physical_eval_rows_local
+            spin_dtype = getattr(getattr(objective, "spin_operator", None), "dtype", torch.float64)
+            is_complex_design = (
+                is_complex_design
+                or getattr(spin_dtype, "is_complex", False)
+                or not getattr(self.model, "real_amplitudes", False)
+            )
+            ri_factor = 2 if is_complex_design else 1
+            design_rows_local = ri_factor * design_unit_rows * k
+            sample_bytes = design_unit_rows * (8 * n_sites + 256 * k + 96) + 256 * k * k
+            if not is_exact:
+                chains = getattr(self.sampling, "n_chains", 0)
+                sample_bytes += (
+                    (1 + (k if objective.sampling == "independent" else 0))
+                    * chains
+                    * (16 * n_sites + 64)
+                )
+
         # Hamiltonian connection buffers & neighbor amplitudes per chunk row
         raw_cap = _row_capacity(H)
         try:
@@ -456,7 +482,26 @@ class MultiState:
         global_design_rows = design_rows_local * max(1, self.parallel.size)
         solver_extra_bytes = 0
         if prec_name == "SR":
-            solver_extra_bytes = 24 * n_params_scalar * n_params_scalar
+            groups = getattr(preconditioner, "layer_groups", None)
+            width = n_params_scalar
+            if groups is not None:
+                if sum(map(len, groups)) != len(params):
+                    raise ValueError("layer_groups must cover every trainable tensor")
+                width = max(sum(params[i].numel() for i in group) for group in groups)
+                solver_extra_bytes = (
+                    64 * (design_rows_local + n_params_scalar) + 8 * design_rows_local * width
+                )
+            if getattr(preconditioner, "solver", None) == "lsmr":
+                solver_extra_bytes += 8 * (18 * width + 6 * design_rows_local)
+            elif groups is not None and width > design_unit_rows * self.parallel.size:
+                # A dual block retains its design, row exchange and a replicated Gram.
+                shard = (width + self.parallel.size - 1) // self.parallel.size
+                solver_extra_bytes += (
+                    8 * (design_rows_local * width + global_design_rows * shard)
+                    + 24 * global_design_rows**2
+                )
+            else:
+                solver_extra_bytes += 24 * width**2
         elif prec_name == "MinSR":
             gram_storage = getattr(preconditioner, "gram_storage", "auto")
             solver_kind = getattr(preconditioner, "solver", "cholesky")

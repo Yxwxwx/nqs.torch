@@ -2,10 +2,11 @@
 
 [English](../excited_states.md) · [技术文档](README.md) · [示例脚本](../../examples/nes_sa_nnbf.py)
 
-`nqs.torch` 提供与具体 ansatz 解耦的激发态与多态 VMC 求解层，面向格点多体与分子电子结构 Hamiltonian，在同一基础设施上支持两条互补变分路线：
+`nqs.torch` 提供与具体 ansatz 解耦的激发态与多态 VMC 求解层，面向格点多体与分子电子结构 Hamiltonian，在同一基础设施上支持三条变分路线。
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）** — 针对不可变、存储隔离的冻结低态（`FrozenState`）逐态顺序正交惩罚（deflation）。
 - **路线 B（`NES`）** — Natural Excited States 联合子空间优化，最小化迹目标 $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$（或按态平均 $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$，同步缩放梯度力与度量）。
+- **路线 C（`JointPenalty`）** 利用归一化重叠惩罚和可选的自旋项联合训练所有输出态。
 
 ## 快速上手
 
@@ -77,6 +78,10 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 ### 路线 B：联合子空间优化（`NES`）
 
+三个根可用 `NES(root_weights=(1.5, 0.75, 0.75))`，权重按物理能量升序指定，必须有限且严格为正。递增权重没有有序变分保证。省略或全 1 时沿用原迹算法。全求和、Born 与 guided 均保留原采样测度和度量。存在可移动行列式节点时请使用 guided。
+
+非单位权重下，`objective_value` 为归约后的加权目标，`raw_trace` 为未归约的无权总和，`root_energies` 为各物理根能量。原字段 `physical_energy` 保留归约后的无权总和。`energy_reduction="mean"` 将目标和 `physical_energy` 都除以 K。如需按总权重归一，请先归一化权重并使用 `"sum"`。恢复断点时权重须匹配。谱虚部超出数值容差、基病态或异权根间隙无法分辨时停止更新。统计分辨率仍需独立检验。
+
 - **全求和（`ExactSum`）。** 仅在物理基 $\mathcal{D}$ 上求值 $\mathcal{D}\times K$ 幅值矩阵（绝不枚举 $\mathcal{D}^K$ 元组），计算 $S = \Psi^\dagger\Psi$ 与 $H_{\mathrm{sub}} = \Psi^\dagger(H\Psi)$，并通过 $P_{\mathrm{sub}}v = \Psi\,\mathrm{solve}(S, \Psi^\dagger v)$ 隐式施加正交补投影 $T_\mu = (I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$（不构造 $\mathcal{D}\times\mathcal{D}$ 矩阵）。
 - **蒙特卡洛（`NESMetropolis`）。** 在显式 `[B, K, L]` `TupleBatch` 上采样（全局样本数 $N$ 计 **tuple 个数**，去重前对应 $NK$ 个物理组态）。启用 `NES(coalesce_tuples=True)` 可按整数重数仅对唯一无权 Born tuple 求值一次，同时保留原始链时序。
 - **`energy_reduction="sum"` 与 `"mean"`。** `"mean"` 将损失、梯度力 $g$ 与联合度量 $G$ 同步乘以 $1/K$；在绝对对角正则 $\lambda I$ 下，保持严格相同的更新方向 $(G + \lambda I)^{-1}g$ 须同步取 $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$。
@@ -119,3 +124,43 @@ python tools/nes_sa_nnbf.py --config run.json --output results --device cuda
 ```
 
 当前激发态求解层已在本地 CPU 与 1–2× NVIDIA RTX 4090 D（`float64` / `complex128`，CUDA 12.6）上完成数值与多卡验证，同时保留 Volta（SM70）可移植代码路径。
+
+## 用 JointPenalty 联合训练所有输出态
+
+[三格点 Hubbard 示例](../../examples/joint_penalty.py) 联合训练两个单重态，每步更新前打印各头能量与归一化重叠模方，最后独立全求和并对角化得到物理根。
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/joint_penalty.py --sampling common --sides one
+```
+
+下面给出双头 `ExcitedVMC` 的目标配置。每个正能量权重固定跟随对应输出头，能量交叉时也不交换。空间轨道扇区的 $S^2$ 算符已经包含固定磁量子数的贡献。
+
+```python
+from nqs_torch.estimator import SpinSquaredOperator
+from nqs_torch.objective import AdaptiveAlpha, JointPenalty
+
+objective = JointPenalty(
+    energy_weights=(1.0, 0.5),
+    alpha=AdaptiveAlpha(),
+    beta=0.1,
+    spin_operator=SpinSquaredOperator(H.space),
+    sampling="common",
+    sides="one",
+)
+```
+
+每对态的归一化重叠模方只计一次。`sides="both"` 对两端求导。`sides="one"` 只在当前配对项中冻结低编号端，低编号态仍按自身能量、自旋和更低编号态的约束更新。共享参数可以改变所有输出。用 `diagnostics["energy_order"]` 查看各头的测量能量排序，用 `estimate_subspace` 辨识物理根。
+
+| 采样策略 | `n_samples` 的含义及支撑 |
+| --- | --- |
+| `ExactSum()` | 枚举全部物理组态，每行一次。两种采样设置共用全求和表达式。 |
+| `GuidedMixture(mode="metropolis", guide_strength=0)` 与 `sampling="common"` | 原始振幅模方之和对应一份全局样本预算。参数更新后刷新密度。正引导强度提供全支撑并校正测度。 |
+| 同一策略与 `sampling="independent"` | 每头按各自 Born 密度采一份全局样本。有限样本下双向重叠比值的乘积可能为负，按原值报告。 |
+
+独立链可能遗漏可移动节点处的导数。探测到节点时，各 rank 同步告警并改用引导强度为 0.001 的共同测度重新采样该步，详见 `diagnostics["node_fallback"]`。有限探测不能证明全支撑。已知有节点时建议使用正引导共同测度并实现可微的 `amplitude`。
+
+标量 `alpha` 作用于全部配对，矩阵须为实对称、非负、对角零。`AdaptiveAlpha()` 以 0.05 的更新率平滑能量和局域能标准差。每对系数取平滑后能量差的绝对值、低编号端平滑后的标准差、哈密顿量单位下的 0.001 三者最大值的四倍。指定 `alpha_init` 后再对系数做一层平滑。固定双侧目标可用 `wheeler_lambda_c(energies, weights)` 求临界统一惩罚系数，用 `wheeler_weights_from_lambda_c(energies, lambda_c)` 反求归一化权重。
+
+全 1 权重时，`energy_mode="subspace"` 将能量和替换为子空间迹。可独立设置 `mixing="ritz"`，在求导后、优化器更新前累积基变换。两项均需共同测度，Ritz 混合仅支持一阶优化器。原始振幅矩阵右乘 `objective.mixing_matrix` 得到混合后的输出。
+
+驱动器一起提交步号、滑动统计和混合矩阵，断点保存这些状态。保留 `atomic_step=True` 可在失败后回滚。自定义 `alpha`、`beta` 调度应为已提交步号的纯函数。保存断点前需实现 `checkpoint_config()` 返回兼容 JSON 的调度配置，并将自旋算符及其他训练输入纳入断点指纹。

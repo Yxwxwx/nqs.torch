@@ -159,6 +159,8 @@ class ExcitedVMC:
         sched = getattr(self.objective, "beta_schedule", None)
         if sched is not None:
             snap["beta_schedule"] = deepcopy(sched.state_dict())
+        if hasattr(self.objective, "commit"):
+            snap["objective_state"] = deepcopy(self.objective.state_dict())
         return snap
 
     def _restore_transaction(self, snap: dict[str, Any]) -> None:
@@ -189,6 +191,8 @@ class ExcitedVMC:
             sched = getattr(self.objective, "beta_schedule", None)
             if sched is not None and "beta_schedule" in snap:
                 sched.load_state_dict(deepcopy(snap["beta_schedule"]))
+            if "objective_state" in snap:
+                self.objective.load_state_dict(snap["objective_state"])
             self.iteration = int(snap["iteration"])
             self.root_history = deepcopy(snap["root_history"])
             self.state.n_samples = int(snap["n_samples"])
@@ -233,6 +237,8 @@ class ExcitedVMC:
         device = self.state.device
         parallel: SampleParallel = getattr(self.state, "parallel", SampleParallel())
         # A caller may replace the objective between steps.
+        if getattr(self.objective, "mixing", None) is not None and self.preconditioner is not None:
+            raise ValueError("Ritz mixing requires a first-order optimizer")
         evaluate = self.objective.evaluate
         try:
             reports = "diagnostics" in signature(evaluate).parameters
@@ -365,6 +371,8 @@ class ExcitedVMC:
                             if monitor_update
                             else None
                         )
+                        if hasattr(self.objective, "commit"):
+                            self.objective.commit()
                         apply_direction(self.optimizer, parameters, direction_tensors)
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
                         if direction_norm is not None:

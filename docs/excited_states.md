@@ -2,10 +2,11 @@
 
 [简体中文](zh/excited_states.md) · [Documentation](README.md) · [Example](../examples/nes_sa_nnbf.py)
 
-`nqs.torch` provides an ansatz-agnostic excited-state layer for lattice and electronic-structure Hamiltonians, supporting two complementary variational routes on one shared infrastructure:
+`nqs.torch` provides an ansatz-agnostic excited-state layer for lattice and electronic-structure Hamiltonians, supporting three variational routes on one shared infrastructure.
 
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)** — sequential state-by-state deflation against immutable, storage-disjoint frozen lower states (`FrozenState`).
 - **Route B (`NES`)** — joint Natural Excited States optimization minimizing $\mathcal{E}_{\mathrm{NES}} = \operatorname{Tr}(S^{-1}H)$ (or mean-reduced $\frac{1}{K}\operatorname{Tr}(S^{-1}H)$ with matched force and metric scaling).
+- **Route C (`JointPenalty`)** trains all heads with normalized overlap penalties and optional spin control.
 
 ## Quick start
 
@@ -77,6 +78,10 @@ under a frozen common measure $q(x) = u(x)/Z_u$. Writing $f = \psi/\sqrt{u}$, $f
 
 ### Route B: Joint subspace optimization (`NES`)
 
+Pass `NES(root_weights=(1.5, 0.75, 0.75))` for three roots in ascending physical energy order. Weights must be finite and strictly positive. Increasing weights have no ordered variational guarantee. Omitted or all-one weights use the original trace algorithm. Exact, Born and guided evaluation preserve the measure and metric. Use guided sampling at movable determinant nodes.
+
+For non-unit weights, `objective_value` reports the weighted loss, `raw_trace` the unweighted sum and `root_energies` individual physical energies. The legacy `physical_energy` keeps the unweighted sum after reduction. With `energy_reduction="mean"`, both loss and `physical_energy` divide by K. To divide by total weight, normalize weights and use `"sum"`. Checkpoints require matching weights. A complex spectrum above tolerance, ill-conditioned basis or unresolved gap between differently weighted roots stops the update. Numerical checks alone cannot establish statistical resolution.
+
 - **FullSum (`ExactSum`).** Evaluates $\mathcal{D}\times K$ physical amplitudes (never $\mathcal{D}^K$ tuples), forms $S = \Psi^\dagger\Psi$ and $H_{\mathrm{sub}} = \Psi^\dagger(H\Psi)$, and applies the orthogonal subspace projector $T_\mu = (I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$ via $P_{\mathrm{sub}}v = \Psi\,\mathrm{solve}(S, \Psi^\dagger v)$ without constructing a $\mathcal{D}\times\mathcal{D}$ matrix.
 - **Monte Carlo (`NESMetropolis`).** Samples `[B, K, L]` `TupleBatch` objects ($N$ global tuples = $NK$ physical rows before deduplication). Pass `NES(coalesce_tuples=True)` to evaluate repeated unweighted Born tuples once via integer multiplicities while preserving chain ordering.
 - **`energy_reduction="sum"` vs `"mean"`.** `"mean"` scales loss, force $g$, and metric $G$ by $1/K$; matching the exact regularized natural-gradient direction $(G + \lambda I)^{-1}g$ requires $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$.
@@ -119,3 +124,43 @@ python tools/nes_sa_nnbf.py --config run.json --output results --device cuda
 ```
 
 Hardware paths for excited-state VMC are verified on CPU and 1–2× NVIDIA RTX 4090 D (`float64` / `complex128`, CUDA 12.6); portable Volta (SM70) paths are preserved.
+
+## Train all heads with JointPenalty
+
+The [three-site Hubbard example](../examples/joint_penalty.py) trains two singlets, prints the head energies and squared overlap before each update, and computes the final physical roots by an independent full sum.
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/joint_penalty.py --sampling common --sides one
+```
+
+Use the following objective with an `ExcitedVMC` driver and two heads. Each positive energy weight follows its output head even when the energy ordering changes. The spin term uses the complete $S^2$ operator in a spatial-orbital sector, including the fixed magnetization contribution.
+
+```python
+from nqs_torch.estimator import SpinSquaredOperator
+from nqs_torch.objective import AdaptiveAlpha, JointPenalty
+
+objective = JointPenalty(
+    energy_weights=(1.0, 0.5),
+    alpha=AdaptiveAlpha(),
+    beta=0.1,
+    spin_operator=SpinSquaredOperator(H.space),
+    sampling="common",
+    sides="one",
+)
+```
+
+Each pair contributes once, with the squared overlap of normalized states. With `sides="both"`, both heads differentiate this term. With `sides="one"`, the lower-index endpoint is detached for this pair. It still learns from its own energy, spin and earlier heads. Shared parameters can move all outputs. Use `diagnostics["energy_order"]` for the ordering of measured head energies and `estimate_subspace` to identify physical roots.
+
+| Sampling policy | Meaning of `n_samples` and support |
+| --- | --- |
+| `ExactSum()` | All physical configurations, once each. Both sampling settings use the same exact expression. |
+| `GuidedMixture(mode="metropolis", guide_strength=0)` with `sampling="common"` | One global budget for the sum of raw squared amplitudes. The sampler refreshes the density as parameters change. A positive guide strength adds full support with measure correction. |
+| Same policy with `sampling="independent"` | One global budget per head under its Born density. The product of opposite overlap ratios may be negative at finite sample size. Values are reported without clipping. |
+
+Independent chains can miss derivatives at moving nodes. When a probe finds a node, all ranks issue a warning and redraw the step from a common measure with guide strength 0.001. Check `diagnostics["node_fallback"]`. Probes cannot prove full support. For known nodes, choose a common positive guide and implement a differentiable `amplitude` method.
+
+A scalar `alpha` applies to every pair. A matrix must be real, symmetric, nonnegative and zero on the diagonal. `AdaptiveAlpha()` smooths energies and local energy standard deviations at rate 0.05. For each pair it uses four times the largest of the absolute smoothed energy gap, the lower head's smoothed deviation and 0.001 in Hamiltonian units. Supplying `alpha_init` also smooths the penalty. For the fixed two-sided objective, `wheeler_lambda_c(energies, weights)` gives the critical uniform penalty, and `wheeler_weights_from_lambda_c(energies, lambda_c)` returns normalized weights.
+
+Use `energy_mode="subspace"` with unit weights to replace the energy sum by the subspace trace. Set `mixing="ritz"` independently to accumulate a change of basis after differentiation and before the optimizer step. Both options require a common measure. Ritz mixing requires a first-order optimizer. The stored basis is `objective.mixing_matrix`. It multiplies the raw amplitude matrix on the right.
+
+The driver commits the step counter, running statistics and mixing matrix together. Keep `atomic_step=True` for rollback. Checkpoints include these fields. Custom `alpha` and `beta` schedules must be pure functions of the committed step. For checkpointing, implement `checkpoint_config()` returning their JSON-compatible settings and include the spin operator and all other training inputs in the checkpoint fingerprint.
