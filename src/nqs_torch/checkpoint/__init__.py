@@ -76,7 +76,19 @@ def _identity(vmc, fingerprint):
         "optimizer": name(optimizer),
         "state": name(vmc.state),
     }
-    scale = getattr(getattr(vmc, "preconditioner", None), "phase_scale", 1.0)
+    if hasattr(optimizer, "checkpoint_metadata"):
+        metadata = optimizer.checkpoint_metadata()
+        if metadata:
+            identity["optimizer_metadata"] = metadata
+    prec = getattr(vmc, "preconditioner", None)
+    if getattr(prec, "damping_mode", "absolute") != "absolute":
+        identity["damping_mode"] = prec.damping_mode
+        identity["diag_shift"] = float(prec.diag_shift)
+    if getattr(prec, "layer_groups", None) is not None:
+        identity["layer_groups"] = prec.layer_groups
+    if getattr(prec, "solver", None) == "lsmr":
+        identity.update(solver=prec.solver, tolerance=prec.tolerance, max_steps=prec.max_steps)
+    scale = getattr(prec, "phase_scale", 1.0)
     if scale != 1.0:
         identity["phase_scale"] = float(scale)
     mod_ids = _module_identities(model)
@@ -460,6 +472,12 @@ def _excited_identity(driver, fingerprint):
             "gram_storage": getattr(prec, "gram_storage", None),
         }
     )
+    if prec_id is not None and prec_id["solver"] == "lsmr":
+        prec_id.update(tolerance=prec.tolerance, max_steps=prec.max_steps)
+    if prec_id is not None and getattr(prec, "layer_groups", None) is not None:
+        prec_id["layer_groups"] = prec.layer_groups
+    if prec_id is not None and getattr(prec, "damping_mode", "absolute") != "absolute":
+        prec_id["damping_mode"] = prec.damping_mode
     if prec is not None and prec_id is not None and hasattr(prec, "checkpoint_metadata"):
         prec_id["metadata"] = prec.checkpoint_metadata()
     sched = getattr(driver.objective, "beta_schedule", None)

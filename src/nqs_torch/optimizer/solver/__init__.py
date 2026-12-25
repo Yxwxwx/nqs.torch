@@ -413,4 +413,5 @@ def conjugate_gradient(
     )
 
 
+from ._lsmr import lsmr  # noqa: E402, F401
 from ._pipelined import pipelined_conjugate_gradient  # noqa: E402, F401

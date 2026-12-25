@@ -15,7 +15,7 @@ from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
 from ._gram import GramLayout, _GramOverlap, select_gram_tile
-from ._qgt import diagonal_shift
+from ._qgt import diagonal_shift, relative_shift
 from .solver import SolveResult, positive_definite, relative_residual
 
 
@@ -364,7 +364,8 @@ def factored_minsr(
         40 * count * components * width_sum + 16 * rows * (width + (rank < extra)) + operand
         for rank, (count, operand) in enumerate(zip(counts, operand_bytes, strict=True))
     )
-    if not policy._replicated_cholesky:
+    root_solve = policy._replicated_cholesky and policy.damping_mode == "absolute"
+    if not root_solve:
         factor_work += 2 * derivatives.n_parameters * torch.float64.itemsize
     gram_layout = policy._layout(
         counts, parallel, 48 * rows**2 + factor_work, budget, device=x.device, components=components
@@ -651,7 +652,7 @@ def factored_minsr(
         coef.sub_(weights[:, None] * coef.sum(0))
         return adjoint(coef[offset : offset + len(x)])
 
-    if policy._replicated_cholesky:
+    if root_solve:
         coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
         iterations, dual = 1, None
         force = None
@@ -681,6 +682,11 @@ def factored_minsr(
         derivative_layout = GramLayout(
             tuple(c * components for c in gram_layout.counts), parallel, gram_layout.sharded
         )
+        if policy.damping_mode == "relative":
+            trace = gram.diagonal(offset=derivative_layout.offset).sum()
+            if derivative_layout.sharded:
+                parallel.sum_(trace)
+            shift = relative_shift(shift, trace, n)
         coef, iterations, dual = policy._solve_gram(
             derivative_layout, gram, epsilon, shift, lift, force
         )

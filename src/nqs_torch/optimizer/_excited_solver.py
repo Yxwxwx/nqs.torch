@@ -12,7 +12,7 @@ from nqs_torch.gradient._amplitude import realify_residual
 
 from . import SR, MatrixFreeSR, MinSR
 from ._gram import symmetric_gram
-from ._qgt import QGT, diagonal_shift
+from ._qgt import QGT, diagonal_shift, operator_shift, relative_shift
 from .solver import (
     SolveResult,
     conjugate_gradient,
@@ -41,6 +41,21 @@ def _check_tangent(tangent) -> None:
         check_revision()
 
 
+def _samples(tangent, rows):
+    shape = getattr(tangent, "residual_shape", None)
+    return shape[0] if shape else rows // (2 if getattr(tangent, "complex_residual", False) else 1)
+
+
+def _tangent_shift(solver, tangent, force, parallel):
+    if solver.damping_mode == "absolute":
+        return diagonal_shift(solver.diag_shift)
+    rows = getattr(tangent, "design_rows_local", None)
+    if rows is None:
+        raise ValueError("relative damping needs the local tangent row count")
+    count = sum(parallel.row_counts(_samples(tangent, rows), force.device))
+    return operator_shift(solver.diag_shift, tangent.matvec, len(force), count, force.device)
+
+
 def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, block_columns=None):
     """Exact dual algebra using parameter blocks or tangent products."""
     shift = diagonal_shift(solver.diag_shift)
@@ -60,6 +75,9 @@ def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, bl
             before_collective(symmetric_gram, columns, out=gram, accumulate=True)
             del columns, block
         parallel.sum_(gram)
+        if solver.damping_mode == "relative":
+            count = sum(parallel.row_counts(_samples(tangent, len(local_target)), rhs.device))
+            shift = relative_shift(shift, gram.trace(), count)
         peak = gram.diagonal().amax()
         gram.diagonal().add_(shift)
         coefficients = before_collective(positive_definite, gram, rhs)
@@ -104,6 +122,9 @@ def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, bl
             independently_recomputed_residual=actual,
             residual_check_reason=reason or "estimated",
         )
+
+    if solver.damping_mode == "relative":
+        shift = _tangent_shift(solver, tangent, force, parallel)
 
     def dual_matvec(vector):
         rows = realify_residual(tangent.jvp(lift(vector)))
@@ -156,7 +177,7 @@ def solve_natural_gradient(
             )
     if isinstance(preconditioner, MatrixFreeSR):
         before_collective(_check_tangent, tangent)
-        shift = diagonal_shift(preconditioner.diag_shift)
+        shift = _tangent_shift(preconditioner, tangent, force, parallel)
 
         def matvec(v: torch.Tensor) -> torch.Tensor:
             return tangent.matvec(v) + shift * v
@@ -181,7 +202,11 @@ def solve_natural_gradient(
                 if memory_budget_bytes is None
                 else min(preconditioner.memory_budget_bytes, memory_budget_bytes)
             )
-            p = tangent.n_parameters
+            p = (
+                tangent.n_parameters
+                if preconditioner.layer_groups is None and preconditioner.solver is None
+                else 0
+            )
             peak_design = _design_peak_bytes(tangent, target)
             if 24 * p * p + peak_design > budget:
                 raise MemoryError(
@@ -193,11 +218,23 @@ def solve_natural_gradient(
         budget = before_collective(_check_sr_budget)
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
-        return qgt.solve(
-            force.to(torch.float64),
-            diag_shift=preconditioner.diag_shift,
-            memory_budget_bytes=budget,
+        if preconditioner.layer_groups is not None:
+            return preconditioner._solve_groups(
+                qgt,
+                tangent.layout.sizes,
+                _samples(tangent, len(X)),
+                force.to(torch.float64),
+                target,
+                budget,
+            )
+        shift = (
+            qgt.relative_shift(preconditioner.diag_shift, _samples(tangent, len(X)))
+            if preconditioner.damping_mode == "relative"
+            else preconditioner.diag_shift
         )
+        if preconditioner.solver == "lsmr":
+            return preconditioner._least_squares(qgt, target, budget, shift)
+        return qgt.solve(force.to(torch.float64), diag_shift=shift, memory_budget_bytes=budget)
 
     if isinstance(preconditioner, MinSR):
 
@@ -293,6 +330,9 @@ def solve_natural_gradient(
             )
         X = tangent.design_matrix()
         qgt = QGT.from_design(X, parallel=parallel, complex_rows=False)
+        if solver.damping_mode == "relative":
+            shift = qgt.relative_shift(solver.diag_shift, _samples(tangent, len(X)))
+            solver = replace(solver, damping_mode="absolute", diag_shift=shift)
         return solver.solve_target(qgt, local_target, counts=counts, euclidean=True)
 
     raise TypeError(

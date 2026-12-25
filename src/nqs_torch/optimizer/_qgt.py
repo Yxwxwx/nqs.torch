@@ -19,6 +19,25 @@ def diagonal_shift(value, *, allow_zero=False):
     return float(value)
 
 
+def relative_shift(coefficient, trace, count):
+    """Use the global sample count before splitting complex rows."""
+    if count <= 0:
+        raise ValueError("relative damping requires a nonempty global sample")
+    scale = max(float(trace) / count, torch.finfo(torch.float64).tiny)
+    return diagonal_shift(diagonal_shift(coefficient) * scale)
+
+
+def operator_shift(coefficient, matvec, size, count, device):
+    """Trace a matrix-free metric one column at a time without retaining its columns."""
+    unit = torch.zeros(size, dtype=torch.float64, device=device)
+    trace = unit.new_zeros(())
+    for i in range(size):
+        unit[i] = 1
+        trace.add_(matvec(unit)[i])
+        unit[i] = 0
+    return relative_shift(coefficient, trace, count)
+
+
 def diagonal_scale(value):
     if not isfinite(value) or value < 0:
         raise ValueError("diag_scale must be finite and nonnegative")
@@ -62,6 +81,15 @@ class QGT:
         obj.design = design
         obj.complex = bool(complex_rows)
         return obj
+
+    def relative_shift(self, coefficient, local_samples=None):
+        if local_samples is None:
+            local_samples = len(self.design) // (2 if self.complex else 1)
+        trace = torch.linalg.vector_norm(self.design).square()
+        total, count = self.parallel.sum_(
+            torch.stack((trace, trace.new_tensor(local_samples)))
+        ).tolist()
+        return relative_shift(coefficient, total, count)
 
     def diagonal(self):
         """Return the global diagonal diag(G) without materializing P-by-P."""

@@ -440,7 +440,10 @@ class MultiState:
         )
         proj_temp_bytes = (
             (k * k * n_params_scalar * (16 if is_complex_design else 8))
-            if (materializes_design and is_exact and is_nes_obj)
+            if (
+                materializes_design
+                and ((is_exact and is_nes_obj) or getattr(objective, "physical_columns", False))
+            )
             else (n_params_scalar * (16 if is_complex_design else 8) if materializes_design else 0)
         )
         design_construction_peak_bytes = (

@@ -56,7 +56,36 @@ See [Samplers](sampler.md) for initial chain placement, proposal construction, l
 | `MinSR` | Sample-space $N_s \times N_s$ Gram system (replicated Cholesky, multi-GPU row-sharded CG, or zero-Gram implicit dual CG) | Overparameterized networks ($P \gg N_s$) |
 | `MatrixFreeSR` | Parameter-space conjugate gradients via chunked JVP/VJP products | Large $P$ and large $N_s$ without dense $B \times P$ or $P \times P$ matrices |
 
+The default `damping_mode="absolute"` keeps the original diagonal shift. With `damping_mode="relative"`, all three solvers use $\lambda=\text{diag_shift}\,\mathrm{tr}(X^T X)/N$ for the weighted design $X$. $N$ counts global input samples after any coalescing, before splitting complex rows or expanding a multi-state residual. Matrix-free solves compute the exact trace one coordinate at a time, which adds one metric product per parameter. This mode is expensive for large models.
+
+To solve independent blocks, use e.g. `SR(layer_groups=((0, 2), (1,)), damping_mode="relative")`. Indices enumerate trainable tensors in model order, skipping frozen tensors. Include each exactly once. Each block has its own trace and uses parameter space for at most $N$ coordinates and sample space otherwise. The latter requires a Euclidean target. The residual is the maximum over blocks. This approximation discards cross-block correlations and generally changes the update.
+
 All three solvers accept `phase_scale` for [split amplitude/phase target rates](autoregressive.md#stabilizing-early-sign-and-amplitude-training) and workspace caps (`memory_budget_bytes`, or `linearization_budget_bytes` on `MatrixFreeSR`), reporting primal `step.solver_residual` (and `solver_dual_residual` for CG `MinSR`). Eligible `NNBF` and `SpinAdaptedNNBF` layers factor log derivatives into layer activations and backpropagated sensitivities so distributed `MinSR` assembles global cross-rank Gram matrices without materializing per-sample parameter gradients, while `MatrixFreeSR` reuses Slater adjoints across CG iterations. `VMC` validates update finiteness before and after `optimizer.step()`, raising immediately if parameters become nonfinite (restore the last persisted checkpoint to continue).
+
+Choose `SR(solver="lsmr", tolerance=1e-8, max_steps=100)` to solve directly on the weighted design with linear iteration storage, also within each requested group. The design is materialized but the Gram matrix is omitted. The target must be available and satisfy $X^T y=g$. Convergence is verified against the true normal-equation residual. The lower-level `nqs_torch.optimizer.solver.lsmr` accepts operators and an optional `initial_guess`. Its penalty stays centered on zero during a warm start. A failed solve raises before any update.
+
+### Single-state AdamSR
+
+Use one instance in both roles with a sampled state, real log derivatives and real local energies. Its single parameter group must follow model order.
+
+```python
+from nqs_torch.optimizer import AdamSR, MinSR
+
+adam = AdamSR(
+    state.model.parameters(),
+    lr=0.02,
+    vanilla=MinSR(1e-3),
+    correction=MinSR(0.1, damping_mode="relative"),
+    rhs_scale=2.0,
+    max_norm=1.0,
+)
+vmc = VMC(H, state=state, optimizer=adam, preconditioner=adam)
+vmc.step()
+```
+
+The first solve fits $y=\text{rhs_scale}\sqrt{w}(E_L-\bar E)$ to the weighted, centered design $X$. Use `rhs_scale=1.0` for a covariance target or the default `2.0` for the energy gradient. Moments use the full first direction. After bias correction, $D_{ii}=1/(\hat v_i^{1/4}+\epsilon)$ and the second solve fits $y-X\hat m$ using $XD$. Only $\hat m+Dz$ is clipped to `max_norm`, before multiplying by `lr`. The optional limit schedule divides the bound by $1+\max(t-\mathrm{norm\_delay},0)/\mathrm{norm\_decay\_steps}$ starting at $t=1$.
+
+Each stage accepts `SR` or `MinSR` with an explicit byte budget. For grouped AdamSR use `SR` with identical `layer_groups` in both stages. The design matrix is materialized. Checkpoints retain committed moments and step count. Calling `zero_grad()` or restoring a checkpoint discards any pending proposal. Each `step()` requires a fresh successful solve.
 
 ## Multi-GPU execution and atomic HDF5 checkpoints
 

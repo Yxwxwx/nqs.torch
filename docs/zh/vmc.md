@@ -56,7 +56,36 @@ $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) 
 | `MinSR` | 样本空间 $N_s \times N_s$ Gram 方程（复制式 Cholesky、多卡行分片 CG 或免 Gram 隐式对偶 CG） | 过参数化网络（$P \gg N_s$） |
 | `MatrixFreeSR` | 基于分块 JVP/VJP 算子乘法的参数空间共轭梯度（CG） | $P$ 与 $N_s$ 均较大、避免物化 $B \times P$ 或 $P \times P$ 矩阵 |
 
+三类求解器默认使用原有绝对阻尼 `damping_mode="absolute"`。指定 `damping_mode="relative"` 后，加权设计矩阵 $X$ 的有效阻尼为 $\lambda=\text{diag_shift}\,\mathrm{tr}(X^T X)/N$。$N$ 是全局输入样本数，按可能的去重合并后、复数实化与多态残差展开前的样本行计数。矩阵自由求解通过逐坐标计算精确迹，每个参数额外执行一次度量乘积，大模型成本较高。
+
+例如 `SR(layer_groups=((0, 2), (1,)), damping_mode="relative")` 分块独立求解。按模型顺序从零开始给可训练张量编号，跳过冻结张量，每个编号必须恰好出现一次。各块单独算迹，参数数目不超过 $N$ 时使用参数空间，否则使用样本空间并要求提供欧氏目标。报告各块残差最大值。分块近似忽略块间关联，一般会改变更新方向。
+
 三类求解器均支持[振幅/相位分速率 `phase_scale`](autoregressive.md#稳定早期相位与振幅训练) 与显存预算上限（`memory_budget_bytes`，`MatrixFreeSR` 为 `linearization_budget_bytes`），并在每步记录原方程残差 `step.solver_residual`（CG `MinSR` 同时报告 `solver_dual_residual`）。符合条件的 `NNBF` 与 `SpinAdaptedNNBF` 会将对数导数自动分解为层激活与反传敏感度因子，使分布式 `MinSR` 无需物化逐样本完整梯度即可直接构建含跨 rank 项的全局样本 Gram 矩阵；`MatrixFreeSR` 则在 CG 迭代间复用 Slater 伴随。`VMC` 在 `optimizer.step()` 前后均核验方向与参数有限性，若更新后出现非有限参数则立即报错并停止步进（请从最近一次有效 checkpoint 恢复）。
+
+选择 `SR(solver="lsmr", tolerance=1e-8, max_steps=100)` 后，直接对加权设计矩阵迭代，分组时各块均使用 LSMR。该路径物化设计矩阵，迭代工作区为线性规模，省去 Gram 矩阵。须提供满足 $X^T y=g$ 的目标。收敛时复核真实正规方程残差。底层 `nqs_torch.optimizer.solver.lsmr` 可接收算子和可选的 `initial_guess`，热启动时惩罚项仍以零为中心。未收敛则在更新前抛错。
+
+### 单态 AdamSR
+
+在采样态中将同一个实例传给优化器和预条件器。要求对数导数及局域能量为实数，全部可训练参数按模型顺序放入一个参数组。
+
+```python
+from nqs_torch.optimizer import AdamSR, MinSR
+
+adam = AdamSR(
+    state.model.parameters(),
+    lr=0.02,
+    vanilla=MinSR(1e-3),
+    correction=MinSR(0.1, damping_mode="relative"),
+    rhs_scale=2.0,
+    max_norm=1.0,
+)
+vmc = VMC(H, state=state, optimizer=adam, preconditioner=adam)
+vmc.step()
+```
+
+第一阶段用加权中心化设计矩阵 $X$ 拟合 $y=\text{rhs_scale}\sqrt{w}(E_L-\bar E)$。协方差目标取 `rhs_scale=1.0`，能量梯度默认取 `2.0`。对第一阶段未裁剪方向更新一阶和二阶矩并作偏差修正，取 $D_{ii}=1/(\hat v_i^{1/4}+\epsilon)$。第二阶段用 $XD$ 拟合 $y-X\hat m$。仅对最终方向 $\hat m+Dz$ 按 `max_norm` 限制范数，再乘学习率 `lr`。可选的上限衰减从 $t=1$ 开始计数，将上限除以 $1+\max(t-\mathrm{norm\_delay},0)/\mathrm{norm\_decay\_steps}$。
+
+两个阶段均可用有明确字节预算的 `SR` 或 `MinSR`。分块时两阶段均使用 `SR` 并指定相同的 `layer_groups`。当前实现会物化设计矩阵。断点保留已提交的矩和步数，`zero_grad()` 和断点恢复清除待提交提议。每次 `step()` 前均要求新的成功求解。
 
 ## 多 GPU 并行与原子 HDF5 Checkpoint
 

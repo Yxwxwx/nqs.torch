@@ -1,6 +1,7 @@
 """Natural-gradient directions independent of the parameter-update optimizer."""
 
 from dataclasses import dataclass, field
+from itertools import accumulate
 from math import isfinite
 from operator import index
 from typing import Literal
@@ -21,10 +22,11 @@ from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 from ._bounded_sgd import BoundedSGD
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
-from ._qgt import QGT, diagonal_shift
+from ._qgt import QGT, diagonal_shift, operator_shift
 from .solver import (
     SolveResult,
     conjugate_gradient,
+    lsmr,
     positive_definite,
     relative_norm,
     relative_residual,
@@ -52,13 +54,24 @@ class _EnergySR:
 
     phase_scale: float = field(default=1.0, kw_only=True)
 
+    damping_mode: Literal["absolute", "relative"] = field(default="absolute", kw_only=True)
+
     def __post_init__(self):
+        if self.damping_mode not in ("absolute", "relative"):
+            raise ValueError("damping_mode must be 'absolute' or 'relative'")
         if (
             isinstance(self.phase_scale, bool)
             or not isfinite(self.phase_scale)
             or self.phase_scale <= 0
         ):
             raise ValueError("phase_scale must be finite and positive")
+
+    def _shift(self, qgt):
+        return (
+            qgt.relative_shift(self.diag_shift)
+            if self.damping_mode == "relative"
+            else self.diag_shift
+        )
 
     def _energy_target(self, centered):
         if self.phase_scale == 1.0 or not centered.is_complex():
@@ -73,6 +86,108 @@ class SR(_EnergySR):
     diag_shift: float = 1e-3
     memory_budget_bytes: int = 1 << 28
 
+    layer_groups: tuple[tuple[int, ...], ...] | None = field(default=None, kw_only=True)
+    solver: Literal["lsmr"] | None = field(default=None, kw_only=True)
+    tolerance: float = field(default=1e-8, kw_only=True)
+    max_steps: int = field(default=100, kw_only=True)
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.solver not in (None, "lsmr"):
+            raise ValueError("SR solver must be None or 'lsmr'")
+        if not 0 < self.tolerance < 1 or index(self.max_steps) < 1:
+            raise ValueError("SR requires 0 < tolerance < 1 and positive max_steps")
+        if self.layer_groups is not None:
+            groups = tuple(tuple(group) for group in self.layer_groups)
+            flat = [i for group in groups for i in group]
+            if (
+                not groups
+                or not all(groups)
+                or any(type(i) is not int for i in flat)
+                or sorted(flat) != list(range(len(flat)))
+            ):
+                raise ValueError("layer_groups must partition consecutive trainable tensor indices")
+            object.__setattr__(self, "layer_groups", groups)
+
+    def _least_squares(self, qgt, target, budget, shift):
+        if target is None:
+            raise ValueError("LSMR requires an explicit Euclidean target")
+        design = qgt.design
+        _require_workspace(
+            8 * (design.numel() + 18 * qgt.n_parameters + 6 * len(design)),
+            budget,
+            design.device,
+            qgt.parallel,
+        )
+        return lsmr(
+            design.mv,
+            qgt.rhs_euclidean,
+            target.to(torch.float64),
+            diag_shift=shift,
+            parallel=qgt.parallel,
+            tolerance=self.tolerance,
+            max_steps=self.max_steps,
+        )
+
+    def _solve_groups(self, qgt, sizes, local_samples, rhs, target, budget, *, correction=None):
+        """Solve independent diagonal blocks with one ridge per block."""
+        groups = self.layer_groups
+        if sum(map(len, groups)) != len(sizes) or not all(sizes):
+            raise ValueError("layer_groups must cover all nonempty trainable tensors")
+        parallel, design = qgt.parallel, qgt.design
+        samples = sum(parallel.row_counts(local_samples, design.device))
+        offsets = tuple(accumulate(sizes, initial=0))
+        remaining = budget - design.numel() * 8 - 64 * (len(design) + len(rhs))
+        if parallel.group is not None:
+            remaining = -int(parallel.max_(design.new_tensor(-remaining, dtype=torch.int64)))
+        out = before_collective(torch.empty_like, rhs)
+        worst = 0.0
+        iterations = 0
+        for group in groups:
+            width = sum(sizes[i] for i in group)
+            work = 8 * len(design) * width
+            if self.solver is None and width <= samples:
+                work += 24 * width**2
+            _require_workspace(work, remaining, design.device, parallel)
+            sections = tuple(slice(offsets[i], offsets[i + 1]) for i in group)
+            columns = before_collective(torch.cat, [design[:, part] for part in sections], 1)
+            block_target = target
+            if correction is not None:
+                reference, scale = correction
+                block_target = target - columns @ torch.cat([reference[part] for part in sections])
+                columns.mul_(torch.cat([scale[part] for part in sections]))
+            block = QGT.from_design(columns, parallel=parallel, complex_rows=False)
+            shift = (
+                block.relative_shift(self.diag_shift, local_samples)
+                if self.damping_mode == "relative"
+                else self.diag_shift
+            )
+            if self.solver == "lsmr":
+                result = self._least_squares(block, block_target, remaining, shift)
+            elif width <= samples:
+                force = (
+                    before_collective(torch.cat, [rhs[part] for part in sections])
+                    if correction is None
+                    else block.rhs_euclidean(block_target)
+                )
+                result = block.solve(force, diag_shift=shift, memory_budget_bytes=remaining)
+            else:
+                if target is None:
+                    raise ValueError(
+                        "sample-space layer_groups require an explicit Euclidean target"
+                    )
+                result = MinSR(shift, memory_budget_bytes=remaining).solve_target(
+                    block, block_target, euclidean=True
+                )
+            start = 0
+            for i, part in zip(group, sections, strict=True):
+                out[part].copy_(result.direction[start : start + sizes[i]])
+                start += sizes[i]
+            iterations += result.iterations
+            worst = max(worst, result.residual)
+            del block, columns, result
+        return SolveResult(out, worst, iterations)
+
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
         return self._solve(model, estimate, gradient, chunk_size, parallel)[0]
 
@@ -85,7 +200,10 @@ class SR(_EnergySR):
         derivatives = _derivatives(model, estimate, chunk_size)
         p, b = derivatives.n_parameters, len(derivatives.x)
         _require_workspace(
-            64 * b * p + 24 * p * p, self.memory_budget_bytes, derivatives.x.device, parallel
+            64 * b * p + (24 * p * p if self.layer_groups is None and self.solver is None else 0),
+            self.memory_budget_bytes,
+            derivatives.x.device,
+            parallel,
         )
         qgt = QGT(before_collective(derivatives.jacobian), estimate.weights, parallel=parallel)
         rhs = (
@@ -93,9 +211,25 @@ class SR(_EnergySR):
             if self.phase_scale == 1.0
             else qgt.rhs(self._energy_target(estimate.centered_values))
         )
+        if self.layer_groups is not None:
+            target = qgt.realify(self._energy_target(estimate.centered_values))
+            return self._solve_groups(
+                qgt,
+                tuple(v.numel() for v in derivatives.parameters),
+                b,
+                rhs,
+                target,
+                self.memory_budget_bytes,
+            ), rhs
+        if self.solver == "lsmr":
+            target = qgt.realify(self._energy_target(estimate.centered_values))
+            design = QGT.from_design(qgt.design, parallel=parallel, complex_rows=False)
+            return self._least_squares(
+                design, target, self.memory_budget_bytes, self._shift(qgt)
+            ), rhs
         return qgt.solve(
             rhs,
-            diag_shift=self.diag_shift,
+            diag_shift=self._shift(qgt),
             memory_budget_bytes=self.memory_budget_bytes,
         ), rhs
 
@@ -229,10 +363,11 @@ class MinSR(_EnergySR):
                     diag_regularization=diag_regularization,
                     euclidean=euclidean,
                 )
+        base_shift = self._shift(qgt)
         general_diag = diag_scale != 0.0 or diag_regularization is not None
         if general_diag:
             reg = qgt.regularization_diagonal(
-                diag_shift=self.diag_shift,
+                diag_shift=base_shift,
                 diag_scale=diag_scale,
                 diag_regularization=diag_regularization,
             )
@@ -245,7 +380,7 @@ class MinSR(_EnergySR):
         else:
             reg = None
             inv_sqrt = None
-            shift = diagonal_shift(self.diag_shift)
+            shift = diagonal_shift(base_shift)
         rows, parallel = qgt.design, qgt.parallel
         if counts is None:
             counts = parallel.row_counts(len(rows), rows.device)
@@ -593,6 +728,22 @@ class MatrixFreeSR(_EnergySR):
     max_steps: int = 100
     linearization_budget_bytes: int = 128 << 20
 
+    def _metric(self, derivatives, weights, parallel, *, allow_zero=False):
+        def apply(vector):
+            projected = before_collective(derivatives.jvp, vector)
+            mean = parallel.sum_((weights * projected).sum())
+            result = before_collective(derivatives.adjoint, weights * (projected - mean))
+            return parallel.sum_(flatten(result))
+
+        if self.damping_mode == "relative":
+            count = sum(parallel.row_counts(len(weights), weights.device))
+            shift = operator_shift(
+                self.diag_shift, apply, derivatives.n_parameters, count, weights.device
+            )
+        else:
+            shift = diagonal_shift(self.diag_shift, allow_zero=allow_zero)
+        return apply, shift
+
     def direction_target(
         self,
         model,
@@ -610,8 +761,10 @@ class MatrixFreeSR(_EnergySR):
         before_collective(derivatives.prepare, budget)
         weights = estimate.weights
         device = estimate.samples.configurations.device
+        apply, shift = self._metric(
+            derivatives, weights, parallel, allow_zero=diag_regularization is not None
+        )
         if diag_regularization is not None:
-            shift = diagonal_shift(self.diag_shift, allow_zero=True)
             reg = torch.as_tensor(diag_regularization, dtype=torch.float64, device=device)
             if reg.shape != (derivatives.n_parameters,):
                 raise ValueError(
@@ -623,7 +776,6 @@ class MatrixFreeSR(_EnergySR):
             if not bool((total_reg > 0).all()):
                 raise ValueError("MatrixFreeSR requires strictly positive diagonal regularization")
         else:
-            shift = diagonal_shift(self.diag_shift)
             total_reg = None
         target = target.to(torch.complex128 if target.is_complex() else torch.float64)
         if euclidean:
@@ -636,12 +788,7 @@ class MatrixFreeSR(_EnergySR):
         rhs = parallel.sum_(flatten(before_collective(derivatives.adjoint, cotangent)))
 
         def matvec(vector):
-            projected = before_collective(derivatives.jvp, vector)
-            mean = parallel.sum_((weights * projected).sum())
-            centered = weights * (projected - mean)
-            result = before_collective(derivatives.adjoint, centered)
-            applied = parallel.sum_(flatten(result))
-            return applied + (shift * vector if total_reg is None else total_reg * vector)
+            return apply(vector) + (shift * vector if total_reg is None else total_reg * vector)
 
         check = 4 if device.type == "cuda" and self.max_steps >= 4 else 1
         return (
@@ -676,19 +823,16 @@ class MatrixFreeSR(_EnergySR):
                 chunk_size=chunk_size,
                 parallel=parallel,
             )[0]
-        shift = diagonal_shift(self.diag_shift)
         derivatives = _derivatives(model, estimate, chunk_size)
         budget = self.linearization_budget_bytes - compute_operand_bytes()
         before_collective(derivatives.prepare, budget)
         weights = estimate.weights
         device = estimate.samples.configurations.device
 
+        apply, shift = self._metric(derivatives, weights, parallel)
+
         def matvec(vector):
-            projected = before_collective(derivatives.jvp, vector)
-            mean = parallel.sum_((weights * projected).sum())
-            target = weights * (projected - mean)
-            result = before_collective(derivatives.adjoint, target)
-            return parallel.sum_(flatten(result)) + shift * vector
+            return apply(vector) + shift * vector
 
         check = 4 if device.type == "cuda" and self.max_steps >= 4 else 1
         return conjugate_gradient(
@@ -701,6 +845,7 @@ class MatrixFreeSR(_EnergySR):
         )
 
 
+from ._adamsr import AdamSR  # noqa: E402
 from ._excited_solver import solve_natural_gradient  # noqa: E402
 
-__all__ = ["BoundedSGD", "MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]
+__all__ = ["AdamSR", "BoundedSGD", "MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]
