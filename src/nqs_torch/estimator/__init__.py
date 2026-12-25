@@ -18,6 +18,12 @@ from ._cross_state import (
     solve_generalized_ritz,
     subspace_principal_angles,
 )
+from ._lanczos import (
+    LanczosWavefunction,
+    OneStepLanczos,
+    OneStepLanczosResult,
+    projected_energy_diagnostic,
+)
 from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
 from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
@@ -30,12 +36,15 @@ from ._spin import OneBodyOperator, SpinSquaredOperator
 
 __all__ = [
     "GeneralizedRitzResult",
+    "LanczosWavefunction",
     "LocalEnergyEstimator",
     "ModelSpaceRefinement",
     "ModelSpaceRefinementResult",
     "NESMatrixEstimate",
     "Observations",
     "OneBodyOperator",
+    "OneStepLanczos",
+    "OneStepLanczosResult",
     "SparseBasis",
     "SpinSquaredOperator",
     "SubspaceEstimate",
@@ -43,6 +52,7 @@ __all__ = [
     "estimate_nes_matrix",
     "estimate_subspace",
     "observe_counts",
+    "projected_energy_diagnostic",
     "solve_generalized_ritz",
     "subspace_principal_angles",
 ]
