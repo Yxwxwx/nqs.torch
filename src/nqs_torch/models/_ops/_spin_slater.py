@@ -185,6 +185,18 @@ def spin_slater(
         from nqs_torch._kernels.triton.models.cofactors import cofactors
 
         accelerator = cofactors
+    elif (
+        execution == "auto"
+        and torch.is_grad_enabled()
+        and dtype == torch.complex128
+        and use_nvidia_triton(spatial.device, execution)
+        and 8 <= spatial.shape[-1] <= 16
+        and nvidia_arch(spatial.device) == (7, 0)
+        and not torch.compiler.is_compiling()
+    ):
+        from nqs_torch._kernels.triton.models.cofactors import complex_cofactors
+
+        accelerator = complex_cofactors
     if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
         execution = "torch"
     matrices_per_set = len(spatial) * min(len(weights), chunk)

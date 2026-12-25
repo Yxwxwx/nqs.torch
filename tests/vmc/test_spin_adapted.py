@@ -757,3 +757,46 @@ def test_large_complex_spin_tile_matches_triangular_reference():
     )
     expected = weights.new_tensor([0.5 + 0.25j, -0.25 + 0.5j])
     torch.testing.assert_close(result, expected[spins[:, 0]], rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.distributed
+@pytest.mark.parametrize("order", [8, 10, 16])
+def test_complex_spin_cofactors_and_nodal_derivatives(distributed_device, order):
+    from nqs_torch._backend import has_triton, nvidia_arch
+
+    if nvidia_arch(distributed_device) != (7, 0) or not has_triton():
+        pytest.skip("requires Volta and Triton")
+    from nqs_torch._kernels.triton.models.cofactors import complex_cofactors
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    device = distributed_device
+    gen = torch.Generator(device=device).manual_seed(7)
+    a = torch.randn(4, 2, order, order, device=device, dtype=torch.complex128, generator=gen)
+    a[1, :, 0] = a[1, :, 1]
+    a[2, :, :2] = 0
+    a[3, :, 0] *= 1e-11
+    w = a.new_tensor([1.3 + 0.4j, -0.1j])
+    scale = a.real.new_tensor([1.0, -1.0, 0.0, 2.0])[:, None]
+    expected = torch.empty_like(a)
+    rows = torch.arange(order, device=device)
+    for i in range(order):
+        for j in range(order):
+            minor = a[..., rows != i, :][..., rows != j]
+            expected[..., i, j] = (-1) ** (i + j) * torch.linalg.det(minor) * w * (-scale).exp()
+    torch.testing.assert_close(
+        complex_cofactors(a, w.expand(4, -1), scale), expected, atol=1e-7, rtol=1e-9
+    )
+    spins = rows.expand(4, -1) % 2
+    factors = torch.randn(2, 2, order, device=device, dtype=a.dtype, generator=gen)
+
+    def evaluate(x, execution):
+        return spin_slater(x, spins, factors, w, scale[:, 0], 2, execution, True, None, 0)
+
+    x = a.real.contiguous().requires_grad_()
+
+    def derivatives(mode):
+        gradient = torch.autograd.grad(evaluate(x, mode).sum(), x)[0]
+        jac = vmap(jacrev(lambda z: evaluate(z, mode).sum()))(torch.stack((x, 2 * x)))
+        return gradient, jac
+
+    torch.testing.assert_close(derivatives("auto"), derivatives("torch"), atol=1e-7, rtol=1e-9)
