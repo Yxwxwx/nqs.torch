@@ -11,7 +11,7 @@
 
 ## Runnable examples
 
-All 13 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
+All 16 scripts in `examples/` are self-contained and default to CPU. Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` to unlock chemistry and tensor-network examples.
 
 | Task | Scripts | Optional extra |
 | --- | --- | --- |
@@ -23,6 +23,7 @@ All 13 scripts in `examples/` are self-contained and default to CPU. Run `python
 | Real-time dynamics via FullSum TDVP and Monte Carlo tVMC | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
 | Custom Metropolis proposal rule and custom PyTorch ansatz | [custom_sampler.py](../examples/custom_sampler.py) · [custom_vmc.py](../examples/custom_vmc.py) | — |
 | Explicit memory budgets and two-stage mixed precision | [memory_budget_vmc.py](../examples/memory_budget_vmc.py) · [mixed_precision_vmc.py](../examples/mixed_precision_vmc.py) | — |
+| Finite-group symmetry projection & opt-in post-VMC refinement | [symmetry_projected.py](../examples/symmetry_projected.py) · [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
 
 ## Topic guides
 
@@ -52,6 +53,9 @@ All 13 scripts in `examples/` are self-contained and default to CPU. Run `python
 | Topic | Guide |
 | --- | --- |
 | Built-in ansätze, `SpinAdaptedNNBF`, and `nqs_torch.wavefunction` adapters | [Wavefunction models and extension points](models.md) |
+| Finite-group 1D symmetry projection (`SymmetryProjected`, recommended for lattice sectors) | [Finite-group symmetry projection](symmetry_projected.md) |
+| Opt-in single-state one-step Lanczos post-processing (`OneStepLanczos`) | [One-step Lanczos post-processing](one_step_lanczos.md) |
+| Opt-in model-space Rayleigh–Ritz readout (`ModelSpaceRefinement`) | [Model-space refinement](model_space_refinement.md) |
 | Region/role mixed precision, certified INT8 projection, and CUDA Graphs | [Wavefunction compute precision](precision.md) |
 | `Transformer`, `RNN`, `MPSRNN`, `MLPPhase`, and counted-tree sampling | [Autoregressive wavefunctions](autoregressive.md) |
 | `TensorNetworkWavefunction`, `NeuralTensorNetwork`, PEPS `boundary_chi`, and MPS sampling | [Tensor-network and hybrid wavefunctions](tensor_network.md) |

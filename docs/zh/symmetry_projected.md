@@ -1,6 +1,6 @@
 # 有限群对称性投影（`SymmetryProjected`）
 
-`SymmetryProjected` 是独立的 PyTorch 波函数包装器，可将任意单态神经波函数相干投影到闭合有限站点置换群 $G$ 的一维酉不可约表示 $\chi$ 上：
+`SymmetryProjected` 是**推荐在格点对称扇区默认使用**的独立 PyTorch 波函数包装器，可将任意单态神经波函数相干投影到闭合有限站点置换群 $G$ 的一维酉不可约表示 $\chi$ 上：
 
 $$
 (P_\chi f)(x) = \frac{1}{|G|} \sum_{g \in G} \chi(g)^*\, s_g(g^{-1}x)\, f(g^{-1}x),

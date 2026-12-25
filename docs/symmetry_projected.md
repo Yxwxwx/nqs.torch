@@ -1,6 +1,6 @@
 # Finite-Group Symmetry Projection (`SymmetryProjected`)
 
-`SymmetryProjected` is a standalone PyTorch wavefunction wrapper that coherently projects any single-state neural wavefunction onto a 1D unitary irreducible representation $\chi$ of a closed finite site-permutation group $G$:
+`SymmetryProjected` is a **recommended, ready-to-use** PyTorch wavefunction wrapper that coherently projects any single-state neural wavefunction onto a 1D unitary irreducible representation $\chi$ of a closed finite site-permutation group $G$:
 
 $$
 (P_\chi f)(x) = \frac{1}{|G|} \sum_{g \in G} \chi(g)^*\, s_g(g^{-1}x)\, f(g^{-1}x),
