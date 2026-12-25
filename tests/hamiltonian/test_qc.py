@@ -317,3 +317,17 @@ def test_qc_wide_word(device, sites):
                 atol=1e-12,
                 rtol=0,
             )
+
+
+@pytest.mark.gpu
+def test_qc_double_tiles_preserve_bra_and_slot_order():
+    rng = np.random.default_rng(93)
+    n = 10
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups("U1Fermi", "U1")
+    driver.initialize_system(n, target=driver.Q(10, 0))
+    pairs = n * (n + 1) // 2
+    h = driver.get_qc_hamiltonian(h1e=np.eye(n), g2e=rng.normal(size=pairs * (pairs + 1) // 2))
+    x = h.index.unrank(torch.tensor([0, 47, 183, 92, 47]))
+    for expected, actual in zip(h.connections(x), h.connections(x.cuda()), strict=True):
+        torch.testing.assert_close(actual.cpu(), expected, atol=1e-12, rtol=0)

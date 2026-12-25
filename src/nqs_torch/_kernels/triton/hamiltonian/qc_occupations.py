@@ -5,6 +5,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from nqs_torch._backend import is_volta
+
 from .._complex import load_parts, store_parts
 from .packed import _diagonal
 
@@ -155,9 +157,10 @@ def _double(
     WRITE_KEYS: tl.constexpr,
     FILTER_CHARGES: tl.constexpr,
     COMPLEX: tl.constexpr,
+    ROW_AXIS: tl.constexpr = 0,
 ):
-    row = tl.program_id(0)
-    offset = tl.program_id(1) * B + tl.arange(0, B)
+    row = tl.program_id(ROW_AXIS)
+    offset = tl.program_id(1 - ROW_AXIS) * B + tl.arange(0, B)
     slot = first + offset
     valid = (slot < n_double) & (out_column + offset < n_slots)
     ok = valid
@@ -222,7 +225,11 @@ def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=
         )
         if doubles_n:
             block = 256 if values_only else 128
-            _double[(batch, triton.cdiv(doubles_n, block))](
+            # Keep adjacent ket writes together on Volta. CUDA grid Y holds at most 65535 rows.
+            tiles = triton.cdiv(doubles_n, block)
+            row_major = not values_only and batch <= 65535 and is_volta(codes.device)
+            grid = (tiles, batch) if row_major else (batch, tiles)
+            _double[grid](
                 codes,
                 orb,
                 pair_ids,
@@ -242,6 +249,7 @@ def logical_rows(codes, tables, n, na, nb, bits, filter_charges, *, values_only=
                 not values_only,
                 filter_charges,
                 values.is_complex(),
+                ROW_AXIS=int(row_major),
             )
     return diag, orb if values_only else packed, values
 
