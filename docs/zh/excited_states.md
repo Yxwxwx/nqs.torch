@@ -78,6 +78,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 ### 路线 B：联合子空间优化（`NES`）
 
+[非等权单重态示例](../../examples/weighted_nes.py) 使用 PySCF 构建 H₄ 或 O₂ CAS(8e,6o)。
+
 三个根可用 `NES(root_weights=(1.5, 0.75, 0.75))`，权重按物理能量升序指定，必须有限且严格为正。递增权重没有有序变分保证。省略或全 1 时沿用原迹算法。全求和、Born 与 guided 均保留原采样测度和度量。存在可移动行列式节点时请使用 guided。
 
 非单位权重下，`objective_value` 为归约后的加权目标，`raw_trace` 为未归约的无权总和，`root_energies` 为各物理根能量。原字段 `physical_energy` 保留归约后的无权总和。`energy_reduction="mean"` 将目标和 `physical_energy` 都除以 K。如需按总权重归一，请先归一化权重并使用 `"sum"`。恢复断点时权重须匹配。谱虚部超出数值容差、基病态或异权根间隙无法分辨时停止更新。统计分辨率仍需独立检验。
@@ -161,6 +163,14 @@ objective = JointPenalty(
 
 标量 `alpha` 作用于全部配对，矩阵须为实对称、非负、对角零。`AdaptiveAlpha()` 以 0.05 的更新率平滑能量和局域能标准差。每对系数取平滑后能量差的绝对值、低编号端平滑后的标准差、哈密顿量单位下的 0.001 三者最大值的四倍。指定 `alpha_init` 后再对系数做一层平滑。固定双侧目标可用 `wheeler_lambda_c(energies, weights)` 求临界统一惩罚系数，用 `wheeler_weights_from_lambda_c(energies, lambda_c)` 反求归一化权重。
 
-全 1 权重时，`energy_mode="subspace"` 将能量和替换为子空间迹。可独立设置 `mixing="ritz"`，在求导后、优化器更新前累积基变换。两项均需共同测度，Ritz 混合仅支持一阶优化器。原始振幅矩阵右乘 `objective.mixing_matrix` 得到混合后的输出。
+全 1 权重时，`energy_mode="subspace"` 将能量和替换为子空间迹。可独立设置 `mixing="ritz"`，在求导后、优化器更新前累积基变换。所有混合模式仅支持一阶优化器。原始振幅矩阵右乘 `objective.mixing_matrix` 得到混合后的输出。
 
 驱动器一起提交步号、滑动统计和混合矩阵，断点保存这些状态。保留 `atomic_step=True` 可在失败后回滚。自定义 `alpha`、`beta` 调度应为已提交步号的纯函数。保存断点前需实现 `checkpoint_config()` 返回兼容 JSON 的调度配置，并将自旋算符及其他训练输入纳入断点指纹。
+
+### 有限样本矩阵约定
+
+在共同测度下，记样本权重为 $W$，即使算符厄米，投影作用 $A=F^\dagger W H F$ 也可能非厄米。子空间梯度力默认使用原始 $A$。在 `energy_mode="subspace"` 下设 `subspace_hermitian=True`，归一化项改用 $(A+A^\dagger)/2$。全求和时两种表达式一致。
+
+对角能量模式下，`mixing="projected"` 求解未经对称化的广义本征问题，按实部排序，另报虚部、本征向量条件数及残差。实模型拒绝虚部分量超过 $10^{-8}$ 的本征向量。若需厄米正交化则使用 `mixing="ritz"`。两种配置在断点中分别校验。
+
+使用独立 Born 链时，子空间估计量以首条链上测得的振幅模方比确定各头相对范数，随后对重叠矩阵和哈密顿量做厄米化并求迹。对角能量与 `mixing="projected"` 联用时，每个矩阵元采用反向链的范数比和左矢所在链的局域能，保留非对称估计量。可在 `scaled_norm_ratios` 中查看数值缩放后的范数比。支撑缺失、无法分辨的重叠谱以及实数态不兼容的复数本征向量都可能使更新失败。无法确定支撑时，建议选用带正引导的共同测度。

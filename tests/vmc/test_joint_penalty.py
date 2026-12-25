@@ -82,6 +82,67 @@ def _oracle(device, parallel):
 
 def test_joint_penalty():
     _oracle("cpu", SampleParallel())
+    # Deliberately tilted physical measure to distinguish finite-batch conventions.
+    space, h, f = fixture("cpu")
+    family = StateCollection([Head(v) for v in f.T])
+    state = MultiState(space, model=family, sampling=GuidedMixture(), n_samples=4)
+    ids = torch.arange(4)[:, None]
+    mass = ids + 1.0
+    mass = mass.double()
+    state.set_fixed_batch(
+        MeasureBatch(ids, torch.zeros(4, dtype=torch.float64), weights=mass[:, 0])
+    )
+    gram = f.mH @ (mass * f)
+    action = f.mH @ (mass * (h @ f))
+    for hermitian in (False, True):
+        obj = JointPenalty(alpha=0.0, energy_mode="subspace", subspace_hermitian=hermitian)
+        ev = obj.evaluate(Dense(space, h), state)
+        a = (action + action.mH) / 2 if hermitian else action
+        source = (h @ f - f @ torch.linalg.solve(gram, a)) @ torch.linalg.inv(gram)
+        source -= f * ((mass * f.conj() * source).sum(0) / gram.diagonal())
+        value = 2 * (family.amplitude(ids).conj() * mass * source).sum().real
+        ref = torch.cat(
+            [g.flatten() for g in torch.autograd.grad(value, tuple(family.parameters()))]
+        )
+        torch.testing.assert_close(ev.force, ref, atol=1e-10, rtol=1e-10)
+    obj = JointPenalty(mixing="projected")
+    ev = obj.evaluate(Dense(space, h), state)
+    obj.commit()
+    obj.validate_state_dict(obj.state_dict(), n_states=2, iteration=1)
+    c = obj.mixing_matrix
+    roots = f.real.new_tensor(ev.diagnostics["ritz_energies"]) + 1j * f.real.new_tensor(
+        ev.diagnostics["projected_energies_imag"]
+    )
+    torch.testing.assert_close(action @ c, (gram @ c) * roots, atol=1e-10, rtol=1e-10)
+
+    class BornQuadrature(GuidedMixture):
+        def sample_measure(self, space, target, **kw):
+            p = f[:, target.column].abs().square()
+            return MeasureBatch(ids, p.log(), weights=p), None
+
+    separate = MultiState(
+        space, model=family, sampling=BornQuadrature(guide_strength=0.0), n_samples=4
+    )
+    exact = MultiState(space, model=family, sampling=ExactSum())
+    for mode, mix in (
+        ("subspace", None),
+        ("subspace", "ritz"),
+        ("diagonal", "ritz"),
+        ("diagonal", "projected"),
+    ):
+        options = dict(energy_mode=mode, mixing=mix)
+        ref = JointPenalty(**options).evaluate(Dense(space, h), exact)
+        obj = JointPenalty(**options, sampling="independent")
+        ev = obj.evaluate(Dense(space, h), separate)
+        torch.testing.assert_close(ev.loss, ref.loss, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(ev.force, ref.force, atol=1e-10, rtol=1e-10)
+        obj.commit()
+        if mix:
+            columns = f @ obj.mixing_matrix
+            roots = f.real.new_tensor(ev.diagnostics["ritz_energies"])
+            torch.testing.assert_close(
+                f.mH @ h @ columns, (f.mH @ columns) * roots, atol=1e-10, rtol=1e-10
+            )
 
 
 @pytest.mark.distributed

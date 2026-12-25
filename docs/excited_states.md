@@ -78,6 +78,8 @@ under a frozen common measure $q(x) = u(x)/Z_u$. Writing $f = \psi/\sqrt{u}$, $f
 
 ### Route B: Joint subspace optimization (`NES`)
 
+Run the [weighted singlet example](../examples/weighted_nes.py) with PySCF for H₄ or O₂ CAS(8e,6o).
+
 Pass `NES(root_weights=(1.5, 0.75, 0.75))` for three roots in ascending physical energy order. Weights must be finite and strictly positive. Increasing weights have no ordered variational guarantee. Omitted or all-one weights use the original trace algorithm. Exact, Born and guided evaluation preserve the measure and metric. Use guided sampling at movable determinant nodes.
 
 For non-unit weights, `objective_value` reports the weighted loss, `raw_trace` the unweighted sum and `root_energies` individual physical energies. The legacy `physical_energy` keeps the unweighted sum after reduction. With `energy_reduction="mean"`, both loss and `physical_energy` divide by K. To divide by total weight, normalize weights and use `"sum"`. Checkpoints require matching weights. A complex spectrum above tolerance, ill-conditioned basis or unresolved gap between differently weighted roots stops the update. Numerical checks alone cannot establish statistical resolution.
@@ -161,6 +163,14 @@ Independent chains can miss derivatives at moving nodes. When a probe finds a no
 
 A scalar `alpha` applies to every pair. A matrix must be real, symmetric, nonnegative and zero on the diagonal. `AdaptiveAlpha()` smooths energies and local energy standard deviations at rate 0.05. For each pair it uses four times the largest of the absolute smoothed energy gap, the lower head's smoothed deviation and 0.001 in Hamiltonian units. Supplying `alpha_init` also smooths the penalty. For the fixed two-sided objective, `wheeler_lambda_c(energies, weights)` gives the critical uniform penalty, and `wheeler_weights_from_lambda_c(energies, lambda_c)` returns normalized weights.
 
-Use `energy_mode="subspace"` with unit weights to replace the energy sum by the subspace trace. Set `mixing="ritz"` independently to accumulate a change of basis after differentiation and before the optimizer step. Both options require a common measure. Ritz mixing requires a first-order optimizer. The stored basis is `objective.mixing_matrix`. It multiplies the raw amplitude matrix on the right.
+Use `energy_mode="subspace"` with unit weights to replace the energy sum by the subspace trace. Set `mixing="ritz"` independently to accumulate a change of basis after differentiation and before the optimizer step. All mixing modes require a first-order optimizer. The stored basis is `objective.mixing_matrix`. It multiplies the raw amplitude matrix on the right.
 
 The driver commits the step counter, running statistics and mixing matrix together. Keep `atomic_step=True` for rollback. Checkpoints include these fields. Custom `alpha` and `beta` schedules must be pure functions of the committed step. For checkpointing, implement `checkpoint_config()` returning their JSON-compatible settings and include the spin operator and all other training inputs in the checkpoint fingerprint.
+
+### Finite-sample matrix conventions
+
+For a common measure with weights $W$, the projected action $A=F^\dagger W H F$ can be non-Hermitian even for a Hermitian operator. The subspace force uses $A$ by default. Set `subspace_hermitian=True` with `energy_mode="subspace"` to use $(A+A^\dagger)/2$ in its normalization term. Both expressions agree in an exact sum.
+
+With diagonal energies, `mixing="projected"` solves the unsymmetrized generalized eigenproblem. It sorts eigenvalues by real part and reports their imaginary parts, eigenvector condition number and residual. Real models reject eigenvectors with imaginary components above $10^{-8}$. Use `mixing="ritz"` for Hermitian orthonormalization. The two settings have distinct checkpoint identities.
+
+For independent Born chains, the squared amplitude ratios measured on the first chain fix all relative norms in the subspace estimator. The estimated overlap and Hamiltonian are Hermitian averaged before the trace solve. With diagonal energies and `mixing="projected"`, each matrix entry instead uses the reverse chain's norm ratio and the bra chain's local energy, preserving the nonsymmetric estimator. Inspect `scaled_norm_ratios` for the ratios in the working column scales. Missing support, an unresolved overlap spectrum or complex eigenvectors incompatible with real states can invalidate an update. Use a common guided measure when support is uncertain.

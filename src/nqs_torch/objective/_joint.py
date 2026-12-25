@@ -16,6 +16,7 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch.estimator import solve_generalized_ritz
 from nqs_torch.gradient._amplitude import realify_residual
+from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy._action import apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import GuidedMixture
@@ -151,6 +152,41 @@ def _control_config(value):
     return torch.as_tensor(value, dtype=torch.float64).tolist()
 
 
+def _projected_basis(gram, projected, rank_tol, *, independent=False):
+    """Diagonalize the finite-sample projected action without Hermitian averaging."""
+    lengths = gram.diagonal().real.sqrt()
+    overlap = gram / lengths[:, None] / lengths
+    action = projected / lengths[:, None] / lengths
+    spectrum = (
+        torch.linalg.svdvals(overlap).flip(0)
+        if independent
+        else torch.linalg.eigvalsh((overlap + overlap.mH) * 0.5)
+    )
+    if not bool((spectrum[0] > rank_tol * spectrum[-1]) & action.isfinite().all()):
+        raise NumericalValueError("unresolved projected overlap or action")
+    roots, vectors, condition, residual = _ordered_eigensystem(torch.linalg.solve(overlap, action))
+    if not bool(condition.isfinite() & (condition * rank_tol < 1) & residual.isfinite()):
+        raise NumericalValueError("unresolved projected eigenvectors")
+    if not gram.is_complex():
+        if vectors.imag.abs().max() > 1e-8:
+            raise NumericalValueError(
+                "real wavefunctions cannot mix complex projected eigenvectors"
+            )
+        vectors = vectors.real
+    return (
+        vectors / lengths[:, None],
+        roots.real,
+        {
+            (
+                "overlap_singular_values" if independent else "normalized_gram_eigenvalues"
+            ): spectrum.tolist(),
+            "ritz_residual": float(residual),
+            "projected_eigenvector_condition": float(condition),
+            "projected_energies_imag": roots.imag.tolist(),
+        },
+    )
+
+
 def _ritz(gram, projected, rank_tol):
     try:
         result = solve_generalized_ritz(
@@ -176,6 +212,39 @@ def _ritz(gram, projected, rank_tol):
     )
 
 
+def _independent_basis(packed, norms, rank_tol, mode):
+    """Cross moments with one independent scale per sampling density.
+
+    The first two blocks contain <F_i* F_j> and <F_i* B_j> on chain i.
+    Independent chains have no common absolute normalization. Use the squared
+    ratios from a single anchor for the subspace trace, or the pair estimates
+    from the opposite chain for an unsymmetrized projected mixing step.
+    """
+    k = len(norms)
+    ratio = packed[:k] / norms[:, None]
+    norm_ratio = packed[2 * k : 3 * k].real / norms[:, None]
+    if not bool((norm_ratio.isfinite() & (norm_ratio > 0)).all()):
+        raise NumericalValueError("independent-chain norm ratios are unresolved")
+    if mode == "projected":
+        factors = norm_ratio.T.sqrt()
+        # Estimate <B_i|F_j> via the local energy on the i-th chain.
+        action = packed[3 * k : 4 * k] / norms[:, None] * factors
+        vectors, roots, info = _projected_basis(ratio * factors, action, rank_tol, independent=True)
+        correction = None
+    else:
+        anchor = norm_ratio[0].rsqrt()
+        factors = anchor[None, :] / anchor[:, None]
+        overlap = ratio * factors
+        action = packed[k : 2 * k] / norms[:, None] * factors
+        overlap = (overlap + overlap.mH) * 0.5
+        action = (action + action.mH) * 0.5
+        vectors, roots, info = _ritz(overlap, action, rank_tol)
+        inv = vectors @ vectors.mH
+        correction = (factors.T * inv, factors.T * (inv @ action @ inv))
+    info["scaled_norm_ratios"] = norm_ratio.tolist()
+    return factors[0, :, None] * vectors, roots, info, correction
+
+
 class JointPenalty:
     """Train all heads with a common physical measure or independent Born chains.
 
@@ -198,16 +267,19 @@ class JointPenalty:
         sampling="common",
         energy_mode="diagonal",
         mixing=None,
+        subspace_hermitian=False,
         rank_tol=1e-12,
     ):
         if sides not in ("one", "both") or sampling not in ("common", "independent"):
             raise ValueError(
                 "expected sides='one' or 'both' and sampling='common' or 'independent'"
             )
-        if energy_mode not in ("diagonal", "subspace") or mixing not in (None, "ritz"):
+        if energy_mode not in ("diagonal", "subspace") or mixing not in (None, "ritz", "projected"):
             raise ValueError("invalid joint energy mode or mixing")
-        if sampling == "independent" and (energy_mode == "subspace" or mixing is not None):
-            raise ValueError("subspace energy and Ritz mixing require a common measure")
+        if subspace_hermitian and energy_mode != "subspace":
+            raise ValueError("subspace_hermitian requires subspace energy")
+        if mixing == "projected" and energy_mode == "subspace":
+            raise ValueError("subspace energy uses Hermitian Ritz roots for mixing")
         self.energy_weights = None if energy_weights is None else tuple(map(float, energy_weights))
         if self.energy_weights is not None:
             if not all(isfinite(w) and w > 0 for w in self.energy_weights):
@@ -221,6 +293,9 @@ class JointPenalty:
         self.spin_operator = spin_operator
         self.energy_mode = energy_mode
         self.mixing = mixing
+        self.subspace_hermitian = bool(
+            subspace_hermitian or (sampling == "independent" and energy_mode == "subspace")
+        )
         self.rank_tol = _rank_tolerance(rank_tol)
         self._state = {"step": 0, "ema": None, "mix": None}
         self._pending = None
@@ -236,6 +311,7 @@ class JointPenalty:
             energy_mode=self.energy_mode,
             mixing=self.mixing,
             rank_tol=self.rank_tol,
+            **({"subspace_hermitian": True} if self.subspace_hermitian else {}),
         )
 
     def state_dict(self):
@@ -250,7 +326,7 @@ class JointPenalty:
             or state["step"] < 0
         ):
             raise ValueError("invalid JointPenalty state")
-        if (state["mix"] is not None) != (state["step"] > 0 and self.mixing == "ritz"):
+        if (state["mix"] is not None) != (state["step"] > 0 and self.mixing is not None):
             raise ValueError("inconsistent Ritz mixing state")
         if (state["ema"] is not None) != (
             state["step"] > 0 and isinstance(self.alpha, AdaptiveAlpha)
@@ -394,6 +470,10 @@ class JointPenalty:
             # One collective for all pair moments, including the optional spin diagonal.
             weighted = (mass.square() * f).mH
             moments = [weighted @ f, weighted @ h]
+            if independent and (self.energy_mode == "subspace" or self.mixing):
+                moments.append((mass.square().T @ f.abs().square()).to(dtype))
+                if self.mixing == "projected":
+                    moments.append((mass.square() * h).mH @ f)
             if self.spin_operator is not None:
                 moments.append((weighted.T * spin).sum(0, keepdim=True))
             packed = parallel.sum_(torch.cat(moments))
@@ -442,15 +522,32 @@ class JointPenalty:
             ritz_info = {}
             next_mix = None
             if self.energy_mode == "subspace" or self.mixing:
-                lengths = norms.sqrt()
-                vectors, roots, ritz_info = before_collective(_ritz, gram, projected, self.rank_tol)
-                if self.energy_mode == "subspace":
-                    energy = roots.sum()
-                    inv = vectors @ vectors.mH
-                    source += mass * ((h - f @ (inv @ projected)) @ inv) * lengths
+                if independent:
+                    basis, roots, ritz_info, correction = before_collective(
+                        _independent_basis, packed, norms, self.rank_tol, self.mixing
+                    )
+                    if self.energy_mode == "subspace":
+                        energy = roots.sum()
+                        left, right = correction
+                        source += scale * (h @ left - f @ right)
+                else:
+                    lengths = norms.sqrt()
+                    solve_basis = _projected_basis if self.mixing == "projected" else _ritz
+                    vectors, roots, ritz_info = before_collective(
+                        solve_basis, gram, projected, self.rank_tol
+                    )
+                    basis = vectors * lengths[0]
+                    if self.energy_mode == "subspace":
+                        energy = roots.sum()
+                        inv = vectors @ vectors.mH
+                        matrix = (
+                            (projected + projected.mH) * 0.5
+                            if self.subspace_hermitian
+                            else projected
+                        )
+                        source += mass * ((h - f @ (inv @ matrix)) @ inv) * lengths
                 if self.mixing:
-                    next_mix = vectors
-                    next_mix = next_mix * ((scales.min() - scales).exp() * lengths[0])[:, None]
+                    next_mix = basis * (scales.min() - scales).exp()[:, None]
                     if mix is not None:
                         next_mix = mix.to(dtype) @ next_mix
                     next_mix = parallel.broadcast_object(
