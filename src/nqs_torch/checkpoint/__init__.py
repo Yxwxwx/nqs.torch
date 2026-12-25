@@ -530,6 +530,10 @@ def _excited_identity(driver, fingerprint):
     replica_order = getattr(sampling, "replica_order", "cyclic")
     if replica_order != "cyclic":
         identity["sampling_replica_order"] = replica_order
+    if hasattr(driver.objective, "checkpoint_config"):
+        config = driver.objective.checkpoint_config()
+        if config:
+            identity["objective_config"] = config
     if getattr(driver.objective, "coalesce_tuples", False):
         identity["objective_coalesce_tuples"] = True
     fixed_scales = getattr(sampling, "fixed_component_log_scales", None)
@@ -646,7 +650,16 @@ def _save_excited_checkpoint(driver, path, *, fingerprint):
                         "rank_tol": getattr(driver.objective, "rank_tol", None),
                         "coalesce_tuples": getattr(driver.objective, "coalesce_tuples", None),
                         "betas": list(getattr(driver.objective, "_beta_tuple", ())),
+                        **(
+                            driver.objective.checkpoint_config()
+                            if hasattr(driver.objective, "checkpoint_config")
+                            else {}
+                        ),
                     },
+                    "objective_state": driver.objective.state_dict()
+                    if hasattr(driver.objective, "checkpoint_config")
+                    and hasattr(driver.objective, "state_dict")
+                    else None,
                     "beta_schedule": None if sched is None else sched.state_dict(),
                     "preconditioner": solver_meta,
                     "sampling": sampling_meta,
@@ -763,6 +776,16 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         if len(refs) != len(shared["references"]):
             raise ValueError("checkpoint reference count does not match objective")
         exc_meta = shared["excited"]
+        if hasattr(driver.objective, "checkpoint_config"):
+            for key, value in driver.objective.checkpoint_config().items():
+                if exc_meta["objective"].get(key) != value:
+                    raise ValueError(f"checkpoint objective {key} mismatch")
+            if hasattr(driver.objective, "validate_state_dict"):
+                driver.objective.validate_state_dict(
+                    exc_meta.get("objective_state"),
+                    n_states=driver.state.n_states,
+                    iteration=exc_meta["iteration"],
+                )
         saved_tx = exc_meta.get("transaction")
         if isinstance(saved_tx, dict) and "atomic_step" in saved_tx:
             if bool(saved_tx["atomic_step"]) != bool(getattr(driver, "atomic_step", True)):
@@ -832,6 +855,8 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     exc_meta = shared["excited"]
     driver.iteration = int(exc_meta["iteration"])
     driver.root_history = list(exc_meta.get("root_history", ()))
+    if exc_meta.get("objective_state") is not None:
+        driver.objective.load_state_dict(exc_meta["objective_state"])
     sched = getattr(driver.objective, "beta_schedule", None)
     if sched is not None and exc_meta.get("beta_schedule") is not None:
         sched.load_state_dict(exc_meta["beta_schedule"])

@@ -15,6 +15,7 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy._action import (
     ActionMethod,
     born_local_matrix,
@@ -57,15 +58,7 @@ def _matrix_statistics(means, masses):
         means = torch.view_as_complex(scaled)
 
     mean = (means * masses[:, None, None]).sum(0)
-    vals, vecs = torch.linalg.eig(mean)
-    peak = torch.view_as_real(mean).abs().amax().clamp_min(1.0)
-    scaled_mean = torch.view_as_complex(torch.view_as_real(mean) / peak)
-    scaled_vals = torch.view_as_complex(torch.view_as_real(vals) / peak)
-    floor = peak.reciprocal() if scale is None else peak.reciprocal() / scale
-    residual = (scaled_mean @ vecs - vecs * scaled_vals).norm()
-    residual = residual / scaled_mean.norm().clamp_min(floor)
-
-    vals = vals[vals.real.argsort()]
+    vals, _, condition, residual = _ordered_eigensystem(mean, scale=scale)
     errors = None
     if len(means) > 1:
         omit = (mean - masses[:, None, None] * means) / (1 - masses[:, None, None])
@@ -88,7 +81,7 @@ def _matrix_statistics(means, masses):
             raise NumericalValueError(
                 "Born NES spectrum or block errors exceed the floating-point range"
             )
-    return mean, vals, errors, float(torch.linalg.cond(vecs)), float(residual)
+    return mean, vals, errors, float(condition), float(residual)
 
 
 @torch.no_grad()

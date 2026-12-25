@@ -388,17 +388,20 @@ def det_action(
     return (result, diagnostics) if return_diagnostics else result
 
 
-def det_and_action(phi, action, *, structural_nodes=None, return_diagnostics=False):
+def det_and_action(
+    phi, action, *, structural_nodes=None, return_diagnostics=False, matrix_action=False
+):
     """Evaluate the determinant and its action from the same factorization."""
     if phi.shape != action.shape or phi.ndim < 2 or phi.shape[-1] != phi.shape[-2]:
         raise ValueError("det_and_action expects matching [..., M, M] tensors")
     dtype = torch.promote_types(phi.dtype, action.dtype)
     phi, action = phi.to(dtype), action.to(dtype)
     det, cof, suspect = node_safe_det_and_cofactors(phi)
-    result = (cof * action).sum(dim=(-1, -2))
+    result = cof.mT @ action if matrix_action else (cof * action).sum(dim=(-1, -2))
     if structural_nodes is not None:
         det = det.masked_fill(structural_nodes, 0)
-        result = result.masked_fill(structural_nodes, 0)
+        mask = structural_nodes[..., None, None] if matrix_action else structural_nodes
+        result = result.masked_fill(mask, 0)
     diagnostics = {}
     if return_diagnostics:
         diagnostics = {

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from math import log
+from math import isfinite, log
+from numbers import Real
 from typing import Any, Literal
 
 import torch
@@ -27,7 +28,7 @@ from nqs_torch.gradient._amplitude import (
     realify_residual,
     scaled_det_and_action,
 )
-from nqs_torch.linalg import repeated_rows
+from nqs_torch.linalg import _ordered_eigensystem, repeated_rows
 from nqs_torch.local_energy._action import (
     apply_operator,
     born_local_matrix,
@@ -97,6 +98,53 @@ def _global_col_peaks(
     return torch.where(global_p.isfinite(), global_p, torch.zeros_like(global_p))
 
 
+def _root_projector(matrix, weights, *, hermitian=False):
+    """Return V diag(w) V^-1 without discarding complex eigenvectors."""
+    if not bool(matrix.isfinite().all()):
+        raise NumericalValueError("unresolved NES roots: nonfinite matrix")
+    values, vectors, condition, residual = _ordered_eigensystem(matrix, hermitian=hermitian)
+    w = values.real.new_tensor(weights)
+    norm = matrix.norm().clamp_min(1)
+    gaps = values.real.diff()
+    if not bool((condition <= 1e8) & (residual <= 1e-9)):
+        raise NumericalValueError("unresolved NES roots: ill-conditioned eigenbasis")
+    if values.is_complex() and bool((values.imag.abs() > 1e-9 * norm).any()):
+        raise NumericalValueError("unresolved NES roots: complex spectrum")
+    if bool(((gaps <= 1e-10 * norm * condition) & (w.diff() != 0)).any()):
+        raise NumericalValueError("unresolved NES roots: unequal weights across a degeneracy")
+    projector = (
+        (vectors * w) @ vectors.mH
+        if hermitian
+        else torch.linalg.solve(vectors, vectors * w, left=False)
+    )
+    if not matrix.is_complex():
+        if projector.is_complex() and bool(
+            (projector.imag.abs() > 1e-9 * projector.abs().clamp_min(1)).any()
+        ):
+            raise NumericalValueError("unresolved NES roots: nonreal projector")
+        projector = projector.real
+    return projector, {
+        "root_energies": values.real.tolist(),
+        "root_imag": values.imag.tolist() if values.is_complex() else [0.0] * len(values),
+        "raw_trace": float(values.real.sum()),
+        "root_status": "resolved",
+        "gap": gaps.tolist(),
+        "cond": float(condition),
+        "residual": float(residual),
+        "root_weights": list(weights),
+        "nonincreasing_weights": bool((w.diff() <= 0).all()),
+    }
+
+
+def _restore_matrix(matrix, offsets):
+    if offsets is None:
+        return matrix
+    restored = scale_amplitude(matrix, offsets[:, None, :] - offsets[:, :, None])
+    if not bool(restored.isfinite().all()):
+        raise NumericalValueError("NES root matrix exceeds common gauge range")
+    return restored
+
+
 class NES:
     """Natural Excited States joint multi-state objective: E_NES = Tr(S^{-1} H).
 
@@ -106,7 +154,8 @@ class NES:
     - In Monte Carlo (``NESMetropolis``), supports both the pure determinant Born path
       (when non-nodal support holds) and the general node-safe guided amplitude path
       with exact cofactor/row-replacement determinant action and polynomial derivatives.
-    - ``energy_reduction='sum'`` (default) minimizes Tr(S^{-1} H); ``'mean'`` divides
+    - ``root_weights`` gives positive weights in ascending physical energy order.
+    - ``energy_reduction='sum'`` (default) sums weighted roots; ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).
     - ``coalesce_tuples=True`` evaluates repeated unweighted Born tuples once with their count.
       Semistochastic action then shares the stochastic draw across occurrences of a tuple.
@@ -118,6 +167,7 @@ class NES:
         energy_reduction: Literal["sum", "mean"] = "sum",
         rank_tol: float = 1e-12,
         coalesce_tuples: bool = False,
+        root_weights=None,
     ):
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
@@ -125,7 +175,29 @@ class NES:
         self.rank_tol = _rank_tolerance(rank_tol)
         self.coalesce_tuples = coalesce_tuples
 
+        self.root_weights = None
+        self._count = None
+        if root_weights is not None:
+            if isinstance(root_weights, torch.Tensor):
+                if root_weights.ndim != 1:
+                    raise ValueError("root_weights must be a vector")
+                root_weights = root_weights.tolist()
+            w = tuple(root_weights)
+            if not w or any(
+                isinstance(v, bool) or not isinstance(v, Real) or not isfinite(v) or v <= 0
+                for v in w
+            ):
+                raise ValueError("root_weights must contain finite positive real numbers")
+            self._count = len(w)
+            if any(v != 1 for v in w):
+                self.root_weights = tuple(map(float, w))
+
+    def checkpoint_config(self):
+        return {} if self.root_weights is None else {"root_weights": list(self.root_weights)}
+
     def _reduction_factor(self, k: int) -> float:
+        if self._count is not None and self._count != k:
+            raise ValueError("root_weights must have one entry per state")
         return 1.0 if self.energy_reduction == "sum" else 1.0 / float(k)
 
     def evaluate(
@@ -222,7 +294,15 @@ class NES:
             # V_src = R_H S^{-1/2} = (H Psi - Psi M) S^{-1}
             resid_h = h_psi - psi_det @ M
             R_H = resid_h @ S_inv_sqrt
-            V_src = resid_h @ S_inv
+            roots = {}
+            if self.root_weights is None:
+                V_src = resid_h @ S_inv
+            else:
+                whitened = S_inv_sqrt @ H_sub @ S_inv_sqrt
+                projector, roots = _root_projector(whitened, self.root_weights, hermitian=True)
+                R_H = R_H @ projector
+                V_src = R_H @ S_inv_sqrt
+                loss = scale_factor * (projector * whitened.mT).sum().real
 
         def _local_force() -> torch.Tensor:
             if layout.n_parameters == 0 or len(x) == 0:
@@ -394,6 +474,8 @@ class NES:
             "gram_eigenvalues": gram_eigs.tolist(),
             "gram_condition": float((max_e / min_e)),
         }
+        if roots:
+            diag.update(roots, objective_value=float(loss))
         return ObjectiveEvaluation(
             loss=loss.detach(),
             physical_energy=(energy_real * scale_factor).detach(),
@@ -527,6 +609,7 @@ class NES:
             Phi_det,
             B_det,
             tuple_scales,
+            col_offsets,
             col_scale_sum,
             log_u,
             weights,
@@ -575,7 +658,13 @@ class NES:
                 Phi_inv_i = torch.linalg.lu_solve(lu, pivots, eye)
                 eps_loc_i = L_loc_i.diagonal(dim1=-2, dim2=-1).sum(dim=-1)  # [B]
                 return (
-                    (weight_nes_matrix(L_loc_i, weights, col_offsets) if diagnostics else None),
+                    (
+                        _restore_matrix(L_loc_i, col_offsets)
+                        if self.root_weights is not None
+                        else weight_nes_matrix(L_loc_i, weights, col_offsets)
+                        if diagnostics
+                        else None
+                    ),
                     Phi_inv_i,
                     eps_loc_i,
                 )
@@ -587,6 +676,15 @@ class NES:
             energy_real = E_mean.real
             energy_imag = E_mean.imag if E_mean.is_complex() else torch.zeros_like(energy_real)
             loss = energy_real * scale_factor
+            roots = {}
+            if self.root_weights is not None:
+                assert weighted_local is not None
+                mean_matrix = parallel.sum_((weights[:, None, None] * weighted_local).sum(0))
+                projector, roots = _root_projector(mean_matrix, self.root_weights)
+                local = torch.einsum("ij,bji->b", projector, weighted_local)
+                mean = (projector * mean_matrix.mT).sum()
+                delta_eps = local - mean
+                loss = mean.real * scale_factor
             # Wirtinger cotangent on Phi_{i, a} for Re(c^* Tr(Phi^{-1} dPhi)) is c * conj((Phi^{-1})_{a, i}) = c * Phi_inv.mH
             Phi_inv_mH = Phi_inv.mH  # [B, K, K]
 
@@ -803,7 +901,14 @@ class NES:
             "n_tuples_local": batch.n_tuples,
             "n_evaluated_tuples_local": b,
         }
-        if diagnostics:
+        if roots:
+            diag.update(
+                energy_sum_real=float(energy_real),
+                energy_sum_imag=float(energy_imag),
+                nes_direct_eigenvalues_real=roots["root_energies"],
+                nes_direct_eigenvalues_imag=roots["root_imag"],
+            )
+        elif diagnostics:
             # The non-Hermitian diagnostic spectrum requires a collective
             # and a host synchronization. Neither contributes to the force.
             assert weighted_local is not None
@@ -823,6 +928,8 @@ class NES:
                 nes_direct_eigenvalues_real=re[1:],
                 nes_direct_eigenvalues_imag=im[1:],
             )
+        if roots:
+            diag.update(roots, objective_value=float(loss))
         return ObjectiveEvaluation(
             loss=loss.detach(),
             physical_energy=(energy_real * scale_factor).detach(),
@@ -843,6 +950,7 @@ class NES:
         Phi_det: torch.Tensor,
         B_det: torch.Tensor,
         tuple_scales: torch.Tensor,
+        col_offsets: torch.Tensor | None,
         col_scale_sum: torch.Tensor,
         log_u: torch.Tensor,
         weights: torch.Tensor,
@@ -877,17 +985,34 @@ class NES:
                         action,
                         structural_nodes=repeated_rows(x_tuples),
                         return_diagnostics=True,
+                        matrix_action=self.root_weights is not None,
                     )
                     z_loc = scale_amplitude(omega_scaled, multiplier).to(work_dtype)
+                    matrix = None
+                    if self.root_weights is not None:
+                        matrix = scale_amplitude(h_omega_scaled, multiplier[:, None, None])
+                        h_omega_scaled = h_omega_scaled.diagonal(dim1=-2, dim2=-1).sum(-1)
                     k_loc = scale_amplitude(h_omega_scaled, multiplier).to(work_dtype)
                     if tuple_scales.ndim > 1:
                         retry = ~z_loc.isfinite() | ~k_loc.isfinite()
+                        if matrix is not None:
+                            retry |= ~matrix.isfinite().all(dim=(-2, -1))
                         if bool(retry.any()):
                             affected = retry.nonzero().flatten()
                             z_fixed, k_fixed = scaled_det_and_action(
                                 Phi_det[affected], B_det[affected], original[affected]
                             )
                             z_loc[affected], k_loc[affected] = z_fixed, k_fixed
+                            if matrix is not None:
+                                # A column replacement gives one entry of adj(Phi) B even at a node.
+                                for i in range(k):
+                                    replacement = torch.zeros_like(B_det[affected])
+                                    for j in range(k):
+                                        replacement[:, :, i] = B_det[affected, :, j]
+                                        _, matrix[affected, i, j] = scaled_det_and_action(
+                                            Phi_det[affected], replacement, original[affected]
+                                        )
+                                matrix.masked_fill_(repeated_rows(x_tuples)[:, None, None], 0)
                             diag_d["n_scaled_det_fallback"] = len(affected)
                             diag_d["n_zero_det"] += int(
                                 z_fixed.eq(0).sum() - omega_scaled[affected].eq(0).sum()
@@ -901,7 +1026,18 @@ class NES:
                                 raise NumericalValueError(
                                     "normalized NES determinant action exceeds FP64 range"
                                 )
-                    return z_loc, k_loc, diag_d, original, multiplier, entry_boost, range_scale
+                    if matrix is not None:
+                        matrix = _restore_matrix(matrix, col_offsets)
+                    return (
+                        z_loc,
+                        k_loc,
+                        diag_d,
+                        original,
+                        multiplier,
+                        entry_boost,
+                        range_scale,
+                        matrix,
+                    )
                 return (
                     torch.empty(0, dtype=work_dtype, device=device),
                     torch.empty(0, dtype=work_dtype, device=device),
@@ -910,11 +1046,19 @@ class NES:
                     multiplier,
                     entry_boost,
                     range_scale,
+                    B_det,
                 )
 
-            z_det, k_det, act_diag, original_multiplier, log_multiplier, boost, range_scale = (
-                before_collective(_local_guided_det)
-            )
+            (
+                z_det,
+                k_det,
+                act_diag,
+                original_multiplier,
+                log_multiplier,
+                boost,
+                range_scale,
+                local,
+            ) = before_collective(_local_guided_det)
 
             N = parallel.sum_((weights * z_det.abs().square()).sum()).real
             if not torch.isfinite(N) or N <= 0:
@@ -927,6 +1071,17 @@ class NES:
             loss = energy_real * scale_factor
 
             source = (k_det - Ec * z_det) / N
+            roots = {}
+            if self.root_weights is not None:
+                assert local is not None
+                mean_matrix = (
+                    parallel.sum_(((weights * z_det.conj())[:, None, None] * local).sum(0)) / N
+                )
+                projector, roots = _root_projector(mean_matrix, self.root_weights)
+                weighted_action = torch.einsum("ij,bji->b", projector, local)
+                mean = (projector * mean_matrix.mT).sum()
+                source = (weighted_action - mean * z_det) / N
+                loss = mean.real * scale_factor
             # Project out floating-point drift along z_det
             z_dot_v = parallel.sum_((weights * z_det.conj() * source).sum())
             source = source - (z_dot_v / N) * z_det
@@ -1203,6 +1358,8 @@ class NES:
             "energy_sum_imag": float(energy_imag.item()),
             **act_diag,
         }
+        if roots:
+            diag.update(roots, objective_value=float(loss))
         return ObjectiveEvaluation(
             loss=loss.detach(),
             physical_energy=(energy_real * scale_factor).detach(),

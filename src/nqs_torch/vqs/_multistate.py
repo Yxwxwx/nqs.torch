@@ -348,6 +348,8 @@ class MultiState:
                 local_tuples = len(self._fixed_tuple_batch.configurations)
             physical_eval_rows_local = local_tuples * k
             sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
+            if getattr(objective, "root_weights", None) is not None:
+                sample_bytes += 96 * local_tuples * k * k
             # MC NES scalar determinant derivative produces B (real) or 2B (complex) residual rows,
             # whereas physical forward evaluation visits B * K configurations.
             design_rows_local = ri_factor * local_tuples
