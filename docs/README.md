@@ -53,7 +53,7 @@ All 16 scripts in `examples/` are self-contained and default to CPU. Run `python
 | Topic | Guide |
 | --- | --- |
 | Built-in ansätze, `SpinAdaptedNNBF`, and `nqs_torch.wavefunction` adapters | [Wavefunction models and extension points](models.md) |
-| Finite-group 1D symmetry projection (`SymmetryProjected`, recommended for lattice sectors) | [Finite-group symmetry projection](symmetry_projected.md) |
+| Finite-group 1D symmetry projection (`SymmetryProjected`, recommended for lattice & QC symmetry sectors) | [Finite-group symmetry projection](symmetry_projected.md) |
 | Opt-in single-state one-step Lanczos post-processing (`OneStepLanczos`) | [One-step Lanczos post-processing](one_step_lanczos.md) |
 | Opt-in model-space Rayleigh–Ritz readout (`ModelSpaceRefinement`) | [Model-space refinement](model_space_refinement.md) |
 | Region/role mixed precision, certified INT8 projection, and CUDA Graphs | [Wavefunction compute precision](precision.md) |

@@ -1,4 +1,4 @@
-"""Focused regression suite for nqs_torch.models.SymmetryProjected (8 collected cases)."""
+"""Focused regression suite for nqs_torch.models.SymmetryProjected (9 collected cases)."""
 
 from __future__ import annotations
 
@@ -493,3 +493,165 @@ def test_sym_8_commuting_energy_shortcut_broken_symmetry_and_non_enumeration():
         assert out.shape == (3,)
     finally:
         space.index.unrank = orig_unrank
+
+
+def test_sym_9_qc_orbital_phases_spin_flip_and_abelian_pg(tmp_path: Path):
+    """QC symmetries on layout='sz': spin-flip singlet/triplet, AbelianPG irreps, complex phases x perm x spin-flip."""
+    # 1. Spin-flip on 3 spatial orbitals, 2 electrons, Sz=0 (dim = 9: 3 doubly-occ + 6 open-shell)
+    drv = HamiltonianDriver()
+    drv.set_symmetry_groups("U1Fermi", "U1")
+    Q = drv.Q
+    drv.initialize_system(n_sites=3, target=Q(2, 0))
+    basis = [(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]
+    ops = {"": np.eye(4)}
+    drv.ghamil = drv.get_custom_hamiltonian([basis] * 3, [ops] * 3)
+    space3 = drv.get_hamiltonian(drv.expr_builder().finalize()).space
+    all_x3 = space3.index.unrank(torch.arange(space3.index.dimension, dtype=torch.int64))
+    d3 = len(all_x3)
+    assert d3 == 9
+
+    def _build_P(factory, space, all_x):
+        dim = len(all_x)
+        P = np.zeros((dim, dim), dtype=np.complex128)
+        for j in range(dim):
+            e_j = torch.zeros(dim, dtype=torch.complex128)
+            e_j[j] = 1.0
+            proj = factory(_TableWavefunction(space, e_j))
+            P[:, j] = proj.amplitude(all_x).detach().numpy()
+        return P
+
+    P_sing = _build_P(lambda m: SymmetryProjected.from_spin_flip(m, parity=-1), space3, all_x3)
+    P_trip = _build_P(lambda m: SymmetryProjected.from_spin_flip(m, parity=+1), space3, all_x3)
+    np.testing.assert_allclose(P_sing @ P_sing, P_sing, atol=1e-12)
+    np.testing.assert_allclose(P_sing.conj().T, P_sing, atol=1e-12)
+    np.testing.assert_allclose(P_trip @ P_trip, P_trip, atol=1e-12)
+    np.testing.assert_allclose(P_sing + P_trip, np.eye(d3), atol=1e-12)
+    np.testing.assert_allclose(P_sing @ P_trip, np.zeros((d3, d3)), atol=1e-12)
+    # 3 doubly-occupied + 3 open-shell singlets = 6 singlets; 3 open-shell triplets
+    assert np.linalg.matrix_rank(P_sing, tol=1e-10) == 6
+    assert np.linalg.matrix_rank(P_trip, tol=1e-10) == 3
+
+    # Verify doubly-occupied |3,0,0> and open-shell singlet/triplet vectors explicitly
+    idx_300 = int(space3.index.rank(torch.tensor([[3, 0, 0]], dtype=torch.int64)).item())
+    idx_120 = int(space3.index.rank(torch.tensor([[1, 2, 0]], dtype=torch.int64)).item())
+    idx_210 = int(space3.index.rank(torch.tensor([[2, 1, 0]], dtype=torch.int64)).item())
+    v_300 = np.eye(d3)[idx_300]
+    v_os_s = (np.eye(d3)[idx_120] - np.eye(d3)[idx_210]) / np.sqrt(2.0)
+    v_os_t = (np.eye(d3)[idx_120] + np.eye(d3)[idx_210]) / np.sqrt(2.0)
+    np.testing.assert_allclose(P_sing @ v_300, v_300, atol=1e-12)
+    np.testing.assert_allclose(P_sing @ v_os_s, v_os_s, atol=1e-12)
+    np.testing.assert_allclose(P_trip @ v_os_t, v_os_t, atol=1e-12)
+    np.testing.assert_allclose(P_sing @ v_os_t, np.zeros(d3), atol=1e-12)
+
+    # 2. AbelianPG (C2v: irreps 0,1,2,3) on 4 orbitals, 2 electrons, Sz=0
+    drv4 = HamiltonianDriver()
+    drv4.set_symmetry_groups("U1Fermi", "U1")
+    Q4 = drv4.Q
+    drv4.initialize_system(n_sites=4, target=Q4(2, 0))
+    b4 = [(Q4(0, 0), 1), (Q4(1, 1), 1), (Q4(1, -1), 1), (Q4(2, 0), 1)]
+    drv4.ghamil = drv4.get_custom_hamiltonian([b4] * 4, [ops] * 4)
+    space4 = drv4.get_hamiltonian(drv4.expr_builder().finalize()).space
+    all_x4 = space4.index.unrank(torch.arange(space4.index.dimension, dtype=torch.int64))
+    d4 = len(all_x4)
+    orb_irreps = [0, 1, 2, 3]
+    # Exact XOR irrep per determinant (doubly occupied contributes 0 since r^r = 0)
+    det_irrep = np.zeros(d4, dtype=np.int64)
+    for idx, row in enumerate(all_x4.tolist()):
+        ir = 0
+        for site, occ_code in enumerate(row):
+            if occ_code in (1, 2):
+                ir ^= orb_irreps[site]
+        det_irrep[idx] = ir
+
+    P_sum = np.zeros((d4, d4), dtype=np.complex128)
+    for tgt in range(4):
+        P_t = _build_P(
+            lambda m, t=tgt: SymmetryProjected.from_abelian_irreps(
+                m, orbital_irreps=orb_irreps, target_irrep=t, layout="sz"
+            ),
+            space4,
+            all_x4,
+        )
+        expected_diag = np.diag((det_irrep == tgt).astype(np.complex128))
+        np.testing.assert_allclose(P_t, expected_diag, atol=1e-12)
+        P_sum += P_t
+    np.testing.assert_allclose(P_sum, np.eye(d4), atol=1e-12)
+
+    # 3. Direct product: C4 permutation with complex orbital phases x Z2 spin-flip (|G| = 8)
+    # Generator g1: shift i -> (i+1)%4 with uniform phase i on every orbital (eta_{g1}(j) = i),
+    # so eta_{g1^k}(j) = i^k and (p_{g1^k}, i^k) is a closed C4 group.
+    perms_c4 = _c4_perms()
+    phases_c4 = torch.tensor([1.0, 1j, -1.0, -1j], dtype=torch.complex128)[:, None].expand(4, 4)
+    chi_c4 = torch.exp((2j * np.pi / 4.0) * torch.arange(4, dtype=torch.float64))
+    perms_8 = torch.cat([perms_c4, perms_c4], dim=0)
+    phases_8 = torch.cat([phases_c4, phases_c4], dim=0)
+    flips_8 = torch.tensor([False] * 4 + [True] * 4, dtype=torch.bool)
+    chi_8 = torch.cat([chi_c4, -chi_c4], dim=0)
+
+    P_8 = _build_P(
+        lambda m: SymmetryProjected(
+            m,
+            permutations=perms_8,
+            characters=chi_8,
+            orbital_phases=phases_8,
+            spin_flips=flips_8,
+            layout="sz",
+            group_chunk_size=3,
+        ),
+        space4,
+        all_x4,
+    )
+    np.testing.assert_allclose(P_8 @ P_8, P_8, atol=1e-12)
+    np.testing.assert_allclose(P_8.conj().T, P_8, atol=1e-12)
+    assert np.linalg.matrix_rank(P_8, tol=1e-10) > 0
+
+    # Autograd + save/load roundtrip with orbital_phases & spin_flips
+    torch.manual_seed(91)
+    vals = torch.randn(d4, dtype=torch.complex128)
+    base = _TableWavefunction(space4, vals)
+    proj = SymmetryProjected(
+        base,
+        permutations=perms_8,
+        characters=chi_8,
+        orbital_phases=phases_8,
+        spin_flips=flips_8,
+        layout="sz",
+        group_chunk_size=3,
+    )
+    assert not proj.real_amplitudes
+    loss = proj.amplitude(all_x4).abs().pow(2).sum()
+    loss.backward()
+    assert base.values.grad is not None and torch.isfinite(base.values.grad).all()
+
+    ckpt = tmp_path / "qc_sym.pt"
+    proj.save(ckpt)
+    reloaded = SymmetryProjected.load(
+        ckpt, model=lambda: _TableWavefunction(space4, torch.zeros_like(vals)), space=space4
+    )
+    torch.testing.assert_close(
+        reloaded.amplitude(all_x4), proj.amplitude(all_x4), atol=1e-12, rtol=0
+    )
+
+    # 4. Validation errors
+    with pytest.raises(ValueError, match="unit modulus"):
+        SymmetryProjected(
+            base,
+            orbital_phases=torch.full((1, 4), 2.0, dtype=torch.float64),
+            layout="sz",
+        )
+    with pytest.raises(ValueError, match="only supported for layout='sz'"):
+        SymmetryProjected(
+            base,
+            permutations=torch.arange(4).unsqueeze(0),
+            spin_flips=torch.tensor([False]),
+            layout="unsigned",
+        )
+    # Non-closed phase composition: g1 has phase [1, -1, 1, 1] and swaps 0<->1,
+    # so g1^2 = (id, [-1, -1, 1, 1]) != (id, [1, 1, 1, 1])
+    with pytest.raises(ValueError, match="not closed"):
+        SymmetryProjected(
+            base,
+            permutations=torch.tensor([[0, 1, 2, 3], [1, 0, 2, 3]], dtype=torch.int64),
+            orbital_phases=torch.tensor([[1, 1, 1, 1], [1, -1, 1, 1]], dtype=torch.float64),
+            layout="sz",
+        )

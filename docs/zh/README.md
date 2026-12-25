@@ -53,7 +53,7 @@
 | 主题 | 文档 |
 | --- | --- |
 | 内置模型、`SpinAdaptedNNBF` 与 `nqs_torch.wavefunction` 扩展接口 | [波函数模型与扩展接口](models.md) |
-| 有限群一维对称性投影（`SymmetryProjected`，格点对称扇区推荐默认开启） | [有限群对称性投影](symmetry_projected.md) |
+| 有限群一维对称性投影（`SymmetryProjected`，格点与量子化学对称扇区推荐默认开启） | [有限群对称性投影](symmetry_projected.md) |
 | 单基态一步 Lanczos 后处理（`OneStepLanczos`，默认关闭、按需开启） | [单基态一步 Lanczos 后处理](one_step_lanczos.md) |
 | 模型空间 Rayleigh–Ritz 读出（`ModelSpaceRefinement`，默认关闭、按需开启） | [模型空间后处理读出](model_space_refinement.md) |
 | 按模块/角色混合精度、认证 INT8 投影与 CUDA Graph 重放 | [波函数计算精度](precision.md) |
