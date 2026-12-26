@@ -1012,7 +1012,7 @@ def test_indexed_spin_tiles(native_namespace):
         pytest.skip("requires indexed spin inference")
     op = native_namespace.indexed_spin_slogdet
     gen = torch.Generator(device="cuda").manual_seed(284)
-    for n in (8, 11, 16):
+    for n in (8, 9, 10, 11, 12, 16):
         a = torch.randn(13, 3, n + 3, n, generator=gen, dtype=torch.float64, device="cuda")
         a[:, :, :n].diagonal(dim1=-2, dim2=-1).add_(n)
         a[0].zero_()
@@ -1035,6 +1035,20 @@ def test_indexed_spin_tiles(native_namespace):
         if torch.cuda.get_device_capability() == (7, 0):
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
             torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
+        if n <= 11:
+            # The larger batch streams individual rows instead of using half warps.
+            repeat = 23
+            for trial in (factors, torch.ones_like(factors)):
+                if trial is not factors:
+                    a[1, :, 0, 1] = a[1, :, 0, 0]
+                    a[2].mul_(1e-150)
+                    a[3].mul_(1e150)
+                small = op(a, modes, trial, src)
+                large = op(a, modes.repeat(repeat, 1), trial, src.repeat(repeat))
+                for x, y in zip(small, large, strict=True):
+                    torch.testing.assert_close(x.repeat(repeat, 1), y, rtol=0, atol=0)
+            modes = modes.repeat(repeat, 1)
+            src = src.repeat(repeat)
         src[0] = -1
         modes[-1, 0] = 2 * a.size(2)
         _, bad = op(a, modes, factors, src)

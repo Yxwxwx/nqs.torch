@@ -322,6 +322,94 @@ __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const
     }
 }
 
+// Stream one row at a time. For small orders the triangular multipliers
+// fit in one thread, avoiding both a global gather and inter-lane shuffles.
+template <int N>
+__global__ void indexed_row_lu(const double* __restrict__ a, const int64_t* modes,
+                               const double* factors, double* sign, double* logs, int count,
+                               int terms, const int64_t* source, int sets, int sites, int64_t rows) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= count)
+        return;
+    const int matrix = j / terms, row = matrix / sets, set = matrix % sets, term = j % terms;
+    const int64_t b = source[row];
+    bool invalid = b < 0 || b >= rows;
+    bool negative = false, zero = false;
+    int pivot[N], order[N];
+    double diag[N], ratio[N][N];
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        order[k] = k;
+        diag[k] = 1.;
+    }
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const int64_t mode = modes[int64_t(row) * N + i];
+        invalid |= mode < 0 || mode >= 2 * sites;
+        double v[N];
+#pragma unroll
+        for (int k = 0; k < N; k++) {
+            v[k] = invalid ? 0.
+                           : a[((b * sets + set) * sites + (mode >> 1)) * N + k] *
+                                 factors[(int64_t(term) * 2 + (mode & 1)) * N + k];
+        }
+        // Apply previous column interchanges before each elimination.
+#pragma unroll
+        for (int h = 0; h < i; h++) {
+            double d = v[h];
+#pragma unroll
+            for (int k = h + 1; k < N; k++)
+                if (k == pivot[h])
+                    d = v[k];
+#pragma unroll
+            for (int k = h + 1; k < N; k++)
+                v[k] = (k == pivot[h] ? v[h] : v[k]) - ratio[h][k] * d;
+        }
+        double peak = -1.;
+#pragma unroll
+        for (int k = i; k < N; k++) {
+            invalid |= !isfinite(v[k]);
+            peak = fmax(peak, fabs(v[k]));
+        }
+        // Tie breaks and the log reduction follow the original column order.
+        int original = N;
+#pragma unroll
+        for (int k = i; k < N; k++)
+            original = min(original, fabs(v[k]) == peak ? order[k] : N);
+        int p = i;
+        double d = v[i];
+#pragma unroll
+        for (int k = i + 1; k < N; k++) {
+            if (order[k] == original) {
+                d = v[k];
+                p = k;
+                order[k] = order[i];
+            }
+        }
+        negative ^= (d < 0) ^ (p != i);
+        zero |= d == 0;
+        pivot[i] = p;
+#pragma unroll
+        for (int k = 0; k < N; k++)
+            if (k == original)
+                diag[k] = d;
+#pragma unroll
+        for (int k = i + 1; k < N; k++)
+            ratio[i][k] = d == 0 ? 0 : (k == p ? v[i] : v[k]) / d;
+    }
+#pragma unroll
+    for (int k = 0; k < N; k++)
+        diag[k] = log(fabs(diag[k]));
+#pragma unroll
+    for (int stride = 8; stride > 0; stride /= 2) {
+#pragma unroll
+        for (int k = 0; k < stride && k + stride < N; k++)
+            diag[k] += diag[k + stride];
+    }
+    sign[j] = zero ? 0. : (negative ? -1. : 1.);
+    logs[j] = invalid ? CUDART_NAN : diag[0];
+}
+
 template <bool Indexed>
 std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at::Tensor& spins,
                                              const at::Tensor& factors, const at::Tensor& source) {
@@ -357,7 +445,20 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
     if (b) {
         const int matrices = b * sets * terms;
         auto launch = [&](auto order) {
-            spin_polar<decltype(order)::value, Indexed>
+            constexpr int N = decltype(order)::value;
+            // Volta needs enough independent matrices to fill the SMs.
+            if constexpr (Indexed && N <= 11) {
+                if (matrices >= 12288) {
+                    indexed_row_lu<N>
+                        <<<(matrices + 127) / 128, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                            spatial.const_data_ptr<double>(), spins.const_data_ptr<int64_t>(),
+                            factors.const_data_ptr<double>(), signs.data_ptr<double>(),
+                            logs.data_ptr<double>(), matrices, terms, indices, sets, sites,
+                            spatial.size(0));
+                    return;
+                }
+            }
+            spin_polar<N, Indexed>
                 <<<(matrices + 7) / 8, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
                     spatial.const_data_ptr<double>(), spins.const_data_ptr<int64_t>(),
                     factors.const_data_ptr<double>(), signs.data_ptr<double>(),
