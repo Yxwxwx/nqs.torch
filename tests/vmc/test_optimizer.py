@@ -608,6 +608,11 @@ def test_p3_symmetric_gram_cg_blocks_nystrom_pipecgrr_and_implicit_dual():
     g_sym = symmetric_gram(x_mat, block=7)
     torch.testing.assert_close(g_sym, g_ref, atol=1e-13, rtol=1e-12)
     assert torch.equal(g_sym, g_sym.T)
+    partial = symmetric_gram(x_mat[:, :5])
+    assert torch.equal(partial, partial.T)
+    symmetric_gram(x_mat[:, 5:], block=7, out=partial, accumulate=True)
+    torch.testing.assert_close(partial, g_ref, atol=1e-13, rtol=1e-12)
+    assert torch.equal(partial, partial.T)
 
     # 2. Block-checked CG (check_every=4) vs check_every=1, breakdown, and exact-zero hit
     u_mat, _ = torch.linalg.qr(torch.randn((64, 64), generator=gen, dtype=torch.float64))

@@ -54,6 +54,14 @@ def select_gram_tile(
     return min(chosen, upper)
 
 
+def _mirror_cpu_diagonal(tile):
+    # CPU BLAS can round the two halves of a diagonal block differently.
+    if tile.device.type == "cpu":
+        for i in range(1, len(tile)):
+            tile[:i, i].copy_(tile[i, :i])
+    return tile
+
+
 def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
     """Compute symmetric matrix @ matrix.T exploiting lower-triangular symmetry for large GEMMs."""
     m, p = matrix.shape
@@ -63,8 +71,8 @@ def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
         if m < 1024 or p < 512:
             if accumulate:
                 assert out is not None
-                return out.addmm_(matrix, matrix.T)
-            return torch.mm(matrix, matrix.T, out=out)
+                return _mirror_cpu_diagonal(out.addmm_(matrix, matrix.T))
+            return _mirror_cpu_diagonal(torch.mm(matrix, matrix.T, out=out))
         # Target 6-8 blocks along each axis (~56-58% of full GEMM FLOPs) with >=512 block size.
         block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
     if out is None:
@@ -81,6 +89,8 @@ def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
                 torch.mm(row_i, matrix[j:j_end].T, out=tile)
             if j < i:
                 out[j:j_end, i:i_end].copy_(tile.T)
+            else:
+                _mirror_cpu_diagonal(tile)
     return out
 
 
