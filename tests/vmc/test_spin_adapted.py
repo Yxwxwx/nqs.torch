@@ -1061,6 +1061,7 @@ def test_indexed_spin_tiles(native_namespace):
 @torch.no_grad()
 def test_indexed_spin_dispatch(distributed_device, monkeypatch):
     from nqs_torch import _native
+    from nqs_torch._kernels.native.cuda.local_energy import unique
 
     device = distributed_device
     original = _native.native_operator
@@ -1086,6 +1087,18 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
 
         return capture
 
+    hashed = []
+    native_unique = unique.try_unique_codes
+
+    def pack(codes):
+        if not enabled:
+            return None
+        result = native_unique(codes)
+        assert result is not None
+        hashed.append(len(codes))
+        return result
+
+    monkeypatch.setattr(unique, "try_unique_codes", pack)
     monkeypatch.setattr(_native, "native_operator", lookup)
     for rep in ("electron", "hole"):
         space = _sz(12, 10 if rep == "electron" else 14, 0)
@@ -1102,12 +1115,14 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         x = space.index.unrank(ids)
         x = torch.cat((x, ((x & 1) << 1) | (x >> 1)))
         shift = torch.linspace(-3, 1, len(x), device=device, dtype=torch.float64)
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+        hashed.clear()
         enabled = False
         reference = model.amplitude(x, log_scale=shift)
         calls.clear()
         enabled = True
         actual = model.amplitude(x, log_scale=shift)
-        assert sum(calls) == len(x)
+        assert sum(hashed) == sum(calls) == len(x)
         torch.testing.assert_close(actual, reference, atol=1e-13, rtol=1e-10)
         # The gathered path splits these three orbital sets as two plus one.
         budget = len(x) * model.n_spin_terms * 192 * model.n_effective_electrons**2
@@ -1117,6 +1132,8 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         grouped = model.amplitude(x, log_scale=shift)
         enabled = True
         calls.clear()
+        hashed.clear()
         repeated = model.amplitude(x, log_scale=shift)
+        assert not hashed
         assert sum(calls) == len(x)
         torch.testing.assert_close(repeated, grouped, atol=0, rtol=0)

@@ -501,7 +501,20 @@ class SpinAdaptedNNBF(nn.Module):
 
                 codes = pack_cuda(occupations, 2)
                 if codes.ndim == 1:
-                    codes, inverse = torch.unique(codes, return_inverse=True)
+                    # Two int32 tables below 4N slots plus keys, positions and inverse.
+                    packed = None
+                    if (
+                        budget >= 64 * len(codes)
+                        and not torch.are_deterministic_algorithms_enabled()
+                    ):
+                        from nqs_torch._kernels.native.cuda.local_energy.unique import (
+                            try_unique_codes,
+                        )
+
+                        packed = try_unique_codes(codes)
+                    codes, inverse = (
+                        torch.unique(codes, return_inverse=True) if packed is None else packed
+                    )
                 else:
                     selected, inverse = unique_word_indices(codes.unbind(0))
                     codes = codes[:, selected]
