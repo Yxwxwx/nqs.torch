@@ -245,7 +245,8 @@ def spin_slater(
             and nvidia_arch(spatial.device) == (7, 0)
             and 8 <= spatial.shape[-1] <= 16
             and torch.autograd.forward_ad._current_level < 0
-            and 16384 <= matrices_per_set * min(group_sets, spatial.shape[1]) <= (2**31 - 1) // 16
+            and (not single or matrices_per_set >= 16384)
+            and matrices_per_set * min(group_sets, spatial.shape[1]) <= (2**31 - 1) // 16
             and spins.dtype == torch.int64
             and not spatial.is_neg()
             and not factors.is_neg()
@@ -260,7 +261,7 @@ def spin_slater(
             sets = orbitals.shape[1]
             for group, w in zip(factors.split(chunk), weights.split(chunk), strict=True):
                 large = len(orbitals) * sets * len(group) > 4096
-                if fused_polar is not None and large:
+                if fused_polar is not None and (not single or large):
                     # Preserve sample, orbital set and spin term order on reduction.
                     bits = spins[:, None].expand(-1, sets, -1).reshape(-1, spins.shape[1])
                     signs, logs = fused_polar(
