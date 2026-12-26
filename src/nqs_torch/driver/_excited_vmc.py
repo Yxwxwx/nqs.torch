@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from inspect import signature
+from math import isfinite
 from operator import index
 from typing import Any
 
@@ -341,7 +342,7 @@ class ExcitedVMC:
 
                     def _prepare_update(result):
                         gradients = result.layout.unflatten(raw_dir)
-                        ok = torch.isfinite(result.loss) & torch.isfinite(result.force).all()
+                        ok = torch.isfinite(result.force).all()
                         ok &= finite_direction(raw_dir, gradients)
                         # Publish the scalar summary with the mandatory validity fence.
                         summary = torch.stack(
@@ -354,9 +355,9 @@ class ExcitedVMC:
                             )
                         )
                         *metrics, valid = summary.tolist()
-                        if not valid:
+                        if not valid or not all(map(isfinite, metrics)):
                             raise _InvalidExcitedUpdate(
-                                "ExcitedVMC encountered nonfinite loss, force, or update direction"
+                                "ExcitedVMC encountered nonfinite loss, energy, force, or update direction"
                             )
                         return gradients, metrics
 

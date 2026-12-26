@@ -288,3 +288,41 @@ def test_value_precision_across_heads_and_updates(distributed_device):
             for p, g in zip(model.parameters(), result.force.view(2, 4), strict=True):
                 p.sub_(g * 0.01)
         state.reset()
+
+
+@pytest.mark.distributed
+def test_nonfinite_energy_aborts_both_ranks(distributed_device):
+    from dataclasses import replace
+
+    from nqs_torch._precision.failure import NumericalFailure
+    from nqs_torch.driver import ExcitedVMC
+
+    class FaultyNES(NES):
+        field = None
+
+        def evaluate(self, *args, diagnostics=True, **kwargs):
+            result = super().evaluate(*args, diagnostics=diagnostics, **kwargs)
+            if dist.get_rank() == 1 and self.field:
+                return replace(result, **{self.field: result.loss.new_tensor(float("nan"))})
+            return result
+
+    space, h, f = fixture(distributed_device)
+    model = StateCollection([Head(v) for v in f.T])
+    parallel = SampleParallel(dist.group.WORLD)
+    objective = FaultyNES(root_weights=(1.5, 0.75))
+    driver = ExcitedVMC(
+        Dense(space, h),
+        state=MultiState(space, model=model, sampling=ExactSum(), parallel=parallel),
+        objective=objective,
+        optimizer=torch.optim.AdamW(model.parameters(), lr=1e-3),
+    )
+    for field in ("physical_energy", "energy_imag"):
+        objective.field = field
+        with pytest.raises(NumericalFailure):
+            driver.step(diagnostics=False)
+        assert driver.iteration == 0 and not driver.optimizer.state
+        torch.testing.assert_close(
+            torch.stack(list(model.parameters())), torch.view_as_real(f.T), atol=0, rtol=0
+        )
+    objective.field = None
+    assert driver.step().iteration == 1
