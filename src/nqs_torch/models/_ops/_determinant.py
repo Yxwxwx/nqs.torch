@@ -33,10 +33,16 @@ def _consume_real_tile(matrix):
 def accumulate_terms(total, peak, matrix, weight, execution, *, overwrite=False):
     """Accumulate a new [B, terms] tile at the larger of its and the running scale."""
     if overwrite:
-        signs, logs = _consume_real_tile(matrix)
-        logs = logs + weight.detach().abs().log()
-    else:
-        signs, _, logs = term_polar(matrix, weight, execution)
+        return accumulate_polar(total, peak, *_consume_real_tile(matrix), weight)
+    signs, _, weighted = term_polar(matrix, weight, execution)
+    return _accumulate_weighted(total, peak, signs, weighted, weight)
+
+
+def accumulate_polar(total, peak, signs, logs, weight):
+    return _accumulate_weighted(total, peak, signs, logs + weight.detach().abs().log(), weight)
+
+
+def _accumulate_weighted(total, peak, signs, logs, weight):
     next_peak = torch.maximum(peak, logs.amax(1, keepdim=True))
     safe = torch.where(next_peak.isneginf(), 0.0, next_peak)
     terms = signs * weight.sgn() * (logs - safe).exp()

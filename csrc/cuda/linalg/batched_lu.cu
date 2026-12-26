@@ -256,4 +256,119 @@ at::Tensor warp_slogdet(const at::Tensor& matrix) {
     return result;
 }
 
+namespace {
+template <int N>
+__global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const double* f,
+                           double* sign, double* logs, int m, int terms) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = x / 16, lane = x % 16, offset = x % 32 - lane;
+    unsigned sync = 0xffffu << offset;
+    if (j >= m)
+        return;
+    int64_t b = j / terms;
+    // One half warp owns a matrix. Lane l holds row l of its transpose.
+    double v[N];
+#pragma unroll
+    for (int i = 0; i < N; i++)
+        v[i] = lane < N ? a[(b * N + i) * N + lane] *
+                              f[((int64_t(j) % terms) * 2 + (s[b * N + i] & 1)) * N + lane]
+                        : 0.;
+    bool invalid = false;
+    unsigned active = (1u << N) - 1;
+    int flip = 0;
+    double diag = 1.;
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        invalid |= (active & (1u << lane)) && !isfinite(v[i]);
+        double t = (active & (1u << lane)) ? fabs(v[i]) : -1.;
+        double z = t;
+#pragma unroll
+        for (int k = 8; k > 0; k /= 2)
+            z = fmax(z, __shfl_xor_sync(sync, z, k, 16));
+        int p = max(0, __ffs((__ballot_sync(sync, z == t) >> offset) & 65535u) - 1);
+        // Count the still-live rows preceding the pivot instead of swapping data.
+        flip ^= __popc(active & ((1u << p) - 1));
+        double d = __shfl_sync(sync, v[i], p, 16);
+        if (lane == p)
+            diag = d;
+        active ^= 1u << p;
+        double ratio = d == 0 ? 0 : v[i] / d;
+#pragma unroll
+        for (int k = i + 1; k < N; k++)
+            v[k] -= ratio * __shfl_sync(sync, v[k], p, 16);
+    }
+    flip ^= __popc((__ballot_sync(sync, diag < 0) >> offset) & 65535u);
+    bool zero = __any_sync(sync, diag == 0);
+    double logd = log(fabs(diag));
+#pragma unroll
+    for (int k = 8; k > 0; k /= 2)
+        logd += __shfl_xor_sync(sync, logd, k, 16);
+    if (__any_sync(sync, invalid))
+        logd = CUDART_NAN;
+    if (lane == 0) {
+        sign[j] = zero ? 0. : 1. - 2. * (flip & 1);
+        logs[j] = logd;
+    }
+}
+} // namespace
+std::tuple<at::Tensor, at::Tensor> spin_slogdet(const at::Tensor& spatial, const at::Tensor& spins,
+                                                const at::Tensor& factors) {
+    TORCH_CHECK(spatial.is_cuda() && spatial.device() == spins.device() &&
+                    spatial.device() == factors.device() && spatial.scalar_type() == at::kDouble &&
+                    factors.scalar_type() == at::kDouble && spins.scalar_type() == at::kLong,
+                "expected CUDA FP64 spatial rows and factors with int64 spin bits");
+    for (auto t : {&spatial, &spins, &factors})
+        TORCH_CHECK(t->is_contiguous() && !t->requires_grad() && !t->is_neg(),
+                    "spin_slogdet needs contiguous inference storage");
+    TORCH_CHECK(spatial.dim() == 3 && spins.dim() == 2 && factors.dim() == 3,
+                "invalid spin tensor ranks");
+    auto b = spatial.size(0), n = spatial.size(1), terms = factors.size(0);
+    TORCH_CHECK(n >= 8 && n <= 16 && spatial.size(2) == n && spins.size(0) == b &&
+                    spins.size(1) == n && factors.size(1) == 2 && factors.size(2) == n &&
+                    terms > 0 && terms <= INT_MAX && b <= (INT_MAX / 16) / terms,
+                "expected [B,N,N], [B,N], [R,2,N] within half-warp grid limits");
+    c10::cuda::CUDAGuard guard(spatial.device());
+    auto signs = at::empty({b, terms}, spatial.options());
+    auto logs = at::empty_like(signs);
+    if (b) {
+        auto launch = [&](auto order) {
+            spin_polar<decltype(order)::value>
+                <<<(b * terms + 7) / 8, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                    spatial.const_data_ptr<double>(), spins.const_data_ptr<int64_t>(),
+                    factors.const_data_ptr<double>(), signs.data_ptr<double>(),
+                    logs.data_ptr<double>(), b * terms, terms);
+        };
+        switch (n) {
+        case 8:
+            launch(std::integral_constant<int, 8>{});
+            break;
+        case 9:
+            launch(std::integral_constant<int, 9>{});
+            break;
+        case 10:
+            launch(std::integral_constant<int, 10>{});
+            break;
+        case 11:
+            launch(std::integral_constant<int, 11>{});
+            break;
+        case 12:
+            launch(std::integral_constant<int, 12>{});
+            break;
+        case 13:
+            launch(std::integral_constant<int, 13>{});
+            break;
+        case 14:
+            launch(std::integral_constant<int, 14>{});
+            break;
+        case 15:
+            launch(std::integral_constant<int, 15>{});
+            break;
+        case 16:
+            launch(std::integral_constant<int, 16>{});
+            break;
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {signs, logs};
+}
 } // namespace nqs_torch

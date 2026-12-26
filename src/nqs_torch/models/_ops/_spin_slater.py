@@ -8,7 +8,7 @@ import torch
 from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_nvidia_triton, use_triton_cofactors
 
-from ._determinant import _cofactors, accumulate_terms, finish_sum, signed_log
+from ._determinant import _cofactors, accumulate_polar, accumulate_terms, finish_sum, signed_log
 
 
 def grouped_spin_inference(device, dtype, execution):
@@ -239,10 +239,31 @@ def spin_slater(
         peak = spatial.new_full((len(spatial), 1), -torch.inf)
         total = spatial.new_zeros(len(spatial), dtype=dtype)
         fuse_spin = reuse_lu and use_nvidia_triton(spatial.device, execution)
+        fused_polar = None
+        if (
+            single
+            and reuse_lu
+            and 16384 <= matrices_per_set <= (2**31 - 1) // 16
+            and spins.dtype == torch.int64
+            and not spatial.is_neg()
+            and not factors.is_neg()
+            and not spins.is_neg()
+            and not spatial.requires_grad
+            and not factors.requires_grad
+        ):
+            from nqs_torch._native import native_operator
+
+            fused_polar = native_operator(spatial.device, "spin_slogdet")
         for orbitals in spatial.split(group_sets, dim=1):
             sets = orbitals.shape[1]
             for group, w in zip(factors.split(chunk), weights.split(chunk), strict=True):
                 large = len(orbitals) * sets * len(group) > 4096
+                if fused_polar is not None and large:
+                    signs, logs = fused_polar(
+                        orbitals[:, 0].contiguous(), spins.contiguous(), group.contiguous()
+                    )
+                    total, peak = accumulate_polar(total, peak, signs, logs, w)
+                    continue
                 if fuse_spin and large:
                     from nqs_torch._kernels.triton.models.spin_product import spin_product
 

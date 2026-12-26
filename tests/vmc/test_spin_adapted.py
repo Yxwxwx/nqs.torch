@@ -828,3 +828,34 @@ def test_grouped_complex_inference(distributed_device):
                 torch.testing.assert_close(
                     value("auto", 57 * 3 * sets), expected, atol=1e-8, rtol=1e-10
                 )
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_half_warp_spin_pivots(native_namespace):
+    if native_namespace is None or not hasattr(native_namespace, "spin_slogdet"):
+        pytest.skip("requires the spin_slogdet CUDA operator")
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    gen = torch.Generator(device="cuda").manual_seed(1437)
+    for n in range(8, 17):
+        b = 3301
+        a = torch.randn(b, n, n, generator=gen, dtype=torch.float64, device="cuda")
+        a.diagonal(dim1=1, dim2=2).add_(n)
+        a[::2, [0, 1]] = a[::2, [1, 0]]
+        a[0, 0] = 0.0
+        spins = torch.randint(2, (b, n), generator=gen, device="cuda")
+        f = torch.rand(5, 2, n, generator=gen, dtype=a.dtype, device="cuda") + 0.5
+        w = a.new_tensor([0.25, -0.01, 0.5, 0.2, 0.125])
+        signs, logs = native_namespace.spin_slogdet(a, spins, f)
+        matrix = a[:, None] * f[torch.arange(5, device=a.device)[None, :, None], spins[:, None, :]]
+        expected = torch.linalg.slogdet(matrix)
+        torch.testing.assert_close(signs, expected.sign, atol=0, rtol=0)
+        torch.testing.assert_close(logs, expected.logabsdet, atol=1e-11, rtol=1e-12)
+
+        def evaluate(mode):
+            return spin_slater(a, spins, f, w, None, 5, mode, False, None, b * 5)
+
+        torch.testing.assert_close(evaluate("auto"), evaluate("torch"), atol=1e-10, rtol=1e-11)
+    with pytest.raises(RuntimeError):
+        native_namespace.spin_slogdet(a, spins[:, :-1].contiguous(), f)
