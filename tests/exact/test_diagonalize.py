@@ -224,6 +224,10 @@ def test_nvidia_dispatch_separates_device_and_implementation(monkeypatch):
 
     monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (7, 0))
     assert _dispatch.use_wavefunction_compute(device, "reference")
+    assert _dispatch.use_wavefunction_compute(device, torch.float32)
+    assert not _dispatch.use_wavefunction_compute(device, torch.float16)
+
+    monkeypatch.setattr(_backend, "_cuda_capability", lambda index: (7, 5))
     assert not _dispatch.use_wavefunction_compute(device, torch.float32)
     assert not _dispatch.use_wavefunction_compute(device, torch.float16)
 
