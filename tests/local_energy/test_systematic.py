@@ -79,3 +79,39 @@ def test_systematic_portable(distributed_device):
     g.manual_seed(42)
     row_events(row, 1.0, 8, g)
     assert torch.equal(g.get_state(), after)
+
+
+@pytest.mark.distributed
+def test_capped_occupation_grid(distributed_device):
+    if distributed_device.type != "cuda":
+        pytest.skip("Triton")
+    from nqs_torch._kernels.triton.local_energy.sample import occupation_mass, sample_rows
+
+    g = 128
+    device = distributed_device
+    values = torch.tensor([0.7, 0.1j, -0.2, 0.02j, 0.0, 1.1], device=device, dtype=torch.complex128)
+    rows = values.expand(g, -1).contiguous()
+    keys = torch.arange(len(values), device=device).expand_as(rows).contiguous()
+    prior = rows.real.new_tensor([[1, 0.1, 0.2, 0.5], [0.9, 0.01, 0.1, 1.0]])
+    mass = occupation_mass(rows, keys, prior, 1.0, systematic_draws=3)
+    # Solve sum min(w_i / c, 1) = 3 by bisection, independently of the kernel.
+    h = values.abs() * (values.abs() < 1)
+    q = h * prior[0, keys[0] % 4] * prior[1, keys[0] // 4]
+    w = 0.05 * h / h.sum() + 0.95 * q / q.sum()
+    lo, hi = w.new_zeros(()), w.new_ones(())
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        up = (w / mid).clamp_max(1).sum() > 3
+        lo, hi = torch.where(up, mid, lo), torch.where(up, hi, mid)
+    expected = w.minimum(hi)
+    torch.testing.assert_close(
+        mass[0] / mass[0].sum(), expected / expected.sum(), atol=1e-13, rtol=1e-12
+    )
+    levels = torch.arange(g, device=device)[:, None, None].expand(-1, 2, 3).contiguous()
+    _, ids, coeff, logs, _ = sample_rows(
+        rows, 1.0, 3, None, g, levels=levels, proposal=mass, systematic=True
+    )
+    recovered = torch.zeros_like(rows).flatten().scatter_add_(0, ids, coeff * logs.exp())
+    torch.testing.assert_close(recovered.view_as(rows).mean(0), values, rtol=1e-12, atol=1e-12)
+    empty = occupation_mass(rows, keys, prior, 0.001, systematic_draws=256)
+    assert not empty.any()

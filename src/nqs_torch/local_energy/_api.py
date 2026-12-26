@@ -595,7 +595,13 @@ def _sample_occupation_block(
     for start in range(0, len(batch), width):
         rows = batch[start : start + width]
         centers, padded = provider.rows(rows, True, padded=True)
-        proposal = occupation_mass(padded.values, padded.states, site_amplitudes, threshold)
+        proposal = occupation_mass(
+            padded.values,
+            padded.states,
+            site_amplitudes,
+            threshold,
+            systematic_draws=n_draws if systematic else 0,
+        )
         offsets, selected, values, reweight, capacity = sample_rows(
             padded.values,
             threshold,

@@ -20,6 +20,8 @@ def _occupation_mass(
     amplitudes,
     mass,
     threshold: tl.float64,
+    draws,
+    CAPPED: tl.constexpr,
     S: tl.constexpr,
     B: tl.constexpr,
     L: tl.constexpr,
@@ -43,10 +45,24 @@ def _occupation_mass(
     q = p * prior
     total = tl.sum(q, 0)
     ratio = libdevice.div_rn(tl.sum(p, 0), tl.where(total > 0, total, 1.0))
-    tl.store(mass + slot, p + q * ratio, i < S)
+    if CAPPED:
+        # Keep a 5% |H| component. Redistribute large masses that would
+        # repeatedly hit the same ket on a systematic grid.
+        w = p + 19.0 * q * ratio
+        cap = libdevice.div_rn(tl.sum(w, 0), draws.to(tl.float64))
+        for _ in range(6):
+            rest = w < cap
+            free = tl.maximum(draws - tl.sum((~rest).to(tl.int32), 0), 1)
+            tail = tl.sum(tl.where(rest, w, 0.0), 0)
+            updated = libdevice.div_rn(tail, free.to(tl.float64))
+            cap = tl.where(updated > 0, updated, cap)
+        w = tl.minimum(w, cap)
+    else:
+        w = p + q * ratio
+    tl.store(mass + slot, w, i < S)
 
 
-def occupation_mass(values, keys, amplitudes, threshold):
+def occupation_mass(values, keys, amplitudes, threshold, *, systematic_draws=0):
     """Proposal mass only. The retained coefficients always come from values."""
     rows, slots = values.shape
     mass = torch.empty_like(values.real, memory_format=torch.contiguous_format)
@@ -56,6 +72,8 @@ def occupation_mass(values, keys, amplitudes, threshold):
         amplitudes,
         mass,
         threshold,
+        systematic_draws,
+        systematic_draws > 1,
         slots,
         triton.next_power_of_2(slots),
         len(amplitudes),

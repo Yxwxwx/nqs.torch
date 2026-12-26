@@ -64,7 +64,7 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 - **单矩阵元零点与整体行列式节点。** 当 $\Phi(X)$ 可逆时，单个元素 $\Phi_{ia} = 0$ 自然精确；在整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处，guided `NES` 采用无对角微扰（jitter）、不丢弃样本、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia}\operatorname{cof}_{ia}(\Phi)B_{ia}$ 与多项式导数 `node_safe_det`。
 - **极大动态范围的主元缩放恢复。** `log_scale` 接受标量、`[B, 1]`、`[1, M]` 或 `[B, M]`（单态方法可声明 `amplitude_supports_row_scale = True`；以相位编码符号的实态可声明 `real_amplitudes = True`）。当公共列尺度令某 tuple 行或有限主元在浮点下溢时，`NES` 自动在对数域做主元匹配重选行列尺度并完整保留复相位；若超出 `float64` 指数表示范围则明确抛出 `NumericalValueError`。
 
-设置 `MultiState(..., action_method="systematic", action_threshold=threshold, action_draws=draws)` 或调用 `apply_operator(..., method="systematic")`，可用随机平移的等距分位点抽取弱边。强边仍精确计算，弱边按实际整数网格概率重加权。同一行的抽样相关，方差可能受连接排序影响。用 `apply_operator_pair` 独立重抽两次检查方差。阈值为零时使用精确作用。
+设置 `MultiState(..., action_method="systematic", action_threshold=threshold, action_draws=draws)` 或调用 `apply_operator(..., method="systematic")`，可用随机平移的等距分位点抽取弱边。强边仍精确计算，弱边按实际整数网格概率重加权。同一行的抽样相关，方差可能受连接排序影响。用 `apply_operator_pair` 独立重抽两次检查方差。阈值为零时使用精确作用。 对可用的 CUDA 压缩行，系统抽样可用单轨道占据频率调整提议，限制大权重以减少重复抽取同一组态。提议仍保留正比于 Hamiltonian 元素绝对值的分量，以覆盖罕见占据。
 
 ### 路线 A：顺序正交惩罚（`OverlapPenalty`、`SubspaceProjectorPenalty`）
 
