@@ -92,6 +92,12 @@ def log_derivative_factors(model):
 
 
 @_operation
+def amplitude_derivative_factors(model):
+    """Optional real affine row factors evaluated with frozen log_scale."""
+    return model()
+
+
+@_operation
 def conditional_log_probs(model, prefix, *, site):
     """Normalized log Born probabilities for legal local successors at site."""
     return model(prefix, site=site)

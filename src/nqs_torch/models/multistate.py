@@ -19,7 +19,7 @@ from nqs_torch._wavefunction import (
     scaled_wavefunction,
     wavefunction_values,
 )
-from nqs_torch.wavefunction import conditional_log_probs
+from nqs_torch.wavefunction import amplitude_derivative_factors, conditional_log_probs
 
 
 def _same_space(left, right) -> bool:
@@ -320,6 +320,11 @@ class StateCollection(nn.Module):
             if type(self) is StateCollection
             else {}
         )
+
+    def _amplitude_factor_layouts(self):
+        if type(self) is not StateCollection:
+            return ()
+        return tuple(amplitude_derivative_factors(state) for state in self.states)
 
     def _derivative_columns(self):
         # A subclass may mix outputs or add parameters outside the state modules.

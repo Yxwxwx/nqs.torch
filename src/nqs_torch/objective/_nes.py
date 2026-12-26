@@ -37,7 +37,7 @@ from nqs_torch.local_energy._action import (
 )
 from nqs_torch.memory import _inference_workspace
 
-from ._marginal import marginal_rows
+from ._marginal import marginal_rows, subspace_gram
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -503,6 +503,21 @@ class NES:
                 design_fn=_design_fn,
                 metric_scale=scale_factor,
                 design_rows_local=design_rows_fs,
+                replicated_gram_fn=(
+                    subspace_gram(
+                        family,
+                        layout,
+                        x,
+                        col_scales,
+                        psi_det,
+                        S_inv_sqrt,
+                        scale_factor,
+                        parallel,
+                        chunk_size,
+                    )
+                    if marginal is not None and not is_c_fs
+                    else None
+                ),
                 design_construction_peak_bytes=design_peak_fs,
                 residual_shape=(n_d, k),
                 complex_residual=is_c_fs,

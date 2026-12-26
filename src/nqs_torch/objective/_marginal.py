@@ -2,7 +2,7 @@
 
 import torch
 
-from nqs_torch._precision.failure import NumericalValueError, before_collective
+from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 
 
@@ -66,3 +66,93 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
         return f * root, h * root, gauge - root.log()
 
     return (*before_collective(scale), dict(marginal_iterations=i + 1, marginal_residual=error))
+
+
+def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):
+    """Optional exact XX^T via affine layer factors, without a [B,K,P] Jacobian."""
+    resolve = getattr(family, "_amplitude_factor_layouts", None)
+    if resolve is None:
+        return None
+    k = psi.shape[1]
+
+    def plan():
+        heads = resolve()
+        if len(heads) != k or any(h is None or h.components != 1 for h in heads):
+            return None
+        ids = [id(p) for h in heads for w, b in h.parameters for p in (w, *b) if p is not None]
+        if ids != list(map(id, layout.parameters)):
+            return None  # shared parameters have cross-column terms
+        return heads
+
+    def pack(heads, width):
+        rows = psi.new_empty((len(x), width))
+        for lo in range(0, len(x), chunk):
+            sl = slice(lo, lo + chunk)
+            start = 0
+            for i, head in enumerate(heads):
+                result = head.evaluate(x[sl], log_scale=scales[sl, i])
+                if result is None:
+                    return None
+                factors, _ = result
+                for a, delta in factors:
+                    for part in (a, delta[:, 0]):
+                        stop = start + part.shape[1]
+                        rows[sl, start:stop].copy_(part)
+                        start = stop
+            rows[sl, start:].copy_(psi[sl])
+        return rows
+
+    @torch.no_grad()
+    def compute(counts, budget):
+        n = sum(counts) // k
+        # Include padded exchange buffers, per-head Grams, mixing and layout
+        # conversion. Cholesky reuses the allocation after these buffers die.
+        if budget < 24 * (n * k) ** 2:
+            return None
+        heads, _ = optional_collective(plan, parallel, x.device)
+        if heads is None:
+            return None
+        width = k + sum(a + b for head in heads for a, b, _ in head.widths)
+        padded = max(counts) // k * parallel.size
+        peak = 8 * (6 * padded * width + n * n * (2 * k * k + k + 3) + k**3)
+        if budget < peak:
+            return None
+        rows, _ = optional_collective(pack, parallel, x.device, heads, width)
+        if rows is None:
+            return None
+        data = parallel.gather_vector(rows.flatten(), [c // k * width for c in counts]).view(
+            n, width
+        )
+        del rows
+
+        def assemble():
+            q = data[:, -k:] @ whitening
+            grams = data.new_zeros((k, n, n))
+            start = 0
+            for head, gram in zip(heads, grams, strict=True):
+                for left, right, bias in head.widths:
+                    a = data[:, start : start + left]
+                    start += left
+                    d = data[:, start : start + right]
+                    start += right
+                    if left:
+                        gram.addcmul_((a @ a.T).add_(bias), d @ d.T)
+                    else:
+                        gram.addmm_(d, d.T)
+                # Project on both sides with I - QQ^T, including cross-rank rows.
+                gram.addmm_(q, q.T @ gram, alpha=-1)
+                gram.addmm_(gram @ q, q.T, alpha=-1)
+            # The whitening mixes head derivatives even for independent heads.
+            outer = whitening[:, :, None] * whitening[:, None, :]
+            mixed = grams.flatten(1).T @ outer.flatten(1)
+            return (
+                mixed.view(n, n, k, k)
+                .transpose(1, 2)
+                .contiguous()
+                .view(n * k, n * k)
+                .mul_(reduction)
+            )
+
+        return before_collective(assemble)
+
+    return compute

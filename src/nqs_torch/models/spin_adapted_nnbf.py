@@ -603,6 +603,10 @@ class SpinAdaptedNNBF(nn.Module):
             return None
         return spatial_layout(self)
 
+    def amplitude_derivative_factors(self):
+        """Use the polynomial amplitude VJP at frozen row scales, including nodes."""
+        return self.log_derivative_factors() if type(self) is SpinAdaptedNNBF else None
+
     def precision_components(self):
         """Keep the spin representation and Slater assembly in their original dtype."""
         if type(self) is SpinAdaptedNNBF and self.backbone is not None:

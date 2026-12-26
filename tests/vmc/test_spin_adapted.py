@@ -901,3 +901,80 @@ def test_singlet_quadrature(distributed_device):
         torch.testing.assert_close(run(a), run(b), rtol=1e-9, atol=1e-12)
         with torch.no_grad():
             torch.testing.assert_close(a.amplitude(x), b.amplitude(x), rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.distributed
+def test_marginal_sample_gram(distributed_device, monkeypatch):
+    import torch.distributed as dist
+
+    from nqs_torch.objective import NES
+    from nqs_torch.optimizer import solve_natural_gradient
+    from nqs_torch.sampler import NESMetropolis, TupleBatch
+    from nqs_torch.vqs import MultiState
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    space = _sz(3, 2, 0)
+
+    class Potential:
+        dtype = torch.float64
+
+        def connections(self, x, *, execution="auto"):
+            return Connections(
+                x[:, 0].double(), x.new_zeros(len(x) + 1), x[:0], x.new_empty(0, dtype=self.dtype)
+            )
+
+    op = Potential()
+    op.space = space
+    torch.manual_seed(23)
+    for k in (2, 3):
+        heads = [
+            SpinAdaptedNNBF(
+                space,
+                two_s=0,
+                hidden_sizes=(4 + i,),
+                n_orbital_sets=2,
+                decomposition="singlet_quadrature",
+            ).to(device)
+            for i in range(k)
+        ]
+        family = StateCollection(heads)
+        state = MultiState(
+            space,
+            model=family,
+            sampling=NESMetropolis(mode="born"),
+            n_samples=80,
+            parallel=parallel,
+            chunk_size=8,
+        )
+        x = space.index.unrank(torch.arange(9, device=device))
+        combos = torch.combinations(torch.arange(len(x), device=device), r=k)
+        masses = torch.linalg.det(family.amplitude(x).detach()[combos]).square()
+        take = (masses > masses.max() * 1e-20).nonzero().flatten()
+        take = take[parallel.rank :: parallel.size]
+        state.set_fixed_batch(TupleBatch(x[combos[take]], masses[take].log(), weights=masses[take]))
+        obj = NES(born_estimator="marginal", energy_reduction="mean")
+        ev = obj.evaluate(op, state, need_tangent=True)
+        t = ev.tangent
+        xlocal = t.design_matrix()
+        counts = parallel.row_counts(len(xlocal), device)
+        width = xlocal.shape[1]
+        design = parallel.gather_vector(xlocal.flatten(), [c * width for c in counts]).reshape(
+            -1, width
+        )
+        assert t.replicated_gram_fn(counts, 1) is None
+        g = t.replicated_gram_fn(counts, 1 << 28)
+        torch.testing.assert_close(g, design @ design.T, atol=1e-10, rtol=1e-10)
+        ref = torch.linalg.solve(
+            design.T @ design + 0.02 * torch.eye(width, dtype=torch.float64, device=device),
+            ev.force,
+        )
+        monkeypatch.setattr(t, "design_matrix", lambda: pytest.fail("full Jacobian materialized"))
+        sol = solve_natural_gradient(
+            MinSR(diag_shift=0.02, verify_blocked_residual=True),
+            force=ev.force,
+            target=ev.target,
+            tangent=t,
+            parallel=parallel,
+        )
+        torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)

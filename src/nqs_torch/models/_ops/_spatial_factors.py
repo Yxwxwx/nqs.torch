@@ -87,7 +87,7 @@ def spatial_layout(model):
         return None
 
     @torch.enable_grad()
-    def evaluate(x, *, retain_products):
+    def evaluate(x, *, retain_products=False, log_scale=None):
         inputs, outputs = [], []
 
         def spatial(rows):
@@ -99,11 +99,11 @@ def spatial_layout(model):
                 rows = value
             return rows
 
-        logs = model._evaluate(x, None, orbital_fn=spatial)
+        values = model._evaluate(x, log_scale, orbital_fn=spatial)
         if any(a.ndim != 2 for a in inputs):
             return None
         # The summed VJP preserves the sample axis because rows are independent.
-        deltas = torch.autograd.grad(logs.real.sum(), outputs)
+        deltas = torch.autograd.grad(values.real.sum(), outputs)
         factors = []
         for i, (weight, _) in enumerate(blocks):
             a = torch.cat(inputs[i :: len(blocks)])

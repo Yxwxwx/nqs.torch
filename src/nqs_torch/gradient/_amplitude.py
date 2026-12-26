@@ -443,6 +443,7 @@ class AmplitudeTangentOperator:
     metric_scale: float = 1.0
     design_rows_local: int | None = None
     design_construction_peak_bytes: int | None = None
+    replicated_gram_fn: Callable | None = None
     design_blocks_fn: Callable | None = None
     design_block_peak_bytes: int | None = None
     design_block_columns: int = 0

@@ -56,7 +56,9 @@ def _tangent_shift(solver, tangent, force, parallel):
     return operator_shift(solver.diag_shift, tangent.matvec, len(force), count, force.device)
 
 
-def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, block_columns=None):
+def _bounded_minsr(
+    solver, tangent, local_target, force, parallel, counts, *, block_columns=None, gram=None
+):
     """Exact dual algebra using parameter blocks or tangent products."""
     shift = diagonal_shift(solver.diag_shift)
     rhs = parallel.gather_vector(local_target, counts)
@@ -75,6 +77,7 @@ def _bounded_minsr(solver, tangent, local_target, force, parallel, counts, *, bl
             before_collective(symmetric_gram, columns, out=gram, accumulate=True)
             del columns, block
         parallel.sum_(gram)
+    if gram is not None:
         if solver.damping_mode == "relative":
             count = sum(parallel.row_counts(_samples(tangent, len(local_target)), rhs.device))
             shift = relative_shift(shift, gram.trace(), count)
@@ -287,6 +290,13 @@ def solve_natural_gradient(
                 )
             ).tolist()
             budget = -neg_budget
+        build_gram = getattr(tangent, "replicated_gram_fn", None)
+        if solver._replicated_cholesky and build_gram is not None:
+            gram = build_gram(counts, budget - 32 * parameters)
+            if gram is not None:
+                return _bounded_minsr(
+                    solver, tangent, local_target, force, parallel, counts, gram=gram
+                )
         layout = solver._layout(
             counts, parallel, dense_operands + gram_bytes, budget, device=local_target.device
         )

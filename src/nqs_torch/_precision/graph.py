@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from torch.nn.modules import module as nn_module
 
 from nqs_torch.wavefunction import (
+    amplitude_derivative_factors,
     conditional_log_probs,
     finalize_autoregressive,
     linearize_log_wavefunction,
@@ -49,6 +50,7 @@ _FUNCTIONS = (
 _METHODS = ("to", "squeeze", "unsqueeze", "contiguous")
 _MODULE_ATTRIBUTES = frozenset(vars(nn.Module()))
 _OPTIONAL = (
+    amplitude_derivative_factors,
     prepare_neighbors,
     prepare_log_adjoint,
     linearize_log_wavefunction,
