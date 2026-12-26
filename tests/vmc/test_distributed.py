@@ -695,8 +695,8 @@ def test_root_gram_subgroup_failure(workers, monkeypatch):
 
 
 @pytest.mark.parametrize("complex_phase", [False, True])
-def test_full_update_and_resume(workers, tmp_path, complex_phase):
-    parallel, device = workers
+def test_full_update_and_resume(distributed_device, tmp_path, complex_phase):
+    parallel, device = SampleParallel(dist.group.WORLD), distributed_device
     matrix = torch.tensor(
         [[0, -0.8, -0.2], [-0.8, -0.2, 0.3], [-0.2, 0.3, 0.4]], dtype=torch.float64
     )
@@ -726,7 +726,7 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
         with h5py.File(os.path.join(path, "checkpoint.chk"), "r") as saved:
             ranks = saved["ranks"]
             assert isinstance(ranks, h5py.Group)
-            assert saved.attrs["complete"] and sorted(ranks) == ["0", "1", "2", "3"]
+            assert saved.attrs["complete"] and set(ranks) == {str(i) for i in range(parallel.size)}
     rng = torch.get_rng_state()
     device_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     expected = vmc.step()
@@ -763,7 +763,9 @@ def test_full_update_and_resume(workers, tmp_path, complex_phase):
     chain = result.state.sampler_state.configurations
     assert torch.equal(chain, vmc.state.sampler_state.configurations)
     copies = parallel.gather_vector(result.state.model.theta.detach(), [6] * parallel.size)
-    torch.testing.assert_close(copies.reshape(4, 6), result.state.model.theta.expand(4, 6))
+    torch.testing.assert_close(
+        copies.reshape(parallel.size, 6), result.state.model.theta.expand(parallel.size, 6)
+    )
 
 
 def test_spin_restricted_minsr_checkpoint_continues_on_four_ranks(workers, tmp_path):
@@ -879,14 +881,14 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
         replay.state.sample()
 
 
-def test_tensor_network_sharded_force_sampling_and_restart(workers, tmp_path):
+def test_tensor_network_sharded_force_sampling_and_restart(distributed_device, tmp_path):
     qtn = pytest.importorskip("quimb.tensor")
     from nqs_torch.models import TensorNetworkWavefunction
     from nqs_torch.sampler import AutoregressiveSampler
 
     from .test_tensor_network import spin_h
 
-    parallel, device = workers
+    parallel, device = SampleParallel(dist.group.WORLD), distributed_device
     h = spin_h(3)
 
     def make():
