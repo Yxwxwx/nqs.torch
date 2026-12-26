@@ -70,3 +70,26 @@ def test_unidentified_marginal_scale(distributed_device):
         mass = x.new_full((len(x),), 1 / len(f))
         with pytest.raises(ValueError, match="relative scales"):
             marginal_rows(x, x, x.new_zeros(2), None, mass, parallel)
+
+
+@pytest.mark.distributed
+def test_saturated_marginal_plane(distributed_device):
+    parallel = SampleParallel(dist.group.WORLD)
+    eye = torch.eye(3, dtype=torch.complex128, device=distributed_device)
+    # Both bases have two rows on a common plane but no common line.
+    # The remaining rows mix this plane with the third direction.
+    second = eye.new_tensor([[1, 1, 0], [1, -1, 0], [1j, 1, 1]])
+    transform = eye.new_tensor([[1, 2, 0], [0, 1, -2j], [3, 0, -1]])
+
+    def fit(frame):
+        x = torch.stack((eye, frame))[parallel.rank :: parallel.size] @ transform
+        return marginal_rows(
+            x, x, x.real.new_zeros(3), None, x.real.new_full((len(x),), 0.5), parallel
+        )
+
+    with pytest.raises(ValueError, match="relative scales"):
+        fit(second)
+    # A cycle connects all three axes without requiring a dense row.
+    a, b, _, info = fit(eye + eye.roll(1, 1))
+    assert info["marginal_residual"] <= 1e-11
+    torch.testing.assert_close(a, b)

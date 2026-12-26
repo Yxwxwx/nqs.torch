@@ -7,13 +7,12 @@ from nqs_torch._wavefunction import scale_amplitude
 
 
 def _check_row_span(f, volumes, parallel):
-    """Fail if the sample splits into subspaces with unidentified relative scales."""
+    """Reject a common d-dimensional subspace containing d rows of every tuple."""
     k = f.shape[-1]
     if k == 1:
         return
-    # In any observed tuple basis, the connected components of the coordinate
-    # co-occurrence graph are precisely the direct summands of the sample.
-    # Use the largest observed scaled volume to limit solve error.
+    # Such a subspace is spanned by a subset of any observed basis.
+    # Use the largest scaled volume to limit coordinate solve error.
     scores = f.real.new_full((parallel.size,), -torch.inf)
     basis = f.new_zeros((k, k))
     if len(f):
@@ -25,10 +24,19 @@ def _check_row_span(f, volumes, parallel):
     def edges():
         if not len(f):
             return basis.real.new_zeros((k, k))
-        coeff = torch.linalg.solve_ex(basis.T, f.T).result.abs()
-        mask = coeff > (64 * k * torch.finfo(coeff.dtype).eps) * coeff.amax(0)
-        hit = mask.to(coeff.dtype)
-        return hit @ hit.T
+
+        def support(a):
+            v = a.abs().reshape(-1, k)
+            return v > (64 * k * torch.finfo(v.dtype).eps) * v.amax(1, keepdim=True)
+
+        rows = support(torch.linalg.solve_ex(basis.T, f.T).result.T)
+        if rows.view(-1, k, k).all((1, 2)).any():
+            return basis.real.new_ones((k, k))
+        # A saturated span is invariant under every tuple's coordinate projectors.
+        # Each projector is an outer product of a dual vector and its primal row.
+        frames = f.view(-1, k, k).mT
+        dual = support(torch.linalg.solve_ex(frames, basis.T.expand_as(frames)).result)
+        return dual.T.to(f.real.dtype) @ rows.to(f.real.dtype)
 
     graph = parallel.sum_(before_collective(edges)) > 0
     for _ in range((k - 1).bit_length()):
@@ -36,7 +44,7 @@ def _check_row_span(f, volumes, parallel):
         graph = step @ step > 0
     if not graph.all():
         raise NumericalValueError(
-            "marginal NES cannot resolve relative scales of separate row spans"
+            "marginal NES cannot resolve relative scales of a saturated row span"
         )
 
 
