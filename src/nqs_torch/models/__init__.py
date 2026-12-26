@@ -2,7 +2,7 @@
 
 from ._phase import MLPPhase, phase_spread_diagnostics
 from ._refinement import RefinedWavefunction
-from .autoregressive import Autoregressive
+from .autoregressive import Autoregressive, AutoregressiveMixture
 from .composite import ProductWavefunction
 from .jastrow import Jastrow
 from .mps_rnn import MPSRNN
@@ -27,6 +27,7 @@ from .transformer import Transformer
 
 __all__ = [
     "Autoregressive",
+    "AutoregressiveMixture",
     "FrozenState",
     "Jastrow",
     "LinearCombinationWavefunction",

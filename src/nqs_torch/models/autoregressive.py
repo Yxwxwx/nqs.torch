@@ -292,3 +292,59 @@ class _RecurrentSession:
     def close(self):
         self.tables = ()
         del self.model, self.kernel
+
+
+class AutoregressiveMixture(nn.Module):
+    """Positive wavefunction from a fixed mixture of normalized Born densities.
+
+    Expert phases are discarded. Each expert must supply normalized conditional
+    probabilities on every reachable legal prefix, including other experts' prefixes.
+    """
+
+    def __init__(self, space, experts, *, weights=None):
+        super().__init__()
+        from nqs_torch.wavefunction import conditional_log_probs
+
+        self.space = space
+        self.experts = nn.ModuleList(experts)
+        if not self.experts or any(
+            getattr(m, "space", space) is not space or conditional_log_probs.resolve(m) is None
+            for m in self.experts
+        ):
+            raise ValueError("expected normalized autoregressive experts on a common space")
+        devices = {t.device for t in (*self.parameters(), *self.buffers())}
+        if len(devices) > 1:
+            raise ValueError("experts must share a device")
+        device = next(iter(devices), None)
+        if weights is None:
+            weights = [1.0] * len(self.experts)
+        w = torch.as_tensor(weights, device=device, dtype=torch.float64).detach()
+        if w.shape != (len(self.experts),) or not (torch.isfinite(w) & (w > 0)).all():
+            raise ValueError("expected a finite positive weight per expert")
+        self.register_buffer("log_weights", w.log().log_softmax(0))
+
+    def component_log_prob(self, x):
+        """Return log Born probabilities with shape [batch, experts]."""
+        return torch.stack([2 * m(x).real for m in self.experts], 1)
+
+    def forward(self, x):
+        return 0.5 * (self.component_log_prob(x) + self.log_weights).logsumexp(1)
+
+    def conditional_log_probs(self, prefix, *, site):
+        from nqs_torch.wavefunction import conditional_log_probs
+
+        if prefix.ndim != 2 or not 0 <= site < len(self.space.dims) or prefix.size(1) != site:
+            raise ValueError("prefix width must equal the requested site")
+        # Bayes update the component weights with the entire observed prefix.
+        terms = []
+        for model, prior in zip(self.experts, self.log_weights, strict=True):
+            posterior = prior
+            for j in range(site):
+                p = conditional_log_probs(model, prefix[:, :j], site=j)
+                posterior = posterior + p.gather(1, prefix[:, j : j + 1])
+            terms.append(posterior + conditional_log_probs(model, prefix, site=site))
+        result = torch.stack(terms).logsumexp(0)
+        return result - result.logsumexp(1, keepdim=True)
+
+    def finalize_autoregressive(self, x, *, log_probability):
+        return log_probability * 0.5

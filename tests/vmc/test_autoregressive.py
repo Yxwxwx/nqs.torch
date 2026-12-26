@@ -701,3 +701,39 @@ def test_shared_kv_branches_and_singleton_suffix_on_a_cuda_stream():
             assert second is not None
             second.close()
     torch.cuda.current_stream(device).wait_stream(stream)
+
+
+@pytest.mark.distributed
+def test_mixture_normalization_and_conditionals(distributed_device):
+    from nqs_torch.models import AutoregressiveMixture
+
+    device = distributed_device
+    space = Space([(Q(), Q(1, 0, 0))] * 4, sector={0: 2})
+    x = space.index.unrank(torch.arange(6, device=device))
+    experts = [Autoregressive(space, Table(2)).to(device) for _ in range(2)]
+    with torch.no_grad():
+        experts[1].amplitude_model.logits.mul_(-1.8)
+    model = AutoregressiveMixture(space, experts, weights=(3, 1))
+    ref = 0.75 * (2 * experts[0](x)).exp() + 0.25 * (2 * experts[1](x)).exp()
+    assert ref.sum().item() == pytest.approx(1.0)
+    got = (2 * model(x)).exp()
+    torch.testing.assert_close(got, ref, rtol=1e-13, atol=1e-14)
+    loss = got @ x[:, 0].double()
+    g = torch.autograd.grad(loss, tuple(model.parameters()))
+    want = torch.autograd.grad(ref @ x[:, 0].double(), tuple(model.parameters()))
+    torch.testing.assert_close(g, want, rtol=1e-10, atol=1e-12)
+    joint = sum(
+        model.conditional_log_probs(x[:, :i], site=i).gather(1, x[:, i : i + 1])[:, 0]
+        for i in range(4)
+    )
+    torch.testing.assert_close(joint.exp(), ref, rtol=1e-12, atol=1e-14)
+    sampler = AutoregressiveSampler(space, method="tree", validate=True)
+    batch, _ = sampler.sample(
+        model, n_samples=40000, generator=torch.Generator(device=device).manual_seed(345)
+    )
+    freq = ref.new_zeros(len(x)).index_add_(
+        0, space.index.rank(batch.configurations), batch.counts.double() / 40000
+    )
+    torch.testing.assert_close(freq, ref, atol=0.012, rtol=0)
+    with pytest.raises(ValueError, match="weight"):
+        AutoregressiveMixture(space, experts, weights=[1, -1])

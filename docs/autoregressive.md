@@ -97,3 +97,7 @@ Wrap any causal network via `Autoregressive(space, amplitude_model, phase_model=
 ---
 
 [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps) · [Variational Monte Carlo](vmc.md) · [Memory budgets](memory.md)
+
+## Mixtures of normalized densities
+
+`AutoregressiveMixture(space, [a, b], weights=(3, 1))` from `nqs_torch.models` gives a positive wavefunction with Born probabilities 0.75 times the first distribution plus 0.25 times the second. Default weights are equal. The sampler recomputes each component's posterior weight from the prefix. Each expert must supply normalized conditionals on all reachable prefixes. This construction discards expert phases. It supports IID and tree sampling.

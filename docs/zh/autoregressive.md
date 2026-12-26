@@ -97,3 +97,7 @@ state.reset()
 ---
 
 [自回归 VMC](../../examples/autoregressive_vmc.py) · [开边界 MPS 精确抽样](tensor_network.md#开边界-mps-精确抽样) · [Variational Monte Carlo](vmc.md) · [显存预算](memory.md)
+
+## 归一化密度的混合
+
+从 `nqs_torch.models` 导入 `AutoregressiveMixture`。调用 `AutoregressiveMixture(space, [a, b], weights=(3, 1))` 得到正振幅波函数，Born 概率为两个分布按 0.75 和 0.25 加权之和。默认等权。采样器根据前缀重算各分量的后验权重，每个分量都应能在所有可达前缀提供归一化条件概率。该构造丢弃分量相位，支持独立采样和树采样。
