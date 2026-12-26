@@ -59,7 +59,7 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 ### 多列原始算符作用与节点安全
 
-跨态矩阵元与 NES 目标统一通过 `nqs_torch.local_energy.apply_operator`（支持 `exact`、`semistochastic`、`systematic` 与 `direct`）直接计算 $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$：每个唯一物理组态 $x_i$ 的 Hamiltonian bra 行连接仅生成一次并复用于全部 $K$ 列，绝不除以 $\psi_a(x_i)$，从而彻底避免节点处的 $0\times\infty$：
+跨态矩阵元与 NES 目标统一通过 `nqs_torch.local_energy.apply_operator`（支持 `exact`、`semistochastic`、`systematic` 与 `direct`）直接计算 $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$：全部 $K$ 列共享 Hamiltonian 的 bra 行连接。精确作用可合并重复的中心组态，随机作用逐行独立抽样，绝不除以 $\psi_a(x_i)$，从而彻底避免节点处的 $0\times\infty$：
 
 - **单矩阵元零点与整体行列式节点。** 当 $\Phi(X)$ 可逆时，单个元素 $\Phi_{ia} = 0$ 自然精确；在整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处，guided `NES` 采用无对角微扰（jitter）、不丢弃样本、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia}\operatorname{cof}_{ia}(\Phi)B_{ia}$ 与多项式导数 `node_safe_det`。
 - **极大动态范围的主元缩放恢复。** `log_scale` 接受标量、`[B, 1]`、`[1, M]` 或 `[B, M]`（单态方法可声明 `amplitude_supports_row_scale = True`；以相位编码符号的实态可声明 `real_amplitudes = True`）。当公共列尺度令某 tuple 行或有限主元在浮点下溢时，`NES` 自动在对数域做主元匹配重选行列尺度并完整保留复相位；若超出 `float64` 指数表示范围则明确抛出 `NumericalValueError`。
@@ -84,7 +84,9 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 三个根可用 `NES(root_weights=(1.5, 0.75, 0.75))`，权重按物理能量升序指定，必须有限且严格为正。递增权重没有有序变分保证。省略或全 1 时沿用原迹算法。全求和、Born 与 guided 均保留原采样测度和度量。存在可移动行列式节点时请使用 guided。
 
-用 `NES(born_estimator="marginal")` 和 `NESMetropolis(mode="born")` 可以从 Born 元组中的物理行估计等权迹。给定振幅行 $f_x$ 和重叠矩阵 $S$，行的包含概率为 $f_x S^{-1} f_x^\dagger$。不动点迭代估计 $S$ 至一个整体因子，力和切向量使用冻结的逆概率权重及全求和投影，计算残差时无需逐个求逆随机行列式。有限样本下估计可能有偏，遇到奇异元组或迭代未收敛时显式报错。可检查 `marginal_iterations`、`marginal_residual`，并用独立链检验结果。默认 `"tuple"` 路径保持不变。
+用 `NES(born_estimator="marginal")` 和 `NESMetropolis(mode="born")` 可以从 Born 元组中的物理行估计等权迹。给定振幅行 $f_x$ 和重叠矩阵 $S$，行的包含概率为 $f_x S^{-1} f_x^\dagger$。矩方程确定 $S$ 至一个整体因子。态数较少时在白化基中用牛顿法迭代，态数较多时用不动点迭代限制工作区大小。力和切向量使用冻结的逆概率权重及全求和投影，计算残差时无需逐个求逆随机行列式。有限样本下估计可能有偏，遇到奇异元组或迭代未收敛时显式报错。可检查 `marginal_iterations`、`marginal_residual`，并用独立链检验结果。默认 `"tuple"` 路径保持不变。
+
+[等权训练示例](../../examples/marginal_nes.py) 可直接运行 Hubbard 链，也可传入分子积分。示例用 MinSR 联合训练所有列，再用独立测度求排序后的 Ritz 根。当相互独立的实数头提供仿射层导数因子时，MinSR 可直接构造对偶 Gram 矩阵，省去稠密参数雅可比矩阵。求解器跨卡投影两个样本轴，并保留白化产生的列间耦合。
 
 非单位权重下，`objective_value` 为归约后的加权目标，`raw_trace` 为未归约的无权总和，`root_energies` 为各物理根能量。原字段 `physical_energy` 保留归约后的无权总和。`energy_reduction="mean"` 将目标和 `physical_energy` 都除以 K。如需按总权重归一，请先归一化权重并使用 `"sum"`。恢复断点时权重须匹配。谱虚部超出数值容差、基病态或异权根间隙无法分辨时停止更新。统计分辨率仍需独立检验。
 
@@ -100,6 +102,7 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
   - `mode="born"` 为满足非节点支撑条件时的显式快路径（遇到奇异 $\Phi$ 全 rank 协调抛出 `NumericalFailure`）；固定电子数扇区未显式传 `rule` 时自动等权混合单双激发与单粒子跳跃，并按 `guide_jump_prob` 穿插全扇区跳转。
   - `mode="ar_mh"`（要求 `guide_strength > 0`）从自回归与 guide 的全支撑混合分布提议单行并用精确 Hastings 比校正。
   - 支持持续链步间再热化 `n_rethermalize`、`replica_order="random" | "cyclic"`、初态注入 `state.initialize_chains(tuples, weights=...)`、阶段边界一次性预热 `state.warmup_chains(n_sweeps, seed=...)`，以及在满足图捕获约束的 `StateCollection` 上设 `family.cuda_graph_safe = True` 以启用 Born 前向 CUDA Graph 重放。
+  - 对采用随机副本顺序且只保留一轮的实数 FP64 链，显存足够时可重放整个提议。设 `sweep_size=1`、`guide_jump_prob=0.0`，提议用 `UniformExcitationRule`、`SpinExchangeRule` 或二者的混合。用 `record.sampling["trajectory_graph"]` 检查实际启用情况。如有提议需要重新缩放振幅，采样器恢复起始随机数状态，用常规数值保护重新计算该批。
 - **提案规则（`nqs_torch.sampler.rules`）。** 可通过 `CompositeRule(rules, probabilities)` 随机混合 `UniformExcitationRule(include_doubles=...)`、`SpinExchangeRule()`、`HamiltonianRule(H)` 与 `ConstrainedRule()`，或传入有序元组 `(local_rule, jump_rule)`（配 `guide_jump_prob=0`）按固定顺序逐项判定。针对高度集中的分子态，`IndependentRule(space, rows, weights, table_probability=0.5)` 或 `IndependentRule.from_model(space, rows, model)` 以 $2^{52}$ 级整数 CDF 构建冻结边缘提议表并与全扇区提议混合（`retry_occupied=True` 最多重抽 4 次以避开 tuple 内已占据行；`rule.expected_distinct_rows(n_tuples)` 给出表内独立覆盖期望）。
 - **单步与 Born 支撑集诊断。** `engine.step(diagnostics=True)` 输出 `n_distinct_physical_rows_local`、`n_distinct_unordered_tuples_local` 及 `record.sampling` 链移动指标（`row_changes_local`、`chains_moved_local`、`chains_changed_local`、`n_static_replica_slots_local`）。在冻结纯 Born 批次上，`born_log_marginal_bound(model, batch.configurations)` 可计算单行边缘概率上界，用于识别滞留在极低概率尾区的游走链。
 
