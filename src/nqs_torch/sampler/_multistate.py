@@ -1576,8 +1576,17 @@ class NESMetropolis:
             phi_state: torch.Tensor,
             lr_rows: torch.Tensor,
             row_scales: torch.Tensor | None,
+            *,
+            capture=None,
         ):
             nonlocal accepted_total, attempts_total, sweeps_done, rebalanced_total
+            # The graph captures one random-replica proposal. Bind all mutable
+            # inputs to its staging buffers, including the shared column gauges.
+            scales, moves, walkers = col_scales, changes, walker_ids
+            if capture is not None:
+                scales, tally = capture
+                moves = tally[1]
+                walkers = torch.arange(n_chains, device=device)
             for rule in _sweep_rules(self.rule, self.sweep_size):
                 for replica in range(k):
                     selected = (
@@ -1585,7 +1594,7 @@ class NESMetropolis:
                         if random_replica
                         else replica
                     )
-                    rows = (walker_ids, selected)
+                    rows = (walkers, selected)
                     cur_row = cur_x[rows]
                     if self.mode == "ar_mh":
                         prop_row, prop_lq = sample_row_proposal(n_chains)
@@ -1618,7 +1627,7 @@ class NESMetropolis:
                                 prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
                     # Evaluate ONLY the single proposed replica row [n_chains, K]
                     new_phi_row = (
-                        _eval_family_rows_scaled(family, prop_row, col_scales, chunk_size)
+                        _eval_family_rows_scaled(family, prop_row, scales, chunk_size)
                         if replay_rows is None
                         else replay_rows(prop_row)
                     ).to(phi_state.dtype)
@@ -1634,9 +1643,13 @@ class NESMetropolis:
                         lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr if track_guide else cur_lu
                     )
                     prop_det_log = _det_log_abs_from_phi(
-                        prop_phi, None, family, None, col_scales, chunk_size
+                        prop_phi, None, family, None, scales, chunk_size
                     )
-                    prop_lu = log_u_from_det(prop_det_log, prop_lr_sum)
+                    prop_lu = (
+                        log_u_from_det(prop_det_log, prop_lr_sum)
+                        if capture is None
+                        else 2.0 * (prop_det_log + scales.sum())
+                    )
                     u = torch.rand(
                         n_chains, dtype=torch.float64, device=device, generator=generator
                     )
@@ -1658,9 +1671,14 @@ class NESMetropolis:
                         row_retry |= carried_scale
                         retry = retry | carried_scale
                     retry = legal & retry
-                    accepted = int(
-                        torch.where(retry, n_chains + 1, accept.to(torch.int64)).sum().item()
-                    )
+                    if capture is None:
+                        accepted = int(
+                            torch.where(retry, n_chains + 1, accept.to(torch.int64)).sum().item()
+                        )
+                    else:
+                        tally[0].add_(accept)
+                        tally[2].add_(retry)
+                        accepted = 0
                     if accepted > n_chains:
                         # A lost column can require recovering an unchanged row.
                         indices = retry.nonzero().flatten()
@@ -1696,10 +1714,10 @@ class NESMetropolis:
                             (accept.sum(), new_range_risk[indices].sum())
                         ).tolist()
                         rebalanced_total += newly_rebalanced
-                    if accepted:
+                    if accepted or capture is not None:
                         # Null excitations can be accepted with probability one.
                         # Count real moves without synchronizing after each proposal.
-                        changes.add_(accept & (prop_row != cur_row).any(dim=1))
+                        moves.add_(accept & (prop_row != cur_row).any(dim=1))
                         cur_x = cur_x.clone()
                         cur_x[rows] = torch.where(accept[:, None], prop_row, cur_row)
                         phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
@@ -1714,6 +1732,8 @@ class NESMetropolis:
                                 else torch.where(accept[:, None], prop_scales, row_scales)
                             )
                             row_scales = merged if bool(merged.ne(0).any()) else None
+                    if capture is not None:
+                        return cur_x, cur_lu, phi_state, lr_rows, row_scales
                     accepted_total += accepted
                     attempts_total += n_chains
             sweeps_done += 1
@@ -1728,7 +1748,7 @@ class NESMetropolis:
         replay_rows = None
 
         def _run_chains_nes():
-            nonlocal replay_rows
+            nonlocal replay_rows, accepted_total, attempts_total, changes, sweeps_done
             # All rank-local MCMC sweeps finish before one rendezvous; callers then communicate.
             # Cache each replica row so a proposal evaluates only the changed row.
             cx = x
@@ -1743,11 +1763,37 @@ class NESMetropolis:
             clu = log_u_from_det(dlog, clr.sum(dim=1))
             if self.mode == "born" and not bool(torch.isfinite(clu).all()):
                 raise NumericalValueError("NESMetropolis Born chains are nodal at the shared scale")
-            if _row_graph is not None:
+            trajectory = None
+            if (
+                _row_graph is not None
+                and steps_needed == 1
+                and random_replica
+                and not track_guide
+                and row_scales is None
+                and self.sweep_size == 1
+            ):
+                trajectory = _row_graph.born_steps(
+                    family,
+                    space,
+                    self.rule,
+                    generator,
+                    cx,
+                    clu,
+                    cphi,
+                    col_scales,
+                    chunk_size,
+                    one_sweep,
+                    (burn_in + 1) * k,
+                )
+            if trajectory is not None:
+                cx, clu, accepted_total, changes = trajectory
+                sweeps_done = burn_in + 1
+                attempts_total = sweeps_done * k * n_chains
+            elif _row_graph is not None:
                 replay_rows = _row_graph.bind(
                     family, cx[:, 0], col_scales, chunk_size, _eval_family_rows_scaled
                 )
-            for _ in range(burn_in):
+            for _ in range(burn_in if trajectory is None else 0):
                 cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
             chain_range = (
                 torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
@@ -1755,7 +1801,8 @@ class NESMetropolis:
 
             xs, lus, cids, tids = [], [], [], []
             for t in range(steps_needed):
-                cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
+                if trajectory is None:
+                    cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
                 xs.append(cx.clone())
                 lus.append(clu.clone())
                 cids.append(chain_range)
@@ -1786,6 +1833,7 @@ class NESMetropolis:
                 "sweeps_discarded": burn_in,
                 "sweeps_retained": steps_needed,
                 "row_proposals_local": attempts_total,
+                "trajectory_graph": trajectory is not None,
                 "row_changes_local": moved,
                 "chains_moved_local": active,
                 "chains_changed_local": net_chains,

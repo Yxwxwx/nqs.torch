@@ -467,7 +467,9 @@ class MultiState:
             and self.sampling.n_chains <= min(cap, 1024)
         ):
             # Account for the retained pool alongside all later training phases.
-            requested = (32 << 20) + self.sampling.n_chains * forward_row_bytes
+            # Hold tuple, trial, LU and duplicate-row buffers during graph replay.
+            proposal_bytes = 8 * (6 * k * n_sites + 6 * k * k + 3 * k**3 + 32)
+            requested = (32 << 20) + self.sampling.n_chains * (forward_row_bytes + proposal_bytes)
             if (
                 requested <= workspace // 16
                 and workspace - requested >= row_bytes * self.sampling.n_chains

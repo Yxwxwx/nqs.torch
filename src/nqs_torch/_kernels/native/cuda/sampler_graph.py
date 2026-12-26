@@ -25,12 +25,27 @@ from nqs_torch.sampler.rules import (
     DoubleExcitationRule,
     ExchangeRule,
     FermionHopRule,
+    SpinExchangeRule,
+    UniformExcitationRule,
 )
 
 from ._graph import has_plain_forward, model_graph_key, module_bindings
 
 _FP64_MAX_BLOCK_PROPOSALS = 12
 _FP64_FALLBACK_BLOCK_PROPOSALS = 8
+
+
+def _born_rule_key(rule):
+    # Only pure proposals with static shapes can safely be replayed or retried.
+    if type(rule) is UniformExcitationRule:
+        return (type(rule), rule.include_doubles)
+    if type(rule) is SpinExchangeRule:
+        return (type(rule),)
+    if type(rule) is CompositeRule:
+        parts = tuple(_born_rule_key(r) for r in rule.rules)
+        if None not in parts:
+            return (type(rule), parts, rule.probabilities)
+    return None
 
 
 @dataclass
@@ -41,7 +56,7 @@ class RowAmplitudeGraph:
     captures: int = 0
     replays: int = 0
 
-    def bind(self, family, rows, scales, chunk_size, evaluate):
+    def _key(self, family, rows, scales, chunk_size):
         from nqs_torch._precision.runtime import precision_identity
 
         if (
@@ -65,7 +80,7 @@ class RowAmplitudeGraph:
             if torch.cuda.is_current_stream_capturing():
                 return None
             stream = torch.cuda.current_stream()
-            key = (
+            return (
                 stream.cuda_stream,
                 rows.device,
                 rows.shape,
@@ -73,6 +88,13 @@ class RowAmplitudeGraph:
                 scales.dtype,
                 module_bindings(family, tensors),
             )
+
+    def bind(self, family, rows, scales, chunk_size, evaluate):
+        key = self._key(family, rows, scales, chunk_size)
+        if key is None:
+            return None
+        with torch.cuda.device(rows.device):
+            stream = torch.cuda.current_stream()
             if self.entry is None or self.entry[0] != key:
                 self.entry = None
                 fixed = rows.contiguous().clone()
@@ -98,6 +120,48 @@ class RowAmplitudeGraph:
             return output.clone()
 
         return replay
+
+    def born_steps(self, family, space, rule, generator, x, lu, phi, scales, chunk, step, count):
+        """Run a single retained Born batch. Repeat eagerly on any range risk."""
+        if type(space) is not Space or phi.dtype != torch.float64:
+            return None
+        proposal = _born_rule_key(rule)
+        if proposal is None:
+            return None
+        key = self._key(family, x, scales, chunk)
+        if key is None:
+            return None
+        key = (key, id(space), id(rule), proposal, id(generator))
+        inputs = x, lu, phi, scales
+        with torch.cuda.device(x.device):
+            if self.entry is None or self.entry[0] != key:
+                self.entry = None
+                fixed = tuple(v.contiguous().clone() for v in inputs)
+                tally = x.new_zeros(3, len(x))
+
+                def draw():
+                    next_state = step(*fixed[:3], None, None, capture=(fixed[3], tally))
+                    for dst, value in zip(fixed[:3], next_state[:3], strict=True):
+                        dst.copy_(value)
+
+                graph, _ = _capture(draw, x.device, generator, register_generator=True)
+                # Retain the exact rule and space owning the captured device tables.
+                self.entry = key, graph, fixed, tally, (space, rule, generator)
+                self.captures += 1
+            _, graph, fixed, tally, _ = self.entry
+            for dst, src in zip(fixed, inputs, strict=True):
+                dst.copy_(src)
+            tally.zero_()
+            rng = generator.get_state()
+            for _ in range(count):
+                graph.replay()
+            self.replays += count
+            accepted, risks = torch.stack((tally[0].sum(), tally[2].sum())).tolist()
+            if risks:
+                # No graph-owned state or RNG advancement escapes a failed trial.
+                generator.set_state(rng)
+                return None
+            return fixed[0].clone(), fixed[1].clone(), accepted, tally[1].clone()
 
 
 def _capture(draw, device, generator, operands=nullcontext, *, register_generator=False, pool=None):
