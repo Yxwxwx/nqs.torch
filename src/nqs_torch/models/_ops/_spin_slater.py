@@ -241,9 +241,11 @@ def spin_slater(
         fuse_spin = reuse_lu and use_nvidia_triton(spatial.device, execution)
         fused_polar = None
         if (
-            single
-            and reuse_lu
-            and 16384 <= matrices_per_set <= (2**31 - 1) // 16
+            not complex_group
+            and nvidia_arch(spatial.device) == (7, 0)
+            and 8 <= spatial.shape[-1] <= 16
+            and torch.autograd.forward_ad._current_level < 0
+            and 16384 <= matrices_per_set * min(group_sets, spatial.shape[1]) <= (2**31 - 1) // 16
             and spins.dtype == torch.int64
             and not spatial.is_neg()
             and not factors.is_neg()
@@ -259,10 +261,18 @@ def spin_slater(
             for group, w in zip(factors.split(chunk), weights.split(chunk), strict=True):
                 large = len(orbitals) * sets * len(group) > 4096
                 if fused_polar is not None and large:
+                    # Preserve sample, orbital set and spin term order on reduction.
+                    bits = spins[:, None].expand(-1, sets, -1).reshape(-1, spins.shape[1])
                     signs, logs = fused_polar(
-                        orbitals[:, 0].contiguous(), spins.contiguous(), group.contiguous()
+                        orbitals.flatten(0, 1).contiguous(), bits.contiguous(), group.contiguous()
                     )
-                    total, peak = accumulate_polar(total, peak, signs, logs, w)
+                    total, peak = accumulate_polar(
+                        total,
+                        peak,
+                        signs.view(len(spins), -1),
+                        logs.view(len(spins), -1),
+                        w.repeat(sets),
+                    )
                     continue
                 if fuse_spin and large:
                     from nqs_torch._kernels.triton.models.spin_product import spin_product

@@ -978,3 +978,26 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             parallel=parallel,
         )
         torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_fused_orbital_sets(distributed_device):
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    device = distributed_device
+    gen = torch.Generator(device=device).manual_seed(643)
+    b, n = 2077, 9
+    a = torch.randn(b, 5, n, n, device=device, dtype=torch.float64, generator=gen)
+    a.diagonal(dim1=-2, dim2=-1).add_(n)
+    a[::2, 1, [0, 1]] = a[::2, 1, [1, 0]]
+    a[0, :, 0] = 0
+    spins = torch.randint(2, (b, n), device=device, generator=gen)
+    factors = torch.rand(5, 2, n, dtype=a.dtype, device=device, generator=gen) + 0.5
+    weights = a.new_tensor([0.25, -0.23, 0.50, 0.2, 0.125])
+    # Three sets fit at once, leaving a noncontiguous tail. The last term is alone.
+    got = spin_slater(a, spins, factors, weights, 19.0, 4, "auto", False, None, b * 4 * 3)
+    spin = factors[torch.arange(len(factors), device=device)[None, :, None], spins[:, None]]
+    det = torch.linalg.det(a[:, :, None] * spin[:, None])
+    expected = (det @ weights).sum(1) * a.new_tensor(-19.0).exp()
+    torch.testing.assert_close(got, expected, atol=1e-11, rtol=1e-11)
