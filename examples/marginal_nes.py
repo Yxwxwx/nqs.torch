@@ -141,10 +141,23 @@ def main():
         "--sampling-seed", type=int, help="independent seed for the physical chains"
     )
     parser.add_argument("--lr", type=float, default=0.0025)
+    parser.add_argument(
+        "--decay-start",
+        type=float,
+        default=0.4,
+        help="fraction of training before LR and shift decay",
+    )
     parser.add_argument("--final-lr-factor", type=float, default=0.03)
     parser.add_argument("--final-shift", type=float, default=0.01)
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--draws", type=int, default=256)
+    parser.add_argument(
+        "--weak-at",
+        action="append",
+        nargs=3,
+        metavar=("STEP", "THRESHOLD", "DRAWS"),
+        help="change the weak-edge budget before this update, repeat in increasing order",
+    )
     parser.add_argument(
         "--adaptive-draws",
         action="store_true",
@@ -152,6 +165,19 @@ def main():
     )
     parser.add_argument("--audit-samples", type=int, default=8192)
     args = parser.parse_args()
+    if not 0 <= args.decay_start < 1:
+        parser.error("use a decay start in [0, 1)")
+    schedule = {}
+    for stage in args.weak_at or ():
+        try:
+            step, threshold, draws = int(stage[0]), float(stage[1]), int(stage[2])
+        except ValueError:
+            parser.error("expected --weak-at STEP THRESHOLD DRAWS")
+        if not max(schedule, default=1) < step <= args.steps:
+            parser.error("weak stages must increase strictly from update 2 through --steps")
+        if not 0 <= threshold < float("inf") or draws < 1:
+            parser.error("each weak stage needs a finite nonnegative threshold and positive draws")
+        schedule[step] = (threshold, draws)
     if not 0 < args.final_lr_factor <= 1 or not 0 < args.final_shift < float("inf"):
         parser.error("use a final LR factor in (0, 1] and a finite positive final shift")
     sampling_seed = args.seed + args.states if args.sampling_seed is None else args.sampling_seed
@@ -222,7 +248,10 @@ def main():
         preconditioner=solver,
     )
     for step in range(1, args.steps + 1):
-        t = max(0.0, step / args.steps - 0.4) / 0.6
+        if step in schedule:
+            state.action_threshold, state.action_draws = schedule[step]
+            action.update(action_threshold=state.action_threshold, action_draws=state.action_draws)
+        t = max(0.0, step / args.steps - args.decay_start) / (1.0 - args.decay_start)
         optimizer.param_groups[0]["lr"] = args.lr * args.final_lr_factor**t
         if args.final_shift != solver.diag_shift:
             shift = solver.diag_shift * (args.final_shift / solver.diag_shift) ** t
