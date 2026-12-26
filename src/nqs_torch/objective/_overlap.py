@@ -275,7 +275,7 @@ class OverlapPenalty:
         device = x.device
 
         # Frozen per-state balance scales (detached; cancels identically in all physical ratios)
-        with torch.no_grad():
+        with torch.no_grad(), state.value_scope():
             s_psi = _global_peak_log_abs(model, x, chunk_size, parallel, col0=True)
             total_scale_psi = 0.5 * log_u + s_psi
 

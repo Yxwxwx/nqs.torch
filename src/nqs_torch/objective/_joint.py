@@ -429,7 +429,7 @@ class JointPenalty:
         parallel = state.parallel
         mix = self.mixing_matrix
         chunk = state.chunk_size
-        with torch.no_grad():
+        with torch.no_grad(), state.value_scope():
             batch, x, weights, log_u = _draw(state, independent, mix)
             fallback = independent and not isinstance(batch, list)
             independent = independent and not fallback

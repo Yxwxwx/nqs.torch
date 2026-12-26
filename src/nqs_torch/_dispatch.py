@@ -55,10 +55,10 @@ def use_native_unique(device):
 
 
 def use_wavefunction_compute(device, dtype):
-    """Admit CPU FP32 and mixed dense execution on A100 and RTX 4090 D."""
+    """Admit explicit FP32 on CPU and Volta, plus mixed dense execution on A100 and Ada."""
     return (
         dtype == "reference"
-        or (device.type == "cpu" and dtype == torch.float32)
+        or (dtype == torch.float32 and (device.type == "cpu" or nvidia_arch(device) == (7, 0)))
         or nvidia_arch(device) in {(8, 0), (8, 9)}
     )
 

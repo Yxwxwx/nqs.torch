@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from operator import index
 from typing import Any, Literal
@@ -10,6 +11,8 @@ import torch
 
 from nqs_torch._backend import is_nvidia
 from nqs_torch._precision.failure import before_collective, coordination_scope
+from nqs_torch._precision.policy import PrecisionPolicy
+from nqs_torch._precision.runtime import PrecisionExecution
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hamiltonian._local_rows import _row_capacity
@@ -61,6 +64,7 @@ class MultiState:
         parallel: SampleParallel = SampleParallel(),
         device=None,
         memory: MemoryPolicy | Literal["auto"] | None = "auto",
+        value_dtype: torch.dtype | None = None,
         action_method: ActionMethod = "exact",
         action_threshold: float = 0.0,
         action_draws: int = 100,
@@ -90,6 +94,24 @@ class MultiState:
         self.execution = execution
 
         self.device = resolved_device
+        if value_dtype not in (None, torch.float32):
+            raise ValueError("value_dtype must be None or torch.float32")
+        self._values = (
+            None
+            if value_dtype is None
+            else PrecisionExecution(
+                self.model,
+                self.device,
+                PrecisionPolicy(
+                    forward_dtype=value_dtype, derivative_dtype="reference", on_unsupported="error"
+                ),
+            )
+        )
+        if parallel.group is not None:
+            regions = None if self._values is None else self._values.report()["effective"]
+            different = regions != parallel.broadcast_object(regions)
+            if parallel.max_(torch.tensor(int(different), device=self.device)):
+                raise ValueError("all ranks must agree on value precision")
         self.seed = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng = torch.Generator(device=resolved_device).manual_seed(seed_rank)
@@ -143,8 +165,21 @@ class MultiState:
         """
         initialize_chains(self, self.sampling, configurations, weights, states=self.n_states)
 
+    def value_scope(self):
+        """Apply the same dense precision to sampling and operator values."""
+        return nullcontext() if self._values is None else self._values.scope("value")
+
+    def precision_report(self):
+        """Resolved value regions. None preserves native model arithmetic."""
+        return None if self._values is None else self._values.report()
+
+    def _invalidate_values(self):
+        if self._values is not None:
+            self._values.invalidate()
+
     def reset(self, *, chains: bool = False) -> None:
         """Clear transient plans and optionally reset persistent MCMC chains."""
+        self._invalidate_values()
         if chains:
             self.sampler_state = None
         self._fixed_measure_batch = None
@@ -173,7 +208,7 @@ class MultiState:
                 "sweeps_discarded": 0,
                 "rng_advanced": False,
             }
-        with coordination_scope(self.parallel, self.device):
+        with coordination_scope(self.parallel, self.device), self.value_scope():
             generator = self.sampler_rng
             if seed is not None:
                 generator = before_collective(
@@ -274,6 +309,8 @@ class MultiState:
             live_tensors.append(self.sampler_state.configurations)
             sampler_bytes = _storage_bytes(device, [self.sampler_state.configurations])
         resident = _storage_bytes(device, live_tensors)
+        if self._values is not None:
+            resident += self._values.compute_bytes
 
         # Include TN plan fixed bytes if present on any submodule
         tn_fixed = 0
@@ -412,6 +449,7 @@ class MultiState:
         graph_bytes = 0
         if (
             tuned_inference
+            and self._values is None
             and is_nvidia(device)
             and type(self.sampling) is NESMetropolis
             and self.sampling.mode == "born"
@@ -658,15 +696,16 @@ class MultiState:
         if isinstance(self.sampling, GuidedMixture) or hasattr(self.sampling, "sample_measure"):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, MeasureSamplerState) else None
-            batch, new_st = self.sampling.sample_measure(
-                self.space,
-                target_components,
-                n_samples=local_n,
-                generator=self.sampler_rng,
-                state=st,
-                parallel=self.parallel,
-                chunk_size=self.chunk_size,
-            )
+            with self.value_scope():
+                batch, new_st = self.sampling.sample_measure(
+                    self.space,
+                    target_components,
+                    n_samples=local_n,
+                    generator=self.sampler_rng,
+                    state=st,
+                    parallel=self.parallel,
+                    chunk_size=self.chunk_size,
+                )
             batch = replace(batch, model_revision=rev)
             self.sampler_state = new_st
             return batch, False
@@ -687,16 +726,17 @@ class MultiState:
             options: dict[str, Any] = {}
             if self._row_graph is not None and type(self.sampling) is NESMetropolis:
                 options["_row_graph"] = self._row_graph
-            batch, new_st = self.sampling.sample_tuples(
-                self.space,
-                self.model,
-                n_tuples=local_n,
-                generator=self.sampler_rng,
-                state=st,
-                parallel=self.parallel,
-                chunk_size=self.chunk_size,
-                **options,
-            )
+            with self.value_scope():
+                batch, new_st = self.sampling.sample_tuples(
+                    self.space,
+                    self.model,
+                    n_tuples=local_n,
+                    generator=self.sampler_rng,
+                    state=st,
+                    parallel=self.parallel,
+                    chunk_size=self.chunk_size,
+                    **options,
+                )
             batch = replace(batch, model_revision=rev)
             self.sampler_state = new_st
             return batch

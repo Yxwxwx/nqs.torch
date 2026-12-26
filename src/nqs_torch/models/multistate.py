@@ -313,6 +313,14 @@ class StateCollection(nn.Module):
         """Return the single-state module at ``state_index``."""
         return self.states[index(state_index)]
 
+    def precision_components(self):
+        """Resolve eligible inference regions independently for each head."""
+        return (
+            {f"states.{i}": None for i in range(self.n_states)}
+            if type(self) is StateCollection
+            else {}
+        )
+
     def _derivative_columns(self):
         # A subclass may mix outputs or add parameters outside the state modules.
         if type(self) is StateCollection:

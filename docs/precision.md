@@ -25,7 +25,7 @@ Run [examples/mixed_precision_vmc.py](../examples/mixed_precision_vmc.py) for an
 | Wavefunction phase, Slater matrices, determinants, and spin-adapted assembly | Model precision (orbital projections upcast prior to matrix assembly) |
 | Local-energy ratios, weights, force, QGT, linear solves, and master parameters | Strict `float64` / `complex128` and master-parameter representation |
 
-Sampling, center evaluations, and connected-neighbor evaluations always share one consistent `"value"` policy. On V100 (SM70), reduced precision follows `on_unsupported` (`"fallback"` to reference or `"error"`).
+Sampling, center evaluations, and connected-neighbor evaluations always share one consistent `"value"` policy. On V100 (SM70), explicit FP32 dense execution is available. FP16 requests still follow `on_unsupported`. For `MultiState`, set `value_dtype=torch.float32` to lower eligible dense layers during sampling and raw operator evaluation. Derivatives, Gram solves and Ritz algebra retain their original precision. This samples a distinct numerical target. Use `state.precision_report()` to inspect the resolved regions. The default preserves model precision.
 
 - **Automatic qualification of plain `nn.Module` and built-in ansätze.** Stateless real PyTorch graphs qualify automatically for `float32` value/derivative execution when tracing is invariant across train/grad/`inference_mode`/`autocast` states. Built-in `NNBF` and `SpinAdaptedNNBF` lower spatial/backflow affine layers to `float32`, while `Transformer` lowers feed-forward expansions to `float32` and keeps attention, residuals, and logits in `float64` (reducing repeated CUDA token/phase gradients locally in `float64` without atomic table contention).
 

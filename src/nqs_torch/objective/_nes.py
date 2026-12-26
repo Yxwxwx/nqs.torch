@@ -226,7 +226,7 @@ class NES:
         x = batch.configurations
         device = x.device
 
-        with torch.no_grad():
+        with torch.no_grad(), state.value_scope():
             col_scales = _global_col_peaks(family, x, chunk_size, parallel)
 
             def _local_fullsum_fwd():
@@ -522,7 +522,7 @@ class NES:
         device = x_tuples.device
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
-        with torch.no_grad():
+        with torch.no_grad(), state.value_scope():
             col_scales = _global_col_peaks(family, flat_x, chunk_size, parallel)
             col_scale_sum = col_scales.sum()
 

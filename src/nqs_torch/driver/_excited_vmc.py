@@ -193,6 +193,7 @@ class ExcitedVMC:
                 sched.load_state_dict(deepcopy(snap["beta_schedule"]))
             if "objective_state" in snap:
                 self.objective.load_state_dict(snap["objective_state"])
+            self.state._invalidate_values()
             self.iteration = int(snap["iteration"])
             self.root_history = deepcopy(snap["root_history"])
             self.state.n_samples = int(snap["n_samples"])
@@ -374,6 +375,7 @@ class ExcitedVMC:
                         if hasattr(self.objective, "commit"):
                             self.objective.commit()
                         apply_direction(self.optimizer, parameters, direction_tensors)
+                        self.state._invalidate_values()
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
                         if direction_norm is not None:
                             assert snapshot is not None

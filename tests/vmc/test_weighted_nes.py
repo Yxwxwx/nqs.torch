@@ -236,3 +236,55 @@ def test_real_weighted_roots(distributed_device):
         doubled = NES(root_weights=2 * w).evaluate(op, state, need_tangent=True)
         torch.testing.assert_close(doubled.force, 2 * ev.force)
         torch.testing.assert_close(doubled.tangent.design_matrix(), x)
+
+
+@pytest.mark.distributed
+def test_value_precision_across_heads_and_updates(distributed_device):
+    from nqs_torch.precision import dense
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    space, h, f = fixture(device)
+
+    class LinearHead(nn.Module):
+        real_amplitudes = True
+
+        def __init__(self, v):
+            super().__init__()
+            self.layer = nn.Linear(4, 1, bias=False, device=device, dtype=torch.float64)
+            self.layer.weight.data.copy_(v[None])
+
+        def precision_regions(self):
+            return {"layer": True}
+
+        def amplitude(self, x, *, log_scale=0.0):
+            features = torch.nn.functional.one_hot(x[:, 0], 4).double()
+            return (
+                dense(self.layer, features).flatten().double()
+                * torch.as_tensor(-log_scale, device=device).exp()
+            )
+
+        def forward(self, x):
+            return self.amplitude(x).to(torch.complex128).log()
+
+    model = StateCollection([LinearHead(v.real) for v in f.T])
+
+    def build(dtype):
+        return MultiState(
+            space, model=model, sampling=ExactSum(), parallel=parallel, value_dtype=dtype
+        )
+
+    state = build(torch.float32)
+    assert len(state.precision_report()["effective"]) == 2
+    ref = build(None)
+    op = Dense(space, h.real.contiguous())
+    obj = NES(root_weights=(1.5, 0.75))
+    for _ in range(2):
+        result = obj.evaluate(op, state, need_tangent=True)
+        expected = obj.evaluate(op, ref)
+        torch.testing.assert_close(result.force, expected.force, rtol=2e-5, atol=2e-6)
+        assert result.force.dtype == torch.float64
+        with torch.no_grad():
+            for p, g in zip(model.parameters(), result.force.view(2, 4), strict=True):
+                p.sub_(g * 0.01)
+        state.reset()

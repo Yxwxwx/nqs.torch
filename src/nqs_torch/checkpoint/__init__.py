@@ -523,6 +523,9 @@ def _excited_identity(driver, fingerprint):
     mod_ids = _module_identities(model)
     if mod_ids:
         identity["module_identities"] = mod_ids
+    precision = driver.state.precision_report()
+    if precision is not None:
+        identity["value_precision"] = precision["effective"]
     anchor_batches = getattr(sampling, "anchor_probe_batches", None)
     if anchor_batches is not None and int(anchor_batches) != 8:
         identity["sampling_anchor_probe_batches"] = int(anchor_batches)
@@ -856,6 +859,7 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     if local_plan is not None and hasattr(driver.state, "finalize_memory_plan"):
         driver.state.finalize_memory_plan(local_plan)
     driver.state.model.load_state_dict(shared["model"])
+    driver.state._invalidate_values()
     driver.optimizer.load_state_dict(shared["optimizer"])
     exc_meta = shared["excited"]
     driver.iteration = int(exc_meta["iteration"])

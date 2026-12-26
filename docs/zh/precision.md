@@ -25,7 +25,7 @@ print(state.precision_report())
 | 波函数相位、Slater 矩阵、行列式与自旋适配组装 | 模型原精度（轨道投影在组装行列式前先提升回原精度） |
 | 局域能量比值、权重、力向量、QGT、线性求解与主参数 | 严格保持 `float64` / `complex128` 及主参数（master parameters）原始精度 |
 
-抽样、中心态与连通邻居始终共享同一生效 `"value"` 策略。V100（SM70）始终保持原生参考精度，在该设备上请求降精度会按 `on_unsupported`（`"fallback"` 或 `"error"`）处理。
+抽样、中心态与连通邻居始终共享同一生效 `"value"` 策略。 V100（SM70）支持显式指定全连接层 FP32。FP16 请求仍由 `on_unsupported` 控制。对 `MultiState` 设置 `value_dtype=torch.float32` 可在采样及原始算符作用时降低适用全连接层的计算精度。导数、Gram 求解及 Ritz 代数维持原精度。该选择改变数值采样目标。使用 `state.precision_report()` 检查实际区域，默认保留模型精度。
 
 - **普通 `nn.Module` 与内置模型的自动准入。** 只要静态追踪得到跨 train/grad/`inference_mode`/`autocast` 一致的无状态实数计算图，普通 `nn.Module` 即可自动以 `float32` 运行仿射层。内置 `NNBF` 与 `SpinAdaptedNNBF` 将空间/回流仿射层降为 `float32`；`Transformer` 仅将前馈扩展层降为 `float32`，注意力、残差与输出 logits 保持 `float64`（有界 CUDA 批次的梯度重放以 `float64` 本地归约重复 token 与相位梯度，避免参数表原子写冲突）。
 

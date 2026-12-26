@@ -386,10 +386,11 @@ def test_rank_local_replay_failure_retries_before_reduction(distributed_device, 
     if parallel.size not in (2, 4):
         pytest.skip("run with two or four workers")
     if distributed_device.type == "cuda" and torch.cuda.get_device_capability() not in (
+        (7, 0),
         (8, 0),
         (8, 9),
     ):
-        pytest.skip("CUDA mixed precision requires SM80 or SM89")
+        pytest.skip("FP32 replay requires SM70, SM80 or SM89")
     torch.manual_seed(81)
     vmc = _vmc(fp32_policy(), parallel=parallel, device=distributed_device)
     with pytest.raises(ValueError, match="same requested and effective precision"):
@@ -423,8 +424,9 @@ def test_cuda_mixed_and_explicit_fp32_use_lower_precision():
     x = space.index.unrank(torch.arange(6, device="cuda"))
     reference = evaluate(model, x)
     if capability == (7, 0):
-        with pytest.raises(ValueError, match="unavailable"):
-            evaluate(model, x, precision=fp32_policy())
+        fp32_value = evaluate(model, x, precision=fp32_policy())
+        assert not torch.equal(fp32_value, reference)
+        torch.testing.assert_close(fp32_value, reference, atol=2e-3, rtol=2e-3)
         with torch.no_grad(), precision_scope(model, "mixed") as report:
             assert report["fallback"] and report["effective"] == {}
             torch.testing.assert_close(wavefunction_values(model, x), reference)
