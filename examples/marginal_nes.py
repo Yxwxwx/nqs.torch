@@ -2,7 +2,8 @@
 
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --steps 25
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --input FCIDUMP \
-        --steps 4000 --chains 192 --width 192 --sets 4 --threshold 0.01 --draws 512
+        --steps 4000 --chains 256 --width 320 --sets 4 --threshold 0.008 --draws 512 \
+        --orbital-init --warmup 1024 --rethermalize 12
 
 The default is a half-filled four-site Hubbard chain. FCIDUMP import needs PySCF.
 Alternatively use an NPZ with real spatial integrals h, g in chemist notation,
@@ -42,12 +43,79 @@ def integrals(path, electrons):
             if ne is None:
                 raise ValueError("specify --electrons for an NPZ without nelec")
             return data["h"], data["g"], ne, float(data.get("ecore", 0.0))
+    from pyscf.ao2mo import restore
     from pyscf.tools.fcidump import read
 
     data = read(str(path))
     if data["MS2"] != 0:
         raise ValueError("choose a zero spin projection FCIDUMP")
-    return data["H1"], data["H2"], data["NELEC"], data.get("ECORE", 0.0)
+    g = restore(1, data["H2"], data["NORB"])
+    return data["H1"], g, data["NELEC"], data.get("ECORE", 0.0)
+
+
+@torch.no_grad()
+def open_shell_orbitals(h, g, ne):
+    """Localize the maximum-spin open shell and split it by exchange coupling."""
+    n = len(h)
+    if h.shape != (n, n) or g.shape != (n,) * 4 or h.is_complex() or g.is_complex():
+        raise ValueError("orbital initialization requires dense real chemist integrals")
+    eye = torch.eye(n, device=h.device, dtype=h.dtype)
+    # Above half filling the alpha density is the identity. Solve for beta.
+    holes = ne > n
+    count = ne - n if holes else ne
+    core = h + torch.einsum("pqrr->pq", g) if holes else h
+
+    def project(fock):
+        c = torch.linalg.eigh(fock).eigenvectors[:, :count]
+        return c @ c.T
+
+    p = project(core)
+    for _ in range(512):
+        f = core + torch.einsum("pqrs,rs->pq", g, p) - torch.einsum("prqs,rs->pq", g, p)
+        updated = project(f)
+        if (updated - p).norm() < 1e-11:
+            break
+        p = 0.55 * p + 0.45 * updated
+    else:
+        raise RuntimeError("maximum-spin SCF did not converge, omit --orbital-init")
+
+    # Pivoted Cholesky chooses independent anchors. The polar factor preserves
+    # the two complementary spaces while staying close to the original basis.
+    density = eye + updated if holes else updated
+    c = torch.linalg.eigh(density).eigenvectors[:, -count:]
+    projector = c @ c.T
+    residual = projector.clone()
+    selected = torch.zeros(n, dtype=h.dtype, device=h.device)
+    for _ in range(count):
+        j = residual.diagonal().argmax()
+        column = residual[:, j].clone()
+        residual -= torch.outer(column, column) / residual[j, j]
+        selected[j] = 1
+    u, d, vh = torch.linalg.svd(projector * selected + (eye - projector) * (1 - selected))
+    if d.min() < 1e-10:
+        raise ValueError("linearly dependent anchor orbitals")
+    basis = u @ vh
+    order = (basis.T @ density @ basis).diagonal().argsort(descending=not holes)
+    active = basis[:, order[: min(ne, 2 * n - ne)]]
+    exchange = torch.einsum("pqrs,pi,qj,ri,sj->ij", g, active, active, active, active)
+    laplacian = torch.diag(exchange.sum(1)) - exchange
+    v = torch.linalg.eigh(laplacian).eigenvectors[:, 1]
+    v = v * v[v.abs().argmax()].sign()
+    return active[:, v.argsort()].contiguous()
+
+
+@torch.no_grad()
+def seed_backflow(family, h, g, ne):
+    device = next(family.parameters()).device
+    orbitals = open_shell_orbitals(
+        torch.as_tensor(h, device=device).double(), torch.as_tensor(g, device=device).double(), ne
+    )
+    if dist.is_initialized():
+        dist.broadcast(orbitals, src=0)
+    for head in family.states:
+        layer = head.backbone[-2]
+        layer.weight.mul_(0.2)
+        layer.bias.mul_(0.2).view(-1, *orbitals.shape).add_(orbitals)
 
 
 def main():
@@ -57,6 +125,13 @@ def main():
     parser.add_argument("--states", type=int, default=3)
     parser.add_argument("--chains", type=int, default=48, help="tuple chains per rank")
     parser.add_argument("--steps", type=int, default=25)
+    parser.add_argument(
+        "--orbital-init",
+        action="store_true",
+        help="seed the default backbone from exchange-grouped high-spin orbitals",
+    )
+    parser.add_argument("--warmup", type=int, default=256)
+    parser.add_argument("--rethermalize", type=int, default=12)
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--sets", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
@@ -78,9 +153,10 @@ def main():
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(len(h), target=driver.Q(ne, 0))
     H = driver.get_qc_hamiltonian(h1e=h, g2e=g, ecore=core)
-    torch.manual_seed(args.seed)
-    family = StateCollection(
-        [
+    heads = []
+    for i in range(args.states):
+        torch.manual_seed(args.seed + i)
+        heads.append(
             SpinAdaptedNNBF(
                 H.space,
                 two_s=0,
@@ -88,13 +164,16 @@ def main():
                 n_orbital_sets=args.sets,
                 decomposition="singlet_quadrature",
             )
-            for _ in range(args.states)
-        ]
-    ).to("cuda" if cuda else "cpu")
+        )
+    family = StateCollection(heads).to("cuda" if cuda else "cpu")
+    if args.orbital_init:
+        if np.iscomplexobj(h) or np.iscomplexobj(g):
+            raise ValueError("--orbital-init requires real integrals")
+        seed_backflow(family, h, g, ne)
     family.cuda_graph_safe = True
     moves = CompositeRule(
         (UniformExcitationRule(include_doubles=False), SpinExchangeRule()),
-        probabilities=(0.85, 0.15),
+        probabilities=(0.9, 0.1),
     )
     sampler = NESMetropolis(
         mode="born",
@@ -102,8 +181,8 @@ def main():
         replica_order="random",
         guide_jump_prob=0.0,
         n_chains=args.chains,
-        n_discard=256,
-        n_rethermalize=16,
+        n_discard=args.warmup,
+        n_rethermalize=args.rethermalize,
     )
     action = dict(
         action_method="systematic", action_threshold=args.threshold, action_draws=args.draws
@@ -113,7 +192,7 @@ def main():
         model=family,
         sampling=sampler,
         n_samples=parallel.size * args.chains,
-        seed=args.seed + 1,
+        seed=args.seed + args.states,
         parallel=parallel,
         **action,
     )
@@ -155,7 +234,7 @@ def main():
         parallel=parallel,
         require_full_rank=True,
         n_samples=None if exact else args.audit_samples,
-        seed=args.seed + 2,
+        seed=args.seed + args.states + 1,
         **({} if exact else action),
     )
     if parallel.rank == 0:
