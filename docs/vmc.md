@@ -116,3 +116,7 @@ Related: [SA-NNBF VMC](../examples/spin_adapted_vmc.py) · [Custom VMC](../examp
 Use `state = FullSumState(space, model, configurations=rows, max_row_entries=bound)` for a finite determinant list. Replicate the same ordered, distinct rows on every rank. The bound covers **all** off-diagonal entries per bra before restriction. The row provider must honor it during generation. The state recomputes amplitudes, gathers the ket coefficients and drops edges outside the list. Energies and variances refer to the projected operator. Omit both arguments to enumerate the entire sector.
 
 For a CI vector in the same order, `loss, grads = state.infidelity_and_grad(coefficients)` minimizes one minus normalized squared overlap, including phase and movable nodes. Supply gradients in trainable parameter order to a PyTorch optimizer. Use a fresh full-sector or sampled state for subsequent unrestricted VMC. Include the ordered support in the checkpoint fingerprint.
+
+### MARCH
+
+Use the same `nqs_torch.optimizer.MARCH(model.parameters())` instance as optimizer and preconditioner for real single-state MC. Its default target is the centered energy. A regularized correction uses the previous momentum and an inverse fourth-root column scale. The new variance tracks squared changes in direction. The update rate is the smaller of the learning rate and `norm_constraint / direction.norm()**2`. Configure damping on the supplied SR solver. A successful update commits both moments.

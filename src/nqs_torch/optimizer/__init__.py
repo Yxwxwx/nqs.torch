@@ -912,7 +912,16 @@ class MatrixFreeSR(_EnergySR):
         )
 
 
-from ._adamsr import AdamSR  # noqa: E402
+from ._adamsr import MARCH, AdamSR  # noqa: E402
 from ._excited_solver import solve_natural_gradient  # noqa: E402
 
-__all__ = ["AdamSR", "BoundedSGD", "MatrixFreeSR", "MinSR", "QGT", "SR", "solve_natural_gradient"]
+__all__ = [
+    "MARCH",
+    "AdamSR",
+    "BoundedSGD",
+    "MatrixFreeSR",
+    "MinSR",
+    "QGT",
+    "SR",
+    "solve_natural_gradient",
+]

@@ -149,3 +149,47 @@ def test_adamsr_vmc_resume(distributed_device, tmp_path):
         vmc.state.model.parameters(), resumed.state.model.parameters(), strict=True
     ):
         torch.testing.assert_close(left, right, atol=1e-12, rtol=1e-12)
+
+
+@pytest.mark.distributed
+def test_march_matches_primal_ridge(distributed_device):
+    from nqs_torch.optimizer import MARCH
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    gen = torch.Generator().manual_seed(120)
+    j = torch.randn(9, 5, generator=gen, dtype=torch.float64).to(device)
+    e = torch.randn(9, generator=gen, dtype=torch.float64).to(device)
+    rows = torch.arange(9, device=device)
+    ids = rows[parallel.rank :: parallel.size]
+    w = (rows.double() + 1) / 45
+    x = w.sqrt()[:, None] * (j - w @ j)
+
+    def build():
+        return MARCH(model.parameters(), solver=MinSR(0.03), clip=2.0, norm_constraint=0.01)
+
+    model = Linear(j)
+    opt = build()
+    m = j.new_zeros(5)
+    theta = m.clone()
+    v = torch.ones_like(m)
+    for step in range(10):
+        energy = e.roll(step)
+        estimate = MonteCarloEstimate(SampleBatch(ids[:, None]), energy[ids], w[ids], w @ energy)
+        y = w.sqrt() * (energy - w @ energy)
+        direction = m + torch.linalg.solve(
+            x.T @ x + 0.03 * (v + 1e-8).sqrt().diag(), x.T @ (y - x @ m)
+        )
+        v = (0.995 * v + (direction - m / 0.95).square()).clamp(0.5, 2)
+        m = 0.95 * direction
+        theta = theta - min(0.1, 0.01 / float(direction.square().sum())) * direction
+        actual = opt.direction(model, estimate, None, chunk_size=5, parallel=parallel)
+        torch.testing.assert_close(actual.direction, direction, rtol=1e-10, atol=1e-11)
+        model.a.grad, model.b.grad = actual.direction.split((2, 3))
+        opt.step()
+        torch.testing.assert_close(torch.cat((model.a, model.b)), theta, rtol=1e-10, atol=1e-11)
+        torch.testing.assert_close(opt.state[model.b]["exp_avg_sq"], v[2:], rtol=1e-10, atol=1e-11)
+        if step == 4:
+            cache = deepcopy(opt.state_dict())
+            opt = build()
+            opt.load_state_dict(cache)
