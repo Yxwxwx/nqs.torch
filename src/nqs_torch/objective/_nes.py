@@ -37,6 +37,7 @@ from nqs_torch.local_energy._action import (
 )
 from nqs_torch.memory import _inference_workspace
 
+from ._marginal import marginal_rows
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -154,6 +155,9 @@ class NES:
     - In Monte Carlo (``NESMetropolis``), supports both the pure determinant Born path
       (when non-nodal support holds) and the general node-safe guided amplitude path
       with exact cofactor/row-replacement determinant action and polynomial derivatives.
+    - ``born_estimator="marginal"`` integrates the other replica rows using
+      estimated leverage scores for equal-weight Born sampling. This is a
+      consistent ratio estimator with finite-sample bias.
     - ``root_weights`` gives positive weights in ascending physical energy order.
     - ``energy_reduction='sum'`` (default) sums weighted roots; ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).
@@ -167,6 +171,7 @@ class NES:
         energy_reduction: Literal["sum", "mean"] = "sum",
         rank_tol: float = 1e-12,
         coalesce_tuples: bool = False,
+        born_estimator: Literal["tuple", "marginal"] = "tuple",
         root_weights=None,
     ):
         if energy_reduction not in ("sum", "mean"):
@@ -174,6 +179,9 @@ class NES:
         self.energy_reduction = energy_reduction
         self.rank_tol = _rank_tolerance(rank_tol)
         self.coalesce_tuples = coalesce_tuples
+        if born_estimator not in ("tuple", "marginal"):
+            raise ValueError("born_estimator must be 'tuple' or 'marginal'")
+        self.born_estimator = born_estimator
 
         self.root_weights = None
         self._count = None
@@ -191,8 +199,12 @@ class NES:
             self._count = len(w)
             if any(v != 1 for v in w):
                 self.root_weights = tuple(map(float, w))
+                if born_estimator == "marginal":
+                    raise ValueError("marginal NES requires equal unit weights")
 
     def checkpoint_config(self):
+        if self.born_estimator == "marginal":
+            return {"born_estimator": self.born_estimator}
         return {} if self.root_weights is None else {"root_weights": list(self.root_weights)}
 
     def _reduction_factor(self, k: int) -> float:
@@ -220,7 +232,7 @@ class NES:
         parallel: SampleParallel = state.parallel
         chunk_size = state.chunk_size
         layout = RealParameterLayout(family)
-        scale_factor = self._reduction_factor(k)
+        self._reduction_factor(k)
 
         batch, _ = state.draw_physical_batch(family)
         x = batch.configurations
@@ -268,6 +280,31 @@ class NES:
             psi_det = psi_det.to(work_dtype)
             h_psi = h_psi.to(work_dtype)
 
+        return self._subspace(
+            family, layout, x, col_scales, psi_det, h_psi, parallel, chunk_size, batch, need_tangent
+        )
+
+    def _subspace(
+        self,
+        family,
+        layout,
+        x,
+        col_scales,
+        psi_det,
+        h_psi,
+        parallel,
+        chunk_size,
+        batch,
+        need_tangent,
+        *,
+        marginal=None,
+        diagnostics=False,
+    ):
+        k = psi_det.shape[-1]
+        work_dtype = psi_det.dtype
+        device = x.device
+        scale_factor = self._reduction_factor(k)
+        with torch.no_grad():
             S = parallel.sum_(psi_det.mH @ psi_det)
             H_sub = parallel.sum_(psi_det.mH @ h_psi)
             S_herm = 0.5 * (S + S.mH)
@@ -276,7 +313,7 @@ class NES:
             min_e = float(gram_eigs[0].item())
             if max_e <= 0 or min_e <= self.rank_tol * max_e:
                 raise NumericalValueError(
-                    f"NES FullSum overlap Gram matrix S is singular or rank-deficient "
+                    f"NES overlap Gram matrix S is singular or rank-deficient "
                     f"(min_eig={min_e:.3e}, max_eig={max_e:.3e})"
                 )
             S_inv = U @ (U.mH * gram_eigs.reciprocal()[:, None])
@@ -304,14 +341,21 @@ class NES:
                 V_src = R_H @ S_inv_sqrt
                 loss = scale_factor * (projector * whitened.mT).sum().real
 
+        ids = torch.arange(len(x), device=device)
+
+        def values(module, indices):
+            return _eval_family_amp_grad(
+                module, x.index_select(0, indices), _tuple_scale_slice(col_scales, indices)
+            )
+
         def _local_force() -> torch.Tensor:
             if layout.n_parameters == 0 or len(x) == 0:
                 return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
             acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
             for start in range(0, len(x), chunk_size):
-                sub_x = x[start : start + chunk_size]
+                sub_x = ids[start : start + chunk_size]
                 sub_v = V_src[start : start + len(sub_x)]
-                psi_c = _eval_family_amp_grad(family, sub_x, col_scales)
+                psi_c = values(family, sub_x)
                 cot = (2.0 * scale_factor) * sub_v
                 acc.add_(parameter_vjp_from_output(psi_c, layout, cot))
             return acc
@@ -343,9 +387,9 @@ class NES:
                     dpsi_out = torch.empty((len(x), k), dtype=work_dtype, device=device)
                     for start in range(0, len(x), chunk_size):
                         stop = min(len(x), start + chunk_size)
-                        sub_x = x[start:stop]
+                        sub_x = ids[start:stop]
                         dpsi = parameter_jvp_functional(
-                            lambda m, sx=sub_x: _eval_family_amp_grad(m, sx, col_scales),
+                            lambda m, sx=sub_x: values(m, sx),
                             layout,
                             vec,
                         )
@@ -365,9 +409,9 @@ class NES:
                         return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
                     acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
                     for start in range(0, len(x), chunk_size):
-                        sub_x = x[start : start + chunk_size]
+                        sub_x = ids[start : start + chunk_size]
                         sub_c = cot_all[start : start + len(sub_x)]
-                        psi_c = _eval_family_amp_grad(family, sub_x, col_scales)
+                        psi_c = values(family, sub_x)
                         acc.add_(parameter_vjp_from_output(psi_c, layout, sub_c))
                     return acc
 
@@ -404,13 +448,13 @@ class NES:
                     for start in range(0, n_d, chunk_size):
                         stop = min(n_d, start + chunk_size)
                         mb = stop - start
-                        sub_x = x[start:stop]
+                        sub_x = ids[start:stop]
                         j_sub = parameter_jacobian_rows(
-                            lambda bx: _eval_family_amp_grad(family, bx, col_scales),
+                            lambda bx: values(family, bx),
                             sub_x,
                             layout,
                             chunk_size=mb,
-                            functional_eval=lambda m, sx: _eval_family_amp_grad(m, sx, col_scales),
+                            functional_eval=values,
                         ).to(work_dtype)  # [mb * K, P]
                         r0, r1 = start * k, stop * k
                         if is_c_fs:
@@ -466,7 +510,7 @@ class NES:
 
         diag: dict[str, Any] = {
             "route": "B_nes",
-            "mode": "fullsum",
+            "mode": "fullsum" if marginal is None else "born",
             "energy_reduction": self.energy_reduction,
             "n_states": k,
             "energy_sum_real": float(energy_real.item()),
@@ -474,6 +518,20 @@ class NES:
             "gram_eigenvalues": gram_eigs.tolist(),
             "gram_condition": float((max_e / min_e)),
         }
+        if marginal is not None:
+            diag.update(
+                marginal,
+                born_estimator="marginal",
+                n_tuples_local=batch.n_tuples,
+                n_evaluated_tuples_local=len(x) // k,
+            )
+            if diagnostics:
+                spectrum = torch.linalg.eigvals(M)
+                spectrum = spectrum[spectrum.real.argsort(stable=True)]
+                diag.update(
+                    nes_direct_eigenvalues_real=spectrum.real.tolist(),
+                    nes_direct_eigenvalues_imag=spectrum.imag.tolist(),
+                )
         if roots:
             diag.update(roots, objective_value=float(loss))
         return ObjectiveEvaluation(
@@ -499,8 +557,10 @@ class NES:
         layout = RealParameterLayout(family)
         scale_factor = self._reduction_factor(k)
 
-        raw_batch = state.draw_tuple_batch()
         sampling_mode = getattr(state.sampling, "mode", "guided")
+        if self.born_estimator == "marginal" and sampling_mode != "born":
+            raise ValueError("marginal NES requires Born sampling")
+        raw_batch = state.draw_tuple_batch()
         batch = raw_batch
         if self.coalesce_tuples and sampling_mode == "born":
             batch = before_collective(
@@ -583,6 +643,25 @@ class NES:
                 work_dtype = torch.complex128 if is_c else torch.float64
             Phi_det = phi_flat.to(work_dtype).reshape(b, k, k)
             B_det = act_flat.to(work_dtype).reshape(b, k, k)
+
+        if self.born_estimator == "marginal":
+            phi, action, scales, info = marginal_rows(
+                Phi_det, B_det, tuple_scales, col_offsets, weights, parallel
+            )
+            return self._subspace(
+                family,
+                layout,
+                flat_x,
+                scales,
+                phi,
+                action,
+                parallel,
+                chunk_size,
+                raw_batch,
+                need_tangent,
+                marginal=info,
+                diagnostics=diagnostics,
+            )
 
         if sampling_mode == "born":
             return self._mc_pure_born(

@@ -82,6 +82,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 三个根可用 `NES(root_weights=(1.5, 0.75, 0.75))`，权重按物理能量升序指定，必须有限且严格为正。递增权重没有有序变分保证。省略或全 1 时沿用原迹算法。全求和、Born 与 guided 均保留原采样测度和度量。存在可移动行列式节点时请使用 guided。
 
+用 `NES(born_estimator="marginal")` 和 `NESMetropolis(mode="born")` 可以从 Born 元组中的物理行估计等权迹。给定振幅行 $f_x$ 和重叠矩阵 $S$，行的包含概率为 $f_x S^{-1} f_x^\dagger$。不动点迭代估计 $S$ 至一个整体因子，力和切向量使用冻结的逆概率权重及全求和投影，计算残差时无需逐个求逆随机行列式。有限样本下估计可能有偏，遇到奇异元组或迭代未收敛时显式报错。可检查 `marginal_iterations`、`marginal_residual`，并用独立链检验结果。默认 `"tuple"` 路径保持不变。
+
 非单位权重下，`objective_value` 为归约后的加权目标，`raw_trace` 为未归约的无权总和，`root_energies` 为各物理根能量。原字段 `physical_energy` 保留归约后的无权总和。`energy_reduction="mean"` 将目标和 `physical_energy` 都除以 K。如需按总权重归一，请先归一化权重并使用 `"sum"`。恢复断点时权重须匹配。谱虚部超出数值容差、基病态或异权根间隙无法分辨时停止更新。统计分辨率仍需独立检验。
 
 - **全求和（`ExactSum`）。** 仅在物理基 $\mathcal{D}$ 上求值 $\mathcal{D}\times K$ 幅值矩阵（绝不枚举 $\mathcal{D}^K$ 元组），计算 $S = \Psi^\dagger\Psi$ 与 $H_{\mathrm{sub}} = \Psi^\dagger(H\Psi)$，并通过 $P_{\mathrm{sub}}v = \Psi\,\mathrm{solve}(S, \Psi^\dagger v)$ 隐式施加正交补投影 $T_\mu = (I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$（不构造 $\mathcal{D}\times\mathcal{D}$ 矩阵）。

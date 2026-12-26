@@ -326,3 +326,98 @@ def test_nonfinite_energy_aborts_both_ranks(distributed_device):
         )
     objective.field = None
     assert driver.step().iteration == 1
+
+
+@pytest.mark.distributed
+def test_marginal_volume_measure(distributed_device):
+    """Integrate all ordered pairs and compare to differentiable physical-space QR."""
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    space, h, f = fixture(device)
+    ids = torch.arange(len(f), device=device)
+    pairs = torch.cartesian_prod(ids, ids)
+    for empty in (False, True):
+        transform = (
+            h.new_tensor([[1, 0.35j], [0.13 + 0.22j, -1.2]])
+            if empty
+            else torch.eye(2, device=device, dtype=f.dtype)
+        )
+        model = StateCollection([Head(v) for v in (f @ transform).T])
+        state = MultiState(
+            space,
+            model=model,
+            sampling=NESMetropolis(mode="born"),
+            n_samples=len(pairs),
+            parallel=parallel,
+            chunk_size=3,
+        )
+        a = model.amplitude(ids[:, None])
+        q = torch.linalg.qr(a).Q
+        value = torch.trace(q.mH @ h @ q).real / 2
+        force = torch.cat(
+            [v.flatten() for v in torch.autograd.grad(value, tuple(model.parameters()))]
+        )
+        mass = torch.linalg.det(a.detach()[pairs]).abs().square()
+        mass[pairs[:, 0] == pairs[:, 1]] = 0
+        part = (
+            slice(None if not parallel.rank else 0)
+            if empty
+            else slice(parallel.rank, None, parallel.size)
+        )
+        state.set_fixed_batch(
+            TupleBatch(pairs[part, :, None], mass[part].log(), weights=mass[part])
+        )
+        obj = NES(born_estimator="marginal", energy_reduction="mean")
+        ev = obj.evaluate(Dense(space, h), state, need_tangent=True, diagnostics=False)
+        torch.testing.assert_close(ev.loss, value, atol=2e-10, rtol=2e-10)
+        torch.testing.assert_close(ev.force, force, atol=2e-10, rtol=2e-10)
+        x = ev.tangent.design_matrix()
+        torch.testing.assert_close(
+            ev.tangent.adjoint_euclidean(ev.target), force, atol=2e-10, rtol=2e-10
+        )
+        steps = torch.eye(len(force), device=device, dtype=force.dtype)
+        d = torch.view_as_complex(steps.reshape(len(force), 2, len(a), 2)).mT
+        d = d - q @ (q.mH @ d)
+        metric = (d.flatten(1).conj() @ (d @ torch.linalg.inv(a.mH @ a)).flatten(1).T).real / 2
+        torch.testing.assert_close(parallel.sum_(x.T @ x), metric, atol=2e-10, rtol=2e-10)
+        torch.testing.assert_close(ev.tangent.matvec(force), metric @ force, atol=2e-10, rtol=2e-10)
+        direction = solve_natural_gradient(
+            MinSR(diag_shift=0.03),
+            force=ev.force,
+            tangent=ev.tangent,
+            target=ev.target,
+            parallel=parallel,
+        ).direction
+        torch.testing.assert_close(
+            direction, torch.linalg.solve(metric + 0.03 * steps, force), atol=2e-9, rtol=2e-9
+        )
+
+
+@pytest.mark.distributed
+def test_marginal_update(distributed_device):
+    from nqs_torch.driver import ExcitedVMC
+
+    parallel = SampleParallel(dist.group.WORLD)
+    space, h, f = fixture(distributed_device)
+    with pytest.raises(ValueError, match="equal"):
+        NES(born_estimator="marginal", root_weights=[1, 2])
+    objective = NES(born_estimator="marginal")
+    model = StateCollection([Head(v) for v in f.T])
+    state = MultiState(
+        space, model=model, sampling=NESMetropolis(mode="born"), n_samples=32, parallel=parallel
+    )
+    driver = ExcitedVMC(
+        Dense(space, h),
+        state=state,
+        objective=objective,
+        optimizer=torch.optim.SGD(model.parameters(), lr=0.001),
+        preconditioner=MinSR(diag_shift=0.01),
+    )
+    ids = torch.arange(4, device=distributed_device)
+    pairs = torch.cartesian_prod(ids, ids)
+    pairs = pairs[pairs[:, 0] != pairs[:, 1]][parallel.rank :: parallel.size]
+    mass = torch.linalg.det(f[pairs]).abs().square()
+    state.set_fixed_batch(TupleBatch(pairs[:, :, None], mass.log(), weights=mass))
+    driver.step()
+    assert driver.iteration == 1
+    assert not torch.equal(model.amplitude(ids[:, None]), f)

@@ -365,6 +365,7 @@ class MultiState:
             or k > 1
         )
 
+        marginal = getattr(objective, "born_estimator", None) == "marginal"
         effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
         if effective_n_samples < 1:
             raise ValueError("n_samples must be positive")
@@ -392,6 +393,11 @@ class MultiState:
             design_rows_local = ri_factor * local_tuples
             design_unit_rows = local_tuples
             design_cols_per_unit = 1
+            if marginal:
+                design_unit_rows = physical_eval_rows_local
+                design_cols_per_unit = k
+                design_rows_local = ri_factor * physical_eval_rows_local * k
+                sample_bytes += 256 * (1 + local_tuples) * k * k
         else:
             _, local_rows = self.parallel.partition(effective_n_samples)
             physical_eval_rows_local = local_rows
@@ -508,7 +514,11 @@ class MultiState:
             (k * k * n_params_scalar * (16 if is_complex_design else 8))
             if (
                 materializes_design
-                and ((is_exact and is_nes_obj) or getattr(objective, "physical_columns", False))
+                and (
+                    marginal
+                    or (is_exact and is_nes_obj)
+                    or getattr(objective, "physical_columns", False)
+                )
             )
             else (n_params_scalar * (16 if is_complex_design else 8) if materializes_design else 0)
         )
