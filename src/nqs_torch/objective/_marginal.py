@@ -6,6 +6,68 @@ from nqs_torch._precision.failure import NumericalValueError, before_collective,
 from nqs_torch._wavefunction import scale_amplitude
 
 
+def _newton_fit(f, mass, parallel):
+    """Solve the Tyler moment equation in a moving whitened basis."""
+    k = f.shape[1]
+    eye = torch.eye(k, device=f.device, dtype=f.dtype)
+    basis = eye
+
+    # For unit rows z the score is T-I, T=sum w A, A=z* z.
+    # The Hessian along Hermitian directions X is
+    # (T X + X T)/2 - sum w A tr(A X). A ridge fixes the scale nullspace.
+    def moment():
+        y = f @ basis
+        p = y.abs().square().sum(1)
+        a = (y.conj()[:, :, None] * y[:, None, :]).flatten(1) / p[:, None]
+        return mass / p, a.T @ (mass[:, None] * a.conj())
+
+    for i in range(64):
+        weight, local = before_collective(moment)
+        c = parallel.sum_(local)
+        t = (c @ eye.flatten()).reshape(k, k)
+        t = (t + t.mH) * 0.5
+        score = t - eye
+        error = float(score.norm())
+        if error <= 1e-11:
+            return weight, i + 1, error
+        if not error < float("inf"):
+            raise NumericalValueError("singular marginal NES overlap")
+        h = (torch.kron(t, eye) + torch.kron(eye, t.T.contiguous())) * 0.5 - c
+        h.diagonal().add_(1e-10)
+        x = torch.linalg.solve_ex(h, score.flatten()).result.reshape(k, k)
+        x = (x + x.mH) * 0.5
+        # Bounded quadratic approximation of exp(-X/2), always positive.
+        x = x * (-0.5 / x.norm().clamp_min(1))
+        basis = basis @ (eye + x + 0.5 * (x @ x))
+        basis = basis * (k**0.5 / basis.norm())
+    raise NumericalValueError("marginal NES overlap did not converge")
+
+
+def _fixed_point(f, mass, parallel):
+    k = f.shape[1]
+    gram = torch.eye(k, device=f.device, dtype=f.dtype)
+    for i in range(1024):
+        inv = torch.linalg.inv_ex(gram).inverse
+
+        def moment():
+            leverage = ((f @ inv) * f.conj()).sum(-1).real
+            weight = mass / leverage
+            return weight, f.mH @ (weight[:, None] * f)
+
+        weight, local = before_collective(moment)
+        moment_matrix = parallel.sum_(local)
+        updated = (moment_matrix + moment_matrix.mH) * (0.5 * k / moment_matrix.trace().real)
+        if i % 8 == 7:
+            error = float(((updated - gram) @ inv).norm())
+            if error <= 1e-11:
+                return weight, i + 1, error
+            if not error < float("inf"):
+                raise NumericalValueError("singular marginal NES overlap")
+        gram = updated
+    else:
+        raise NumericalValueError("marginal NES overlap did not converge")
+
+
 @torch.no_grad()
 def marginal_rows(phi, action, scales, offsets, weights, parallel):
     """Return scaled physical rows and their frozen log scales.
@@ -37,27 +99,12 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
 
     f, h, gauge = before_collective(normalize)
     mass = weights.repeat_interleave(k)
-    gram = torch.eye(k, device=f.device, dtype=f.dtype)
-    for i in range(256):
-        inv = torch.linalg.inv_ex(gram).inverse
-
-        def moment():
-            leverage = ((f @ inv) * f.conj()).sum(-1).real
-            weight = mass / leverage
-            return weight, f.mH @ (weight[:, None] * f)
-
-        weight, local = before_collective(moment)
-        moment_matrix = parallel.sum_(local)
-        updated = (moment_matrix + moment_matrix.mH) * (0.5 * k / moment_matrix.trace().real)
-        if k == 1 or i % 8 == 7:
-            error = float(((updated - gram) @ inv).norm())
-            if error <= 1e-11:
-                break
-            if not error < float("inf"):
-                raise NumericalValueError("singular marginal NES overlap")
-        gram = updated
+    # Keep the fourth-order collective below 1 MiB and use the quadratic
+    # fixed-point implementation for larger state families.
+    if k**4 <= (1 << 16):
+        weight, iterations, error = _newton_fit(f, mass, parallel)
     else:
-        raise NumericalValueError("marginal NES overlap did not converge")
+        weight, iterations, error = _fixed_point(f, mass, parallel)
 
     def scale():
         root = weight.sqrt()[:, None]
@@ -65,7 +112,10 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
             raise NumericalValueError("invalid marginal NES integration weights")
         return f * root, h * root, gauge - root.log()
 
-    return (*before_collective(scale), dict(marginal_iterations=i + 1, marginal_residual=error))
+    return (
+        *before_collective(scale),
+        dict(marginal_iterations=iterations, marginal_residual=error),
+    )
 
 
 def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):

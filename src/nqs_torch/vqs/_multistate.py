@@ -398,6 +398,8 @@ class MultiState:
                 design_cols_per_unit = k
                 design_rows_local = ri_factor * physical_eval_rows_local * k
                 sample_bytes += 256 * (1 + local_tuples) * k * k
+                if k**4 <= (1 << 16):
+                    sample_bytes += 256 * k**4 + 96 * local_tuples * k**3
         else:
             _, local_rows = self.parallel.partition(effective_n_samples)
             physical_eval_rows_local = local_rows
