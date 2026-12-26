@@ -572,7 +572,16 @@ def _occupation_prior(provider, x, budget):
 
 
 def _sample_occupation_block(
-    provider, batch, threshold, n_draws, generator, site_amplitudes, width, max_events, levels
+    provider,
+    batch,
+    threshold,
+    n_draws,
+    generator,
+    site_amplitudes,
+    width,
+    max_events,
+    levels,
+    systematic,
 ):
     from .._kernels.triton.local_energy.sample import occupation_mass, sample_rows
 
@@ -595,6 +604,7 @@ def _sample_occupation_block(
             RNG_STEPS,
             max_events=max_events,
             proposal=proposal,
+            systematic=systematic,
             levels=None if levels is None else levels[start : start + len(rows)],
         )
         # Empty weak sets emit zero-valued events tagged with the negative bra index.
@@ -637,6 +647,7 @@ def _sample_packed_block(
     candidate_budget=None,
     site_amplitudes=None,
     levels=None,
+    systematic=False,
 ):
     from .._kernels.triton.local_energy.sample import sample_rows, sample_segments
 
@@ -661,6 +672,7 @@ def _sample_packed_block(
                 width,
                 max_events,
                 levels,
+                systematic,
             )
 
     # The coefficient and CDF buffers hold up to 24 bytes per slot.
@@ -677,6 +689,7 @@ def _sample_packed_block(
             RNG_STEPS,
             max_events=max_events,
             levels=levels,
+            systematic=systematic,
         )
     else:
         centers, prototype, diagonal, orbital, fill = segmented(batch)
@@ -691,6 +704,7 @@ def _sample_packed_block(
             RNG_STEPS,
             max_events=max_events,
             levels=levels,
+            systematic=systematic,
         )
     keys = provider.sample_states(centers, orbital, selected)
     return centers, diagonal, offsets, keys, values, reweight, capacity

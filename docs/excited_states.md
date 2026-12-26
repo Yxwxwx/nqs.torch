@@ -59,10 +59,12 @@ Each step draws 512 $K$-tuples, solves one joint `MinSR` natural-gradient direct
 
 ### Multi-column raw operator action and node safety
 
-Cross-state matrix elements and NES objectives evaluate $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$ directly via `nqs_torch.local_energy.apply_operator` (`exact`, `semistochastic`, or `direct`). Bra-row connections are generated once per distinct physical configuration $x_i$ and shared across all $K$ columns without ever dividing by $\psi_a(x_i)$:
+Cross-state matrix elements and NES objectives evaluate $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$ directly via `nqs_torch.local_energy.apply_operator` (`exact`, `semistochastic`, `systematic`, or `direct`). Bra-row connections are generated once per distinct physical configuration $x_i$ and shared across all $K$ columns without ever dividing by $\psi_a(x_i)$:
 
 - **Single-entry and global determinant nodes.** Individual zeros $\Phi_{ia} = 0$ require no special handling when $\Phi(X)$ is invertible. At global determinant nodes $\Omega(X) = \det\Phi(X) = 0$, guided `NES` evaluates exact cofactor actions $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia}\operatorname{cof}_{ia}(\Phi)B_{ia}$ and polynomial derivatives (`node_safe_det`) with no diagonal jitter, sample dropping, or undefined pseudoinverses.
 - **Extreme dynamic-range recovery.** `log_scale` accepts a scalar, `[B, 1]`, `[1, M]`, or `[B, M]` (single-state `amplitude` methods may set `amplitude_supports_row_scale = True`; signed-real models may set `real_amplitudes = True`). If a shared column shift causes a tuple row or pivot to underflow, `NES` performs log-domain pivot matching to recover finite entries while preserving complex phases, raising `NumericalValueError` if values exceed `float64` exponent range.
+
+Set `MultiState(..., action_method="systematic", action_threshold=threshold, action_draws=draws)` or call `apply_operator(..., method="systematic")` to use randomly shifted equally spaced quantiles for the weak tail. Strong edges remain exact. Weak terms use their actual integer-grid probabilities. The draws within a row are correlated and can be sensitive to connection ordering. For a variance check, draw two independent actions with `apply_operator_pair`. A zero threshold uses exact action.
 
 ### Route A: Sequential deflation (`OverlapPenalty`, `SubspaceProjectorPenalty`)
 

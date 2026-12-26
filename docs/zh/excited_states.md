@@ -59,10 +59,12 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 ### 多列原始算符作用与节点安全
 
-跨态矩阵元与 NES 目标统一通过 `nqs_torch.local_energy.apply_operator`（支持 `exact`、`semistochastic` 与 `direct`）直接计算 $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$：每个唯一物理组态 $x_i$ 的 Hamiltonian bra 行连接仅生成一次并复用于全部 $K$ 列，绝不除以 $\psi_a(x_i)$，从而彻底避免节点处的 $0\times\infty$：
+跨态矩阵元与 NES 目标统一通过 `nqs_torch.local_energy.apply_operator`（支持 `exact`、`semistochastic`、`systematic` 与 `direct`）直接计算 $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$：每个唯一物理组态 $x_i$ 的 Hamiltonian bra 行连接仅生成一次并复用于全部 $K$ 列，绝不除以 $\psi_a(x_i)$，从而彻底避免节点处的 $0\times\infty$：
 
 - **单矩阵元零点与整体行列式节点。** 当 $\Phi(X)$ 可逆时，单个元素 $\Phi_{ia} = 0$ 自然精确；在整体行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处，guided `NES` 采用无对角微扰（jitter）、不丢弃样本、无伪逆的精确余子式公式 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia}\operatorname{cof}_{ia}(\Phi)B_{ia}$ 与多项式导数 `node_safe_det`。
 - **极大动态范围的主元缩放恢复。** `log_scale` 接受标量、`[B, 1]`、`[1, M]` 或 `[B, M]`（单态方法可声明 `amplitude_supports_row_scale = True`；以相位编码符号的实态可声明 `real_amplitudes = True`）。当公共列尺度令某 tuple 行或有限主元在浮点下溢时，`NES` 自动在对数域做主元匹配重选行列尺度并完整保留复相位；若超出 `float64` 指数表示范围则明确抛出 `NumericalValueError`。
+
+设置 `MultiState(..., action_method="systematic", action_threshold=threshold, action_draws=draws)` 或调用 `apply_operator(..., method="systematic")`，可用随机平移的等距分位点抽取弱边。强边仍精确计算，弱边按实际整数网格概率重加权。同一行的抽样相关，方差可能受连接排序影响。用 `apply_operator_pair` 独立重抽两次检查方差。阈值为零时使用精确作用。
 
 ### 路线 A：顺序正交惩罚（`OverlapPenalty`、`SubspaceProjectorPenalty`）
 

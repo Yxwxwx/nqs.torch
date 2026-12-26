@@ -23,7 +23,7 @@ def check_generator(generator, device):
         raise ValueError("generator must be a torch.Generator on the input device")
 
 
-def row_events(connections, threshold, n_draws, generator):
+def row_events(connections, threshold, n_draws, generator, *, systematic=False):
     """Sample only the weak elements of already coalesced bra rows."""
     diagonal, offsets, states, values = connections
     bra = torch.repeat_interleave(
@@ -60,6 +60,9 @@ def row_events(connections, threshold, n_draws, generator):
         mass = (logs - logs.amax(dim=1, keepdim=True)).exp()
         cdf = quantile_levels(mass, valid)
         u = torch.randint(RNG_STEPS, (len(group), n_draws), device=bra.device, generator=generator)
+        if systematic:
+            grid = torch.arange(n_draws, device=u.device) * (RNG_STEPS // n_draws)
+            u = (u[:, :1] + grid) & (RNG_STEPS - 1)
         k, log_p = categorical(cdf, u)
         out_rows.append(active[group, None].expand_as(k).flatten())
         out_ids.append(weak_ids[ids.gather(1, k).flatten()])

@@ -86,8 +86,10 @@ class MultiState:
         self.n_samples = index(n_samples)
         if self.n_samples < 1:
             raise ValueError("n_samples must be positive")
-        if action_method not in ("exact", "semistochastic", "direct"):
-            raise ValueError("action_method must be 'exact', 'semistochastic' or 'direct'")
+        if action_method not in ("exact", "semistochastic", "systematic", "direct"):
+            raise ValueError(
+                "action_method must be 'exact', 'semistochastic', 'systematic' or 'direct'"
+            )
         self.action_method = action_method
         self.action_threshold = float(action_threshold)
         self.action_draws = index(action_draws)
@@ -489,7 +491,11 @@ class MultiState:
             # Larger batches amortize multi-column forwards. Retain at least
             # half of any extra workspace for packed events and inverse maps.
             bound = 8192
-            if k > 1 and is_nvidia(device) and self.action_method == "semistochastic":
+            if (
+                k > 1
+                and is_nvidia(device)
+                and self.action_method in ("semistochastic", "systematic")
+            ):
                 bound = max(bound, min(32768, capacity // 2))
             neighbor_chunk = max(
                 chunk, min(bound, min(chunk, physical_eval_rows_local) * (1 + row_cap), capacity)

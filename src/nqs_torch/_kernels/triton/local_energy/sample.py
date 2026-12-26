@@ -173,6 +173,15 @@ def _tile_cdf(mass, tile_cdf, T: tl.constexpr, P: tl.constexpr, GRID: tl.constex
     tl.store(tile_cdf + row * T + q, level, q < T)
 
 
+@triton.jit
+def _prefix_count(t, base, M: tl.constexpr, GRID: tl.constexpr):
+    # Count unwrapped points before t and before t + GRID. The constant
+    # offset cancels in adjacent differences and is included in order.
+    step: tl.constexpr = GRID // M
+    delta = t - base + (step - 1)
+    return tl.minimum(M, tl.maximum(delta, 0) // step) + tl.minimum(M, (delta + GRID) // step)
+
+
 @triton.jit(do_not_specialize=["tile_start"])
 def _draw(
     values,
@@ -192,12 +201,20 @@ def _draw(
     D: tl.constexpr,
     GRID: tl.constexpr,
     COMPLEX: tl.constexpr,
+    SYSTEMATIC: tl.constexpr,
 ):
     row = tl.program_id(0)
     active = tl.load(tile_cdf + row * T + T - 1) != 0
     d = tl.program_id(1) * D + tl.arange(0, D)
     use = (d < M) & active
-    u = tl.load(levels + row * (2 * M) + d, use, 0)
+    if SYSTEMATIC:
+        # A uniform circular shift preserves every draw's grid marginal.
+        stride: tl.constexpr = GRID // M
+        base = tl.load(levels + row * (2 * M))
+        level = base + d.to(tl.int64) * stride
+        u = level & (GRID - 1)
+    else:
+        u = tl.load(levels + row * (2 * M) + d, use, 0)
     lo = tl.full((D,), 0, tl.int32)
     hi = tl.full((D,), T - 1, tl.int32)
     for _ in tl.static_range((T - 1).bit_length()):
@@ -209,7 +226,23 @@ def _draw(
     use &= (tile >= tile_start) & (tile < tile_start + (S + B - 1) // B)
     tile_end = tl.load(tile_cdf + row * T + tile, use, GRID)
     tile_before = tl.load(tile_cdf + row * T + tile - 1, use & (tile > 0), 0)
-    u = tl.load(levels + row * (2 * M) + M + d, use, 0)
+    if SYSTEMATIC:
+        # Conditional on the tile counts, independently shift the second grid.
+        # Integer division leaves a short remainder for non-dyadic draw counts.
+        if GRID % M == 0:
+            adj = (stride - 1) - (base & (stride - 1))
+            first = (tile_before + adj) // stride
+            end = (tile_end + adj) // stride
+            order = u // stride
+        else:
+            first = _prefix_count(tile_before, base, M, GRID)
+            end = _prefix_count(tile_end, base, M, GRID)
+            order = tl.where(level < GRID, d + M, d)
+        count = tl.maximum(1, end - first)
+        shift = tl.load(levels + row * (2 * M) + M + tile % M, use, 0)
+        u = (shift + (order - first) * (GRID // count)) & (GRID - 1)
+    else:
+        u = tl.load(levels + row * (2 * M) + M + d, use, 0)
     begin = (tile - tile_start) * B
     lo = begin
     hi = tl.minimum(begin + B, S) - 1
@@ -243,6 +276,7 @@ def sample_rows(
     max_events=None,
     proposal=None,
     levels=None,
+    systematic=False,
 ):
     """Return row offsets, selected slots, actual coefficients and log reweights."""
     return _sample(
@@ -256,6 +290,7 @@ def sample_rows(
         max_events=max_events,
         proposal=proposal,
         levels=levels,
+        systematic=systematic,
     )
 
 
@@ -271,6 +306,7 @@ def sample_segments(
     *,
     max_events=None,
     levels=None,
+    systematic=False,
 ):
     """Use the same tile CDF and RNG while keeping only one slot range live."""
     return _sample(
@@ -285,6 +321,7 @@ def sample_segments(
         fill,
         max_events=max_events,
         levels=levels,
+        systematic=systematic,
     )
 
 
@@ -302,6 +339,7 @@ def _sample(
     max_events=None,
     proposal=None,
     levels=None,
+    systematic=False,
 ):
     complex_values = prototype.is_complex()
     block = 1024
@@ -410,6 +448,7 @@ def _sample(
             width,
             rng_steps,
             complex_values,
+            systematic,
         )
         del flat
     return offsets, selected, out_v, out_m, max_row

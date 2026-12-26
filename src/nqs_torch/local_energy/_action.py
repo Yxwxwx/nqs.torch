@@ -44,7 +44,7 @@ from ._api import (
 )
 from ._sampling import check_generator, direct_events, event_terms, row_events
 
-ActionMethod = Literal["exact", "semistochastic", "direct"]
+ActionMethod = Literal["exact", "semistochastic", "systematic", "direct"]
 
 
 def born_local_matrix(phi, action):
@@ -374,10 +374,16 @@ def _frozen_polar_action(
     )
 
 
-def _sample_semistochastic_edges(diagonal, offsets, states, values, threshold, draws, generator):
+def _sample_semistochastic_edges(
+    diagonal, offsets, states, values, threshold, draws, generator, *, systematic=False
+):
     """Adapt shared replacement events to the action's row-contiguous layout."""
     _, strong, weak = row_events(
-        Connections(diagonal, offsets, states, values), threshold, draws, generator
+        Connections(diagonal, offsets, states, values),
+        threshold,
+        draws,
+        generator,
+        systematic=systematic,
     )
     return _event_rows(diagonal, strong, weak, draws)
 
@@ -392,7 +398,17 @@ def _event_rows(diagonal, strong, weak, draws):
 
 
 def _packed_action_blocks(
-    provider, x, row_chunk, threshold, draws, generator, n_states, budget, *, direct=False
+    provider,
+    x,
+    row_chunk,
+    threshold,
+    draws,
+    generator,
+    n_states,
+    budget,
+    *,
+    direct=False,
+    systematic=False,
 ):
     # A pending block retains packed codes, coefficients, weights and offsets.
     # Only the current window needs inverse maps and polar intermediates.
@@ -432,6 +448,7 @@ def _packed_action_blocks(
             max_events=budget // (event_bytes + pending_bytes),
             candidate_budget=budget // 4,
             site_amplitudes=site_amplitudes,
+            systematic=systematic,
             levels=levels,
         )
         del levels
@@ -475,6 +492,9 @@ def apply_operator(
     and reuses them across all ``K`` candidate states. Never divides by center
     amplitudes ``psi_a(x_i)`` so single-entry and global nodes remain exact.
 
+    With ``method="systematic"``, weak draws use randomly shifted equally
+    spaced quantiles. Estimates are unbiased but draws within a row are correlated.
+
     Returns shape ``[B, K]`` for a multi-state family (having ``.n_states``) or
     ``[B]`` for an ordinary single-state ``nn.Module``.
     """
@@ -511,8 +531,10 @@ def _apply_operator(
     neighbor_chunk_size=None,
 ):
     validate_execution(execution)
-    if method not in ("exact", "semistochastic", "direct"):
-        raise ValueError("apply_operator method must be 'exact', 'semistochastic' or 'direct'")
+    if method not in ("exact", "semistochastic", "systematic", "direct"):
+        raise ValueError(
+            "apply_operator method must be 'exact', 'semistochastic', 'systematic' or 'direct'"
+        )
     chunk_size = index(chunk_size)
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
@@ -606,6 +628,7 @@ def _apply_operator(
             n_states,
             None if budget is None else budget // 2,
             direct=direct,
+            systematic=method == "systematic",
         )
     else:
         blocks = ((start, min(b, start + row_chunk), None) for start in range(0, b, row_chunk))
@@ -640,7 +663,14 @@ def _apply_operator(
             if use_semi:
                 states = nbr_states.movedim(-1, 0) if packed is not None else nbr_states
                 offsets, states, values, log_multiplier = _sample_semistochastic_edges(
-                    diagonal, offsets, states, values, threshold, n_draws, generator
+                    diagonal,
+                    offsets,
+                    states,
+                    values,
+                    threshold,
+                    n_draws,
+                    generator,
+                    systematic=method == "systematic",
                 )
                 nbr_states = states.movedim(0, -1) if packed is not None else states
 
@@ -832,7 +862,7 @@ def apply_operator_pair(
     threshold: float = 0.0,
     n_draws: int = 100,
     generator: torch.Generator | None = None,
-    method: Literal["semistochastic", "direct"] = "semistochastic",
+    method: Literal["semistochastic", "systematic", "direct"] = "semistochastic",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Draw two independent stochastic action estimates for unbiased cross-variance."""
     if threshold == 0.0:
