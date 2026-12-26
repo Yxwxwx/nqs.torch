@@ -859,3 +859,45 @@ def test_half_warp_spin_pivots(native_namespace):
         torch.testing.assert_close(evaluate("auto"), evaluate("torch"), atol=1e-10, rtol=1e-11)
     with pytest.raises(RuntimeError):
         native_namespace.spin_slogdet(a, spins[:, :-1].contiguous(), f)
+
+
+@pytest.mark.distributed
+def test_singlet_quadrature(distributed_device):
+    from math import comb, sqrt
+
+    dev = distributed_device
+    for n in (1, 2, 3, 4, 5, 6, 11, 19):
+        args = dict(two_s=0, two_sz=0, decomposition="singlet_quadrature")
+        plan = prepare_spin_expansion(2 * n, **args)
+        assert len(plan.coefficients) == n // 2 + 1
+        # One representative string for each beta count of the left block.
+        i = torch.arange(2 * n, device=dev)
+        b = i[None, :] < torch.arange(n + 1, device=dev)[:, None]
+        spin = torch.cat((b[:, :n], ~b[:, :n]), 1)
+        values = plan.factors.to(dev)[:, i, spin.long()].prod(-1)
+        ref = torch.tensor(
+            [(-1) ** k / (sqrt(n + 1) * comb(n, k)) for k in range(n + 1)],
+            device=dev,
+            dtype=torch.float64,
+        )
+        torch.testing.assert_close(plan.coefficients.to(dev) @ values, ref, rtol=1e-12, atol=0)
+        with pytest.raises(MemoryError):
+            prepare_spin_expansion(2 * n, memory_budget_bytes=1, **args)
+    with pytest.raises(ValueError, match="singlet"):
+        prepare_spin_expansion(6, two_s=2, two_sz=0, decomposition="singlet_quadrature")
+    torch.manual_seed(159)
+    for rep in ("electron", "hole"):
+        space = _sz(8, 6 if rep == "electron" else 10, 0)
+        kw = dict(two_s=0, hidden_sizes=(10,), n_orbital_sets=2, representation=rep)
+        a = SpinAdaptedNNBF(space, **kw).to(dev)
+        b = SpinAdaptedNNBF(space, decomposition="singlet_quadrature", **kw).to(dev)
+        b.backbone.load_state_dict(a.backbone.state_dict())
+        x = space.index.unrank(torch.arange(121, device=dev))
+
+        def run(m):
+            values = m.amplitude(x)
+            return values, torch.autograd.grad(values.real.sum(), tuple(m.parameters()))
+
+        torch.testing.assert_close(run(a), run(b), rtol=1e-9, atol=1e-12)
+        with torch.no_grad():
+            torch.testing.assert_close(a.amplitude(x), b.amplitude(x), rtol=1e-9, atol=1e-12)

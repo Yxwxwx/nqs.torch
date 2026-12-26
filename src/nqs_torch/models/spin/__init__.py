@@ -11,7 +11,9 @@ import torch
 from ._cg_tree import Couple, Spin, tree_from_data, validate_tree
 from ._fourier import fourier
 from ._projected_cp import check_cp_budget, projected_cp, projected_loss
-from ._real_interpolation import real_interpolation
+from ._real_interpolation import real_interpolation, singlet_quadrature
+
+_REAL_PLANS = {"real_interpolation": real_interpolation, "singlet_quadrature": singlet_quadrature}
 
 __all__ = ["Couple", "Spin", "SpinExpansion", "prepare_spin_expansion"]
 
@@ -97,7 +99,7 @@ def prepare_spin_expansion(
         if decomposition == "fourier":
             factors, weights, _, _ = fourier(tree, two_sz, term_cap, budget)
         else:
-            factors, weights, _ = real_interpolation(tree, two_sz, term_cap, budget)
+            factors, weights, _ = _REAL_PLANS[decomposition](tree, two_sz, term_cap, budget)
     else:
         rank_cap = min(rank_cap, term_cap)
         if spin_rank is not None:
@@ -127,8 +129,10 @@ def _ranks(cap):
 
 
 def _validate_options(decomposition, representation, tol, rank_cap, term_cap, budget):
-    if decomposition not in ("fourier", "real_interpolation", "projected_cp"):
-        raise ValueError("decomposition must be 'fourier', 'real_interpolation', or 'projected_cp'")
+    if decomposition not in ("fourier", *_REAL_PLANS, "projected_cp"):
+        raise ValueError(
+            "decomposition must be 'fourier', 'real_interpolation', 'singlet_quadrature', or 'projected_cp'"
+        )
     if representation not in ("electron", "hole"):
         raise ValueError("the spin expansion representation must be 'electron' or 'hole'")
     if min(rank_cap, term_cap, budget) < 1:
@@ -169,7 +173,7 @@ def verify_expansion(plan, tree, two_sz, method, representation, tol, rank_cap, 
         if method == "fourier":
             exact_a, exact_c, loss, partners = fourier(tree, two_sz, term_cap, budget)
         else:
-            exact_a, exact_c, loss = real_interpolation(tree, two_sz, term_cap, budget)
+            exact_a, exact_c, loss = _REAL_PLANS[method](tree, two_sz, term_cap, budget)
             partners = None
         # The exact label is reserved for the canonical factorization, including
         # a round-trip through the model's lower-precision buffers.

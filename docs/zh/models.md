@@ -38,7 +38,7 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,), n_orbital_sets=1)
 
 `SpinAdaptedNNBF` 要求 $\alpha$、$\beta$ 共用空间轨道的标准固定电子数 $S_z$ 基矢，所有附加扇区约束须对自旋交换封闭；若按总自旋 $S$ 解释本征态，还要求 $[H, S^2] = 0$。
 
-- **自旋本征函数展开。** 默认 `decomposition="fourier"` 在一般耦合树（`Couple(Spin(...), Spin(...), two_s)`）上精确重构固定 $M_S$ 自旋本征函数（仅含浮点舍入）；`decomposition="projected_cp"` 按容差 `spin_tol` 拟合紧凑 CP 张量（注意张量拟合误差与波函数物理 $\langle S^2\rangle$ 残差不同，应独立核验）；`decomposition="real_interpolation"` 为单叶或对称双叶树构造经 FP64 重构校验的实数乘积因子。可通过 `max_spin_terms`、`max_spin_rank` 与 `memory_budget_bytes` 控制展开规模，并用 `prepare_spin_expansion` / `SpinExpansion.from_state_dict` 持久化自旋计划。
+- **自旋本征函数展开。** 默认 `decomposition="fourier"` 在一般耦合树（`Couple(Spin(...), Spin(...), two_s)`）上精确重构固定 $M_S$ 自旋本征函数（仅含浮点舍入）；`decomposition="projected_cp"` 按容差 `spin_tol` 拟合紧凑 CP 张量（注意张量拟合误差与波函数物理 $\langle S^2\rangle$ 残差不同，应独立核验）；`decomposition="real_interpolation"` 为单叶或对称双叶树构造经 FP64 重构校验的实数乘积因子。可通过 `max_spin_terms`、`max_spin_rank` 与 `memory_budget_bytes` 控制展开规模，并用 `prepare_spin_expansion` / `SpinExpansion.from_state_dict` 持久化自旋计划。 当两个各含 $n$ 个活跃自旋的对称块耦合成单重态时，`decomposition="singlet_quadrature"` 只需 $\lfloor n/2\rfloor+1$ 个实数项。高斯–勒让德求积能精确重构固定投影下的自旋系数，仅含浮点舍入误差。
 - **电子–空穴对偶。** `representation="auto"` 自动选用粒子数更少的一侧以缩小行列式阶数，并精确还原电子 Fock 相位。高阶行列式和常伴随显著相消，建议使用 `float64` 训练并核验 $\langle S^2\rangle$ 残差。
 - **空间占据分组、融合组装与因式化 MinSR。** 启用 `MemoryPolicy` 后，大批量位压缩邻居会先按空间占据归并再分块（$M_S = 0$ 且具备一致自旋反转相位规则的实态还可成对折半求值）。在 RTX 4090 D 上，8–16 阶大批量实 `float64` 推理以单次 Triton pass 融合自旋选取与轨道相乘直写 LU 工作区；V100 与 RTX 4090 D 均使用 Triton 余子式保留节点处的多项式导数。单态 `MinSR` 下，默认实 `float64` 主干（以及声明 `real_orbitals = True` 与 `rowwise_occupations = True` 的无参数编码器 + MLP `nn.Sequential` 自定义主干）直接由各层输入激活与输出端导数构造样本 Gram 矩阵，无需逐样本物化完整参数梯度。
 
