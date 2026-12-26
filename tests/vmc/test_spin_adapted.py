@@ -1001,3 +1001,97 @@ def test_fused_orbital_sets(distributed_device):
     det = torch.linalg.det(a[:, :, None] * spin[:, None])
     expected = (det @ weights).sum(1) * a.new_tensor(-19.0).exp()
     torch.testing.assert_close(got, expected, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_indexed_spin_tiles(native_namespace):
+    from nqs_torch.models._ops._spin_slater import indexed_spin_slater
+
+    if native_namespace is None or not hasattr(native_namespace, "indexed_spin_slogdet"):
+        pytest.skip("requires indexed spin inference")
+    op = native_namespace.indexed_spin_slogdet
+    gen = torch.Generator(device="cuda").manual_seed(284)
+    for n in (8, 11, 16):
+        a = torch.randn(13, 3, n + 3, n, generator=gen, dtype=torch.float64, device="cuda")
+        a[:, :, :n].diagonal(dim1=-2, dim2=-1).add_(n)
+        a[0].zero_()
+        src = torch.arange(39, device=a.device) % 13
+        order = torch.rand(len(src), n, device=a.device, generator=gen).argsort(1)
+        spin = torch.randint(2, order.shape, device=a.device, generator=gen)
+        modes = 2 * order + spin
+        factors = torch.rand(5, 2, n, device=a.device, generator=gen, dtype=a.dtype) + 0.5
+        w = a.new_tensor([0.1, -0.2, 0.4, 0.2, 0.8])
+        gathered = a[src].gather(2, order[:, None, :, None].expand(-1, 3, -1, n))
+        selected = factors[torch.arange(len(w), device=a.device)[None, :, None], spin[:, None]]
+        matrix = gathered[:, :, None] * selected[:, None]
+        sign, logabs = op(a, modes, factors, src)
+        expected = torch.linalg.slogdet(matrix)
+        torch.testing.assert_close(sign, expected.sign.flatten(1), rtol=0, atol=0)
+        torch.testing.assert_close(logabs, expected.logabsdet.flatten(1), rtol=1e-12, atol=1e-11)
+        phase = 1 - 2 * (src & 1)
+        assert indexed_spin_slater(a, modes, src, factors, w, 0.0, phase, 1) is None
+        values = indexed_spin_slater(a, modes, src, factors, w, 24.0, phase, 1 << 17)
+        if torch.cuda.get_device_capability() == (7, 0):
+            direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
+            torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
+        src[0] = -1
+        modes[-1, 0] = 2 * a.size(2)
+        _, bad = op(a, modes, factors, src)
+        assert bad[[0, -1]].isnan().all()
+        with pytest.raises(RuntimeError):
+            op(a, modes, factors, src[:-1])
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_indexed_spin_dispatch(distributed_device, monkeypatch):
+    from nqs_torch import _native
+
+    device = distributed_device
+    original = _native.native_operator
+    if (
+        device.type != "cuda"
+        or torch.cuda.get_device_capability(device) != (7, 0)
+        or original(device, "indexed_spin_slogdet") is None
+    ):
+        pytest.skip("requires Volta indexed spin inference")
+    torch.manual_seed(179)
+    calls = []
+    enabled = True
+
+    def lookup(dev, name):
+        if name != "indexed_spin_slogdet":
+            return original(dev, name)
+        if not enabled:
+            return None
+
+        def capture(*args):
+            calls.append(len(args[1]))
+            return original(dev, name)(*args)
+
+        return capture
+
+    monkeypatch.setattr(_native, "native_operator", lookup)
+    for rep in ("electron", "hole"):
+        space = _sz(12, 10 if rep == "electron" else 14, 0)
+        model = SpinAdaptedNNBF(
+            space,
+            two_s=0,
+            representation=rep,
+            n_orbital_sets=3,
+            hidden_sizes=(16,),
+            decomposition="singlet_quadrature",
+            memory_budget_bytes=512 << 20,
+        ).to(device)
+        ids = torch.randint(space.index.dimension, (1621,), device=device)
+        x = space.index.unrank(ids)
+        x = torch.cat((x, ((x & 1) << 1) | (x >> 1)))
+        shift = torch.linspace(-3, 1, len(x), device=device, dtype=torch.float64)
+        enabled = False
+        reference = model.amplitude(x, log_scale=shift)
+        calls.clear()
+        enabled = True
+        actual = model.amplitude(x, log_scale=shift)
+        assert sum(calls) == len(x)
+        torch.testing.assert_close(actual, reference, atol=1e-13, rtol=1e-10)

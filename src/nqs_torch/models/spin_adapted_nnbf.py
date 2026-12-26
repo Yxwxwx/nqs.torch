@@ -17,6 +17,7 @@ from ._ops._spin_slater import (
     grouped_spin_capacity,
     grouped_spin_inference,
     grouped_spin_row_tile,
+    indexed_spin_slater,
     spin_slater,
 )
 from .spin import SpinExpansion, prepare_spin_expansion, projected_loss, verify_expansion
@@ -553,8 +554,23 @@ class SpinAdaptedNNBF(nn.Module):
             for start in range(0, max(1, len(rows)), chunk):
                 occupied = rows[start : start + chunk]
                 shift = batch_scale if scales is None else batch_scale[start : start + chunk]
+                phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 if inverse is not None:
                     source = inverse[start : start + chunk]
+                    if can_group and not len(self._core_spin) and len(term_factors) <= term_chunk:
+                        direct = indexed_spin_slater(
+                            spatial,
+                            occupied,
+                            source,
+                            term_factors,
+                            term_weights,
+                            shift,
+                            phase,
+                            budget,
+                        )
+                        if direct is not None:
+                            result.append(direct)
+                            continue
                     if spatial.ndim == 4:
                         sets = torch.arange(self._n_orbital_sets, device=source.device)
                         gathered = spatial[
@@ -573,7 +589,6 @@ class SpinAdaptedNNBF(nn.Module):
                     )
                 if len(self._core_spin):
                     gathered = gathered.index_select(-1, self._columns)
-                phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 result.append(
                     spin_slater(
                         gathered,

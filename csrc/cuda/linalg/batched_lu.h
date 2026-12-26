@@ -26,4 +26,9 @@ at::Tensor warp_slogdet(const at::Tensor& matrix);
 at::Tensor panel_slogdet(const at::Tensor& matrix);
 std::tuple<at::Tensor, at::Tensor> spin_slogdet(const at::Tensor& spatial, const at::Tensor& spins,
                                                 const at::Tensor& factors);
+// [unique, sets, sites, N] with occupied modes [B, N] and source rows [B].
+std::tuple<at::Tensor, at::Tensor> indexed_spin_slogdet(const at::Tensor& spatial,
+                                                        const at::Tensor& modes,
+                                                        const at::Tensor& factors,
+                                                        const at::Tensor& source);
 } // namespace nqs_torch

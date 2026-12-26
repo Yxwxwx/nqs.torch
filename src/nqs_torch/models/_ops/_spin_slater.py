@@ -160,6 +160,45 @@ class _SpinSum(torch.autograd.Function):
         return (result.real if ctx.real_projection else result), None
 
 
+def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, budget):
+    """Fuse a complete grouped inference tile with its occupied-row gather."""
+    _, sets, _, n = spatial.shape
+    matrices = len(modes) * sets * len(factors)
+    if (
+        not 8 <= n <= 16
+        or nvidia_arch(spatial.device) != (7, 0)
+        or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
+        or torch.autograd.forward_ad._current_level >= 0
+        or matrices > (2**31 - 1) // 16
+        # LU lives in registers. Reserve polar intermediates and a contiguous spin plan.
+        or 128 * matrices + factors.nbytes > budget
+        or not spatial.is_contiguous()
+        or not source.is_contiguous()
+        or not modes.is_contiguous()
+        or spatial.requires_grad
+        or factors.requires_grad
+        or any(t.is_neg() for t in (source, modes, spatial, factors))
+    ):
+        return None
+    from nqs_torch._native import native_operator
+
+    op = native_operator(spatial.device, "indexed_spin_slogdet")
+    if op is None:
+        return None
+    signs, logs = op(spatial, modes, factors.contiguous(), source)
+    total, peak = accumulate_polar(
+        spatial.new_zeros(len(modes)),
+        spatial.new_full((len(modes), 1), -torch.inf),
+        signs,
+        logs,
+        weights.repeat(sets),
+    )
+    value, peak = finish_sum(total, peak, scale)
+    if phase is not None:
+        value = value * phase
+    return signed_log(value, peak[:, 0]) if scale is None else value
+
+
 def spin_slater(
     spatial,
     spins,
