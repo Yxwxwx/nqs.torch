@@ -84,3 +84,11 @@ print(evaluation.sampling_statistics(occupation))
 ## 单态并行回火
 
 从 `nqs_torch.sampler` 导入 `ParallelTempering`，用 `ParallelTempering(space, betas=(1, 0.5, 0), n_chains=64)` 创建采样器。规则及扫掠设置与 `MetropolisSampler` 相同。逆温度从一严格递减，Hastings 修正不缩放，零端点允许波函数节点。每轮交替交换相邻副本，只保留第一个副本的样本。状态按温度顺序存储全部副本。接受率统计所有局域提议，不计交换。恢复训练时保持相同温度序列、规则及链布局。
+
+### 固定节点投影
+
+`sampler.fixed_node_step(H, guide, x, weights, shift=shift, generator=g, branch=True)`
+用合并后的实矩阵行和对数形式的带符号实引导波函数推进本地行走者。
+返回新组态、未归一化权重和旧组态的局域能。步间须归一化权重。
+保存组态、权重和生成器状态即可续算。分支在各进程内重采样。
+选取使对角质量非负且各行总质量为正的移位。

@@ -84,3 +84,12 @@ On eligible NVIDIA batches, `UniformExcitationRule` locates occupied and virtual
 ## Single-state parallel tempering
 
 Use `ParallelTempering(space, betas=(1, 0.5, 0), n_chains=64)` from `nqs_torch.sampler` with the same rules and sweep settings as `MetropolisSampler`. Inverse temperatures decrease strictly from one. Proposals keep the Hastings correction unscaled. The zero endpoint admits nodes. Neighbor exchanges alternate after each sweep and only the first replica contributes samples. The state stores all replicas in temperature order. Acceptance counts include all local proposals and exclude swaps. Restoring training requires the same ladder, rule and chain layout.
+
+### Fixed-node projection
+
+`sampler.fixed_node_step(H, guide, x, weights, shift=shift, generator=g, branch=True)`
+advances a rank-local walker population using coalesced real rows and signed real
+guide amplitudes in log convention. It returns new rows, unnormalized weights
+and local energies on the old rows. Normalize weights between steps. Save rows,
+weights and generator state together. Branching resamples within each rank.
+Choose a shift yielding nonnegative diagonal mass and positive row sums.

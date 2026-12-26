@@ -29,16 +29,20 @@ def _row_probabilities(evaluate, x):
     return owners, states, shifted - sums.masked_fill(sums == 0, 1).log()[owners]
 
 
+def _draw_index(owner, log_q, count, generator):
+    # An exponential race samples a categorical distribution on each ragged row.
+    score = log_q - torch.empty_like(log_q).exponential_(generator=generator).log()
+    peak = score.new_full((count,), -torch.inf).scatter_reduce_(0, owner, score, "amax")
+    indices = torch.arange(len(log_q), device=log_q.device)
+    winners = torch.where(log_q.isfinite() & (score == peak[owner]), indices, len(log_q))
+    return indices.new_full((count,), len(log_q)).scatter_reduce_(0, owner, winners, "amin")
+
+
 def _connected_move(evaluate, x, generator):
     owner, states, log_q = _row_probabilities(evaluate, x)
     if not len(states):
         return x, log_q.new_zeros(len(x))
-    # An exponential race samples a categorical distribution on each ragged row.
-    score = log_q - torch.empty_like(log_q).exponential_(generator=generator).log()
-    peak = score.new_full((len(x),), -torch.inf).scatter_reduce_(0, owner, score, "amax")
-    indices = torch.arange(len(states), device=x.device)
-    winners = torch.where(log_q.isfinite() & (score == peak[owner]), indices, len(states))
-    selected = indices.new_full((len(x),), len(states)).scatter_reduce_(0, owner, winners, "amin")
+    selected = _draw_index(owner, log_q, len(x), generator)
     active = selected < len(states)
     selected = selected.clamp_max(len(states) - 1)
     proposed = torch.where(active[:, None], states[selected], x)
