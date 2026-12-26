@@ -88,6 +88,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 [等权训练示例](../../examples/marginal_nes.py) 可直接运行 Hubbard 链，也可传入分子积分。示例用 MinSR 联合训练所有列，再用独立测度求排序后的 Ritz 根。当相互独立的实数头提供仿射层导数因子时，MinSR 可直接构造对偶 Gram 矩阵，省去稠密参数雅可比矩阵。求解器跨卡投影两个样本轴，并保留白化产生的列间耦合。
 
+示例在前 40% 的更新中固定学习率与 MinSR 阻尼。之后学习率按指数衰减至初始值的 `--final-lr-factor` 倍，阻尼从 0.01 按几何序列变化至 `--final-shift`，默认保持 0.01。用 `--sampling-seed` 可以单独改变链的随机种子，保留初始模型。示例在 CUDA 上将模型工作区上限设为 4 GiB，规划器可按剩余显存缩小分片。比较训练轨迹时应固定这一上限。
+
 非单位权重下，`objective_value` 为归约后的加权目标，`raw_trace` 为未归约的无权总和，`root_energies` 为各物理根能量。原字段 `physical_energy` 保留归约后的无权总和。`energy_reduction="mean"` 将目标和 `physical_energy` 都除以 K。如需按总权重归一，请先归一化权重并使用 `"sum"`。恢复断点时权重须匹配。谱虚部超出数值容差、基病态或异权根间隙无法分辨时停止更新。统计分辨率仍需独立检验。
 
 - **全求和（`ExactSum`）。** 仅在物理基 $\mathcal{D}$ 上求值 $\mathcal{D}\times K$ 幅值矩阵（绝不枚举 $\mathcal{D}^K$ 元组），计算 $S = \Psi^\dagger\Psi$ 与 $H_{\mathrm{sub}} = \Psi^\dagger(H\Psi)$，并通过 $P_{\mathrm{sub}}v = \Psi\,\mathrm{solve}(S, \Psi^\dagger v)$ 隐式施加正交补投影 $T_\mu = (I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$（不构造 $\mathcal{D}\times\mathcal{D}$ 矩阵）。

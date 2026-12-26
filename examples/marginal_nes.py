@@ -2,8 +2,9 @@
 
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --steps 25
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --input FCIDUMP \
-        --steps 4000 --chains 256 --width 320 --sets 4 --threshold 0.008 --draws 512 \
-        --orbital-init --warmup 1024 --rethermalize 12
+        --steps 4000 --chains 384 --width 512 --sets 4 --threshold 0.004 --draws 1024 \
+        --orbital-init --warmup 1024 --rethermalize 12 --lr 0.002 \
+        --final-lr-factor 0.02 --final-shift 0.0003
 
 The default is a half-filled four-site Hubbard chain. FCIDUMP import needs PySCF.
 Alternatively use an NPZ with real spatial integrals h, g in chemist notation,
@@ -12,6 +13,7 @@ an optional scalar ecore, and either a scalar nelec or --electrons.
 
 import argparse
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -135,11 +137,19 @@ def main():
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--sets", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--sampling-seed", type=int, help="independent seed for the physical chains"
+    )
     parser.add_argument("--lr", type=float, default=0.0025)
+    parser.add_argument("--final-lr-factor", type=float, default=0.03)
+    parser.add_argument("--final-shift", type=float, default=0.01)
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--draws", type=int, default=256)
     parser.add_argument("--audit-samples", type=int, default=8192)
     args = parser.parse_args()
+    if not 0 < args.final_lr_factor <= 1 or not 0 < args.final_shift < float("inf"):
+        parser.error("use a final LR factor in (0, 1] and a finite positive final shift")
+    sampling_seed = args.seed + args.states if args.sampling_seed is None else args.sampling_seed
     cuda = torch.cuda.is_available()
     if cuda:
         torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
@@ -163,6 +173,7 @@ def main():
                 hidden_sizes=(args.width,),
                 n_orbital_sets=args.sets,
                 decomposition="singlet_quadrature",
+                memory_budget_bytes=4 << 30 if cuda else None,
             )
         )
     family = StateCollection(heads).to("cuda" if cuda else "cpu")
@@ -192,21 +203,25 @@ def main():
         model=family,
         sampling=sampler,
         n_samples=parallel.size * args.chains,
-        seed=args.seed + args.states,
+        seed=sampling_seed,
         parallel=parallel,
         **action,
     )
     optimizer = torch.optim.AdamW(family.parameters(), lr=args.lr, weight_decay=0.0, eps=2e-8)
+    solver = MinSR(diag_shift=0.01, memory_budget_bytes="auto")
     loop = ExcitedVMC(
         H,
         state=state,
         objective=NES(born_estimator="marginal"),
         optimizer=optimizer,
-        preconditioner=MinSR(diag_shift=0.01, memory_budget_bytes="auto"),
+        preconditioner=solver,
     )
     for step in range(1, args.steps + 1):
         t = max(0.0, step / args.steps - 0.4) / 0.6
-        optimizer.param_groups[0]["lr"] = args.lr * 0.03**t
+        optimizer.param_groups[0]["lr"] = args.lr * args.final_lr_factor**t
+        if args.final_shift != solver.diag_shift:
+            shift = solver.diag_shift * (args.final_shift / solver.diag_shift) ** t
+            loop.preconditioner = replace(solver, diag_shift=shift)
         record = loop.step()
         if parallel.rank == 0 and (step in (1, args.steps) or step % 100 == 0):
             print(
@@ -234,7 +249,7 @@ def main():
         parallel=parallel,
         require_full_rank=True,
         n_samples=None if exact else args.audit_samples,
-        seed=args.seed + args.states + 1,
+        seed=sampling_seed + 1,
         **({} if exact else action),
     )
     if parallel.rank == 0:
