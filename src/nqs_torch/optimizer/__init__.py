@@ -20,9 +20,11 @@ from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
 from ._bounded_sgd import BoundedSGD
+from ._diis import DIIS
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
 from ._ntk import factored_minsr
 from ._qgt import QGT, diagonal_shift, operator_shift
+from ._rayleigh import RayleighMatrices
 from .solver import (
     SolveResult,
     conjugate_gradient,
@@ -919,6 +921,8 @@ __all__ = [
     "MARCH",
     "AdamSR",
     "BoundedSGD",
+    "DIIS",
+    "RayleighMatrices",
     "MatrixFreeSR",
     "MinSR",
     "QGT",

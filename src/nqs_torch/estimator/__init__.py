@@ -11,6 +11,7 @@ from nqs_torch.local_energy._api import _local_energy, _unique_centers
 from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
 from nqs_torch.wavefunction import inference_chunk_size
 
+from ._ci_vmc import ci_vmc_gradient
 from ._cross_state import (
     GeneralizedRitzResult,
     SubspaceEstimate,
@@ -28,6 +29,7 @@ from ._lanczos import (
 from ._nes_matrix import NESMatrixEstimate, estimate_nes_matrix
 from ._observations import Observations, observe_counts
 from ._phase import direct_energy_gradient
+from ._pt2 import PT2Estimate, stochastic_pt2
 from ._refinement import (
     ModelSpaceRefinement,
     ModelSpaceRefinementResult,
@@ -47,10 +49,13 @@ __all__ = [
     "OneBodyOperator",
     "OneStepLanczos",
     "OneStepLanczosResult",
+    "PT2Estimate",
+    "stochastic_pt2",
     "SparseBasis",
     "SpinCorrelationOperator",
     "SpinSquaredOperator",
     "SubspaceEstimate",
+    "ci_vmc_gradient",
     "direct_energy_gradient",
     "estimate_nes_matrix",
     "estimate_subspace",

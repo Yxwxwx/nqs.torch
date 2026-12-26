@@ -120,3 +120,31 @@ python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk 
 ### MARCH
 
 实数单态 MC 将同一个 `nqs_torch.optimizer.MARCH(model.parameters())` 实例同时作为优化器与预条件器。默认目标为中心化能量。用先前动量和二阶矩的负四分之一次方缩放列，求正则化修正。二阶矩跟踪相邻方向的差平方。实际更新率取学习率和 `norm_constraint / direction.norm()**2` 中较小者。阻尼在传入的 SR 求解器上配置。更新成功时同时提交两个矩。
+
+### DIIS
+
+用 `optimizer.DIIS(flat_parameters, history=5, beta=0.01)` 创建混合器。
+每次优化器提交后、清空梯度前调用
+`mixed = mixer(updated_flat_parameters, -lr * flat_gradient)`，
+再在 `torch.no_grad()` 下按原顺序写回参数。各进程传入相同的完整实向量。
+将混合器的 `state_dict()` 与优化器一起保存。预热期间、求解奇异或系数绝对值超过 100 时保留当前参数。
+
+### Rayleigh 方向
+
+对实数 FP64 态构造列矩阵 `B = [psi, dpsi]` 和逐列作用结果 `HB`，
+把本地行传入 `p = optimizer.RayleighMatrices.from_actions(B, HB, parallel=parallel)`。
+Born 样本在作用后对两矩阵逐行乘 `sqrt(weight) / psi`。全求和保留节点导数。
+将参数减去学习率乘以 `p.rgn()` 或 `p.linear_method()`。
+稠密求解适合小模型。输入和求解器的二次方工作区需在投影预算之外另计。
+
+### CI 混合与微扰估计
+
+`estimator.ci_vmc_gradient(H, model, samples, ci, parallel=parallel)`
+返回 Ritz 结果及最低根的参数梯度。CI 列使用 `SparseBasis`，神经网络列应有全支撑，
+按该列的 Born 分布采样。分块查询精确矩阵行。若未采到 CI 支撑或列相关，
+经验 Gram 矩阵可能奇异。有限抽样的残差用于估计总体梯度。
+
+`estimator.stochastic_pt2(local_energy, diagonal, weights, replica=second,
+reference=e0, project=True, parallel=parallel)` 返回实数二阶修正、
+固定样本的导数及投影修正。随机作用须在相同组态上独立重抽。
+使用独立参考能量可避免同批估计参考产生的偏差。

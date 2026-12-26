@@ -120,3 +120,38 @@ For a CI vector in the same order, `loss, grads = state.infidelity_and_grad(coef
 ### MARCH
 
 Use the same `nqs_torch.optimizer.MARCH(model.parameters())` instance as optimizer and preconditioner for real single-state MC. Its default target is the centered energy. A regularized correction uses the previous momentum and an inverse fourth-root column scale. The new variance tracks squared changes in direction. The update rate is the smaller of the learning rate and `norm_constraint / direction.norm()**2`. Configure damping on the supplied SR solver. A successful update commits both moments.
+
+### DIIS
+
+Call `optimizer.DIIS(flat_parameters, history=5, beta=0.01)` once to create a mixer.
+After each committed optimizer step and before clearing gradients, call
+`mixed = mixer(updated_flat_parameters, -lr * flat_gradient)` and copy the
+result back in the same parameter order under `torch.no_grad()`. Use identical
+replicated real vectors on all ranks. Save its `state_dict()` alongside the optimizer.
+Warmup, singular solves and coefficients above 100 leave the current vector unchanged.
+
+### Rayleigh directions
+
+For a real FP64 state form the column matrix `B = [psi, dpsi]` and its
+columnwise Hamiltonian action `HB`. Pass local rows to
+`p = optimizer.RayleighMatrices.from_actions(B, HB, parallel=parallel)`.
+For Born samples multiply both matrices rowwise by `sqrt(weight) / psi`
+after applying H. Exact rows retain derivatives at nodes. Subtract
+`p.rgn()` or `p.linear_method()` times the learning rate from the parameters.
+These are dense small-model solvers. Budget for the input actions and
+quadratic solver workspace separately from the projection.
+
+### CI mixing and perturbative estimates
+
+`estimator.ci_vmc_gradient(H, model, samples, ci, parallel=parallel)` returns
+the Ritz result and parameter gradients of its lowest root. Supply a
+`SparseBasis` of CI columns and Born samples from a full-support neural
+column. It queries exact rows in chunks. Missing CI support or a dependent
+column can make the empirical Gram matrix singular. Off the exact measure
+the residual estimates a population gradient.
+
+`estimator.stochastic_pt2(local_energy, diagonal, weights, replica=second,
+reference=e0, project=True, parallel=parallel)` returns the real second-order
+correction, its slope at fixed samples and the projected correction.
+For stochastic actions use independent draws on the same configurations.
+Use an independent reference to avoid bias from estimating it on the same batch.
