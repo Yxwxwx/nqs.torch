@@ -6,6 +6,40 @@ from nqs_torch._precision.failure import NumericalValueError, before_collective,
 from nqs_torch._wavefunction import scale_amplitude
 
 
+def _check_row_span(f, volumes, parallel):
+    """Fail if the sample splits into subspaces with unidentified relative scales."""
+    k = f.shape[-1]
+    if k == 1:
+        return
+    # In any observed tuple basis, the connected components of the coordinate
+    # co-occurrence graph are precisely the direct summands of the sample.
+    # Use the largest observed scaled volume to limit solve error.
+    scores = f.real.new_full((parallel.size,), -torch.inf)
+    basis = f.new_zeros((k, k))
+    if len(f):
+        scores[parallel.rank], best = volumes.max(0)
+        basis = f.reshape(-1, k, k).index_select(0, best.view(1))[0]
+    owner = parallel.max_(scores).argmax()
+    parallel.sum_(basis.mul_(owner == parallel.rank))
+
+    def edges():
+        if not len(f):
+            return basis.real.new_zeros((k, k))
+        coeff = torch.linalg.solve_ex(basis.T, f.T).result.abs()
+        mask = coeff > (64 * k * torch.finfo(coeff.dtype).eps) * coeff.amax(0)
+        hit = mask.to(coeff.dtype)
+        return hit @ hit.T
+
+    graph = parallel.sum_(before_collective(edges)) > 0
+    for _ in range((k - 1).bit_length()):
+        step = graph.to(f.real.dtype)
+        graph = step @ step > 0
+    if not graph.all():
+        raise NumericalValueError(
+            "marginal NES cannot resolve relative scales of separate row spans"
+        )
+
+
 def _newton_fit(f, mass, parallel):
     """Solve the Tyler moment equation in a moving whitened basis."""
     k = f.shape[1]
@@ -89,15 +123,13 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
         log_scale = scales - shift + peak
         f = scale_amplitude(phi, shift - peak)
         h = scale_amplitude(action, shift - peak)
-        if not (
-            f.isfinite().all()
-            & h.isfinite().all()
-            & torch.linalg.slogdet(f).logabsdet.isfinite().all()
-        ):
+        volumes = torch.linalg.slogdet(f).logabsdet
+        if not (f.isfinite().all() & h.isfinite().all() & volumes.isfinite().all()):
             raise NumericalValueError("invalid positive-mass Born tuple or Hamiltonian action")
-        return f.reshape(-1, k), h.reshape(-1, k), log_scale.reshape(-1, k)
+        return f.reshape(-1, k), h.reshape(-1, k), log_scale.reshape(-1, k), volumes
 
-    f, h, gauge = before_collective(normalize)
+    f, h, gauge, volumes = before_collective(normalize)
+    _check_row_span(f, volumes, parallel)
     mass = weights.repeat_interleave(k)
     # Keep the fourth-order collective below 1 MiB and use the quadratic
     # fixed-point implementation for larger state families.

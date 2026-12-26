@@ -157,7 +157,8 @@ class NES:
       with exact cofactor/row-replacement determinant action and polynomial derivatives.
     - ``born_estimator="marginal"`` integrates the other replica rows using
       estimated leverage scores for equal-weight Born sampling. This is a
-      consistent ratio estimator with finite-sample bias.
+      ratio estimator with finite-sample bias. The overlap must be
+      identifiable up to one global scale.
     - ``root_weights`` gives positive weights in ascending physical energy order.
     - ``energy_reduction='sum'`` (default) sums weighted roots; ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).

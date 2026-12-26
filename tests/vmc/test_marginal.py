@@ -42,12 +42,31 @@ def test_weakly_mixed_columns(distributed_device):
 def test_marginal_fit_workspace(distributed_device):
     parallel = SampleParallel(dist.group.WORLD)
     for k in (1, 17):
-        # For orthogonal rows the solution includes every row exactly once.
-        a = torch.eye(k, dtype=torch.float64, device=distributed_device)[None]
-        mass = a.new_tensor([1 / parallel.size])
+        # Two bases have unit total covariance and connect all coordinates.
+        eye = torch.eye(k, dtype=torch.float64, device=distributed_device)
+        frames = torch.stack((eye, torch.linalg.qr(eye + 1 / k).Q))
+        a = frames[parallel.rank :: parallel.size]
+        mass = a.new_full((len(a),), 0.5)
         result, _, _, _ = marginal_rows(a, a, a.new_zeros(k), None, mass, parallel)
-        torch.testing.assert_close(parallel.sum_(result.T @ result), a[0])
+        torch.testing.assert_close(parallel.sum_(result.T @ result), eye)
         if k > 1:
+            a = eye[None].clone()
             a[0, 0] = a[0, 1]
             with pytest.raises(ValueError, match="invalid"):
                 marginal_rows(a, a, a.new_zeros(k), None, mass, parallel)
+
+
+@pytest.mark.distributed
+def test_unidentified_marginal_scale(distributed_device):
+    parallel = SampleParallel(dist.group.WORLD)
+    # Each non-singular tuple contains one row from each line. Mixing columns
+    # hides the split from an entry-wise zero check but cannot fix the two scales.
+    basis = torch.tensor([[1.0, 2.0], [2.0, -1.0]], device=distributed_device, dtype=torch.float64)
+    for f in (
+        basis[None],
+        torch.stack((basis, basis.flip(0) * basis.new_tensor([2.0, 3.0])[:, None])),
+    ):
+        x = f[parallel.rank :: parallel.size]
+        mass = x.new_full((len(x),), 1 / len(f))
+        with pytest.raises(ValueError, match="relative scales"):
+            marginal_rows(x, x, x.new_zeros(2), None, mass, parallel)
