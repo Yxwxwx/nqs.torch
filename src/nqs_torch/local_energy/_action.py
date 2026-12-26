@@ -406,6 +406,14 @@ def _event_rows(diagonal, strong, weak, draws):
     return offsets, states[order], values[order], None if multiplier is None else multiplier[order]
 
 
+def _draw_ranges(size, draws, schedule):
+    start = 0
+    for count, budget in schedule or ((size, draws),):
+        if count:
+            yield start, start + count, budget
+            start += count
+
+
 def _packed_action_blocks(
     provider,
     x,
@@ -418,6 +426,7 @@ def _packed_action_blocks(
     *,
     direct=False,
     systematic=False,
+    schedule=None,
 ):
     # A pending block retains packed codes, coefficients, weights and offsets.
     # Only the current window needs inverse maps and polar intermediates.
@@ -446,12 +455,19 @@ def _packed_action_blocks(
     )
     blocks = []
     count = start = stop = 0
-    for batch, levels in _draw_blocks(x, draw_rows, row_chunk, draws, generator):
+
+    def partitions():
+        for lo, hi, m in _draw_ranges(len(x), draws, schedule):
+            for batch, levels in _draw_blocks(x[lo:hi], draw_rows, row_chunk, m, generator):
+                yield batch, levels, m
+                del levels
+
+    for batch, levels, m in partitions():
         block = _sample_packed_block(
             provider,
             batch,
             threshold,
-            draws,
+            m,
             generator,
             direct=direct,
             max_events=budget // (event_bytes + pending_bytes),
@@ -538,6 +554,7 @@ def _apply_operator(
     generator=None,
     return_polar=False,
     neighbor_chunk_size=None,
+    draw_schedule=None,
 ):
     validate_execution(execution)
     if method not in ("exact", "semistochastic", "systematic", "direct"):
@@ -556,6 +573,9 @@ def _apply_operator(
             raise ValueError("threshold must be finite and nonnegative")
         if n_draws < 0:
             raise ValueError("n_draws must be nonnegative")
+        if draw_schedule:
+            # Plan for the largest stratum, including the CUDA level buffers.
+            n_draws = max(m for _, m in draw_schedule)
     x, dims = configurations_for_rows(H, x, execution)
     if method != "exact" and threshold > 0:
         check_generator(generator, x.device)
@@ -638,10 +658,17 @@ def _apply_operator(
             None if budget is None else budget // 2,
             direct=direct,
             systematic=method == "systematic",
+            schedule=draw_schedule,
         )
+        # map releases each packed window before the next one is assembled.
+        windows = map(lambda block: (*block, n_draws), blocks)
     else:
-        blocks = ((start, min(b, start + row_chunk), None) for start in range(0, b, row_chunk))
-    for start, stop, block in blocks:
+        windows = (
+            (start, min(hi, start + row_chunk), None, m)
+            for lo, hi, m in _draw_ranges(b, n_draws, draw_schedule)
+            for start in range(lo, hi, row_chunk)
+        )
+    for start, stop, block, row_draws in windows:
         centers = x[start:stop]
         scale_chunk = None if center_inverse is not None else target_scale[start:stop]
         log_multiplier = None
@@ -677,7 +704,7 @@ def _apply_operator(
                     states,
                     values,
                     threshold,
-                    n_draws,
+                    row_draws,
                     generator,
                     systematic=method == "systematic",
                 )
@@ -775,7 +802,16 @@ def _apply_operator(
 
 
 def nes_operator_rows(
-    H, family, rows, phi, col_scales, chunk_size, *, neighbor_workspace=None, **action_options
+    H,
+    family,
+    rows,
+    phi,
+    col_scales,
+    chunk_size,
+    *,
+    neighbor_workspace=None,
+    adaptive_draws=False,
+    **action_options,
 ):
     """Evaluate amplitudes and a single sampled action in the same frozen row gauge."""
     phi, row_offsets = recover_amplitude_rows(family, rows, phi, col_scales, chunk_size)
@@ -783,6 +819,24 @@ def nes_operator_rows(
     tuples = rows.reshape(len(rows) // k, k, rows.shape[-1])
     pivots = recover_nes_pivots(family, tuples, phi.reshape(-1, k, k), col_scales, chunk_size)
     if row_offsets is None and pivots is None:
+        inverse = None
+        if adaptive_draws:
+            draws = index(action_options["n_draws"])
+            count, rest = divmod(len(rows), 4)
+            step = draws // 8
+            if count and step > 0:
+                # Allocate before drawing weak edges. Keep the original total
+                # and a common occupation prior and ket cache across strata.
+                order = phi.abs().norm(dim=1).argsort(descending=True, stable=True)
+                inverse = order.argsort()
+                rows = rows.index_select(0, order)
+                action_options["draw_schedule"] = (
+                    (count, draws - 4 * step),
+                    (count, draws - 2 * step),
+                    (rest, draws),
+                    (count, draws + step),
+                    (count, draws + 5 * step),
+                )
         with _inference_workspace(neighbor_workspace):
             action = cast(
                 torch.Tensor,
@@ -795,6 +849,8 @@ def nes_operator_rows(
                     **action_options,
                 ),
             )
+        if inverse is not None:
+            action = action.index_select(0, inverse)
         return phi, action, None, None
 
     with _inference_workspace(neighbor_workspace):

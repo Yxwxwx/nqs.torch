@@ -400,6 +400,9 @@ class MultiState:
                 design_cols_per_unit = k
                 design_rows_local = ri_factor * physical_eval_rows_local * k
                 sample_bytes += 256 * (1 + local_tuples) * k * k
+                if getattr(objective, "adaptive_draws", False):
+                    # Reordered configurations, permutation, sort scratch and restored action.
+                    sample_bytes += physical_eval_rows_local * (8 * n_sites + 16 * k + 96)
                 if k**4 <= (1 << 16):
                     sample_bytes += 256 * k**4 + 96 * local_tuples * k**3
         else:

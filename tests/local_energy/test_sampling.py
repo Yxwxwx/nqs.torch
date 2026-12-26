@@ -762,3 +762,73 @@ def test_polar_rows_retain_sub_ulp_edges(distributed_device):
         torch.testing.assert_close(actual, expected, atol=1e-15, rtol=1e-15)
         assert (actual[0] != centers[0] * diagonal[0]).all()
         torch.testing.assert_close(_reduce_polar_rows(*args), (z, peak), rtol=0, atol=0)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_nes_weak_draw_allocation(distributed_device, monkeypatch):
+    from nqs_torch.local_energy import _action
+    from nqs_torch.objective import NES
+
+    with pytest.raises(ValueError, match="marginal"):
+        NES(adaptive_draws=True)
+    with pytest.raises(TypeError, match="bool"):
+        NES(born_estimator="marginal", adaptive_draws=1)
+    plain = NES(born_estimator="marginal")
+    opt = NES(born_estimator="marginal", adaptive_draws=True)
+    assert plain.checkpoint_config() == {"born_estimator": "marginal"}
+    assert opt.checkpoint_config() == {"born_estimator": "marginal", "adaptive_draws": True}
+
+    # One weak and one strong hop per row. Every draw count must yield
+    # the exact signed action, even for unequal complex column scales.
+    one = np.array(
+        [[0.1, -0.05, 0.7, 0], [-0.05, 0.2, 0, -0.8], [0.7, 0, -0.1, 0.09], [0, -0.8, 0.09, 0.3]]
+    )
+    h = rhf(4, one, np.zeros((4,) * 4), sector={0: 1, 1: 1})
+    v = torch.tensor(
+        [[1, 0.4j], [0.2j, 0.1], [2, 1j], [-0.5, 0.3j]],
+        dtype=torch.complex128,
+        device=distributed_device,
+    )
+
+    class Family:
+        n_states = 2
+
+        def __call__(self, x):
+            return v[x.argmax(1)].log()
+
+    ids = torch.tensor([1, 2, 0, 3, 1, 0, 3, 2, 3, 1], device=v.device)
+    x = torch.eye(4, device=v.device, dtype=torch.long)[ids]
+    scales = v.real.new_tensor([0.1, -0.2])
+    a = v * (-scales).exp()
+    expected = (torch.as_tensor(one + 0.65 * np.eye(4), device=v.device, dtype=v.dtype) @ a)[ids]
+    seen = []
+    original = _action._draw_ranges
+
+    def record(*args):
+        for start, stop, m in original(*args):
+            seen.append((stop - start, m))
+            yield start, stop, m
+
+    monkeypatch.setattr(_action, "_draw_ranges", record)
+    for execution in ("auto", "torch"):
+        seen.clear()
+        phi, action, rows, cols = _action.nes_operator_rows(
+            h,
+            Family(),
+            x,
+            a[ids],
+            scales,
+            8,
+            method="systematic",
+            n_draws=17,
+            threshold=0.2,
+            execution=execution,
+            adaptive_draws=True,
+            generator=rng(67, x.device),
+        )
+        assert seen == [(2, 9), (2, 13), (2, 17), (2, 19), (2, 27)]
+        assert sum(n * m for n, m in seen) == len(x) * 17
+        assert rows is cols is None
+        torch.testing.assert_close(phi, a[ids], rtol=0, atol=0)
+        torch.testing.assert_close(action, expected, rtol=1.0e-12, atol=1.0e-12)

@@ -145,6 +145,11 @@ def main():
     parser.add_argument("--final-shift", type=float, default=0.01)
     parser.add_argument("--threshold", type=float, default=0.0)
     parser.add_argument("--draws", type=int, default=256)
+    parser.add_argument(
+        "--adaptive-draws",
+        action="store_true",
+        help="allocate more weak draws to small physical amplitudes during training",
+    )
     parser.add_argument("--audit-samples", type=int, default=8192)
     args = parser.parse_args()
     if not 0 < args.final_lr_factor <= 1 or not 0 < args.final_shift < float("inf"):
@@ -212,7 +217,7 @@ def main():
     loop = ExcitedVMC(
         H,
         state=state,
-        objective=NES(born_estimator="marginal"),
+        objective=NES(born_estimator="marginal", adaptive_draws=args.adaptive_draws),
         optimizer=optimizer,
         preconditioner=solver,
     )

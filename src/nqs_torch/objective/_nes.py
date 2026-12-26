@@ -159,6 +159,8 @@ class NES:
       estimated leverage scores for equal-weight Born sampling. This is a
       ratio estimator with finite-sample bias. The overlap must be
       identifiable up to one global scale.
+    - ``adaptive_draws=True`` redistributes systematic weak draws toward
+      smaller physical rows for the marginal Born estimator.
     - ``root_weights`` gives positive weights in ascending physical energy order.
     - ``energy_reduction='sum'`` (default) sums weighted roots; ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).
@@ -174,6 +176,7 @@ class NES:
         coalesce_tuples: bool = False,
         born_estimator: Literal["tuple", "marginal"] = "tuple",
         root_weights=None,
+        adaptive_draws: bool = False,
     ):
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
@@ -183,6 +186,11 @@ class NES:
         if born_estimator not in ("tuple", "marginal"):
             raise ValueError("born_estimator must be 'tuple' or 'marginal'")
         self.born_estimator = born_estimator
+        if not isinstance(adaptive_draws, bool):
+            raise TypeError("adaptive_draws must be a bool")
+        if adaptive_draws and born_estimator != "marginal":
+            raise ValueError("adaptive_draws requires marginal Born NES")
+        self.adaptive_draws = adaptive_draws
 
         self.root_weights = None
         self._count = None
@@ -205,6 +213,8 @@ class NES:
 
     def checkpoint_config(self):
         if self.born_estimator == "marginal":
+            if self.adaptive_draws:
+                return {"born_estimator": self.born_estimator, "adaptive_draws": True}
             return {"born_estimator": self.born_estimator}
         return {} if self.root_weights is None else {"root_weights": list(self.root_weights)}
 
@@ -576,6 +586,11 @@ class NES:
         sampling_mode = getattr(state.sampling, "mode", "guided")
         if self.born_estimator == "marginal" and sampling_mode != "born":
             raise ValueError("marginal NES requires Born sampling")
+        adapt = (
+            self.adaptive_draws and state.action_method != "exact" and state.action_threshold > 0
+        )
+        if adapt and state.action_method != "systematic":
+            raise ValueError("adaptive_draws requires systematic sampling for weak edges")
         raw_batch = state.draw_tuple_batch()
         batch = raw_batch
         if self.coalesce_tuples and sampling_mode == "born":
@@ -622,6 +637,7 @@ class NES:
                     chunk_size,
                     execution=state.execution,
                     method=state.action_method,
+                    adaptive_draws=adapt,
                     threshold=state.action_threshold,
                     n_draws=state.action_draws,
                     generator=state.estimator_rng,
