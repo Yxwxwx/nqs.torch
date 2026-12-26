@@ -725,3 +725,40 @@ def test_power_of_two_tails_keep_last_edge(distributed_device, monkeypatch):
     torch.testing.assert_close(
         events.log_probability[order], -lengths.double().log(), atol=1e-12, rtol=1e-12
     )
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_polar_rows_retain_sub_ulp_edges(distributed_device):
+    from nqs_torch.local_energy._action import _reduce_polar_rows
+
+    device = distributed_device
+    n = 4096
+    offsets = torch.tensor([0, n, n, n + 3, n + 3], device=device)
+    real = torch.ones(n + 3, device=device, dtype=torch.float64)
+    tiny = 2.0**-57
+    for phase in (1.0, 1j):
+        diagonal = real.new_tensor([1, -1, 0, 0]) * phase
+        centers = (real[:4, None] * phase).expand(4, 2)
+        edges = real * tiny
+        edges[n:] = real.new_tensor([1, -2, 3])
+        signs = real.new_tensor([1, -1])
+        neighbor = phase * phase * signs.expand(n + 3, 2)
+        args = (
+            diagonal,
+            offsets,
+            edges,
+            centers,
+            centers.real * 0.0,
+            neighbor,
+            torch.zeros_like(neighbor.real),
+            real.log(),
+        )
+        z, peak = _reduce_polar_rows(*args)
+        actual = z * peak.exp()
+        expected = diagonal[:, None] * centers
+        expected[0] += n * tiny * phase * phase * signs
+        expected[2] += 2 * phase * phase * signs
+        torch.testing.assert_close(actual, expected, atol=1e-15, rtol=1e-15)
+        assert (actual[0] != centers[0] * diagonal[0]).all()
+        torch.testing.assert_close(_reduce_polar_rows(*args), (z, peak), rtol=0, atol=0)

@@ -314,7 +314,16 @@ def _reduce_polar_rows(
         edge_phase[:, None] * n_amp * (edge_log - safe_peak[bra]).clamp_max(0.0).exp(),
         torch.zeros_like(n_amp),
     )
-    return diag_term.index_add(0, bra, edge_term), safe_peak
+    # Sum each ordered row before adding the diagonal. Individually tiny
+    # edges can all round away when accumulated into a large center value.
+    if edge_term.device.type in ("cpu", "cuda"):
+        parts = torch.view_as_real(edge_term) if edge_term.is_complex() else edge_term
+        total = torch.segment_reduce(parts, "sum", offsets=offsets)
+        if edge_term.is_complex():
+            total = torch.view_as_complex(total)
+    else:
+        total = torch.zeros_like(diag_term).index_add_(0, bra, edge_term)
+    return diag_term + total, safe_peak
 
 
 def _packed_polar(family, codes, chunk_size, packed):
