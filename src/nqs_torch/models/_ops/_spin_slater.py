@@ -185,14 +185,21 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
     op = native_operator(spatial.device, "indexed_spin_slogdet")
     if op is None:
         return None
+    group = sets
+    if torch.are_deterministic_algorithms_enabled():
+        # Match the reduction order of the gathered orbital-set tiles.
+        gathered = 8 * len(modes) * sets * n**2
+        group = grouped_spin_capacity(n, budget, gathered) // max(1, len(modes) * len(factors))
+        if group < 2:
+            return None
     signs, logs = op(spatial, modes, factors.contiguous(), source)
-    total, peak = accumulate_polar(
-        spatial.new_zeros(len(modes)),
-        spatial.new_full((len(modes), 1), -torch.inf),
-        signs,
-        logs,
-        weights.repeat(sets),
-    )
+    width = min(group, sets) * len(factors)
+    total = spatial.new_zeros(len(modes))
+    peak = spatial.new_full((len(modes), 1), -torch.inf)
+    for part, logabs in zip(signs.split(width, 1), logs.split(width, 1), strict=True):
+        total, peak = accumulate_polar(
+            total, peak, part, logabs, weights.repeat(part.size(1) // len(weights))
+        )
     value, peak = finish_sum(total, peak, scale)
     if phase is not None:
         value = value * phase

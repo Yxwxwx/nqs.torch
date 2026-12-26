@@ -1095,3 +1095,14 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         actual = model.amplitude(x, log_scale=shift)
         assert sum(calls) == len(x)
         torch.testing.assert_close(actual, reference, atol=1e-13, rtol=1e-10)
+        # The gathered path splits these three orbital sets as two plus one.
+        budget = len(x) * model.n_spin_terms * 192 * model.n_effective_electrons**2
+        monkeypatch.setattr(model, "_operator_budget", budget)
+        monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+        enabled = False
+        grouped = model.amplitude(x, log_scale=shift)
+        enabled = True
+        calls.clear()
+        repeated = model.amplitude(x, log_scale=shift)
+        assert sum(calls) == len(x)
+        torch.testing.assert_close(repeated, grouped, atol=0, rtol=0)
