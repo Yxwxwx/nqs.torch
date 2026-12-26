@@ -46,7 +46,8 @@ def row_events(connections, threshold, n_draws, generator):
     starts = counts.cumsum(0) - counts
     out_rows, out_ids, log_probabilities = [], [], []
     # Bucket by count so a single dense row cannot pad every other row to its length.
-    buckets = (counts.to(torch.float64).log2().floor().to(torch.int64)).tolist()
+    # Rounding log2(2**m) down even one ulp loses the final weak event.
+    buckets = [count.bit_length() - 1 for count in counts.tolist()]
     for bucket in sorted(set(buckets)):
         group = [i for i, value in enumerate(buckets) if value == bucket]
         group = counts.new_tensor(group)

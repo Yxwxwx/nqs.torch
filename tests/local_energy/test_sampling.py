@@ -703,3 +703,25 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
     split, split_state = action(96 << 10)
     assert torch.equal(split_state, state)
     torch.testing.assert_close(split, whole, rtol=0, atol=0)
+
+
+@pytest.mark.distributed
+def test_power_of_two_tails_keep_last_edge(distributed_device, monkeypatch):
+    from nqs_torch.hamiltonian import Connections
+    from nqs_torch.local_energy._sampling import row_events
+
+    def maximum(high, shape, *, device, generator):
+        return torch.full(shape, high - 1, dtype=torch.int64, device=device)
+
+    monkeypatch.setattr(torch, "randint", maximum)
+    lengths = torch.tensor([8, 1, 16, 3, 7, 32, 4, 2, 9], device=distributed_device)
+    end = lengths.cumsum(0)
+    v = torch.ones(int(end[-1]), device=end.device, dtype=torch.float64)
+    states = torch.arange(len(v), device=v.device)[:, None]
+    rows = Connections(v[: len(end)], torch.cat((end.new_zeros(1), end)), states, v)
+    _, _, events = row_events(rows, 2.0, 1, None)
+    order = events.rows.argsort()
+    torch.testing.assert_close(events.states[order, 0], end - 1)
+    torch.testing.assert_close(
+        events.log_probability[order], -lengths.double().log(), atol=1e-12, rtol=1e-12
+    )
