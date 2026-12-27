@@ -56,7 +56,10 @@ the affine map. The sampler and optimizer still operate in their original dtypes
 
 ## FP64 spin determinants on SM89
 
-Short batches use half a warp per matrix. The largest absolute pivot is found
+For indexed matrices of order 8 through 11, a batch of 3,072 to 12,287
+matrices uses one warp per block with one matrix per thread. Larger batches
+use four warps per block. Short batches use half a warp per matrix.
+The largest absolute pivot is found
 by comparing the high words as unsigned integers. On ties the low words
 decide, with the first original column winning an exact tie. The two halves
 have disjoint masks for the [CUDA warp reductions](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#warp-reduce-functions).

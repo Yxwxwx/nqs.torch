@@ -50,7 +50,9 @@ print(state.precision_report())
 
 ## SM89 上的 FP64 自旋行列式
 
-短批次每个矩阵由半个线程束处理。先按无符号整数比较主元绝对值的高位字，高位相等再比较
+8 至 11 阶的索引矩阵达到 3,072 个时，每个线程处理一个矩阵，每个线程块使用一个线程束。
+达到 12,288 个时，每块使用四个线程束。更小的批次每个矩阵由半个线程束处理。
+先按无符号整数比较主元绝对值的高位字，高位相等再比较
 低位字，完全相同时仍取原列顺序中第一列。两个半线程束使用互不重叠的
 [CUDA 归约掩码](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#warp-reduce-functions)。
 

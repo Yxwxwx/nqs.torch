@@ -1332,7 +1332,7 @@ def test_indexed_spin_pivot_quotients(native_namespace):
     a = torch.eye(8, device="cuda", dtype=torch.float64).repeat(len(blocks), 1, 1, 1)
     a[:, 0, :2, :2] = a.new_tensor(blocks)
     factors = a.new_ones(1, 2, 8)
-    for count in (len(a) + 1, 12289):
+    for count in (len(a) + 1, 3071, 3072, 3073, 12287, 12288, 12289):
         src = torch.arange(count, device=a.device) % len(a)
         modes = (2 * torch.arange(8, device=a.device)).repeat(count, 1)
         signs, logs = native_namespace.indexed_spin_slogdet(a, modes, factors, src)
@@ -1372,8 +1372,7 @@ def test_indexed_spin_tiles(native_namespace):
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
             torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
         if n <= 11:
-            # The larger batch streams individual rows instead of using half warps.
-            repeat = 23
+            # Cover both block sizes of the indexed row kernel on Ada.
             for trial in (factors, torch.ones_like(factors)):
                 if trial is not factors:
                     a[1, :, 0, 1] = a[1, :, 0, 0]
@@ -1387,11 +1386,12 @@ def test_indexed_spin_tiles(native_namespace):
                     a[8, :, 0, 1] = 2.0**-1040
                     a[9, :, 0, :2] = a.new_tensor([2.0**400, -(2.0**-400)])
                 small = op(a, modes, trial, src)
-                large = op(a, modes.repeat(repeat, 1), trial, src.repeat(repeat))
-                for x, y in zip(small, large, strict=True):
-                    torch.testing.assert_close(x.repeat(repeat, 1), y, rtol=0, atol=0)
-            modes = modes.repeat(repeat, 1)
-            src = src.repeat(repeat)
+                for repeat in (6, 23):
+                    large = op(a, modes.repeat(repeat, 1), trial, src.repeat(repeat))
+                    for x, y in zip(small, large, strict=True):
+                        torch.testing.assert_close(x.repeat(repeat, 1), y, rtol=0, atol=0)
+            modes = modes.repeat(23, 1)
+            src = src.repeat(23)
             a[10].fill_(float("nan"))
             a[11].fill_(float("inf"))
             _, nonfinite = op(a, modes, factors, src)

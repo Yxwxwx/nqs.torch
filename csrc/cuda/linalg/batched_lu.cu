@@ -507,11 +507,18 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
         const int matrices = b * sets * terms;
         auto launch = [&](auto order) {
             constexpr int N = decltype(order)::value;
-            // Volta needs enough independent matrices to fill the SMs.
             if constexpr (Indexed && N <= 11) {
-                if (matrices >= 12288) {
+                int threads = matrices >= 12288 ? 128 : 0;
+                if (!threads && matrices >= 3072) {
+                    // A single warp per block spreads intermediate batches across Ada SMs.
+                    const auto* props = at::cuda::getCurrentDeviceProperties();
+                    if (props->major == 8 && props->minor == 9)
+                        threads = 32;
+                }
+                if (threads) {
                     indexed_row_lu<N>
-                        <<<(matrices + 127) / 128, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                        <<<(matrices + threads - 1) / threads, threads, 0,
+                           at::cuda::getCurrentCUDAStream()>>>(
                             spatial.const_data_ptr<double>(), spins.const_data_ptr<int64_t>(),
                             factors.const_data_ptr<double>(), signs.data_ptr<double>(),
                             logs.data_ptr<double>(), matrices, terms, indices, sets, sites,
