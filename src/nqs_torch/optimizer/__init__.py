@@ -384,7 +384,7 @@ class MinSR(_EnergySR):
     def _solve_target_with_force(
         self, qgt, target, counts, *, diag_scale=0.0, diag_regularization=None, euclidean=False
     ):
-        if not self._replicated_cholesky and qgt.parallel.group is not None and not coordinated():
+        if qgt.parallel.group is not None and not coordinated():
             with coordination_scope(qgt.parallel, qgt.design.device):
                 return self._solve_target_with_force(
                     qgt,
@@ -467,6 +467,21 @@ class MinSR(_EnergySR):
 
         whitened, local_epsilon, local_force = before_collective(_local_rhs)
         rhs_force = parallel.sum_(local_force)
+
+        def finish(local_coef, iterations, dual):
+            vector = parallel.sum_(before_collective(torch.mv, whitened.T, local_coef))
+            if inv_sqrt is not None:
+                vector = vector * inv_sqrt
+
+            def matvec(p):
+                if reg is None:
+                    return qgt.matvec(p, diag_shift=shift)
+                return qgt.matvec(p, diag_regularization=reg)
+
+            residual = relative_residual(matvec, vector, rhs_force)
+            self._check_primal(residual)
+            return SolveResult(vector, residual, iterations, dual), rhs_force
+
         if use_implicit_dual:
             threshold = 0.9 * min(self.tolerance, 1e-6)
 
@@ -488,22 +503,9 @@ class MinSR(_EnergySR):
                 max_steps=self.max_steps,
                 accept_local_residual=accepted_local,
             )
-            if inv_sqrt is None:
-                vector = parallel.sum_(rows.T @ local_coef)
-
-                def matvec_imp(p):
-                    return qgt.matvec(p, diag_shift=shift)
-            else:
-                vector = parallel.sum_(whitened.T @ local_coef) * inv_sqrt
-
-                def matvec_imp(p):
-                    return qgt.matvec(p, diag_regularization=reg)
-
-            residual = relative_residual(matvec_imp, vector, rhs_force)
-            self._check_primal(residual)
-            return SolveResult(vector, residual, iterations, dual), rhs_force
-        epsilon = parallel.gather_vector(local_epsilon, counts)
-        column_shard = parallel.shard_columns(whitened, counts)
+            return finish(local_coef, iterations, dual)
+        epsilon = parallel.gather_vector(local_epsilon, counts, prepare=before_collective)
+        column_shard = parallel.shard_columns(whitened, counts, prepare=before_collective)
         if layout.sharded:
             gram = before_collective(rows.new_zeros, layout.shape)
             tile = min(max(layout.counts), available_gram // row_bytes)
@@ -538,21 +540,7 @@ class MinSR(_EnergySR):
                 preconditioner_budget=available_gram,
             )
         del gram, column_shard
-        local_coef = coefficients[offset : offset + len(rows)]
-        if inv_sqrt is None:
-            vector = parallel.sum_(rows.T @ local_coef)
-
-            def matvec(p):
-                return qgt.matvec(p, diag_shift=shift)
-        else:
-            vector = parallel.sum_(whitened.T @ local_coef) * inv_sqrt
-
-            def matvec(p):
-                return qgt.matvec(p, diag_regularization=reg)
-
-        residual = relative_residual(matvec, vector, rhs_force)
-        self._check_primal(residual)
-        return SolveResult(vector, residual, iterations, dual), rhs_force
+        return finish(coefficients[offset : offset + len(rows)], iterations, dual)
 
     def _factored(self, derivatives, estimate, gradient, parallel, *, target=None, euclidean=False):
         if self.memory_budget_bytes == "auto":

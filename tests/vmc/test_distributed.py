@@ -521,6 +521,31 @@ def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp
     np.testing.assert_allclose(astuple(routed_stats), astuple(replay_stats), rtol=1e-11, atol=1e-11)
 
 
+def test_replicated_minsr_direct_solve_recovers_with_empty_rank(distributed_device, monkeypatch):
+    from nqs_torch import optimizer
+
+    parallel = SampleParallel(dist.group.WORLD)
+    x = torch.tensor([[1, -2], [-3, 4], [2, 1]], device=distributed_device, dtype=torch.float64)
+    y = x.new_tensor([3, 1, -2])
+    local = slice(None) if parallel.rank == 1 else slice(0)
+    metric = QGT.from_design(x[local], complex_rows=False, parallel=parallel)
+    solver = MinSR(0.125)
+
+    def fail(*args):
+        raise MemoryError("no Cholesky scratch")
+
+    with monkeypatch.context() as patch, pytest.raises(MemoryError):
+        if parallel.rank == 0:
+            patch.setattr(optimizer, "positive_definite", fail)
+        solver.solve_target(metric, y[local], euclidean=True)
+    result = solver.solve_target(metric, y[local], euclidean=True)
+    gram = x.T @ x
+    gram.diagonal().add_(0.125)
+    torch.testing.assert_close(
+        result.direction, torch.linalg.solve(gram, x.T @ y), rtol=1e-12, atol=1e-13
+    )
+
+
 def test_packed_factor_exchange_recovers_after_one_rank_fails(distributed_device, monkeypatch):
     from nqs_torch._precision.failure import coordination_scope
 
