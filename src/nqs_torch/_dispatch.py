@@ -12,6 +12,28 @@ TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY = 512
 TRITON_PADDED_LATTICE_MIN_SITES = 10
 TRITON_DIRECT_LATTICE_MAX_BATCH = 128
 _GRAPH_KERNELS = ContextVar("nqs_torch_graph_kernels", default=False)
+_INITIAL_MOMENTS = ContextVar("nqs_torch_initial_moments", default=False)
+
+
+@contextmanager
+def initial_moment_scope(optimizer):
+    """Keep the original reduction order while seeding adaptive moments."""
+    initial = type(optimizer) in (torch.optim.Adam, torch.optim.AdamW) and not optimizer.state
+    token = _INITIAL_MOMENTS.set(initial)
+    try:
+        yield
+    finally:
+        _INITIAL_MOMENTS.reset(token)
+
+
+def spatial_inference_arch(device):
+    """Return the qualified spatial backend for this value pass."""
+    arch = nvidia_arch(device)
+    # Ada's split-K GEMMs and indexed LU round differently. At zero second
+    # moment Adam amplifies this difference by up to lr/eps for small gradient components.
+    if arch == (8, 9) and _INITIAL_MOMENTS.get() and not _GRAPH_KERNELS.get():
+        return None
+    return arch if arch in {(7, 0), (8, 9)} else None
 
 
 @contextmanager
@@ -213,7 +235,7 @@ def use_spatial_inference(x, execution):
     return (
         (len(x) >= 1024 or (len(x) >= 64 and _GRAPH_KERNELS.get()))
         and execution == "auto"
-        and nvidia_arch(x.device) in {(7, 0), (8, 9)}
+        and spatial_inference_arch(x.device) is not None
         and not torch.is_grad_enabled()
         and not torch.is_autocast_enabled()
         and not torch.compiler.is_compiling()

@@ -4583,6 +4583,44 @@ def test_inherited_solver_workspace_and_dense_limit():
     assert plan(Dual())["minsr_bounded_planning"]
 
 
+def test_adaptive_moment_initialization_survives_rollback_and_resume(monkeypatch):
+    from nqs_torch import _dispatch
+
+    arch = _dispatch.nvidia_arch
+    ada, volta = object(), object()
+    monkeypatch.setattr(
+        _dispatch,
+        "nvidia_arch",
+        lambda d: (8, 9) if d is ada else (7, 0) if d is volta else arch(d),
+    )
+    seen = []
+
+    class Observe(NES):
+        def evaluate(self, H, state, *, need_tangent, diagnostics=True):
+            seen.append(_dispatch.spatial_inference_arch(ada))
+            assert _dispatch.spatial_inference_arch(volta) == (7, 0)
+            with _dispatch.graph_kernels():
+                assert _dispatch.spatial_inference_arch(ada) == (8, 9)
+            if len(seen) == 1:
+                raise ValueError("interrupted")
+            return super().evaluate(H, state, need_tangent=need_tangent, diagnostics=diagnostics)
+
+    space = Space([[Q(groups=())] * 4])
+    op = _DenseOp(space, np.diag([0.0, 1.0, 2.0, 3.0]))
+    model = StateCollection([_TableState(space, v) for v in ([1, 2, 3, 4], [3, 1, 4, 2])])
+    state = MultiState(space, model=model, sampling=ExactSum())
+    opt = torch.optim.AdamW(model.parameters())
+    driver = ExcitedVMC(op, state=state, objective=Observe(), optimizer=opt)
+    with pytest.raises(ValueError, match="interrupted"):
+        driver.step()
+    assert _dispatch.spatial_inference_arch(ada) == (8, 9)
+    driver.step()
+    restored = torch.optim.AdamW(model.parameters())
+    restored.load_state_dict(opt.state_dict())
+    ExcitedVMC(op, state=state, objective=Observe(), optimizer=restored).step()
+    assert seen == [None, None, (8, 9)]
+
+
 @pytest.mark.distributed
 def test_snapshot_tracks_gradient_views_and_live_optimizer_buffers(distributed_device):
     from nqs_torch.vqs import MCState

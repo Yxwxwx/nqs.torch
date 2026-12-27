@@ -1805,7 +1805,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     from nqs_torch.sampler import NESMetropolis
     from nqs_torch.vqs import MultiState, _multistate
 
-    arch = _multistate.nvidia_arch(distributed_device)
+    arch = _multistate.spatial_inference_arch(distributed_device)
     if arch not in {(7, 0), (8, 9)}:
         pytest.skip("Volta or Ada spatial tiling")
     space = _sz(16, 8, 0)

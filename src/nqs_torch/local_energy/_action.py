@@ -8,9 +8,10 @@ from typing import Literal, cast
 
 import torch
 
-from nqs_torch._backend import is_nvidia, nvidia_arch
+from nqs_torch._backend import is_nvidia
 from nqs_torch._dispatch import (
     packed_direct_value_budget,
+    spatial_inference_arch,
     use_nvidia_triton,
     use_spatial_inference,
     validate_execution,
@@ -350,7 +351,7 @@ def shared_polar_rows(evaluate, parallel, device):
             or layout is None
             or layout.flip_parity is None
             or len(codes) < 1 << 17
-            or nvidia_arch(device) not in {(7, 0), (8, 9)}
+            or spatial_inference_arch(device) is None
             or torch.are_deterministic_algorithms_enabled()
         ):
             return None

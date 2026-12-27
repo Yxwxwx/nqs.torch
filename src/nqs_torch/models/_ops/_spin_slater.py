@@ -6,7 +6,7 @@ from math import ceil
 import torch
 
 from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_nvidia_triton, use_triton_cofactors
+from nqs_torch._dispatch import spatial_inference_arch, use_nvidia_triton, use_triton_cofactors
 
 from ._determinant import _cofactors, accumulate_polar, accumulate_terms, finish_sum, signed_log
 
@@ -243,7 +243,7 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         not 8 <= n <= 16
         # A single set only amortizes indexing on the streaming LU path.
         or (sets == 1 and (n > 11 or matrices < 12288))
-        or nvidia_arch(spatial.device) not in {(7, 0), (8, 9)}
+        or spatial_inference_arch(spatial.device) is None
         or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
         or torch.autograd.forward_ad._current_level >= 0
         or matrices > (2**31 - 1) // 16

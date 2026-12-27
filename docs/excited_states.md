@@ -38,6 +38,8 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 Each step draws 512 $K$-tuples, solves one joint `MinSR` natural-gradient direction, assigns it to `.grad`, and steps `AdamW`. Training logs report the joint NES trace; resolve individual eigenvalues and $\langle S^2\rangle$ on frozen parameters via `estimate_subspace`.
 
+With automatic execution on Ada (SM89), `ExcitedVMC` keeps the original spatial value path outside sampling graphs while a PyTorch `Adam` or `AdamW` has empty state. Small gradients are especially sensitive to rounding when the second moment starts at zero. Restoring populated optimizer state also restores normal kernel selection. The optimizer settings and random draws are unchanged.
+
 ## Supported wavefunction families
 
 `ExcitedVMC` preserves the single-state contract (`int64[B, L] -> logψ[B]`) across independent state lists (`StateCollection`) and multi-head shared trunks (`SharedBackboneStates`):

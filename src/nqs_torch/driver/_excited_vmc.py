@@ -11,6 +11,7 @@ from typing import Any
 
 import torch
 
+from nqs_torch._dispatch import initial_moment_scope
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import FrozenSnapshot
@@ -255,7 +256,7 @@ class ExcitedVMC:
         solver_res = None
         attempts_used = 0
 
-        with coordination_scope(parallel, device):
+        with coordination_scope(parallel, device), initial_moment_scope(self.optimizer):
             # Agree on feasibility before installing a shared memory plan.
             try:
                 if self.state.memory is not None:

@@ -38,6 +38,8 @@ vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 每步抽取 512 个 $K$ 元组（tuple），由 `MinSR` 解出联合自然梯度方向写入 `.grad`，再交由 `AdamW` 更新参数。训练日志记录联合 NES 能量和；逐根物理能量与 $\langle S^2\rangle$ 应在冻结参数上通过 `estimate_subspace` 独立评估。
 
+在 Ada（SM89）上自动执行时，如果 PyTorch 的 `Adam` 或 `AdamW` 状态为空，`ExcitedVMC` 会在采样图以外沿用原有的空间网络求值路径。二阶矩从零开始时，微小的梯度对舍入误差特别敏感。载入已有动量的优化器状态后，会直接恢复常规内核选择。优化器参数和随机抽取方式保持不变。
+
 ## 支持的波函数家族与能力矩阵
 
 `ExcitedVMC` 完整保留普通单态 `nn.Module` 合同（`int64[B, L] -> logψ[B]`），统一支持独立模型列表（`StateCollection`）与共享主干多头模型（`SharedBackboneStates`）：
