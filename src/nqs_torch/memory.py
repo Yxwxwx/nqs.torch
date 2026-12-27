@@ -16,7 +16,7 @@ _inference_budget = ContextVar[int | None]("inference_budget", default=None)
 
 @contextmanager
 def _inference_workspace(budget):
-    """Lend deterministic model inference scratch for the lifetime of a value pass."""
+    """Lend model scratch for one frozen value or affine factor evaluation."""
     token = _inference_budget.set(budget)
     try:
         yield

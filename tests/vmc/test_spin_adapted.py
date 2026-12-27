@@ -1429,6 +1429,69 @@ def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeyp
 
 
 @pytest.mark.distributed
+def test_factor_scratch_groups_orbitals_without_overriding_the_model_cap(
+    distributed_device, monkeypatch
+):
+    from nqs_torch.memory import _inference_budget, _inference_workspace
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("requires Ada")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import cofactors
+
+    torch.manual_seed(813)
+    space = _sz(10, 8, 8)
+    x = _sector(space)[:16].to(device)
+    plan = SpinExpansion(
+        prepare_spin_expansion(8, two_s=8, two_sz=8).tree,
+        8,
+        torch.ones((1, 8, 2), dtype=torch.float64),
+        torch.ones(1, dtype=torch.float64),
+    )
+    calls = []
+    original = cofactors.cofactors
+
+    def record(m, *args, **kwargs):
+        calls.append(m.shape[:-2])
+        return original(m, *args, **kwargs)
+
+    monkeypatch.setattr(cofactors, "cofactors", record)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    energy = torch.linspace(-1, 1, len(x), device=device, dtype=torch.float64)
+    weights = torch.full_like(energy, 1 / len(x))
+    estimate = MonteCarloEstimate(SampleBatch(x), energy, weights, weights @ energy)
+    for cap in (None, 1 << 18):
+        model = SpinAdaptedNNBF(
+            space,
+            two_s=8,
+            decomposition="projected_cp",
+            spin_expansion=plan,
+            n_orbital_sets=4,
+            hidden_sizes=(12,),
+            memory_budget_bytes=cap,
+        ).to(device)
+        # Exercise the default with a small fixture instead of allocating 256 MiB.
+        monkeypatch.setattr(model, "_operator_budget", 1 << 18)
+        layout = model.log_derivative_factors()
+        calls.clear()
+        narrow, _ = layout.evaluate(x)
+        assert calls == [(16, 1)] * 4
+        calls.clear()
+        with _inference_workspace(4 << 20):
+            wide, _ = layout.evaluate(x)
+        assert calls == ([(16, 4, 1)] if cap is None else [(16, 1)] * 4)
+        torch.testing.assert_close(wide, narrow, rtol=0, atol=0)
+        calls.clear()
+        result = MinSR(0.1, memory_budget_bytes=4 << 20)._direction_with_force(
+            model, estimate, chunk_size=len(x), parallel=SampleParallel()
+        )
+        assert calls == ([(16, 4, 1)] if cap is None else [(16, 1)] * 4)
+        assert result is not None and result[0].direction.isfinite().all()
+        assert model._operator_budget == 1 << 18 and _inference_budget.get() is None
+
+
+@pytest.mark.distributed
 def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monkeypatch):
     from nqs_torch.models._ops._spin_slater import spin_slater
 

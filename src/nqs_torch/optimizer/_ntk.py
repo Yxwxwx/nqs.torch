@@ -20,6 +20,7 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction_factors import _factor_adjoint, _factor_gram_kernel, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
+from nqs_torch.memory import _inference_workspace
 
 from ._gram import GramLayout, _GramOverlap, select_gram_tile, solve_repeated_gram
 from ._qgt import diagonal_shift, relative_shift
@@ -475,7 +476,11 @@ def factored_minsr(
         )
         if tile < 1:
             return None
-    with torch.profiler.record_function("vmc::log_derivative_factors"):
+    # Gram storage is not live yet. Reserve the affine buffers before lending scratch.
+    with (
+        torch.profiler.record_function("vmc::log_derivative_factors"),
+        _inference_workspace(budget - factor_work),
+    ):
         factors, _ = optional_collective(
             derivatives.factors,
             parallel,

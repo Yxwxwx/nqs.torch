@@ -18,6 +18,7 @@ from nqs_torch._wavefunction_factors import (
     _write_factor_adjoint,
 )
 from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram
+from nqs_torch.memory import _inference_workspace
 from nqs_torch.wavefunction import amplitude_derivative_factors, state_columns
 
 
@@ -210,13 +211,14 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         width = k + sum(a + b for head in heads for a, b, _ in head.widths)
         return heads, slices, width
 
-    def pack(heads, width):
+    def pack(heads, width, workspace):
         rows = psi.new_empty((len(x), width))
         for lo in range(0, len(x), chunk):
             sl = slice(lo, lo + chunk)
             start = 0
             for i, head in enumerate(heads):
-                result = head.evaluate(x[sl], log_scale=scales[sl, i])
+                with _inference_workspace(workspace):
+                    result = head.evaluate(x[sl], log_scale=scales[sl, i])
                 if result is None:
                     return None
                 factors, _ = result
@@ -263,7 +265,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         peak = 8 * (3 * len(x) * width + 4 * layout.n_parameters)
         if peak > budget:
             return None
-        rows = pack(heads, width)
+        rows = pack(heads, width, budget - peak)
         if rows is None:
             return None
         result = psi.new_empty(layout.n_parameters)
@@ -312,7 +314,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 return None
             if saved is not None and saved.shape[1] == width:
                 return saved
-            return pack(heads, width)
+            return pack(heads, width, budget - peak)
 
         rows, sizes = optional_collective(
             local_rows,

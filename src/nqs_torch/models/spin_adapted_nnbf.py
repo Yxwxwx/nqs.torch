@@ -510,6 +510,18 @@ class SpinAdaptedNNBF(nn.Module):
             else:
                 budget = min(available, budget)
         sample_chunk, term_chunk = self._tile_sizes(len(x), budget)
+        matrix_capacity = sample_chunk * term_chunk
+        if (
+            orbital_fn is not None
+            and self._adaptive_operator_budget
+            and self._n_orbital_sets > 1
+            and (available := _inference_budget.get()) is not None
+            and available > budget
+            and nvidia_arch(x.device) == (8, 9)
+        ):
+            # Batch independent orbital sets without changing the backbone or spin term tiles.
+            rows, terms = self._tile_sizes(len(x), available)
+            matrix_capacity = rows * terms
         columns = self.n_spatial_columns
         core_row_cap = None
         groups = None if row_cache is None else row_cache.get(SpatialOrder)
@@ -709,7 +721,7 @@ class SpinAdaptedNNBF(nn.Module):
                         self.execution,
                         real_projection,
                         phase,
-                        sample_chunk * term_chunk
+                        matrix_capacity
                         if torch.is_grad_enabled()
                         else grouped_spin_capacity(
                             occupied.shape[1],
