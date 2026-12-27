@@ -51,3 +51,5 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 压缩构型从最低位存放格点 0。单字使用一维有符号整数张量（能容纳时可用 int32，或用 int64）。更长的构型用 int64 张量，中心与目标分别为 `[字数, 批量]` 和 `[字数, 边数]`，第一个字存放低编号格点。对于二态或四态格点，`pack_configurations(space, x).mT.squeeze(0)` 可生成两种布局。保持 bra 行偏移与系数顺序。半随机估计先抽样再去重，重复抽到的 ket 保留各自权重，仅共用解码后的构型。
 
 定宽矩阵行可以返回 `PackedRows(centers, PaddedConnections(diagonal, targets, values), bits)`。`values` 形状为 `[batch, slots]`，填充槽的权重为零，`capacity` 需包含填充槽。压缩目标与权重同形，多字时在最前面增加字轴，也可展平最后两轴。模型前向前会屏蔽零权重槽。符合条件的 GPU 精确归约可直接使用此布局，采样与精确对角化按行顺序压缩。
+
+[自定义自旋链矩阵行](../../examples/custom_rows.py) 展示如何把含复数项的泡利哈密顿量与普通 PyTorch 模块组合。它用单自旋翻转的解析式核对位压缩与通用路径，检查 SR 和 MinSR 方向，再执行一次采样 VMC 更新。可直接用 Python 运行，也可用 `torchrun --standalone --nproc-per-node=2 examples/custom_rows.py`。
