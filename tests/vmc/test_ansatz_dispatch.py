@@ -68,6 +68,48 @@ def test_collection_shares_external_input_only_for_one_inference():
     assert computed == [1024, 1024]
 
 
+def test_frozen_column_probe_rescales_an_opted_in_signed_batch_only():
+    from nqs_torch._precision.failure import NumericalValueError
+    from nqs_torch._wavefunction import frozen_family, global_column_scales
+    from nqs_torch.distributed import SampleParallel
+    from nqs_torch.wavefunction import reusable_signed_logs
+
+    class Signed(torch.nn.Module):
+        n_states = 2
+
+        def forward(self, x):
+            return self.logs[x[:, 0]]
+
+        def amplitude(self, x, *, log_scale):
+            raise AssertionError("unexpected second forward")
+
+    @reusable_signed_logs.register(Signed)
+    def reusable(model):
+        return True
+
+    model = Signed()
+    values = torch.tensor([[880.0, -910.0], [-torch.inf, -911.0]], dtype=torch.float64)
+    model.logs = torch.complex(values, values.new_tensor([[torch.pi, 0], [0, -torch.pi]]))
+    x = torch.tensor([[0], [1]])
+
+    def probe(chunk):
+        return global_column_scales(model, x, chunk, SampleParallel())
+
+    assert probe(2)[1] is None
+    with torch.no_grad():
+        assert probe(1)[1] is None
+        with model.register_forward_hook(lambda *_: None):
+            assert probe(2)[1] is None
+        scales, logs = probe(2)
+        assert logs is not None
+        torch.testing.assert_close(scales, values[0])
+        actual = frozen_family(model, x, scales, 2, logs)
+        torch.testing.assert_close(actual, values.new_tensor([[-1, 1], [0, -0.36787944117144233]]))
+        model.logs.imag[0, 1] = 0.2
+        with pytest.raises(NumericalValueError, match="invalid signed phase"):
+            probe(2)
+
+
 def test_partial_linearization_with_frozen_parameter():
     class Model(torch.nn.Module):
         def __init__(self):

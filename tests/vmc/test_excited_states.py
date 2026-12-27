@@ -1641,8 +1641,8 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
     evaluate_tuple = _multistate._eval_tuple_phi
     visited = []
 
-    def capture(family, x, scales, chunk_size):
-        phi, offsets = evaluate_tuple(family, x, scales, chunk_size)
+    def capture(family, x, scales, chunk_size, logs=None):
+        phi, offsets = evaluate_tuple(family, x, scales, chunk_size, logs)
         if offsets is not None:
             visited.extend(x.tolist())
         return phi, offsets

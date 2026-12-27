@@ -75,6 +75,12 @@ def shared_log_values(model, x, *, cache):
     return model(x, cache=cache)
 
 
+@_operation
+def reusable_signed_logs(model):
+    """Whether signed FP64 logs exactly determine frozen scaled real amplitudes."""
+    return model() is True
+
+
 class PreparedNeighbors(NamedTuple):
     """Center logs and evaluate(parent, states) returning absolute neighbor logs."""
 

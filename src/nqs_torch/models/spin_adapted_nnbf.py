@@ -279,6 +279,16 @@ class SpinAdaptedNNBF(nn.Module):
             parity = (beta + self.two_s // 2) & 1
         return SpatialOrder(parity)
 
+    def reusable_signed_logs(self):
+        """The real determinant sum and forward use the same signed log magnitude."""
+        return (
+            type(self) is SpinAdaptedNNBF
+            and self.execution == "auto"
+            and self.real_amplitudes
+            and self._spin_weights.dtype == torch.float64
+            and getattr(self.backbone, "rowwise_occupations", False) is True
+        )
+
     @property
     def _spin_reversal(self):
         return self.two_sz == 0 and self._identity["decomposition"] != "projected_cp"

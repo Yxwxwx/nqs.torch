@@ -4,9 +4,11 @@ import math
 
 import torch
 
-from ._precision.failure import NumericalValueError
-from ._precision.runtime import forward
+from ._module_guards import has_plain_tree
+from ._precision.failure import NumericalValueError, before_collective
+from ._precision.runtime import forward, precision_identity
 from .linalg import repeated_rows
+from .wavefunction import reusable_signed_logs
 
 
 def _require(condition, message):
@@ -100,6 +102,73 @@ def amplitude_from_logs(logs, log_scale):
         # Exponentiate at the requested scale, preserving phase even when it is small.
         return torch.complex(shifted, phase).exp()
     return shifted.exp()
+
+
+def scaled_family(family, x, scales):
+    """Differentiable amplitudes at shared column or explicit row-and-column scales."""
+    scale = scales[None, :] if scales.ndim == 1 else scales.reshape(-1, scales.shape[-1])
+    amp_fn = getattr(family, "amplitude", None)
+    if amp_fn is not None:
+        return amp_fn(x, log_scale=scale)
+    return amplitude_from_logs(family(x), scale)
+
+
+def column_log_peaks(family, x, chunk_size, label, *, reuse=False):
+    """Return column peaks and, only for one complete frozen tile, reusable signed logs."""
+    if not len(x):
+        k = int(getattr(family, "n_states", 1))
+        return torch.full((k,), -torch.inf, dtype=torch.float64, device=x.device), None
+    cache = None
+    peaks = []
+    for batch in x.split(len(x) if chunk_size is None else chunk_size):
+        logs = family(batch)
+        lr = logs.real.to(torch.float64)
+        invalid = torch.isnan(lr) | torch.isposinf(lr)
+        if (
+            reuse
+            and len(batch) == len(x)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and logs.dtype == torch.complex128
+            and precision_identity() is None
+            and isinstance(family, torch.nn.Module)
+            and reusable_signed_logs(family)
+            and has_plain_tree(family)
+            and not any("amplitude" in vars(m) for m in family.modules())
+            and logs.untyped_storage().nbytes() == logs.nbytes
+        ):
+            invalid |= (logs.imag != 0) & (logs.imag.abs() != torch.pi)
+            cache = logs.detach()
+        if bool(invalid.any()):
+            raise NumericalValueError(
+                f"nonfinite (NaN or +inf) log-amplitude or invalid signed phase encountered {label}"
+            )
+        peaks.append(lr.amax(dim=0))
+    return (peaks[0] if len(peaks) == 1 else torch.stack(peaks).amax(0)), cache
+
+
+def global_column_scales(family, x, chunk_size, parallel):
+    """Choose a common finite gauge after all local probes have succeeded."""
+    local, logs = before_collective(
+        lambda: column_log_peaks(family, x, chunk_size, "during column peak scaling", reuse=True)
+    )
+    peak = parallel.max_(local)
+    return torch.where(peak.isfinite(), peak, torch.zeros_like(peak)), logs
+
+
+def rescale_signed_logs(logs, scales):
+    """Keep real nodes and phase signs without exponentiating a complex angle."""
+    magnitude = (logs.real - scales).exp()
+    return torch.where(logs.imag == 0, magnitude, -magnitude)
+
+
+def frozen_family(family, x, scales, chunk_size, logs):
+    if logs is not None:
+        return rescale_signed_logs(logs, scales)
+    if not len(x):
+        return torch.empty((0, len(scales)), dtype=torch.complex128, device=x.device)
+    return torch.cat([scaled_family(family, batch, scales) for batch in x.split(chunk_size)])
 
 
 def _rebalance_amplitude_rows(logs, col_scales):

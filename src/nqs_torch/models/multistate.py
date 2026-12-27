@@ -26,6 +26,7 @@ from nqs_torch.wavefunction import (
     amplitude_derivative_factors,
     conditional_log_probs,
     packed_spatial_order,
+    reusable_signed_logs,
     shared_log_values,
 )
 
@@ -349,6 +350,12 @@ class StateCollection(nn.Module):
             ):
                 return plan
         return None
+
+    def reusable_signed_logs(self):
+        """Only reuse a whole log batch if every column supports exact rescaling."""
+        return type(self) is StateCollection and all(
+            reusable_signed_logs(state) for state in self.states
+        )
 
     @property
     def real_amplitudes(self) -> bool:

@@ -15,7 +15,12 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
-from nqs_torch._wavefunction import amplitude_from_logs, scale_amplitude
+from nqs_torch._wavefunction import (
+    frozen_family,
+    global_column_scales,
+    scale_amplitude,
+    scaled_family,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
@@ -42,15 +47,6 @@ from ._marginal import marginal_rows, subspace_gram
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
-def _eval_family_amp_grad(family, x: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    """Differentiable amplitudes at shared column or explicit row-and-column scales."""
-    scale = scales[None, :] if scales.ndim == 1 else scales.reshape(-1, scales.shape[-1])
-    amp_fn = getattr(family, "amplitude", None)
-    if amp_fn is not None:
-        return amp_fn(x, log_scale=scale)
-    return amplitude_from_logs(family(x), scale)
-
-
 def _tuple_scale_slice(scales, key):
     return scales if scales.ndim == 1 else scales[key]
 
@@ -74,30 +70,6 @@ def _safe_tuple_boost(
     cofactor_room = (limit - cofactor_bound) / order_cofactor - 0.5 * log(order_cofactor)
     available = torch.minimum(entry_room, torch.minimum(product_room, cofactor_room)).clamp_min(0)
     return torch.minimum(desired.clamp_min(0) / k, available)
-
-
-def _global_col_peaks(
-    family, x: torch.Tensor, chunk_size: int, parallel: SampleParallel
-) -> torch.Tensor:
-    k = int(getattr(family, "n_states", 1))
-    device = x.device
-
-    def _local_col_peaks() -> torch.Tensor:
-        if len(x) == 0:
-            return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
-        peaks = []
-        for batch in x.split(chunk_size):
-            lr = family(batch).real.to(torch.float64)
-            if bool(torch.isnan(lr).any()) or bool(torch.isposinf(lr).any()):
-                raise NumericalValueError(
-                    "nonfinite (NaN or +inf) log-amplitude encountered during column peak scaling"
-                )
-            peaks.append(lr.amax(dim=0))
-        return torch.stack(peaks, dim=0).amax(dim=0).clone()
-
-    local = before_collective(_local_col_peaks)
-    global_p = parallel.max_(local)
-    return torch.where(global_p.isfinite(), global_p, torch.zeros_like(global_p))
 
 
 def _root_projector(matrix, weights, *, hermitian=False):
@@ -251,17 +223,10 @@ class NES:
         device = x.device
 
         with torch.no_grad(), state.value_scope():
-            col_scales = _global_col_peaks(family, x, chunk_size, parallel)
+            col_scales, probe_logs = global_column_scales(family, x, chunk_size, parallel)
 
             def _local_fullsum_fwd():
-                psi_parts = [
-                    _eval_family_amp_grad(family, sub, col_scales) for sub in x.split(chunk_size)
-                ]
-                psi_loc = (
-                    torch.cat(psi_parts, dim=0)
-                    if psi_parts
-                    else torch.empty((0, k), dtype=torch.complex128, device=device)
-                )
+                psi_loc = frozen_family(family, x, col_scales, chunk_size, probe_logs)
                 with _inference_workspace(getattr(state, "_neighbor_workspace", None)):
                     h_loc = apply_operator(
                         H,
@@ -356,7 +321,7 @@ class NES:
         ids = torch.arange(len(x), device=device)
 
         def values(module, indices):
-            return _eval_family_amp_grad(
+            return scaled_family(
                 module, x.index_select(0, indices), _tuple_scale_slice(col_scales, indices)
             )
 
@@ -615,20 +580,12 @@ class NES:
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
         with torch.no_grad(), state.value_scope():
-            col_scales = _global_col_peaks(family, flat_x, chunk_size, parallel)
+            col_scales, probe_logs = global_column_scales(family, flat_x, chunk_size, parallel)
             col_scale_sum = col_scales.sum()
 
             # Evaluate Phi [B, K, K] and raw multi-column action B_{ia} inside before_collective
             def _local_mc_fwd_action(share):
-                phi_parts = [
-                    _eval_family_amp_grad(family, sub, col_scales)
-                    for sub in flat_x.split(chunk_size)
-                ]
-                phi_loc = (
-                    torch.cat(phi_parts, dim=0)
-                    if phi_parts
-                    else torch.empty((0, k), dtype=torch.complex128, device=device)
-                )
+                phi_loc = frozen_family(family, flat_x, col_scales, chunk_size, probe_logs)
                 phi_loc, act_loc, row_offsets, col_offsets = nes_operator_rows(
                     H,
                     family,
@@ -815,7 +772,7 @@ class NES:
                     (stop - start) * k, k
                 )
                 sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
-                phi_c = _eval_family_amp_grad(family, sub_x, sub_scales)
+                phi_c = scaled_family(family, sub_x, sub_scales)
                 acc.add_(parameter_vjp_from_output(phi_c, layout, sub_mat_cot))
             return acc
 
@@ -844,7 +801,7 @@ class NES:
                         sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
                         dphi = (
                             parameter_jvp_functional(
-                                lambda m: _eval_family_amp_grad(m, sub_x, sub_scales),
+                                lambda m: scaled_family(m, sub_x, sub_scales),
                                 layout,
                                 vec,
                             )
@@ -906,7 +863,7 @@ class NES:
                             x = sub_t.index_select(0, ids)
                             scale = _tuple_scale_slice(sub_scales, ids)
                             phi = (
-                                _eval_family_amp_grad(model, x.reshape(-1, n_sites), scale)
+                                scaled_family(model, x.reshape(-1, n_sites), scale)
                                 .to(work_dtype)
                                 .reshape(len(ids), k, sub_inv_t.shape[-1])
                             )
@@ -1208,9 +1165,7 @@ class NES:
             model, tuples: torch.Tensor, gauges: torch.Tensor, entry_boost=None, guarded=None
         ):
             n = len(tuples)
-            phi = _eval_family_amp_grad(model, tuples.reshape(n * k, n_sites), gauges).reshape(
-                n, k, k
-            )
+            phi = scaled_family(model, tuples.reshape(n * k, n_sites), gauges).reshape(n, k, k)
             recovered = None
             if guarded is not None:
                 special = ~guarded.isnan()

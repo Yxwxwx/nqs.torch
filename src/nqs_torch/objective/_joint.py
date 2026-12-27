@@ -14,6 +14,7 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
+from nqs_torch._wavefunction import global_column_scales, rescale_signed_logs, scaled_family
 from nqs_torch.estimator import solve_generalized_ritz
 from nqs_torch.gradient._amplitude import realify_residual
 from nqs_torch.linalg import _ordered_eigensystem
@@ -23,7 +24,6 @@ from nqs_torch.sampler import GuidedMixture
 
 from ._joint_controls import AdaptiveAlpha
 from ._joint_tangent import joint_tangent
-from ._nes import _eval_family_amp_grad, _global_col_peaks
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -433,7 +433,7 @@ class JointPenalty:
             batch, x, weights, log_u = _draw(state, independent, mix)
             fallback = independent and not isinstance(batch, list)
             independent = independent and not fallback
-            scales = _global_col_peaks(state.model, x, chunk, parallel)
+            scales, probe_logs = global_column_scales(state.model, x, chunk, parallel)
             if mix is not None:
                 scales = scales.max().expand_as(scales)
                 mix = mix.to(x.device)
@@ -445,14 +445,15 @@ class JointPenalty:
                 return raw.to(dtype) @ mix.to(dtype)
 
             def amplitude(model, rows):
-                return transform(_eval_family_amp_grad(model, rows, scales))
+                return transform(scaled_family(model, rows, scales))
 
             def local():
-                f = (
-                    torch.cat([amplitude(state.model, rows) for rows in x.split(chunk)])
-                    if len(x)
-                    else scales.new_empty((0, k))
-                )
+                if probe_logs is not None:
+                    f = transform(rescale_signed_logs(probe_logs, scales))
+                elif len(x):
+                    f = torch.cat([amplitude(state.model, rows) for rows in x.split(chunk)])
+                else:
+                    f = scales.new_empty((0, k))
 
                 def action(op, method):
                     with _inference_workspace(getattr(state, "_neighbor_workspace", None)):

@@ -18,10 +18,12 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
+    column_log_peaks,
     equilibrate_nes_tuples,
     fill_nes_amplitudes,
     recover_amplitude_rows,
     recover_nes_pivots,
+    rescale_signed_logs,
     wavefunction_values,
 )
 from nqs_torch.distributed import SampleParallel
@@ -447,23 +449,29 @@ def _det_log_abs_from_phi(phi, row_scales, family, x, col_scales, chunk_size) ->
 
 
 def _eval_tuple_phi(
-    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
+    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int, logs=None
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return tuple matrices and optional row gauges relative to the common column gauges."""
     b, k, length = x_tuples.shape
     flat = x_tuples.reshape(b * k, length)
-    phi = _eval_family_rows_scaled(family, flat, col_scales, max(1, (chunk_size // max(1, k)) * k))
+    phi = (
+        rescale_signed_logs(logs, col_scales)
+        if logs is not None
+        else _eval_family_rows_scaled(
+            family, flat, col_scales, max(1, (chunk_size // max(1, k)) * k)
+        )
+    )
     phi, row_scales = recover_amplitude_rows(family, flat, phi, col_scales, chunk_size)
     return phi.reshape(b, k, k), None if row_scales is None else row_scales.reshape(b, k)
 
 
 def _eval_det_log_abs(
-    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int
+    family, x_tuples: torch.Tensor, col_scales: torch.Tensor, chunk_size: int, logs=None
 ) -> torch.Tensor:
     """Evaluate log |det(exp(-col_scales) * Phi(X))| with a restored row gauge."""
     if len(x_tuples) == 0:
         return col_scales.new_empty(0)
-    phi, row_scales = _eval_tuple_phi(family, x_tuples, col_scales, chunk_size)
+    phi, row_scales = _eval_tuple_phi(family, x_tuples, col_scales, chunk_size, logs)
     return _det_log_abs_from_phi(phi, row_scales, family, x_tuples, col_scales, chunk_size)
 
 
@@ -1362,24 +1370,14 @@ class NESMetropolis:
                 return torch.logsumexp(torch.stack(terms, dim=1), dim=1)
             return guide.log_probability(rows).to(torch.float64)
 
-        def _chunked_family_peak(flat_x: torch.Tensor, label: str) -> torch.Tensor:
-            step = chunk_size if chunk_size is not None else max(1, len(flat_x))
-            peaks = []
-            for start in range(0, len(flat_x), step):
-                logs = family(flat_x[start : start + step]).real.to(torch.float64)
-                if bool(torch.isnan(logs).any()) or bool(torch.isposinf(logs).any()):
-                    raise NumericalValueError(
-                        f"nonfinite (NaN or +inf) log-amplitude encountered in {label}"
-                    )
-                peaks.append(logs.amax(dim=0))
-            return torch.stack(peaks, dim=0).amax(dim=0).clone()
-
         if self.mode == "importance":
             # Balance per-column log scales globally so |det Phi|^2 / q(X) ESS never overflows/underflows
             def _local_imp_col_peak():
                 prepare_ar_proposal()
                 flat_rows_loc, flat_log_q_loc = sample_row_proposal(n_tuples * k)
-                peak = _chunked_family_peak(flat_rows_loc, "NESMetropolis(importance)")
+                peak, _ = column_log_peaks(
+                    family, flat_rows_loc, chunk_size, "in NESMetropolis(importance)"
+                )
                 return flat_rows_loc, flat_log_q_loc, peak
 
             flat_rows, flat_log_q, local_col_peak = before_collective(_local_imp_col_peak)
@@ -1436,11 +1434,17 @@ class NESMetropolis:
             else:
                 x_loc = state.configurations.to(device=device, dtype=torch.int64).clone()
                 burn_loc = self.n_discard if state.needs_burn_in else self.n_rethermalize
-            peak = _chunked_family_peak(x_loc.flatten(0, 1), "NESMetropolis peak probe")
+            peak, logs = column_log_peaks(
+                family,
+                x_loc.flatten(0, 1),
+                chunk_size,
+                "in NESMetropolis peak probe",
+                reuse=self.mode == "born",
+            )
             if self.mode == "born":
                 for attempt in range(65):
                     scales = torch.where(peak.isfinite(), peak, torch.zeros_like(peak))
-                    dead = ~_eval_det_log_abs(family, x_loc, scales, chunk_size).isfinite()
+                    dead = ~_eval_det_log_abs(family, x_loc, scales, chunk_size, logs).isfinite()
                     if not bool(dead.any()):
                         break
                     if attempt == 64:
@@ -1450,10 +1454,16 @@ class NESMetropolis:
                     fresh, _ = sample_row_proposal(n_chains * k)
                     x_loc = torch.where(dead[:, None, None], fresh.reshape_as(x_loc), x_loc)
                     # Retried tuples can introduce much larger values even if all old peaks were finite.
-                    peak = _chunked_family_peak(x_loc.flatten(0, 1), "NESMetropolis Born retry")
-            return x_loc, burn_loc, peak
+                    peak, logs = column_log_peaks(
+                        family,
+                        x_loc.flatten(0, 1),
+                        chunk_size,
+                        "in NESMetropolis Born retry",
+                        reuse=True,
+                    )
+            return x_loc, burn_loc, peak, logs
 
-        x, burn_in, local_col_peak = before_collective(_local_nes_col_peak)
+        x, burn_in, local_col_peak, probe_logs = before_collective(_local_nes_col_peak)
         global_col_peak = parallel.max_(local_col_peak)
         col_scales = torch.where(
             global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
@@ -1489,7 +1499,9 @@ class NESMetropolis:
 
                 def _local_nes_witness_col_peak():
                     prows, _ = guide.sample(probe_n * k, generator=generator)
-                    pcol = _chunked_family_peak(prows, "NESMetropolis anchor witness probe")
+                    pcol, _ = column_log_peaks(
+                        family, prows, chunk_size, "in NESMetropolis anchor witness probe"
+                    )
                     return (
                         prows.reshape(probe_n, k, n_sites),
                         torch.maximum(global_col_peak, pcol).clone(),
@@ -1774,7 +1786,7 @@ class NESMetropolis:
             # Cache each replica row so a proposal evaluates only the changed row.
             cx = x
             rows = cx.flatten(0, 1)
-            cphi, row_scales = _eval_tuple_phi(family, cx, col_scales, chunk_size)
+            cphi, row_scales = _eval_tuple_phi(family, cx, col_scales, chunk_size, probe_logs)
             clr = guide.log_probability(rows).to(torch.float64).reshape(n_chains, k)
             if bool(torch.isnan(clr).any()) or bool(torch.isposinf(clr).any()):
                 raise NumericalValueError(
