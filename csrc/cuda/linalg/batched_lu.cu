@@ -325,17 +325,31 @@ __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const
 // Stream one row at a time. For small orders the triangular multipliers
 // fit in one thread, avoiding both a global gather and inter-lane shuffles.
 template <int N>
-__global__ void indexed_row_lu(const double* __restrict__ a, const int64_t* modes,
-                               const double* factors, double* sign, double* logs, int count,
-                               int terms, const int64_t* source, int sets, int sites, int64_t rows) {
+__global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
+    const double* __restrict__ a, const int64_t* modes, const double* factors, double* sign,
+    double* logs, int count, int terms, const int64_t* source, int sets, int sites, int64_t rows) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= count)
         return;
     const int matrix = j / terms, row = matrix / sets, set = matrix % sets, term = j % terms;
     const int64_t b = source[row];
     bool invalid = b < 0 || b >= rows;
+    int mode_cache[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const int64_t mode = modes[int64_t(row) * N + i];
+        invalid |= mode < 0 || mode >= 2 * sites;
+        mode_cache[i] = int(mode);
+    }
+    if (invalid) {
+        sign[j] = 0.;
+        logs[j] = CUDART_NAN;
+        return;
+    }
     bool negative = false, zero = false;
-    int pivot[N], order[N];
+    // A one-hot pivot keeps nvcc from folding the unrolled select into a local-memory load.
+    unsigned pivot[N];
+    int order[N];
     double diag[N], ratio[N][N];
 #pragma unroll
     for (int k = 0; k < N; k++) {
@@ -344,14 +358,12 @@ __global__ void indexed_row_lu(const double* __restrict__ a, const int64_t* mode
     }
 #pragma unroll
     for (int i = 0; i < N; i++) {
-        const int64_t mode = modes[int64_t(row) * N + i];
-        invalid |= mode < 0 || mode >= 2 * sites;
+        const int mode = mode_cache[i];
         double v[N];
 #pragma unroll
         for (int k = 0; k < N; k++) {
-            v[k] = invalid ? 0.
-                           : a[((b * sets + set) * sites + (mode >> 1)) * N + k] *
-                                 factors[(int64_t(term) * 2 + (mode & 1)) * N + k];
+            v[k] = a[((b * sets + set) * sites + (mode >> 1)) * N + k] *
+                   factors[(int64_t(term) * 2 + (mode & 1)) * N + k];
         }
         // Apply previous column interchanges before each elimination.
 #pragma unroll
@@ -359,11 +371,11 @@ __global__ void indexed_row_lu(const double* __restrict__ a, const int64_t* mode
             double d = v[h];
 #pragma unroll
             for (int k = h + 1; k < N; k++)
-                if (k == pivot[h])
+                if (pivot[h] & (1u << k))
                     d = v[k];
 #pragma unroll
             for (int k = h + 1; k < N; k++)
-                v[k] = (k == pivot[h] ? v[h] : v[k]) - ratio[h][k] * d;
+                v[k] = (pivot[h] & (1u << k) ? v[h] : v[k]) - ratio[h][k] * d;
         }
         double peak = -1.;
 #pragma unroll
@@ -388,7 +400,7 @@ __global__ void indexed_row_lu(const double* __restrict__ a, const int64_t* mode
         }
         negative ^= (d < 0) ^ (p != i);
         zero |= d == 0;
-        pivot[i] = p;
+        pivot[i] = 1u << p;
 #pragma unroll
         for (int k = 0; k < N; k++)
             if (k == original)

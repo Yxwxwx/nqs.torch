@@ -1235,9 +1235,10 @@ def test_indexed_spin_tiles(native_namespace):
             modes = modes.repeat(repeat, 1)
             src = src.repeat(repeat)
         src[0] = -1
+        modes[-2, -1] = 1 << 32
         modes[-1, 0] = 2 * a.size(2)
         _, bad = op(a, modes, factors, src)
-        assert bad[[0, -1]].isnan().all()
+        assert bad[[0, -2, -1]].isnan().all()
         with pytest.raises(RuntimeError):
             op(a, modes, factors, src[:-1])
 
