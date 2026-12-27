@@ -33,7 +33,8 @@ Sampling, center evaluations, and connected-neighbor evaluations always share on
 
 On SM89, `SpinAdaptedNNBF(execution="auto")` can use integer Tensor Cores
 for the last occupied spatial affine map. Eligible value passes have a plain
-FP64 sequential backbone, at least 1,024 hidden rows, 12–32 sites, 8–64 outputs
+FP64 sequential backbone, at least 1,024 hidden rows (256 inside a captured
+proposal trajectory), 12–32 sites, 8–64 outputs
 per site and hidden width 128–512 divisible by 64. Hooks, AD, explicit
 precision overrides and insufficient workspace retain the ordinary paths.
 Use `execution="torch"` on the model to request the PyTorch implementation.

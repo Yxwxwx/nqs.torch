@@ -1770,6 +1770,7 @@ def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypa
     from math import ulp
 
     from nqs_torch import _native
+    from nqs_torch._dispatch import graph_kernels, initial_moment_scope
     from nqs_torch.models._ops._spatial_factors import _occupied_projection
 
     device = distributed_device
@@ -1819,6 +1820,16 @@ def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypa
         for a, b in zip(x[0].tolist(), layer.weight[0].tolist(), strict=True)
     )
     assert abs(float(actual[0, 0, 0, 0]) - float(exact)) <= 4 * ulp(float(exact))
+
+    def small(n):
+        return _occupied_projection(layer, reshape, x[:n], occ[:n], order, 1 << 28)
+
+    assert small(512) is None
+    with initial_moment_scope(True):
+        assert small(1024) is None
+        with graph_kernels():
+            assert small(255) is None
+            torch.testing.assert_close(small(256), actual[:256], atol=0, rtol=0, equal_nan=True)
 
 
 @pytest.mark.distributed
