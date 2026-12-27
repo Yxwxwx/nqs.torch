@@ -401,10 +401,15 @@ def _packed_polar(family, codes, chunk_size, packed):
     """Apply an optional common row order, then restore every original signed ket."""
     budget = _inference_budget.get()
     if budget is not None and (
-        plan := _packed_order(family, codes, packed[1], chunk_size, budget // 4, sites=packed[0])
+        plan := _packed_order(
+            family, codes, packed[1], chunk_size, 2 * budget // 3, sites=packed[0]
+        )
     ):
-        (ordered, restore, phase), scratch = plan
-        amp, scale = _ordered_polar(family, ordered, chunk_size, packed, budget - scratch)
+        (ordered, restore, phase), _ = plan
+        # The sort is over. Retain the maps and both copies of complex units and real scales.
+        live = _storage_bytes(codes.device, (ordered, restore, phase))
+        live += 48 * len(codes) * getattr(family, "n_states", 1)
+        amp, scale = _ordered_polar(family, ordered, chunk_size, packed, budget - live)
         values = amp[restore]
         if phase is not None:
             values.mul_(phase[:, None])

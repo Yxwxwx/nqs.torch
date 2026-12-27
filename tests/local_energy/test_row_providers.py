@@ -269,9 +269,12 @@ def test_prepared_row_capacity_and_offsets_are_checked(device):
 
 @pytest.mark.distributed
 @torch.no_grad()
-def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distributed_device):
+def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
+    distributed_device, monkeypatch
+):
     from nqs_torch._precision.failure import before_collective, coordination_scope
     from nqs_torch.distributed import SampleParallel
+    from nqs_torch.local_energy import _action
     from nqs_torch.local_energy._action import shared_polar_rows
     from nqs_torch.memory import _inference_workspace
     from nqs_torch.wavefunction import SpatialOrder, packed_spatial_order
@@ -330,6 +333,22 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distribute
     unit, scale = run()
     torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
     assert (unit == 0).any() and (unit < 0).any()
+
+    # Each rank can still order locally when a joint exchange would exceed its limit.
+    budgets = []
+    ordered = _action._ordered_polar
+
+    def record(family, keys, chunk, packed, budget):
+        budgets.append(budget)
+        return ordered(family, keys, chunk, packed, budget)
+
+    monkeypatch.setattr(_action, "_ordered_polar", record)
+    for per_key in (256, 384):
+        with _inference_workspace(per_key * len(codes)):
+            unit, scale = _action._packed_polar(family, codes, 8192, (10, 2))
+        torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
+    assert len(budgets) == 1
+    assert 160 * len(codes) < budgets[0] < 384 * len(codes)
 
 
 @pytest.mark.distributed
