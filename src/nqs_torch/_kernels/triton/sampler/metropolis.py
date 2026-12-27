@@ -139,3 +139,94 @@ def advance(x, candidate, logs, trial, legal, correction, uniform, power, invali
             enable_fp_fusion=False,
         )
     return out, out_logs
+
+
+@triton.jit
+def _accept_born(
+    x,
+    lu,
+    phi,
+    replica,
+    row,
+    new_lu,
+    new_phi,
+    det,
+    peak,
+    legal,
+    correction,
+    uniform,
+    tally,
+    n,
+    k: tl.constexpr,
+    sites: tl.constexpr,
+    B: tl.constexpr,
+    L: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    j = tl.arange(0, L)
+    valid = i < n
+    proposal = tl.load(new_lu + i, valid, 0.0)
+    ratio = proposal - tl.load(lu + i, valid, 0.0)
+    if correction is not None:
+        ratio += tl.load(correction + i, valid, 0.0)
+    u = tl.load(uniform + i, valid, 1.0)
+    allowed = tl.load(legal + i, valid, False)
+    finite = libdevice.isfinited(proposal) != 0
+    accept = (
+        allowed & finite & (libdevice.log(tl.maximum(u, tl.full((), 1e-300, tl.float64))) < ratio)
+    )
+    amplitude = tl.load(peak + i, valid, 0.0)
+    singular = tl.load(det + i, valid, 0.0) == -float("inf")
+    m = i[:, None] * (k * k) + j[None, :]
+    values = tl.load(new_phi + m, valid[:, None] & (j[None, :] < k * k), 1.0)
+    # Retry eagerly if a singular tuple may contain a scaled-away component.
+    lost = singular & (tl.sum((values == 0.0).to(tl.int32), 1) > 0)
+    retry = allowed & (
+        lost
+        | (amplitude == 0)
+        | (libdevice.isfinited(amplitude) == 0)
+        | (~finite & (proposal != -float("inf")))
+    )
+    r = tl.load(replica + i, valid, 0)
+    a = (i * k + r)[:, None] * sites + j[None, :]
+    mask = valid[:, None] & (j[None, :] < sites)
+    before = tl.load(x + a, mask, 0)
+    after = tl.load(row + i[:, None] * sites + j[None, :], mask, 0)
+    moved = tl.sum((before != after).to(tl.int32), 1) > 0
+    tl.store(x + a, after, accept[:, None] & (j[None, :] < sites))
+    tl.store(phi + m, values, accept[:, None] & (j[None, :] < k * k))
+    tl.store(lu + i, proposal, accept)
+    # An accepted null move counts as an acceptance but not a change.
+    tl.store(tally + i, tl.load(tally + i, valid, 0) + accept.to(tl.int64), valid)
+    tl.store(tally + n + i, tl.load(tally + n + i, valid, 0) + (accept & moved).to(tl.int64), valid)
+    tl.store(tally + 2 * n + i, tl.load(tally + 2 * n + i, valid, 0) + retry.to(tl.int64), valid)
+
+
+def advance_born(
+    x, lu, phi, replica, row, new_lu, new_phi, det, peak, legal, correction, uniform, tally
+):
+    """Advance contiguous graph-private Born tuples after the ordinary determinant check."""
+    n, k, sites = x.shape
+    width = triton.next_power_of_2(max(sites, k * k))
+    b = min(16, 128 // width)
+    with torch.cuda.device(x.device):
+        _accept_born[(triton.cdiv(n, b),)](
+            x,
+            lu,
+            phi,
+            replica,
+            row,
+            new_lu,
+            new_phi,
+            det,
+            peak,
+            legal,
+            correction,
+            uniform,
+            tally,
+            n,
+            k,
+            sites,
+            b,
+            width,
+        )

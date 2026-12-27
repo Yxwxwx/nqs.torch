@@ -29,6 +29,49 @@ class Orbital(nn.Module):
 
 
 @pytest.mark.distributed
+def test_born_step_preserves_retries_and_accepted_nulls(distributed_device):
+    from nqs_torch._dispatch import use_triton_born_step
+
+    n, k, sites = 19, 5, 37
+    device = distributed_device
+    x = torch.zeros((n, k, sites), device=device, dtype=torch.int64)
+    if not use_triton_born_step(x):
+        pytest.skip("requires Volta with Triton")
+    from nqs_torch._kernels.triton.sampler.metropolis import advance_born
+
+    replica = torch.arange(n, device=device) % k
+    row = x.new_ones(n, sites)
+    row[0].zero_()
+    phi = x.new_ones((n, k, k), dtype=torch.float64)
+    trial = 2 * phi
+    trial[2, -1, -1] = 0
+    lu = phi.new_zeros(n)
+    logdet = lu.clone()
+    logdet[2:4] = -torch.inf
+    new_lu = logdet.clone()
+    new_lu[4:7] = lu.new_tensor([torch.nan, torch.inf, -torch.inf])
+    peak = phi.new_ones(n)
+    peak[7:10] = lu.new_tensor([0, torch.inf, torch.nan])
+    legal = x.new_ones(n, dtype=torch.bool)
+    legal[9] = False
+    u = phi.new_full((n,), 0.5)
+    u[10] = 0
+    correction = lu.clone()
+    correction[10:12] = lu.new_tensor([-701, -2])
+    accepted = legal & new_lu.isfinite() & (u.clamp_min(1e-300).log() < new_lu + correction)
+    tally = x.new_full((3, n), 3)
+    advance_born(x, lu, phi, replica, row, new_lu, trial, logdet, peak, legal, correction, u, tally)
+    expected = torch.zeros_like(x)
+    expected[accepted, replica[accepted]] = row[accepted]
+    assert torch.equal(x, expected)
+    assert torch.equal(lu, torch.where(accepted, new_lu, 0))
+    assert torch.equal(phi, torch.where(accepted[:, None, None], trial, 1))
+    assert torch.equal(tally[0] - 3, accepted.long())
+    assert torch.equal(tally[1] - 3, expected.any((1, 2)).long())
+    assert (tally[2] != 3).nonzero().flatten().tolist() == [2, 4, 5, 7, 8]
+
+
+@pytest.mark.distributed
 def test_replay_random_born(distributed_device):
     from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
 

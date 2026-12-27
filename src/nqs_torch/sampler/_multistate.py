@@ -9,6 +9,7 @@ from typing import Any, ClassVar, Literal, Self
 
 import torch
 
+from nqs_torch._dispatch import use_triton_born_step
 from nqs_torch._precision.failure import (
     NumericalValueError,
     before_collective,
@@ -1653,6 +1654,26 @@ class NESMetropolis:
                     u = torch.rand(
                         n_chains, dtype=torch.float64, device=device, generator=generator
                     )
+                    if capture is not None and use_triton_born_step(cur_x):
+                        from nqs_torch._kernels.triton.sampler.metropolis import advance_born
+
+                        # Only graph-owned inputs can be updated in place and discarded on retry.
+                        advance_born(
+                            cur_x,
+                            cur_lu,
+                            phi_state,
+                            selected,
+                            prop_row,
+                            prop_lu,
+                            prop_phi,
+                            prop_det_log,
+                            row_peak,
+                            legal,
+                            corr,
+                            u,
+                            tally,
+                        )
+                        return cur_x, cur_lu, phi_state, lr_rows, row_scales
                     log_u_rand = u.clamp_min(1e-300).log()
 
                     def acceptance(log_measure):
