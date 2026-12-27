@@ -35,7 +35,6 @@ from nqs_torch.models.multistate import (
     as_multistate,
 )
 from nqs_torch.sampler._multistate import (
-    GuidedMixture,
     MeasureBatch,
     MeasureSamplerState,
     NESMetropolis,
@@ -227,7 +226,7 @@ class MultiState:
                         (index(seed) + 2 * self.parallel.rank) % (1 << 64)
                     )
                 )
-            if isinstance(self.sampling, NESMetropolis) or hasattr(self.sampling, "warmup_tuples"):
+            if callable(getattr(self.sampling, "warmup_tuples", None)):
                 st = (
                     self.sampler_state
                     if isinstance(self.sampler_state, TupleSamplerState)
@@ -244,7 +243,7 @@ class MultiState:
                 )
                 self.sampler_state = new_st
                 return info
-            if isinstance(self.sampling, GuidedMixture) or hasattr(self.sampling, "warmup_measure"):
+            if callable(getattr(self.sampling, "warmup_measure", None)):
                 st = (
                     self.sampler_state
                     if isinstance(self.sampler_state, MeasureSamplerState)
@@ -315,6 +314,9 @@ class MultiState:
         for ref in references:
             live_tensors.extend(_model_tensors(ref))
         live_tensors.extend(_proposal_tensors(self.sampling))
+        fixed = self._fixed_tuple_batch or self._fixed_measure_batch
+        if fixed is not None:
+            live_tensors.extend(v for v in vars(fixed).values() if isinstance(v, torch.Tensor))
         sampler_bytes = 0
         if self.sampler_state is not None:
             live_tensors.append(self.sampler_state.configurations)
@@ -348,29 +350,38 @@ class MultiState:
         k = self.n_states
         n_sites = len(self.space.dims)
         is_exact = getattr(self.sampling, "is_exact_sum", False)
+        columns = getattr(objective, "physical_columns", False)
+        tuples = not is_exact and (
+            self._fixed_tuple_batch is not None
+            or callable(getattr(self.sampling, "sample_tuples", None))
+        )
+        if columns and (
+            self._fixed_measure_batch is not None
+            or callable(getattr(self.sampling, "sample_measure", None))
+        ):
+            tuples = False
         sizes = tuple(p.numel() * (2 if p.is_complex() else 1) for p in params)
         n_params_scalar = sum(sizes)
 
-        # Detect real vs complex residual layout from H and model parameters/attributes
+        # Like the polar action, reserve complex rows unless the family promises real amplitudes.
         h_dtype = getattr(H, "dtype", torch.float64)
         is_complex_design = bool(
             getattr(h_dtype, "is_complex", False)
             or any(p.is_complex() for p in params)
-            or any(
-                getattr(m, "complex_phase", False)
-                or getattr(m, "phase", None) is not None
-                or getattr(m, "phase_model", None) is not None
-                for m in self.model.modules()
-            )
+            or getattr(self.model, "real_amplitudes", False) is not True
         )
         ri_factor = 2 if is_complex_design else 1
         marginal = getattr(objective, "born_estimator", None) == "marginal"
         effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
         if effective_n_samples < 1:
             raise ValueError("n_samples must be positive")
+        batch = self._fixed_tuple_batch if tuples else self._fixed_measure_batch
+        if batch is None:
+            total = self.space.index.dimension if is_exact else effective_n_samples
+            _, local_rows = self.parallel.partition(total)
+        else:
+            local_rows = len(batch.configurations)
         if is_exact:
-            dim = self.space.index.dimension
-            _, local_rows = self.parallel.partition(dim)
             physical_eval_rows_local = local_rows
             # Keep the per-step workspace limit local to this state. Never
             # ratchet down a shared ExactSum sampler's own enumeration cap.
@@ -378,11 +389,8 @@ class MultiState:
             design_rows_local = ri_factor * local_rows * k
             design_unit_rows = local_rows
             design_cols_per_unit = k
-        elif isinstance(self.sampling, NESMetropolis):
-            if self._fixed_tuple_batch is None:
-                _, local_tuples = self.parallel.partition(effective_n_samples)
-            else:
-                local_tuples = len(self._fixed_tuple_batch.configurations)
+        elif tuples:
+            local_tuples = local_rows
             physical_eval_rows_local = local_tuples * k
             sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
             if getattr(objective, "root_weights", None) is not None:
@@ -403,7 +411,6 @@ class MultiState:
                 if k**4 <= (1 << 16):
                     sample_bytes += 256 * k**4 + 96 * local_tuples * k**3
         else:
-            _, local_rows = self.parallel.partition(effective_n_samples)
             physical_eval_rows_local = local_rows
             n_ref = len(references)
             sample_bytes = local_rows * (8 * n_sites + 16 * (2 + n_ref) + 64)
@@ -411,21 +418,15 @@ class MultiState:
             design_unit_rows = local_rows
             design_cols_per_unit = 1
 
-        if getattr(objective, "physical_columns", False):
-            if isinstance(self.sampling, NESMetropolis):
+        if columns:
+            if tuples:
                 raise TypeError("a physical-column objective cannot use tuple sampling")
             if not is_exact and objective.sampling == "independent":
                 physical_eval_rows_local *= k
-            elif self._fixed_measure_batch is not None:
-                physical_eval_rows_local = len(self._fixed_measure_batch.configurations)
             design_cols_per_unit = k
             design_unit_rows = physical_eval_rows_local
             spin_dtype = getattr(getattr(objective, "spin_operator", None), "dtype", torch.float64)
-            is_complex_design = (
-                is_complex_design
-                or getattr(spin_dtype, "is_complex", False)
-                or not getattr(self.model, "real_amplitudes", False)
-            )
+            is_complex_design = is_complex_design or getattr(spin_dtype, "is_complex", False)
             ri_factor = 2 if is_complex_design else 1
             design_rows_local = ri_factor * design_unit_rows * k
             sample_bytes = design_unit_rows * (8 * n_sites + 256 * k + 96) + 256 * k * k
@@ -708,7 +709,7 @@ class MultiState:
                 n_draws_global=self.space.index.dimension,
             )
             return batch, True
-        if isinstance(self.sampling, GuidedMixture) or hasattr(self.sampling, "sample_measure"):
+        if callable(getattr(self.sampling, "sample_measure", None)):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, MeasureSamplerState) else None
             with self.value_scope():
@@ -735,7 +736,7 @@ class MultiState:
         from nqs_torch.gradient._amplitude import RealParameterLayout
 
         rev = RealParameterLayout(self.model).version_signature()
-        if isinstance(self.sampling, NESMetropolis) or hasattr(self.sampling, "sample_tuples"):
+        if callable(getattr(self.sampling, "sample_tuples", None)):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, TupleSamplerState) else None
             options: dict[str, Any] = {}

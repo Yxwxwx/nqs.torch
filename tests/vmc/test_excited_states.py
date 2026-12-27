@@ -4550,6 +4550,51 @@ def test_ritz_transitions_and_degeneracy():
 # ---------------------------------------------------------------------------
 # U9: MemoryPolicy pre-planning, early OOM guard, fallback capabilities, cache invalidation
 # ---------------------------------------------------------------------------
+def test_external_sampler_and_fixed_batch_workspace():
+    from nqs_torch.objective import JointPenalty
+
+    space = Space([[Q(groups=())] * 4])
+    model = StateCollection([_TableState(space, [1.0] * 4), _TableState(space, [1.0, 2, 3, 4])])
+    op = _DenseOp(space, np.diag([0.0, -1.0, 2.0, 3.0]))
+    pairs = torch.combinations(torch.arange(4))
+    bank = pairs[:, :, None].repeat(64, 1, 1)
+    weights = (pairs[:, 1] - pairs[:, 0]).double().square()
+    batch = TupleBatch(bank[:6], weights.log(), weights=weights)
+
+    class External:
+        mode = "born"
+
+        def sample_tuples(self, space, family, *, n_tuples, **kwargs):
+            assert n_tuples == 6
+            return batch, None
+
+        def sample_measure(self, space, family, **kwargs):
+            return MeasureBatch(bank[:6, 0], weights.log()), None
+
+    state = MultiState(
+        space, model=model, sampling=External(), n_samples=6, memory=MemoryPolicy(1 << 24)
+    )
+    objective = NES(born_estimator="marginal")
+    for real, rows in [(False, 48), (True, 24)]:
+        for column in model.states:
+            column.real_amplitudes = real
+        plan = state.plan_memory(op, objective=objective, preconditioner=MinSR(), need_tangent=True)
+        assert plan["physical_eval_rows_local"] == 12 and plan["design_rows_local"] == rows
+        assert plan["solver_extra_bytes"] == 24 * rows**2
+        ev = objective.evaluate(op, state, need_tangent=True)
+        assert ev.tangent.design_matrix().shape[0] == rows
+    physical = state.plan_memory(op, objective=JointPenalty())
+    assert physical["physical_eval_rows_local"] == 6
+    state.set_fixed_batch(batch)
+    frozen = state.prepare_memory_plan(op, n_samples=1, objective=objective)
+    assert frozen["physical_eval_rows_local"] == 12
+    assert frozen["resident_bytes"] - plan["resident_bytes"] == bank.nbytes + 2 * weights.nbytes
+    state.set_fixed_batch(MeasureBatch(bank[:5, 0], weights[:5], weights=weights[:5]))
+    fixed = state.plan_memory(op, objective=JointPenalty())
+    assert fixed["physical_eval_rows_local"] == 5
+    assert fixed["resident_bytes"] - plan["resident_bytes"] == bank.nbytes + weights.nbytes
+
+
 def test_inherited_solver_workspace_and_dense_limit():
     class Direct(SR):
         pass
@@ -4562,6 +4607,8 @@ def test_inherited_solver_workspace_and_dense_limit():
 
     space = Space([[Q(groups=())] * 4])
     model = StateCollection([_TableState(space, range(4)), _TableState(space, range(1, 5))])
+    for column in model.states:
+        column.real_amplitudes = True
     op = _DenseOp(space, np.eye(4))
     state = MultiState(
         space, model=model, sampling=ExactSum(), chunk_size=4, memory=MemoryPolicy(1 << 20)

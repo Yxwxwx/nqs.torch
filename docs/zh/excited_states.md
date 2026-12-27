@@ -108,6 +108,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 ## 抽样测度、提案混合与链运动诊断
 
+外部采样器可提供 `sample_tuples` 供 NES 使用，也可提供 `sample_measure` 来抽取物理行。关键字参数、返回的批次和后续链状态分别遵循 `NESMetropolis` 或 `GuidedMixture` 的接口。显存规划将每个元组计作 $K$ 个物理行，边缘估计下每个物理行再贡献 $K$ 个残差。固定批次按本进程的实际长度计数，并计入视图保留的完整底层存储。对于实哈密顿量，只有各个头的振幅始终为实数时，才应在各头声明 `real_amplitudes = True`。未声明时，即使参数都是实数，规划器也会为残差的实部和虚部预留空间。
+
 - **物理组态混合测度（`GuidedMixture`）。** 为路线 A 与 `estimate_subspace` 抽取 `[B, L]` 物理样本。基于归一化全支撑 guide $r(x)$（默认 `H.space.constrained_proposal`）与有限非零分量 witness，真实 guide 占比满足与空间维数无关的上界 $\pi_g \le \varepsilon / (\sum_a w_a + \varepsilon)$。可通过 `component_weights`（如预采样估算的各态质量倒数）与 `fixed_component_log_scales` 均衡多态评估权重；当所有分量均为归一化自回归模型时，`mode="auto"` 自动启用精确 `ar_mixture`。
 - **元组 Metropolis（`NESMetropolis`）。**
   - `mode="guided"`（默认）对 $u(X) = e^{-2s_\Omega}|\det\Phi(X)|^2 + \varepsilon\prod_{i=1}^K r(x_i)$ 采样，存在非零行列式 witness 时严格保证 $\pi_g \le \varepsilon/(K! + \varepsilon)$。若初始链在所有 rank 上均落于节点，采样器从全支撑 guide 执行有界独立探测（`anchor_probe_batches`、`anchor_probe_size`），跨 rank 更新列尺度并冻结唯一一致的 $u$；探测耗尽仍无 witness 时协调抛出 `NumericalValueError("anchor_not_found: ...")`（正常非节点步完全跳过探测，零额外 RNG 或通信开销）。
