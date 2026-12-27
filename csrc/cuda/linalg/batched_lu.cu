@@ -387,7 +387,9 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
         auto peak = magnitude(0.);
 #pragma unroll
         for (int k = i; k < N; k++) {
+#if __CUDA_ARCH__ != 890
             invalid |= !isfinite(v[k]);
+#endif
             peak = max(peak, magnitude(v[k]));
         }
         // Tie breaks and the log reduction follow the original column order.
@@ -405,16 +407,37 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
                 order[k] = order[i];
             }
         }
+#if __CUDA_ARCH__ == 890
+        // Absolute bits put every infinity and NaN above the largest finite pivot.
+        invalid |= peak >= 0x7ff0000000000000LL;
+        negative ^= (__double2hiint(d) < 0) ^ (p != i);
+        zero |= peak == 0;
+        const double inverse = __drcp_rn(d);
+#else
         negative ^= (d < 0) ^ (p != i);
         zero |= d == 0;
+#endif
         pivot[i] = 1u << p;
 #pragma unroll
         for (int k = 0; k < N; k++)
             if (k == original)
                 diag[k] = d;
 #pragma unroll
-        for (int k = i + 1; k < N; k++)
-            ratio[i][k] = d == 0 ? 0 : (k == p ? v[i] : v[k]) / d;
+        for (int k = i + 1; k < N; k++) {
+            const double x = k == p ? v[i] : v[k];
+#if __CUDA_ARCH__ == 890
+            // Pivoting gives |x| <= |d|. Keep both quotient corrections in the normal range.
+            if ((__double2hiint(x) & 0x7fffffff) >= ((1023 - 400) << 20) &&
+                (__double2hiint(d) & 0x7fffffff) < ((1023 + 401) << 20)) {
+                double q = __dmul_rn(x, inverse);
+                // The first correction is faithful. The second rounds the quotient to nearest.
+                q = __fma_rn(__fma_rn(-q, d, x), inverse, q);
+                ratio[i][k] = __fma_rn(__fma_rn(-q, d, x), inverse, q);
+                continue;
+            }
+#endif
+            ratio[i][k] = d == 0 ? 0 : x / d;
+        }
     }
 #pragma unroll
     for (int k = 0; k < N; k++)

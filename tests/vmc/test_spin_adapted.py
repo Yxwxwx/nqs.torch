@@ -1353,12 +1353,20 @@ def test_indexed_spin_tiles(native_namespace):
                     a[4, :, 0, 0] = 16.0
                     a[4, :, 0, 1] = -(16.0 + 2.0**-48)
                     a[5, :, 1, 1] = -0.0
+                    a[6].mul_(2.0**-400)
+                    a[7].mul_(2.0**397)
+                    a[8, :, 0, 1] = 2.0**-1040
+                    a[9, :, 0, :2] = a.new_tensor([2.0**400, -(2.0**-400)])
                 small = op(a, modes, trial, src)
                 large = op(a, modes.repeat(repeat, 1), trial, src.repeat(repeat))
                 for x, y in zip(small, large, strict=True):
                     torch.testing.assert_close(x.repeat(repeat, 1), y, rtol=0, atol=0)
             modes = modes.repeat(repeat, 1)
             src = src.repeat(repeat)
+            a[10].fill_(float("nan"))
+            a[11].fill_(float("inf"))
+            _, nonfinite = op(a, modes, factors, src)
+            assert nonfinite[(src == 10) | (src == 11)].isnan().all()
         src[0] = -1
         modes[-2, -1] = 1 << 32
         modes[-1, 0] = 2 * a.size(2)
