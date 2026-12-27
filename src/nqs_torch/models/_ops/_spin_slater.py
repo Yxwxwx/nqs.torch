@@ -160,6 +160,40 @@ class _SpinSum(torch.autograd.Function):
         return (result.real if ctx.real_projection else result), None
 
 
+def _weighted_sum(signs, logs, weights, phase, scale):
+    """Fuse a complete Volta LU result only when it needs a single real reduction."""
+    n, width = signs.shape
+    if (
+        not 2 <= width <= 32
+        or not n
+        or torch.is_grad_enabled()
+        or torch.are_deterministic_algorithms_enabled()
+        or not use_nvidia_triton(signs.device)
+        or weights.dtype != torch.float64
+        or weights.is_neg()
+        or weights.device != signs.device
+        or weights.ndim != 1
+        or (
+            phase is not None
+            and (phase.is_neg() or phase.shape != (n,) or phase.device != signs.device)
+        )
+        or (
+            scale is not None
+            and (
+                not isinstance(scale, torch.Tensor)
+                or scale.is_neg()
+                or scale.device != signs.device
+                or scale.dtype != torch.float64
+                or scale.shape not in ((), (n,))
+            )
+        )
+    ):
+        return None
+    from nqs_torch._kernels.triton.models.spin_product import weighted_sum
+
+    return weighted_sum(signs, logs, weights, phase, scale)
+
+
 def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, budget):
     """Fuse a complete inference tile with its occupied-row gather."""
     _, sets, _, n = spatial.shape
@@ -195,6 +229,9 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         if group < 2:
             return None
     signs, logs = op(spatial, modes, factors.contiguous(), source)
+    combined = _weighted_sum(signs, logs, weights, phase, scale)
+    if combined is not None:
+        return combined
     width = min(group, sets) * len(factors)
     total = spatial.new_zeros(len(modes))
     peak = spatial.new_full((len(modes), 1), -torch.inf)
@@ -315,11 +352,16 @@ def spin_slater(
                     signs, logs = fused_polar(
                         orbitals.flatten(0, 1).contiguous(), bits.contiguous(), group.contiguous()
                     )
+                    signs, logs = signs.view(len(spins), -1), logs.view(len(spins), -1)
+                    if sets == spatial.shape[1] and len(group) == len(weights):
+                        combined = _weighted_sum(signs, logs, weights, basis_phase, scale)
+                        if combined is not None:
+                            return combined
                     total, peak = accumulate_polar(
                         total,
                         peak,
-                        signs.view(len(spins), -1),
-                        logs.view(len(spins), -1),
+                        signs,
+                        logs,
                         w.repeat(sets),
                     )
                     continue

@@ -1220,3 +1220,46 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         assert not hashed
         assert sum(calls) == len(x)
         torch.testing.assert_close(repeated, grouped, atol=0, rtol=0)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_fused_spin_reduction_retains_fp64_nodes(distributed_device):
+    from nqs_torch.models._ops._spin_slater import _weighted_sum
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    gen = torch.Generator(device=device).manual_seed(4122)
+    n = 2051
+    for sets, terms in ((1, 6), (4, 3), (3, 5), (4, 8)):
+        width = sets * terms
+        w = torch.randn((terms, 2), dtype=torch.float64, device=device, generator=gen)[:, 0]
+        if terms > 4:
+            w[-1] = 0
+        v = torch.randn((n, width), dtype=torch.float64, device=device, generator=gen)
+        signs, logs = v.sign(), v.abs().log()
+        signs[0], logs[0] = 0, -torch.inf
+        logs[1, 0] = torch.nan
+        logs[2, 0] = torch.inf
+        logs[3:6] += 800
+        logs[6:10] -= 800
+        if sets % 2 == 0:
+            signs[10::3, width // 2 :] = -signs[10::3, : width // 2]
+            logs[10::3, width // 2 :] = logs[10::3, : width // 2]
+        phase = 1 - 2 * (torch.arange(n, device=device) & 1)
+        weights = w.repeat(sets)
+        magnitudes = logs + weights.abs().log()
+        peak = magnitudes.amax(1)
+        peak = peak.masked_fill(peak.isneginf(), 0)
+        values = (signs * weights.sgn() * (magnitudes - peak[:, None]).exp()).sum(1) * phase
+        expected_log = values.abs().log() + peak
+        reference = torch.complex(expected_log, (values < 0).double() * torch.pi)
+        y = _weighted_sum(signs, logs, w, phase, None)
+        torch.testing.assert_close(y, reference, atol=0, rtol=0, equal_nan=True)
+        torch.testing.assert_close(y.real.isneginf(), values == 0)
+        for shift in (peak.nan_to_num(), peak.new_zeros(())):
+            expected = values.sign() * (expected_log - shift).exp()
+            scaled = _weighted_sum(signs, logs, w, phase, shift)
+            torch.testing.assert_close(scaled, expected, atol=0, rtol=0, equal_nan=True)
