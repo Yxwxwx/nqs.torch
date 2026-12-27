@@ -9,7 +9,9 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _cofactors(matrix, weight, scale, result, order: tl.constexpr, block: tl.constexpr):
+def _cofactors(
+    matrix, weight, scale, result, order: tl.constexpr, block: tl.constexpr, single: tl.constexpr
+):
     m = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, block)
     row, col = i[:, None], i[None, :]
@@ -27,7 +29,18 @@ def _cofactors(matrix, weight, scale, result, order: tl.constexpr, block: tl.con
     col_norm = tl.where(col_norm > 0, col_norm, 1.0)
     a = libdevice.div_rn(a, col_norm[None, :])
     row_log, col_log = libdevice.log(row_norm), libdevice.log(col_norm)
-    log_factor = libdevice.log(tl.abs(w)) - s + tl.sum(row_log + col_log, 0)
+    terms = row_log + col_log
+    if single:
+        # Keep the four-warp normalization tree, including its odd-stride layout.
+        if order % 2:
+            pairs = tl.sum(tl.reshape(terms, (2, 4, 2)), 0)
+        else:
+            pairs = tl.sum(tl.reshape(terms, (4, 2, 2)), 1)
+        quads = tl.sum(pairs, 1)
+        total = tl.sum(tl.sum(tl.reshape(quads, (2, 2)), 0), 0)
+    else:
+        total = tl.sum(terms, 0)
+    log_factor = libdevice.log(tl.abs(w)) - s + total
     phase = tl.where(w < 0.0, -1.0, 1.0)
     row_ids, col_ids = i, i
     valid_rank = (finite == block * block) & (w != 0.0)
@@ -110,6 +123,7 @@ def cofactors(matrix, weight, scale, *, num_warps=4):
                 result,
                 order,
                 triton.next_power_of_2(order),
+                num_warps == 1 and 8 < order <= 16,
                 num_warps=num_warps,
             )
     return result

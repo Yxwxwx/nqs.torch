@@ -438,10 +438,17 @@ def spin_slater(
             and len(weights) <= chunk
             and spatial.dtype == factors.dtype == torch.float64
             and spatial.shape[-1] <= 16
-            and nvidia_arch(spatial.device) == (7, 0)
+            and nvidia_arch(spatial.device) in {(7, 0), (8, 9)}
             and not torch.are_deterministic_algorithms_enabled()
             and not torch._C._are_functorch_transforms_active()
         )
+        if (
+            grouped
+            and spatial.shape[-1] > 8
+            and matrices_per_set * spatial.shape[1] >= 4096
+            and nvidia_arch(spatial.device) == (8, 9)
+        ):
+            accelerator = partial(accelerator, num_warps=1)
         value, peak = _SpinSum.apply(
             spatial,
             spins,

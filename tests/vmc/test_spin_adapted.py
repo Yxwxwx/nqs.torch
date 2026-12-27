@@ -1384,8 +1384,8 @@ def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeyp
     from nqs_torch.models._ops._spin_slater import spin_slater
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     from nqs_torch._kernels.triton.models import cofactors
 
@@ -1426,6 +1426,49 @@ def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeyp
             assert calls == ([(b, d, t)] if cap == b * d * t else [(b, t)] * d)
             torch.testing.assert_close(out, value, atol=1e-10, rtol=1e-11)
             torch.testing.assert_close(actual, grad, atol=1e-10, rtol=1e-11)
+
+
+@pytest.mark.distributed
+def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monkeypatch):
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("requires Ada")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import cofactors
+
+    generator = torch.Generator(device=device).manual_seed(1827)
+    opts = dict(dtype=torch.float64, device=device, generator=generator)
+    original = cofactors.cofactors
+    calls = []
+
+    def track(m, w, scale, *, num_warps=4):
+        calls.append(num_warps)
+        return original(m, w, scale, num_warps=num_warps)
+
+    monkeypatch.setattr(cofactors, "cofactors", track)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    b, d, t = 513, 4, 2
+    for n in (9, 10, 15, 16):
+        spatial = torch.randn(b, d, n, n, **opts)
+        spatial[::3, :, 0].zero_()
+        spatial[1::5, :, :2].zero_()
+        spatial[::7, :, :, 0] *= 1e-120
+        spatial[::7, :, :, 2] *= 1e120
+        spatial.requires_grad_()
+        spins = torch.randint(2, (b, n), device=device, generator=generator)
+        factors = torch.randn(t, 2, n, **opts)
+        weights = torch.randn(t, **opts)
+        scales = torch.randn(b, **opts)
+        results = []
+        for cap in (b * d * t - 1, b * d * t):
+            calls.clear()
+            out = spin_slater(spatial, spins, factors, weights, scales, t, "auto", False, None, cap)
+            results.append((out, torch.autograd.grad(out.sum(), spatial)[0]))
+            assert calls == ([1] if cap == b * d * t else [4] * d)
+        torch.testing.assert_close(*results, rtol=0, atol=0)
+        assert results[1][1][0].abs().max() > 0 and results[1][1][1].count_nonzero() == 0
 
 
 @pytest.mark.distributed
