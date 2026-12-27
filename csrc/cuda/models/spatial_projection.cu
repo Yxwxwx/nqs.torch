@@ -16,15 +16,18 @@ constexpr int threads = 128;
 // Short inner dimensions on Volta. Each thread owns a 4 x 4 output tile.
 // Transpose both inputs in shared memory and add the bias after the last FMA.
 template <int M, int N, int K, bool Silu>
-__global__ void dense(const double* __restrict__ x, const double* __restrict__ weight,
-                      const double* __restrict__ bias, double* __restrict__ output, int batch,
-                      int width, int features) {
+__global__ void __launch_bounds__(128, (Silu ? 1 : 5)) dense(
+    const double* __restrict__ x, const double* __restrict__ weight,
+    const double* __restrict__ bias, double* __restrict__ output, int batch, int width, int features) {
     constexpr int nx = N / 4, ny = M / 4;
     static_assert(nx * ny == threads && M * K % threads == 0 && N * K % threads == 0);
     const int tid = threadIdx.x, ii = tid / nx, jj = tid % nx;
     const int start = blockIdx.x * M, col = blockIdx.y * N;
     double total[4][4] = {};
-    __shared__ double a[K][M + 2], w[K][N + 2];
+    // For K=16 the transposed stores of each half warp need an odd stride
+    // to cover all 16 FP64 bank pairs. K=8 interleaves two groups of eight.
+    constexpr int pad = K == 16 ? 3 : 2;
+    __shared__ double a[K][M + pad], w[K][N + pad];
     for (int k = 0; k < features; k += K) {
         __syncthreads();
         const int j = k + tid % K;
@@ -111,7 +114,7 @@ __global__ void project(const double* __restrict__ hidden, const double* __restr
         input[l] = (tail && start + i >= count ? 0 : list[i]) * features + tid % 16;
     }
 
-    __shared__ double x[16][64 + 2], w[16][width + 2];
+    __shared__ double x[16][64 + 3], w[16][width + 3];
     double total[4][Columns] = {};
     for (int k = 0; k < features; k += 16) {
         __syncthreads();
