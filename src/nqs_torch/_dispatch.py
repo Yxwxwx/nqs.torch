@@ -25,14 +25,14 @@ def initial_moment_scope(initial: bool):
         _INITIAL_MOMENTS.reset(token)
 
 
-def spatial_inference_arch(device):
-    """Return the qualified spatial backend for this value pass."""
+def spatial_tile_rows(device):
+    """Return the measured spatial tile size, or None for a portable value pass."""
     arch = nvidia_arch(device)
     # Ada's split-K GEMMs and indexed LU round differently. At zero second
     # moment Adam amplifies this difference by up to lr/eps for small gradient components.
     if arch == (8, 9) and _INITIAL_MOMENTS.get() and not _GRAPH_KERNELS.get():
         return None
-    return arch if arch in {(7, 0), (8, 9)} else None
+    return {(7, 0): 24576, (8, 9): 32768}.get(arch)
 
 
 @contextmanager
@@ -214,6 +214,15 @@ def use_trajectory_graph(device):
     return nvidia_arch(device) == (8, 9) and supports_graph_replay()
 
 
+def use_row_amplitude_graph(x):
+    """Capture only the row evaluation for short proposal batches."""
+    return (
+        64 <= len(x) <= 2048
+        and nvidia_arch(x.device) in {(7, 0), (8, 9)}
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 def use_fp64_sampler_graph(device):
     """Capture FP64 short-block Metropolis replays with explicit generator registration."""
     return (
@@ -246,7 +255,7 @@ def use_spatial_inference(x, execution):
     return (
         (len(x) >= 1024 or (len(x) >= 64 and _GRAPH_KERNELS.get()))
         and execution == "auto"
-        and spatial_inference_arch(x.device) is not None
+        and spatial_tile_rows(x.device) is not None
         and not torch.is_grad_enabled()
         and not torch.is_autocast_enabled()
         and not torch.compiler.is_compiling()

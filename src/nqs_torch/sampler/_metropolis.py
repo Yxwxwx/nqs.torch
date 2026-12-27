@@ -8,8 +8,11 @@ from typing import cast
 
 import torch
 
-from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_fp64_sampler_graph, use_triton_metropolis
+from nqs_torch._dispatch import (
+    use_fp64_sampler_graph,
+    use_row_amplitude_graph,
+    use_triton_metropolis,
+)
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.failure import (
     NumericalValueError,
@@ -392,11 +395,9 @@ class MetropolisSampler:
             fused
             and evaluate is None
             and self._fp64_graph_enabled
-            and nvidia_arch(x.device) in {(7, 0), (8, 9)}
-            and 64 <= len(x) <= 2048
+            and use_row_amplitude_graph(x)
             and getattr(model, "cuda_graph_safe", False) is True
             and isinstance(model, torch.nn.Module)
-            and not torch.are_deterministic_algorithms_enabled()
         ):
             from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
 

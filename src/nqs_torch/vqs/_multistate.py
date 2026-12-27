@@ -10,7 +10,7 @@ from typing import Any, Literal
 import torch
 
 from nqs_torch._backend import is_nvidia
-from nqs_torch._dispatch import spatial_inference_arch
+from nqs_torch._dispatch import spatial_tile_rows
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
 from nqs_torch._precision.runtime import PrecisionExecution
@@ -502,7 +502,7 @@ class MultiState:
             ):
                 bound = max(bound, min(32768, capacity // 2))
                 # Avoid splitting a shared encoding again inside each column.
-                target = {(7, 0): 24576, (8, 9): 32768}.get(spatial_inference_arch(device))
+                target = spatial_tile_rows(device)
                 if (
                     target
                     and not torch.are_deterministic_algorithms_enabled()

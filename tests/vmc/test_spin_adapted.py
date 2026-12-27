@@ -1855,11 +1855,12 @@ def test_short_spatial_panels_preserve_spin_sums_and_workspace(distributed_devic
 def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     from types import SimpleNamespace
 
+    from nqs_torch._backend import nvidia_arch
     from nqs_torch.memory import MemoryPolicy
     from nqs_torch.sampler import NESMetropolis
     from nqs_torch.vqs import MultiState, _multistate
 
-    arch = _multistate.spatial_inference_arch(distributed_device)
+    arch = nvidia_arch(distributed_device)
     if arch not in {(7, 0), (8, 9)}:
         pytest.skip("Volta or Ada spatial tiling")
     space = _sz(16, 8, 0)

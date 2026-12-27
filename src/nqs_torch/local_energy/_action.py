@@ -11,7 +11,7 @@ import torch
 from nqs_torch._backend import is_nvidia
 from nqs_torch._dispatch import (
     packed_direct_value_budget,
-    spatial_inference_arch,
+    spatial_tile_rows,
     use_nvidia_triton,
     use_spatial_inference,
     validate_execution,
@@ -351,7 +351,7 @@ def shared_polar_rows(evaluate, parallel, device):
             or layout is None
             or layout.flip_parity is None
             or len(codes) < 1 << 17
-            or spatial_inference_arch(device) is None
+            or spatial_tile_rows(device) is None
             or torch.are_deterministic_algorithms_enabled()
         ):
             return None

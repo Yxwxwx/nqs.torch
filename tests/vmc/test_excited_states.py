@@ -4730,10 +4730,10 @@ def test_adaptive_moment_initialization_survives_rollback_and_resume(monkeypatch
 
     class Observe(NES):
         def evaluate(self, H, state, *, need_tangent, diagnostics=True):
-            seen.append(_dispatch.spatial_inference_arch(ada))
-            assert _dispatch.spatial_inference_arch(volta) == (7, 0)
+            seen.append(_dispatch.spatial_tile_rows(ada))
+            assert _dispatch.spatial_tile_rows(volta) == 24576
             with _dispatch.graph_kernels():
-                assert _dispatch.spatial_inference_arch(ada) == (8, 9)
+                assert _dispatch.spatial_tile_rows(ada) == 32768
             if len(seen) == 1:
                 raise ValueError("interrupted")
             return super().evaluate(H, state, need_tangent=need_tangent, diagnostics=diagnostics)
@@ -4746,12 +4746,12 @@ def test_adaptive_moment_initialization_survives_rollback_and_resume(monkeypatch
     driver = ExcitedVMC(op, state=state, objective=Observe(), optimizer=opt)
     with pytest.raises(ValueError, match="interrupted"):
         driver.step()
-    assert _dispatch.spatial_inference_arch(ada) == (8, 9)
+    assert _dispatch.spatial_tile_rows(ada) == 32768
     driver.step()
     restored = torch.optim.AdamW(model.parameters())
     restored.load_state_dict(opt.state_dict())
     ExcitedVMC(op, state=state, objective=Observe(), optimizer=restored).step()
-    assert seen == [None, None, (8, 9)]
+    assert seen == [None, None, 32768]
 
 
 @pytest.mark.distributed
