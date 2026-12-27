@@ -18,6 +18,7 @@ from . import (
     Hamiltonian,
     PackedConnections,
     PackedRows,
+    PaddedConnections,
     PreparedRows,
     _row_query,
     _uses_compiled_rows,
@@ -66,7 +67,7 @@ def configurations_for_rows(h, x, execution):
     return x, space.dims if isinstance(space, Space) else None
 
 
-def _prepared(h, device, execution, *, default_capacity=None):
+def _prepared(h, device, execution, *, default_capacity=None, padded_dtype=None):
     source = prepare_rows(h, device=device, execution=execution) if execution == "auto" else None
     if source is None:
         return None
@@ -75,32 +76,43 @@ def _prepared(h, device, execution, *, default_capacity=None):
     capacity = default_capacity if source.capacity is None else index(source.capacity)
     if capacity is not None and capacity < 0:
         raise ValueError("PreparedRows.capacity must be nonnegative")
-    return PreparedRows(partial(_external_rows, source.evaluate, capacity=capacity), capacity)
+    evaluate = partial(
+        _external_rows, source.evaluate, capacity=capacity, padded_dtype=padded_dtype
+    )
+    return PreparedRows(evaluate, capacity)
 
 
-def _external_rows(evaluate, x, *, capacity=None):
+def _external_rows(evaluate, x, *, capacity=None, padded_dtype=None):
     result = evaluate(x)
     packed = isinstance(result, PackedRows)
     rows = result.connections if packed else result
-    if not isinstance(rows, (Connections, PackedConnections) if packed else Connections):
+    if not isinstance(
+        rows, (Connections, PackedConnections, PaddedConnections) if packed else Connections
+    ):
         raise TypeError("row evaluator must return Connections or PackedRows")
-    diagonal, offsets, states, values = rows
     if any(not isinstance(t, torch.Tensor) or t.device != x.device for t in rows):
         raise ValueError("connection tensors must be on the configuration device")
-    if (
-        diagonal.shape != (len(x),)
-        or offsets.shape != (len(x) + 1,)
-        or offsets.dtype != torch.int64
-        or values.ndim != 1
-    ):
-        raise ValueError("expected one diagonal per row, int64 offsets, and flat coefficients")
-    # Sampling and prepared neighbor maps consume offsets before any reduction can check them.
-    counts = offsets.diff()
-    valid = (offsets[0] == 0) & (offsets[-1] == len(values)) & (counts >= 0).all()
-    if capacity is not None:
-        valid &= (counts <= capacity).all()
-    if not bool(valid):
-        raise ValueError("invalid row offsets or row capacity exceeded")
+    if rows.diagonal.shape != (len(x),):
+        raise ValueError("expected one diagonal per row")
+    states, values = rows.states, rows.values
+    padded = isinstance(rows, PaddedConnections)
+    if padded:
+        if values.ndim != 2 or len(values) != len(x):
+            raise ValueError("expected padded coefficients [batch, slots]")
+        if capacity is not None and values.shape[1] > capacity:
+            raise ValueError("padded row capacity exceeded")
+    else:
+        offsets = rows.row_offsets
+        if offsets.shape != (len(x) + 1,) or offsets.dtype != torch.int64 or values.ndim != 1:
+            raise ValueError("expected int64 offsets and flat coefficients")
+        # Sampling consumes offsets before the reduction can validate them.
+        valid = (
+            (offsets[0] == 0) & (offsets[-1] == len(values)) & (offsets[1:] >= offsets[:-1]).all()
+        )
+        if capacity is not None:
+            valid &= (offsets.diff() <= capacity).all()
+        if not bool(valid):
+            raise ValueError("invalid row offsets or row capacity exceeded")
     if not packed:
         if states.dtype != torch.int64 or states.shape != (len(values), x.shape[1]):
             raise ValueError("expected int64 [connections, sites] targets")
@@ -115,12 +127,30 @@ def _external_rows(evaluate, x, *, capacity=None):
         or centers.dtype not in (torch.int32, torch.int64)
         or centers.shape != (*prefix, len(x))
         or states.dtype != centers.dtype
-        or states.shape != (*prefix, len(values))
+        or states.shape not in ((*prefix, values.numel()), (*prefix, *values.shape))
         or bits not in (1, 2)
         or (centers.dtype == torch.int32 and bits * x.shape[1] > 32)
     ):
         raise ValueError("packed rows require matching center and target codes, word axis first")
-    return result
+    if not padded:
+        return result
+    if (
+        padded_dtype == values.dtype
+        and rows.diagonal.dtype == torch.float64
+        and use_triton_reduction(True, values.dtype, values.shape[1], True)
+    ):
+        # A zero slot can carry an arbitrary sentinel. Never pass it to a wavefunction.
+        targets = torch.where(
+            values != 0, states.reshape(*prefix, *values.shape), centers[..., None]
+        )
+        rows = PaddedConnections(
+            rows.diagonal.resolve_neg().contiguous(),
+            targets.flatten(-2),
+            values.resolve_conj().resolve_neg().contiguous(),
+        )
+    else:
+        rows = result.compact_connections()
+    return PackedRows(centers, rows, bits)
 
 
 def _compiled_evaluator(h, execution, *, padded=False):
@@ -145,7 +175,9 @@ def _compiled_evaluator(h, execution, *, padded=False):
 
 
 def exact_rows(h, x, chunk_size, execution, nvidia):
-    prepared = _prepared(h, x.device, execution)
+    prepared = _prepared(
+        h, x.device, execution, padded_dtype=getattr(h, "dtype", None) if nvidia else None
+    )
     if prepared is not None:
         limit = (1 << 21) // max(1, prepared.capacity or 0)
         return ExactRows(prepared.evaluate, min(chunk_size, max(1, limit)), prepared.capacity)

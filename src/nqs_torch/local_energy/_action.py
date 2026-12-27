@@ -29,7 +29,7 @@ from nqs_torch.hamiltonian._local_rows import (
     exact_rows,
     semistochastic_rows,
 )
-from nqs_torch.hamiltonian._packed import PackedConnections, unpack
+from nqs_torch.hamiltonian._packed import unpack
 from nqs_torch.hamiltonian._proposal import log_magnitude
 from nqs_torch.linalg import repeated_rows
 from nqs_torch.memory import _inference_budget, _inference_workspace, _storage_bytes
@@ -190,53 +190,6 @@ def _eval_family_scaled_grad(
     for c in chunks[1:]:
         dtype = torch.promote_types(dtype, c.dtype)
     return torch.cat([c.to(dtype) for c in chunks], dim=0)
-
-
-def _unpack_rows(result, n_sites: int):
-    """Normalize Connections or PackedRows into (diagonal, offsets, target_states [E, L], values [E])."""
-    if isinstance(result, PackedRows):
-        _, conn, bits = result
-        diagonal = conn.diagonal
-        offsets = conn.row_offsets
-        codes = conn.states
-        values = conn.values
-        if offsets is None:
-            # PaddedConnections: fixed-width rows with invalid lanes holding weight 0.
-            b = len(diagonal)
-            vals_2d = values.reshape(b, -1) if b > 0 else values.reshape(0, 0)
-            mask_2d = vals_2d != 0
-            counts = mask_2d.sum(dim=1)
-            offsets = torch.zeros(b + 1, dtype=torch.int64, device=diagonal.device)
-            if b > 0:
-                offsets[1:] = counts.cumsum(0)
-            flat_mask = mask_2d.reshape(-1)
-            if not bool(flat_mask.any()):
-                return (
-                    diagonal,
-                    offsets,
-                    torch.empty((0, n_sites), dtype=torch.int64, device=diagonal.device),
-                    values.new_empty(0),
-                )
-            flat_values = vals_2d.reshape(-1)[flat_mask]
-            total_slots = flat_mask.numel()
-            if (
-                codes.ndim >= 2
-                and codes.shape[0] * total_slots == codes.numel()
-                and codes.shape[0] != b
-            ):
-                # Multi-word packed codes [W, B*S] or [W, B, S]
-                flat_codes = codes.reshape(codes.shape[0], total_slots)[:, flat_mask]
-                flat_states = unpack(flat_codes, n_sites, bits)
-            else:
-                flat_states = unpack(codes.reshape(total_slots)[flat_mask], n_sites, bits)
-            return diagonal, offsets, flat_states, flat_values
-        states = (
-            unpack(codes, n_sites, bits)
-            if len(values)
-            else torch.empty((0, n_sites), dtype=torch.int64, device=diagonal.device)
-        )
-        return diagonal, offsets, states, values
-    return result.diagonal, result.row_offsets, result.states, result.values
 
 
 def _coefficient_polar(value):
@@ -755,17 +708,16 @@ def _apply_operator(
         else:
             assert row_eval is not None
             raw_rows = row_eval(centers)
-            connections = raw_rows.connections if isinstance(raw_rows, PackedRows) else None
-            if (
-                isinstance(raw_rows, PackedRows)
-                and isinstance(connections, PackedConnections)
-                and not grad_enabled
-                and (x.device.type == "cpu" or use_nvidia_triton(x.device, execution))
-            ):
-                diagonal, offsets, nbr_states, values = connections
-                packed = (raw_rows.centers, raw_rows.bits)
+            if isinstance(raw_rows, PackedRows):
+                diagonal, offsets, nbr_states, values = raw_rows.compact_connections()
+                if not grad_enabled and (
+                    x.device.type == "cpu" or use_nvidia_triton(x.device, execution)
+                ):
+                    packed = (raw_rows.centers, raw_rows.bits)
+                else:
+                    nbr_states = unpack(nbr_states, n_sites, raw_rows.bits)
             else:
-                diagonal, offsets, nbr_states, values = _unpack_rows(raw_rows, n_sites)
+                diagonal, offsets, nbr_states, values = raw_rows
             if use_semi:
                 states = nbr_states.movedim(-1, 0) if packed is not None else nbr_states
                 offsets, states, values, log_multiplier = _sample_semistochastic_edges(

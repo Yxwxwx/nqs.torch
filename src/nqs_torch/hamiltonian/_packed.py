@@ -22,7 +22,7 @@ class PackedConnections(NamedTuple):
 
 
 class PaddedConnections(NamedTuple):
-    """Fixed-width CUDA rows. Invalid lanes hold their bra code and weight zero."""
+    """Fixed-width [batch, slots] weights with zero padding and packed targets."""
 
     diagonal: torch.Tensor
     states: torch.Tensor
@@ -85,4 +85,6 @@ def compact_torch(diagonal, codes, values):
     index = values.nonzero().flatten()
     borders = torch.arange(batch + 1, device=values.device, dtype=torch.int64) * slots
     offsets = torch.searchsorted(index, borders)
-    return PackedConnections(diagonal, offsets, codes.reshape(-1)[index], values[index])
+    flat = codes.flatten(1) if codes.ndim == 3 else codes.flatten()
+    targets = flat.index_select(-1, index)
+    return PackedConnections(diagonal, offsets, targets, values[index])

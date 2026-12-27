@@ -15,7 +15,7 @@ from nqs_torch.hilbert import Q, Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
-from ._packed import PackedConnections, PaddedConnections
+from ._packed import PackedConnections, PaddedConnections, compact_torch
 from ._proposal import ConnectionEvents
 from ._rows import Connections, LocalDefinition, RowPlan
 
@@ -29,6 +29,7 @@ __all__ = [
     "Hamiltonian",
     "HamiltonianDriver",
     "PackedConnections",
+    "PaddedConnections",
     "PackedRows",
     "PreparedRows",
     "prepare_rows",
@@ -42,6 +43,14 @@ class PackedRows(NamedTuple):
     centers: torch.Tensor
     connections: PackedConnections | PaddedConnections
     bits: int
+
+    def compact_connections(self) -> PackedConnections:
+        """Discard padding in row order, keeping the word axis even on empty batches."""
+        rows = self.connections
+        if isinstance(rows, PaddedConnections):
+            codes = rows.states.reshape(*self.centers.shape[:-1], *rows.values.shape)
+            return compact_torch(rows.diagonal, codes, rows.values)
+        return rows
 
 
 class PreparedRows(NamedTuple):

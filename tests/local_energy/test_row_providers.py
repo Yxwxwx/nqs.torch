@@ -8,6 +8,7 @@ from nqs_torch.hamiltonian import (
     Connections,
     PackedConnections,
     PackedRows,
+    PaddedConnections,
     PreparedRows,
     prepare_rows,
 )
@@ -223,8 +224,9 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distribute
 
 
 @devices
+@pytest.mark.parametrize("padded", [False, True])
 @torch.no_grad()
-def test_word_major_edges_share_exact_sampling_and_sector_paths(device):
+def test_word_major_edges_share_exact_sampling_and_sector_paths(device, padded):
     from nqs_torch import Q, exact
     from nqs_torch.hilbert import Space, pack_configurations
 
@@ -252,15 +254,19 @@ def test_word_major_edges_share_exact_sampling_and_sector_paths(device):
         def prepare_rows(self, *, device, execution):
             def rows(x):
                 diagonal, offsets, targets, values = self.connections(x)
-                return PackedRows(
-                    pack_configurations(self.space, x).mT,
-                    PackedConnections(
-                        diagonal, offsets, pack_configurations(self.space, targets).mT, values
-                    ),
-                    self.bits,
-                )
+                centers = pack_configurations(self.space, x).mT
+                keys = pack_configurations(self.space, targets).mT
+                if padded:
+                    codes = torch.nn.functional.pad(
+                        keys.unflatten(-1, (len(x), 3)), (0, 1), value=-1
+                    )
+                    weights = torch.nn.functional.pad(values.view(len(x), 3), (0, 1))
+                    rows = PaddedConnections(diagonal, codes, weights)
+                else:
+                    rows = PackedConnections(diagonal, offsets, keys, values)
+                return PackedRows(centers, rows, self.bits)
 
-            return PreparedRows(rows, capacity=3)
+            return PreparedRows(rows, capacity=4 if padded else 3)
 
     def model(x):
         return 0.2 * x[:, 0].double() + 0.35j * x[:, -1].double()
@@ -274,7 +280,7 @@ def test_word_major_edges_share_exact_sampling_and_sector_paths(device):
         matrix.scatter_(1, h.space.index.rank(y).reshape(size, 3), val.reshape(size, 3))
         expected = matrix @ model(x).exp()
         torch.testing.assert_close(local_energy(h, model, x), expected / model(x).exp())
-        torch.testing.assert_close(apply_operator(h, model, x), expected)
+        torch.testing.assert_close(apply_operator(h, model, x, chunk_size=2), expected)
         if bits == 1:
             for representation in ("csr", "matrix_free"):
                 got = exact.diagonalize(h, device=device, representation=representation)
@@ -302,3 +308,39 @@ def test_word_major_edges_share_exact_sampling_and_sector_paths(device):
             ]
             torch.testing.assert_close(*outputs, atol=2e-13, rtol=2e-13)
             assert torch.equal(generators[0].get_state(), generators[1].get_state())
+
+
+@devices
+def test_padded_targets_are_masked_before_inference(device):
+    class Padded(Operator):
+        width = 3
+
+        def prepare_rows(self, *, device, execution):
+            def evaluate(x):
+                diagonal, _, codes, weights = self.row_data(x)
+                values = weights.new_zeros(len(x), self.width)
+                targets = codes.new_full(values.shape, -1)
+                if self.width:
+                    values[:, 1] = weights
+                    targets[:, 1] = codes ^ 1
+                return PackedRows(codes, PaddedConnections(diagonal, targets.flatten(), values), 2)
+
+            return PreparedRows(evaluate, capacity=3)
+
+    op = Padded()
+    x = torch.tensor([[0], [1], [1], [0]], device=device)
+    angles = torch.tensor([0.31, -0.25], device=device, dtype=torch.float64)
+
+    # -1 unpacked as two-bit sites would be out of range.
+    def model(rows):
+        return angles[rows[:, 0]]
+
+    reference = local_energy(op, model, x, execution="torch")
+    torch.testing.assert_close(local_energy(op, model, x), reference)
+    with torch.enable_grad():
+        torch.testing.assert_close(apply_operator(op, model, x), reference * model(x).exp())
+    op.width = 0
+    torch.testing.assert_close(local_energy(op, model, x), op.row_data(x)[0])
+    op.width = 4
+    with pytest.raises(ValueError, match="capacity"):
+        local_energy(op, model, x)

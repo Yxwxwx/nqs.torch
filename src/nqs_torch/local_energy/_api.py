@@ -24,7 +24,7 @@ from .._module_guards import has_plain_tree
 from .._precision.failure import NumericalValueError
 from .._precision.runtime import uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
-from ..hamiltonian import Connections, PackedRows
+from ..hamiltonian import Connections, PackedRows, PaddedConnections
 from ..hamiltonian._local_rows import (
     configurations_for_rows,
     direct_plan,
@@ -458,7 +458,7 @@ def _torch_rows(rows, n, logs, inverse, dtype, reduce=_reduce, **kwargs):
 
 
 def _reduce_exact(rows, n, logs, inverse, dtype, query, nvidia, execution, packed):
-    if query.fused:
+    if query.fused or (packed and nvidia and isinstance(rows, PaddedConnections)):
         from .._kernels.triton.local_energy.reduce import reduce_rows
 
         return reduce_rows(
@@ -566,7 +566,11 @@ def _exact_windows(query, x, blocks_per_window):
                 yield from parts
                 continue
             blocks = results
-        if any(type(block) is not type(blocks[0]) for block in blocks):
+        if any(
+            type(block) is not type(blocks[0])
+            or block.values.shape[1:] != blocks[0].values.shape[1:]
+            for block in blocks
+        ):
             yield from parts
             continue
         # Padded rows store a fixed-width value matrix and have no offset field.
