@@ -8,7 +8,7 @@ from typing import Callable
 import torch
 from torch.func import jvp as func_jvp
 
-from nqs_torch._precision.failure import NumericalFailure, NumericalValueError
+from nqs_torch._precision.failure import NumericalFailure, NumericalValueError, before_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.linalg import repeated_rows
@@ -426,6 +426,23 @@ def row_replacement_det_action(phi: torch.Tensor, action: torch.Tensor) -> torch
 
 
 @dataclass(frozen=True)
+class ColumnGram:
+    """Independent column Grams mixed into sample-major rows by a small right factor."""
+
+    blocks: torch.Tensor
+    mixing: torch.Tensor
+    scale: float
+    dense: Callable[[], torch.Tensor]
+
+    def diagonal(self):
+        diagonals = self.blocks.diagonal(dim1=1, dim2=2)
+        return (diagonals.T @ self.mixing.square()).flatten().mul_(self.scale)
+
+    def trace(self):
+        return self.diagonal().sum()
+
+
+@dataclass(frozen=True)
 class ReplicatedGram:
     """Build a Gram and an optional solve-local lift for global dual coefficients."""
 
@@ -434,7 +451,8 @@ class ReplicatedGram:
     def __call__(self, counts, budget):
         # A direct matrix query must not retain the builder's derivative buffers.
         result = self.prepare(counts, budget)
-        return None if result is None else result[0]
+        matrix = None if result is None else result[0]
+        return before_collective(matrix.dense) if isinstance(matrix, ColumnGram) else matrix
 
 
 @dataclass

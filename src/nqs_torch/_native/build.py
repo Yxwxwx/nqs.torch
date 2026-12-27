@@ -59,15 +59,20 @@ def _operator_sources(directory, names):
     raise FileNotFoundError(f"CUDA sources for {directory} are missing from this installation")
 
 
-def _sources():
-    return [path for folder, names in _SOURCES.items() for path in _operator_sources(folder, names)]
+def _sources(family):
+    files = [
+        path for folder, names in _SOURCES.items() for path in _operator_sources(folder, names)
+    ]
+    if family == "modern":
+        files.extend(_operator_sources("csrc/cuda/linalg", ("cholesky_bindings.cpp",)))
+    return files
 
 
 def build_cuda_library(output, *, extra_sources=()):
     """Write a shared library loadable with torch.ops.load_library."""
     from torch.utils.cpp_extension import load
 
-    sources = [path for path in _sources() if path.suffix != ".h"]
+    sources = [path for path in _sources("legacy") if path.suffix != ".h"]
     with TemporaryDirectory(prefix="nqs-cuda-simt-") as build:
         library = load(
             name="nqs_torch_simt",
@@ -94,6 +99,9 @@ def _build_setup(config):
         raise RuntimeError("Building native wheels requires a CUDA toolkit")
     cuda_home = Path(CUDA_HOME)
     family = config["family"]
+    libraries = ["cublas"]
+    if family == "modern":
+        libraries.extend(("torch_cuda_linalg", "cusolver"))
     arches = _FAMILIES[family]
     package = f"nqs_torch_kernels_{family}"
     namespace = f"nqs_torch_simt_{family}"
@@ -141,7 +149,7 @@ def _build_setup(config):
                     "nvcc": _output(str(cuda_home / "bin/nvcc"), "--version"),
                     "cxx": _output(*shlex.split(os.getenv("CXX") or "c++"), "--version"),
                 },
-                "flags": {**flags, "gencode": targets, "libraries": ["cublas"]},
+                "flags": {**flags, "gencode": targets, "libraries": libraries},
                 "cubins": cubins,
                 "ptx": [],
                 "elf": {
@@ -163,7 +171,7 @@ def _build_setup(config):
             CUDAExtension(
                 f"{package}._operators",
                 config["translation_units"],
-                libraries=["cublas"],
+                libraries=libraries.copy(),
                 extra_compile_args=flags,
             )
         ],
@@ -187,7 +195,7 @@ def build_native_wheel(output, family):
             "Native wheels require Linux x86-64, CPython 3.12 and torch 2.14.1+cu126"
         )
 
-    paths = _sources()
+    paths = _sources(family)
     checkout = (_CHECKOUT / "pyproject.toml").is_file()
     if checkout:
         core = tomllib.loads((_CHECKOUT / "pyproject.toml").read_text())["project"]["version"]

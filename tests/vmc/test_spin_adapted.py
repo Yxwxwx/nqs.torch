@@ -1124,7 +1124,8 @@ def test_singlet_quadrature(distributed_device):
 def test_marginal_sample_gram(distributed_device, monkeypatch):
     import torch.distributed as dist
 
-    from nqs_torch.objective import NES
+    from nqs_torch.gradient._amplitude import ColumnGram
+    from nqs_torch.objective import NES, _marginal
     from nqs_torch.optimizer import solve_natural_gradient
     from nqs_torch.sampler import NESMetropolis, TupleBatch
     from nqs_torch.vqs import MultiState
@@ -1189,9 +1190,16 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             -1, width
         )
         assert t.replicated_gram_fn(counts, 1) is None
+        monkeypatch.setattr(_marginal, "use_column_gram", lambda *a: k == 3)
         g = t.replicated_gram_fn(counts, 1 << 28)
         torch.testing.assert_close(g, design @ design.T, atol=1e-10, rtol=1e-10)
-        _, lift = t.replicated_gram_fn.prepare(counts, 1 << 28)
+        gram, lift = t.replicated_gram_fn.prepare(counts, 1 << 28)
+        assert isinstance(gram, ColumnGram) == (k == 3)
+        if k == 3:
+            dense_bytes = 24 * sum(counts) ** 2
+            blocks_bytes = 8 * k * (sum(counts) // k) ** 2
+            limited = t.replicated_gram_fn.prepare(counts, dense_bytes + blocks_bytes - 1)
+            assert limited is None or isinstance(limited[0], torch.Tensor)
         v = torch.linspace(-1, 2, sum(counts), dtype=torch.float64, device=device)
         torch.testing.assert_close(lift(v), design.T @ v, atol=1e-10, rtol=1e-10)
         with monkeypatch.context() as patch:
@@ -1217,7 +1225,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
         if device.type == "cuda":
-            from nqs_torch.objective import _marginal, _nes
+            from nqs_torch.objective import _nes
 
             class ExternalModule(torch.nn.Module):
                 real_amplitudes = amplitude_supports_matrix_scale = True

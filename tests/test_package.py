@@ -16,6 +16,10 @@ def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
     from nqs_torch import _native
     from nqs_torch._native.build import _sources
 
+    assert {p.name for p in set(_sources("modern")) - set(_sources("legacy"))} == {
+        "cholesky_bindings.cpp"
+    }
+
     path = tmp_path / "manifest.json"
     library = tmp_path / f"_operators{sysconfig.get_config_var('EXT_SUFFIX')}"
     library.write_bytes(b"one")
@@ -29,7 +33,7 @@ def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
         "cubins": ["70"],
         "ptx": [],
         "elf": {"symbol_versions": ["GLIBC_2.2.5"]},
-        "sources": {source.name: _native._sha256(source) for source in _sources()},
+        "sources": {source.name: _native._sha256(source) for source in _sources("legacy")},
         "library_sha256": _native._sha256(library),
     }
     calls = []

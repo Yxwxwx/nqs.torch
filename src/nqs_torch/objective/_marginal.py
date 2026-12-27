@@ -1,8 +1,10 @@
 """Leverage-score integration of physical rows drawn in Born tuples."""
 
+from functools import partial
+
 import torch
 
-from nqs_torch._dispatch import use_triton_gram_mix
+from nqs_torch._dispatch import use_column_gram, use_triton_gram_mix
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch._wavefunction_factors import (
@@ -10,7 +12,7 @@ from nqs_torch._wavefunction_factors import (
     _parameter_layout,
     _write_factor_adjoint,
 )
-from nqs_torch.gradient._amplitude import ReplicatedGram
+from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram
 from nqs_torch.wavefunction import amplitude_derivative_factors, state_columns
 
 
@@ -266,8 +268,11 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         n = sum(counts) // k
         # Include padded exchange buffers, per-head Grams, mixing and layout
         # conversion. Cholesky reuses the allocation after these buffers die.
-        if budget < 24 * (n * k) ** 2:
+        solve_bytes = 24 * (n * k) ** 2
+        if budget < solve_bytes:
             return None
+        # A declined structured solve retains its blocks during the dense retry.
+        blocks_bytes = 8 * k * n * n
         planned, flags = optional_collective(
             plan,
             parallel,
@@ -275,12 +280,16 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             metadata=(
                 int(torch.are_deterministic_algorithms_enabled()),
                 int(use_triton_gram_mix(psi, n, k)),
+                int(solve_bytes + blocks_bytes <= budget and use_column_gram(psi, n, k)),
             ),
         )
         if planned is None:
             return None
         heads, slices, width = planned
-        fused = all(eligible for _, eligible in flags)
+        fused = all(eligible for _, eligible, _ in flags)
+        structured = all(eligible for _, _, eligible in flags)
+        if structured:
+            solve_bytes += blocks_bytes
         padded = max(counts) // k * parallel.size
         copies = 1 if fused else 2
         peak = 8 * (6 * padded * width + n * n * (copies * k * k + k + 3) + 2 * k**3)
@@ -312,8 +321,8 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             grams = data.new_zeros((k, n, n))
             # The same factors implement the transpose after the dual solve.
             # Only keep their backing storage if it fits alongside Cholesky.
-            keep = 24 * (n * k) ** 2 + 8 * n * (width + 4 * k) <= budget and not any(
-                flag for flag, _ in flags
+            keep = solve_bytes + 8 * n * (width + 4 * k) <= budget and not any(
+                flag for flag, _, _ in flags
             )
             columns = list(blocks(data, heads, slices))
             for column, head, gram in zip(columns, heads, grams, strict=True):
@@ -328,7 +337,11 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 # Project on both sides with I - QQ^T, including cross-rank rows.
                 gram.addmm_(q, q.T @ gram, alpha=-1)
                 gram.addmm_(gram @ q, q.T, alpha=-1)
-            matrix = _mix_gram(grams, whitening, reduction, fused)
+            if structured:
+                dense = partial(_mix_gram, grams, whitening, reduction, fused)
+                matrix = ColumnGram(grams, whitening, reduction, dense)
+            else:
+                matrix = _mix_gram(grams, whitening, reduction, fused)
 
             @torch.no_grad()
             def lift(coefficients):

@@ -90,7 +90,7 @@ def _load(family, device):
     from .build import _sources
 
     try:
-        sources = {path.name: _sha256(path) for path in _sources()}
+        sources = {path.name: _sha256(path) for path in _sources(family)}
     except OSError as error:
         return None, f"cannot verify {family} native sources: {error}"
     if manifest.get("sources") != sources:
@@ -108,6 +108,11 @@ def _load(family, device):
                 with torch.cuda.device(device):
                     if torch.cuda.is_current_stream_capturing():
                         raise RuntimeError("Load native operators before CUDA Graph capture")
+            if family == "modern":
+                # PyTorch ships its solver handle in a separate, lazily loaded library.
+                torch.ops.load_library(
+                    str(Path(torch.__file__).parent / "lib/libtorch_cuda_linalg.so")
+                )
             torch.ops.load_library(str(library))
             _LOADED[family] = digest
     return getattr(torch.ops, manifest["namespace"]), "loaded"

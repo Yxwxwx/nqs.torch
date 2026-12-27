@@ -56,6 +56,10 @@ def positive_definite(matrix, rhs):
             spacing = torch.nextafter(peak, torch.full_like(peak, torch.inf)) - peak
             detail = f"largest diagonal magnitude {peak.item():.3e}, spacing {spacing.item():.3e}"
         raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()} ({detail})")
+    return _solve_factor(factor, rhs)
+
+
+def _solve_factor(factor, rhs):
     if use_triangular_solve(factor, rhs):
         y = torch.linalg.solve_triangular(factor, rhs[:, None], upper=False)
         return torch.linalg.solve_triangular(factor.T, y, upper=True)[:, 0]

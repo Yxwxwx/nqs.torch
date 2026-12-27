@@ -36,6 +36,125 @@ def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
                 torch.testing.assert_close(other, actual, rtol=0, atol=0)
 
 
+@pytest.mark.gpu
+def test_column_pivot_inverse_on_current_stream(distributed_device, monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch.optimizer._gram import _inverse_pivot, pivot_operator
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("requires Ada")
+    op = _native.native_operator(device, "potri_lower_")
+    if op is None:
+        pytest.skip("requires modern native extension")
+    n = 1031
+    calls = []
+
+    def run(t):
+        info = op(t)
+        assert info is not None
+        calls.append(True)
+        return info
+
+    with torch.cuda.stream(torch.cuda.Stream(device=device)):
+        g = torch.Generator(device=device).manual_seed(6633)
+        x = torch.randn(n, 29, dtype=torch.float64, device=device, generator=g)
+        gram = x @ x.T
+        gram.diagonal().add_(0.5)
+        factor = torch.linalg.cholesky(gram)
+        with pytest.raises(RuntimeError, match="column-major"):
+            op(factor.T.contiguous())
+        with pytest.raises(RuntimeError, match="FP64"):
+            op(factor.float())
+        monkeypatch.setattr(_native, "native_operator", lambda device, name: run)
+        inv = _inverse_pivot(factor, pivot_operator(gram[None]))
+        assert calls == [True]
+        torch.testing.assert_close(inv, inv.T, rtol=0, atol=0)
+        torch.testing.assert_close(
+            gram @ inv, torch.eye(n, device=device, dtype=gram.dtype), rtol=1e-11, atol=1e-11
+        )
+
+
+@pytest.mark.distributed
+def test_column_elimination_matches_explicit_design(distributed_device):
+    from nqs_torch.gradient._amplitude import ColumnGram
+    from nqs_torch.optimizer._gram import solve_column_gram
+
+    torch.manual_seed(894)
+    n, shift = 19, 0.04
+    for k in (2, 3, 4, 5):
+        scale = 1 / (k + 1)
+        eye = torch.eye(k, dtype=torch.float64, device=distributed_device)
+        w = (eye + torch.randn_like(eye) / 8).T
+        d = torch.randn(k, n, 11, device=eye.device, dtype=eye.dtype)
+        gram = ColumnGram(d @ d.mT, w, scale, lambda: pytest.fail("dense Gram"))
+        design = torch.einsum("hip,hj->ijhp", d, w).reshape(n * k, -1) * scale**0.5
+        matrix = design @ design.T
+        torch.testing.assert_close(gram.trace(), matrix.trace(), rtol=1e-13, atol=1e-13)
+        peak = matrix.diagonal().amax()
+        matrix.diagonal().add_(shift)
+        rhs = torch.randn_like(matrix[0])
+        ref = torch.linalg.solve(matrix, rhs)
+        for amplitude in (1.0, 1e-200):
+            maximum, result, square = solve_column_gram(gram, rhs * amplitude, shift, 1e-8)
+            torch.testing.assert_close(result / amplitude, ref, rtol=2e-11, atol=2e-11)
+            torch.testing.assert_close(maximum, peak, rtol=1e-13, atol=1e-13)
+            assert abs(square) < 1e-21
+        assert solve_column_gram(gram, rhs, shift, 1e-25) is None
+        w[:, 0] *= 1e-12
+        assert solve_column_gram(gram, rhs, shift, 1e-8) is None
+
+
+@pytest.mark.distributed
+def test_column_solve_falls_back_together_with_empty_rank(distributed_device, monkeypatch):
+    from types import SimpleNamespace
+
+    from nqs_torch.gradient._amplitude import ColumnGram
+    from nqs_torch.optimizer import MinSR, _excited_solver
+
+    parallel = SampleParallel(dist.group.WORLD)
+    torch.manual_seed(15)
+    d = torch.randn(3, 7, 9, dtype=torch.float64, device=distributed_device)
+    w = 0.1 * d[0, :3, :3] + torch.eye(3, dtype=d.dtype, device=d.device)
+    design = torch.einsum("hip,hj->ijhp", d, w).reshape(21, -1)
+    matrix = design @ design.T
+    rhs = torch.randn_like(matrix[0])
+    local = rhs if not parallel.rank else rhs[:0]
+    counts = parallel.row_counts(len(local), d.device)
+    dense_calls = []
+
+    def materialize():
+        dense_calls.append(True)
+        return matrix.clone()
+
+    gram = ColumnGram(d @ d.mT, w, 1.0, materialize)
+    if parallel.rank:
+        monkeypatch.setattr(_excited_solver, "pivot_operator", lambda _: pytest.fail)
+    tangent = SimpleNamespace(
+        matvec=lambda v: design.T @ (design @ v), residual_shape=(len(local) // 3, 3)
+    )
+    for mode, reject in (("absolute", False), ("relative", False), ("relative", True)):
+        shift = 0.05 if mode == "absolute" else 0.05 * matrix.trace() / 7
+        ref = design.T @ torch.linalg.solve(
+            matrix + shift * torch.eye(21, device=d.device, dtype=d.dtype), rhs
+        )
+        if reject and parallel.rank:
+            monkeypatch.setattr(_excited_solver, "solve_column_gram", lambda *a: None)
+        actual = _excited_solver._bounded_minsr(
+            MinSR(diag_shift=0.05, damping_mode=mode, verify_blocked_residual=True),
+            tangent,
+            local,
+            design.T @ rhs,
+            parallel,
+            counts,
+            gram=gram,
+            gram_lift=design.T.mv,
+        )
+        assert len(dense_calls) == int(reject)
+        assert actual.independently_recomputed_residual < 1e-11
+        torch.testing.assert_close(actual.direction, ref, rtol=1e-11, atol=1e-11)
+
+
 @pytest.mark.distributed
 def test_weakly_mixed_columns(distributed_device):
     device = distributed_device

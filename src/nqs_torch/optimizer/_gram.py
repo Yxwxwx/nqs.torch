@@ -10,7 +10,14 @@ from .._backend import nvidia_arch
 from .._dispatch import use_gram_overlap
 from .._precision.failure import NumericalSolverError, before_collective
 from ..distributed import SampleParallel
-from .solver import _extreme_square, conjugate_gradient, positive_definite, relative_residual
+from .solver import (
+    _extreme_square,
+    _solve_factor,
+    conjugate_gradient,
+    positive_definite,
+    relative_norm,
+    relative_residual,
+)
 
 _TILE_CANDIDATES = (128, 256, 512, 1024, 2048)
 _reduce_scatter = getattr(dist, "reduce_scatter_single", None) or dist.reduce_scatter_tensor
@@ -92,6 +99,82 @@ def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
             else:
                 _mirror_cpu_diagonal(tile)
     return out
+
+
+def _solve_workspace(matrix, rhs):
+    """Reuse a private column-major Gram buffer for the Cholesky factor."""
+    info = matrix.new_empty((), dtype=torch.int32)
+    torch.linalg.cholesky_ex(matrix, out=(matrix, info))
+    return None if info != 0 else _solve_factor(matrix, rhs)
+
+
+def pivot_operator(blocks):
+    """Resolve the optional inverse before agreeing on a common solve across ranks."""
+    if blocks.shape[-1] < 1024 or nvidia_arch(blocks.device) != (8, 9):
+        return None
+    from .._native import native_operator
+
+    return native_operator(blocks.device, "potri_lower_")
+
+
+def _inverse_pivot(factor, potri):
+    n = len(factor)
+    if potri is not None:
+        info = potri(factor) if factor.stride() == (1, n) else None
+        if info is None or info != 0:
+            return None
+        lower = factor.tril()
+        return lower.add_(lower.tril(-1).T)
+    inverse = torch.linalg.solve_triangular(
+        factor, torch.eye(n, device=factor.device, dtype=factor.dtype), upper=False
+    )
+    return symmetric_gram(inverse.T)
+
+
+@torch.no_grad()
+def solve_column_gram(gram, rhs, shift, tolerance, potri=None):
+    """Eliminate one independent column and check the original regularized system."""
+    blocks, w, scale = gram.blocks, gram.mixing, gram.scale
+    k, n, _ = blocks.shape
+    # With Z = X W.T the transformed ridge couples columns only by scalar multiples of I.
+    u, info = torch.linalg.inv_ex(w)
+    if not ((info == 0) & (w.norm() * u.norm() <= 8 * k)):
+        return None
+    ridge = (u.T @ u) * shift
+    target = rhs.view(n, k) @ u
+    first = blocks[0] * scale
+    first.diagonal().add_(ridge[0, 0])
+    factor, info = torch.linalg.cholesky_ex(first)
+    del first
+    if info != 0:
+        return None
+    pivot = _inverse_pivot(factor, potri)
+    del factor
+    if pivot is None:
+        return None
+    a = ridge[1:, 0]
+    schur = -torch.outer(a, a)[:, None, :, None] * pivot[None, :, None, :]
+    schur = schur.permute(2, 3, 0, 1)
+    schur.diagonal(dim1=0, dim2=2).add_(blocks[1:].permute(1, 2, 0), alpha=scale)
+    schur.diagonal(dim1=1, dim2=3).add_(ridge[1:, 1:, None])
+    b = target[:, 1:] - (pivot @ target[:, 0])[:, None] * a
+    solution = _solve_workspace(schur.view((k - 1) * n, -1), b.T.flatten())
+    if solution is None:
+        return None
+    del schur
+    tail = solution.view(k - 1, n).T
+    head = pivot @ (target[:, 0] - tail @ a)
+    x = (torch.cat((head[:, None], tail), dim=1) @ u.T).flatten()
+
+    def apply(vector):
+        z = vector.view(n, k) @ w.T
+        y = torch.bmm(blocks, z.T.unsqueeze(-1)).squeeze(-1).T
+        return (y @ w).flatten().mul_(scale)
+
+    error = apply(x).add_(x, alpha=shift).sub_(rhs)
+    if not (relative_norm(error, rhs) <= min(1e-10, 0.1 * tolerance)):
+        return None
+    return gram.diagonal().amax(), x, error.dot(apply(error))
 
 
 def _reuse_cg_workspace(matrix, sharded, group):

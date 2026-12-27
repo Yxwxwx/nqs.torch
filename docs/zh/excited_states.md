@@ -122,6 +122,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 ## 自然梯度求解、显存预检与事务级原子步
 
+在 RTX 4090 D 上，当各态的参数相互独立时，边缘 Born 估计的复制式 MinSR 可分别保留各态的实数 FP64 Gram 矩阵。求解器用 Schur 补消去一个分块，保留对角阻尼经过基变换后的全部耦合。绝对阻尼与相对阻尼均按原始度量定义。混合矩阵条件不佳、主块分解失败或原方程残差超限时，所有进程共同回到稠密求解。确定性模式保留原路径。
+
 可将无状态对象传给 `ExcitedVMC(preconditioner=...)`。对象只需实现 `solve_tangent(*, force, tangent, target, parallel, memory_budget_bytes)`。在参数空间求解时使用全局实数力和 `tangent.matvec(v)`。在样本空间求解时，如有 `target`，它是本进程的欧氏右端项。返回 `nqs_torch.optimizer.solver.SolveResult`，其中包含与力同设备、同形状的扁平 FP64 方向、有限相对残差和迭代次数。所有进程须按同一顺序参加集合通信。驱动会在更新前协调失败并拒绝无效结果。额外的求解器配置可通过 `checkpoint_metadata()` 纳入恢复检查。
 
 用 `tangent_workspace(sizes, rows, samples, ranks)` 声明显存需求。输入分别是各张量的实参数量、本地设计矩阵行数、本地采样单元数和进程数。返回模式与额外工作区字节数的二元组。显式构建设计矩阵用 `"dense"`，仅做切空间乘积用 `"matrix_free"`，能切换到更省内存的表示时用 `"bounded"`。求解过程须遵守各进程协商后的 `memory_budget_bytes`，包括矩阵构造临时量。估算阶段只做本地计算。

@@ -477,6 +477,18 @@ def use_triton_gram_mix(psi, n, k):
     )
 
 
+def use_column_gram(psi, n, k):
+    """Keep independent blocks for a smaller first-pivot solve on Ada."""
+    return (
+        3 <= k <= 5
+        and n >= (1536 if k == 3 else 1024)
+        and n * k <= 8192
+        and not _INITIAL_MOMENTS.get()
+        and nvidia_arch(psi.device) == (8, 9)
+        and use_triton_gram_mix(psi, n, k)
+    )
+
+
 def use_gram_overlap(device):
     """Enable double-buffered async Gram tile reductions on qualified NVIDIA GPUs."""
     return nvidia_arch(device) == (8, 9)

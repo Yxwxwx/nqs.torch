@@ -13,12 +13,13 @@ from nqs_torch._precision.failure import (
     before_collective,
     coordinated,
     coordination_scope,
+    optional_collective,
 )
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.gradient._amplitude import ReplicatedGram, realify_residual
+from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram, realify_residual
 
 from . import SR, MatrixFreeSR, MinSR
-from ._gram import symmetric_gram
+from ._gram import pivot_operator, solve_column_gram, symmetric_gram
 from ._qgt import QGT, diagonal_shift, operator_shift, relative_shift
 from .solver import (
     SolveResult,
@@ -98,15 +99,26 @@ def _bounded_minsr(
     if gram is not None:
         if solver.damping_mode == "relative":
             count = sum(parallel.row_counts(_samples(tangent, len(local_target)), rhs.device))
-            shift = relative_shift(shift, gram.trace(), count)
-        peak = gram.diagonal().amax()
-        gram.diagonal().add_(shift)
-        coefficients = before_collective(positive_definite, gram, rhs)
-        # In exact arithmetic ||X.T e||² = e.T K e. A formed Gram cannot
-        # account for cancellation or roundoff in lifting the coefficients.
-        error = gram @ coefficients - rhs
-        gram.diagonal().sub_(shift)
-        square = error.dot(gram @ error)
+            shift = before_collective(lambda: relative_shift(shift, gram.trace(), count))
+        solution = None
+        if isinstance(gram, ColumnGram):
+            potri, _ = optional_collective(pivot_operator, parallel, rhs.device, gram.blocks)
+            solution, _ = optional_collective(
+                solve_column_gram, parallel, rhs.device, gram, rhs, shift, solver.tolerance, potri
+            )
+            if solution is None:
+                gram = before_collective(gram.dense)
+        if solution is not None:
+            peak, coefficients, square = solution
+        else:
+            peak = gram.diagonal().amax()
+            gram.diagonal().add_(shift)
+            coefficients = before_collective(positive_definite, gram, rhs)
+            # In exact arithmetic ||X.T e||² = e.T K e. A formed Gram cannot
+            # account for cancellation or roundoff in lifting the coefficients.
+            error = gram @ coefficients - rhs
+            gram.diagonal().sub_(shift)
+            square = error.dot(gram @ error)
         del gram
         vector = lift(coefficients)
         norm = force.norm()
