@@ -2,6 +2,8 @@
 
 `ModelSpaceRefinement` 是面向已冻结单态（VMC）与多态（NES）波函数的可选后处理 Rayleigh–Ritz 精化工具。原生训练流程默认完全关闭该功能且不受任何影响。
 
+若状态容器通过 `model` 提供 PyTorch 模型，且实现了 `normalized_state()` 和 `rayleigh_data(H)`，默认对整个扇区求和。直接传入普通模块时默认采用抽样。小扇区可显式设置 `exact=True`，需要抽样时可指定 `exact=False`。
+
 ## 原理与流程
 
 给定一个冻结波函数（单态 `MCState` / `FullSumState` / `nn.Module`，或多态 `MultiState` / `StateCollection` / `SharedBackboneStates`）以及调用者显式提供的参考空间 `T`（如自旋完备 CSF 稀疏基 `SparseBasis`），`ModelSpaceRefinement` 在嵌套子空间上求解低维广义特征问题：

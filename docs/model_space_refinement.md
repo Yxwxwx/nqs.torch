@@ -2,6 +2,8 @@
 
 `ModelSpaceRefinement` is an optional, post-processing Rayleigh–Ritz readout for frozen single-state (VMC) and multi-state (NES) wavefunctions. Training itself remains completely unchanged and off by default.
 
+For a state wrapper exposing a PyTorch `model`, the default estimate uses the full sector when both `normalized_state()` and `rayleigh_data(H)` are available. Plain modules default to sampling. Pass `exact=True` for a small full sector or `exact=False` to request sampling explicitly.
+
 ## Overview
 
 Given a frozen wavefunction (single-state `MCState` / `FullSumState` / `nn.Module`, or multi-state `MultiState` / `StateCollection` / `SharedBackboneStates`) and a caller-supplied reference space `T` (e.g., a thin spin-complete CSF `SparseBasis`), `ModelSpaceRefinement` evaluates a low-dimensional generalized eigenvalue problem on nested subspaces:

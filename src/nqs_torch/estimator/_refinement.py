@@ -26,6 +26,7 @@ import torch
 from scipy.stats import t as student_t
 from torch import nn
 
+from nqs_torch._wavefunction import model_device
 from nqs_torch.local_energy import apply_operator, apply_operator_pair
 from nqs_torch.models._refinement import (
     RefinedWavefunction,
@@ -40,6 +41,27 @@ from nqs_torch.models.multistate import _same_space
 from ._spin import SpinSquaredOperator
 
 RefinementStatus = Literal["accepted", "no_gain", "unresolved", "invalid"]
+
+
+def _refinement_input(state, space, *, single=False):
+    """Resolve a module or state wrapper without guessing from the class name."""
+    bare = isinstance(state, nn.Module)
+    model = state if bare else getattr(state, "model", None)
+    if single and (hasattr(model, "n_states") or (not bare and hasattr(state, "states"))):
+        raise ValueError("OneStepLanczos supports frozen single ground states only")
+    if not isinstance(model, nn.Module):
+        model = getattr(state, "states", None)
+    if not isinstance(model, nn.Module):
+        raise TypeError(f"unsupported state type for refinement: {type(state).__name__}")
+    model_space = getattr(model, "space", None)
+    if model_space is not None and not _same_space(space, model_space):
+        raise ValueError("input state Hilbert Space does not match Hamiltonian Space")
+    full = (
+        not bare
+        and callable(getattr(state, "rayleigh_data", None))
+        and callable(getattr(state, "normalized_state", None))
+    )
+    return model, model_device(model), full
 
 
 def _derive_seed(base: int, tag: str, i: int = 0, j: int = 0) -> int:
@@ -1227,30 +1249,6 @@ class ModelSpaceRefinement:
         # Lazily cached exact H_DD block for SparseBasis reference (never builds global HT)
         self._ref_hdd_cache: tuple[str, torch.Tensor, float] | None = None
 
-    def _extract_model_and_device(self, state: Any) -> tuple[nn.Module, torch.device, bool]:
-        """Extract underlying nn.Module, device, and whether input is a FullSumState."""
-        is_fullsum = type(state).__name__ == "FullSumState"
-        if isinstance(state, nn.Module):
-            mod = state
-        elif hasattr(state, "model") and isinstance(state.model, nn.Module):
-            mod = state.model
-        elif hasattr(state, "states") and isinstance(state.states, nn.Module):
-            mod = state.states
-        else:
-            raise TypeError(
-                f"unsupported state type for ModelSpaceRefinement: {type(state).__name__}"
-            )
-
-        mod_sp = getattr(mod, "space", None)
-        if mod_sp is not None and not _same_space(self.space, mod_sp):
-            raise ValueError("input state Hilbert Space does not match Hamiltonian Space")
-
-        dev = torch.device("cpu")
-        for t in (*mod.parameters(), *mod.buffers()):
-            dev = t.device
-            break
-        return mod, dev, is_fullsum
-
     @torch.no_grad()
     def _build_ref_hdd(self, ref: SparseBasis, device: torch.device) -> tuple[torch.Tensor, float]:
         """Build exact ``H_DD`` on the small support of ``ref`` and compute ``e_B = min eig(T^H H T)``."""
@@ -2250,7 +2248,7 @@ class ModelSpaceRefinement:
     ) -> ModelSpaceRefinementResult:
         """Refine a frozen variational state using the configured model space and optional anchors."""
         t_total0 = perf_counter()
-        raw_mod, device, is_fullsum = self._extract_model_and_device(state)
+        raw_mod, device, is_fullsum = _refinement_input(state, self.space)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 

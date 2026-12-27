@@ -120,9 +120,9 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
     with patch.object(lz, "apply_operator", _dense_apply):
         # Complex case
         Hc = _SmallH(h_c)
-        res_c = OneStepLanczos(Hc, method="exact", center_c=c0).solve(
-            _TableMod(Hc.space, f_c), exact=True
-        )
+        module = _TableMod(Hc.space, f_c)
+        module.register_buffer("states", torch.arange(len(f_c)))
+        res_c = OneStepLanczos(Hc, method="exact", center_c=c0).solve(module, exact=True)
         assert res_c.status == "accepted" and res_c.selected == "lanczos"
         assert abs(res_c.bare_energy_Eh - 0.7402061855670102) < 1e-10
         assert abs(res_c.candidate_energy_Eh - (-1.5352452059890525)) < 1e-10

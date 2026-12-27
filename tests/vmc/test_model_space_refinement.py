@@ -112,7 +112,11 @@ def test_msr_1_exact_real_single_and_complex_multi():
     f_np[0] = 0.0  # exact node
     f_mod = _TableState(H.space, torch.tensor(f_np, dtype=torch.float64))
     refiner = ModelSpaceRefinement(H, reference=T)
-    res = refiner.solve(FullSumState(H.space, f_mod), seed=7)
+
+    class WrappedFullSum(FullSumState):
+        pass
+
+    res = refiner.solve(WrappedFullSum(H.space, f_mod), seed=7)
     assert res.status == "accepted" and res.selected == "reference"
 
     # Independent NumPy generalized Ritz check

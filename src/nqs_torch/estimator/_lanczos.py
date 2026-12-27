@@ -38,12 +38,12 @@ from nqs_torch.models._refinement import (
     _tensor_digest,
     freeze_wavefunction_module,
 )
-from nqs_torch.models.multistate import _same_space
 
 from ._refinement import (
     _DefensiveFermionPrior,
     _derive_seed,
     _make_gen,
+    _refinement_input,
     _sample_defensive_mh,
     _sync,
 )
@@ -606,33 +606,6 @@ class OneStepLanczos:
         self.min_tail_ess = float(min_tail_ess)
         self.center_c = center_c
 
-    def _extract_single_model(self, state: Any) -> tuple[nn.Module, torch.device, bool]:
-        is_fullsum = type(state).__name__ == "FullSumState"
-        if type(state).__name__ == "MultiState" or hasattr(state, "states"):
-            raise ValueError(
-                "OneStepLanczos supports frozen single ground states only (multi-state rejected)"
-            )
-        if isinstance(state, nn.Module):
-            mod = state
-        elif hasattr(state, "model") and isinstance(state.model, nn.Module):
-            mod = state.model
-        else:
-            raise TypeError(f"unsupported state type for OneStepLanczos: {type(state).__name__}")
-        if hasattr(mod, "n_states") and int(getattr(mod, "n_states")) != 1:
-            raise ValueError(
-                "OneStepLanczos supports single-state wavefunctions only (n_states > 1 rejected)"
-            )
-        if hasattr(mod, "n_states"):
-            raise ValueError("OneStepLanczos rejects multi-state modules exposing n_states")
-        mod_sp = getattr(mod, "space", None)
-        if mod_sp is not None and not _same_space(self.space, mod_sp):
-            raise ValueError("input state Hilbert Space does not match Hamiltonian Space")
-        dev = torch.device("cpu")
-        for t in (*mod.parameters(), *mod.buffers()):
-            dev = t.device
-            break
-        return mod, dev, is_fullsum
-
     @torch.no_grad()
     def _row_moments_exact(
         self,
@@ -1109,7 +1082,7 @@ class OneStepLanczos:
     ) -> OneStepLanczosResult:
         """Fit, select, and independently audit one-step Lanczos on a frozen single ground state."""
         t_total0 = perf_counter()
-        raw_mod, device, is_fullsum = self._extract_single_model(state)
+        raw_mod, device, is_fullsum = _refinement_input(state, self.space, single=True)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 

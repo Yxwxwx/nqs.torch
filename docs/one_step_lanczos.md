@@ -2,6 +2,8 @@
 
 `OneStepLanczos` is an optional, post-processing refinement for a frozen single ground-state wavefunction $f$. Native VMC training, samplers, and optimizers remain completely unchanged and off by default.
 
+For a state wrapper exposing a PyTorch `model`, the default estimate uses the full sector when both `normalized_state()` and `rayleigh_data(H)` are available. Plain modules default to sampling. Pass `exact=True` for a small full sector or `exact=False` to request sampling explicitly.
+
 ## Method
 
 Given a frozen single-state wavefunction $f$ and a Hermitian Hamiltonian $H$ with real shift $c$, `OneStepLanczos` builds the two-column Krylov basis $D = [f, r]$ with $r = (H - cI)f$ and solves the $2\times 2$ generalized eigenvalue problem

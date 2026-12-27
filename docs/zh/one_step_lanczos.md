@@ -2,6 +2,8 @@
 
 `OneStepLanczos` 是面向已冻结单基态波函数 $f$ 的可选后处理精化器。原生 VMC 训练、采样器与优化器默认保持原样。
 
+若状态容器通过 `model` 提供 PyTorch 模型，且实现了 `normalized_state()` 和 `rayleigh_data(H)`，默认对整个扇区求和。直接传入普通模块时默认采用抽样。小扇区可显式设置 `exact=True`，需要抽样时可指定 `exact=False`。
+
 ## 原理与路径
 
 给定冻结单态 $f$、厄米哈密顿量 $H$ 与实移位 $c$，在两列 Krylov 基 $D = [f, r]$（$r = (H - cI)f$）上构造 $2\times 2$ 广义特征问题：
