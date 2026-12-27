@@ -420,3 +420,51 @@ def test_padded_targets_are_masked_before_inference(device):
     op.width = 4
     with pytest.raises(ValueError, match="capacity"):
         local_energy(op, model, x)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_large_packed_polar_action_preserves_movable_nodes(monkeypatch):
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("Volta FP64 polar rows")
+    from nqs_torch._kernels.triton.local_energy import reduce
+
+    # Each row sees all 256 assignments of its low eight bits exactly once.
+    bits = torch.arange(9, device="cuda")
+    flips = torch.arange(1, 257, device="cuda")
+    x = (torch.arange(512, device="cuda")[:, None] >> bits) & 1
+
+    class DenseBlock:
+        dtype = torch.float64
+
+        def prepare_rows(self, *, device, execution):
+            def evaluate(batch):
+                keys = (batch << bits).sum(1)
+                diag = torch.full((len(batch),), -0.25, device=device, dtype=self.dtype)
+                values = diag.new_full((len(batch), len(flips)), 1 / 256)
+                rows = PaddedConnections(diag, keys[:, None] ^ flips, values)
+                return PackedRows(keys, rows, 1)
+
+            return PreparedRows(evaluate, capacity=len(flips))
+
+    class Columns:
+        n_states = 3
+
+        def __call__(self, y):
+            return torch.stack((torch.ones_like(y[:, 0]), y[:, 0] + 1, y[:, 1]), 1).double().log()
+
+    seen = []
+    original = reduce.indexed_polar_rows
+
+    def record(*args):
+        result = original(*args)
+        seen.append(result is not None)
+        return result
+
+    monkeypatch.setattr(reduce, "indexed_polar_rows", record)
+    family = Columns()
+    expected = x.new_tensor([1, 1.5, 0.5], dtype=torch.float64) - 0.25 * family(x).exp()
+    actual = apply_operator(DenseBlock(), family, x)
+    torch.testing.assert_close(actual, expected, atol=1e-13, rtol=1e-13)
+    assert seen == [True]

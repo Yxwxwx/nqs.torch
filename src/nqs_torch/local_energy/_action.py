@@ -12,7 +12,7 @@ from nqs_torch._backend import is_nvidia, nvidia_arch
 from nqs_torch._dispatch import (
     packed_direct_value_budget,
     use_nvidia_triton,
-    use_spatial_inference,
+    use_volta_inference,
     validate_execution,
 )
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
@@ -97,7 +97,7 @@ def _eval_family_polar_no_grad(
     # The ordered reader is enabled only for large, frozen Volta tiles.
     signed = (
         reader is not None
-        and use_spatial_inference(states, "auto")
+        and use_volta_inference(states, "auto")
         and getattr(family, "real_amplitudes", False) is True
     )
     checks = (
@@ -437,6 +437,14 @@ def _frozen_polar_action(
         amp, scale = (
             shared if shared is not None else _packed_polar(family, unique, chunk_size, encoding)
         )
+        if len(values) >= 65536 and use_volta_inference(values, execution):
+            from .._kernels.triton.local_energy.reduce import indexed_polar_rows
+
+            result = indexed_polar_rows(
+                diagonal, offsets, values, amp, scale, inverse, log_multiplier
+            )
+            if result is not None:
+                return result
     bra, ket = inverse.split((len(centers), len(values)))
     return _reduce_polar_rows(
         diagonal,

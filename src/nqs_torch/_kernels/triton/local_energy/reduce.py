@@ -36,6 +36,127 @@ def signed_polar(logs, status):
 
 
 @triton.jit
+def _polar_term(amp, scale, inv, val, weight, i, mask, col, K: tl.constexpr, S: tl.constexpr):
+    p = tl.load(inv + i, mask, 0).to(tl.int64) * K + col
+    a = tl.load(amp + p, mask, 0.0)
+    v = tl.load(val + i, mask, 0.0)
+    s = tl.load(scale + p * S, mask, 0.0)
+    valid = mask & (a != 0) & (v != 0)
+    log = tl.where(valid, libdevice.log(tl.abs(v)) + s, -float("inf"))
+    if weight is not None:
+        log += tl.load(weight + i, mask, 0.0)
+    return tl.where(valid, tl.where(v < 0, -a, a), 0.0), log
+
+
+@triton.jit
+def _at_peak(a, log, peak):
+    delta = tl.where(log > peak, 0.0, log - peak)
+    return tl.where(a != 0, a * libdevice.exp(delta), 0.0)
+
+
+@triton.jit
+def _polar_rows(
+    diag,
+    ptr,
+    val,
+    amp,
+    scale,
+    inv,
+    weight,
+    center,
+    peak,
+    terms,
+    n,
+    K: tl.constexpr,
+    S: tl.constexpr,
+    B: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    row, col = pid // K, pid % K
+    start = tl.load(ptr + row)
+    stop = tl.load(ptr + row + 1)
+    a, d = _polar_term(amp, scale, inv, diag, None, row, True, col, K, S)
+    # Retain the first tile across the peak reduction. Only long tails need a second read.
+    lanes = tl.arange(0, B)
+    i = start + lanes
+    u, t = _polar_term(amp, scale, inv + n, val, weight, i, i < stop, col, K, S)
+    # A nonfinite row maximum resets the gauge to zero, including NaN in any term.
+    m = tl.maximum(tl.where(d != d, float("inf"), d), tl.max(tl.where(t != t, float("inf"), t), 0))
+    for j in range(start + B, stop, B):
+        idx = j + lanes
+        _, tail = _polar_term(amp, scale, inv + n, val, weight, idx, idx < stop, col, K, S)
+        m = tl.maximum(m, tl.max(tl.where(tail != tail, float("inf"), tail), 0))
+    m = tl.where(tl.abs(m) < float("inf"), m, 0.0)
+    tl.store(peak + pid, m)
+    tl.store(center + pid, _at_peak(a, d, m))
+    tl.store(terms + i * K + col, _at_peak(u, t, m), i < stop)
+    for j in range(start + B, stop, B):
+        idx = j + lanes
+        sign, tail = _polar_term(amp, scale, inv + n, val, weight, idx, idx < stop, col, K, S)
+        tl.store(terms + idx * K + col, _at_peak(sign, tail, m), idx < stop)
+
+
+def indexed_polar_rows(diag, offsets, values, amp, scale, inverse, log_multiplier):
+    """Read distinct real columns through the inverse map without expanding both polar arrays."""
+    n = len(diag)
+    k = amp.size(1)
+    data = (diag, values, amp, scale)
+    if log_multiplier is not None:
+        if log_multiplier.shape != values.shape:
+            return None
+        data += (log_multiplier,)
+    if (
+        n < 64
+        or not 1 <= k <= 8
+        or n * k >= 2**31
+        or diag.shape != (n,)
+        or values.ndim != 1
+        or offsets.shape != (n + 1,)
+        or offsets.dtype != torch.int64
+        or inverse.shape != (n + len(values),)
+        or inverse.dtype not in (torch.int32, torch.int64)
+        or scale.shape != amp.shape
+        or scale.stride() not in ((k, 1), (2 * k, 2))
+        or any(x.dtype != torch.float64 for x in data)
+        or any(
+            x.device != amp.device or x.is_neg() or (x is not scale and not x.is_contiguous())
+            for x in (*data, offsets, inverse)
+        )
+    ):
+        return None
+    if not bool(
+        (offsets[0] == 0) & (offsets[-1] == len(values)) & (offsets[1:] >= offsets[:-1]).all()
+    ):
+        raise ValueError("invalid polar row offsets")
+    center = amp.new_empty(n, k)
+    peak = torch.empty_like(center)
+    terms = amp.new_empty(len(values), k)
+    block = min(2048, max(512, triton.next_power_of_2((len(values) + n - 1) // n)))
+    with torch.cuda.device(amp.device):
+        _polar_rows[(n * k,)](
+            diag,
+            offsets,
+            values,
+            amp,
+            scale,
+            inverse,
+            log_multiplier,
+            center,
+            peak,
+            terms,
+            n,
+            k,
+            scale.stride(1),
+            block,
+            num_warps=16 if block == 2048 else 4,
+            enable_fp_fusion=False,
+        )
+    # Preserve the per-row summation order, including contributions below one diagonal ULP.
+    center.add_(torch.segment_reduce(terms, "sum", offsets=offsets))
+    return center, peak
+
+
+@triton.jit
 def _invalid(magnitude, phase):
     return (
         (magnitude != magnitude)

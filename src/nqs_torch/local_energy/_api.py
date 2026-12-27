@@ -18,8 +18,8 @@ from .._dispatch import (
     TRITON_DIRECT_LATTICE_MAX_BATCH,
     packed_direct_value_budget,
     use_nvidia_triton,
-    use_spatial_inference,
     use_triton_reduction,
+    use_volta_inference,
     validate_execution,
 )
 from .._module_guards import has_plain_tree
@@ -274,7 +274,7 @@ def _ordered_reader(model, codes, chunk_size):
     """Consume the ordered inference tiles once, in order, without per-tile counts."""
     if (
         len(codes) < 4 * chunk_size
-        or not use_spatial_inference(codes, "auto")
+        or not use_volta_inference(codes, "auto")
         or precision_identity() is not None
         or (read := shared_log_values.resolve(model)) is None
     ):

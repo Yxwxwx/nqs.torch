@@ -861,3 +861,40 @@ def test_nes_weak_draw_allocation(distributed_device, monkeypatch):
         assert rows is cols is None
         torch.testing.assert_close(phi, a[ids], rtol=0, atol=0)
         torch.testing.assert_close(action, expected, rtol=1.0e-12, atol=1.0e-12)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_indexed_polar_terms_match_ordered_reference_across_tiles():
+    pytest.importorskip("triton")
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("Volta FP64 polar rows")
+    from nqs_torch._kernels.triton.local_energy.reduce import indexed_polar_rows
+    from nqs_torch.local_energy._action import _reduce_polar_rows
+
+    g = rng(951, "cuda")
+    n = 131
+    diag = torch.randn(n, device="cuda", generator=g, dtype=torch.float64)
+    diag[::5] = 0
+    for k, length in ((1, 331), (3, 762), (5, 2053)):
+        count = torch.full((n,), length, device="cuda")
+        count[:3] = count.new_tensor([0, 4189, 17])
+        ptr = torch.cat((count.new_zeros(1), count.cumsum(0)))
+        values = torch.randn(int(ptr[-1]), device="cuda", generator=g, dtype=diag.dtype)
+        values[::71] = 0
+        idx = torch.randint(n, (n + len(values),), generator=g, device="cuda")
+        unit = torch.sign(torch.randn(n, k, device="cuda", dtype=diag.dtype, generator=g))
+        unit[::7] = 0
+        scale = torch.randn(n, k, 2, generator=g, device="cuda", dtype=diag.dtype)[:, :, 1]
+        scale[1::9] = 1280
+        scale[2::11] = -1280
+        multiplier = values.sin() if k > 1 else None
+        u, s = unit[idx], scale[idx]
+        ref = _reduce_polar_rows(diag, ptr, values, u[:n], s[:n], u[n:], s[n:], multiplier)
+        result = indexed_polar_rows(diag, ptr, values, unit, scale, idx, multiplier)
+        torch.testing.assert_close(result, ref, rtol=0, atol=0)
+    assert indexed_polar_rows(diag, ptr, values, unit.cdouble(), scale, idx, None) is None
+    assert indexed_polar_rows(diag, ptr, values, unit, scale, idx, values[:-1]) is None
+    ptr[6] = -1
+    with pytest.raises(ValueError, match="offsets"):
+        indexed_polar_rows(diag, ptr, values, unit, scale, idx, None)

@@ -203,8 +203,8 @@ def modern_fp64_lu_shape(order, count):
     return 8 <= order <= 32 and 128 <= count <= 4096
 
 
-def use_spatial_inference(x, execution):
-    """Allow FP64 spatial fusions on long Volta batches and graph replay."""
+def use_volta_inference(x, execution):
+    """Allow fused Volta inference kernels on large batches and inside graph replay."""
     return (
         (len(x) >= 1024 or (len(x) >= 64 and _GRAPH_KERNELS.get()))
         and execution == "auto"
@@ -229,7 +229,7 @@ def use_compact_spin_keys(codes, sites):
         and len(codes) < 2**31
         and codes.is_contiguous()
         and not codes.is_neg()
-        and use_spatial_inference(codes, "auto")
+        and use_volta_inference(codes, "auto")
     )
 
 
