@@ -20,7 +20,8 @@ class SectorRows:
             raise TypeError("ED requires a float64 or complex128 Hamiltonian")
         self.device = device
         self._source = h
-        prepared = _prepared(h, device, execution)
+        limit = max(0, self.index.dimension - 1)
+        prepared = _prepared(h, device, execution, default_capacity=limit)
         compiled = prepared is None and _uses_compiled_rows(h)
         self.hermitian = compiled and h._plan.hermitian
         self._local = compiled and h._definition is not None
@@ -33,16 +34,17 @@ class SectorRows:
             else None
         )
         self._compiled = compiled
-        if prepared is None:
-            query = _row_query(h, execution, validated=True)
-            self._query = query if compiled else partial(_external_rows, query)
-            capacity = _row_capacity(h)
-        else:
-            self._query = prepared.evaluate
-            capacity = prepared.capacity
-        self.capacity = max(0, self.index.dimension - 1) if capacity is None else index(capacity)
+        capacity = _row_capacity(h) if prepared is None else prepared.capacity
+        self.capacity = limit if capacity is None else index(capacity)
         if self.capacity < 0:
             raise ValueError("row_capacity must be nonnegative")
+        if prepared is None:
+            query = _row_query(h, execution, validated=True)
+            self._query = (
+                query if compiled else partial(_external_rows, query, capacity=self.capacity)
+            )
+        else:
+            self._query = prepared.evaluate
 
     def evaluate(self, x) -> Connections:
         result = self._query(x)
@@ -55,13 +57,6 @@ class SectorRows:
         diagonal, offsets, states, values = result
         if self.dtype == torch.float64 and (diagonal.is_complex() or values.is_complex()):
             raise TypeError("complex rows require a complex128 Hamiltonian")
-        counts = offsets.diff()
-        if not bool(
-            (offsets[0] == 0)
-            & (offsets[-1] == len(values))
-            & ((counts >= 0) & (counts <= self.capacity)).all()
-        ):
-            raise ValueError("invalid row offsets or row capacity exceeded")
         return Connections(diagonal.to(self.dtype), offsets, states, values.to(self.dtype))
 
     def binary_tables(self, dtype, *, allow_flips):

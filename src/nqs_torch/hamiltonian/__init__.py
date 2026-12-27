@@ -37,7 +37,7 @@ __all__ = [
 
 
 class PackedRows(NamedTuple):
-    """Center codes and compact off-diagonal target codes with low-site-first packing."""
+    """Low-site-first center and target codes, [N] or int64 [words, N]."""
 
     centers: torch.Tensor
     connections: PackedConnections | PaddedConnections

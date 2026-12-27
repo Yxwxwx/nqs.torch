@@ -220,3 +220,85 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distribute
     unit, scale = run()
     torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
     assert (unit == 0).any() and (unit < 0).any()
+
+
+@devices
+@torch.no_grad()
+def test_word_major_edges_share_exact_sampling_and_sector_paths(device):
+    from nqs_torch import Q, exact
+    from nqs_torch.hilbert import Space, pack_configurations
+
+    class Field:
+        dtype = torch.complex128
+
+        def __init__(self, sites, bits):
+            self.bits = bits
+            edge = (Q(),) * (1 << bits)
+            self.space = Space([edge, *([(Q(),)] * (sites - 2)), edge])
+
+        def connections(self, x):
+            changes = x.new_zeros((3, x.shape[1]))
+            changes[0, 0] = changes[2, 0] = 1
+            changes[1, -1] = changes[2, -1] = 1
+            targets = (x[:, None] ^ changes).flatten(0, 1)
+            diagonal = x[:, 0].double() / 8
+            values = torch.tensor([0.8j, -0.15, 0.25], dtype=self.dtype, device=x.device).repeat(
+                len(x), 1
+            )
+            values[:, 0] *= 1 - 2 * (x[:, 0] & 1)
+            offsets = 3 * torch.arange(len(x) + 1, device=x.device)
+            return Connections(diagonal, offsets, targets, values.flatten())
+
+        def prepare_rows(self, *, device, execution):
+            def rows(x):
+                diagonal, offsets, targets, values = self.connections(x)
+                return PackedRows(
+                    pack_configurations(self.space, x).mT,
+                    PackedConnections(
+                        diagonal, offsets, pack_configurations(self.space, targets).mT, values
+                    ),
+                    self.bits,
+                )
+
+            return PreparedRows(rows, capacity=3)
+
+    def model(x):
+        return 0.2 * x[:, 0].double() + 0.35j * x[:, -1].double()
+
+    for sites, bits in ((70, 1), (37, 2)):
+        h = Field(sites, bits)
+        size = 1 << (2 * bits)
+        x = h.space.index.unrank(torch.arange(size, device=device))
+        diag, _, y, val = h.connections(x)
+        matrix = diag.to(h.dtype).diag()
+        matrix.scatter_(1, h.space.index.rank(y).reshape(size, 3), val.reshape(size, 3))
+        expected = matrix @ model(x).exp()
+        torch.testing.assert_close(local_energy(h, model, x), expected / model(x).exp())
+        torch.testing.assert_close(apply_operator(h, model, x), expected)
+        if bits == 1:
+            for representation in ("csr", "matrix_free"):
+                got = exact.diagonalize(h, device=device, representation=representation)
+                torch.testing.assert_close(
+                    got.eigenvalues[0].to(matrix.device),
+                    torch.linalg.eigvalsh(matrix)[0],
+                    atol=1e-11,
+                    rtol=0,
+                )
+        for estimate in (local_energy, apply_operator):
+            generators = [torch.Generator(device=device).manual_seed(215) for _ in range(2)]
+            outputs = [
+                estimate(
+                    h,
+                    model,
+                    x,
+                    method="semistochastic",
+                    n_draws=53,
+                    threshold=0.4,
+                    chunk_size=3,
+                    execution=mode,
+                    generator=gen,
+                )
+                for mode, gen in zip(("auto", "torch"), generators, strict=True)
+            ]
+            torch.testing.assert_close(*outputs, atol=2e-13, rtol=2e-13)
+            assert torch.equal(generators[0].get_state(), generators[1].get_state())

@@ -433,7 +433,7 @@ def _frozen_polar_action(
         amp, scale = _eval_family_polar_no_grad(family, unique, chunk_size)
     else:
         codes, bits = packed
-        unique, inverse = _distinct_packed_codes(codes, neighbors, True)
+        unique, inverse = _distinct_packed_codes(codes, neighbors, codes.device.type == "cuda")
         encoding = (centers.shape[1], bits)
         shared = None if share is None else share(family, unique, chunk_size, encoding)
         amp, scale = (
@@ -760,7 +760,7 @@ def _apply_operator(
                 isinstance(raw_rows, PackedRows)
                 and isinstance(connections, PackedConnections)
                 and not grad_enabled
-                and use_nvidia_triton(x.device, execution)
+                and (x.device.type == "cpu" or use_nvidia_triton(x.device, execution))
             ):
                 diagonal, offsets, nbr_states, values = connections
                 packed = (raw_rows.centers, raw_rows.bits)

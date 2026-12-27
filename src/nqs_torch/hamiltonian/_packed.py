@@ -42,7 +42,7 @@ def pack_cpu(x, bits):
 
 def unpack(codes, sites, bits):
     width = (1 << bits) - 1
-    if codes.device.type == "cpu":
+    if codes.device.type == "cpu" and codes.ndim == 1:
         word = np.uint32 if codes.dtype == torch.int32 else np.uint64
         values = codes.numpy().view(word)
         shifts = bits * np.arange(sites, dtype=word)
@@ -57,6 +57,9 @@ def unpack(codes, sites, bits):
         words = 1 if codes.ndim == 1 else codes.shape[0]
         if 0 < bits * sites <= words * 8 * codes.element_size():
             return unpack_cuda(codes, sites, bits)
+    if codes.ndim == 2:
+        shifts = bits * torch.arange(64 // bits, device=codes.device)
+        return ((codes.mT[:, :, None] >> shifts) & width).flatten(1)[:, :sites]
     shifts = bits * torch.arange(sites, device=codes.device, dtype=codes.dtype)
     return ((codes[:, None] >> shifts) & width).to(torch.int64)
 

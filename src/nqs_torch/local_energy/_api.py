@@ -220,7 +220,7 @@ def _unique_state_rows(states, dims, execution):
 
 
 def _distinct_packed_states(centers, neighbors, sites, bits, triton):
-    if triton:
+    if triton and centers.ndim == 1:
         from .._kernels.native.cuda.local_energy.unique import try_unique_states
 
         result = try_unique_states(centers, neighbors, sites, bits)
@@ -910,16 +910,15 @@ def _tensor_estimate(
     record = torch.profiler.record_function if _profiler_enabled() else nullcontext
     for batch in x.split(row_chunk):
         with record("local_energy.connections"):
+            packed = None
             if plan is None:
                 assert connections is not None
                 result = connections(batch)
-                packed = isinstance(result, PackedRows)
-                exact = result.connections if packed else result
-                diagonal, strong, weak = row_events(exact, threshold, n_draws, generator)
+                packed = result if isinstance(result, PackedRows) else None
+                exact = packed.connections if packed else result
                 if packed:
-                    strong = strong._replace(states=unpack(strong.states, x.shape[1], result.bits))
-                    if weak is not None:
-                        weak = weak._replace(states=unpack(weak.states, x.shape[1], result.bits))
+                    exact = exact._replace(states=exact.states.movedim(-1, 0))
+                diagonal, strong, weak = row_events(exact, threshold, n_draws, generator)
             else:
                 diagonal, strong, weak = direct_events(plan, batch, n_draws, generator)
             bra, targets, values, multiplier = event_terms(strong, weak, n_draws)
@@ -928,9 +927,20 @@ def _tensor_estimate(
             reduction = dict(bra=bra, log_multiplier=multiplier)
         with record("local_energy.wavefunction"):
             inverse = None
-            states = torch.cat((batch, rows.states)) if len(rows.values) else batch
-            if len(rows.values):
+            if packed and len(rows.values):
+                # Preserve event order and multiplicities while decoding only distinct kets.
+                states, inverse = _distinct_packed_states(
+                    packed.centers,
+                    targets.movedim(0, -1),
+                    x.shape[1],
+                    packed.bits,
+                    use_nvidia_triton(x.device, execution),
+                )
+            elif len(rows.values):
+                states = torch.cat((batch, rows.states))
                 states, inverse = _unique_state_rows(states, dims, execution)
+            else:
+                states = batch
             logs = _evaluate_states(
                 model,
                 states,

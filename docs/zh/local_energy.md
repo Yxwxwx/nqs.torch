@@ -47,3 +47,5 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 - **完整矩阵行提供者（`exact` 与 `semistochastic`）。** 任何具备 `H.dtype` 与返回 [`Connections`](hamiltonian.md#查询矩阵行) 的 `H.connections(x)`（及可选 `H.space`）的对象均可直接接入。如需按设备挂载高性能行生成器，可实现 `prepare_rows(*, device, execution)` 或注册 `@nqs_torch.hamiltonian.prepare_rows.register(YourType)`，返回 `PreparedRows(evaluate, capacity=...)`（`capacity` 声明每行非零非对角元上界以启用 GPU 融合分段归约；`evaluate(x)` 可返回标准 `Connections` 或 1–2 比特位压缩 `PackedRows(centers, PackedConnections(...), bits)`）。
 - **直接抽样提案（`direct`）。** 实现 `prepare_connections(*, threshold, device)` 或注册 `@nqs_torch.hamiltonian.prepare_connections.register(YourType)`，返回同时具备 `deterministic(x) -> (diagonal, strong_events)` 与 `draw(x, *, n_draws, generator) -> ConnectionEvents | None`（及可选单遍 `sample_events(x, *, n_draws, generator)`）的 proposal 对象。
+
+压缩构型从最低位存放格点 0。单字使用一维有符号整数张量（能容纳时可用 int32，或用 int64）。更长的构型用 int64 张量，中心与目标分别为 `[字数, 批量]` 和 `[字数, 边数]`，第一个字存放低编号格点。对于二态或四态格点，`pack_configurations(space, x).mT.squeeze(0)` 可生成两种布局。保持 bra 行偏移与系数顺序。半随机估计先抽样再去重，重复抽到的 ket 保留各自权重，仅共用解码后的构型。

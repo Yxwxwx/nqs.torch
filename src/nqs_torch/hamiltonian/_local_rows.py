@@ -66,19 +66,19 @@ def configurations_for_rows(h, x, execution):
     return x, space.dims if isinstance(space, Space) else None
 
 
-def _prepared(h, device, execution):
+def _prepared(h, device, execution, *, default_capacity=None):
     source = prepare_rows(h, device=device, execution=execution) if execution == "auto" else None
     if source is None:
         return None
     if not isinstance(source, PreparedRows) or not callable(source.evaluate):
         raise TypeError("prepare_rows must return PreparedRows with a callable evaluator")
-    capacity = None if source.capacity is None else index(source.capacity)
+    capacity = default_capacity if source.capacity is None else index(source.capacity)
     if capacity is not None and capacity < 0:
         raise ValueError("PreparedRows.capacity must be nonnegative")
-    return PreparedRows(partial(_external_rows, source.evaluate), capacity)
+    return PreparedRows(partial(_external_rows, source.evaluate, capacity=capacity), capacity)
 
 
-def _external_rows(evaluate, x):
+def _external_rows(evaluate, x, *, capacity=None):
     result = evaluate(x)
     packed = isinstance(result, PackedRows)
     rows = result.connections if packed else result
@@ -94,22 +94,32 @@ def _external_rows(evaluate, x):
         or values.ndim != 1
     ):
         raise ValueError("expected one diagonal per row, int64 offsets, and flat coefficients")
+    # Sampling and prepared neighbor maps consume offsets before any reduction can check them.
+    counts = offsets.diff()
+    valid = (offsets[0] == 0) & (offsets[-1] == len(values)) & (counts >= 0).all()
+    if capacity is not None:
+        valid &= (counts <= capacity).all()
+    if not bool(valid):
+        raise ValueError("invalid row offsets or row capacity exceeded")
     if not packed:
         if states.dtype != torch.int64 or states.shape != (len(values), x.shape[1]):
             raise ValueError("expected int64 [connections, sites] targets")
         return result
     centers, _, bits = result
+    bits = index(bits)
+    words = max(1, (bits * x.shape[1] + 63) // 64)
+    prefix = () if words == 1 else (words,)
     if (
         not isinstance(centers, torch.Tensor)
         or centers.device != x.device
         or centers.dtype not in (torch.int32, torch.int64)
-        or centers.shape != (len(x),)
+        or centers.shape != (*prefix, len(x))
         or states.dtype != centers.dtype
-        or states.shape != values.shape
+        or states.shape != (*prefix, len(values))
         or bits not in (1, 2)
-        or bits * x.shape[1] > 8 * centers.element_size()
+        or (centers.dtype == torch.int32 and bits * x.shape[1] > 32)
     ):
-        raise ValueError("packed rows require matching single-word center and target codes")
+        raise ValueError("packed rows require matching center and target codes, word axis first")
     return result
 
 
