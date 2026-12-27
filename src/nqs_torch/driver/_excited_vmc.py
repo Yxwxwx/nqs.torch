@@ -256,7 +256,11 @@ class ExcitedVMC:
         solver_res = None
         attempts_used = 0
 
-        with coordination_scope(parallel, device), initial_moment_scope(self.optimizer):
+        initial = (
+            type(self.optimizer) in (torch.optim.Adam, torch.optim.AdamW)
+            and not self.optimizer.state
+        )
+        with coordination_scope(parallel, device), initial_moment_scope(initial):
             # Agree on feasibility before installing a shared memory plan.
             try:
                 if self.state.memory is not None:

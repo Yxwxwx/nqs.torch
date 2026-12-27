@@ -16,9 +16,8 @@ _INITIAL_MOMENTS = ContextVar("nqs_torch_initial_moments", default=False)
 
 
 @contextmanager
-def initial_moment_scope(optimizer):
+def initial_moment_scope(initial: bool):
     """Keep the original reduction order while seeding adaptive moments."""
-    initial = type(optimizer) in (torch.optim.Adam, torch.optim.AdamW) and not optimizer.state
     token = _INITIAL_MOMENTS.set(initial)
     try:
         yield
