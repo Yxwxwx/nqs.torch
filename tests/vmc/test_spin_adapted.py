@@ -1933,15 +1933,30 @@ def test_short_spatial_panels_preserve_spin_sums_and_workspace(distributed_devic
     device = distributed_device
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
         pytest.skip("Ada spatial panels")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import spatial
+
     native = _native.native_operator
     op = native(device, "occupied_projection")
     if op is None:
         pytest.skip("requires native projection")
     calls = []
 
-    def track(*args):
-        calls.append(len(args[0]))
-        return op(*args)
+    def track(name, kernel):
+        def call(*args):
+            calls.append((name, len(args[0])))
+            return kernel(*args)
+
+        return call
+
+    monkeypatch.setattr(
+        _native,
+        "native_operator",
+        lambda d, n: track("native", op) if n == "occupied_projection" else native(d, n),
+    )
+    monkeypatch.setattr(
+        spatial, "occupied_projection", track("triton", spatial.occupied_projection)
+    )
 
     gen = torch.Generator(device=device).manual_seed(158)
     torch.manual_seed(81)
@@ -1952,19 +1967,15 @@ def test_short_spatial_panels_preserve_spin_sums_and_workspace(distributed_devic
         ids = torch.randint(model.space.index.dimension, (321,), generator=gen, device=device)
         rows = model.space.index.unrank(ids)
         with graph_kernels():
-            monkeypatch.setattr(
-                _native,
-                "native_operator",
-                lambda d, n: track if n == "occupied_projection" else native(d, n),
-            )
-            calls.clear()
-            actual = model.amplitude(rows)
-            assert calls == [len(rows)]
-            with _inference_workspace(1):
-                dense = model.amplitude(rows)
-            assert calls == [len(rows)]
-        torch.testing.assert_close(actual, dense, atol=1e-15, rtol=2e-11)
-        assert torch.equal(actual == 0, dense == 0)
+            for size, kernel in ((255, "native"), (256, "triton"), (321, "triton")):
+                calls.clear()
+                actual = model.amplitude(rows[:size])
+                assert calls == [(kernel, size)]
+                with _inference_workspace(1):
+                    dense = model.amplitude(rows[:size])
+                assert calls == [(kernel, size)]
+                torch.testing.assert_close(actual, dense, atol=1e-15, rtol=2e-11)
+                assert torch.equal(actual == 0, dense == 0)
 
 
 @pytest.mark.distributed

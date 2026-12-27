@@ -706,7 +706,7 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
             64,
             generator,
             direct=False,
-            evaluation=_api._Values(8, None, budget, None, None, None),
+            evaluation=_api._Values(8, None, budget, None, None, None, share=None),
             coefficient_size=8,
         )
         return result, generator.get_state()
