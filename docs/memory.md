@@ -27,6 +27,23 @@ Inspect active limits at any time via `state.memory_report()` (or pass `cache_in
 - **Throughput with spare memory.** `MultiState` sizes the stochastic event window first, keeping the proposal stream independent of the value tile. For ordered spatial inference the plain `StateCollection` holds shared inputs and completed outputs while running one head at a time. The planner uses the largest head's activation estimate to admit larger tiles. On SM89 the measured targets are 32,768, 65,536 and 98,304 rows, subject to the workload and live budget. An ordered charge window can feed multiple smaller determinant tiles. Grouped FP64 `SpinAdaptedNNBF` inference can use the available stage workspace when the model has no explicit limit. Inspect `neighbor_chunk_size`, `neighbor_workspace_bytes` and `stage_peaks_bytes` in the memory plan.
 - **Model and TDVP integration.** `Transformer` forward tiles account for sequence length and attention buffers while releasing decode KV caches immediately after sampling. `FullSumState` charges retained CSR caches before assembling new operators, and sampled `TDVP` `MinSR` respects `min(solver_budget, remaining_state_workspace)`.
 
+### Using additional memory for sampling and local energies
+
+On SM89, a plain `MetropolisSampler` with 257–2,048 chains and a model
+declared `cuda_graph_safe = True` can cache the forward pass for proposed
+rows. Proposals, random draws and acceptance remain outside the graph.
+`MCState` budgets 32 MiB plus four times the estimated forward storage
+for the batch, up to one eighth of the remaining workspace. Inspect
+`state.memory_report()["sampler_graph"]` for the plan, growth in reserved
+memory, captures and replays. A smaller plan can drop the graph. Use
+`MemoryPolicy(tune=False)` to disable this proposal cache.
+
+For a large packed single-state evaluation on two SM89 devices, both workers
+can share signed logs for repeated spatial occupations. Each keeps its own
+edges and RNG. Both must have room for the exchange and no worker can own
+more than 9/16 of the rows. The exchange uses at most a quarter of the
+decode workspace or, with planning off, a quarter of available headroom.
+
 ## Multi-GPU row-sharded and implicit-dual `MinSR`
 
 Across two or more ranks, `MinSR` can shard the sample-space Gram matrix by rows and solve via distributed conjugate gradients:

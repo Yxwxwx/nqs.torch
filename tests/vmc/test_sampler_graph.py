@@ -343,3 +343,38 @@ def test_graph_only_captures_the_proposed_logs():
         samples[0]._graph_cache = bounded
         compare()
         assert samples[0]._graph_cache is bounded and not bounded.entries
+
+        from nqs_torch.memory import MemoryPolicy
+
+        def state(limit, *, tune=True):
+            sampler = MetropolisSampler(
+                space, rule=FermionHopRule(), n_chains=320, sweep_size=2, n_discard=2
+            )
+            return MCState(
+                model,
+                sampler,
+                n_samples=640,
+                seed=12,
+                device=device,
+                memory=MemoryPolicy(limit, tune=tune),
+            )
+
+        managed, eager = state(1 << 30), state(1 << 30, tune=False)
+        for _ in range(2):
+            a, b = managed.sample(), eager.sample()
+            assert torch.equal(a.configurations, b.configurations)
+            assert torch.equal(a.log_psi, b.log_psi)
+            assert managed.sampler_state.accepted == eager.sampler_state.accepted
+            assert torch.equal(managed.sampler_rng.get_state(), eager.sampler_rng.get_state())
+            model.values.mul_(0.75)
+            managed._plan_memory(None)
+        info = managed.memory_report()
+        graph = info["sampler_graph"]
+        assert graph["captures"] == 1 and graph["replays"] > 0
+        assert 0 < graph["charged_bytes"] == info["plan"]["sampler_graph_budget_bytes"]
+        assert graph["reserved_growth_bytes"] <= graph["planned_bytes"]
+        assert managed.sampler.graph_report() is None
+        assert eager.memory_report()["sampler_graph"] is None
+        managed.memory = MemoryPolicy(128 << 20)
+        managed._plan_memory(None)
+        assert managed.memory_report()["sampler_graph"] is None

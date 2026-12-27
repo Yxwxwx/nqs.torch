@@ -217,11 +217,11 @@ def use_trajectory_graph(device):
     return nvidia_arch(device) == (8, 9) and supports_graph_replay()
 
 
-def use_row_amplitude_graph(x):
+def use_row_amplitude_graph(device, chains):
     """Capture only the row evaluation for short proposal batches."""
     return (
-        64 <= len(x) <= 2048
-        and nvidia_arch(x.device) in {(7, 0), (8, 9)}
+        64 <= chains <= 2048
+        and nvidia_arch(device) in {(7, 0), (8, 9)}
         and not torch.are_deterministic_algorithms_enabled()
     )
 

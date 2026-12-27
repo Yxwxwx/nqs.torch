@@ -256,7 +256,12 @@ class MCState:
             from nqs_torch._kernels.native.cuda.sampler_graph import sampler_graph_workspace
 
             sampler_graph = sampler_graph_workspace(
-                self._sampler_graph, device, min(64 << 20, workspace // 8)
+                self._sampler_graph,
+                device,
+                workspace // 8,
+                self.model if self.memory.tune else None,
+                self.sampler.n_chains,
+                sites,
             )
         self._sampler_graph = sampler_graph
         sampler_graph_bytes = sampler_graph.budget if sampler_graph is not None else 0

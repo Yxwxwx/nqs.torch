@@ -395,7 +395,7 @@ class MetropolisSampler:
             fused
             and evaluate is None
             and self._fp64_graph_enabled
-            and use_row_amplitude_graph(x)
+            and use_row_amplitude_graph(x.device, len(x))
             and getattr(model, "cuda_graph_safe", False) is True
             and isinstance(model, torch.nn.Module)
         ):

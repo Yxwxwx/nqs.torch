@@ -12,12 +12,14 @@ from nqs_torch._dispatch import (
     supports_graph_replay,
     use_fp64_sampler_graph,
     use_modern_inference_graph,
+    use_row_amplitude_graph,
     use_trajectory_graph,
 )
 from nqs_torch._native import native_operator
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.hilbert import Space
+from nqs_torch.memory import _forward_row_bytes
 from nqs_torch.models import NNBF
 from nqs_torch.sampler.rules import (
     CompositeRule,
@@ -33,6 +35,7 @@ from ._graph import has_plain_forward, model_graph_key, module_bindings
 
 _FP64_MAX_BLOCK_PROPOSALS = 12
 _FP64_FALLBACK_BLOCK_PROPOSALS = 8
+_TRAJECTORY_CHAINS = 256
 
 
 def _born_rule_key(rule):
@@ -55,11 +58,24 @@ class RowAmplitudeGraph:
     entry: tuple | None = None
     captures: int = 0
     replays: int = 0
+    budget: int = 0
+    reserved_growth: int = 0
+
+    @property
+    def charged_bytes(self):
+        return self.budget if self.entry is not None else 0
 
     def report(self):
-        return dict(
+        result = dict(
             entries=int(self.entry is not None), captures=self.captures, replays=self.replays
         )
+        if self.budget:
+            result.update(
+                planned_bytes=self.budget,
+                charged_bytes=self.charged_bytes,
+                reserved_growth_bytes=self.reserved_growth,
+            )
+        return result
 
     def _key(self, family, rows, scales, chunk_size):
         from nqs_torch._precision.runtime import precision_identity
@@ -96,11 +112,15 @@ class RowAmplitudeGraph:
     def bind(self, family, rows, scales, chunk_size, evaluate):
         key = self._key(family, rows, scales, chunk_size)
         if key is None:
+            if self.entry is None:
+                self.reserved_growth = 0
             return None
         with torch.cuda.device(rows.device):
             stream = torch.cuda.current_stream()
             if self.entry is None or self.entry[0] != key:
                 self.entry = None
+                if self.budget:
+                    before = torch.cuda.memory_reserved(rows.device)
                 fixed = rows.contiguous().clone()
                 shift = None if scales is None else scales.contiguous().clone()
                 graph = torch.cuda.CUDAGraph()
@@ -112,6 +132,12 @@ class RowAmplitudeGraph:
                         output = evaluate(family, fixed, shift, chunk_size)
                 stream.wait_stream(side)
                 output.record_stream(stream)
+                if self.budget:
+                    growth = max(0, torch.cuda.memory_reserved(rows.device) - before)
+                    if growth > self.budget:
+                        self.reserved_growth = 0
+                        return None
+                    self.reserved_growth = growth
                 self.entry = key, graph, fixed, shift, output
                 self.captures += 1
             _, graph, fixed, shift, output = self.entry
@@ -287,11 +313,24 @@ class SamplerGraphCache:
         }
 
 
-def sampler_graph_workspace(current, device, budget):
+def sampler_graph_workspace(current, device, budget, model, chains, sites):
     """Allocate or resize a bounded FP64 Metropolis graph cache for MCState MemoryPolicy."""
     if budget < (8 << 20) or not use_fp64_sampler_graph(device):
         return None
-    if current is None:
+    if chains > _TRAJECTORY_CHAINS:
+        # Long chain batches exceed the trajectory cache. Keep proposals and RNG eager.
+        if getattr(model, "cuda_graph_safe", False) is not True or not use_row_amplitude_graph(
+            device, chains
+        ):
+            return None
+        requested = (32 << 20) + 4 * chains * _forward_row_bytes(model, sites)
+        if requested > budget:
+            return None
+        if isinstance(current, RowAmplitudeGraph) and current.budget == requested:
+            return current
+        return RowAmplitudeGraph(budget=requested)
+    budget = min(64 << 20, budget)
+    if not isinstance(current, SamplerGraphCache):
         return SamplerGraphCache(budget=budget, max_entries=4)
     current.set_budget(budget)
     return current
@@ -313,7 +352,7 @@ def _rule_key(rule, space):
 
 def _sampler_graph_eligible(sampler, x, *, min_chains=64):
     return (
-        min_chains <= len(x) <= 256
+        min_chains <= len(x) <= _TRAJECTORY_CHAINS
         and x.is_contiguous()
         and type(sampler.space) is Space
         and not torch.is_grad_enabled()
