@@ -19,6 +19,10 @@ preconditioner = MinSR()
 
 Inspect active limits at any time via `state.memory_report()` (or pass `cache_info={}` to standalone `local_energy`).
 
+When a process limit drops below the existing CUDA pool, idle segments first
+cover the excess. The next plan can use the remaining capacity. The planner
+neither flushes the pool nor changes the caller's allocator settings.
+
 An omitted `LocalEnergyEstimator.chunk_size` lets a tuned NVIDIA `MCState`
 use its automatic forward tiles when the 4,096-row proposal window is unchanged.
 An explicit `chunk_size=4096` keeps that cap for values too. Standalone estimators

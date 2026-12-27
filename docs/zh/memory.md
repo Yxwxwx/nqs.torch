@@ -19,6 +19,9 @@ preconditioner = MinSR()
 
 随时调用 `state.memory_report()`（或向独立 `local_energy` 传入 `cache_info={}`）即可查看规划得到的各项分块与工作区上限。
 
+进程显存上限降到已有 CUDA 缓存池大小以下时，空闲段先抵扣超出的部分。
+下一次规划只使用抵扣后的可用空间。规划器不会清空缓存池或改动调用者设置的分配器上限。
+
 省略 `LocalEnergyEstimator.chunk_size` 时，NVIDIA 上启用自动分块和调优的
 `MCState` 可在保持 4,096 行提议窗口的前提下扩大前向分块。
 显式指定 `chunk_size=4096` 会同时限制前向分块。独立估计器和未开启规划的状态

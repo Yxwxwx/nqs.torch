@@ -55,7 +55,9 @@ class MemoryPolicy:
             fraction = torch.cuda.get_per_process_memory_fraction(device)
             if fraction < 1:
                 cap = int(torch.cuda.get_device_properties(device).total_memory * fraction)
-                free = min(free, max(0, cap - torch.cuda.memory_reserved(device)))
+                # A lowered cap can leave the old pool over budget. Credit idle
+                # segments against that deficit before offering new workspace.
+                free = min(free, cap - torch.cuda.memory_reserved(device))
         ceiling = resident + free
         if (
             reuse_segments
@@ -72,6 +74,7 @@ class MemoryPolicy:
                 and segment.get("segment_pool_id") == (0, 0)
                 and segment["active_size"] == 0
             )
+        ceiling = max(resident, ceiling)
         if self.budget_bytes == "auto":
             if device.type != "cuda":
                 return 2 << 30

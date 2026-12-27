@@ -408,6 +408,14 @@ def test_vmc_limit_credits_only_idle_public_segments(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 300)
     assert auto._limit(device, 100) == 280
+    # Lower the process ceiling to 500 with 600 idle and 200 live pool bytes.
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: "native")
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 800)
+    assert auto._limit(device, 100) == 100
+    assert auto._limit(device, 100, reuse_segments=True) == 370
+    assert memory.MemoryPolicy(800)._limit(device, 100, reuse_segments=True) == 400
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _: 1200)
+    assert auto._limit(device, 100, reuse_segments=True) == 100
 
 
 def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
