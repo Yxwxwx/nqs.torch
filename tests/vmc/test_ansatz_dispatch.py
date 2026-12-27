@@ -7,6 +7,31 @@ from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import LogLinearization, PreparedNeighbors, prepare_neighbors
 
 
+@pytest.mark.distributed
+def test_two_shards_balance_spatial_work_and_restore_every_row(distributed_device, monkeypatch):
+    from nqs_torch import wavefunction
+
+    plan = wavefunction.SpatialOrder()
+    monkeypatch.setattr(wavefunction, "use_balanced_spatial_split", lambda x: len(x) > 1)
+    for n in (128, 129):
+        # 64 spin arrangements have one common spatial occupation.
+        ids = torch.arange(n, device=distributed_device)
+        shift = torch.arange(7, device=ids.device)
+        digits = (ids[:, None] >> shift) & 1
+        x = torch.where(ids[:, None] < 64, 1 + digits, 3 * digits)
+        codes = (x << (2 * shift)).sum(1)
+        order = ids.roll(37)
+        rows, inverse, phase = plan(codes[order], partitions=2)
+        assert phase is None and torch.equal(rows[inverse], codes[order])
+        counts = []
+        for chunk in rows.tensor_split(2):
+            z = chunk[:, None] >> (2 * shift)
+            charge = (z & 1) + ((z >> 1) & 1)
+            counts.append(len(torch.unique_consecutive(charge, dim=0)))
+        assert abs(counts[0] - counts[1]) <= 1
+        assert sum(counts) <= 1 + len(torch.unique((x & 1) + (x >> 1), dim=0))
+
+
 def test_registration_inherits_declines_and_propagates_errors():
     class External:
         def prepare_neighbors(self, x, *, n_neighbors):

@@ -8,7 +8,7 @@ from typing import Callable, NamedTuple
 import torch
 from torch import Tensor
 
-from ._dispatch import use_compact_spin_keys
+from ._dispatch import use_balanced_spatial_split, use_compact_spin_keys
 from ._extensions import _operation
 
 
@@ -57,7 +57,19 @@ class SpatialOrder:
         else:
             codes, inverse, phase = self._representatives(codes)
             order = self._charges(codes).argsort()
-        if partitions > 1:
+        if partitions == 2 and use_balanced_spatial_split(codes):
+            # Rotate the ordered rows to balance both ket count and spatial network work.
+            charges = self._charges(codes[order])
+            starts = torch.ones_like(charges, dtype=torch.int32)
+            starts[1:] = charges[1:] != charges[:-1]
+            groups = starts.cumsum(0, dtype=torch.int32)
+            # A cut through a charge run requires that charge on both ranks.
+            cuts = 2 * groups - starts
+            half = (len(order) + 1) // 2
+            shift = (cuts[half:] - cuts[:-half] - groups[-1]).abs().argmin()
+            pos = torch.arange(len(order), device=order.device) + shift
+            order = order[torch.where(pos < len(order), pos, pos - len(order))]
+        elif partitions > 1:
             # Adjacent regions can differ sharply in the number of distinct charges.
             tiles = torch.tensor_split(order, 8 * partitions)
             order = torch.cat([tile for i in range(partitions) for tile in tiles[i::partitions]])

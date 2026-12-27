@@ -266,6 +266,15 @@ def use_spatial_inference(x, execution):
     )
 
 
+def use_balanced_spatial_split(codes):
+    """Count charge runs for large paired Ada tiles within the int32 prefix range."""
+    return (
+        65536 <= len(codes) < 1 << 30
+        and nvidia_arch(codes.device) == (8, 9)
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 def use_compact_spin_keys(codes, sites):
     """Pack two charge bits and one spin bit per site in a nonnegative int64."""
     return (
