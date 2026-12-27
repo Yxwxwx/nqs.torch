@@ -577,7 +577,7 @@ class MultiState:
             and getattr(preconditioner, "_replicated_tangent", False)
         ):
             cap = preconditioner.memory_budget_bytes
-            available = workspace if cap == "auto" else min(workspace, cap)
+            available = workspace if cap in (None, "auto") else min(workspace, cap)
             factor_workspace = min(neighbor_workspace, max(0, available - solver_extra_bytes))
 
         stage_objective_bytes = (

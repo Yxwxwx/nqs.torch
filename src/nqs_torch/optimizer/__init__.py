@@ -45,8 +45,6 @@ def _derivatives(model, estimate, chunk_size):
 
 
 def _require_workspace(work, budget, device, parallel):
-    if budget == "auto":
-        raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
     total = work + compute_operand_bytes()
     maximum = parallel.max_(torch.tensor(total, device=device, dtype=torch.int64)).item()
     if maximum > budget:
@@ -80,6 +78,15 @@ class _EnergySR:
             else self.diag_shift
         )
 
+    def _budget(self, available=None):
+        """Inherit the active plan, retaining the standalone 256 MiB default."""
+        cap = self.memory_budget_bytes
+        if available is not None:
+            return available if cap in (None, "auto") else min(cap, available)
+        if cap == "auto":
+            raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on the state")
+        return 1 << 28 if cap is None else cap
+
     def _energy_target(self, centered):
         if self.phase_scale == 1.0 or not centered.is_complex():
             return 2 * centered
@@ -91,7 +98,7 @@ class SR(_EnergySR):
     """Build a dense global parameter metric and solve using a diagonal shift."""
 
     diag_shift: float = 1e-3
-    memory_budget_bytes: int = 1 << 28
+    memory_budget_bytes: int | None = None
 
     layer_groups: tuple[tuple[int, ...], ...] | None = field(default=None, kw_only=True)
     solver: Literal["lsmr"] | None = field(default=None, kw_only=True)
@@ -227,9 +234,10 @@ class SR(_EnergySR):
     def _solve(self, model, estimate, gradient, chunk_size, parallel):
         derivatives = _derivatives(model, estimate, chunk_size)
         p, b = derivatives.n_parameters, len(derivatives.x)
+        budget = self._budget()
         _require_workspace(
             64 * b * p + (24 * p * p if self.layer_groups is None and self.solver is None else 0),
-            self.memory_budget_bytes,
+            budget,
             derivatives.x.device,
             parallel,
         )
@@ -247,18 +255,16 @@ class SR(_EnergySR):
                 b,
                 rhs,
                 target,
-                self.memory_budget_bytes,
+                budget,
             ), rhs
         if self.solver == "lsmr":
             target = qgt.realify(self._energy_target(estimate.centered_values))
             design = QGT.from_design(qgt.design, parallel=parallel, complex_rows=False)
-            return self._least_squares(
-                design, target, self.memory_budget_bytes, self._shift(qgt)
-            ), rhs
+            return self._least_squares(design, target, budget, self._shift(qgt)), rhs
         return qgt.solve(
             rhs,
             diag_shift=self._shift(qgt),
-            memory_budget_bytes=self.memory_budget_bytes,
+            memory_budget_bytes=budget,
         ), rhs
 
 
@@ -267,7 +273,7 @@ class MinSR(_EnergySR):
     """Dense sample-space SR, transposing row shards to columns across ranks."""
 
     diag_shift: float = 1e-3
-    memory_budget_bytes: int | Literal["auto"] = 1 << 28
+    memory_budget_bytes: int | Literal["auto"] | None = None
     gram_storage: Literal["replicated", "sharded", "auto"] = field(
         default="replicated", kw_only=True
     )
@@ -446,9 +452,7 @@ class MinSR(_EnergySR):
         )
         compute_bytes = compute_operand_bytes()
         replicated = operand_bytes + 24 * global_rows**2 + compute_bytes
-        budget = self.memory_budget_bytes
-        if budget == "auto":
-            raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
+        budget = self._budget()
         # All ranks need the same storage layout and collective tiling.
         if parallel.group is not None:
             replicated, neg_budget = parallel.max_(
@@ -566,16 +570,12 @@ class MinSR(_EnergySR):
         return finish(coefficients[offset : offset + len(rows)], iterations, dual)
 
     def _factored(self, derivatives, estimate, gradient, parallel, *, target=None, euclidean=False):
-        if self.memory_budget_bytes == "auto":
-            raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         layout, metadata = optional_collective(
             log_derivative_factors,
             parallel,
             derivatives.x.device,
             derivatives.model,
-            metadata=factor_metadata(
-                derivatives.x, self.memory_budget_bytes, compute_operand_bytes()
-            ),
+            metadata=factor_metadata(derivatives.x, self._budget(), compute_operand_bytes()),
         )
         if layout is None:
             return None
@@ -686,6 +686,7 @@ class MinSR(_EnergySR):
 
     def _dense_qgt(self, derivatives, estimate, parallel):
         p, b = derivatives.n_parameters, len(derivatives.x)
+        budget = self._budget()
         if (
             parallel.size == 1
             and self._replicated_cholesky
@@ -695,9 +696,6 @@ class MinSR(_EnergySR):
         ):
             # Signed amplitudes can have complex logs with identically zero
             # phase tangents. Form one real Jacobian and center it in place.
-            budget = self.memory_budget_bytes
-            if budget == "auto":
-                raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
             available = budget - compute_operand_bytes() - 8 * b * p
             derivatives.chunk_size = min(derivatives.chunk_size, max(1, available // (48 * p)))
             work = max(
@@ -714,14 +712,12 @@ class MinSR(_EnergySR):
         counts = parallel.row_counts(2 * b, derivatives.x.device)
         n = sum(counts)
         width = parallel.partition(p)[1]
-        if self.memory_budget_bytes == "auto":
-            raise ValueError("memory_budget_bytes='auto' requires a MemoryPolicy on MCState")
         operand_bytes = 96 * max(counts) // 2 * p + 8 * n * width
         layout = self._layout(
             counts,
             parallel,
             operand_bytes + 24 * n**2,
-            self.memory_budget_bytes,
+            budget,
             device=derivatives.x.device,
         )
         gram_bytes = 8 * n * (max(layout.counts) + 11) if layout.sharded else 24 * n**2
@@ -731,7 +727,7 @@ class MinSR(_EnergySR):
             # Centering and solving each use at most three B x P complex
             # buffers for the scalar-shift path, after jacrev has returned.
             jacobian_bytes = 16 * b * p
-            available = self.memory_budget_bytes - compute_operand_bytes() - jacobian_bytes
+            available = budget - compute_operand_bytes() - jacobian_bytes
             rows = max(1, available // (96 * p))
             derivatives.chunk_size = min(derivatives.chunk_size, rows)
             work = max(
@@ -742,11 +738,11 @@ class MinSR(_EnergySR):
         if (
             self.gram_storage == "auto"
             and self.solver != "cholesky"
-            and work + compute_operand_bytes() > self.memory_budget_bytes
+            and work + compute_operand_bytes() > budget
         ):
             # Implicit dual fallback needs only row-sharded Jacobian/design + O(P) workspace.
             work = 96 * b * p + 64 * p
-        _require_workspace(work, self.memory_budget_bytes, derivatives.x.device, parallel)
+        _require_workspace(work, budget, derivatives.x.device, parallel)
         jacobian = before_collective(derivatives.jacobian)
         # Signed real amplitudes can have complex logs but zero phase derivatives.
         # Above the tiled Gram threshold a single exact check avoids forming

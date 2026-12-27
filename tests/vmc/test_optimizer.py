@@ -469,6 +469,20 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     assert isinstance(plan, dict)
     assert 0 < plan["estimator_budget_bytes"] < 4 << 20
     assert plan["optimizer_bytes"] > 0
+    for solver_type in (SR, MinSR):
+        for cap in (None, 2 << 20):
+            vmc = build(MemoryPolicy(1 << 30))
+            vmc.preconditioner = solver_type(0.1, memory_budget_bytes=cap)
+            result = vmc.step()
+            assert result.solver_residual < 1e-12
+            resolved = vmc.state.memory_report()["plan"]
+            assert resolved["derivative_budget_bytes"] > 1 << 28
+            assert resolved["solver_budget_bytes"] == (cap or resolved["derivative_budget_bytes"])
+            assert vmc.preconditioner.memory_budget_bytes == cap
+            torch.testing.assert_close(vmc.state.model.theta, original.state.model.theta)
+        assert solver_type()._budget() == 1 << 28
+    with pytest.raises(ValueError, match="requires a MemoryPolicy"):
+        MinSR(memory_budget_bytes="auto")._budget()
     batch = SampleBatch(torch.tensor([[1], [0], [0]]))
     before = original.state.estimate(H, estimator=original.estimator, samples=batch)
     after = managed.state.estimate(H, estimator=managed.estimator, samples=batch)

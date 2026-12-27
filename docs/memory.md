@@ -14,10 +14,19 @@ state = MCState(
     sampler, model, n_samples=1024, chunk_size="auto", memory=MemoryPolicy(budget_bytes=8 << 30)
 )
 estimator = LocalEnergyEstimator(chunk_size="auto", amplitude_cache_bytes="auto")
-preconditioner = MinSR(memory_budget_bytes="auto")
+preconditioner = MinSR()
 ```
 
 Inspect active limits at any time via `state.memory_report()` (or pass `cache_info={}` to standalone `local_energy`).
+
+With `memory_budget_bytes` omitted or set to `None`, `SR` and `MinSR` inherit
+the solver workspace from a memory-managed VMC or excited-state step. Workers
+use the smallest available budget. A number sets a hard upper limit even on
+a larger device. Use `memory_budget_bytes=256 << 20` to retain the old cap.
+Without a state plan, including standalone solver calls and the internal
+solves of `AdamSR` and `MARCH`, the default stays at 256 MiB. Explicit
+`MinSR(memory_budget_bytes="auto")` requires a state plan. These budgets
+allow larger temporary arrays when needed. They do not preallocate the GPU.
 
 ## Lifecycle accounting and stage sizing
 

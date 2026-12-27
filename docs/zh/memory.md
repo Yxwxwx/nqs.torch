@@ -14,10 +14,17 @@ state = MCState(
     sampler, model, n_samples=1024, chunk_size="auto", memory=MemoryPolicy(budget_bytes=8 << 30)
 )
 estimator = LocalEnergyEstimator(chunk_size="auto", amplitude_cache_bytes="auto")
-preconditioner = MinSR(memory_budget_bytes="auto")
+preconditioner = MinSR()
 ```
 
 随时调用 `state.memory_report()`（或向独立 `local_energy` 传入 `cache_info={}`）即可查看规划得到的各项分块与工作区上限。
+
+省略 `memory_budget_bytes` 或传入 `None` 时，`SR` 和 `MinSR` 默认继承
+VMC 或激发态训练当前步骤的求解工作区预算。多卡共同采用最小可用值。
+显式数字始终为上限，可设置 `memory_budget_bytes=256 << 20` 保留原来的上限。
+没有状态规划时，独立调用求解器以及 `AdamSR` 和 `MARCH` 内部求解的默认值仍为
+256 MiB。显式指定 `MinSR(memory_budget_bytes="auto")` 要求状态开启显存规划。
+预算决定可用工作区的大小，实际分配量取决于本步所需的临时张量。
 
 ## 全生命周期记账与分块校准
 

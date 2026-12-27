@@ -1255,9 +1255,12 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
                 chunk_size=512,
             )
             single.set_fixed_batch(ev.measure)
+            limited = MinSR(diag_shift=0.02, memory_budget_bytes=2 << 20)
+            tight = single.plan_memory(op, objective=obj, preconditioner=limited, need_tangent=True)
+            assert tight["factor_workspace_bytes"] <= limited.memory_budget_bytes
             solver = MinSR(diag_shift=0.02)
             plan = single.plan_memory(op, objective=obj, preconditioner=solver, need_tangent=True)
-            assert 0 < plan["factor_workspace_bytes"] <= solver.memory_budget_bytes
+            assert 0 < plan["factor_workspace_bytes"] <= plan["local_solver_budget_bytes"]
             with monkeypatch.context() as patch:
                 patch.setattr(
                     _nes, "parameter_vjp_from_output", lambda *args: pytest.fail("redundant VJP")

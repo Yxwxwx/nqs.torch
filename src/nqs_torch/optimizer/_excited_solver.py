@@ -278,11 +278,7 @@ def solve_natural_gradient(
 
         def _check_sr_budget() -> int:
             _check_tangent(tangent)
-            budget = (
-                preconditioner.memory_budget_bytes
-                if memory_budget_bytes is None
-                else min(preconditioner.memory_budget_bytes, memory_budget_bytes)
-            )
+            budget = preconditioner._budget(memory_budget_bytes)
             p = (
                 tangent.n_parameters
                 if preconditioner.layer_groups is None and preconditioner.solver is None
@@ -325,19 +321,8 @@ def solve_natural_gradient(
                 raise ValueError(
                     "MinSR requires an explicit realified Euclidean target y with X^T y = force"
                 )
-            solver = preconditioner
-            if solver.memory_budget_bytes == "auto":
-                if memory_budget_bytes is None:
-                    raise ValueError(
-                        "MinSR(memory_budget_bytes='auto') requires a MemoryPolicy on MultiState"
-                    )
-                solver = replace(solver, memory_budget_bytes=memory_budget_bytes)
-            elif memory_budget_bytes is not None:
-                solver = replace(
-                    solver,
-                    memory_budget_bytes=min(solver.memory_budget_bytes, memory_budget_bytes),
-                )
-            eff_budget = int(solver.memory_budget_bytes)
+            eff_budget = int(preconditioner._budget(memory_budget_bytes))
+            solver = replace(preconditioner, memory_budget_bytes=eff_budget)
             return solver, target.to(torch.float64), eff_budget
 
         solver, local_target, budget = before_collective(_check_minsr_inputs)

@@ -39,6 +39,13 @@ class _AdaptiveSR(torch.optim.Optimizer):
                 raise ValueError(
                     "adaptive SR requires SR or MinSR with explicit memory budgets and phase_scale=1"
                 )
+        # These two standalone solves also persist their numeric limits in checkpoints.
+        if self.vanilla.memory_budget_bytes is None:
+            self.vanilla = replace(self.vanilla, memory_budget_bytes=self.vanilla._budget())
+        if self.correction.memory_budget_bytes is None:
+            self.correction = replace(
+                self.correction, memory_budget_bytes=self.correction._budget()
+            )
         if getattr(self.vanilla, "layer_groups", None) != getattr(
             self.correction, "layer_groups", None
         ):
