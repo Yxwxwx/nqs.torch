@@ -81,14 +81,20 @@ def occupied_projection(x, weight, bias, occupations, order, workspace):
     """Bound both integer panels, powers, row indices, counts and retry flags."""
     batch, sites = occupations.shape
     width = len(weight) // sites
-    panel = min(batch, 8192)
     m, n = 32, 16
-    scratch = (
-        (panel + len(weight)) * (10 * x.shape[1] + 4)
-        + 4 * sites * (panel + 1)
-        + triton.cdiv(panel, m) * sites * triton.cdiv(width, n)
-    )
-    if scratch > workspace:
+    # Keep the ten input digits within 50 MiB for reuse across occupied sites on Ada.
+    for limit in (20480, 16384, 12288, 8192):
+        panel = min(batch, limit)
+        if panel * x.shape[1] > (5 << 20):
+            continue
+        scratch = (
+            (panel + len(weight)) * (10 * x.shape[1] + 4)
+            + 4 * sites * (panel + 1)
+            + triton.cdiv(panel, m) * sites * triton.cdiv(width, n)
+        )
+        if scratch <= workspace:
+            break
+    else:
         return None
     with torch.cuda.device(x.device):
         result = x.new_zeros((batch, len(weight)))

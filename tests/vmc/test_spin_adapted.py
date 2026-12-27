@@ -1920,8 +1920,10 @@ def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypa
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
         pytest.skip("Ada spatial products")
     pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import spatial
+
     gen = torch.Generator(device=device).manual_seed(938)
-    batch, sites, sets, order, width = 8257, 12, 3, 5, 128
+    batch, sites, sets, order, width = 12545, 12, 3, 5, 128
     layer = nn.Linear(width, sets * sites * order, device=device, dtype=torch.float64)
     layer.weight.uniform_(-0.125, 0.125, generator=gen)
     layer.bias.uniform_(-1, 1, generator=gen)
@@ -1953,7 +1955,21 @@ def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypa
         x.untyped_storage().nbytes() + occ.untyped_storage().nbytes() + 8 * batch * len(layer.bias)
     )
     assert evaluate(live + 4 * sites * (batch + 1)) is None
-    actual = evaluate(1 << 28)
+    split = spatial._digits
+    panels = []
+
+    def record(tensor):
+        panels.append(len(tensor))
+        return split(tensor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spatial, "_digits", record)
+        actual = evaluate(1 << 28)
+        assert panels == [len(layer.bias), batch]
+        panels.clear()
+        narrow = evaluate(live + (12 << 20))
+        assert panels == [len(layer.bias), 8192, batch - 8192]
+        torch.testing.assert_close(narrow, actual, rtol=0, atol=0, equal_nan=True)
     ref = torch.where(occ[:, None, :, None] != 0, reshape(layer(x)), 0)
     torch.testing.assert_close(actual, ref, rtol=2e-12, atol=2e-13, equal_nan=True)
     torch.testing.assert_close(actual, evaluate(1 << 28), rtol=0, atol=0, equal_nan=True)

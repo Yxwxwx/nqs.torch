@@ -39,6 +39,10 @@ per site and hidden width 128–512 divisible by 64. Hooks, AD, explicit
 precision overrides and insufficient workspace retain the ordinary paths.
 Use `execution="torch"` on the model to request the PyTorch implementation.
 
+With spare workspace, narrow projections process up to 20,480 rows at a time.
+The planner limits the input digits to 50 MiB for cache reuse and includes
+the weight digits, exponents, row indices, counts and retry flags in the budget.
+
 Each input and weight row has a power-of-two scale. Ten signed base-256 digits
 encode each scaled input exactly. The occupied projection accumulates the
 first ten product diagonals in int32, with at most $10H\cdot128^2$ per
