@@ -43,6 +43,7 @@ def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
         or size[0] * sites * order != len(layer.bias)
         or order * 2 > sites
         or not 16 <= order * size[0] <= 64
+        or (batch < 4096 and order * size[0] < 32)
         or order * size[0] % 8
         or not 256 <= hidden.shape[1] <= 512
         or hidden.shape[1] % 16
@@ -110,9 +111,13 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
                     x = bias_silu_(x @ layer.weight.T, layer.bias)
                 i += 2
                 continue
-            # Short batches can use a different reduction order in the dense tail.
-            if len(x) >= 4096 and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
-                if linear is not None and 64 <= x.shape[1] <= 128 and 96 <= len(layer.bias) <= 320:
+            if len(x) >= 2048 and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
+                if (
+                    len(x) >= 4096
+                    and linear is not None
+                    and 64 <= x.shape[1] <= 128
+                    and 96 <= len(layer.bias) <= 320
+                ):
                     return nxt(
                         linear(x.detach(), layer.weight.detach(), layer.bias.detach(), False)
                     )

@@ -1704,12 +1704,19 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
             spatial_forward(net, x, "auto", order=order, budget=1 << 30), 2 * ref
         )
     assert calls == [len(x)]
+    for count in (2047, 2048, 2713):
+        values = spatial_forward(net, x[:count], "auto", order=order, budget=1 << 30)
+        dense = net(x[:count])
+        if count >= 2048:
+            dense = torch.where(x[:count, None, :, None] != 0, dense, 0)
+        torch.testing.assert_close(values, dense, atol=2e-13, rtol=2e-13)
+    assert calls == [len(x), 2048, 2713]
     # Compare the complete spin sum with dense execution on these same physical states.
     gen = torch.Generator(device=device).manual_seed(501)
     ids = torch.randint(model.space.index.dimension, (7103,), generator=gen, device=device)
     rows = model.space.index.unrank(ids)
     y = model.amplitude(rows)
-    assert len(calls) > 1
+    assert len(calls) > 3
     monkeypatch.setattr(
         _native,
         "native_operator",
