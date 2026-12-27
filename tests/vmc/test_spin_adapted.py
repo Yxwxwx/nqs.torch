@@ -1747,7 +1747,7 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
         for param in net.parameters():
             param.normal_(generator=gen)
         net[2].bias.copy_(torch.linspace(-850.0, 850.0, width, device=device))
-        budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) + sites * (3 + features)) * width
+        budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) + 3 * sites) * width
 
         def check(limit=budget):
             actual = spatial_forward(net, cfg, "auto", budget=limit)
@@ -2048,13 +2048,13 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
         )
     assert calls == [len(x)]
     ada = torch.cuda.get_device_capability(device) == (8, 9)
-    for count in (1023, 2047, 2048, 2713):
+    for count in (255, 256, 1023, 2047, 2048, 2713):
         values = spatial_forward(net, x[:count], "auto", order=order, budget=1 << 30)
         dense = net(x[:count])
-        if count >= (1024 if ada else 2048):
+        if count >= (256 if ada else 2048):
             dense = torch.where(x[:count, None, :, None] != 0, dense, 0)
         torch.testing.assert_close(values, dense, atol=2e-13, rtol=2e-13)
-    assert calls == ([len(x), 2047, 2048, 2713] if ada else [len(x), 2048, 2713])
+    assert calls == ([len(x), 256, 1023, 2047, 2048, 2713] if ada else [len(x), 2048, 2713])
     # Compare the complete spin sum with dense execution on these same physical states.
     gen = torch.Generator(device=device).manual_seed(501)
     ids = torch.randint(model.space.index.dimension, (7103,), generator=gen, device=device)
@@ -2109,12 +2109,22 @@ def test_short_spatial_panels_preserve_spin_sums_and_workspace(distributed_devic
 
     gen = torch.Generator(device=device).manual_seed(158)
     torch.manual_seed(81)
-    for electrons in (10, 30):
+    for electrons, width in ((10, 128), (30, 128), (30, 256)):
         model = SpinAdaptedNNBF(
-            _sz(20, electrons, 0), two_s=0, hidden_sizes=(128,), decomposition="singlet_quadrature"
+            _sz(20, electrons, 0),
+            two_s=0,
+            hidden_sizes=(width,),
+            decomposition="singlet_quadrature",
         ).to(device)
         ids = torch.randint(model.space.index.dimension, (321,), generator=gen, device=device)
         rows = model.space.index.unrank(ids)
+        calls.clear()
+        with _inference_workspace(1):
+            dense = model.amplitude(rows)
+        eager = model.amplitude(rows)
+        assert calls == ([("native", len(rows))] if width == 256 else [])
+        torch.testing.assert_close(eager, dense, atol=1e-15, rtol=2e-11)
+        assert torch.equal(eager == 0, dense == 0)
         with graph_kernels():
             for size, kernel in ((255, "native"), (256, "triton"), (321, "triton")):
                 calls.clear()

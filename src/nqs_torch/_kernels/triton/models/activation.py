@@ -49,6 +49,24 @@ def bias_silu_(values, bias):
     return values
 
 
+@triton.jit
+def _site_table(E, W, T, S: tl.constexpr, H: tl.constexpr, D: tl.constexpr):
+    # Read each vector once for the three possible occupations.
+    i = tl.program_id(0) * 128 + tl.arange(0, 128)
+    empty = tl.full((128,), 0.0, tl.float64)
+    single = empty
+    double = empty
+    for j in tl.static_range(D):
+        value = tl.load(W + i * D + j, i < S * H, 0.0)
+        empty = tl.fma(value, tl.load(E + j), empty)
+        single = tl.fma(value, tl.load(E + D + j), single)
+        double = tl.fma(value, tl.load(E + 2 * D + j), double)
+    slot = T + (i % S) * (3 * H) + i // S
+    tl.store(slot, empty, i < S * H)
+    tl.store(slot + H, single, i < S * H)
+    tl.store(slot + 2 * H, double, i < S * H)
+
+
 @triton.jit(do_not_specialize=["rows"])
 def _site_silu(X, T, B, Y, rows, SITES: tl.constexpr, WIDTH: tl.constexpr):
     i = tl.program_id(0) * 4 + tl.arange(0, 4)
@@ -71,7 +89,10 @@ def site_silu(x, embedding, weight, bias):
     rows, sites = x.shape
     width = len(bias)
     with torch.cuda.device(x.device):
-        table = embedding @ weight.view(width, sites, -1).permute(1, 2, 0)
+        table = weight.new_empty((sites, 3, width))
+        _site_table[(triton.cdiv(sites * width, 128),)](
+            embedding, weight, table, sites, width, embedding.shape[1]
+        )
         result = weight.new_empty((rows, width))
         _site_silu[(triton.cdiv(rows, 4), width // 32)](x, table, bias, result, rows, sites, width)
     return result

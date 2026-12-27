@@ -253,10 +253,18 @@ def modern_fp64_lu_shape(order, count):
     return 8 <= order <= 32 and 128 <= count <= 4096
 
 
-def use_spatial_inference(x, execution):
-    """Allow fused spatial inference kernels on large batches and inside graph replay."""
+def use_spatial_inference(x, execution, *, projection_features=0):
+    """Select fused inference for large tiles, captured runs and wide Ada projections."""
     return (
-        (len(x) >= 1024 or (len(x) >= 64 and _GRAPH_KERNELS.get()))
+        (
+            len(x) >= 1024
+            or (len(x) >= 64 and _GRAPH_KERNELS.get())
+            or (
+                len(x) >= 256
+                and 256 <= projection_features <= 512
+                and nvidia_arch(x.device) == (8, 9)
+            )
+        )
         and execution == "auto"
         and spatial_tile_rows(x.device) is not None
         and not torch.is_grad_enabled()

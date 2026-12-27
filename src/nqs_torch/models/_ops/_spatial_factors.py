@@ -36,7 +36,7 @@ def _linear_fp64(layer, x, embedding=None):
 
 
 def _embedded_projection(layers, x, budget):
-    if len(layers) < 4 or len(x) < 1024 or nvidia_arch(x.device) != (8, 9):
+    if len(layers) < 4 or len(x) < 256 or nvidia_arch(x.device) != (8, 9):
         return None
     embed, flatten, linear, activation = layers[:4]
     if (
@@ -58,10 +58,8 @@ def _embedded_projection(layers, x, budget):
         or width % 32
     ):
         return None
-    # The table and a possible contiguous copy of the weights overlap the output.
-    peak = _storage_bytes(x.device, (x,)) + 8 * (
-        len(x) * width + 3 * x.shape[1] * width + linear.weight.numel()
-    )
+    # The table and output coexist, and the input can be a view of a larger batch.
+    peak = _storage_bytes(x.device, (x,)) + 8 * (len(x) + 3 * x.shape[1]) * width
     if peak > budget:
         return None
     from nqs_torch._kernels.triton.models.activation import site_silu
@@ -129,9 +127,15 @@ def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
 
 def spatial_forward(net, x, execution, *, order=None, budget=0):
     """Apply optional epilogues only to plain sequential inference layers."""
+    if type(net) is not nn.Sequential:
+        return precision_forward(net, x)
+    features = 0
+    if order and 8 <= order <= 16 and 256 <= len(x) < 1024 and len(net) >= 2:
+        projection = net[-2]
+        if type(projection) is nn.Linear:
+            features = projection.in_features
     if (
-        type(net) is not nn.Sequential
-        or not use_spatial_inference(x, execution)
+        not use_spatial_inference(x, execution, projection_features=features)
         or precision_identity() is not None
         or not has_plain_tree(net)
     ):
