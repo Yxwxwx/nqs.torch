@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from math import isfinite
+from operator import index
 
 import torch
 
-from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
+from nqs_torch._precision.failure import (
+    NumericalSolverError,
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ReplicatedGram, realify_residual
 
@@ -172,7 +179,7 @@ def solve_natural_gradient(
     parallel: SampleParallel = SampleParallel(),
     memory_budget_bytes: int | None = None,
 ) -> SolveResult:
-    """Solve (G + R) d = force using an existing SR, MinSR, or MatrixFreeSR preconditioner.
+    """Solve (G + R) d = force using a built-in or an external tangent solver.
 
     Never reconstructs a single-state energy RHS. Uses ``QGT.from_design(X, complex_rows=False)``
     with ``euclidean=True`` for MinSR (reusing replicated/sharded/implicit dual solvers),
@@ -191,6 +198,47 @@ def solve_natural_gradient(
                 parallel=parallel,
                 memory_budget_bytes=memory_budget_bytes,
             )
+    solve = getattr(preconditioner, "solve_tangent", None)
+    if solve is not None:
+        before_collective(_check_tangent, tangent)
+
+        def external():
+            result = solve(
+                force=force,
+                tangent=tangent,
+                target=target,
+                parallel=parallel,
+                memory_budget_bytes=memory_budget_bytes,
+            )
+            if not isinstance(result, SolveResult):
+                raise TypeError("solve_tangent must return SolveResult")
+            vector = result.direction
+            if (
+                not isinstance(vector, torch.Tensor)
+                or vector.shape != force.shape
+                or vector.device != force.device
+                or vector.dtype != torch.float64
+                or vector.layout != torch.strided
+                or index(result.iterations) < 0
+            ):
+                raise ValueError("solve_tangent returned invalid direction or iterations")
+            errors = (
+                result.residual,
+                result.dual_residual,
+                result.estimated_primal_residual,
+                result.independently_recomputed_residual,
+            )
+            if (
+                result.residual is None
+                or any(not isfinite(e) or e < 0 for e in errors if e is not None)
+                or not vector.isfinite().all()
+            ):
+                raise NumericalSolverError(
+                    "solve_tangent returned an invalid residual or direction"
+                )
+            return result
+
+        return before_collective(external)
     if isinstance(preconditioner, MatrixFreeSR):
         before_collective(_check_tangent, tangent)
         shift = _tangent_shift(preconditioner, tangent, force, parallel)
@@ -373,5 +421,5 @@ def solve_natural_gradient(
 
     raise TypeError(
         f"unsupported natural-gradient preconditioner {type(preconditioner).__name__}; "
-        "expected SR, MinSR, or MatrixFreeSR"
+        "expected SR, MinSR, MatrixFreeSR, or solve_tangent"
     )

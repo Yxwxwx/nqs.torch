@@ -231,6 +231,23 @@ def test_groups_uneven_shards(distributed_device):
 
 
 @pytest.mark.distributed
+def test_external_solver_coordinates_invalid_result(distributed_device):
+    from nqs_torch.optimizer.solver import SolveResult
+
+    parallel = SampleParallel(dist.group.WORLD)
+    force = torch.ones(2, device=distributed_device, dtype=torch.float64)
+
+    class External:
+        def solve_tangent(self, *, force, **kwargs):
+            return SolveResult(force[:1] if parallel.rank else force, 0.0, 1)
+
+    with pytest.raises((ValueError, RuntimeError), match="(invalid direction|another rank)"):
+        solve_natural_gradient(
+            External(), tangent=SimpleNamespace(), force=force, target=None, parallel=parallel
+        )
+
+
+@pytest.mark.distributed
 def test_factored_relative_trace(distributed_device, monkeypatch):
     from nqs_torch.gradient._log_derivatives import LogDerivatives
     from nqs_torch.hilbert import Q, Space

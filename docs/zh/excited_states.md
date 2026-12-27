@@ -122,6 +122,10 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 ## 自然梯度求解、显存预检与事务级原子步
 
+可将无状态对象传给 `ExcitedVMC(preconditioner=...)`。对象只需实现 `solve_tangent(*, force, tangent, target, parallel, memory_budget_bytes)`。在参数空间求解时使用全局实数力和 `tangent.matvec(v)`。在样本空间求解时，如有 `target`，它是本进程的欧氏右端项。返回 `nqs_torch.optimizer.solver.SolveResult`，其中包含与力同设备、同形状的扁平 FP64 方向、有限相对残差和迭代次数。所有进程须按同一顺序参加集合通信。驱动会在更新前协调失败并拒绝无效结果。额外的求解器配置可通过 `checkpoint_metadata()` 纳入恢复检查。
+
+用 `tangent_workspace(sizes, rows, samples, ranks)` 声明显存需求。输入分别是各张量的实参数量、本地设计矩阵行数、本地采样单元数和进程数。返回模式与额外工作区字节数的二元组。显式构建设计矩阵用 `"dense"`，仅做切空间乘积用 `"matrix_free"`，能切换到更省内存的表示时用 `"bounded"`。求解过程须遵守各进程协商后的 `memory_budget_bytes`，包括矩阵构造临时量。估算阶段只做本地计算。
+
 - **自然梯度与位移监控。** `ExcitedVMC` 统一支持 `SR`（稠密 $P\times P$）、`MinSR`（复制式 Cholesky、独立态参数分块 Cholesky 配合 `verify_blocked_residual`、多卡 `gram_storage="sharded"` CG 与免显式 Gram 隐式对偶 CG）以及 `MatrixFreeSR`（纯 JVP/VJP CG，绝不构造设计矩阵）；可搭配标准 `SGD`、`AdamW` 或对学习率加权位移全局限幅保向的 `nqs_torch.optimizer.BoundedSGD(params, lr=..., max_displacement=...)`。调用 `engine.step(monitor_update=True)` 可同时记录优化器前的 `direction_norm` 与参数实际变化的 `displacement_norm`。
 - **无死锁分阶段显存规划。** `MultiState` 将无 collective 的本地阶段峰值核算（常驻权重、冻结参考态、事务快照、目标缓冲、设计矩阵构造、邻居分块及优化器状态）与跨 rank 预算归约解耦，杜绝单卡超预算引发通信挂起；可通过 `state.memory_report()` 查看 `neighbor_chunk_size` 与 `neighbor_workspace_bytes`。
 - **默认原子事务步（`atomic_step=True`）。** 每步 `step()` 自动为参数、buffer、梯度、优化器状态、采样链、全部 RNG 流与调度器建立快照：仅已分类的 `NumericalFailure` 进入 `max_retries` 有界重试（按尝试号确定性推进随机流，超限后完整恢复入步状态），而 OOM 与普通异常立即全 rank 一致回滚并抛出；`run()` 的 callback 严格置于提交后边界。

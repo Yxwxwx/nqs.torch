@@ -111,7 +111,7 @@ class SR(_EnergySR):
                 raise ValueError("layer_groups must partition consecutive trainable tensor indices")
             object.__setattr__(self, "layer_groups", groups)
 
-    def _tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(self, sizes, rows, samples, ranks):
         """Estimate the largest parameter block while the real design is live."""
         width = sum(sizes)
         work = 0
@@ -293,7 +293,7 @@ class MinSR(_EnergySR):
     def _replicated_cholesky(self):
         return self.gram_storage == "replicated" and self.solver == "cholesky"
 
-    def _tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(self, sizes, rows, samples, ranks):
         """Allow a blocked or implicit solve when the planned design exceeds the budget."""
         if self.gram_storage == "sharded":
             return "bounded", 24 * rows**2 * ranks
@@ -748,7 +748,7 @@ class MatrixFreeSR(_EnergySR):
     max_steps: int = 100
     linearization_budget_bytes: int = 128 << 20
 
-    def _tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(self, sizes, rows, samples, ranks):
         return "matrix_free", 0
 
     def propose_damping(

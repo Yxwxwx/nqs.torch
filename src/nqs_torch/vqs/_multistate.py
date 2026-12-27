@@ -525,12 +525,13 @@ class MultiState:
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
-        estimate = getattr(preconditioner, "_tangent_workspace", None)
-        mode, solver_extra_bytes = (
-            estimate(sizes, design_rows_local, design_unit_rows, self.parallel.size)
-            if estimate is not None
-            else (None, 0)
-        )
+        estimate = getattr(preconditioner, "tangent_workspace", None)
+        mode, solver_extra_bytes = None, 0
+        if need_tangent and estimate is not None:
+            mode, extra = estimate(sizes, design_rows_local, design_unit_rows, self.parallel.size)
+            solver_extra_bytes = index(extra)
+            if mode not in ("dense", "bounded", "matrix_free") or solver_extra_bytes < 0:
+                raise ValueError("invalid tangent_workspace mode or byte count")
         materializes_design = need_tangent and mode != "matrix_free"
         estimated_design_bytes = (
             design_rows_local * n_params_scalar * 8 if materializes_design else 0
@@ -599,7 +600,7 @@ class MultiState:
         stage_update_bytes = persistent
         planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
 
-        if materializes_design and mode == "dense":
+        if mode in ("dense", "matrix_free"):
             min_solver_req = design_construction_peak_bytes + solver_extra_bytes
             if min_solver_req > workspace:
                 raise MemoryError(

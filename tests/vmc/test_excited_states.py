@@ -91,6 +91,92 @@ def _make_hubbard_3orb():
     return driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
 
 
+def _external_tangent_step(parallel, device):
+    from nqs_torch.optimizer.solver import SolveResult
+
+    h = _make_hubbard_3orb()
+    rng = np.random.default_rng(829)
+    model = StateCollection([_TableState(h.space, rng.normal(size=9)) for _ in range(2)]).to(device)
+    state = MultiState(
+        h.space, model=model, sampling=ExactSum(), parallel=parallel, memory=MemoryPolicy(64 << 20)
+    )
+    objective = NES()
+    ev = objective.evaluate(h, state, need_tangent=True)
+    design = ev.tangent.design_matrix()
+    matrix = parallel.sum_(design.T @ design)
+    matrix.diagonal().add_(0.125)
+    reference = torch.linalg.solve(matrix, ev.force)
+
+    class External:
+        workspace = 1 << 20
+        invalid = False
+
+        def tangent_workspace(self, sizes, rows, samples, ranks):
+            assert sum(sizes) == 18 and ranks == parallel.size
+            return "matrix_free", self.workspace
+
+        def solve_tangent(self, *, force, tangent, target, parallel, memory_budget_bytes):
+            assert self.workspace <= memory_budget_bytes <= 64 << 20
+            assert target is not None
+            eye = torch.eye(len(force), dtype=force.dtype, device=force.device)
+            system = torch.stack([tangent.matvec(col) for col in eye], dim=1) + 0.125 * eye
+            x = torch.linalg.solve(system, force)
+            err = float((system @ x - force).norm() / force.norm())
+            return SolveResult(x, float("nan") if self.invalid and not parallel.rank else err, 1)
+
+    solver = External()
+    engine = ExcitedVMC(
+        h,
+        state=state,
+        objective=objective,
+        optimizer=torch.optim.SGD(model.parameters(), lr=0.04),
+        preconditioner=solver,
+    )
+    before = nn.utils.parameters_to_vector(model.parameters()).detach()
+    for bad, error in ((-1, ValueError), (100 << 20, MemoryError)):
+        solver.workspace = bad
+        with pytest.raises(error):
+            engine.step()
+    solver.workspace = 1 << 20
+    solver.invalid = True
+    with pytest.raises((NumericalFailure, RuntimeError), match="residual|another rank"):
+        engine.step()
+    assert engine.iteration == 0
+    torch.testing.assert_close(nn.utils.parameters_to_vector(model.parameters()), before)
+    solver.invalid = False
+    report = engine.step()
+    assert report.solver_residual < 1e-12 and report.solver_iterations == 1
+    assert state._memory_plan["estimated_design_bytes"] == 0
+    assert state._memory_plan["solver_extra_bytes"] == solver.workspace
+    torch.testing.assert_close(
+        nn.utils.parameters_to_vector(model.parameters()),
+        before - 0.04 * reference,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+    return engine, before - 0.04 * reference
+
+
+@pytest.mark.distributed
+def test_external_tangent_solver_rollback(distributed_device):
+    _external_tangent_step(SampleParallel(dist.group.WORLD), distributed_device)
+
+
+def test_external_tangent_solver_checkpoint(tmp_path):
+    engine, expected = _external_tangent_step(SampleParallel(), torch.device("cpu"))
+    path = tmp_path / "external.h5"
+    save_checkpoint(engine, path, fingerprint="external")
+    engine.step()
+    load_checkpoint(engine, path, fingerprint="external")
+    assert engine.iteration == 1
+    torch.testing.assert_close(
+        nn.utils.parameters_to_vector(engine.state.model.parameters()),
+        expected,
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+
 def test_born_tuple_initialization_preserves_grouping_and_cold_discard(tmp_path):
     space = Space([[Q(groups=())] * 4])
     family = StateCollection(
