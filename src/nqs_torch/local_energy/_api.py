@@ -278,7 +278,10 @@ def _packed_order(model, codes, bits, chunk_size, budget, *, sites=None):
 def _ordered_reader(model, codes, chunk_size):
     """Consume the ordered inference tiles once, in order, without per-tile counts."""
     if (
-        len(codes) < 4 * chunk_size
+        (
+            len(codes) < 4 * chunk_size
+            and not (chunk_size >= 65536 and use_balanced_spatial_split(codes))
+        )
         or not use_spatial_inference(codes, "auto")
         or precision_identity() is not None
         or (read := shared_log_values.resolve(model)) is None

@@ -25,7 +25,7 @@ def initial_moment_scope(initial: bool):
         _INITIAL_MOMENTS.reset(token)
 
 
-def spatial_tile_rows(device, capacity=0):
+def spatial_tile_rows(device, capacity=0, *, ordered=False):
     """Return the measured spatial tile size, or None for a portable value pass."""
     arch = nvidia_arch(device)
     # Ada's split-K GEMMs and indexed LU round differently. At zero second
@@ -33,8 +33,8 @@ def spatial_tile_rows(device, capacity=0):
     if arch == (8, 9):
         if _INITIAL_MOMENTS.get() and not _GRAPH_KERNELS.get():
             return None
-        # Larger shared charge windows amortize per-head launches up to 96 Ki rows.
-        return 32768 * max(1, min(3, capacity // 32768))
+        # A bounded, sequential forward leaves room for the shared sort at 192 Ki rows.
+        return 32768 * max(1, min(6 if ordered else 3, capacity // 32768))
     return 24576 if arch == (7, 0) else None
 
 

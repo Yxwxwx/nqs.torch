@@ -24,6 +24,7 @@ from nqs_torch.memory import (
     _forward_row_bytes,
     _model_tensors,
     _optimizer_storage,
+    _ordered_row_bytes,
     _proposal_tensors,
     _resource_limit,
     _storage_bytes,
@@ -528,17 +529,25 @@ class MultiState:
                 # StateCollection evaluates heads in sequence. Only the shared inputs,
                 # completed log columns and the largest head's activations overlap.
                 row = forward_row_bytes
+                available = workspace - action_row_bytes - neighbor_workspace
+                lend = tuples and nvidia_arch(device) == (8, 9)
+                ordered_row = 0
                 if type(self.model) is StateCollection and (heads := self.model.state_columns()):
-                    row = 4 * max(_forward_row_bytes(h, n_sites) for h in heads) + 64 * k
-                capacity = min(
-                    spatial_rows, (workspace - action_row_bytes - neighbor_workspace) // row
+                    ordered_row = _ordered_row_bytes(heads, n_sites) if lend else 0
+                    if ordered_row:
+                        # Preserve room for retention, cross-rank sorting and indexed LU.
+                        available = min(available, (workspace - action_row_bytes) // 3)
+                        row = ordered_row + 64 * k
+                    else:
+                        row = 4 * max(_forward_row_bytes(h, n_sites) for h in heads) + 64 * k
+                capacity = min(spatial_rows, available // row)
+                target = spatial_tile_rows(
+                    device, min(capacity, spatial_rows // 4), ordered=ordered_row > 0
                 )
-                # Ordered charge readers need at least four forward tiles.
-                target = spatial_tile_rows(device, min(capacity, spatial_rows // 4))
                 if target and min(target, spatial_rows) <= capacity:
                     neighbor_chunk = max(neighbor_chunk, min(target, spatial_rows))
                     action_bytes = max(action_bytes, action_row_bytes + neighbor_chunk * row)
-                if tuples and neighbor_chunk <= capacity and nvidia_arch(device) == (8, 9):
+                if lend and neighbor_chunk <= capacity:
                     # The sequential value pass can reuse space after fixing the draw partition.
                     action_bytes = action_row_bytes + neighbor_chunk * row
                     neighbor_extra = workspace - action_bytes - neighbor_workspace

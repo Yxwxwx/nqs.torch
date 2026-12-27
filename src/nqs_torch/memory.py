@@ -203,6 +203,17 @@ def _forward_row_bytes(model, sites):
     return width
 
 
+def _ordered_row_bytes(heads, sites):
+    """Only borrow sequential workspace when every head accounts for its own storage."""
+    largest = 0
+    for head in heads:
+        estimate = getattr(head, "_memory_ordered_workspace", None)
+        if estimate is None or (cost := index(estimate(sites))) <= 0:
+            return 0
+        largest = max(largest, cost)
+    return largest
+
+
 def _forward_chunk(model, device, sites, workspace, cap, *, tune):
     """Size a deterministic forward independently of the connection and RNG blocks."""
     chunk = min(cap, workspace // (4 * _forward_row_bytes(model, sites)))

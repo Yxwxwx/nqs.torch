@@ -279,6 +279,26 @@ class SpinAdaptedNNBF(nn.Module):
             parity = (beta + self.two_s // 2) & 1
         return SpatialOrder(parity)
 
+    def _memory_ordered_workspace(self, sites):
+        """Per-row live storage in a plain ordered FP64 forward, excluding operator scratch."""
+        net = self.backbone
+        if (
+            not self.reusable_signed_logs()
+            or type(net) is not nn.Sequential
+            or len(self._core_spin)
+            or not len(net)
+            or type(net[0]) is not nn.Embedding
+        ):
+            return 0
+        # Decoded inputs, modes, occupations, maps, phase and embedding can overlap.
+        width = (8 + net[0].embedding_dim) * sites + 16
+        for layer in tuple(net)[1:]:
+            if type(layer) is nn.Linear:
+                width += 3 * layer.out_features
+            elif type(layer) not in (nn.Flatten, nn.Unflatten, nn.SiLU):
+                return 0
+        return 8 * width
+
     def reusable_signed_logs(self):
         """The real determinant sum and forward use the same signed log magnitude."""
         return (

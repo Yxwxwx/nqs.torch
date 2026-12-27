@@ -2237,14 +2237,23 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     assert plan(4 << 30, 37)["neighbor_extra_bytes"] == 0
     if arch == (8, 9):
         h.row_capacity = 4096
-        for gib, expected in ((6, 65536), (10, 98304)):
+        for gib, old_tile in ((6, 65536), (10, 98304)):
             tuned = plan(gib << 30)
             with monkeypatch.context() as patch:
+                patch.setattr(model.state_columns()[0], "_memory_ordered_workspace", lambda _: 0)
+                fallback = plan(gib << 30)
                 patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
                 baseline = plan(gib << 30)
             assert tuned["neighbor_workspace_bytes"] == baseline["neighbor_workspace_bytes"]
             assert tuned["neighbor_extra_bytes"] > baseline["neighbor_extra_bytes"] == 0
-            assert tuned["neighbor_chunk_size"] == expected
+            assert fallback["neighbor_chunk_size"] == old_tile
+            assert old_tile < tuned["neighbor_chunk_size"] <= 196608
+            assert tuned["neighbor_chunk_size"] % 32768 == 0
+            assert tuned["neighbor_extra_bytes"] + tuned["neighbor_workspace_bytes"] >= (
+                2
+                * (tuned["workspace_bytes"] - tuned["chunk_size"] * tuned["hamiltonian_row_bytes"])
+                // 3
+            )
             assert tuned["stage_peaks_bytes"]["objective"] <= gib << 30
 
 
