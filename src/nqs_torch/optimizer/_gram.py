@@ -122,15 +122,19 @@ def _panel_solve(work, rhs, width):
 
     n = len(work)
     status = rhs.new_empty((n + width - 1) // width, dtype=torch.int32)
-    for lo in range(0, n, width):
-        hi = min(n, lo + width)
+    # Shorten the first panel so every trailing update has a multiple of 32 rows.
+    trim = -n % 32
+    lo = 0
+    for step in range(len(status)):
+        hi = min(n, (step + 1) * width - trim)
         diag = work[lo:hi, lo:hi]
-        torch.linalg.cholesky_ex(diag, out=(diag, status[lo // width]))
+        torch.linalg.cholesky_ex(diag, out=(diag, status[step]))
         if hi < n:
             panel = work[hi:, lo:hi]
             torch.linalg.solve_triangular(diag, panel.T, upper=False, out=panel.T)
             if not lower_product_(work[hi:, hi:], panel, 8 * n * n, subtract=True):
                 return None
+        lo = hi
     return None if status.any() else _solve_factor(work, rhs)
 
 

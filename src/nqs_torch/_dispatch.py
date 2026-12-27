@@ -503,8 +503,8 @@ def use_triangular_solve(factor, rhs):
 
 
 def cholesky_panel_width(n):
-    """Panel size for aligned replicated FP64 systems, shared across ranks."""
-    if 3584 <= n <= 22528 and n % 32 == 0:
+    """Panel size for replicated FP64 systems, shared across ranks."""
+    if large_factor_rows(n) or (3584 <= n <= 8192 and n % 32 == 0):
         return 128 if n < 7168 else 256
     return 0
 
@@ -533,17 +533,15 @@ def use_triton_gram_center(gram, weights, components):
 
 
 def large_factor_rows(n):
-    """Additional aligned real Gram sizes measured on Ada."""
-    return 8192 < n <= 22528 and n % 128 == 0
+    """Additional real Gram sizes measured on Ada."""
+    return 8192 < n <= 22528
 
 
 def use_triangular_factors(device, n):
     """Use cuBLAS SYRK for large, aligned sample Grams with replicated factors."""
     return (
-        (
-            (1792 <= n <= 8192 and n % 128 == 0)
-            or (large_factor_rows(n) and use_gram_reductions(device))
-        )
+        n % 128 == 0
+        and (1792 <= n <= 8192 or (large_factor_rows(n) and use_gram_reductions(device)))
         and use_replicated_factors(device)
         and has_triton()
         and not torch.compiler.is_compiling()

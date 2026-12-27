@@ -280,11 +280,20 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     expected = (rhs - design @ torch.linalg.solve(normal, design.T @ rhs)) / shift
     width = _gram.cholesky_panel_width(n)
     assert _gram.cholesky_panel_width(8224) == _gram.cholesky_panel_width(22528) == 256
-    assert _gram.cholesky_panel_width(22560) == _gram.cholesky_panel_width(8225) == 0
+    assert _gram.cholesky_panel_width(8225) == 256
+    assert _gram.cholesky_panel_width(22529) == _gram.cholesky_panel_width(8191) == 0
     result = _gram._checked_panel_solve(matrix, rhs, width, 1e-8)
     torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
     assert _gram._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
     assert torch.equal(matrix, saved) and torch.equal(rhs, positions.sin())
+    # Removing repeated centers changes the row count between updates.
+    shorter = design[:-31]
+    target = rhs[:-31]
+    normal = shorter.T @ shorter
+    normal.diagonal().add_(shift)
+    expected_short = (target - shorter @ torch.linalg.solve(normal, shorter.T @ target)) / shift
+    actual = _gram._checked_panel_solve(matrix[:-31, :-31], target, 256, 1e-8)
+    torch.testing.assert_close(actual, expected_short, atol=1e-11, rtol=1e-11)
     private = matrix.T.clone()
     private[0, 0] = -1
     assert _gram._solve_workspace(private, rhs) is None

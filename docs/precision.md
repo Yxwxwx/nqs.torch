@@ -111,7 +111,7 @@ the assembled metric or the solution of an ill-conditioned system. Small
 budgets retain the cuBLAS triangular update. The solver and damping stay
 unchanged.
 
-For the larger single-state real Grams above 8,192 rows, the planner can
+For single-state real Grams with 8,193 to 22,528 rows, the planner can
 replicate narrow factors when all ranks have room for the factors, the
 communication buffers and four FP64 matrices. Both temporary feature
 products are released before Cholesky uses the same workspace.
@@ -125,8 +125,10 @@ the minimum accepted magnitude is $2^{-20}$, with at most
 $10\cdot2048\cdot128^2$ per integer diagonal. Globally replicated adjoints
 use the smallest available workspace on any rank.
 
-On SM89, a real replicated Cholesky solve of order 3,584 through 22,528
-aligned to 32 can also use these products for the trailing updates. Each
+On SM89, a real replicated Cholesky solve of order 3,584 through 8,192
+aligned to 32 or any order from 8,193 through 22,528 can also use these
+products for trailing updates. Shortening the first panel keeps each
+trailing block aligned after duplicate samples have been combined. Each
 diagonal block and triangular solve stays in FP64. A rejected tile is
 subtracted exactly once using its original FP64 panel. The private factor
 and temporary panels fit the existing three-matrix allowance. A failed
