@@ -336,6 +336,11 @@ def use_sharded_ntk(device):
     return nvidia_arch(device) in {(7, 0), (8, 9)}
 
 
+def use_replicated_factors(device):
+    """Keep the original column reduction order in deterministic mode."""
+    return is_volta(device) and not torch.are_deterministic_algorithms_enabled()
+
+
 def use_gram_overlap(device):
     """Enable double-buffered async Gram tile reductions on qualified NVIDIA GPUs."""
     return nvidia_arch(device) == (8, 9)

@@ -22,7 +22,7 @@ from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 from ._bounded_sgd import BoundedSGD
 from ._diis import DIIS
 from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
-from ._ntk import factored_minsr
+from ._ntk import factor_metadata, factored_minsr
 from ._qgt import QGT, diagonal_shift, operator_shift
 from ._rayleigh import RayleighMatrices
 from .solver import (
@@ -533,7 +533,9 @@ class MinSR(_EnergySR):
             parallel,
             derivatives.x.device,
             derivatives.model,
-            metadata=(len(derivatives.x), compute_operand_bytes()),
+            metadata=factor_metadata(
+                derivatives.x, self.memory_budget_bytes, compute_operand_bytes()
+            ),
         )
         if layout is None:
             return None
@@ -544,7 +546,6 @@ class MinSR(_EnergySR):
             estimate,
             gradient,
             self.diag_shift,
-            self.memory_budget_bytes,
             parallel,
             policy=self,
             target=target,

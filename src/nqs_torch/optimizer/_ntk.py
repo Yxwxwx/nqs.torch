@@ -5,7 +5,12 @@ from itertools import accumulate
 import torch
 import torch.distributed as dist
 
-from nqs_torch._dispatch import use_gram_overlap, use_root_gram, use_sharded_ntk
+from nqs_torch._dispatch import (
+    use_gram_overlap,
+    use_replicated_factors,
+    use_root_gram,
+    use_sharded_ntk,
+)
 from nqs_torch._precision.failure import (
     NumericalSolverError,
     before_collective,
@@ -213,7 +218,7 @@ def _factor_project(blocks, vector):
     return projected
 
 
-def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
+def _sample_coefficients(gram, weights, rhs, shift, components, parallel, *, complete=False):
     """Center the global Gram, then solve on the ranks that own it."""
 
     def solve():
@@ -228,6 +233,8 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
         with torch.profiler.record_function("vmc::sample_space_solve"):
             return positive_definite(gram, rhs)
 
+    if complete:
+        return before_collective(solve)
     group = parallel.group
     if not use_root_gram(gram, group):
         parallel.sum_(gram)
@@ -257,17 +264,36 @@ def _sample_coefficients(gram, weights, rhs, shift, components, parallel):
     return packet[:-1]
 
 
-def _packed_factor_views(factors, local_rows, counts, derivative_counts, parallel):
-    """Gather weights, energy and activations together, then shard cotangent columns."""
+def factor_metadata(x, budget, operand_bytes):
+    """Agree on the exchange path and smallest workspace in the existing handshake."""
+    return (
+        len(x),
+        operand_bytes,
+        budget,
+        use_sharded_ntk(x.device),
+        use_replicated_factors(x.device),
+    )
+
+
+def _gather_columns(parts, counts, parallel):
+    widths = [part.shape[1] for part in parts]
+    total = sum(widths)
+    local = torch.cat(parts, dim=1)
+    full = parallel.gather_vector(local.flatten(), tuple(n * total for n in counts))
+    return full.view(sum(counts), total).split(widths, dim=1)
+
+
+def _packed_factor_views(factors, local_rows, counts, derivative_counts, parallel, replicate=False):
+    """Gather sample data, then exchange all or a shard of the cotangent columns."""
     size = parallel.size
     rank = parallel.rank
-    widths = (local_rows.shape[1], *(a.shape[1] for a, _, _ in factors))
-    total = sum(widths)
     with torch.profiler.record_function("vmc::factor_exchange"):
-        activations = torch.cat((local_rows, *(a for a, _, _ in factors)), dim=1)
-        across = parallel.gather_vector(activations.flatten(), tuple(n * total for n in counts))
-        sample_data, *across = across.view(sum(counts), total).split(widths, dim=1)
-        if all(d.shape[1] % size == 0 for _, d, _ in factors):
+        sample_data, *across = _gather_columns(
+            [local_rows, *(a for a, _, _ in factors)], counts, parallel
+        )
+        if replicate:
+            columns = _gather_columns([d for _, d, _ in factors], derivative_counts, parallel)
+        elif all(d.shape[1] % size == 0 for _, d, _ in factors):
             shards = tuple(d.shape[1] // size for _, d, _ in factors)
             by_rank = torch.cat(
                 [
@@ -329,7 +355,6 @@ def factored_minsr(
     estimate,
     gradient,
     shift,
-    budget,
     parallel,
     *,
     policy,
@@ -352,7 +377,8 @@ def factored_minsr(
     if gradient is None and parameter_layout is None:
         return None
     x = estimate.samples.configurations
-    counts, operand_bytes = zip(*metadata, strict=True)
+    counts, operand_bytes, budgets, can_pack, can_replicate = zip(*metadata, strict=True)
+    budget = min(budgets)
     n = sum(counts)
     rows = n * components
     derivative_counts = tuple(count * components for count in counts)
@@ -440,12 +466,13 @@ def factored_minsr(
         packed = None
         packed_bytes = 0
         sample_data = None
+        complete = False
         if (
             parallel.size > 1
             and parameter_layout is not None
             and sum(i for i, _, _ in widths) > 0
             and len(widths) > 1
-            and use_sharded_ntk(x.device)
+            and all(can_pack)
             and dist.get_backend(parallel.group) == "nccl"
         ):
             # Both input packs, padded gathers, transpose send and receive may coexist.
@@ -454,14 +481,30 @@ def factored_minsr(
             input_slots = ((parallel.size + 2) * longest + n) * (
                 local_rows.shape[1] + sum(i for i, _, _ in widths)
             )
-            output_slots = (2 * longest * components + rows_per_rank) * sum(o for _, o, _ in widths)
+            outputs = sum(o for _, o, _ in widths)
+            output_slots = (2 * longest * components + rows_per_rank) * outputs
             packing = 8 * (input_slots + output_slots)
             peak_gram = (
                 min_gram + 8 * tile * n * (1 + components**2)
                 if gram_layout.sharded
                 else 48 * rows**2
             )
-            if peak_gram + factor_work + packing <= budget:
+            # The full gather holds the local pack, rank padding, receive buffer
+            # and the unpadded copy. Retain the cheaper sharded fallback.
+            full_slots = ((parallel.size + 2) * longest * components + rows) * outputs
+            full_bytes = 8 * (input_slots + full_slots)
+            if (
+                root_solve
+                and all(can_replicate)
+                and rows >= 1024
+                and 4 * outputs <= rows
+                and peak_gram + factor_work + full_bytes <= budget
+            ):
+                sample_data, packed = _packed_factor_views(
+                    factors, local_rows, counts, derivative_counts, parallel, True
+                )
+                complete = True
+            elif peak_gram + factor_work + packing <= budget:
                 sample_data, packed = _packed_factor_views(
                     factors, local_rows, counts, derivative_counts, parallel
                 )
@@ -653,7 +696,9 @@ def factored_minsr(
         return adjoint(coef[offset : offset + len(x)])
 
     if root_solve:
-        coef = _sample_coefficients(gram, weights, epsilon, shift, components, parallel)
+        coef = _sample_coefficients(
+            gram, weights, epsilon, shift, components, parallel, complete=complete
+        )
         iterations, dual = 1, None
         force = None
     else:

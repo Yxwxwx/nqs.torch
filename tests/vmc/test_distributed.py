@@ -522,6 +522,53 @@ def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp
 
 
 @pytest.mark.gpu
+def test_replicated_narrow_factors_preserve_global_metric(distributed_device, monkeypatch):
+    device = distributed_device
+    if device.type != "cuda" or dist.get_backend() != "nccl":
+        pytest.skip("requires NCCL")
+    parallel = SampleParallel(dist.group.WORLD)
+    torch.manual_seed(123)
+    space = Space([(Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",)))] * 5, sector={0: 2})
+    basis = space.index.unrank(torch.arange(10, device=device))
+    ids = torch.arange(1025, device=device)
+    w = (ids + 1).double()
+    w /= w.sum()
+    start, count = parallel.partition(len(ids))
+    local = slice(start, start + count)
+    seen = []
+    solve = _ntk._sample_coefficients
+
+    def record(*args, complete):
+        seen.append(complete)
+        return solve(*args, complete=complete)
+
+    monkeypatch.setattr(_ntk, "_sample_coefficients", record)
+    monkeypatch.setattr(_ntk, "use_sharded_ntk", lambda _: True)
+    monkeypatch.setattr(_ntk, "use_replicated_factors", lambda _: True)
+    for phase in (False, True):
+        model = NNBF(space, hidden_sizes=(4,), complex_phase=phase).to(device)
+        j = LogDerivatives(model, basis, chunk_size=10).jacobian()[ids % 10]
+        y = ids.double().cos() + (1j * ids.double().sin() if phase else 0)
+        mean = (w * y).sum()
+        j = j - (w[:, None] * j).sum(0)
+        metric = (j.mH @ (w[:, None] * j)).real
+        force = 2 * (j.mH @ (w * (y - mean)).to(j.dtype)).real
+        metric.diagonal().add_(0.2)
+        expected = torch.linalg.solve(metric, force)
+        est = MonteCarloEstimate(SampleBatch(basis[ids[local] % 10]), y[local], w[local], mean)
+        # A single smaller rank must disable the full exchange on every peer.
+        for limited in (False, True):
+            budget = (32 << 20) * (4 if phase else 1) if limited and not parallel.rank else 1 << 29
+            sr = MinSR(0.2, memory_budget_bytes=budget)
+            result, actual_force = sr._direction_with_force(
+                model, est, chunk_size=128, parallel=parallel
+            )
+            assert seen.pop() is not limited
+            torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
+            torch.testing.assert_close(result.direction, expected, atol=1e-10, rtol=1e-9)
+
+
+@pytest.mark.gpu
 def test_factored_gram_honors_packet_and_packing_budgets(distributed_device, monkeypatch):
     device = distributed_device
     parallel = SampleParallel(dist.group.WORLD)
