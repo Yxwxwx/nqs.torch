@@ -23,7 +23,6 @@ from nqs_torch._wavefunction import (
     wavefunction_values,
 )
 from nqs_torch.wavefunction import (
-    amplitude_derivative_factors,
     conditional_log_probs,
     packed_spatial_order,
     reusable_signed_logs,
@@ -330,16 +329,11 @@ class StateCollection(nn.Module):
             else {}
         )
 
-    def _amplitude_factor_layouts(self):
-        if type(self) is not StateCollection:
-            return ()
-        return tuple(amplitude_derivative_factors(state) for state in self.states)
-
-    def _derivative_columns(self):
-        # A subclass may mix outputs or add parameters outside the state modules.
-        if type(self) is StateCollection:
-            return tuple(StateCollection([state]) for state in self.states)
-        return ()
+    def state_columns(self):
+        """Subclasses may mix outputs, so only expose unmodified columns."""
+        if type(self) is StateCollection and has_plain_tree(self) and "amplitude" not in vars(self):
+            return tuple(self.states)
+        return None
 
     def packed_spatial_order(self):
         """Only share inference work when all columns have the same symmetry action."""

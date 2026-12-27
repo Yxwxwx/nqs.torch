@@ -1033,6 +1033,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
     from nqs_torch.optimizer import solve_natural_gradient
     from nqs_torch.sampler import NESMetropolis, TupleBatch
     from nqs_torch.vqs import MultiState
+    from nqs_torch.wavefunction import state_columns
 
     device = distributed_device
     parallel = SampleParallel(dist.group.WORLD)
@@ -1048,6 +1049,14 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
 
     op = Potential()
     op.space = space
+
+    class ExternalFamily(StateCollection):
+        enabled = True
+
+    @state_columns.register(ExternalFamily)
+    def columns(model):
+        return model.states if model.enabled else None
+
     torch.manual_seed(23)
     for k in (2, 3):
         heads = [
@@ -1060,7 +1069,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             ).to(device)
             for i in range(k)
         ]
-        family = StateCollection(heads)
+        family = StateCollection(heads) if k == 2 else ExternalFamily(heads)
         state = MultiState(
             space,
             model=family,
@@ -1093,6 +1102,10 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: parallel.rank == 0)
             assert t.replicated_gram_fn.prepare(counts, 1 << 28)[1] is None
+        if isinstance(family, ExternalFamily):
+            with monkeypatch.context() as patch:
+                patch.setattr(family, "enabled", parallel.rank != 0)
+                assert t.replicated_gram_fn.prepare(counts, 1 << 28) is None
         ref = torch.linalg.solve(
             design.T @ design + 0.02 * torch.eye(width, dtype=torch.float64, device=device),
             ev.force,

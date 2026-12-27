@@ -164,6 +164,17 @@ def log_derivative_factors(model):
 
 
 @_operation
+def state_columns(model):
+    """Scalar modules reproducing the family's raw columns, in order, or None."""
+    states = model()
+    if states is not None:
+        states = tuple(states)
+        if not all(isinstance(state, torch.nn.Module) for state in states):
+            raise TypeError("state_columns must return PyTorch modules")
+    return states
+
+
+@_operation
 def amplitude_derivative_factors(model):
     """Optional real affine row factors evaluated with frozen log_scale."""
     return model()

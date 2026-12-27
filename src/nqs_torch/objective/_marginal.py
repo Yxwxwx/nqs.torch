@@ -7,6 +7,7 @@ from nqs_torch._precision.failure import NumericalValueError, before_collective,
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch._wavefunction_factors import _parameter_layout, _write_factor_adjoint
 from nqs_torch.gradient._amplitude import ReplicatedGram
+from nqs_torch.wavefunction import amplitude_derivative_factors, state_columns
 
 
 def _check_row_span(f, volumes, parallel):
@@ -175,14 +176,14 @@ def _mix_gram(grams, whitening, reduction, fused):
 
 def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):
     """Optional exact XX^T via affine layer factors, without a [B,K,P] Jacobian."""
-    resolve = getattr(family, "_amplitude_factor_layouts", None)
-    if resolve is None:
-        return None
     k = psi.shape[1]
 
     def plan():
-        heads = resolve()
-        if len(heads) != k or any(h is None or h.components != 1 for h in heads):
+        states = state_columns(family)
+        if states is None or len(states) != k:
+            return None
+        heads = [amplitude_derivative_factors(state) for state in states]
+        if any(h is None or h.components != 1 for h in heads):
             return None
         blocks = [pair for h in heads for pair in h.parameters]
         widths = [width for h in heads for width in h.widths]
@@ -233,10 +234,13 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         padded = max(counts) // k * parallel.size
         copies = 1 if fused else 2
         peak = 8 * (6 * padded * width + n * n * (copies * k * k + k + 3) + 2 * k**3)
-        if budget < peak:
-            return None
-        rows, _ = optional_collective(pack, parallel, x.device, heads, width)
-        if rows is None:
+        rows, sizes = optional_collective(
+            lambda: pack(heads, width) if budget >= peak else None,
+            parallel,
+            x.device,
+            metadata=(width,),
+        )
+        if rows is None or any(size != (width,) for size in sizes):
             return None
         data = parallel.gather_vector(rows.flatten(), [c // k * width for c in counts]).view(
             n, width

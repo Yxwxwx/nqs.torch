@@ -14,12 +14,14 @@ from nqs_torch._precision.failure import (
     before_collective,
     coordinated,
     coordination_scope,
+    optional_collective,
 )
 from nqs_torch._wavefunction import (
     frozen_family,
     global_column_scales,
     scale_amplitude,
     scaled_family,
+    scaled_wavefunction,
 )
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
@@ -42,6 +44,7 @@ from nqs_torch.local_energy._action import (
     weight_nes_matrix,
 )
 from nqs_torch.memory import _inference_workspace
+from nqs_torch.wavefunction import state_columns
 
 from ._marginal import marginal_rows, subspace_gram
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
@@ -862,11 +865,15 @@ class NES:
                             # Freeze inverse action and differentiate only Phi.
                             x = sub_t.index_select(0, ids)
                             scale = _tuple_scale_slice(sub_scales, ids)
-                            phi = (
-                                scaled_family(model, x.reshape(-1, n_sites), scale)
-                                .to(work_dtype)
-                                .reshape(len(ids), k, sub_inv_t.shape[-1])
-                            )
+                            rows = x.reshape(-1, n_sites)
+                            if columns.start is None:
+                                phi = scaled_family(model, rows, scale)
+                            else:
+                                column = (
+                                    scale.reshape(()) if scale.numel() == 1 else scale.flatten()
+                                )
+                                phi = scaled_wavefunction(model, rows, column)
+                            phi = phi.to(work_dtype).reshape(len(ids), k, sub_inv_t.shape[-1])
                             return (sub_inv_t.index_select(0, ids) * phi).sum(dim=(-1, -2))
 
                         ids = torch.arange(stop - start, device=device)
@@ -897,19 +904,24 @@ class NES:
                     out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
                 return out
 
-            blocks = ()
-            derivative_columns = getattr(family, "_derivative_columns", None)
-            if derivative_columns is not None and len(heads := derivative_columns()) == k:
+            def _column_blocks():
+                heads = state_columns(family)
+                if heads is None or len(heads) != k:
+                    return None
                 parts = [RealParameterLayout(head) for head in heads]
                 # Shared parameters must stay together because their state derivatives add.
-                if tuple(id(p) for part in parts for p in part.parameters) == tuple(
+                if tuple(id(p) for part in parts for p in part.parameters) != tuple(
                     id(p) for p in layout.parameters
                 ):
-                    blocks = tuple(
-                        (i, head, part)
-                        for i, (head, part) in enumerate(zip(heads, parts, strict=True))
-                        if part.n_parameters
-                    )
+                    return None
+                return tuple(
+                    (i, head, part)
+                    for i, (head, part) in enumerate(zip(heads, parts, strict=True))
+                    if part.n_parameters
+                )
+
+            blocks, _ = optional_collective(_column_blocks, parallel, device)
+            blocks = blocks or ()
 
             def _design_blocks(max_columns=None):
                 for i, head, parameters in blocks:
