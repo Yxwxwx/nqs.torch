@@ -307,6 +307,16 @@ class NES:
             )
             loss = energy_real * scale_factor
 
+            def _apply_proj_perp(mat: torch.Tensor) -> torch.Tensor:
+                # (I - P_sub) mat = mat - Psi @ (S_inv @ (Psi^H mat))
+                local_proj = (
+                    psi_det.mH @ mat
+                    if len(x) > 0
+                    else torch.zeros((k, mat.shape[1]), dtype=work_dtype, device=device)
+                )
+                proj = parallel.sum_(local_proj)
+                return mat - psi_det @ (S_inv @ proj)
+
             # P_sub v = Psi solve(S, Psi^H v) -- NEVER forms D x D matrix!
             # R_H = (I - P_sub) (H Psi) S^{-1/2} = (H Psi - Psi M) S^{-1/2}
             # V_src = R_H S^{-1/2} = (H Psi - Psi M) S^{-1}
@@ -318,7 +328,8 @@ class NES:
             else:
                 whitened = S_inv_sqrt @ H_sub @ S_inv_sqrt
                 projector, roots = _root_projector(whitened, self.root_weights, hermitian=True)
-                R_H = R_H @ projector
+                # Reproject after whitening so amplified roundoff along the span cannot drive the force.
+                R_H = _apply_proj_perp(R_H @ projector)
                 V_src = R_H @ S_inv_sqrt
                 loss = scale_factor * (projector * whitened.mT).sum().real
 
@@ -368,16 +379,6 @@ class NES:
             # Multiply both design and target by sqrt(scale_factor) so QGT.from_design matches exactly.
             rt_scale = scale_factor**0.5
             target_vec = realify_residual((2.0 * rt_scale) * R_H)
-
-            def _apply_proj_perp(mat: torch.Tensor) -> torch.Tensor:
-                # (I - P_sub) mat = mat - Psi @ (S_inv @ (Psi^H mat))
-                local_proj = (
-                    psi_det.mH @ mat
-                    if len(x) > 0
-                    else torch.zeros((k, mat.shape[1]), dtype=work_dtype, device=device)
-                )
-                proj = parallel.sum_(local_proj)
-                return mat - psi_det @ (S_inv @ proj)
 
             def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
                 def _local_jvp():

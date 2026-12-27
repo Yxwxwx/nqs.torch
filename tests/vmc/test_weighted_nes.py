@@ -222,6 +222,9 @@ def test_real_weighted_roots(distributed_device):
         v = torch.arange(1.0, len(ev.force) + 1, device=device, dtype=h.dtype)
         torch.testing.assert_close(ev.tangent.jvp(v).flatten(), x @ v, atol=1e-9, rtol=1e-9)
         torch.testing.assert_close(parallel.sum_(x.T @ ev.target), ev.force, atol=1e-9, rtol=1e-9)
+        if k == len(table):
+            # Every full-rank square table spans the whole space, hence its Ritz roots are fixed.
+            torch.testing.assert_close(ev.force, torch.zeros_like(ev.force), atol=2e-12, rtol=0)
 
         def ritz(dt):
             q = torch.linalg.qr(table[:, :k] + dt * v.view(k, 4).T).Q
