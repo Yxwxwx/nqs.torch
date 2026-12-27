@@ -17,12 +17,13 @@ from .._dispatch import (
     TRITON_DIRECT_LATTICE_MAX_BATCH,
     packed_direct_value_budget,
     use_nvidia_triton,
+    use_spatial_inference,
     use_triton_reduction,
     validate_execution,
 )
 from .._module_guards import has_plain_tree
 from .._precision.failure import NumericalValueError
-from .._precision.runtime import uses_precision
+from .._precision.runtime import precision_identity, uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
 from ..hamiltonian import Connections, PackedRows, PaddedConnections
 from ..hamiltonian._local_rows import (
@@ -46,7 +47,7 @@ from ..memory import (
     _storage_bytes,
     _ValueTuning,
 )
-from ..wavefunction import packed_spatial_order, prepare_neighbors
+from ..wavefunction import SpatialOrder, packed_spatial_order, prepare_neighbors, shared_log_values
 from ._amplitudes import AmplitudeCache
 from ._sampling import check_generator, direct_events, event_terms, row_events
 
@@ -268,6 +269,24 @@ def _packed_order(model, codes, bits, chunk_size, budget):
     return order(codes), scratch
 
 
+def _ordered_reader(model, codes, chunk_size):
+    """Consume the ordered inference tiles once, in order, without per-tile counts."""
+    if (
+        len(codes) < 4 * chunk_size
+        or not use_spatial_inference(codes, "auto")
+        or precision_identity() is not None
+        or (read := shared_log_values.resolve(model)) is None
+    ):
+        return None
+    groups = SpatialOrder.groups(codes, chunk_size)
+
+    def evaluate(batch):
+        values = read(batch, cache={SpatialOrder: next(groups)})
+        return model(batch) if values is None else values
+
+    return evaluate
+
+
 def _evaluate_packed(
     model,
     centers,
@@ -286,7 +305,7 @@ def _evaluate_packed(
     codes, inverse = _distinct_packed_codes(centers, keys, True)
     inputs = codes.mT if codes.ndim == 2 else codes
 
-    def evaluate(batch, chunk, *, capture):
+    def evaluate(batch, chunk, *, capture, reader=None):
         # Amortize decoding launches without expanding every unique state at once.
         decode_chunk = max(1, (1 << 19) // (sites * chunk)) * chunk
         if decode_limit is not None:
@@ -304,7 +323,7 @@ def _evaluate_packed(
                 logs = replay_neighbors(model, states, chunk, workspace=graph)
                 if logs is not None:
                     return logs
-            return _evaluate(model, states, chunk)
+            return _evaluate(model if reader is None else reader, states, chunk)
 
         return _evaluate(decode_and_evaluate, batch, decode_chunk)
 
@@ -328,7 +347,11 @@ def _evaluate_packed(
         if plan is None:
             return evaluate(batch, chunk_size, capture=True)
         (ordered, restore, phase), _ = plan
-        logs = evaluate(ordered, chunk_size, capture=True)[restore]
+        # The sort workspace is free. Only full, aligned inference tiles can use its groups.
+        reader = None
+        if graph is None and decode_limit is None:
+            reader = _ordered_reader(model, ordered, chunk_size)
+        logs = evaluate(ordered, chunk_size, capture=reader is None, reader=reader)[restore]
         if phase is not None:
             # The signed-real log convention uses 0 or pi, with phase zero at nodes.
             flip = (phase < 0) & ~logs.real.isneginf()

@@ -61,6 +61,15 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
             assert plan is not None
             ordered, _, _ = plan(codes)
             assert len(ordered) < len(codes.unique())
+            for (keys, inverse), tile in zip(
+                plan.groups(ordered, 13), ordered.split(13), strict=True
+            ):
+                shift = 2 * torch.arange(sites)
+                rows = (tile.long()[:, None] >> shift) & 3
+                expected_charge = (rows & 1) + (rows >> 1)
+                torch.testing.assert_close(
+                    (keys[inverse].long()[:, None] >> shift) & 3, expected_charge
+                )
             expected = family.amplitude(x)
             for budget in (1024, 32 << 20):
                 with _inference_workspace(budget):
@@ -69,6 +78,53 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
             state.execution = "torch"
             assert packed_spatial_order(family) is None
         assert packed_spatial_order(StateCollection([states[0], nn.Identity()])) is None
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_ordered_charge_tiles_keep_electron_and_hole_rows(distributed_device, monkeypatch):
+    from nqs_torch.local_energy import _action, _api
+    from nqs_torch.memory import _inference_workspace
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    torch.manual_seed(3241)
+    space = _sz(9, 8, 0)
+    x = space.index.unrank(torch.arange(11161, device=device))
+    codes = (x << (2 * torch.arange(9, device=device))).sum(1).int()
+    models = [
+        SpinAdaptedNNBF(
+            space,
+            two_s=0,
+            hidden_sizes=(16,),
+            representation=rep,
+            n_orbital_sets=2,
+            memory_budget_bytes=88 << 20,
+            decomposition="real_interpolation",
+        ).to(device)
+        for rep in ("hole", "electron")
+    ]
+    expected = torch.stack([head.amplitude(x) for head in models], 1)
+    family = StateCollection(models)
+    original, seen = SpinAdaptedNNBF._prepare_rows, []
+
+    def record(self, batch, fast, deduplicate, budget, groups=None):
+        if groups is not None:
+            seen.append(self)
+            assert len(groups[1]) == len(batch)
+        return original(self, batch, fast, deduplicate, budget, groups)
+
+    monkeypatch.setattr(SpinAdaptedNNBF, "_prepare_rows", record)
+    with _inference_workspace(128 << 20):
+        units, scales = _action._packed_polar(family, codes, 1024, (9, 2))
+    assert all(seen.count(head) >= 4 for head in models)
+    torch.testing.assert_close(units * scales.exp(), expected, rtol=2e-10, atol=1e-12)
+    seen.clear()
+    logs, inverse = _api._evaluate_packed(models[1], codes[:1], codes[1:], 9, 2, 1024)
+    assert len(seen) >= 4
+    torch.testing.assert_close(logs[inverse].exp().real, expected[:, 1], rtol=2e-10, atol=1e-12)
 
 
 @pytest.mark.gpu

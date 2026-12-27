@@ -39,6 +39,7 @@ from ._api import (
     _draw_blocks,
     _join_sampled_rows,
     _occupation_prior,
+    _ordered_reader,
     _packed_layout,
     _packed_order,
     _sample_packed_block,
@@ -63,7 +64,12 @@ def born_local_matrix(phi, action):
 
 
 def _eval_family_polar_no_grad(
-    family, states: torch.Tensor, chunk_size: int, *, packed: tuple[int, int] | None = None
+    family,
+    states: torch.Tensor,
+    chunk_size: int,
+    *,
+    packed: tuple[int, int] | None = None,
+    reader=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Evaluate all K columns on ``states`` as (unit_amp [N, K], log_scale [N, K]) without overflow.
 
@@ -80,6 +86,7 @@ def _eval_family_polar_no_grad(
     amp_chunks: list[torch.Tensor] = []
     scale_chunks: list[torch.Tensor] = []
     amp_fn = getattr(family, "amplitude", None)
+    forward = family if reader is None else reader
     batches = states.split(chunk_size, dim=0 if packed is None else -1)
     checks = torch.empty(len(batches), dtype=torch.int8, device=states.device)
     forward_error = None
@@ -87,7 +94,7 @@ def _eval_family_polar_no_grad(
         try:
             if packed is not None:
                 batch = unpack(batch, *packed)
-            logs = family(batch) if is_multi else wavefunction_values(family, batch).unsqueeze(1)
+            logs = forward(batch) if is_multi else wavefunction_values(forward, batch).unsqueeze(1)
         except (MemoryError, torch.OutOfMemoryError):
             raise
         except Exception as error:
@@ -281,6 +288,14 @@ def _reduce_polar_rows(
     return diag_term + total, safe_peak
 
 
+def _ordered_polar(family, codes, chunk_size, packed, budget):
+    # Unique scratch dies before inference. Keys, inverse, boundaries and a tile view remain.
+    reader = _ordered_reader(family, codes, chunk_size) if 96 * len(codes) <= budget else None
+    live = 24 * len(codes) if reader is not None else 0
+    with _inference_workspace(budget - live):
+        return _eval_family_polar_no_grad(family, codes, chunk_size, packed=packed, reader=reader)
+
+
 def shared_polar_rows(evaluate, parallel, device):
     """Offer at most one common inference window to replicated wavefunctions.
 
@@ -326,10 +341,9 @@ def shared_polar_rows(evaluate, parallel, device):
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))
             live += 32 * k * len(shards[parallel.rank])
-            with _inference_workspace(budget - live):
-                unit, scale = _eval_family_polar_no_grad(
-                    family, shards[parallel.rank], chunk_size, packed=packed
-                )
+            unit, scale = _ordered_polar(
+                family, shards[parallel.rank], chunk_size, packed, budget - live
+            )
             if unit.is_complex() or unit.shape != (len(shards[parallel.rank]), k):
                 raise ValueError("expected one real polar value per packed row and state")
             values = torch.stack((unit, scale), dim=-1)
@@ -357,8 +371,7 @@ def _packed_polar(family, codes, chunk_size, packed):
         plan := _packed_order(family, codes, packed[1], chunk_size, budget // 4)
     ):
         (ordered, restore, phase), scratch = plan
-        with _inference_workspace(budget - scratch):
-            amp, scale = _eval_family_polar_no_grad(family, ordered, chunk_size, packed=packed)
+        amp, scale = _ordered_polar(family, ordered, chunk_size, packed, budget - scratch)
         values = amp[restore]
         if phase is not None:
             values.mul_(phase[:, None])

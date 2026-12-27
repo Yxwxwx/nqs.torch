@@ -447,7 +447,7 @@ class SpinAdaptedNNBF(nn.Module):
         occupations = (local & 1) + (local >> 1) if self.backbone is not None else None
         return occupations, rows, phase
 
-    def _prepare_rows(self, batch, fast_rows, deduplicate, budget):
+    def _prepare_rows(self, batch, fast_rows, deduplicate, budget, groups=None):
         if not deduplicate or len(batch) < 1024:
             return (*self._encode_rows(batch, fast_rows), None)
         from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
@@ -462,6 +462,12 @@ class SpinAdaptedNNBF(nn.Module):
                 self._spin_reversal,
                 self.two_s // 2,
             )
+            if groups is not None:
+                keys, inverse = groups
+                occupations = unpack_cuda(keys, batch.shape[1], 2)
+                if self.representation == "hole":
+                    occupations = 2 - occupations
+                return occupations, rows, basis_phase, inverse
         else:
             occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
             if occupations is None:
@@ -505,6 +511,8 @@ class SpinAdaptedNNBF(nn.Module):
         sample_chunk, term_chunk = self._tile_sizes(len(x), budget)
         columns = self.n_spatial_columns
         core_row_cap = None
+        groups = None if row_cache is None else row_cache.get(SpatialOrder)
+        keep_tile = False
         if can_group and len(x):
             order = self.n_effective_electrons
             gathered_one = 8 * self._n_orbital_sets * order**2
@@ -512,6 +520,10 @@ class SpinAdaptedNNBF(nn.Module):
             can_group = per_row_capacity > 0
             if can_group:
                 term_chunk = min(term_chunk, per_row_capacity)
+                if groups is not None and not len(self._core_spin):
+                    # Keep a prepared tile intact if even the gathered two-set fallback fits.
+                    capacity = grouped_spin_capacity(order, budget, len(x) * gathered_one)
+                    keep_tile = capacity >= 2 * len(x) * term_chunk
             if len(self._core_spin):
                 # Core expansion holds the gathered columns and expanded result together.
                 expansion_row = 8 * self._n_orbital_sets * order * (columns + order)
@@ -524,6 +536,8 @@ class SpinAdaptedNNBF(nn.Module):
         inference_chunk = self._inference_chunk(
             len(x), sample_chunk, term_chunk, factors, weights, can_group, budget
         )
+        if keep_tile:
+            inference_chunk = len(x)
         backbone = self.backbone if orbital_fn is None else orbital_fn
         fast_rows = (
             backbone is not None
@@ -564,7 +578,11 @@ class SpinAdaptedNNBF(nn.Module):
                 )
                 if key not in row_cache:
                     row_cache.clear()
-                    row_cache[key] = self._prepare_rows(batch, fast_rows, deduplicate, budget)
+                    if groups is not None:
+                        row_cache[SpatialOrder] = groups
+                    row_cache[key] = self._prepare_rows(
+                        batch, fast_rows, deduplicate, budget, groups
+                    )
                 occupations, rows, basis_phase, inverse = row_cache[key]
             else:
                 if row_cache is not None:

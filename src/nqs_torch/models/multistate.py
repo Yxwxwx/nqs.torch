@@ -357,7 +357,16 @@ class StateCollection(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate raw log amplitudes [B, K] for all K candidate states."""
-        if (
+        if type(self) is StateCollection:
+            values = self.shared_log_values(x, cache={})
+            if values is not None:
+                return values
+        cols = [wavefunction_values(state, x) for state in self.states]
+        return _check_multistate_values(_promote_stack(cols), x, self.n_states)
+
+    def shared_log_values(self, x, *, cache):
+        """Share the input transform of one tile across compatible heads."""
+        if not (
             type(self) is StateCollection
             and self.n_states > 1
             and not torch.is_grad_enabled()
@@ -368,16 +377,15 @@ class StateCollection(nn.Module):
             and precision_identity() is None
             and has_plain_tree(self)
         ):
-            cols, cache = [], {}
-            for state in self.states:
-                values = shared_log_values(state, x, cache=cache)
-                if values is None:
-                    cache.clear()
-                    cols.append(wavefunction_values(state, x))
-                else:
-                    cols.append(check_wavefunction_values(values, x))
-        else:
-            cols = [wavefunction_values(state, x) for state in self.states]
+            return None
+        cols = []
+        for state in self.states:
+            values = shared_log_values(state, x, cache=cache)
+            if values is None:
+                cache.clear()
+                cols.append(wavefunction_values(state, x))
+            else:
+                cols.append(check_wavefunction_values(values, x))
         return _check_multistate_values(_promote_stack(cols), x, self.n_states)
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:

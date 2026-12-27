@@ -23,6 +23,25 @@ class SpatialOrder:
                 raise ValueError("flip_parity must be 0, 1 or None")
             object.__setattr__(self, "flip_parity", index(self.flip_parity))
 
+    @staticmethod
+    def _charges(codes):
+        # Each sum fits in a two-bit field, even at the sign bit.
+        mask = ((1 << (8 * codes.element_size())) - 1) // 3
+        return (codes & mask) + ((codes >> 1) & mask)
+
+    @staticmethod
+    def groups(codes, chunk_size):
+        """Yield packed spatial occupations and a local inverse for each ordered tile."""
+        if not len(codes):
+            return
+        keys, inverse = torch.unique_consecutive(SpatialOrder._charges(codes), return_inverse=True)
+        # A group can straddle two tiles. Read all inclusive boundaries in one transfer.
+        start = torch.arange(0, len(codes), chunk_size, device=codes.device)
+        end = (start + chunk_size - 1).clamp_max_(len(codes) - 1)
+        bounds = torch.stack((inverse[start], inverse[end]), dim=1).tolist()
+        for (first, last), tile in zip(bounds, inverse.split(chunk_size), strict=True):
+            yield keys[first : last + 1], tile - first
+
     def __call__(self, codes, *, partitions=1):
         if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of int32 or int64 spatial codes")
@@ -44,9 +63,7 @@ class SpatialOrder:
             phase = 1 - 2 * negative.to(torch.int8)
             codes, inverse = torch.unique(torch.minimum(codes, partner), return_inverse=True)
 
-        # The sum fits in each two-bit field. Complementing all occupations
-        # preserves the same groups in the hole representation.
-        order = ((codes & mask) + ((codes >> 1) & mask)).argsort()
+        order = self._charges(codes).argsort()
         if partitions > 1:
             # Adjacent regions can differ sharply in the number of distinct charges.
             tiles = torch.tensor_split(order, 8 * partitions)
@@ -69,8 +86,9 @@ def packed_spatial_order(model):
 def shared_log_values(model, x, *, cache):
     """Return ordinary logs, optionally sharing read-only, parameter-free inputs.
 
-    The dict lives for one StateCollection forward on x. Namespace keys by
-    transform and its full configuration. Return None for ordinary forward.
+    The dict lives for one forward on x. Ordered inference may supply
+    cache[SpatialOrder] as (packed electron occupations, local inverse).
+    Namespace other keys by transform and configuration. Return None for ordinary forward.
     """
     return model(x, cache=cache)
 
