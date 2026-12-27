@@ -203,12 +203,12 @@ def modern_fp64_lu_shape(order, count):
     return 8 <= order <= 32 and 128 <= count <= 4096
 
 
-def use_volta_inference(x, execution):
-    """Allow fused Volta inference kernels on large batches and inside graph replay."""
+def use_spatial_inference(x, execution):
+    """Allow fused spatial inference kernels on large batches and inside graph replay."""
     return (
         (len(x) >= 1024 or (len(x) >= 64 and _GRAPH_KERNELS.get()))
         and execution == "auto"
-        and is_volta(x.device)
+        and nvidia_arch(x.device) in {(7, 0), (8, 9)}
         and not torch.is_grad_enabled()
         and not torch.is_autocast_enabled()
         and not torch.compiler.is_compiling()
@@ -229,7 +229,7 @@ def use_compact_spin_keys(codes, sites):
         and len(codes) < 2**31
         and codes.is_contiguous()
         and not codes.is_neg()
-        and use_volta_inference(codes, "auto")
+        and use_spatial_inference(codes, "auto")
     )
 
 

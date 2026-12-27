@@ -867,8 +867,8 @@ def test_nes_weak_draw_allocation(distributed_device, monkeypatch):
 @torch.no_grad()
 def test_indexed_polar_terms_match_ordered_reference_across_tiles():
     pytest.importorskip("triton")
-    if torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("Volta FP64 polar rows")
+    if torch.cuda.get_device_capability() not in {(7, 0), (8, 9)}:
+        pytest.skip("Volta or Ada FP64 polar rows")
     from nqs_torch._kernels.triton.local_energy.reduce import indexed_polar_rows
     from nqs_torch.local_energy._action import _reduce_polar_rows
 

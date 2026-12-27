@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn.modules import module
 
-from nqs_torch._dispatch import use_volta_inference
+from nqs_torch._dispatch import use_spatial_inference
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._precision.runtime import precision_identity
@@ -79,7 +79,7 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
     """Apply optional epilogues only to plain sequential inference layers."""
     if (
         type(net) is not nn.Sequential
-        or not use_volta_inference(x, execution)
+        or not use_spatial_inference(x, execution)
         or precision_identity() is not None
         or not has_plain_tree(net)
     ):

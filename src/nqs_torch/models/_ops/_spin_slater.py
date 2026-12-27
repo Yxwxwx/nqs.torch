@@ -197,7 +197,7 @@ class _SpinSum(torch.autograd.Function):
 
 
 def _weighted_sum(signs, logs, weights, phase, scale):
-    """Fuse a complete Volta LU result only when it needs a single real reduction."""
+    """Fuse a complete LU result only when it needs a single real reduction."""
     n, width = signs.shape
     if (
         not 2 <= width <= 32
@@ -243,7 +243,7 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         not 8 <= n <= 16
         # A single set only amortizes indexing on the streaming LU path.
         or (sets == 1 and (n > 11 or matrices < 12288))
-        or nvidia_arch(spatial.device) != (7, 0)
+        or nvidia_arch(spatial.device) not in {(7, 0), (8, 9)}
         or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
         or torch.autograd.forward_ad._current_level >= 0
         or matrices > (2**31 - 1) // 16
@@ -264,6 +264,9 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         return None
     group = sets
     if torch.are_deterministic_algorithms_enabled():
+        # Ada's gathered LU rounds differently from the indexed warp solver.
+        if nvidia_arch(spatial.device) == (8, 9):
+            return None
         # Match the reduction order of the gathered orbital-set tiles.
         gathered = 8 * len(modes) * sets * n**2
         group = grouped_spin_capacity(n, budget, gathered) // max(1, len(modes) * len(factors))

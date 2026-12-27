@@ -209,9 +209,9 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distribute
     if (
         parallel.size != 2
         or device.type != "cuda"
-        or torch.cuda.get_device_capability(device) != (7, 0)
+        or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}
     ):
-        pytest.skip("requires two Volta devices")
+        pytest.skip("requires two Volta or Ada devices")
     pytest.importorskip("triton")
 
     class External(torch.nn.Module):
@@ -267,8 +267,8 @@ def test_signed_polar_tiles_recover_only_nonfinite_batches(distributed_device):
     from nqs_torch.local_energy._action import _eval_family_polar_no_grad
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     gen = torch.Generator(device=device).manual_seed(101)
     rows = torch.arange(2053, device=device).reshape(-1, 1)
@@ -426,8 +426,8 @@ def test_padded_targets_are_masked_before_inference(device):
 @torch.no_grad()
 def test_large_packed_polar_action_preserves_movable_nodes(monkeypatch):
     pytest.importorskip("triton")
-    if torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("Volta FP64 polar rows")
+    if torch.cuda.get_device_capability() not in {(7, 0), (8, 9)}:
+        pytest.skip("Volta or Ada FP64 polar rows")
     from nqs_torch._kernels.triton.local_energy import reduce
 
     # Each row sees all 256 assignments of its low eight bits exactly once.

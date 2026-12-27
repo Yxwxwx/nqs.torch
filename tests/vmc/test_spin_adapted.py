@@ -87,8 +87,8 @@ def test_compact_spin_order_preserves_the_full_fock_word(distributed_device):
     from nqs_torch.wavefunction import SpatialOrder
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     gen = torch.Generator(device=device).manual_seed(77)
     for sites, dtype in ((10, torch.int32), (21, torch.int64)):
@@ -123,8 +123,8 @@ def test_ordered_charge_tiles_keep_electron_and_hole_rows(distributed_device, mo
     from nqs_torch.memory import _inference_workspace
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     torch.manual_seed(3241)
     space = _sz(9, 8, 0)
@@ -246,8 +246,8 @@ def test_shared_spin_inputs_are_batch_and_convention_local(distributed_device, m
 @torch.no_grad()
 def test_static_sampler_rows_replay_with_default_scale(distributed_device):
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     space = _sz(11, 14, 0)
     torch.manual_seed(914)
@@ -297,7 +297,10 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                 torch.testing.assert_close((charge, modes), expected[:2], rtol=0, atol=0)
                 sign = torch.ones_like(phase) if expected[2] is None else expected[2]
                 torch.testing.assert_close(phase, sign, rtol=0, atol=0)
-                if sites <= 32 and torch.cuda.get_device_capability(batch.device) == (7, 0):
+                if sites <= 32 and torch.cuda.get_device_capability(batch.device) in {
+                    (7, 0),
+                    (8, 9),
+                }:
                     keys, rows, p = spin_words(batch, 4, holes, ms == 0, spin // 2)
                     offsets = 2 * torch.arange(sites, device=batch.device)
                     packed = (expected[0] << offsets).sum(1).to(keys.dtype)
@@ -1327,7 +1330,7 @@ def test_indexed_spin_tiles(native_namespace):
         phase = 1 - 2 * (src & 1)
         assert indexed_spin_slater(a, modes, src, factors, w, 0.0, phase, 1) is None
         values = indexed_spin_slater(a, modes, src, factors, w, 24.0, phase, 1 << 17)
-        if torch.cuda.get_device_capability() == (7, 0):
+        if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
             torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
         if n <= 11:
@@ -1412,10 +1415,10 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
     original = _native.native_operator
     if (
         device.type != "cuda"
-        or torch.cuda.get_device_capability(device) != (7, 0)
+        or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}
         or original(device, "indexed_spin_slogdet") is None
     ):
-        pytest.skip("requires Volta indexed spin inference")
+        pytest.skip("requires Volta or Ada indexed spin inference")
     torch.manual_seed(179)
     calls = []
     enabled = True
@@ -1475,7 +1478,8 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         enabled = True
         result = model.amplitude(x[:311], log_scale=shift[:311])
         assert calls == ([] if sets == 1 else [311])
-        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+        ada = torch.cuda.get_device_capability(device) == (8, 9)
+        torch.testing.assert_close(result, expected, atol=2e-15 if ada and calls else 0, rtol=0)
         if sets == 1:
             # Graph capture cannot collapse repeated keys. Compare to the ordinary
             # indexed LU on the same rows and the independent gathered reference.
@@ -1498,7 +1502,7 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         hashed.clear()
         repeated = model.amplitude(x, log_scale=shift)
         assert not hashed
-        assert sum(calls) == len(x)
+        assert sum(calls) == (0 if ada else len(x))
         torch.testing.assert_close(repeated, grouped, atol=0, rtol=0)
 
 
@@ -1508,8 +1512,8 @@ def test_fused_spin_reduction_retains_fp64_nodes(distributed_device):
     from nqs_torch.models._ops._spin_slater import _weighted_sum
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     gen = torch.Generator(device=device).manual_seed(4122)
     n = 2051
@@ -1552,8 +1556,8 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta FP64 inference")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada FP64 inference")
     from nqs_torch._kernels.triton.models import activation
 
     monkeypatch.setattr(_native, "native_operator", lambda device, name: None)
@@ -1594,8 +1598,8 @@ def test_native_spatial_layers_match_dense_inference(distributed_device, monkeyp
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("Volta spatial inference")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("Volta or Ada spatial inference")
     op = _native.native_operator(device, "spatial_linear")
     if op is None:
         pytest.skip("requires native spatial projection")
@@ -1677,8 +1681,8 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta spatial projection")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada spatial projection")
     native = _native.native_operator
     op = native(device, "occupied_projection")
     if op is None:

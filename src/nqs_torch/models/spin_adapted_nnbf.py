@@ -452,7 +452,7 @@ class SpinAdaptedNNBF(nn.Module):
             return (*self._encode_rows(batch, fast_rows), None)
         from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
 
-        if batch.shape[1] <= 32 and nvidia_arch(batch.device) == (7, 0):
+        if batch.shape[1] <= 32 and nvidia_arch(batch.device) in {(7, 0), (8, 9)}:
             from nqs_torch._kernels.triton.models.occupations import spin_words
 
             codes, rows, basis_phase = spin_words(
@@ -564,7 +564,7 @@ class SpinAdaptedNNBF(nn.Module):
             if isinstance(log_scale, torch.Tensor) and log_scale.ndim
             else None
         )
-        fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) == (7, 0))
+        fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) in {(7, 0), (8, 9)})
         for ib, batch in enumerate(x.split(inference_chunk)):
             share = row_cache is not None and deduplicate and len(batch) == len(x)
             if share:
