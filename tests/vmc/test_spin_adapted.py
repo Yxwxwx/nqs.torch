@@ -1622,15 +1622,15 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
 
     monkeypatch.setattr(activation, "site_silu", observed)
     gen = torch.Generator(device=device).manual_seed(2477)
-    for sites, width in ((12, 128), (21, 352), (32, 512)):
+    for sites, width, features in ((12, 128, 1), (21, 352, 3), (16, 256, 8), (32, 512, 16)):
         cfg = torch.randint(3, (1031, sites), device=device, generator=gen)
         net = nn.Sequential(
-            nn.Embedding(3, 3), nn.Flatten(), nn.Linear(sites * 3, width), nn.SiLU()
+            nn.Embedding(3, features), nn.Flatten(), nn.Linear(sites * features, width), nn.SiLU()
         ).to(device=device, dtype=torch.float64)
         for param in net.parameters():
             param.normal_(generator=gen)
         net[2].bias.copy_(torch.linspace(-850.0, 850.0, width, device=device))
-        budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) * width + 2 * sites * 3 * width)
+        budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) + sites * (3 + features)) * width
 
         def check(limit=budget):
             actual = spatial_forward(net, cfg, "auto", budget=limit)
@@ -1646,6 +1646,35 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
         check()
         assert calls == [len(cfg)] * 2
         calls.clear()
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_embedding_adjoint_resolves_repeated_charges_in_site_order(distributed_device, monkeypatch):
+    from nqs_torch.models._ops._spatial_factors import _embedding_adjoint
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("Ada spatial embedding")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import activation
+
+    gen = torch.Generator(device=device).manual_seed(220)
+    for sites, width in ((1, 1), (19, 3), (32, 16)):
+        x = torch.randint(3, (197, sites), device=device, generator=gen)
+        x[0].fill_(2)
+        d = torch.randn(197, sites, width, device=device, generator=gen, dtype=torch.float64)
+        ref = d.new_zeros(len(x), 3, width)
+        rows = torch.arange(len(x), device=device)
+        for site in range(sites):
+            ref[rows, x[:, site]] += d[:, site]
+        for _ in range(2):
+            assert torch.equal(_embedding_adjoint(x, d, 3, "auto"), ref)
+    monkeypatch.setattr(activation, "site_adjoint", lambda *_: pytest.fail("unexpected dispatch"))
+    torch.testing.assert_close(_embedding_adjoint(x, d, 3, "torch"), ref, rtol=0, atol=1e-14)
+    larger = _embedding_adjoint(x, d, 4, "auto")
+    torch.testing.assert_close(larger[:, :3], ref, rtol=0, atol=1e-14)
+    assert not larger[:, 3].any()
 
 
 @pytest.mark.distributed

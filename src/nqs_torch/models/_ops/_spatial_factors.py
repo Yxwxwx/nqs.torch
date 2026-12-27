@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn.modules import module
 
-from nqs_torch._backend import nvidia_arch
+from nqs_torch._backend import has_triton, nvidia_arch
 from nqs_torch._dispatch import use_spatial_inference
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
@@ -42,7 +42,9 @@ def _embedded_projection(layers, x, budget):
     if (
         type(embed) is not nn.Embedding
         or embed.max_norm is not None
-        or embed.weight.shape != (3, 3)
+        or embed.weight.ndim != 2
+        or len(embed.weight) != 3
+        or not 1 <= embed.weight.shape[1] <= 16
         or type(flatten) is not nn.Flatten
         or (flatten.start_dim, flatten.end_dim) != (1, -1)
         or type(activation) is not nn.SiLU
@@ -57,7 +59,9 @@ def _embedded_projection(layers, x, budget):
     ):
         return None
     # The table and a possible contiguous copy of the weights overlap the output.
-    peak = _storage_bytes(x.device, (x,)) + 8 * (len(x) * width + 2 * linear.weight.numel())
+    peak = _storage_bytes(x.device, (x,)) + 8 * (
+        len(x) * width + 3 * x.shape[1] * width + linear.weight.numel()
+    )
     if peak > budget:
         return None
     from nqs_torch._kernels.triton.models.activation import site_silu
@@ -179,6 +183,32 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
     return x
 
 
+def _embedding_adjoint(a, d, size, execution):
+    if (
+        execution == "auto"
+        and size == 3
+        and len(a)
+        and 1 <= a.shape[1] <= 32
+        and 1 <= d.shape[-1] <= 16
+        and max(d.numel(), 3 * len(a) * d.shape[-1]) < 2**31
+        and d.dtype == torch.float64
+        and a.device == d.device
+        and a.is_contiguous()
+        and d.is_contiguous()
+        and nvidia_arch(d.device) == (8, 9)
+        and has_triton()
+        and not torch.are_deterministic_algorithms_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+    ):
+        from nqs_torch._kernels.triton.models.activation import site_adjoint
+
+        return site_adjoint(a, d)
+    table = d.new_zeros(len(a), size, d.shape[-1])
+    return table.scatter_add_(1, a.long().unsqueeze(-1).expand_as(d), d)
+
+
 def _leaves(net):
     if type(net) is nn.Sequential:
         for child in net:
@@ -283,8 +313,7 @@ def spatial_layout(model):
                 return None
             if weight is None:
                 # Repeated occupation IDs contribute to the same embedding row.
-                table = d.new_zeros(len(x), layers[0].num_embeddings, d.shape[-1])
-                table.scatter_add_(1, a.long().unsqueeze(-1).expand_as(d), d)
+                table = _embedding_adjoint(a, d, layers[0].num_embeddings, model.execution)
                 a, d = d.new_empty(len(x), 0), table.flatten(1)
             factors.append((a, d[:, None]))
         return factors, None

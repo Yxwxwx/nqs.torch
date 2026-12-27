@@ -1,9 +1,38 @@
-"""FP64 spatial SiLU inference."""
+"""FP64 spatial embeddings and SiLU inference."""
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
+
+
+@triton.jit(do_not_specialize=["batch"])
+def _site_adjoint(x, delta, out, batch, S: tl.constexpr, D: tl.constexpr):
+    i = tl.program_id(0) * 128 + tl.arange(0, 128)
+    row = i // D
+    empty = tl.full((128,), 0.0, tl.float64)
+    single = empty
+    double = empty
+    for j in tl.static_range(S):
+        k = row * S + j
+        value = tl.load(delta + k * D + i % D, row < batch, 0.0)
+        charge = tl.load(x + k, row < batch, -1)
+        empty += tl.where(charge == 0, value, 0.0)
+        single += tl.where(charge == 1, value, 0.0)
+        double += tl.where(charge == 2, value, 0.0)
+    dest = out + i + 2 * row * D
+    tl.store(dest, empty, row < batch)
+    tl.store(dest + D, single, row < batch)
+    tl.store(dest + 2 * D, double, row < batch)
+
+
+def site_adjoint(x, delta):
+    """Sum repeated embedding indices in site order, with one writer per coordinate."""
+    rows, sites, width = delta.shape
+    table = delta.new_empty((rows, 3, width))
+    with torch.cuda.device(x.device):
+        _site_adjoint[(triton.cdiv(rows * width, 128),)](x, delta, table, rows, sites, width)
+    return table
 
 
 @triton.jit(do_not_specialize=["n"])
