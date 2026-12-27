@@ -289,8 +289,10 @@ def factor_metadata(x, budget, operand_bytes):
 def _gather_columns(parts, counts, parallel):
     widths = [part.shape[1] for part in parts]
     total = sum(widths)
-    local = torch.cat(parts, dim=1)
-    full = parallel.gather_vector(local.flatten(), tuple(n * total for n in counts))
+    local = before_collective(torch.cat, parts, dim=1)
+    full = parallel.gather_vector(
+        local.flatten(), tuple(n * total for n in counts), prepare=before_collective
+    )
     return full.view(sum(counts), total).split(widths, dim=1)
 
 
@@ -299,23 +301,29 @@ def _packed_factor_views(factors, local_rows, counts, derivative_counts, paralle
     size = parallel.size
     rank = parallel.rank
     with torch.profiler.record_function("vmc::factor_exchange"):
-        sample_data, *across = _gather_columns(
-            [local_rows, *(a for a, _, _ in factors)], counts, parallel
-        )
+        inputs = [local_rows, *(a for a, _, _ in factors)]
+        if replicate and counts == derivative_counts:
+            # Real factors have one cotangent row per sample. Exchange the whole row once.
+            inputs.extend(d for _, d, _ in factors)
+            data, *views = _gather_columns(inputs, counts, parallel)
+            n = len(factors)
+            return data, zip(views[:n], views[n:], strict=True)
+        sample_data, *across = _gather_columns(inputs, counts, parallel)
         if replicate:
             columns = _gather_columns([d for _, d, _ in factors], derivative_counts, parallel)
         elif all(d.shape[1] % size == 0 for _, d, _ in factors):
             shards = tuple(d.shape[1] // size for _, d, _ in factors)
-            by_rank = torch.cat(
+            by_rank = before_collective(
+                torch.cat,
                 [
                     d.reshape(len(d), size, width)
                     for (_, d, _), width in zip(factors, shards, strict=True)
                 ],
                 dim=2,
             )
-            columns = parallel.shard_columns(by_rank.flatten(1), derivative_counts).split(
-                shards, dim=1
-            )
+            columns = parallel.shard_columns(
+                by_rank.flatten(1), derivative_counts, prepare=before_collective
+            ).split(shards, dim=1)
         else:
             # General factor widths (including o=1 complex phase heads): pack per-destination
             # column shards into one contiguous all_to_all_single exchange.
@@ -326,7 +334,14 @@ def _packed_factor_views(factors, local_rows, counts, derivative_counts, paralle
             dest_widths = [sum(fw[r] for fw in per_factor_widths) for r in range(size)]
             local_d_rows = len(factors[0][1])
             total_o = sum(dest_widths)
-            send = factors[0][1].new_empty(local_d_rows * total_o, dtype=torch.float64)
+            my_width = dest_widths[rank]
+            total_d_rows = sum(derivative_counts)
+
+            def buffers():
+                send = factors[0][1].new_empty(local_d_rows * total_o, dtype=torch.float64)
+                return send, send.new_empty(total_d_rows * my_width)
+
+            send, receive = before_collective(buffers)
             col_starts = [0] * len(factors)
             buf_off = 0
             for r in range(size):
@@ -343,9 +358,6 @@ def _packed_factor_views(factors, local_rows, counts, derivative_counts, paralle
                             col_starts[fi] = c0 + fw
                             inner_off += fw
                 buf_off += span
-            my_width = dest_widths[rank]
-            total_d_rows = sum(derivative_counts)
-            receive = send.new_empty(total_d_rows * my_width)
             with torch.profiler.record_function("vmc::communication"):
                 dist.all_to_all_single(
                     receive,

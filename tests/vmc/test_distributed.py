@@ -521,6 +521,36 @@ def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp
     np.testing.assert_allclose(astuple(routed_stats), astuple(replay_stats), rtol=1e-11, atol=1e-11)
 
 
+def test_packed_factor_exchange_recovers_after_one_rank_fails(distributed_device, monkeypatch):
+    from nqs_torch._precision.failure import coordination_scope
+
+    parallel = SampleParallel(dist.group.WORLD)
+    counts = (0,) + (3,) * (parallel.size - 1)
+    rows = torch.arange(sum(counts), dtype=torch.float64, device=distributed_device)[:, None]
+    start = sum(counts[: parallel.rank])
+    x = rows[start : start + counts[parallel.rank]]
+    factors = [(x, x + 1, 0), (x + 2, x + 3, 0)]
+
+    def exchange():
+        return _ntk._packed_factor_views(factors, x, counts, counts, parallel, replicate=True)
+
+    def fail(*args, **kwargs):
+        raise MemoryError("no packing buffer")
+
+    with coordination_scope(parallel, distributed_device):
+        for owner, method in ((torch, "cat"), (torch.Tensor, "new_empty")):
+            with monkeypatch.context() as patch, pytest.raises(MemoryError):
+                if parallel.rank == 0:
+                    patch.setattr(owner, method, fail)
+                exchange()
+        data, pairs = exchange()
+    torch.testing.assert_close(data, rows)
+    for i, (a, d) in zip(range(2), pairs, strict=True):
+        torch.testing.assert_close(a, rows + 2 * i)
+        torch.testing.assert_close(d, rows + 2 * i + 1)
+        assert a.untyped_storage().data_ptr() == d.untyped_storage().data_ptr()
+
+
 @pytest.mark.gpu
 def test_replicated_narrow_factors_preserve_global_metric(distributed_device, monkeypatch):
     device = distributed_device
