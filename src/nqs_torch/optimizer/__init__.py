@@ -111,6 +111,27 @@ class SR(_EnergySR):
                 raise ValueError("layer_groups must partition consecutive trainable tensor indices")
             object.__setattr__(self, "layer_groups", groups)
 
+    def _tangent_workspace(self, sizes, rows, samples, ranks):
+        """Estimate the largest parameter block while the real design is live."""
+        width = sum(sizes)
+        work = 0
+        groups = self.layer_groups
+        if groups is not None:
+            if sum(map(len, groups)) != len(sizes):
+                raise ValueError("layer_groups must cover every trainable tensor")
+            work = 64 * (rows + width)
+            width = max(sum(sizes[i] for i in group) for group in groups)
+            work += 8 * rows * width
+        if self.solver == "lsmr":
+            work += 8 * (18 * width + 6 * rows)
+        elif groups is not None and width > samples * ranks:
+            # A dual block retains its design, row exchange and a replicated Gram.
+            shard = (width + ranks - 1) // ranks
+            work += 8 * (rows * width + rows * ranks * shard) + 24 * (rows * ranks) ** 2
+        else:
+            work += 24 * width**2
+        return "dense", work
+
     def _least_squares(self, qgt, target, budget, shift):
         if target is None:
             raise ValueError("LSMR requires an explicit Euclidean target")
@@ -271,6 +292,14 @@ class MinSR(_EnergySR):
     @property
     def _replicated_cholesky(self):
         return self.gram_storage == "replicated" and self.solver == "cholesky"
+
+    def _tangent_workspace(self, sizes, rows, samples, ranks):
+        """Allow a blocked or implicit solve when the planned design exceeds the budget."""
+        if self.gram_storage == "sharded":
+            return "bounded", 24 * rows**2 * ranks
+        if self.gram_storage == "replicated" or self.solver == "cholesky":
+            return "bounded", 24 * (rows * ranks) ** 2
+        return "bounded", 0
 
     def _layout(self, counts, parallel, replicated_bytes, budget, *, device=None, components=1):
         sharded = self.gram_storage == "sharded"
@@ -730,6 +759,9 @@ class MatrixFreeSR(_EnergySR):
     tolerance: float = 1e-6
     max_steps: int = 100
     linearization_budget_bytes: int = 128 << 20
+
+    def _tangent_workspace(self, sizes, rows, samples, ranks):
+        return "matrix_free", 0
 
     def propose_damping(
         self,

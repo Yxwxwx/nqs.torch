@@ -4550,6 +4550,39 @@ def test_ritz_transitions_and_degeneracy():
 # ---------------------------------------------------------------------------
 # U9: MemoryPolicy pre-planning, early OOM guard, fallback capabilities, cache invalidation
 # ---------------------------------------------------------------------------
+def test_inherited_solver_workspace_and_dense_limit():
+    class Direct(SR):
+        pass
+
+    class Dual(MinSR):
+        pass
+
+    class Iterative(MatrixFreeSR):
+        pass
+
+    space = Space([[Q(groups=())] * 4])
+    model = StateCollection([_TableState(space, range(4)), _TableState(space, range(1, 5))])
+    op = _DenseOp(space, np.eye(4))
+    state = MultiState(
+        space, model=model, sampling=ExactSum(), chunk_size=4, memory=MemoryPolicy(1 << 20)
+    )
+
+    def plan(solver):
+        return state.plan_memory(op, objective=NES(), preconditioner=solver, need_tangent=True)
+
+    dense = plan(Direct())
+    assert dense["solver_extra_bytes"] == 24 * 8**2
+    assert plan(Direct(solver="lsmr"))["solver_extra_bytes"] == 8 * (18 * 8 + 6 * 8)
+    grouped = plan(Direct(layer_groups=((0,), (1,))))
+    assert grouped["solver_extra_bytes"] == 64 * 16 + 8 * 8 * 4 + 24 * 4**2
+    assert plan(Dual())["solver_extra_bytes"] == 24 * 8**2
+    assert plan(Iterative())["estimated_design_bytes"] == 0
+    state.memory = MemoryPolicy(budget_bytes=dense["planned_peak_bytes"] - 1)
+    with pytest.raises(MemoryError, match="Direct design construction"):
+        plan(Direct())
+    assert plan(Dual())["minsr_bounded_planning"]
+
+
 def test_memory_and_execution_paths(monkeypatch):
     H = _make_hubbard_3orb()
     space = H.space

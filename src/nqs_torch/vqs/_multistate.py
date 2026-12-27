@@ -354,7 +354,8 @@ class MultiState:
         k = self.n_states
         n_sites = len(self.space.dims)
         is_exact = getattr(self.sampling, "is_exact_sum", False)
-        n_params_scalar = sum(p.numel() * (2 if p.is_complex() else 1) for p in params)
+        sizes = tuple(p.numel() * (2 if p.is_complex() else 1) for p in params)
+        n_params_scalar = sum(sizes)
 
         # Detect real vs complex residual layout from H and model parameters/attributes
         h_dtype = getattr(H, "dtype", torch.float64)
@@ -369,12 +370,6 @@ class MultiState:
             )
         )
         ri_factor = 2 if is_complex_design else 1
-        is_nes_obj = (
-            (objective is not None and type(objective).__name__ == "NES")
-            or isinstance(self.sampling, NESMetropolis)
-            or k > 1
-        )
-
         marginal = getattr(objective, "born_estimator", None) == "marginal"
         effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
         if effective_n_samples < 1:
@@ -386,9 +381,9 @@ class MultiState:
             # Keep the per-step workspace limit local to this state. Never
             # ratchet down a shared ExactSum sampler's own enumeration cap.
             sample_bytes = local_rows * (8 * n_sites + max(128, 32 * k)) + 64 * k * k
-            design_rows_local = ri_factor * local_rows * (k if is_nes_obj else 1)
+            design_rows_local = ri_factor * local_rows * k
             design_unit_rows = local_rows
-            design_cols_per_unit = k if is_nes_obj else 1
+            design_cols_per_unit = k
         elif isinstance(self.sampling, NESMetropolis):
             if self._fixed_tuple_batch is None:
                 _, local_tuples = self.parallel.partition(effective_n_samples)
@@ -532,7 +527,13 @@ class MultiState:
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
-        materializes_design = bool(need_tangent and prec_name != "MatrixFreeSR")
+        estimate = getattr(preconditioner, "_tangent_workspace", None)
+        mode, solver_extra_bytes = (
+            estimate(sizes, design_rows_local, design_unit_rows, self.parallel.size)
+            if estimate is not None
+            else (None, 0)
+        )
+        materializes_design = need_tangent and mode != "matrix_free"
         estimated_design_bytes = (
             design_rows_local * n_params_scalar * 8 if materializes_design else 0
         )
@@ -551,11 +552,7 @@ class MultiState:
             (k * k * n_params_scalar * (16 if is_complex_design else 8))
             if (
                 materializes_design
-                and (
-                    marginal
-                    or (is_exact and is_nes_obj)
-                    or getattr(objective, "physical_columns", False)
-                )
+                and (marginal or is_exact or getattr(objective, "physical_columns", False))
             )
             else (n_params_scalar * (16 if is_complex_design else 8) if materializes_design else 0)
         )
@@ -564,42 +561,6 @@ class MultiState:
             if materializes_design
             else 0
         )
-        global_design_rows = design_rows_local * max(1, self.parallel.size)
-        solver_extra_bytes = 0
-        if prec_name == "SR":
-            groups = getattr(preconditioner, "layer_groups", None)
-            width = n_params_scalar
-            if groups is not None:
-                if sum(map(len, groups)) != len(params):
-                    raise ValueError("layer_groups must cover every trainable tensor")
-                width = max(sum(params[i].numel() for i in group) for group in groups)
-                solver_extra_bytes = (
-                    64 * (design_rows_local + n_params_scalar) + 8 * design_rows_local * width
-                )
-            if getattr(preconditioner, "solver", None) == "lsmr":
-                solver_extra_bytes += 8 * (18 * width + 6 * design_rows_local)
-            elif groups is not None and width > design_unit_rows * self.parallel.size:
-                # A dual block retains its design, row exchange and a replicated Gram.
-                shard = (width + self.parallel.size - 1) // self.parallel.size
-                solver_extra_bytes += (
-                    8 * (design_rows_local * width + global_design_rows * shard)
-                    + 24 * global_design_rows**2
-                )
-            else:
-                solver_extra_bytes += 24 * width**2
-        elif prec_name == "MinSR":
-            gram_storage = getattr(preconditioner, "gram_storage", "auto")
-            solver_kind = getattr(preconditioner, "solver", "cholesky")
-            if gram_storage == "replicated" or (
-                gram_storage == "auto" and solver_kind == "cholesky"
-            ):
-                solver_extra_bytes = 24 * global_design_rows * global_design_rows
-            elif gram_storage == "sharded":
-                solver_extra_bytes = 24 * design_rows_local * global_design_rows
-            else:
-                # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
-                solver_extra_bytes = 0
-
         # Once the action has completed, a replicated solve can reuse its
         # event workspace for local factors until the Gram exchange.
         factor_workspace = 0
@@ -630,7 +591,7 @@ class MultiState:
             + design_construction_peak_bytes
             + solver_extra_bytes
         )
-        minsr_bounded = prec_name == "MinSR" and stage_solver_bytes > limit
+        minsr_bounded = mode == "bounded" and stage_solver_bytes > limit
         if minsr_bounded:
             # The tangent solver selects a rank-consistent block or implicit solve
             # using the actual realified rows and its live budget.
@@ -638,7 +599,7 @@ class MultiState:
         stage_update_bytes = persistent
         planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
 
-        if materializes_design and prec_name == "SR":
+        if materializes_design and mode == "dense":
             min_solver_req = design_construction_peak_bytes + solver_extra_bytes
             if min_solver_req > workspace:
                 raise MemoryError(
