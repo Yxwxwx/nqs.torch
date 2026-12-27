@@ -54,6 +54,34 @@ in 16 by 8 subtiles. A retry leaves neighboring accepted values untouched.
 Determinants near nodes can amplify orbital errors. This bound covers only
 the affine map. The sampler and optimizer still operate in their original dtypes.
 
+## FP64 spin determinants on SM89
+
+Short batches use half a warp per matrix. The largest absolute pivot is found
+by comparing the high words as unsigned integers. On ties the low words
+decide, with the first original column winning an exact tie. The two halves
+have disjoint masks for the [CUDA warp reductions](https://docs.nvidia.com/cuda/archive/12.6.3/cuda-c-programming-guide/index.html#warp-reduce-functions).
+
+The indexed row kernel shares the correctly rounded reciprocal of a pivot
+$d$ across numerators $x$. For $2^{-400}\le |x|\le |d|<2^{401}$ it forms
+$q=\mathrm{RN}(x\,\mathrm{RN}(1/d))$ and corrects its magnitude by one
+representable step towards $|x/d|$ if
+$|\mathrm{fma}(-q,d,x)|>|d|\,\mathrm{ulp}(q)/2$. Other nonzero pivots use
+ordinary FP64 division. Zero pivots keep the singular-matrix path.
+
+To see the rounding bound, write $|x/d|=2^e A/B$ with 53-bit integer
+significands $A,B$ and let $h=2^{e-52}$. Before rounding the product, the
+reciprocal error contributes at most $Ah/2^{54}<h/2$. For $A>B$ the spacing
+is $h$. For $A<B$ it is $h/2$ and the rounded product is within $3h/4$ of
+the quotient. In either case the nearest value is the candidate or an
+immediate neighbor. If the product rounds up to $2^e$ from below, the true
+gap is at least $2^e/B>h/2$, so the test selects the predecessor. For
+$A=B$ the product can only round to $2^e$ or its predecessor.
+
+In units of $|d|\,\mathrm{ulp}(q)/B$, the exact residual is an integer
+and the threshold is $B/2$. Every integer near the threshold is exactly
+representable, and an exact midpoint would require a reduced numerator
+with more than 53 bits. The exponent bounds keep the test in the normal range.
+
 ## Real sample Gram matrices in FP64
 
 After moment initialization, replicated affine factors on SM89 can use the

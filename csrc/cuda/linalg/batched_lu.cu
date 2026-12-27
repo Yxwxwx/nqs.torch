@@ -291,12 +291,25 @@ __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const
 #pragma unroll
     for (int i = 0; i < N; i++) {
         invalid |= (active & (1u << lane)) && !isfinite(v[i]);
+#if __CUDA_ARCH__ == 890
+        // Reduce the high word first. Only ties need the rest of the significand.
+        unsigned hi = active & (1u << lane) ? (__double2hiint(v[i]) & 0x7fffffffu) + 1u : 0;
+        unsigned peak = __reduce_max_sync(sync, hi);
+        unsigned best = __ballot_sync(sync, hi == peak) & sync;
+        if (__popc(best) > 1) {
+            unsigned lo = hi == peak ? unsigned(__double2loint(v[i])) : 0;
+            unsigned low = __reduce_max_sync(sync, lo);
+            best = __ballot_sync(sync, hi == peak && lo == low) & sync;
+        }
+        int p = __ffs(best) - 1 - offset;
+#else
         double t = (active & (1u << lane)) ? fabs(v[i]) : -1.;
         double z = t;
 #pragma unroll
         for (int k = 8; k > 0; k /= 2)
             z = fmax(z, __shfl_xor_sync(sync, z, k, 16));
         int p = max(0, __ffs((__ballot_sync(sync, z == t) >> offset) & 65535u) - 1);
+#endif
         // Count the still-live rows preceding the pivot instead of swapping data.
         flip ^= __popc(active & ((1u << p) - 1));
         double d = __shfl_sync(sync, v[i], p, 16);
@@ -426,13 +439,19 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
         for (int k = i + 1; k < N; k++) {
             const double x = k == p ? v[i] : v[k];
 #if __CUDA_ARCH__ == 890
-            // Pivoting gives |x| <= |d|. Keep both quotient corrections in the normal range.
+            // Pivoting gives |x| <= |d|. Keep the quotient and half-ulp test normal.
             if ((__double2hiint(x) & 0x7fffffff) >= ((1023 - 400) << 20) &&
                 (__double2hiint(d) & 0x7fffffff) < ((1023 + 401) << 20)) {
-                double q = __dmul_rn(x, inverse);
-                // The first correction is faithful. The second rounds the quotient to nearest.
-                q = __fma_rn(__fma_rn(-q, d, x), inverse, q);
-                ratio[i][k] = __fma_rn(__fma_rn(-q, d, x), inverse, q);
+                // The nearest quotient is q or one neighbor. Compare |x-q*d| with
+                // |d| * ulp(q)/2 by shifting the exponent (see docs/precision.md).
+                const double q = __dmul_rn(x, inverse);
+                const double rem = __fma_rn(-q, d, x);
+                const long long bits = __double_as_longlong(q);
+                const long long limit = __double_as_longlong(fabs(d)) +
+                                       ((bits & 0x7ff0000000000000LL) - (1076LL << 52));
+                const int step = (__double2hiint(rem) ^ __double2hiint(x)) < 0 ? -1 : 1;
+                const bool adjust = fabs(rem) > __longlong_as_double(limit);
+                ratio[i][k] = __longlong_as_double(bits + (adjust ? step : 0));
                 continue;
             }
 #endif

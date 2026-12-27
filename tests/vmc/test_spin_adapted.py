@@ -1314,6 +1314,32 @@ def test_fused_orbital_sets(distributed_device):
 
 
 @pytest.mark.gpu
+def test_indexed_spin_pivot_quotients(native_namespace):
+    from fractions import Fraction
+
+    if native_namespace is None or not hasattr(native_namespace, "indexed_spin_slogdet"):
+        pytest.skip("requires indexed spin inference")
+    # The next pivot subtracts the rounded quotient from an independently rounded
+    # rational. An error of one ulp changes a zero pivot to a nonzero one.
+    values = (2.0**-400, 1.0, 1.0 + 2.0**-52, 1.5, 2.0 - 2.0**-52, 2.0**400)
+    blocks = []
+    for i, d in enumerate(values):
+        for x in values[: i + 1]:
+            for sign in (-1, 1):
+                q = float(Fraction(sign * x) / Fraction(d))
+                blocks.append([[d, sign * x], [1.0, q]])
+                blocks.append([[sign * x, -d], [q, -1.0]])
+    a = torch.eye(8, device="cuda", dtype=torch.float64).repeat(len(blocks), 1, 1, 1)
+    a[:, 0, :2, :2] = a.new_tensor(blocks)
+    factors = a.new_ones(1, 2, 8)
+    for count in (len(a) + 1, 12289):
+        src = torch.arange(count, device=a.device) % len(a)
+        modes = (2 * torch.arange(8, device=a.device)).repeat(count, 1)
+        signs, logs = native_namespace.indexed_spin_slogdet(a, modes, factors, src)
+        assert (signs == 0).all() and logs.isneginf().all()
+
+
+@pytest.mark.gpu
 @torch.no_grad()
 def test_indexed_spin_tiles(native_namespace):
     from nqs_torch.models._ops._spin_slater import indexed_spin_slater
