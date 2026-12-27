@@ -198,6 +198,11 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
     """Fuse a complete inference tile with its occupied-row gather."""
     _, sets, _, n = spatial.shape
     matrices = len(modes) * sets * len(factors)
+    if source is None:
+        # Static sampler tiles have one orbital batch per row, including in CUDA graphs.
+        if not 64 <= len(modes) == len(spatial) or sets < 2 or n > 11:
+            return None
+        budget -= len(modes) * 8
     if (
         not 8 <= n <= 16
         # A single set only amortizes indexing on the streaming LU path.
@@ -209,11 +214,11 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         # LU lives in registers. Reserve polar intermediates and a contiguous spin plan.
         or 128 * matrices + factors.nbytes > budget
         or not spatial.is_contiguous()
-        or not source.is_contiguous()
+        or (source is not None and (not source.is_contiguous() or source.is_neg()))
         or not modes.is_contiguous()
         or spatial.requires_grad
         or factors.requires_grad
-        or any(t.is_neg() for t in (source, modes, spatial, factors))
+        or any(t.is_neg() for t in (modes, spatial, factors))
     ):
         return None
     from nqs_torch._native import native_operator
@@ -228,6 +233,8 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         group = grouped_spin_capacity(n, budget, gathered) // max(1, len(modes) * len(factors))
         if group < 2:
             return None
+    if source is None:
+        source = torch.arange(len(modes), device=modes.device)
     signs, logs = op(spatial, modes, factors.contiguous(), source)
     combined = _weighted_sum(signs, logs, weights, phase, scale)
     if combined is not None:

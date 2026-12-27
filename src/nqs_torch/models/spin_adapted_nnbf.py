@@ -599,28 +599,27 @@ class SpinAdaptedNNBF(nn.Module):
                 occupied = rows[start : start + chunk]
                 shift = batch_scale if scales is None else batch_scale[start : start + chunk]
                 phase = None if basis_phase is None else basis_phase[start : start + chunk]
-                if inverse is not None:
-                    source = inverse[start : start + chunk]
-                    # A single set can use the same indexed LU without materializing
-                    # [batch, order, order] gathered orbitals.
-                    if (
-                        (can_group or spatial.ndim == 3)
-                        and not len(self._core_spin)
-                        and len(term_factors) <= term_chunk
-                    ):
-                        direct = indexed_spin_slater(
-                            spatial if spatial.ndim == 4 else spatial[:, None],
-                            occupied,
-                            source,
-                            term_factors,
-                            term_weights,
-                            shift,
-                            phase,
-                            budget,
-                        )
-                        if direct is not None:
-                            result.append(direct)
-                            continue
+                source = None if inverse is None else inverse[start : start + chunk]
+                if (
+                    (can_group or (source is not None and spatial.ndim == 3))
+                    and not len(self._core_spin)
+                    and len(term_factors) <= term_chunk
+                ):
+                    tile = spatial[start : start + chunk] if source is None else spatial
+                    direct = indexed_spin_slater(
+                        tile if tile.ndim == 4 else tile[:, None],
+                        occupied,
+                        source,
+                        term_factors,
+                        term_weights,
+                        shift,
+                        phase,
+                        budget,
+                    )
+                    if direct is not None:
+                        result.append(direct)
+                        continue
+                if source is not None:
                     if spatial.ndim == 4:
                         sets = torch.arange(self._n_orbital_sets, device=source.device)
                         gathered = spatial[

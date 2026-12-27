@@ -1246,6 +1246,13 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         actual = model.amplitude(x, log_scale=shift)
         assert sum(hashed) == sum(calls) == len(x)
         torch.testing.assert_close(actual, reference, atol=1e-13, rtol=1e-10)
+        calls.clear()
+        enabled = False
+        expected = model.amplitude(x[:311], log_scale=shift[:311])
+        enabled = True
+        result = model.amplitude(x[:311], log_scale=shift[:311])
+        assert calls == ([] if sets == 1 else [311])
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
         if sets == 1:
             continue
         # The gathered path splits these three orbital sets as two plus one.
