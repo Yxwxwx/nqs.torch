@@ -143,6 +143,13 @@ class MultiState:
         plan = self._memory_plan
         return None if plan is None else plan["neighbor_workspace_bytes"]
 
+    @property
+    def _factor_workspace(self) -> int:
+        plan = self._memory_plan
+        if plan is None or plan["chunk_size"] != self.chunk_size:
+            return 0
+        return plan.get("factor_workspace_bytes", 0)
+
     def freeze(
         self,
         index: int = 0,
@@ -593,6 +600,18 @@ class MultiState:
                 # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
                 solver_extra_bytes = 0
 
+        # Once the action has completed, a replicated solve can reuse its
+        # event workspace for local factors until the Gram exchange.
+        factor_workspace = 0
+        if (
+            marginal
+            and neighbor_workspace
+            and getattr(preconditioner, "_replicated_cholesky", False)
+        ):
+            cap = preconditioner.memory_budget_bytes
+            available = workspace if cap == "auto" else min(workspace, cap)
+            factor_workspace = min(neighbor_workspace, max(0, available - solver_extra_bytes))
+
         stage_objective_bytes = (
             resident
             + graph_bytes
@@ -659,6 +678,7 @@ class MultiState:
             "chunk_size": chunk,
             "neighbor_chunk_size": neighbor_chunk,
             "neighbor_workspace_bytes": neighbor_workspace,
+            "factor_workspace_bytes": factor_workspace,
             "n_states": k,
             "n_references": len(references),
             "need_tangent": need_tangent,

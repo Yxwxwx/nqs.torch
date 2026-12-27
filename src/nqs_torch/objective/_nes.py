@@ -278,6 +278,7 @@ class NES:
         need_tangent,
         *,
         marginal=None,
+        factor_workspace=0,
         diagnostics=False,
     ):
         k = psi_det.shape[-1]
@@ -328,9 +329,27 @@ class NES:
                 module, x.index_select(0, indices), _tuple_scale_slice(col_scales, indices)
             )
 
+        gram = factored_force = None
+        if need_tangent and marginal is not None and not work_dtype.is_complex:
+            gram, factored_force = subspace_gram(
+                family,
+                layout,
+                x,
+                col_scales,
+                psi_det,
+                S_inv_sqrt,
+                scale_factor,
+                parallel,
+                chunk_size,
+            )
+
         def _local_force() -> torch.Tensor:
             if layout.n_parameters == 0 or len(x) == 0:
                 return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
+            if factored_force is not None and factor_workspace:
+                local = factored_force((2.0 * scale_factor) * V_src, factor_workspace)
+                if local is not None:
+                    return local
             acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
             for start in range(0, len(x), chunk_size):
                 sub_x = ids[start : start + chunk_size]
@@ -483,21 +502,7 @@ class NES:
                 design_fn=_design_fn,
                 metric_scale=scale_factor,
                 design_rows_local=design_rows_fs,
-                replicated_gram_fn=(
-                    subspace_gram(
-                        family,
-                        layout,
-                        x,
-                        col_scales,
-                        psi_det,
-                        S_inv_sqrt,
-                        scale_factor,
-                        parallel,
-                        chunk_size,
-                    )
-                    if marginal is not None and not is_c_fs
-                    else None
-                ),
+                replicated_gram_fn=gram,
                 design_construction_peak_bytes=design_peak_fs,
                 residual_shape=(n_d, k),
                 complex_residual=is_c_fs,
@@ -654,6 +659,7 @@ class NES:
                 raw_batch,
                 need_tangent,
                 marginal=info,
+                factor_workspace=getattr(state, "_factor_workspace", 0),
                 diagnostics=diagnostics,
             )
 

@@ -1121,6 +1121,49 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         )
         torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
+        if device.type == "cuda":
+            from nqs_torch.objective import _marginal, _nes
+
+            single = MultiState(
+                space,
+                model=family,
+                sampling=NESMetropolis(mode="born"),
+                n_samples=80,
+                parallel=parallel,
+                chunk_size=512,
+            )
+            single.set_fixed_batch(ev.measure)
+            solver = MinSR(diag_shift=0.02)
+            plan = single.plan_memory(op, objective=obj, preconditioner=solver, need_tangent=True)
+            assert 0 < plan["factor_workspace_bytes"] <= solver.memory_budget_bytes
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    _nes, "parameter_vjp_from_output", lambda *args: pytest.fail("redundant VJP")
+                )
+                shared = obj.evaluate(op, single, need_tangent=True)
+                torch.testing.assert_close(shared.force, ev.force, atol=1e-10, rtol=1e-10)
+                factors = _marginal.amplitude_derivative_factors
+
+                def no_recompute(model):
+                    return factors(model)._replace(
+                        evaluate=lambda *a, **kw: pytest.fail("repacked")
+                    )
+
+                patch.setattr(_marginal, "amplitude_derivative_factors", no_recompute)
+                fast = solve_natural_gradient(
+                    solver,
+                    force=shared.force,
+                    target=shared.target,
+                    tangent=shared.tangent,
+                    parallel=parallel,
+                )
+                torch.testing.assert_close(fast.direction, ref, atol=1e-9, rtol=1e-9)
+            plan["factor_workspace_bytes"] = 1
+            with monkeypatch.context() as patch:
+                patch.setattr(_marginal, "amplitude_derivative_factors", no_recompute)
+                slow = obj.evaluate(op, single, need_tangent=True)
+                torch.testing.assert_close(slow.force, ev.force, atol=1e-10, rtol=1e-10)
+
 
 @pytest.mark.distributed
 @torch.no_grad()

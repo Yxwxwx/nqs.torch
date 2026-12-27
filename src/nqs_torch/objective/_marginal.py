@@ -177,6 +177,7 @@ def _mix_gram(grams, whitening, reduction, fused):
 def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):
     """Optional exact XX^T via affine layer factors, without a [B,K,P] Jacobian."""
     k = psi.shape[1]
+    cached = None
 
     def plan():
         states = state_columns(family)
@@ -190,7 +191,8 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         slices = _parameter_layout(layout.parameters, blocks, widths)
         if slices is None:
             return None  # shared parameters have cross-column terms
-        return heads, slices
+        width = k + sum(a + b for head in heads for a, b, _ in head.widths)
+        return heads, slices, width
 
     def pack(heads, width):
         rows = psi.new_empty((len(x), width))
@@ -202,7 +204,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 if result is None:
                     return None
                 factors, _ = result
-                for a, delta in factors:
+                for (a, delta), (left, right, _) in zip(factors, head.widths, strict=True):
+                    count = len(x[sl])
+                    if a.shape != (count, left) or delta.shape != (count, 1, right):
+                        raise ValueError("amplitude derivative factors disagree with their layout")
+                    if a.is_complex() or delta.is_complex():
+                        return None
                     for part in (a, delta[:, 0]):
                         stop = start + part.shape[1]
                         rows[sl, start:stop].copy_(part)
@@ -210,8 +217,48 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             rows[sl, start:].copy_(psi[sl])
         return rows
 
+    def blocks(data, heads, slices):
+        params = iter(slices)
+        start = 0
+        for head in heads:
+            column = []
+            for left, right, _ in head.widths:
+                end = start + left + right
+                column.append(
+                    (
+                        data[:, start : start + left],
+                        data[:, None, start + left : end],
+                        *next(params),
+                    )
+                )
+                start = end
+            yield column
+
+    @torch.no_grad()
+    def local_force(cotangent, budget):
+        # Only retain the compact, private row buffer for the next Gram query.
+        nonlocal cached
+        if not 0 < len(x) <= chunk or torch.are_deterministic_algorithms_enabled():
+            return None
+        planned = plan()
+        if planned is None:
+            return None
+        heads, slices, width = planned
+        if 8 * (3 * len(x) * width + 4 * layout.n_parameters) > budget:
+            return None
+        rows = pack(heads, width)
+        if rows is None:
+            return None
+        result = psi.new_empty(layout.n_parameters)
+        for i, column in enumerate(blocks(rows, heads, slices)):
+            _write_factor_adjoint(result, column, cotangent[:, i : i + 1])
+        cached = rows
+        return result
+
     @torch.no_grad()
     def compute(counts, budget):
+        nonlocal cached
+        saved, cached = cached, None
         n = sum(counts) // k
         # Include padded exchange buffers, per-head Grams, mixing and layout
         # conversion. Cholesky reuses the allocation after these buffers die.
@@ -228,18 +275,26 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         )
         if planned is None:
             return None
-        heads, slices = planned
+        heads, slices, width = planned
         fused = all(eligible for _, eligible in flags)
-        width = k + sum(a + b for head in heads for a, b, _ in head.widths)
         padded = max(counts) // k * parallel.size
         copies = 1 if fused else 2
         peak = 8 * (6 * padded * width + n * n * (copies * k * k + k + 3) + 2 * k**3)
+
+        def local_rows():
+            if budget < peak:
+                return None
+            if saved is not None and saved.shape[1] == width:
+                return saved
+            return pack(heads, width)
+
         rows, sizes = optional_collective(
-            lambda: pack(heads, width) if budget >= peak else None,
+            local_rows,
             parallel,
             x.device,
             metadata=(width,),
         )
+        saved = None
         if rows is None or any(size != (width,) for size in sizes):
             return None
         data = parallel.gather_vector(rows.flatten(), [c // k * width for c in counts]).view(
@@ -255,23 +310,14 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             keep = 24 * (n * k) ** 2 + 8 * n * (width + 4 * k) <= budget and not any(
                 flag for flag, _ in flags
             )
-            columns = []
-            params = iter(slices)
-            start = 0
-            for head, gram in zip(heads, grams, strict=True):
-                blocks = []
-                for left, right, bias in head.widths:
-                    a = data[:, start : start + left]
-                    start += left
-                    d = data[:, start : start + right]
-                    start += right
-                    if keep:
-                        blocks.append((a, d[:, None], *next(params)))
-                    if left:
+            columns = list(blocks(data, heads, slices))
+            for column, head, gram in zip(columns, heads, grams, strict=True):
+                for (a, delta, _, _), (_, _, bias) in zip(column, head.widths, strict=True):
+                    d = delta[:, 0]
+                    if a.shape[1]:
                         gram.addcmul_((a @ a.T).add_(bias), d @ d.T)
                     else:
                         gram.addmm_(d, d.T)
-                columns.append(blocks)
                 # Project on both sides with I - QQ^T, including cross-rank rows.
                 gram.addmm_(q, q.T @ gram, alpha=-1)
                 gram.addmm_(gram @ q, q.T, alpha=-1)
@@ -284,12 +330,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 c = coefficients.view(n, k)
                 cot = ((c - q @ (q.T @ c)) @ whitening.T) * reduction**0.5
                 result = c.new_empty(layout.n_parameters)
-                for i, blocks in enumerate(columns):
-                    _write_factor_adjoint(result, blocks, cot[:, i : i + 1])
+                for i, column in enumerate(columns):
+                    _write_factor_adjoint(result, column, cot[:, i : i + 1])
                 return result
 
             return matrix, lift if keep else None
 
         return before_collective(assemble)
 
-    return ReplicatedGram(compute)
+    return ReplicatedGram(compute), local_force
