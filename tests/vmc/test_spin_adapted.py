@@ -1757,8 +1757,9 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     from nqs_torch.sampler import NESMetropolis
     from nqs_torch.vqs import MultiState, _multistate
 
-    if not _multistate.is_volta(distributed_device):
-        pytest.skip("Volta spatial tiling")
+    arch = _multistate.nvidia_arch(distributed_device)
+    if arch not in {(7, 0), (8, 9)}:
+        pytest.skip("Volta or Ada spatial tiling")
     space = _sz(16, 8, 0)
     model = StateCollection(
         [
@@ -1787,15 +1788,17 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
         )
         return state.prepare_memory_plan(h)
 
-    for budget in (512 << 20, 4 << 30):
+    large = (4 if arch == (7, 0) else 6) << 30
+    for budget in (512 << 20, large):
         with monkeypatch.context() as patch:
             patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
             base = plan(budget)
         tuned = plan(budget)
         assert base["neighbor_workspace_bytes"] == tuned["neighbor_workspace_bytes"]
         assert tuned["stage_peaks_bytes"]["objective"] <= budget
-        if budget == 4 << 30:
-            assert base["neighbor_chunk_size"] < tuned["neighbor_chunk_size"] == 24576
+        if budget == large:
+            expected = 24576 if arch == (7, 0) else 32768
+            assert base["neighbor_chunk_size"] < tuned["neighbor_chunk_size"] == expected
         else:
             assert base["neighbor_chunk_size"] == tuned["neighbor_chunk_size"]
     assert plan(4 << 30, 37)["neighbor_chunk_size"] == 37
