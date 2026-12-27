@@ -664,19 +664,39 @@ class SpinAdaptedNNBF(nn.Module):
             # plan. Only real tiles qualify for the smaller warp workspace.
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
             batch_scale = log_scale if scales is None else scales[ib]
+            indexed = (
+                (can_group or (group_charges and not torch.is_grad_enabled() and spatial.ndim == 3))
+                and not len(self._core_spin)
+                and len(term_factors) <= term_chunk
+            )
+            if (
+                indexed
+                and arch == (8, 9)
+                and groups is not None
+                and inverse is not None
+                and spatial.ndim == 4
+                and len(rows) > chunk
+            ):
+                # Indexed LU stores no gathered matrices. Try the entire prepared window first.
+                direct = indexed_spin_slater(
+                    spatial,
+                    rows,
+                    inverse,
+                    term_factors,
+                    term_weights,
+                    batch_scale,
+                    basis_phase,
+                    budget,
+                )
+                if direct is not None:
+                    result.append(direct)
+                    continue
             for start in range(0, max(1, len(rows)), chunk):
                 occupied = rows[start : start + chunk]
                 shift = batch_scale if scales is None else batch_scale[start : start + chunk]
                 phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 source = None if inverse is None else inverse[start : start + chunk]
-                if (
-                    (
-                        can_group
-                        or (group_charges and not torch.is_grad_enabled() and spatial.ndim == 3)
-                    )
-                    and not len(self._core_spin)
-                    and len(term_factors) <= term_chunk
-                ):
+                if indexed:
                     tile = spatial[start : start + chunk] if source is None else spatial
                     direct = indexed_spin_slater(
                         tile if tile.ndim == 4 else tile[:, None],

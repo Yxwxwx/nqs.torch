@@ -1366,7 +1366,8 @@ def test_indexed_spin_tiles(native_namespace):
         torch.testing.assert_close(sign, expected.sign.flatten(1), rtol=0, atol=0)
         torch.testing.assert_close(logabs, expected.logabsdet.flatten(1), rtol=1e-12, atol=1e-11)
         phase = 1 - 2 * (src & 1)
-        assert indexed_spin_slater(a, modes, src, factors, w, 0.0, phase, 1) is None
+        minimum = 128 * sign.numel() + factors.nbytes
+        assert indexed_spin_slater(a, modes, src, factors, w, 0.0, phase, minimum - 1) is None
         values = indexed_spin_slater(a, modes, src, factors, w, 24.0, phase, 1 << 17)
         if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
@@ -2283,6 +2284,7 @@ def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monke
 
     forwards, tiles = [], []
     original = sa.spatial_forward
+    indexed = sa.indexed_spin_slater
 
     def record(module, x, *args, **kwargs):
         forwards.append(len(x))
@@ -2293,11 +2295,24 @@ def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monke
         assert args[-1] == budget
         return None
 
-    monkeypatch.setattr(sa, "spatial_forward", record)
-    monkeypatch.setattr(sa, "indexed_spin_slater", fallback)
+    def probe(spatial, occupied, *args):
+        tiles.append(len(occupied))
+        assert args[-1] == budget
+        return indexed(spatial, occupied, *args)
+
     groups = next(order.groups(ordered, len(rows)))
+    monkeypatch.setattr(sa, "spatial_forward", record)
+    monkeypatch.setattr(sa, "indexed_spin_slater", probe)
+    with _inference_workspace(1 << 30):
+        full = model._evaluate(rows, scale, row_cache={SpatialOrder: groups})
+    torch.testing.assert_close(full, expected, rtol=2e-11, atol=1e-13)
+    assert forwards == [len(groups[0])] and tiles[0] == len(rows)
+    forwards.clear()
+    tiles.clear()
+    monkeypatch.setattr(sa, "indexed_spin_slater", fallback)
     with _inference_workspace(1 << 30):
         actual = model._evaluate(rows, scale, row_cache={SpatialOrder: groups})
     assert forwards == [len(groups[0])]
-    assert len(tiles) > 1 and sum(tiles) == len(rows)
+    assert tiles[0] == len(rows)
+    assert len(tiles) > 2 and sum(tiles[1:]) == len(rows)
     torch.testing.assert_close(actual, expected, rtol=2e-11, atol=1e-13)

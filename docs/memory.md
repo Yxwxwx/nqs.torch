@@ -47,6 +47,9 @@ sets the proposal partition. Once the forward tile is fixed, the planner can
 lend `neighbor_extra_bytes` to retaining more sampled neighbors and evaluating
 their distinct values. Sorting and evaluation use the same space in sequence.
 The extra space stays within the step budget and does not change the draws.
+For an ordered window with several orbital sets, indexed LU can process
+all rows together when its polar buffers and spin plan fit. If the kernel
+declines, gathered matrices still use the smaller bounded tiles.
 
 On SM89, a factored MinSR calculation can use spare workspace before
 Gram assembly to differentiate multiple orbital sets together. The same
