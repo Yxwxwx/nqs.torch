@@ -8,6 +8,7 @@ from torch import nn
 from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_nvidia_triton, use_warp_slogdet_shape, validate_execution
 from nqs_torch._precision.runtime import forward as precision_forward
+from nqs_torch._wavefunction import frozen_scale
 from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
 from nqs_torch.memory import _inference_budget
 
@@ -408,7 +409,7 @@ class SpinAdaptedNNBF(nn.Module):
         holes = self.representation == "hole"
         if (
             reuse
-            and len(batch) >= 1024
+            and len(batch) >= 64
             and order > 0
             and batch.shape[1] <= 64
             and nvidia_arch(batch.device) in {(7, 0), (8, 9)}
@@ -473,16 +474,20 @@ class SpinAdaptedNNBF(nn.Module):
         backbone = self.backbone if orbital_fn is None else orbital_fn
         fast_rows = (
             backbone is not None
-            and len(x) >= 1024
+            and len(x) >= 64
             and x.shape[1] > 0
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
             and not torch._C._are_functorch_transforms_active()
             and use_nvidia_triton(x.device, self.execution)
         )
-        if fast_rows:
+        # The static scan is capture-safe. Only the dynamic unique count requires a sync.
+        deduplicate = (
+            fast_rows and len(x) >= 1024 and getattr(backbone, "rowwise_occupations", False) is True
+        )
+        if deduplicate:
             with torch.cuda.device(x.device):
-                fast_rows = not torch.cuda.is_current_stream_capturing()
+                deduplicate = not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
         result = []
@@ -491,7 +496,6 @@ class SpinAdaptedNNBF(nn.Module):
             if isinstance(log_scale, torch.Tensor) and log_scale.ndim
             else None
         )
-        deduplicate = fast_rows and getattr(backbone, "rowwise_occupations", False) is True
         fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) == (7, 0))
         for ib, batch in enumerate(x.split(inference_chunk)):
             occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
@@ -653,7 +657,7 @@ class SpinAdaptedNNBF(nn.Module):
 
     def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Evaluate scaled amplitudes with the determinant polynomial derivative at nodes."""
-        scale = torch.as_tensor(log_scale, device=x.device, dtype=self._spin_weights.dtype).detach()
+        scale = frozen_scale(log_scale, x.device, self._spin_weights.dtype)
         if scale.ndim and scale.shape != (len(x),):
             raise ValueError("log_scale must be a scalar or one value per configuration")
         return self._evaluate(x, scale)

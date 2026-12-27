@@ -63,9 +63,16 @@ def scale_amplitude(value, log_multiplier):
     return _ScaleAmplitude.apply(value, bounded)
 
 
+def frozen_scale(log_scale, device, dtype=torch.float64):
+    """Create scalar gauges on-device, avoiding pageable copies during graph capture."""
+    if isinstance(log_scale, (float, int)):
+        return torch.full((), log_scale, device=device, dtype=dtype)
+    return torch.as_tensor(log_scale, device=device, dtype=dtype).detach()
+
+
 def log_scale_axes(log_scale, batch: int, n_states: int, device: torch.device) -> torch.Tensor:
     """Normalize a frozen scale to a scalar or explicit, broadcastable [row, state] axes."""
-    scale = torch.as_tensor(log_scale, device=device, dtype=torch.float64).detach()
+    scale = frozen_scale(log_scale, device)
     if scale.ndim == 0:
         return scale
     if scale.ndim == 1:
@@ -267,7 +274,7 @@ def fill_nes_amplitudes(family, rows, phi, gauges, recovered, chunk_size):
 
 def scaled_wavefunction(model, states, log_scale):
     """Evaluate a single state at a frozen scalar or per-row scale, including nodal AD."""
-    scale = torch.as_tensor(log_scale, device=states.device, dtype=torch.float64).detach()
+    scale = frozen_scale(log_scale, states.device)
     amp_fn = getattr(model, "amplitude", None)
     if amp_fn is None:
         return amplitude_from_logs(wavefunction_values(model, states), scale)

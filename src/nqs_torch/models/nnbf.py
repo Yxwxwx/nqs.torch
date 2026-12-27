@@ -26,6 +26,7 @@ from nqs_torch._precision.runtime import (
     uses_certified_projection,
     uses_precision,
 )
+from nqs_torch._wavefunction import frozen_scale
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
@@ -314,7 +315,7 @@ class NNBF(nn.Module):
     def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""
         check_shape(x, len(self.space.dims))
-        scale = torch.as_tensor(log_scale, device=x.device, dtype=self.orbitals.dtype).detach()
+        scale = frozen_scale(log_scale, x.device, self.orbitals.dtype)
         if scale.ndim and scale.shape != (len(x),):
             raise ValueError("log_scale must be a scalar or one value per configuration")
         slaters, angle = self._slaters(x)

@@ -35,7 +35,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from nqs_torch._wavefunction import amplitude_from_logs
+from nqs_torch._wavefunction import amplitude_from_logs, frozen_scale
 
 from ._refinement import _module_digest, _tensor_digest
 from .multistate import _same_space
@@ -727,7 +727,7 @@ class SymmetryProjected(nn.Module):
             )
             return torch.empty(0, dtype=out_dt, device=dev)
 
-        scale = torch.as_tensor(log_scale, dtype=torch.float64, device=dev).detach()
+        scale = frozen_scale(log_scale, dev)
         if scale.ndim == 0:
             shift_vec = scale.expand(n)
         elif scale.ndim == 1 and len(scale) == n:

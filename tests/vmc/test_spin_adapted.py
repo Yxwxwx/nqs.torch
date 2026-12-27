@@ -108,6 +108,41 @@ def test_packed_single_state_restores_phases_and_cache_keys():
         assert cache.hits == len(codes)
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_static_sampler_rows_replay_with_default_scale(distributed_device):
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    space = _sz(11, 14, 0)
+    torch.manual_seed(914)
+    heads = [
+        SpinAdaptedNNBF(
+            space, two_s=0, hidden_sizes=(16,), n_orbital_sets=2, decomposition="singlet_quadrature"
+        ).to(device)
+        for _ in range(2)
+    ]
+    family = StateCollection(heads)
+    x = space.index.unrank(torch.arange(129, device=device))
+    stream = torch.cuda.Stream(device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            family.amplitude(x)
+            heads[0].amplitude(x, log_scale=0.5)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            values = family.amplitude(x)
+            scaled = heads[0].amplitude(x, log_scale=0.5)
+    torch.cuda.current_stream(device).wait_stream(stream)
+    x.copy_(x.flip(0))
+    graph.replay()
+    expected = family.amplitude(x, log_scale=x.new_zeros((), dtype=torch.float64))
+    torch.testing.assert_close(values, expected, rtol=0, atol=0)
+    torch.testing.assert_close(scaled, expected[:, 0] * np.exp(-0.5), atol=1e-14, rtol=1e-12)
+
+
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.no_grad()
