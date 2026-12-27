@@ -11,9 +11,10 @@ from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._wavefunction import frozen_scale
 from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
 from nqs_torch.memory import _inference_budget
+from nqs_torch.wavefunction import SpatialOrder
 
 from ._ops._determinant import tile_capacity
-from ._ops._occupation import SpatialOrder, check_shape, hole_phase, occupied_rows
+from ._ops._occupation import check_shape, hole_phase, occupied_rows
 from ._ops._spin_slater import (
     grouped_spin_capacity,
     grouped_spin_inference,
@@ -262,8 +263,8 @@ class SpinAdaptedNNBF(nn.Module):
             self._identity["decomposition"] == "fourier" or self._spin_weights_imag is None
         )
 
-    @property
-    def _packed_row_order(self):
+    def packed_spatial_order(self):
+        """Group identical spatial charges of a row-independent backbone."""
         if (
             type(self) is not SpinAdaptedNNBF
             or self.execution != "auto"

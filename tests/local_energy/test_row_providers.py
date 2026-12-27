@@ -155,3 +155,68 @@ def test_prepared_row_capacity_and_offsets_are_checked(device):
         local_energy(Custom(False), model, x)
     with pytest.raises(ValueError, match="offsets"):
         local_energy(Custom(True), model, x)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distributed_device):
+    from nqs_torch._precision.failure import before_collective, coordination_scope
+    from nqs_torch.distributed import SampleParallel
+    from nqs_torch.local_energy._action import shared_polar_rows
+    from nqs_torch.memory import _inference_workspace
+    from nqs_torch.wavefunction import SpatialOrder, packed_spatial_order
+
+    device = distributed_device
+    parallel = SampleParallel(torch.distributed.group.WORLD)
+    if (
+        parallel.size != 2
+        or device.type != "cuda"
+        or torch.cuda.get_device_capability(device) != (7, 0)
+    ):
+        pytest.skip("requires two Volta devices")
+    pytest.importorskip("triton")
+
+    class External(torch.nn.Module):
+        real_amplitudes = True
+        n_states = 2
+        fail = False
+
+        def forward(self, x):
+            if self.fail:
+                raise MemoryError("forward")
+            delta = (x == 1).sum(1) - (x == 2).sum(1)
+            sign = torch.where((x == 3).sum(1) % 2 == 1, delta.sign(), 1)
+            y = torch.stack((sign, -sign * (1 + (x != 0).sum(1))), dim=1)
+            return y.to(torch.complex128).log()
+
+    @packed_spatial_order.register(External)
+    def order(model):
+        return SpatialOrder(flip_parity=0)
+
+    family = External()
+    codes = torch.arange(131107 + 243 * parallel.rank, device=device, dtype=torch.int32)
+    x = ((codes[:, None] >> (2 * torch.arange(10, device=device))) & 3).long()
+    expected = family(x).exp().real
+
+    def evaluate(share):
+        return share(family, codes, 8192, (10, 2))
+
+    def run(fn=evaluate, budget=1 << 29):
+        with coordination_scope(parallel, device), _inference_workspace(budget):
+            return before_collective(shared_polar_rows, fn, parallel, device)
+
+    assert run(budget=1 if parallel.rank == 0 else 1 << 29) is None
+    assert run(evaluate if parallel.rank else lambda share: None) is None
+
+    def fail_before_request(share):
+        raise RuntimeError("bad local rows")
+
+    with pytest.raises(RuntimeError, match="bad local rows|failed on another rank"):
+        run(evaluate if parallel.rank else fail_before_request)
+    family.fail = parallel.rank == 0
+    with pytest.raises(MemoryError):
+        run()
+    family.fail = False
+    unit, scale = run()
+    torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
+    assert (unit == 0).any() and (unit < 0).any()

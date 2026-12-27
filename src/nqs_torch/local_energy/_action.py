@@ -8,9 +8,9 @@ from typing import Literal, cast
 
 import torch
 
-from nqs_torch._backend import is_nvidia
+from nqs_torch._backend import is_nvidia, nvidia_arch
 from nqs_torch._dispatch import packed_direct_value_budget, use_nvidia_triton, validate_execution
-from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
     equilibrate_nes_tuples,
@@ -32,13 +32,14 @@ from nqs_torch.hamiltonian._local_rows import (
 from nqs_torch.hamiltonian._packed import PackedConnections, unpack
 from nqs_torch.hamiltonian._proposal import log_magnitude
 from nqs_torch.linalg import repeated_rows
-from nqs_torch.memory import _inference_budget, _inference_workspace
+from nqs_torch.memory import _inference_budget, _inference_workspace, _storage_bytes
 
 from ._api import (
     _distinct_packed_codes,
     _draw_blocks,
     _join_sampled_rows,
     _occupation_prior,
+    _packed_layout,
     _packed_order,
     _sample_packed_block,
     _unique_state_rows,
@@ -327,6 +328,75 @@ def _reduce_polar_rows(
     return diag_term + total, safe_peak
 
 
+def shared_polar_rows(evaluate, parallel, device):
+    """Offer at most one common inference window to replicated wavefunctions.
+
+    Each worker still draws and reduces its own ordered edges. Only independent
+    ket values can move between workers, including both signs and log scales.
+    """
+    if parallel.size != 2 or device.type != "cuda":
+        return evaluate(None)
+
+    joined = False
+
+    def share(family, codes, chunk_size, packed):
+        nonlocal joined
+        if joined:
+            return None
+        budget = _inference_budget.get()
+        layout = _packed_layout(family, codes, packed[1], chunk_size)
+        if (
+            budget is None
+            or layout is None
+            or layout.flip_parity is None
+            or len(codes) < 1 << 17
+            or nvidia_arch(device) != (7, 0)
+            or torch.are_deterministic_algorithms_enabled()
+        ):
+            return None
+        k = family.n_states
+        metadata = (len(codes), budget, packed[0], codes.element_size(), k, layout.flip_parity)
+        joined = True
+        ready, records = optional_collective(lambda: True, parallel, device, metadata=metadata)
+        if not ready or any(row[2:] != metadata[2:] for row in records):
+            return None
+        counts = [row[0] for row in records]
+        # Padded codes, ordering scratch, inverse and both copies of polar values.
+        scratch = sum(counts) * (192 + 64 * k)
+        if 3 * scratch > 2 * min(row[1] for row in records):
+            return None
+        pooled = parallel.gather_vector(codes, counts, prepare=before_collective)
+
+        def shard():
+            ordered, restore, phase = layout(pooled, partitions=parallel.size)
+            shards = torch.tensor_split(ordered, parallel.size)
+            # Sorting has finished. Only these backing stores and polar chunks overlap inference.
+            live = _storage_bytes(device, (pooled, ordered, restore, phase))
+            live += 32 * k * len(shards[parallel.rank])
+            with _inference_workspace(budget - live):
+                unit, scale = _eval_family_polar_no_grad(
+                    family, shards[parallel.rank], chunk_size, packed=packed
+                )
+            if unit.is_complex() or unit.shape != (len(shards[parallel.rank]), k):
+                raise ValueError("expected one real polar value per packed row and state")
+            values = torch.stack((unit, scale), dim=-1)
+            return values.flatten(), [len(s) * 2 * k for s in shards], restore, phase
+
+        local, sizes, restore, phase = before_collective(shard)
+        values = parallel.gather_vector(local, sizes, prepare=before_collective)
+        start = sum(counts[: parallel.rank])
+        section = slice(start, start + len(codes))
+        unit, scale = values.view(-1, k, 2)[restore[section]].unbind(-1)
+        return unit * phase[section, None], scale
+
+    try:
+        return evaluate(share)
+    finally:
+        # An empty, incompatible or failed worker must decline its peer's offer.
+        if not joined:
+            optional_collective(lambda: None, parallel, device, metadata=(0,) * 6)
+
+
 def _packed_polar(family, codes, chunk_size, packed):
     """Apply an optional common row order, then restore every original signed ket."""
     budget = _inference_budget.get()
@@ -355,6 +425,7 @@ def _frozen_polar_action(
     dims,
     execution,
     chunk_size,
+    share=None,
 ):
     if packed is None:
         states = torch.cat((centers, neighbors)) if len(values) else centers
@@ -363,7 +434,11 @@ def _frozen_polar_action(
     else:
         codes, bits = packed
         unique, inverse = _distinct_packed_codes(codes, neighbors, True)
-        amp, scale = _packed_polar(family, unique, chunk_size, (centers.shape[1], bits))
+        encoding = (centers.shape[1], bits)
+        shared = None if share is None else share(family, unique, chunk_size, encoding)
+        amp, scale = (
+            shared if shared is not None else _packed_polar(family, unique, chunk_size, encoding)
+        )
     bra, ket = inverse.split((len(centers), len(values)))
     return _reduce_polar_rows(
         diagonal,
@@ -549,6 +624,7 @@ def _apply_operator(
     return_polar=False,
     neighbor_chunk_size=None,
     draw_schedule=None,
+    share=None,
 ):
     validate_execution(execution)
     if method not in ("exact", "semistochastic", "systematic", "direct"):
@@ -720,6 +796,7 @@ def _apply_operator(
                     dims,
                     execution,
                     neighbor_chunk_size if len(values) else chunk_size,
+                    share=share if start == 0 and stop == b else None,
                 )
             if center_inverse is not None or return_polar:
                 peak_outputs.append(peak_part)

@@ -46,7 +46,7 @@ from ..memory import (
     _storage_bytes,
     _ValueTuning,
 )
-from ..wavefunction import prepare_neighbors
+from ..wavefunction import packed_spatial_order, prepare_neighbors
 from ._amplitudes import AmplitudeCache
 from ._sampling import check_generator, direct_events, event_terms, row_events
 
@@ -245,12 +245,21 @@ def _distinct_packed_codes(centers, neighbors, triton):
     return _unique_codes(codes)
 
 
-def _packed_order(model, codes, bits, chunk_size, budget):
-    """Let the wavefunction group equivalent kets across inference tiles."""
+def _packed_layout(model, codes, bits, chunk_size):
     if bits != 2 or codes.ndim != 1 or not (codes.numel() > chunk_size >= 1024):
         return None
-    order = getattr(model, "_packed_row_order", None)
+    order = packed_spatial_order(model)
     if order is None or (isinstance(model, torch.nn.Module) and not has_plain_tree(model)):
+        return None
+    if order.flip_parity is not None and getattr(model, "real_amplitudes", False) is not True:
+        raise ValueError("signed spin reversal requires real_amplitudes=True")
+    return order
+
+
+def _packed_order(model, codes, bits, chunk_size, budget):
+    """Let the wavefunction group equivalent kets across inference tiles."""
+    order = _packed_layout(model, codes, bits, chunk_size)
+    if order is None:
         return None
     # Bound keys, sort/unique scratch, inverse maps and both copies of the values.
     scratch = codes.numel() * (160 + 32 * getattr(model, "n_states", 1))
@@ -323,6 +332,8 @@ def _evaluate_packed(
         if phase is not None:
             # The signed-real log convention uses 0 or pi, with phase zero at nodes.
             flip = (phase < 0) & ~logs.real.isneginf()
+            if not logs.is_complex():
+                logs = torch.complex(logs, torch.zeros_like(logs))
             logs.imag.copy_(torch.where(flip, torch.pi - logs.imag, logs.imag))
         return logs
 

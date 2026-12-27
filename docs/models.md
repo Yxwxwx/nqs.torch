@@ -53,9 +53,26 @@ A plain `forward(x)` method is sufficient for every workflow. When a custom mode
 | `real_log_derivatives` | Return `True` only when all trainable phase derivatives vanish off nodes, letting `MinSR` omit the imaginary Gram block. |
 | `prepare_metropolis(x)` | Trajectory-local proposal evaluation `evaluate(current, log_psi, proposed)` for [Metropolis chains](sampler.md). |
 | `prepare_neighbors(x, *, n_neighbors)` | Center log amplitudes plus batched neighbor evaluator `evaluate(parent, y)` for compact exact Hamiltonian rows. |
+| `packed_spatial_order()` | Return `SpatialOrder()` for row-independent inference on two-bit SZ configurations. Groups equal spatial charges before splitting batches. |
 | `inference_chunk_size(*, device, chunk_size)` | Model-specific batch-size cap during `direct` local-energy inference. |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | Budgeted log-amplitude VJP for `FullSumState`. |
 | `linearize_log_wavefunction` / `log_derivative_factors` | Reusable JVP/VJP operators for `MatrixFreeSR`, or factored layer derivatives for `MinSR`. |
 | `prepare_recurrent` / `prepare_autoregressive` / `conditional_log_probs` | Incremental single-site decoding and prefix caching for [autoregressive samplers](autoregressive.md). |
 
 Inspect [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py) for exact return types (`PreparedNeighbors`, `PreparedLogAdjoint`, `LogLinearization`, `FactorLayout`, `RecurrentKernel`), and cross-check any custom adapter against `execution="torch"`.
+
+### Spatial grouping and spin reversal
+
+A row-independent model may opt into grouping by spatial charge. In each two-bit field the low bit is alpha and the high bit is beta. A registered adapter needs no changes to the model.
+
+```python
+from nqs_torch.wavefunction import SpatialOrder, packed_spatial_order
+
+@packed_spatial_order.register(MyAnsatz)
+def order(model):
+    return SpatialOrder()
+```
+
+Use `SpatialOrder(flip_parity=p)` only for signed real amplitudes with `real_amplitudes = True` when exchanging all alpha and beta bits multiplies the amplitude by $(-1)^{p+D}$, where $D$ counts doubly occupied sites. Set $p$ to 0 or 1. Verify this relation including nodes. A collection needs identical plans for all columns.
+
+For two V100s, a sufficiently large single-window NES action can share signed ket inference across workers. The sample-parallel model, parameters and buffers must be identical. Each worker retains its own weak-edge draws and bra reductions. Tight workspaces, deterministic algorithms, hooks and unsupported layouts use the local path. Grouping can change floating-point rounding.

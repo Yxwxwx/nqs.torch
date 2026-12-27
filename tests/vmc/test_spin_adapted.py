@@ -39,6 +39,7 @@ def _sector(space):
 def test_packed_spatial_order_restores_signed_multistate_rows():
     from nqs_torch.local_energy._action import _packed_polar
     from nqs_torch.memory import _inference_workspace
+    from nqs_torch.wavefunction import packed_spatial_order
 
     torch.manual_seed(31)
     # Exercise both sign bits of the packed integer, unequal and repeated rows,
@@ -53,10 +54,10 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
             SpinAdaptedNNBF(space, two_s=s, hidden_sizes=(8,), decomposition="real_interpolation")
             for s in (0, 2)
         ]
-        assert StateCollection(states)._packed_row_order is None
+        assert packed_spatial_order(StateCollection(states)) is None
         for state in states:
             family = StateCollection([state, state])
-            plan = family._packed_row_order
+            plan = packed_spatial_order(family)
             assert plan is not None
             ordered, _, _ = plan(codes)
             assert len(ordered) < len(codes.unique())
@@ -66,8 +67,8 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
                     unit, scale = _packed_polar(family, codes, 1024, (sites, 2))
                 torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-11)
             state.execution = "torch"
-            assert family._packed_row_order is None
-        assert StateCollection([states[0], nn.Identity()])._packed_row_order is None
+            assert packed_spatial_order(family) is None
+        assert packed_spatial_order(StateCollection([states[0], nn.Identity()])) is None
 
 
 @pytest.mark.gpu

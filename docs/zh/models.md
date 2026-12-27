@@ -53,9 +53,26 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,), n_orbital_sets=1)
 | `real_log_derivatives` | 仅当非节点处相位对所有可训练参数导数恒为零时返回 `True`，使 `MinSR` 省去虚部 Gram 块。 |
 | `prepare_metropolis(x)` | 为[持续链](sampler.md)返回轨迹局部求值器 `evaluate(current, log_psi, proposed)`。 |
 | `prepare_neighbors(x, *, n_neighbors)` | 紧凑 exact 矩阵行的中心对数振幅与批量邻居求值器 `evaluate(parent, y)`。 |
+| `packed_spatial_order()` | 对逐行独立求值的两比特 SZ 构型返回 `SpatialOrder()`，在分批前将空间占据相同的行排到一起。 |
 | `inference_chunk_size(*, device, chunk_size)` | 为 `direct` 局域能量推理提供模型专属单批上限。 |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | 为 `FullSumState` 提供显存受控的对数振幅 VJP。 |
 | `linearize_log_wavefunction` / `log_derivative_factors` | 为 `MatrixFreeSR` 提供 JVP/VJP 算子，或为 `MinSR` 提供层激活因子分解。 |
 | `prepare_recurrent` / `prepare_autoregressive` / `conditional_log_probs` | 为[自回归 sampler](autoregressive.md) 提供单格点增量解码与前缀缓存。 |
 
 精确返回类型（`PreparedNeighbors`、`PreparedLogAdjoint`、`LogLinearization`、`FactorLayout`、`RecurrentKernel`）见 [src/nqs_torch/wavefunction.py](../../src/nqs_torch/wavefunction.py)；新注册适配器后请结合 `execution="torch"` 核对数值一致性。
+
+### 空间占据分组与自旋反转
+
+逐行独立求值的模型可以声明支持按空间占据分组。每个格点占两比特，低位表示 alpha，高位表示 beta。外部适配器可以直接注册。
+
+```python
+from nqs_torch.wavefunction import SpatialOrder, packed_spatial_order
+
+@packed_spatial_order.register(MyAnsatz)
+def order(model):
+    return SpatialOrder()
+```
+
+只有当模型输出实振幅、声明 `real_amplitudes = True`，且全局交换 alpha 与 beta 后振幅乘以 $(-1)^{p+D}$ 时，才可返回 `SpatialOrder(flip_parity=p)`。其中 $D$ 为双占据格点数，$p$ 取 0 或 1。应在包含节点的样本上验证该关系。多态模型的各列必须声明相同的分组规则。
+
+双 V100 下，能在一个窗口内处理的大批量 NES 作用可以跨进程复用含符号的 ket 求值。样本并行的各进程需要相同的模型、参数和缓冲区。弱边抽样和 bra 行归约仍由各进程独立执行。工作区不足、开启确定性算法、存在前向钩子或布局不兼容时，保留本地求值路径。改变分组可能影响浮点舍入。

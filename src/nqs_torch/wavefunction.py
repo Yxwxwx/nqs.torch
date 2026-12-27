@@ -1,12 +1,68 @@
 """Batch-scoped optional operations on ordinary PyTorch wavefunctions."""
 
+from dataclasses import dataclass
 from inspect import getattr_static
 from operator import index
 from typing import Callable, NamedTuple
 
+import torch
 from torch import Tensor
 
 from ._extensions import _operation
+
+
+@dataclass(frozen=True)
+class SpatialOrder:
+    """Group equal spatial occupations before splitting packed inference batches."""
+
+    flip_parity: int | None = None
+
+    def __post_init__(self):
+        if self.flip_parity is not None:
+            if index(self.flip_parity) not in (0, 1):
+                raise ValueError("flip_parity must be 0, 1 or None")
+            object.__setattr__(self, "flip_parity", index(self.flip_parity))
+
+    def __call__(self, codes, *, partitions=1):
+        if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected a vector of int32 or int64 spatial codes")
+        # Alternating (alpha, beta) bits, with site zero in the low pair.
+        width = 8 * codes.element_size()
+        mask = ((1 << width) - 1) // 3
+        inverse = phase = None
+        if self.flip_parity is not None:
+            alpha, beta = codes & mask, (codes >> 1) & mask
+            partner = (alpha << 1) | beta
+            # At M_s = 0 a pi rotation contributes (-1)^(N_beta + doubles + S).
+            # The signed comparison only chooses which member represents a pair.
+            parity = alpha & beta
+            shift = width // 2
+            while shift >= 2:
+                parity = parity ^ (parity >> shift)
+                shift //= 2
+            negative = (partner < codes) & ((parity & 1) != self.flip_parity)
+            phase = 1 - 2 * negative.to(torch.int8)
+            codes, inverse = torch.unique(torch.minimum(codes, partner), return_inverse=True)
+
+        # The sum fits in each two-bit field. Complementing all occupations
+        # preserves the same groups in the hole representation.
+        order = ((codes & mask) + ((codes >> 1) & mask)).argsort()
+        if partitions > 1:
+            # Adjacent regions can differ sharply in the number of distinct charges.
+            tiles = torch.tensor_split(order, 8 * partitions)
+            order = torch.cat([tile for i in range(partitions) for tile in tiles[i::partitions]])
+        restore = torch.empty_like(order)
+        restore[order] = torch.arange(len(order), device=order.device)
+        return codes[order], restore if inverse is None else restore[inverse], phase
+
+
+@_operation
+def packed_spatial_order(model):
+    """Declare two-bit spatial grouping and optional signed spin reversal."""
+    plan = model()
+    if plan is not None and type(plan) is not SpatialOrder:
+        raise TypeError("packed_spatial_order must return SpatialOrder or None")
+    return plan
 
 
 class PreparedNeighbors(NamedTuple):

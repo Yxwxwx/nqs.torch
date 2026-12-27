@@ -74,22 +74,28 @@ class SampleParallel:
             dist.all_gather(list(gathered.split(1)), tensor, group=self.group)
         return tuple(gathered.tolist())
 
-    def gather_vector(self, local: torch.Tensor, counts) -> torch.Tensor:
+    def gather_vector(self, local: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
         """Gather small uneven scalar rows in rank order."""
         if self.group is None:
             return local
         if local.is_complex():
             parts = torch.view_as_real(local.resolve_conj()).flatten()
-            across = self.gather_vector(parts, tuple(2 * count for count in counts))
+            across = self.gather_vector(
+                parts, tuple(2 * count for count in counts), prepare=prepare
+            )
             return torch.view_as_complex(across.view(-1, 2))
         width = max(counts)
         if width == 0:
             return local
-        padded = local.contiguous()
-        if len(local) != width:
-            padded = local.new_zeros(width)
-            padded[: len(local)].copy_(local)
-        gathered = local.new_empty(len(counts) * width)
+
+        def buffers():
+            padded = local.contiguous()
+            if len(local) != width:
+                padded = local.new_zeros(width)
+                padded[: len(local)].copy_(local)
+            return padded, local.new_empty(len(counts) * width)
+
+        padded, gathered = buffers() if prepare is None else prepare(buffers)
         with torch.profiler.record_function("vmc::communication"):
             if dist.get_backend(self.group) == "nccl":
                 _gather_tensor(gathered, padded, group=self.group)
@@ -97,9 +103,13 @@ class SampleParallel:
                 dist.all_gather(list(gathered.split(width)), padded, group=self.group)
         if all(count == width for count in counts):
             return gathered
-        return torch.cat(
-            [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
-        )
+
+        def compact():
+            return torch.cat(
+                [part[:count] for part, count in zip(gathered.split(width), counts, strict=True)]
+            )
+
+        return compact() if prepare is None else prepare(compact)
 
     def shard_columns(self, rows: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
         """Transpose distributed row ownership into parameter-column ownership."""

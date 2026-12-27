@@ -19,7 +19,11 @@ from nqs_torch._wavefunction import (
     scaled_wavefunction,
     wavefunction_values,
 )
-from nqs_torch.wavefunction import amplitude_derivative_factors, conditional_log_probs
+from nqs_torch.wavefunction import (
+    amplitude_derivative_factors,
+    conditional_log_probs,
+    packed_spatial_order,
+)
 
 
 def _same_space(left, right) -> bool:
@@ -332,13 +336,12 @@ class StateCollection(nn.Module):
             return tuple(StateCollection([state]) for state in self.states)
         return ()
 
-    @property
-    def _packed_row_order(self):
+    def packed_spatial_order(self):
         """Only share inference work when all columns have the same symmetry action."""
         if type(self) is StateCollection:
-            plan = getattr(self.states[0], "_packed_row_order", None)
+            plan = packed_spatial_order(self.states[0])
             if plan is not None and all(
-                getattr(state, "_packed_row_order", None) == plan for state in self.states
+                packed_spatial_order(state) == plan for state in self.states
             ):
                 return plan
         return None

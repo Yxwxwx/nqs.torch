@@ -33,6 +33,7 @@ from nqs_torch.local_energy._action import (
     apply_operator,
     born_local_matrix,
     nes_operator_rows,
+    shared_polar_rows,
     weight_nes_matrix,
 )
 from nqs_torch.memory import _inference_workspace
@@ -618,7 +619,7 @@ class NES:
             col_scale_sum = col_scales.sum()
 
             # Evaluate Phi [B, K, K] and raw multi-column action B_{ia} inside before_collective
-            def _local_mc_fwd_action():
+            def _local_mc_fwd_action(share):
                 phi_parts = [
                     _eval_family_amp_grad(family, sub, col_scales)
                     for sub in flat_x.split(chunk_size)
@@ -643,6 +644,7 @@ class NES:
                     generator=state.estimator_rng,
                     neighbor_chunk_size=getattr(state, "_neighbor_chunk_size", None),
                     neighbor_workspace=getattr(state, "_neighbor_workspace", None),
+                    share=share,
                 )
                 if row_offsets is None:
                     return phi_loc, act_loc, col_scales, col_scale_sum, None
@@ -657,7 +659,7 @@ class NES:
                 )
 
             phi_flat, act_flat, tuple_scales, col_scale_sum, col_offsets = before_collective(
-                _local_mc_fwd_action
+                shared_polar_rows, _local_mc_fwd_action, parallel, device
             )
             work_dtype = (
                 torch.complex128
