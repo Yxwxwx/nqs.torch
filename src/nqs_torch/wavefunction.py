@@ -65,6 +65,16 @@ def packed_spatial_order(model):
     return plan
 
 
+@_operation
+def shared_log_values(model, x, *, cache):
+    """Return ordinary logs, optionally sharing read-only, parameter-free inputs.
+
+    The dict lives for one StateCollection forward on x. Namespace keys by
+    transform and its full configuration. Return None for ordinary forward.
+    """
+    return model(x, cache=cache)
+
+
 class PreparedNeighbors(NamedTuple):
     """Center logs and evaluate(parent, states) returning absolute neighbor logs."""
 

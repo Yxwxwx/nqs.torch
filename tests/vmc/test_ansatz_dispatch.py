@@ -36,6 +36,38 @@ def test_registration_inherits_declines_and_propagates_errors():
         prepare_neighbors(model, x, n_neighbors=2)
 
 
+def test_collection_shares_external_input_only_for_one_inference():
+    from nqs_torch.models import StateCollection
+    from nqs_torch.wavefunction import shared_log_values
+
+    class External(torch.nn.Module):
+        def __init__(self, weight):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(weight, dtype=torch.float64))
+
+        def forward(self, x):
+            return self.weight * x.sum(1)
+
+    computed = []
+
+    @shared_log_values.register(External)
+    def evaluate(model, x, *, cache):
+        if External not in cache:
+            computed.append(len(x))
+            cache[External] = x.sum(1)
+        return model.weight * cache[External]
+
+    family = StateCollection([External(2), External(-3)])
+    x = torch.arange(4096).reshape(1024, 4) % 3
+    for batch in (x, x.flip(0)):
+        expected = family(batch)
+        with torch.no_grad():
+            torch.testing.assert_close(family(batch), expected)
+        for grad in torch.autograd.grad(expected.sum(), tuple(family.parameters())):
+            assert grad == batch.sum()
+    assert computed == [1024, 1024]
+
+
 def test_partial_linearization_with_frozen_parameter():
     class Model(torch.nn.Module):
         def __init__(self):

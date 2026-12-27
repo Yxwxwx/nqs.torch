@@ -111,6 +111,47 @@ def test_packed_single_state_restores_phases_and_cache_keys():
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_shared_spin_inputs_are_batch_and_convention_local(distributed_device, monkeypatch):
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires a supported NVIDIA device")
+    pytest.importorskip("triton")
+    space = _sz(9, 10, 0)
+    torch.manual_seed(714)
+    states = [
+        SpinAdaptedNNBF(
+            space,
+            two_s=s,
+            hidden_sizes=(16,),
+            n_orbital_sets=2,
+            representation=rep,
+            decomposition="real_interpolation",
+        ).to(device)
+        for s, rep in ((0, "hole"), (0, "hole"), (2, "hole"), (0, "electron"))
+    ]
+    family = StateCollection(states)
+    x = space.index.unrank(torch.arange(1063, device=device))
+    original, calls = SpinAdaptedNNBF._encode_rows, []
+
+    def count(self, batch, reuse):
+        calls.append(self)
+        return original(self, batch, reuse)
+
+    monkeypatch.setattr(SpinAdaptedNNBF, "_encode_rows", count)
+    for batch in (x, x.flip(0)):
+        expected = torch.stack([state(batch) for state in states], 1)
+        calls.clear()
+        torch.testing.assert_close(family(batch), expected, rtol=0, atol=0)
+        assert calls == [states[0], *states[2:]]
+        calls.clear()
+        with states[1].register_forward_hook(lambda m, args, out: out + 0.5):
+            expected[:, 1] += 0.5
+            torch.testing.assert_close(family(batch), expected, rtol=0, atol=0)
+            assert calls == states
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_static_sampler_rows_replay_with_default_scale(distributed_device):
     device = distributed_device
     if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):

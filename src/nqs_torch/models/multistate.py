@@ -11,9 +11,12 @@ from typing import Any, Sequence
 import torch
 from torch import nn
 
+from nqs_torch._module_guards import has_plain_tree
+from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import (
     _require,
     amplitude_from_logs,
+    check_wavefunction_values,
     log_scale_axes,
     model_device,
     scaled_wavefunction,
@@ -23,6 +26,7 @@ from nqs_torch.wavefunction import (
     amplitude_derivative_factors,
     conditional_log_probs,
     packed_spatial_order,
+    shared_log_values,
 )
 
 
@@ -352,7 +356,27 @@ class StateCollection(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate raw log amplitudes [B, K] for all K candidate states."""
-        cols = [wavefunction_values(state, x) for state in self.states]
+        if (
+            type(self) is StateCollection
+            and self.n_states > 1
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and len(x) >= 1024
+            and not torch._C._are_functorch_transforms_active()
+            and torch.autograd.forward_ad._current_level < 0
+            and precision_identity() is None
+            and has_plain_tree(self)
+        ):
+            cols, cache = [], {}
+            for state in self.states:
+                values = shared_log_values(state, x, cache=cache)
+                if values is None:
+                    cache.clear()
+                    cols.append(wavefunction_values(state, x))
+                else:
+                    cols.append(check_wavefunction_values(values, x))
+        else:
+            cols = [wavefunction_values(state, x) for state in self.states]
         return _check_multistate_values(_promote_stack(cols), x, self.n_states)
 
     def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:

@@ -437,7 +437,38 @@ class SpinAdaptedNNBF(nn.Module):
         occupations = (local & 1) + (local >> 1) if self.backbone is not None else None
         return occupations, rows, phase
 
-    def _evaluate(self, x, log_scale, *, orbital_fn=None):
+    def _prepare_rows(self, batch, fast_rows, deduplicate, budget):
+        occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
+        inverse = None
+        if deduplicate and occupations is not None and len(batch) >= 1024:
+            from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
+
+            codes = pack_cuda(occupations, 2)
+            if codes.ndim == 1:
+                # Two int32 tables below 4N slots plus keys, positions and inverse.
+                packed = None
+                if budget >= 64 * len(codes) and not torch.are_deterministic_algorithms_enabled():
+                    from nqs_torch._kernels.native.cuda.local_energy.unique import (
+                        try_unique_codes,
+                    )
+
+                    packed = try_unique_codes(codes)
+                codes, inverse = (
+                    torch.unique(codes, return_inverse=True) if packed is None else packed
+                )
+            else:
+                selected, inverse = unique_word_indices(codes.unbind(0))
+                codes = codes[:, selected]
+            occupations = unpack_cuda(codes, batch.shape[1], 2)
+        return occupations, rows, basis_phase, inverse
+
+    def shared_log_values(self, x, *, cache):
+        """Reuse only the integer input transform, never a state's orbital values."""
+        if type(self) is not SpinAdaptedNNBF or self.execution != "auto":
+            return None
+        return self._evaluate(x, None, row_cache=cache)
+
+    def _evaluate(self, x, log_scale, *, orbital_fn=None, row_cache=None):
         check_shape(x, self._identity["sites"])
         factors, weights = self._spin_tensors()
         can_group = (
@@ -499,31 +530,26 @@ class SpinAdaptedNNBF(nn.Module):
         )
         fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) == (7, 0))
         for ib, batch in enumerate(x.split(inference_chunk)):
-            occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
-            inverse = None
-            if deduplicate and occupations is not None and len(batch) >= 1024:
-                from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
-
-                codes = pack_cuda(occupations, 2)
-                if codes.ndim == 1:
-                    # Two int32 tables below 4N slots plus keys, positions and inverse.
-                    packed = None
-                    if (
-                        budget >= 64 * len(codes)
-                        and not torch.are_deterministic_algorithms_enabled()
-                    ):
-                        from nqs_torch._kernels.native.cuda.local_energy.unique import (
-                            try_unique_codes,
-                        )
-
-                        packed = try_unique_codes(codes)
-                    codes, inverse = (
-                        torch.unique(codes, return_inverse=True) if packed is None else packed
-                    )
-                else:
-                    selected, inverse = unique_word_indices(codes.unbind(0))
-                    codes = codes[:, selected]
-                occupations = unpack_cuda(codes, batch.shape[1], 2)
+            share = row_cache is not None and deduplicate and len(batch) == len(x)
+            if share:
+                key = (
+                    SpinAdaptedNNBF,
+                    self.n_effective_electrons,
+                    self.representation,
+                    self._spin_reversal,
+                    self.two_s // 2,
+                    budget,
+                )
+                if key not in row_cache:
+                    row_cache.clear()
+                    row_cache[key] = self._prepare_rows(batch, fast_rows, deduplicate, budget)
+                occupations, rows, basis_phase, inverse = row_cache[key]
+            else:
+                if row_cache is not None:
+                    row_cache.clear()
+                occupations, rows, basis_phase, inverse = self._prepare_rows(
+                    batch, fast_rows, deduplicate, budget
+                )
             count = len(batch) if occupations is None else len(occupations)
             spatial = (
                 self._spin_weights.new_empty(

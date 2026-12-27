@@ -54,6 +54,7 @@ A plain `forward(x)` method is sufficient for every workflow. When a custom mode
 | `prepare_metropolis(x)` | Trajectory-local proposal evaluation `evaluate(current, log_psi, proposed)` for [Metropolis chains](sampler.md). |
 | `prepare_neighbors(x, *, n_neighbors)` | Center log amplitudes plus batched neighbor evaluator `evaluate(parent, y)` for compact exact Hamiltonian rows. |
 | `packed_spatial_order()` | Return `SpatialOrder()` for row-independent inference on two-bit SZ configurations. Groups equal spatial charges before splitting batches. |
+| `shared_log_values(x, *, cache)` | Optionally share read-only input transforms across large inference batches in one `StateCollection.forward`. Key by transform and all conventions. Never cache parameters or orbital outputs. Return ordinary logs or `None` for fallback. |
 | `inference_chunk_size(*, device, chunk_size)` | Model-specific batch-size cap during `direct` local-energy inference. |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | Budgeted log-amplitude VJP for `FullSumState`. |
 | `linearize_log_wavefunction` / `log_derivative_factors` | Reusable JVP/VJP operators for `MatrixFreeSR`, or factored layer derivatives for `MinSR`. |

@@ -54,6 +54,7 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,), n_orbital_sets=1)
 | `prepare_metropolis(x)` | 为[持续链](sampler.md)返回轨迹局部求值器 `evaluate(current, log_psi, proposed)`。 |
 | `prepare_neighbors(x, *, n_neighbors)` | 紧凑 exact 矩阵行的中心对数振幅与批量邻居求值器 `evaluate(parent, y)`。 |
 | `packed_spatial_order()` | 对逐行独立求值的两比特 SZ 构型返回 `SpatialOrder()`，在分批前将空间占据相同的行排到一起。 |
+| `shared_log_values(x, *, cache)` | 同一次 `StateCollection.forward` 大批量推理中可共享只读输入变换。键需包含变换和全部约定。不要缓存参数或轨道输出。返回通常的对数振幅或 `None` 以回退。 |
 | `inference_chunk_size(*, device, chunk_size)` | 为 `direct` 局域能量推理提供模型专属单批上限。 |
 | `prepare_log_adjoint(x, *, chunk_size, memory_budget_bytes)` | 为 `FullSumState` 提供显存受控的对数振幅 VJP。 |
 | `linearize_log_wavefunction` / `log_derivative_factors` | 为 `MatrixFreeSR` 提供 JVP/VJP 算子，或为 `MinSR` 提供层激活因子分解。 |
