@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...._backend import is_volta
 from .._complex import load_parts, store_parts
 
 
@@ -147,6 +148,7 @@ def _scan(
 @triton.jit(do_not_specialize=["tile_start"])
 def _strong(
     values,
+    keys,
     prefix,
     selected,
     out_v,
@@ -173,7 +175,10 @@ def _strong(
     use = (_abs(real, imag, COMPLEX) >= threshold) & (i < S - SOURCES)
     start = base + row * M
     end = start + tl.cumsum(use.to(tl.int32)) - 1
-    tl.store(selected + end, row * FULL_S + tile_start * B + i, use)
+    slot = row * FULL_S + tile_start * B + i
+    if keys is not None:
+        slot = tl.load(keys + slot, use, 0)
+    tl.store(selected + end, slot, use)
     store_parts(out_v, end, real, imag, use, COMPLEX)
     tl.store(out_m + end, 0.0, use)
 
@@ -203,6 +208,8 @@ def _prefix_count(t, base, M: tl.constexpr, GRID: tl.constexpr):
 @triton.jit(do_not_specialize=["tile_start"])
 def _draw(
     values,
+    keys,
+    centers,
     cdf,
     tile_cdf,
     prefix,
@@ -278,7 +285,12 @@ def _draw(
     end = tl.load(prefix + (row + 1) * T) + row * M + d
     emit = use | (~active & (d < M) & (tile_start == 0))
     selected_slot = row * FULL_S + tile_start * B + lo
-    tl.store(selected + end, tl.where(active, selected_slot, -row - 1), emit)
+    if keys is None:
+        event = tl.where(active, selected_slot, -row - 1)
+    else:
+        # Rows without weak edges emit zero coefficients at the bra.
+        event = tl.where(active, tl.load(keys + selected_slot, use, 0), tl.load(centers + row))
+    tl.store(selected + end, event, emit)
     store_parts(out_v, end, real, imag, emit, COMPLEX)
     tl.store(out_m + end, tl.where(active, multiplier, 0.0), emit)
 
@@ -295,8 +307,9 @@ def sample_rows(
     proposal=None,
     levels=None,
     systematic=False,
+    packed=None,
 ):
-    """Return row offsets, selected slots, actual coefficients and log reweights."""
+    """Emit selected slots, or directly their keys given packed (bras, padded kets)."""
     return _sample(
         values,
         *values.shape,
@@ -309,6 +322,7 @@ def sample_rows(
         proposal=proposal,
         levels=levels,
         systematic=systematic,
+        packed=packed,
     )
 
 
@@ -358,6 +372,7 @@ def _sample(
     proposal=None,
     levels=None,
     systematic=False,
+    packed=None,
 ):
     complex_values = prototype.is_complex()
     block = 1024
@@ -402,7 +417,8 @@ def _sample(
         raise MemoryError(
             f"stochastic block needs {n} retained events; workspace holds {max_events}"
         )
-    selected = prototype.new_empty(n, dtype=torch.int32)
+    centers, keys = (None, None) if packed is None else packed
+    selected = prototype.new_empty(n, dtype=torch.int32) if keys is None else keys.new_empty(n)
     out_v, out_m = prototype.new_empty(n), mass.new_empty(n)
     flat_out = torch.view_as_real(out_v) if complex_values else out_v
     if levels is None:
@@ -411,7 +427,15 @@ def _sample(
         )
     tile_cdf = torch.empty_like(mass, dtype=torch.int64)
     _tile_cdf[(batch,)](mass, tile_cdf, tiles, triton.next_power_of_2(tiles), rng_steps)
-    width = min(128, triton.next_power_of_2(draws))
+    # Independent searches in the same row reuse the upper CDF levels.
+    wide = (
+        keys is not None
+        and not systematic
+        and not complex_values
+        and draws >= 512
+        and is_volta(prototype.device)
+    )
+    width = min(1024 if wide else 128, triton.next_power_of_2(draws))
     for tile, segment, flat in segments():
         tile_count = triton.cdiv(segment, block)
         if fill is not None:
@@ -434,6 +458,7 @@ def _sample(
             )
         _strong[(batch, tile_count)](
             flat,
+            keys,
             prefix,
             selected,
             flat_out,
@@ -450,6 +475,8 @@ def _sample(
         )
         _draw[(batch, triton.cdiv(draws, width))](
             flat,
+            keys,
+            centers,
             cdf,
             tile_cdf,
             prefix,
@@ -467,6 +494,7 @@ def _sample(
             rng_steps,
             complex_values,
             systematic,
+            num_warps=8 if wide else 4,
         )
         del flat
     return offsets, selected, out_v, out_m, max_row

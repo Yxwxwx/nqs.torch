@@ -668,7 +668,7 @@ def _sample_occupation_block(
             threshold,
             systematic_draws=n_draws if systematic else 0,
         )
-        offsets, selected, values, reweight, capacity = sample_rows(
+        offsets, keys, values, reweight, capacity = sample_rows(
             padded.values,
             threshold,
             n_draws,
@@ -676,19 +676,14 @@ def _sample_occupation_block(
             RNG_STEPS,
             max_events=max_events,
             proposal=proposal,
+            packed=(centers, padded.states),
             systematic=systematic,
             levels=None if levels is None else levels[start : start + len(rows)],
-        )
-        # Empty weak sets emit zero-valued events tagged with the negative bra index.
-        keys = torch.where(
-            selected >= 0,
-            padded.states[selected.clamp_min(0)],
-            centers[(-selected - 1).clamp_min(0)],
         )
         blocks.append((centers, padded.diagonal, offsets, keys, values, reweight, capacity))
         if max_events is not None:
             max_events -= len(values)
-        del padded, proposal, selected
+        del padded, proposal
     return _join_sampled_rows(blocks)
 
 

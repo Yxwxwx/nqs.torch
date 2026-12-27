@@ -604,6 +604,35 @@ def test_packed_action_complex_moments_and_rng_replay(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_emit_packed_events_matches_slot_selection_and_rng():
+    from nqs_torch._kernels.triton.local_energy.sample import sample_rows
+
+    for dtype, complex_rows in ((torch.int32, True), (torch.int64, False)):
+        slots = 1133
+        h = torch.zeros((4, slots), device="cuda", dtype=torch.float64)
+        h[0, 17::103] = -0.4
+        h[1, ::13] = 1
+        h[2, 3::7] = 0.7
+        h[2, 1023:1025] = -2
+        if complex_rows:
+            h = 1j * h
+        bras = torch.tensor([9, -1, 44, -28], dtype=dtype, device=h.device)
+        kets = torch.arange(h.numel(), dtype=dtype, device=h.device) + torch.iinfo(dtype).min
+        for draws, systematic in ((535, False), (1024, True)):
+            control = rng(23, h.device)
+            trial = rng(23, h.device)
+            offsets, ids, v, logs, cap = sample_rows(
+                h, 1.0, draws, control, RNG_STEPS, systematic=systematic
+            )
+            expected = torch.where(ids < 0, bras[(-ids - 1).clamp_min(0)], kets[ids.clamp_min(0)])
+            direct = sample_rows(
+                h, 1.0, draws, trial, RNG_STEPS, systematic=systematic, packed=(bras, kets)
+            )
+            torch.testing.assert_close(direct, (offsets, expected, v, logs, cap), rtol=0, atol=0)
+            assert torch.equal(control.get_state(), trial.get_state())
+
+
+@pytest.mark.gpu
 def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
     from nqs_torch.hamiltonian._local_rows import semistochastic_rows
     from nqs_torch.local_energy import _api
