@@ -9,7 +9,12 @@ from typing import Literal, cast
 import torch
 
 from nqs_torch._backend import is_nvidia, nvidia_arch
-from nqs_torch._dispatch import packed_direct_value_budget, use_nvidia_triton, validate_execution
+from nqs_torch._dispatch import (
+    packed_direct_value_budget,
+    use_nvidia_triton,
+    use_spatial_inference,
+    validate_execution,
+)
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
@@ -88,7 +93,17 @@ def _eval_family_polar_no_grad(
     amp_fn = getattr(family, "amplitude", None)
     forward = family if reader is None else reader
     batches = states.split(chunk_size, dim=0 if packed is None else -1)
-    checks = torch.empty(len(batches), dtype=torch.int8, device=states.device)
+    # The ordered reader is enabled only for large, frozen Volta tiles.
+    signed = (
+        reader is not None
+        and use_spatial_inference(states, "auto")
+        and getattr(family, "real_amplitudes", False) is True
+    )
+    checks = (
+        torch.zeros(len(batches), dtype=torch.int32, device=states.device)
+        if signed
+        else torch.empty(len(batches), dtype=torch.int8, device=states.device)
+    )
     forward_error = None
     for i, batch in enumerate(batches):
         try:
@@ -100,6 +115,22 @@ def _eval_family_polar_no_grad(
         except Exception as error:
             forward_error = error
             break
+        if (
+            signed
+            and logs.dtype == torch.complex128
+            and logs.device == states.device
+            and logs.shape == (len(batch), n_states)
+            and 0 < logs.numel() < 2**30
+            and logs.is_contiguous()
+            and not logs.is_conj()
+            and not logs.is_neg()
+        ):
+            from .._kernels.triton.local_energy.reduce import signed_polar
+
+            unit, shift = signed_polar(logs, checks[i])
+            amp_chunks.append(unit)
+            scale_chunks.append(shift)
+            continue
         log_real = logs.real.to(torch.float64)
         is_node = log_real.isneginf()
         has_nan = log_real.isnan()
@@ -119,7 +150,7 @@ def _eval_family_polar_no_grad(
                 )
         else:
             unit = torch.where(is_node, torch.zeros_like(shift), torch.ones_like(shift))
-        torch.amax(torch.where(has_nan, 2, bad.to(torch.int8)), dim=(0, 1), out=checks[i])
+        torch.amax(torch.where(has_nan, 2, bad.to(checks.dtype)), dim=(0, 1), out=checks[i])
         amp_chunks.append(unit)
         scale_chunks.append(shift)
 

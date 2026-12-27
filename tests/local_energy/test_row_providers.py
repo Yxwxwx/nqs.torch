@@ -223,6 +223,45 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(distribute
     assert (unit == 0).any() and (unit < 0).any()
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_signed_polar_tiles_recover_only_nonfinite_batches(distributed_device):
+    from nqs_torch._precision.failure import NumericalValueError
+    from nqs_torch.local_energy._action import _eval_family_polar_no_grad
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    gen = torch.Generator(device=device).manual_seed(101)
+    rows = torch.arange(2053, device=device).reshape(-1, 1)
+    logs = torch.randn((len(rows), 3), device=device, generator=gen, dtype=torch.complex128)
+    logs.imag[::13] *= 1e28
+    logs[8, 1] = complex(-torch.inf, torch.inf)
+    logs[1427, 0] = complex(0, torch.inf)
+    logs[-1, 2] = complex(-torch.inf, 0)
+
+    class Signed:
+        n_states = 3
+        real_amplitudes = True
+
+        def __call__(self, x):
+            return logs[x[:, 0]]
+
+        def amplitude(self, x, *, log_scale):
+            assert len(x) == 1024 and x[0, 0].item() == 1024 and log_scale == 0
+            return torch.full((len(x), 3), -2.0, device=device, dtype=torch.float64)
+
+    model = Signed()
+    expected = _eval_family_polar_no_grad(model, rows, 1024)
+    unit, scale = _eval_family_polar_no_grad(model, rows, 1024, reader=model)
+    torch.testing.assert_close((unit, scale), expected, atol=2e-15, rtol=2e-15)
+    assert unit[8, 1] == 0 and scale[-1, 2] == 0
+    logs[1932, 0] = complex(-torch.inf, torch.nan)
+    with pytest.raises(NumericalValueError, match="NaN log amplitudes"):
+        _eval_family_polar_no_grad(model, rows, 1024, reader=model)
+
+
 @devices
 @pytest.mark.parametrize("padded", [False, True])
 @torch.no_grad()

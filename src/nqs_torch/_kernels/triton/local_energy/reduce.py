@@ -9,6 +9,33 @@ from .._complex import load_parts
 
 
 @triton.jit
+def _signed_polar(logs, unit, scale, status, n, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    re = tl.load(logs + 2 * i, i < n, 0.0)
+    im = tl.load(logs + 2 * i + 1, i < n, 0.0)
+    node = re == -float("inf")
+    nan = (re != re) | (im != im)
+    bad = (re == float("inf")) | ((tl.abs(im) == float("inf")) & ~node)
+    # Keep the same precedence as the portable path, including NaN on a node.
+    code = tl.max(tl.where(nan, 2, bad.to(tl.int32)), 0)
+    if code != 0:
+        tl.atomic_max(status, code)
+    phase = tl.where(node | nan | bad, 0.0, im)
+    tl.store(unit + i, tl.where(node, 0.0, libdevice.cos(phase)), i < n)
+    tl.store(scale + i, tl.where(node, 0.0, re), i < n)
+
+
+def signed_polar(logs, status):
+    """Convert a contiguous complex128 tile and update one zeroed int32 flag."""
+    n = logs.numel()
+    unit = torch.empty_like(logs.real, memory_format=torch.contiguous_format)
+    scale = torch.empty_like(unit)
+    with torch.cuda.device(logs.device):
+        _signed_polar[(triton.cdiv(n, 256),)](torch.view_as_real(logs), unit, scale, status, n, 256)
+    return unit, scale
+
+
+@triton.jit
 def _invalid(magnitude, phase):
     return (
         (magnitude != magnitude)
