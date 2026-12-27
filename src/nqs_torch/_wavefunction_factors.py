@@ -3,11 +3,11 @@
 from functools import partial
 
 from ._backend import nvidia_arch
-from ._dispatch import use_triangular_factors
+from ._dispatch import use_gram_products, use_triangular_factors
 from ._precision.failure import optional_collective
 
 
-def _factor_gram_kernel(n, device, parallel):
+def _factor_gram_kernel(n, device, parallel, *, panel_bytes=0):
     """All replicas must agree on the native product before independent solves."""
     from ._native import native_operator
 
@@ -22,11 +22,14 @@ def _factor_gram_kernel(n, device, parallel):
 
         return partial(add_factor_gram, syrk)
 
+    available = panel_bytes if use_gram_products(device) else 0
     kernel, flags = optional_collective(
-        resolve, parallel, device, metadata=(nvidia_arch(device) == (8, 9),)
+        resolve, parallel, device, metadata=(nvidia_arch(device) == (8, 9), available)
     )
-    if kernel is None or not all(ada for (ada,) in flags):
+    if kernel is None or not all(ada for ada, _ in flags):
         return kernel
+    if (shared := min(limit for _, limit in flags)) > 0:
+        return partial(kernel, panel_bytes=shared)
     # A worker with an older wheel keeps every replica on the two-buffer path.
     upper, _ = optional_collective(native_operator, parallel, device, device, "syrk_upper_")
     return partial(kernel, upper=upper)

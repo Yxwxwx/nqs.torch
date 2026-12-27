@@ -81,8 +81,8 @@ def _add_product(out, aa, dd, diag, n, bias: tl.constexpr, B: tl.constexpr):
         tl.store(dst, tl.fma(a, d, tl.load(dst)))
 
 
-def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None):
-    """Add (A A^T + bias) * (D D^T), sharing scratch between opposite triangles."""
+def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None, panel_bytes=0):
+    """Add (A A^T + bias) * (D D^T) from two lower or two opposite triangles."""
     n = len(gram)
     if (
         n % 32
@@ -108,6 +108,15 @@ def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None):
             or rows.is_neg()
         ):
             return False
+
+    def lower(out, rows):
+        if panel_bytes:
+            from .products import lower_product_
+
+            if lower_product_(out, rows, panel_bytes):
+                return
+        syrk(out, rows)
+
     dd = torch.empty_like(gram)
     aa = diag = None
     if inputs is not None:
@@ -116,8 +125,8 @@ def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None):
             diag = dd.diagonal().clone()
         else:
             aa = torch.empty_like(gram)
-            syrk(aa, inputs)
-    syrk(dd, delta)
+            lower(aa, inputs)
+    lower(dd, delta)
     with torch.cuda.device(gram.device):
         _add_product[(n // 32, n // 32)](gram, aa, dd, diag, n, bias, 32)
     return True

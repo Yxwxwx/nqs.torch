@@ -519,6 +519,11 @@ def use_triangular_factors(device, n):
     )
 
 
+def use_gram_products(device):
+    """Use integer products only for eligible Ada factors after moment initialization."""
+    return nvidia_arch(device) == (8, 9) and not _INITIAL_MOMENTS.get()
+
+
 def use_triton_gram_mix(psi, n, k):
     """The fused kernel uses signed int32 offsets into a dense (n*k)^2 matrix."""
     return (

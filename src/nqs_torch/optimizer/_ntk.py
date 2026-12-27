@@ -530,6 +530,7 @@ def factored_minsr(
         packed_bytes = 0
         sample_data = None
         complete = False
+        panel_bytes = 0
         if (
             parallel.size > 1
             and parameter_layout is not None
@@ -567,6 +568,8 @@ def factored_minsr(
                     factors, local_rows, counts, derivative_counts, parallel, True
                 )
                 complete = True
+                # Retain the solve reserve and two feature products. Lend the sixth matrix.
+                panel_bytes = 8 * rows**2 + budget - peak_gram - factor_work - full_bytes
             elif peak_gram + factor_work + packing <= budget:
                 sample_data, packed = _packed_factor_views(
                     factors, local_rows, counts, derivative_counts, parallel
@@ -657,7 +660,7 @@ def factored_minsr(
                     overlap=overlap,
                 )
         add_factor = (
-            _factor_gram_kernel(n, x.device, parallel)
+            _factor_gram_kernel(n, x.device, parallel, panel_bytes=panel_bytes)
             if complete and components == 1 and tile == n
             else None
         )

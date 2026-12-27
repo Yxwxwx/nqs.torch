@@ -186,6 +186,56 @@ def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namesp
 
 
 @pytest.mark.distributed
+@torch.no_grad()
+def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_device):
+    from fractions import Fraction
+    from math import ulp
+
+    from nqs_torch._backend import nvidia_arch
+
+    device = distributed_device
+    if nvidia_arch(device) != (8, 9):
+        pytest.skip("Ada integer products")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.linalg.products import lower_product_
+
+    generator = torch.Generator(device=device).manual_seed(2992)
+    n = 64
+    for width in (61, 192, 800, 1024):
+        rows = torch.randn((n, width + 7), dtype=torch.float64, generator=generator, device=device)[
+            :, 3 : 3 + width
+        ]
+        rows[:2].uniform_(0.1, 1, generator=generator)
+        rows[2].zero_()
+        rows[3, 1] = 2.0**-1040
+        rows[4, 2] = 2.0**-59
+        rows[5].fill_(1)
+        rows[6].fill_(-1)
+        rows[6, ::2] = 1
+        rows[6, -1] -= width % 2
+        rows[6, 0] += 2.0**-42
+        rows[7].mul_(2.0**465)
+        rows[8, 1] = float("nan")
+        before = rows.clone()
+        out = rows.new_full((n, n), -923.0)
+        budget = n * (18 * ((width + 63) // 64 * 64) + 4) + n * n // 512
+        assert not lower_product_(out, rows, budget - 1)
+        assert not lower_product_(out, rows[:-1], budget)
+        assert not lower_product_(out, rows[:, :31], budget)
+        assert (out == -923.0).all()
+        assert lower_product_(out, rows, budget)
+        expected = (rows[None] * rows[:, None]).sum(-1)
+        torch.testing.assert_close(rows, before, rtol=0, atol=0, equal_nan=True)
+        torch.testing.assert_close(
+            out.tril(), expected.tril(), rtol=3e-12, atol=1e-12, equal_nan=True
+        )
+        assert (out.triu(1) == torch.full_like(out, -923.0).triu(1)).all()
+        assert out[6, 5] == 2.0**-42
+        exact = sum(Fraction(x) * Fraction(y) for x, y in zip(*rows[:2].tolist(), strict=True))
+        assert abs(float(out[1, 0]) - float(exact)) <= 4 * ulp(float(exact))
+
+
+@pytest.mark.distributed
 def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, monkeypatch):
     from nqs_torch import _native
     from nqs_torch._wavefunction_factors import _factor_gram_kernel
@@ -229,6 +279,31 @@ def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, mo
         a = data[:, :7]
         assert previous(before, a, d, 2) and kernel(gram, a, d, 2)
         torch.testing.assert_close(gram, before, atol=2e-12, rtol=4e-13)
+    if torch.cuda.get_device_capability(device) == (8, 9):
+        from nqs_torch._dispatch import initial_moment_scope
+        from nqs_torch._kernels.triton.linalg import products
+
+        live = n * (18 * 64 + 4) + n * n // 512
+        data = torch.randn(n, 153, generator=gen, device=device, dtype=torch.float64)
+        a, d = data[:, 1:61], data[:, 61:146]
+        expected = ((a @ a.T) + 1) * (d @ d.T)
+        calls = []
+        lower = products.lower_product_
+
+        def record(out, rows, budget):
+            result = lower(out, rows, budget)
+            calls.append((budget, result))
+            return result
+
+        monkeypatch.setattr(products, "lower_product_", record)
+        for initial in (True, False):
+            with initial_moment_scope(initial):
+                combined = _factor_gram_kernel(
+                    n, device, parallel, panel_bytes=live + parallel.rank * live
+                )
+            assert combined is not None and combined(gram.zero_(), a, d, 1)
+            assert calls == ([] if initial else [(live, True), (live, False)])
+            torch.testing.assert_close(gram, expected, atol=1e-12, rtol=1e-12)
     if parallel.rank == 0:
         monkeypatch.setattr(_native, "native_operator", lambda *args: None)
     assert _factor_gram_kernel(n, device, parallel) is None

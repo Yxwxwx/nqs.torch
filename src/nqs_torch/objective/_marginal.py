@@ -314,7 +314,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             rows.flatten(), [c // k * width for c in counts], prepare=before_collective
         ).view(n, width)
         del rows
-        add_factor = _factor_gram_kernel(n, x.device, parallel) if fused else None
+        # Two feature products coexist. The third matrix allowance can hold a panel.
+        add_factor = (
+            _factor_gram_kernel(n, x.device, parallel, panel_bytes=8 * n * n + budget - peak)
+            if fused
+            else None
+        )
 
         def assemble():
             q = data[:, -k:] @ whitening

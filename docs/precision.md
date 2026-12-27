@@ -51,6 +51,19 @@ and nonfinite results trigger a direct FP64 dot product for affected entries.
 Determinants near nodes can amplify orbital errors. This bound covers only
 the affine map. The sampler and optimizer still operate in their original dtypes.
 
+## Real sample Gram matrices in FP64
+
+After moment initialization, replicated affine factors on SM89 can use the
+same expansion for $A A^\mathsf{T}$ and $D D^\mathsf{T}$. Each rank uses the
+smallest available panel budget across replicas. For 1,792 to 8,192 rows
+aligned to 128, each feature block of width 32 through $\min(1024,n/2)$
+can use a panel padded to a multiple of 64. Above width 512 the accumulation
+and tail bounds double and the minimum accepted magnitude becomes $2^{-21}$.
+The relative bound applies to each accepted dot product. It does not cover
+the assembled metric or the solution of an ill-conditioned system. Small
+budgets retain the cuBLAS triangular update. The solver and damping stay
+unchanged.
+
 ## Certified INT8 Tensor Core projection (`certified_projection`)
 
 On RTX 4090 D (SM89, PyTorch 2.12/2.14, CUDA 12.6 + Triton), `PrecisionPolicy.certified_projection()` accelerates large real unrestricted `float64` `NNBF` occupied-row projections using INT8 Tensor Cores (`int32` tile accumulation + `float64` reconstruction) with a strict per-configuration determinant error bound: any row whose estimated log-magnitude bound exceeds `1e-9`—including near-node or sign-uncertain configurations—is automatically recomputed in `float64`:
