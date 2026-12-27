@@ -4583,6 +4583,45 @@ def test_inherited_solver_workspace_and_dense_limit():
     assert plan(Dual())["minsr_bounded_planning"]
 
 
+@pytest.mark.distributed
+def test_snapshot_tracks_gradient_views_and_live_optimizer_buffers(distributed_device):
+    from nqs_torch.vqs import MCState
+
+    space = Space([[Q(groups=())] * 4])
+    model = _TableState(space, range(4)).to(distributed_device)
+    model.register_buffer("view", model.re.detach()[:2])
+    state = MultiState(
+        space,
+        model=model,
+        sampling=ExactSum(),
+        device=distributed_device.type,
+        memory=MemoryPolicy(1 << 20),
+    )
+    assert state.device == distributed_device
+    single = MCState(model, sampler=None, device=distributed_device.type)
+    assert single.sampler_rng.device == single.estimator_rng.device == distributed_device
+    opt = torch.optim.AdamW(model.parameters(), amsgrad=True)
+    op = _DenseOp(space, np.eye(4))
+    size = model.re.nbytes
+    copies = size + model.view.nbytes
+    cold = state.plan_memory(op, optimizer=opt)
+    assert cold["resident_bytes"] == size
+    assert cold["optimizer_initial_state_bytes"] == cold["optimizer_bytes"] >= 3 * size
+    assert cold["snapshot_bytes"] == copies
+    backing = model.re.new_ones(512)
+    model.re.grad = backing[7:11]
+    opt.step()
+    live = sum(t.nbytes for t in opt.state[model.re].values() if t.device == state.device)
+    warm = state.plan_memory(op, optimizer=opt)
+    assert warm["optimizer_initial_state_bytes"] == 0
+    assert warm["optimizer_bytes"] == live
+    assert warm["snapshot_bytes"] == copies + size + live
+    assert (
+        warm["stage_peaks_bytes"]["update"] == size + warm["snapshot_bytes"] + backing.nbytes + live
+    )
+    assert state.plan_memory(op, optimizer=opt, atomic_step=False)["snapshot_bytes"] == 0
+
+
 def test_memory_and_execution_paths(monkeypatch):
     H = _make_hubbard_3orb()
     space = H.space

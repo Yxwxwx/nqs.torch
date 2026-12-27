@@ -385,8 +385,14 @@ def wavefunction_logs(model, states, chunk_size):
     return logs.to(torch.complex128 if logs.is_complex() else torch.float64)
 
 
-def model_device(model):
-    """Use the first model parameter or buffer for default state allocation."""
+def model_device(model, device=None):
+    """Resolve the state device, defaulting to the first model parameter or buffer."""
+    if device is not None:
+        device = torch.device(device)
+        # A bare CUDA generator keeps its unindexed device, unlike the tensors it produces.
+        if device.type == "cuda" and device.index is None:
+            return torch.device("cuda", torch.cuda.current_device())
+        return device
     if isinstance(model, torch.nn.Module):
         for tensors in (model.parameters(), model.buffers()):
             first = next(tensors, None)

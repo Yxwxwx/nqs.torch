@@ -75,7 +75,7 @@ class MultiState:
         self.model: StateCollection | SharedBackboneStates = as_multistate(model)
         self.sampling = sampling
         self.parallel = parallel
-        resolved_device = model_device(self.model) if device is None else torch.device(device)
+        resolved_device = model_device(self.model, device)
         self.memory = _device_policy(memory, resolved_device)
         self.requested_chunk_size = chunk_size
         self.chunk_size = _resource_limit(
@@ -331,25 +331,18 @@ class MultiState:
                 tn_fixed += int(getattr(mod, "_fixed_bytes", 0))
 
         params = [p for p in model_tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
-        opt_bytes, opt_unknown = _optimizer_storage(optimizer, params, device)
+        opt_live, opt_lazy, opt_unknown = _optimizer_storage(optimizer, params, device)
         param_bytes = _storage_bytes(device, params)
-        model_bytes = _storage_bytes(device, model_tensors)
-        # Estimate initial optimizer state creation if state dict is currently empty
-        opt_initial_state_bytes = 0
-        if optimizer is not None and opt_bytes == 0 and param_bytes > 0:
-            opt_name = type(optimizer).__name__.lower()
-            if "adam" in opt_name or "rmsprop" in opt_name:
-                opt_initial_state_bytes = 2 * param_bytes
-            elif "sgd" in opt_name and any(
-                g.get("momentum", 0.0) != 0.0 for g in getattr(optimizer, "param_groups", ())
-            ):
-                opt_initial_state_bytes = param_bytes
-        effective_opt_bytes = opt_bytes + opt_initial_state_bytes
-        # Gradients + optimizer live buffers during update stage
-        update_bytes = param_bytes + effective_opt_bytes
+        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        update_bytes = max(param_bytes, _storage_bytes(device, grads)) + opt_live + opt_lazy
 
-        # 2) Transaction snapshot unique clones when atomic_step is enabled
-        snapshot_bytes = (model_bytes + opt_bytes + sampler_bytes) if atomic_step else 0
+        # The transaction clones each tensor before zero_grad, including separate views
+        # of one backing store. Lazy optimizer buffers do not exist at snapshot time.
+        snapshot_bytes = 0
+        if atomic_step:
+            clones = sum(t.nbytes for t in model_tensors if t.device == device)
+            clones += sum(g.nbytes for g in grads if g.device == device)
+            snapshot_bytes = clones + opt_live + sampler_bytes
 
         k = self.n_states
         n_sites = len(self.space.dims)
@@ -575,6 +568,7 @@ class MultiState:
 
         stage_objective_bytes = (
             resident
+            + opt_live
             + graph_bytes
             + tn_fixed
             + snapshot_bytes
@@ -584,6 +578,7 @@ class MultiState:
         )
         stage_solver_bytes = (
             resident
+            + opt_live
             + graph_bytes
             + tn_fixed
             + snapshot_bytes
@@ -615,8 +610,8 @@ class MultiState:
             "resident_bytes": resident,
             "tn_fixed_bytes": tn_fixed,
             "snapshot_bytes": snapshot_bytes,
-            "optimizer_bytes": opt_bytes,
-            "optimizer_initial_state_bytes": opt_initial_state_bytes,
+            "optimizer_bytes": opt_live + opt_lazy,
+            "optimizer_initial_state_bytes": opt_lazy,
             "optimizer_workspace_unknown": opt_unknown,
             "sample_and_matrix_bytes": sample_bytes,
             "hamiltonian_row_bytes": h_conn_row_bytes,

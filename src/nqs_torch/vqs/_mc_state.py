@@ -143,7 +143,7 @@ class MCState:
         self.model = model
         self.sampler = sampler
         self.parallel = parallel
-        device = model_device(model) if device is None else torch.device(device)
+        device = model_device(model, device)
         self.memory = _device_policy(memory, device)
         if chunk_size is None:
             chunk_size = "auto" if self.memory is not None and device.type == "cuda" else 4096
@@ -219,7 +219,8 @@ class MCState:
         parameters = [p for p in tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
         prior = getattr(self.sampler_state, "configurations", None)
         resident = _storage_bytes(device, (*tensors, prior, *_proposal_tensors(self.sampler)))
-        optimizer_bytes, unknown = _optimizer_storage(optimizer, parameters, device)
+        live, lazy, unknown = _optimizer_storage(optimizer, parameters, device)
+        optimizer_bytes = live + lazy
         # The update direction and lazy optimizer state can overlap derivatives.
         update = 2 * _storage_bytes(device, parameters) + optimizer_bytes
         rows = self.n_samples_per_rank

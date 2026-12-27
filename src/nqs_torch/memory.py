@@ -159,9 +159,9 @@ def _model_tensors(model):
 
 
 def _optimizer_storage(optimizer, parameters, device):
-    """Estimate lazy optimizer state without taking an optimization step."""
+    """Separate live optimizer buffers from state created by the next update."""
     if optimizer is None:
-        return 0, False
+        return 0, 0, False
     tensor_states = (
         t
         for state in optimizer.state.values()
@@ -187,7 +187,7 @@ def _optimizer_storage(optimizer, parameters, device):
             )
     else:
         lazy = 3 * _storage_bytes(device, parameters)
-    return resident + lazy, not known
+    return resident, lazy, not known
 
 
 def _forward_row_bytes(model, sites):
