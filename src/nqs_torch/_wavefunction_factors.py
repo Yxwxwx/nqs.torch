@@ -1,4 +1,27 @@
-"""Parameter layout and adjoint for factored log-wavefunction derivatives."""
+"""Shared parameter layout, sample Gram and adjoint for affine derivative factors."""
+
+from functools import partial
+
+from ._dispatch import use_triangular_factors
+from ._precision.failure import optional_collective
+
+
+def _factor_gram_kernel(n, device, parallel):
+    """All replicas must agree on the native product before independent solves."""
+
+    def resolve():
+        if not use_triangular_factors(device, n):
+            return None
+        from ._native import native_operator
+
+        syrk = native_operator(device, "syrk_lower_")
+        if syrk is None:
+            return None
+        from ._kernels.triton.linalg.gram import add_factor_gram
+
+        return partial(add_factor_gram, syrk)
+
+    return optional_collective(resolve, parallel, device)[0]
 
 
 def _parameter_layout(parameters, blocks, widths):

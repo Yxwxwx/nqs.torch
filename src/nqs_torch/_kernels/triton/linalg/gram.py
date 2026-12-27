@@ -1,7 +1,65 @@
-"""Mix independent state Grams directly in row-major sample and state order."""
+"""Combine symmetric factor products and mix independent state Grams."""
 
+import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit
+def _add_product(out, aa, dd, n, bias: tl.constexpr, B: tl.constexpr):
+    if tl.program_id(1) < tl.program_id(0):
+        return
+    i = tl.program_id(1) * B + tl.arange(0, B)
+    j = tl.program_id(0) * B + tl.arange(0, B)
+    # The upper triangle of both SYRK outputs is uninitialized, including in diagonal tiles.
+    src = tl.maximum(i[:, None], j[None, :]) * n + tl.minimum(i[:, None], j[None, :])
+    d = tl.load(dd + src)
+    a = tl.full((B, B), bias, tl.float64)
+    if aa is not None:
+        a += tl.load(aa + src)
+    dst = out + i[:, None] * n + j[None, :]
+    tl.store(dst, tl.fma(a, d, tl.load(dst)))
+    if tl.program_id(1) != tl.program_id(0):
+        dst = out + j[None, :] * n + i[:, None]
+        tl.store(dst, tl.fma(a, d, tl.load(dst)))
+
+
+def add_factor_gram(syrk, gram, inputs, delta, bias):
+    """Add (A A^T + bias) * (D D^T) with at most two full-size scratch matrices."""
+    n = len(gram)
+    if (
+        n % 32
+        or gram.shape != (n, n)
+        or not gram.is_contiguous()
+        or gram.requires_grad
+        or gram.is_neg()
+        or gram.dtype != torch.float64
+    ):
+        return False
+    if inputs is not None and inputs.shape[1] == 0:
+        inputs = None
+    for rows in (inputs, delta):
+        if rows is not None and (
+            rows.ndim != 2
+            or len(rows) != n
+            or not 0 < rows.shape[1] <= min(n // 2, 1024)
+            or rows.stride(1) != 1
+            or not rows.shape[1] <= rows.stride(0) < 2**31
+            or rows.dtype != gram.dtype
+            or rows.device != gram.device
+            or rows.requires_grad
+            or rows.is_neg()
+        ):
+            return False
+    aa = None
+    if inputs is not None:
+        aa = torch.empty_like(gram)
+        syrk(aa, inputs)
+    dd = torch.empty_like(gram)
+    syrk(dd, delta)
+    with torch.cuda.device(gram.device):
+        _add_product[(n // 32, n // 32)](gram, aa, dd, n, bias, 32)
+    return True
 
 
 @triton.jit

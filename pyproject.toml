@@ -56,6 +56,7 @@ where = ["src"]
     "csrc/cuda/linalg/panel_slogdet.cu",
     "csrc/cuda/linalg/batched_lu.h",
     "csrc/cuda/linalg/batched_lu_bindings.cpp",
+    "csrc/cuda/linalg/syrk_bindings.cpp",
 ]
 
 [tool.uv]

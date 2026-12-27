@@ -14,6 +14,65 @@ from nqs_torch.sampler import SampleBatch
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
 
+@pytest.mark.gpu
+def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namespace):
+    if native_namespace is None or not hasattr(native_namespace, "syrk_lower_"):
+        pytest.skip("requires the native triangular Gram operator")
+    op = native_namespace.syrk_lower_
+    gen = torch.Generator(device="cuda").manual_seed(74)
+    matrix = torch.randn(73, 58, generator=gen, device="cuda", dtype=torch.float64)
+    rows = matrix[:, 3:37]
+    before = matrix.clone()
+    out = rows.new_full((73, 73), torch.nan)
+    op(out, rows)
+    expected = (rows[:, None] * rows[None]).sum(-1)
+    torch.testing.assert_close(out.tril(), expected.tril(), atol=4e-14, rtol=1e-13)
+    assert torch.equal(matrix, before)
+    assert torch.isnan(out).sum().item() == 73 * 72 // 2
+    with pytest.raises(RuntimeError, match="separate"):
+        op(out, out)
+    with pytest.raises(RuntimeError, match="strides"):
+        op(out, rows[:, ::2])
+    with pytest.raises(RuntimeError, match="FP64"):
+        op(out, rows.float())
+
+
+@pytest.mark.distributed
+def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch._wavefunction_factors import _factor_gram_kernel
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    n = 1792
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    if _native.native_operator(device, "syrk_lower_") is None:
+        pytest.skip("requires cuBLAS SYRK")
+    kernel = _factor_gram_kernel(n, device, parallel)
+    assert kernel is not None
+    gen = torch.Generator(device=device).manual_seed(3279)
+    data = torch.randn(n, 23, generator=gen, device=device, dtype=torch.float64)
+    gram = torch.randn(n, n, generator=gen, device=device, dtype=data.dtype)
+    reference = gram.clone()
+    for width, count in ((7, 0), (3, 2), (0, 1)):
+        a = data[:, 1 : 1 + width]
+        d = data[:, 13:18]
+        design = torch.cat([(a[:, :, None] * d[:, None]).flatten(1)] + [d] * count, dim=1)
+        reference.addmm_(design, design.T)
+        assert kernel(gram, a, d, count)
+        torch.testing.assert_close(gram, reference, atol=2e-12, rtol=4e-13)
+    before = gram.clone()
+    assert not kernel(gram, a, data[:, ::2], 1)
+    assert not kernel(gram, a, data.float(), 1)
+    assert torch.equal(gram, before)
+    assert _factor_gram_kernel(n - 1, device, parallel) is None
+    if parallel.rank == 0:
+        monkeypatch.setattr(_native, "native_operator", lambda *args: None)
+    assert _factor_gram_kernel(n, device, parallel) is None
+
+
 class Linear(nn.Module):
     def __init__(self, table):
         super().__init__()

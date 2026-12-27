@@ -5,7 +5,11 @@ import torch
 from nqs_torch._dispatch import use_triton_gram_mix
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
-from nqs_torch._wavefunction_factors import _parameter_layout, _write_factor_adjoint
+from nqs_torch._wavefunction_factors import (
+    _factor_gram_kernel,
+    _parameter_layout,
+    _write_factor_adjoint,
+)
 from nqs_torch.gradient._amplitude import ReplicatedGram
 from nqs_torch.wavefunction import amplitude_derivative_factors, state_columns
 
@@ -301,6 +305,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             n, width
         )
         del rows
+        add_factor = _factor_gram_kernel(n, x.device, parallel) if fused else None
 
         def assemble():
             q = data[:, -k:] @ whitening
@@ -314,10 +319,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             for column, head, gram in zip(columns, heads, grams, strict=True):
                 for (a, delta, _, _), (_, _, bias) in zip(column, head.widths, strict=True):
                     d = delta[:, 0]
+                    if add_factor is not None and add_factor(gram, a, d, bias):
+                        continue
                     if a.shape[1]:
                         gram.addcmul_((a @ a.T).add_(bias), d @ d.T)
                     else:
-                        gram.addmm_(d, d.T)
+                        gram.addmm_(d, d.T, alpha=bias)
                 # Project on both sides with I - QQ^T, including cross-rank rows.
                 gram.addmm_(q, q.T @ gram, alpha=-1)
                 gram.addmm_(gram @ q, q.T, alpha=-1)

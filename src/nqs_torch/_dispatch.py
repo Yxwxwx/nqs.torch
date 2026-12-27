@@ -364,6 +364,19 @@ def use_replicated_factors(device):
     return is_volta(device) and not torch.are_deterministic_algorithms_enabled()
 
 
+def use_triangular_factors(device, n):
+    """Use cuBLAS SYRK for large, aligned sample Grams with replicated factors."""
+    return (
+        1792 <= n <= 8192
+        and n % 128 == 0
+        and use_replicated_factors(device)
+        and has_triton()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+    )
+
+
 def use_triton_gram_mix(psi, n, k):
     """The fused kernel uses signed int32 offsets into a dense (n*k)^2 matrix."""
     return (

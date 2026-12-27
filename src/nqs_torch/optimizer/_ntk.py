@@ -16,7 +16,7 @@ from nqs_torch._precision.failure import (
     before_collective,
     optional_collective,
 )
-from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
+from nqs_torch._wavefunction_factors import _factor_adjoint, _factor_gram_kernel, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
 from ._gram import GramLayout, _GramOverlap, select_gram_tile
@@ -591,6 +591,11 @@ def factored_minsr(
                     components,
                     overlap=overlap,
                 )
+        add_factor = (
+            _factor_gram_kernel(n, x.device, parallel)
+            if complete and components == 1 and tile == n
+            else None
+        )
         for activations, delta, bias_count in factors if bundle_size == 1 else ():
             width = activations.shape[1]
             # Replicate narrow activations and sum wide cotangent products once.
@@ -600,6 +605,9 @@ def factored_minsr(
                 across, columns, _ = _exchange_factor(
                     (activations, delta, bias_count), counts, derivative_counts, parallel
                 )
+            if add_factor is not None and add_factor(gram, across, columns, bias_count):
+                across = columns = None
+                continue
             if gram_layout.sharded:
                 for owner, offset, first, last in gram_layout.tiles(tile):
 
