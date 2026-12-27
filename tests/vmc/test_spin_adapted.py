@@ -82,6 +82,42 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_compact_spin_order_preserves_the_full_fock_word(distributed_device):
+    from nqs_torch._dispatch import use_compact_spin_keys
+    from nqs_torch.wavefunction import SpatialOrder
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    gen = torch.Generator(device=device).manual_seed(77)
+    for sites, dtype in ((10, torch.int32), (21, torch.int64)):
+        x = torch.randint(4, (65537, sites), device=device, generator=gen)
+        x[0] = 3
+        x[1] = 0
+        x[2, -1] = 2
+        x[3] = x[2]
+        bits = 2 * torch.arange(sites, device=device)
+        codes = (x << bits).sum(1).to(dtype)
+        assert use_compact_spin_keys(codes, sites)
+        assert not use_compact_spin_keys(codes, 22)
+        assert not use_compact_spin_keys(codes, 4 * codes.element_size())
+        swapped = (((x % 2) * 2 + x // 2) << bits).sum(1).to(dtype)
+        reps = torch.minimum(codes, swapped)
+        for parity, partitions in ((0, 1), (1, 2)):
+            plan = SpatialOrder(parity)
+            ordered, restore, phase = plan(codes, sites=sites, partitions=partitions)
+            assert torch.equal(ordered[restore], reps)
+            assert len(ordered) == len(reps.unique())
+            negative = (swapped < codes) & ((x == 3).sum(1) % 2 != parity)
+            assert torch.equal(phase, 1 - 2 * negative.to(torch.int8))
+            torch.testing.assert_close(
+                (ordered, restore, phase), plan(codes, partitions=partitions), atol=0, rtol=0
+            )
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_ordered_charge_tiles_keep_electron_and_hole_rows(distributed_device, monkeypatch):
     from nqs_torch.local_energy import _action, _api
     from nqs_torch.memory import _inference_workspace

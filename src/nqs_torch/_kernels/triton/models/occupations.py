@@ -7,6 +7,55 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
+def _spin_keys(codes, keys, phase, n, sites, parity, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    code = tl.load(codes + i, i < n, 0).to(tl.int64)
+    mask: tl.constexpr = 0x5555555555555555
+    a = code & mask
+    b = (code >> 1) & mask
+    flip = ((a << 1) | b) < code
+    negative = flip & ((libdevice.popc(a & b) & 1) != parity)
+    tl.store(phase + i, 1 - 2 * negative.to(tl.int32), i < n)
+    # Primary key: total occupation in each two-bit field. Tie-break with
+    # the beta bits of the representative, in the same order as its Fock code.
+    beta = tl.where(flip, a, b)
+    beta = (beta | (beta >> 1)) & 0x3333333333333333
+    beta = (beta | (beta >> 2)) & 0x0F0F0F0F0F0F0F0F
+    beta = (beta | (beta >> 4)) & 0x00FF00FF00FF00FF
+    beta = (beta | (beta >> 8)) & 0x0000FFFF0000FFFF
+    beta = (beta | (beta >> 16)) & 0xFFFFFFFF
+    tl.store(keys + i, ((a + b) << sites) | beta, i < n)
+
+
+@triton.jit
+def _decode_keys(keys, codes, n, sites, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    key = tl.load(keys + i, i < n, 0)
+    beta = key & ((1 << sites) - 1)
+    beta = (beta | (beta << 16)) & 0x0000FFFF0000FFFF
+    beta = (beta | (beta << 8)) & 0x00FF00FF00FF00FF
+    beta = (beta | (beta << 4)) & 0x0F0F0F0F0F0F0F0F
+    beta = (beta | (beta << 2)) & 0x3333333333333333
+    beta = (beta | (beta << 1)) & 0x5555555555555555
+    # (alpha + beta) + beta recovers the original two-bit site labels.
+    tl.store(codes + i, (key >> sites) + beta, i < n)
+
+
+def unique_spin_keys(codes, sites, parity):
+    """Identify spin partners and order their representatives by charge in one sort."""
+    keys = torch.empty_like(codes, dtype=torch.int64)
+    phase = torch.empty_like(codes, dtype=torch.int8)
+    with torch.cuda.device(codes.device):
+        _spin_keys[(triton.cdiv(len(codes), 256),)](
+            codes, keys, phase, len(codes), sites, parity, 256
+        )
+        unique, inverse = torch.unique(keys, return_inverse=True)
+        result = unique if codes.dtype == unique.dtype else codes.new_empty(len(unique))
+        _decode_keys[(triton.cdiv(len(unique), 256),)](unique, result, len(unique), sites, 256)
+    return result, inverse, phase
+
+
+@triton.jit
 def _rows(out, occupied, mode, width: tl.constexpr, order: tl.constexpr):
     indices = tl.cumsum(occupied.to(tl.int32), 0) - 1
     tl.store(out + indices, mode, occupied & (indices < order))

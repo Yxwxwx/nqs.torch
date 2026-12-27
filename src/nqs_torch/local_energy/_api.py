@@ -257,7 +257,7 @@ def _packed_layout(model, codes, bits, chunk_size):
     return order
 
 
-def _packed_order(model, codes, bits, chunk_size, budget):
+def _packed_order(model, codes, bits, chunk_size, budget, *, sites=None):
     """Let the wavefunction group equivalent kets across inference tiles."""
     order = _packed_layout(model, codes, bits, chunk_size)
     if order is None:
@@ -266,7 +266,7 @@ def _packed_order(model, codes, bits, chunk_size, budget):
     scratch = codes.numel() * (160 + 32 * getattr(model, "n_states", 1))
     if scratch > budget:
         return None
-    return order(codes), scratch
+    return order(codes, sites=sites), scratch
 
 
 def _ordered_reader(model, codes, chunk_size):
@@ -343,7 +343,7 @@ def _evaluate_packed(
         # Reserve at most one quarter of the decode workspace. With no
         # explicit policy, still cap optional sorting at 512 MiB.
         budget = (512 << 20) if decode_limit is None else 8 * sites * decode_limit // 4
-        plan = _packed_order(model, batch, bits, chunk_size, budget)
+        plan = _packed_order(model, batch, bits, chunk_size, budget, sites=sites)
         if plan is None:
             return evaluate(batch, chunk_size, capture=True)
         (ordered, restore, phase), _ = plan

@@ -8,6 +8,7 @@ from typing import Callable, NamedTuple
 import torch
 from torch import Tensor
 
+from ._dispatch import use_compact_spin_keys
 from ._extensions import _operation
 
 
@@ -42,9 +43,29 @@ class SpatialOrder:
         for (first, last), tile in zip(bounds, inverse.split(chunk_size), strict=True):
             yield keys[first : last + 1], tile - first
 
-    def __call__(self, codes, *, partitions=1):
+    def __call__(self, codes, *, partitions=1, sites=None):
+        """Return ordered codes, inverse and phase. Padded bits above sites must be zero."""
         if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of int32 or int64 spatial codes")
+        if self.flip_parity is not None and use_compact_spin_keys(codes, sites):
+            from ._kernels.triton.models.occupations import unique_spin_keys
+
+            codes, inverse, phase = unique_spin_keys(codes, sites, self.flip_parity)
+            if partitions == 1:
+                return codes, inverse, phase
+            order = torch.arange(len(codes), device=codes.device)
+        else:
+            codes, inverse, phase = self._representatives(codes)
+            order = self._charges(codes).argsort()
+        if partitions > 1:
+            # Adjacent regions can differ sharply in the number of distinct charges.
+            tiles = torch.tensor_split(order, 8 * partitions)
+            order = torch.cat([tile for i in range(partitions) for tile in tiles[i::partitions]])
+        restore = torch.empty_like(order)
+        restore[order] = torch.arange(len(order), device=order.device)
+        return codes[order], restore if inverse is None else restore[inverse], phase
+
+    def _representatives(self, codes):
         # Alternating (alpha, beta) bits, with site zero in the low pair.
         width = 8 * codes.element_size()
         mask = ((1 << width) - 1) // 3
@@ -63,14 +84,7 @@ class SpatialOrder:
             phase = 1 - 2 * negative.to(torch.int8)
             codes, inverse = torch.unique(torch.minimum(codes, partner), return_inverse=True)
 
-        order = self._charges(codes).argsort()
-        if partitions > 1:
-            # Adjacent regions can differ sharply in the number of distinct charges.
-            tiles = torch.tensor_split(order, 8 * partitions)
-            order = torch.cat([tile for i in range(partitions) for tile in tiles[i::partitions]])
-        restore = torch.empty_like(order)
-        restore[order] = torch.arange(len(order), device=order.device)
-        return codes[order], restore if inverse is None else restore[inverse], phase
+        return codes, inverse, phase
 
 
 @_operation

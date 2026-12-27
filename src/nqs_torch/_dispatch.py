@@ -219,6 +219,20 @@ def use_spatial_inference(x, execution):
     )
 
 
+def use_compact_spin_keys(codes, sites):
+    """Pack two charge bits and one spin bit per site in a nonnegative int64."""
+    return (
+        sites is not None
+        and 0 < 3 * sites <= 63
+        and 2 * sites < 8 * codes.element_size()
+        and len(codes) >= 65536
+        and len(codes) < 2**31
+        and codes.is_contiguous()
+        and not codes.is_neg()
+        and use_spatial_inference(codes, "auto")
+    )
+
+
 def use_triton_fp64_features(hidden):
     """Select the Ada FP64 feature tile for measured inference shapes."""
     return (

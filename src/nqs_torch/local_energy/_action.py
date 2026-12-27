@@ -336,7 +336,7 @@ def shared_polar_rows(evaluate, parallel, device):
         pooled = parallel.gather_vector(codes, counts, prepare=before_collective)
 
         def shard():
-            ordered, restore, phase = layout(pooled, partitions=parallel.size)
+            ordered, restore, phase = layout(pooled, partitions=parallel.size, sites=packed[0])
             shards = torch.tensor_split(ordered, parallel.size)
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))
@@ -368,7 +368,7 @@ def _packed_polar(family, codes, chunk_size, packed):
     """Apply an optional common row order, then restore every original signed ket."""
     budget = _inference_budget.get()
     if budget is not None and (
-        plan := _packed_order(family, codes, packed[1], chunk_size, budget // 4)
+        plan := _packed_order(family, codes, packed[1], chunk_size, budget // 4, sites=packed[0])
     ):
         (ordered, restore, phase), scratch = plan
         amp, scale = _ordered_polar(family, ordered, chunk_size, packed, budget - scratch)
