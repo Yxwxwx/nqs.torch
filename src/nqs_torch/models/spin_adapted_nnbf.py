@@ -570,9 +570,15 @@ class SpinAdaptedNNBF(nn.Module):
                 phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 if inverse is not None:
                     source = inverse[start : start + chunk]
-                    if can_group and not len(self._core_spin) and len(term_factors) <= term_chunk:
+                    # A single set can use the same indexed LU without materializing
+                    # [batch, order, order] gathered orbitals.
+                    if (
+                        (can_group or spatial.ndim == 3)
+                        and not len(self._core_spin)
+                        and len(term_factors) <= term_chunk
+                    ):
                         direct = indexed_spin_slater(
-                            spatial,
+                            spatial if spatial.ndim == 4 else spatial[:, None],
                             occupied,
                             source,
                             term_factors,

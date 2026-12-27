@@ -39,6 +39,7 @@ from ._api import (
     _draw_blocks,
     _join_sampled_rows,
     _occupation_prior,
+    _packed_order,
     _sample_packed_block,
     _unique_state_rows,
 )
@@ -329,17 +330,10 @@ def _reduce_polar_rows(
 def _packed_polar(family, codes, chunk_size, packed):
     """Apply an optional common row order, then restore every original signed ket."""
     budget = _inference_budget.get()
-    # Allow space for keys, sort/unique scratch and both copies of the polar rows.
-    scratch = codes.numel() * (160 + 32 * getattr(family, "n_states", 1))
-    if (
-        packed[1] == 2
-        and codes.ndim == 1
-        and codes.numel() > chunk_size >= 1024
-        and budget is not None
-        and scratch <= budget // 4
-        and (plan := getattr(family, "_packed_row_order", None)) is not None
+    if budget is not None and (
+        plan := _packed_order(family, codes, packed[1], chunk_size, budget // 4)
     ):
-        ordered, restore, phase = plan(codes)
+        (ordered, restore, phase), scratch = plan
         with _inference_workspace(budget - scratch):
             amp, scale = _eval_family_polar_no_grad(family, ordered, chunk_size, packed=packed)
         values = amp[restore]

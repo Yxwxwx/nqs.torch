@@ -161,11 +161,13 @@ class _SpinSum(torch.autograd.Function):
 
 
 def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, budget):
-    """Fuse a complete grouped inference tile with its occupied-row gather."""
+    """Fuse a complete inference tile with its occupied-row gather."""
     _, sets, _, n = spatial.shape
     matrices = len(modes) * sets * len(factors)
     if (
         not 8 <= n <= 16
+        # A single set only amortizes indexing on the streaming LU path.
+        or (sets == 1 and (n > 11 or matrices < 12288))
         or nvidia_arch(spatial.device) != (7, 0)
         or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
         or torch.autograd.forward_ad._current_level >= 0

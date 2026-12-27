@@ -71,6 +71,44 @@ def test_packed_spatial_order_restores_signed_multistate_rows():
 
 
 @pytest.mark.gpu
+@torch.no_grad()
+def test_packed_single_state_restores_phases_and_cache_keys():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda
+    from nqs_torch.local_energy._amplitudes import AmplitudeCache
+    from nqs_torch.local_energy._api import _evaluate_packed, _packed_order
+
+    torch.manual_seed(456)
+    space = _sz(8, 6, 0)
+    x = space.index.unrank(torch.arange(space.index.dimension, device="cuda"))
+    codes = pack_cuda(x, 2)
+    for spin in (0, 2):
+        model = SpinAdaptedNNBF(
+            space, two_s=spin, hidden_sizes=(12,), decomposition="real_interpolation"
+        ).cuda()
+        assert _packed_order(model, codes, 2, 1024, 64) is None
+        with model.register_forward_hook(lambda *args: None):
+            assert _packed_order(model, codes, 2, 1024, 1 << 23) is None
+        (ordered, _, sign), _ = _packed_order(model, codes, 2, 1024, 1 << 23)
+        assert len(ordered) < len(codes) and (sign < 0).any()
+        model.execution = "torch"
+        expected = model.amplitude(x)
+        model.execution = "auto"
+        cache = AmplitudeCache(space, 1 << 20)
+        for ids in (torch.arange(len(x), device=x.device), torch.randperm(len(x), device=x.device)):
+            states = codes[ids]
+            logs, inverse = _evaluate_packed(model, states[:10], states[10:], 8, 2, 1024, cache)
+            actual = logs[inverse].exp()
+            torch.testing.assert_close(actual.real, expected[ids], atol=1e-12, rtol=1e-10)
+            torch.testing.assert_close(
+                actual.imag, torch.zeros_like(actual.imag), atol=1e-12, rtol=0
+            )
+        assert cache.hits == len(codes)
+
+
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @torch.no_grad()
 def test_spin_row_scan_preserves_original_fermionic_basis():
@@ -1100,18 +1138,18 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
 
     monkeypatch.setattr(unique, "try_unique_codes", pack)
     monkeypatch.setattr(_native, "native_operator", lookup)
-    for rep in ("electron", "hole"):
+    for rep, sets in (("electron", 3), ("hole", 3), ("electron", 1), ("hole", 1)):
         space = _sz(12, 10 if rep == "electron" else 14, 0)
         model = SpinAdaptedNNBF(
             space,
             two_s=0,
             representation=rep,
-            n_orbital_sets=3,
+            n_orbital_sets=sets,
             hidden_sizes=(16,),
             decomposition="singlet_quadrature",
             memory_budget_bytes=512 << 20,
         ).to(device)
-        ids = torch.randint(space.index.dimension, (1621,), device=device)
+        ids = torch.randint(space.index.dimension, (2301 if sets == 1 else 1621,), device=device)
         x = space.index.unrank(ids)
         x = torch.cat((x, ((x & 1) << 1) | (x >> 1)))
         shift = torch.linspace(-3, 1, len(x), device=device, dtype=torch.float64)
@@ -1124,6 +1162,8 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         actual = model.amplitude(x, log_scale=shift)
         assert sum(hashed) == sum(calls) == len(x)
         torch.testing.assert_close(actual, reference, atol=1e-13, rtol=1e-10)
+        if sets == 1:
+            continue
         # The gathered path splits these three orbital sets as two plus one.
         budget = len(x) * model.n_spin_terms * 192 * model.n_effective_electrons**2
         monkeypatch.setattr(model, "_operator_budget", budget)

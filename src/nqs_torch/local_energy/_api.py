@@ -20,6 +20,7 @@ from .._dispatch import (
     use_triton_reduction,
     validate_execution,
 )
+from .._module_guards import has_plain_tree
 from .._precision.failure import NumericalValueError
 from .._precision.runtime import uses_precision
 from .._wavefunction import check_wavefunction_values, wavefunction_values
@@ -244,6 +245,20 @@ def _distinct_packed_codes(centers, neighbors, triton):
     return _unique_codes(codes)
 
 
+def _packed_order(model, codes, bits, chunk_size, budget):
+    """Let the wavefunction group equivalent kets across inference tiles."""
+    if bits != 2 or codes.ndim != 1 or not (codes.numel() > chunk_size >= 1024):
+        return None
+    order = getattr(model, "_packed_row_order", None)
+    if order is None or (isinstance(model, torch.nn.Module) and not has_plain_tree(model)):
+        return None
+    # Bound keys, sort/unique scratch, inverse maps and both copies of the values.
+    scratch = codes.numel() * (160 + 32 * getattr(model, "n_states", 1))
+    if scratch > budget:
+        return None
+    return order(codes), scratch
+
+
 def _evaluate_packed(
     model,
     centers,
@@ -296,7 +311,20 @@ def _evaluate_packed(
         )
 
     def run(batch):
-        return evaluate(batch, chunk_size, capture=True)
+        # The cache keys are the original physical kets. Reorder only the misses.
+        # Reserve at most one quarter of the decode workspace. With no
+        # explicit policy, still cap optional sorting at 512 MiB.
+        budget = (512 << 20) if decode_limit is None else 8 * sites * decode_limit // 4
+        plan = _packed_order(model, batch, bits, chunk_size, budget)
+        if plan is None:
+            return evaluate(batch, chunk_size, capture=True)
+        (ordered, restore, phase), _ = plan
+        logs = evaluate(ordered, chunk_size, capture=True)[restore]
+        if phase is not None:
+            # The signed-real log convention uses 0 or pi, with phase zero at nodes.
+            flip = (phase < 0) & ~logs.real.isneginf()
+            logs.imag.copy_(torch.where(flip, torch.pi - logs.imag, logs.imag))
+        return logs
 
     if cache is None:
         return run(inputs), inverse
