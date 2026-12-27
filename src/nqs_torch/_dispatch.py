@@ -341,6 +341,18 @@ def use_replicated_factors(device):
     return is_volta(device) and not torch.are_deterministic_algorithms_enabled()
 
 
+def use_triton_gram_mix(psi, n, k):
+    """The fused kernel uses signed int32 offsets into a dense (n*k)^2 matrix."""
+    return (
+        2 <= k <= 5
+        and 1024 <= n * k <= 46340
+        and psi.dtype == torch.float64
+        and is_volta(psi.device)
+        and has_triton()
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 def use_gram_overlap(device):
     """Enable double-buffered async Gram tile reductions on qualified NVIDIA GPUs."""
     return nvidia_arch(device) == (8, 9)

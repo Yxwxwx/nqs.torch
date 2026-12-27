@@ -2,6 +2,7 @@
 
 import torch
 
+from nqs_torch._dispatch import use_triton_gram_mix
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch._wavefunction_factors import _parameter_layout, _write_factor_adjoint
@@ -160,6 +161,18 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
     )
 
 
+def _mix_gram(grams, whitening, reduction, fused):
+    # Whitening mixes head derivatives even for independent heads.
+    k, n, _ = grams.shape
+    outer = whitening[:, :, None] * whitening[:, None, :]
+    if fused:
+        from nqs_torch._kernels.triton.linalg.gram import mix_gram
+
+        return mix_gram(grams, outer, reduction)
+    mixed = grams.flatten(1).T @ outer.flatten(1)
+    return mixed.view(n, n, k, k).transpose(1, 2).contiguous().view(n * k, n * k).mul_(reduction)
+
+
 def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):
     """Optional exact XX^T via affine layer factors, without a [B,K,P] Jacobian."""
     resolve = getattr(family, "_amplitude_factor_layouts", None)
@@ -204,14 +217,22 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         if budget < 24 * (n * k) ** 2:
             return None
         planned, flags = optional_collective(
-            plan, parallel, x.device, metadata=(int(torch.are_deterministic_algorithms_enabled()),)
+            plan,
+            parallel,
+            x.device,
+            metadata=(
+                int(torch.are_deterministic_algorithms_enabled()),
+                int(use_triton_gram_mix(psi, n, k)),
+            ),
         )
         if planned is None:
             return None
         heads, slices = planned
+        fused = all(eligible for _, eligible in flags)
         width = k + sum(a + b for head in heads for a, b, _ in head.widths)
         padded = max(counts) // k * parallel.size
-        peak = 8 * (6 * padded * width + n * n * (2 * k * k + k + 3) + k**3)
+        copies = 1 if fused else 2
+        peak = 8 * (6 * padded * width + n * n * (copies * k * k + k + 3) + 2 * k**3)
         if budget < peak:
             return None
         rows, _ = optional_collective(pack, parallel, x.device, heads, width)
@@ -228,7 +249,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             # The same factors implement the transpose after the dual solve.
             # Only keep their backing storage if it fits alongside Cholesky.
             keep = 24 * (n * k) ** 2 + 8 * n * (width + 4 * k) <= budget and not any(
-                flag for (flag,) in flags
+                flag for flag, _ in flags
             )
             columns = []
             params = iter(slices)
@@ -250,16 +271,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 # Project on both sides with I - QQ^T, including cross-rank rows.
                 gram.addmm_(q, q.T @ gram, alpha=-1)
                 gram.addmm_(gram @ q, q.T, alpha=-1)
-            # The whitening mixes head derivatives even for independent heads.
-            outer = whitening[:, :, None] * whitening[:, None, :]
-            mixed = grams.flatten(1).T @ outer.flatten(1)
-            matrix = (
-                mixed.view(n, n, k, k)
-                .transpose(1, 2)
-                .contiguous()
-                .view(n * k, n * k)
-                .mul_(reduction)
-            )
+            matrix = _mix_gram(grams, whitening, reduction, fused)
 
             @torch.no_grad()
             def lift(coefficients):

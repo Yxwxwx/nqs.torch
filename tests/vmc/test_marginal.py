@@ -9,6 +9,30 @@ from nqs_torch.objective._marginal import marginal_rows
 
 
 @pytest.mark.distributed
+def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
+    from nqs_torch._dispatch import use_triton_gram_mix
+    from nqs_torch.objective._marginal import _mix_gram
+
+    device = distributed_device
+    torch.manual_seed(918)
+    for k in (2, 3, 4, 5):
+        n = 1024 // k + 3
+        derivatives = torch.randn(k, n, 7, dtype=torch.float64, device=device)
+        whitening = torch.randn(k, k, dtype=derivatives.dtype, device=device).T
+        grams = derivatives @ derivatives.mT
+        design = torch.einsum("hip,hj->ijhp", derivatives, whitening).reshape(n * k, -1)
+        expected = (design @ design.T) / k
+        fused = use_triton_gram_mix(derivatives, n, k)
+        actual = _mix_gram(grams, whitening, 1 / k, fused)
+        assert actual.is_contiguous()
+        torch.testing.assert_close(actual, expected, rtol=2e-13, atol=2e-13)
+        assert not use_triton_gram_mix(derivatives, 1 << 16, k)
+        if fused:
+            portable = _mix_gram(grams, whitening, 1 / k, False)
+            torch.testing.assert_close(actual, portable, rtol=2e-14, atol=2e-14)
+
+
+@pytest.mark.distributed
 def test_weakly_mixed_columns(distributed_device):
     device = distributed_device
     parallel = SampleParallel(dist.group.WORLD)
