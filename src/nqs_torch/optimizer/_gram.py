@@ -7,7 +7,7 @@ import torch
 import torch.distributed as dist
 
 from .._backend import nvidia_arch
-from .._dispatch import use_gram_overlap
+from .._dispatch import use_gram_overlap, use_repeated_gram
 from .._precision.failure import NumericalSolverError, before_collective
 from ..distributed import SampleParallel
 from .solver import (
@@ -106,6 +106,41 @@ def _solve_workspace(matrix, rhs):
     info = matrix.new_empty((), dtype=torch.int32)
     torch.linalg.cholesky_ex(matrix, out=(matrix, info))
     return None if info != 0 else _solve_factor(matrix, rhs)
+
+
+@torch.no_grad()
+def solve_repeated_gram(gram, rhs, shift, tolerance):
+    """Eliminate identical Gram rows without averaging away their distinct RHS components."""
+    diag, order = gram.diagonal().sort(stable=True)
+    _, group, counts = torch.unique_consecutive(diag, return_counts=True, return_inverse=True)
+    if 10 * len(counts) > 9 * len(gram):
+        return None
+
+    # For a Gram matrix, equality of both norms and the inner product implies identical rows.
+    anchor = order[(counts.cumsum(0) - counts)[group]]
+    match = (gram[order, anchor] == diag) & (gram[anchor, order] == diag)
+    key, permutation = torch.where(match, anchor, order).sort(stable=True)
+    reps, group, counts = torch.unique_consecutive(key, return_counts=True, return_inverse=True)
+    if 10 * len(reps) > 9 * len(gram):
+        return None
+
+    order = order[permutation]
+    values = rhs[order]
+    mean = torch.segment_reduce(values, "mean", lengths=counts, unsafe=True)
+    if gram.is_contiguous() and len(gram) <= 8192 and use_repeated_gram(gram.device):
+        from .._kernels.triton.linalg.gram import principal_submatrix
+
+        reduced = principal_submatrix(gram, reps)
+    else:
+        reduced = gram[reps, reps[:, None]].T
+    reduced.diagonal().add_(shift / counts.to(gram.dtype))
+    total = _solve_workspace(reduced, mean)
+    if total is None:
+        return None
+    result = torch.empty_like(rhs)
+    result[order] = (values - mean[group]) / shift + (total / counts)[group]
+    residual = relative_norm(gram @ result + shift * result - rhs, rhs)
+    return result if residual <= min(1e-10, tolerance * 0.1) else None
 
 
 def pivot_operator(blocks):

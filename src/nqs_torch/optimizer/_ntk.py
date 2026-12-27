@@ -7,6 +7,7 @@ import torch.distributed as dist
 
 from nqs_torch._dispatch import (
     use_gram_overlap,
+    use_repeated_gram,
     use_replicated_factors,
     use_root_gram,
     use_sharded_ntk,
@@ -20,7 +21,7 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction_factors import _factor_adjoint, _factor_gram_kernel, _parameter_layout
 from nqs_torch.gradient._log_derivatives import flatten
 
-from ._gram import GramLayout, _GramOverlap, select_gram_tile
+from ._gram import GramLayout, _GramOverlap, select_gram_tile, solve_repeated_gram
 from ._qgt import diagonal_shift, relative_shift
 from .solver import SolveResult, positive_definite, relative_residual
 
@@ -239,16 +240,26 @@ def _center_gram(gram, weights, components):
         blocks.mul_(root_w[:, None]).mul_(root_w[None, :])
 
 
-def _sample_coefficients(gram, weights, rhs, shift, components, parallel, *, complete=False):
+def _sample_coefficients(
+    gram, weights, rhs, shift, components, parallel, *, complete=False, compact_tolerance=None
+):
     """Center the global Gram, then solve on the ranks that own it."""
 
-    def solve():
-        _center_gram(gram, weights, components)
+    def solve(*, centered=False):
+        if not centered:
+            _center_gram(gram, weights, components)
         gram.diagonal().add_(shift)
         with torch.profiler.record_function("vmc::sample_space_solve"):
             return positive_definite(gram, rhs)
 
     if complete:
+        if compact_tolerance is not None:
+            before_collective(_center_gram, gram, weights, components)
+            with torch.profiler.record_function("vmc::repeated_gram"):
+                result, _ = optional_collective(
+                    solve_repeated_gram, parallel, gram.device, gram, rhs, shift, compact_tolerance
+                )
+            return result if result is not None else before_collective(solve, centered=True)
         return before_collective(solve)
     group = parallel.group
     if not use_root_gram(gram, group):
@@ -287,6 +298,7 @@ def factor_metadata(x, budget, operand_bytes):
         budget,
         use_sharded_ntk(x.device),
         use_replicated_factors(x.device),
+        use_repeated_gram(x.device),
     )
 
 
@@ -426,7 +438,9 @@ def factored_minsr(
     if gradient is None and parameter_layout is None:
         return None
     x = estimate.samples.configurations
-    counts, operand_bytes, budgets, can_pack, can_replicate = zip(*metadata, strict=True)
+    counts, operand_bytes, budgets, can_pack, can_replicate, can_reduce = zip(
+        *metadata, strict=True
+    )
     budget = min(budgets)
     n = sum(counts)
     rows = n * components
@@ -750,8 +764,16 @@ def factored_minsr(
         return adjoint(coef[offset : offset + len(x)])
 
     if root_solve:
+        compact = complete and components == 1 and 3072 <= n <= 8192 and all(can_reduce)
         coef = _sample_coefficients(
-            gram, weights, epsilon, shift, components, parallel, complete=complete
+            gram,
+            weights,
+            epsilon,
+            shift,
+            components,
+            parallel,
+            complete=complete,
+            compact_tolerance=policy.tolerance if compact else None,
         )
         iterations, dual = 1, None
         force = None

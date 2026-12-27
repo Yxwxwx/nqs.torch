@@ -66,6 +66,8 @@ All three solvers accept `phase_scale` for [split amplitude/phase target rates](
 
 Choose `SR(solver="lsmr", tolerance=1e-8, max_steps=100)` to solve directly on the weighted design with linear iteration storage, also within each requested group. The design is materialized but the Gram matrix is omitted. The target must be available and satisfy $X^T y=g$. Convergence is verified against the true normal-equation residual. The lower-level `nqs_torch.optimizer.solver.lsmr` accepts operators and an optional `initial_guess`. Its penalty stays centered on zero during a warm start. A failed solve raises before any update.
 
+For real, replicated MinSR with absolute damping on RTX 4090 D, the solver can reduce the Cholesky dimension when the centered derivative Gram has enough repeated rows. It solves for each group sum and restores differences in the individual right-hand sides through the diagonal shift. The residual is measured on the full system. If any rank rejects the result, all ranks retry the original solve. Deterministic mode retains the full factorization.
+
 ### Single-state AdamSR
 
 Use one instance in both roles with a sampled state, real log derivatives and real local energies. Its single parameter group must follow model order.

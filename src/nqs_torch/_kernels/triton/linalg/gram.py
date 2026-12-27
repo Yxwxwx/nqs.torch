@@ -39,6 +39,26 @@ def center_gram_(gram, projection, mean, root_w):
         )
 
 
+@triton.jit(do_not_specialize=["m"])
+def _principal(a, rows, out, n, m, B: tl.constexpr):
+    i = tl.program_id(1) * B + tl.arange(0, B)
+    j = tl.program_id(0) * B + tl.arange(0, B)
+    left = tl.load(rows + i, i < m, 0).to(tl.int32)
+    right = tl.load(rows + j, j < m, 0).to(tl.int32)
+    tile = tl.load(a + left[:, None] * n + right[None, :])
+    valid = (j[:, None] < m) & (i[None, :] < m)
+    tl.store(out + j[:, None] * m + i[None, :], tl.trans(tile), valid)
+
+
+def principal_submatrix(gram, rows):
+    """Gather both axes straight into column-major storage without expanded indices."""
+    n, m = len(gram), len(rows)
+    out = gram.new_empty((m, m))
+    with torch.cuda.device(gram.device):
+        _principal[(triton.cdiv(m, 32),) * 2](gram, rows, out, n, m, 32)
+    return out.T
+
+
 @triton.jit
 def _add_product(out, aa, dd, n, bias: tl.constexpr, B: tl.constexpr):
     if tl.program_id(1) < tl.program_id(0):

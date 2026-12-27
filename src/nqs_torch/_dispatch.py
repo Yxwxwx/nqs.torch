@@ -418,6 +418,16 @@ def use_replicated_factors(device):
     )
 
 
+def use_repeated_gram(device):
+    """Try reducing repeated equations only on measured replicated Ada solves."""
+    return (
+        nvidia_arch(device) == (8, 9)
+        and not _INITIAL_MOMENTS.get()
+        and not torch.are_deterministic_algorithms_enabled()
+        and has_triton()
+    )
+
+
 def _large_fp64_system(matrix, vector):
     return (
         matrix.dtype == vector.dtype == torch.float64

@@ -16,6 +16,57 @@ from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_principal_submatrix_uses_column_major_storage(distributed_device):
+    from nqs_torch._dispatch import use_repeated_gram
+
+    if not use_repeated_gram(distributed_device):
+        pytest.skip("requires Ada")
+    from nqs_torch._kernels.triton.linalg.gram import principal_submatrix
+
+    a = torch.arange(197**2, dtype=torch.float64, device=distributed_device).view(197, 197)
+    rows = torch.arange(191, 5, -3, device=distributed_device)
+    result = principal_submatrix(a, rows)
+    assert result.stride() == (1, len(rows))
+    assert torch.equal(result, a.index_select(0, rows).index_select(1, rows))
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, monkeypatch):
+    from nqs_torch.optimizer import _ntk
+
+    parallel = SampleParallel(dist.group.WORLD)
+    options = dict(dtype=torch.float64, device=distributed_device)
+    x = torch.tensor([[1, 0], [0, 1], [1, 0], [2, 1], [2, 1], [1, 0]], **options)
+    rhs = torch.tensor([0, 1, -3, 2, -4, 7], **options)
+    gram = x @ x.T
+    eye = torch.eye(len(x), **options)
+    solve = _ntk.solve_repeated_gram
+    assert solve(eye, rhs, 0.1, 1e-8) is None
+    answer = solve(gram, rhs, 0.1, 1e-8)
+    torch.testing.assert_close(
+        answer, torch.linalg.solve(gram + 0.1 * eye, rhs), atol=1e-12, rtol=1e-13
+    )
+    inconsistent = gram.clone()
+    inconsistent[0, 3] += 0.001
+    assert solve(inconsistent, rhs, 0.1, 1e-8) is None
+
+    def decline(*args):
+        return None if parallel.rank == 0 else torch.zeros_like(rhs)
+
+    monkeypatch.setattr(_ntk, "solve_repeated_gram", decline)
+    w = torch.arange(1, len(x) + 1, **options)
+    w /= w.sum()
+    design = (x - w @ x) * w.sqrt()[:, None]
+    expected = torch.linalg.solve(design @ design.T + 0.1 * eye, rhs)
+    actual = _ntk._sample_coefficients(
+        gram, w, rhs, 0.1, 1, parallel, complete=True, compact_tolerance=1e-8
+    )
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-13)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_weighted_gram_and_single_rhs_solve(distributed_device, monkeypatch):
     from nqs_torch._dispatch import use_triangular_solve, use_triton_gram_center
     from nqs_torch._precision.failure import NumericalSolverError
