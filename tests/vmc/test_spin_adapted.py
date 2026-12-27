@@ -1531,3 +1531,55 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
     z = model.amplitude(rows)
     torch.testing.assert_close(y, z, atol=1e-15, rtol=2e-11)
     assert torch.equal(y == 0, z == 0)
+
+
+@pytest.mark.distributed
+def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
+    from types import SimpleNamespace
+
+    from nqs_torch.memory import MemoryPolicy
+    from nqs_torch.sampler import NESMetropolis
+    from nqs_torch.vqs import MultiState, _multistate
+
+    if not _multistate.is_volta(distributed_device):
+        pytest.skip("Volta spatial tiling")
+    space = _sz(16, 8, 0)
+    model = StateCollection(
+        [
+            SpinAdaptedNNBF(
+                space,
+                two_s=0,
+                n_orbital_sets=2,
+                hidden_sizes=(384,),
+                decomposition="singlet_quadrature",
+            )
+            for _ in range(2)
+        ]
+    ).to(distributed_device)
+    h = SimpleNamespace(row_capacity=256, space=space)
+
+    def plan(budget, chunk="auto"):
+        state = MultiState(
+            space,
+            model=model,
+            sampling=NESMetropolis(mode="born", n_chains=64),
+            n_samples=128,
+            action_method="systematic",
+            action_threshold=0.01,
+            chunk_size=chunk,
+            memory=MemoryPolicy(budget_bytes=budget),
+        )
+        return state.prepare_memory_plan(h)
+
+    for budget in (512 << 20, 4 << 30):
+        with monkeypatch.context() as patch:
+            patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
+            base = plan(budget)
+        tuned = plan(budget)
+        assert base["neighbor_workspace_bytes"] == tuned["neighbor_workspace_bytes"]
+        assert tuned["stage_peaks_bytes"]["objective"] <= budget
+        if budget == 4 << 30:
+            assert base["neighbor_chunk_size"] < tuned["neighbor_chunk_size"] == 24576
+        else:
+            assert base["neighbor_chunk_size"] == tuned["neighbor_chunk_size"]
+    assert plan(4 << 30, 37)["neighbor_chunk_size"] == 37

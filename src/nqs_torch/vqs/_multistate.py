@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._backend import is_nvidia
+from nqs_torch._backend import is_nvidia, is_volta
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
 from nqs_torch._precision.runtime import PrecisionExecution
@@ -41,6 +41,7 @@ from nqs_torch.sampler._multistate import (
     TupleBatch,
     TupleSamplerState,
 )
+from nqs_torch.wavefunction import packed_spatial_order
 
 from ._chains import initialize_chains
 
@@ -488,13 +489,14 @@ class MultiState:
             )
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
+        spatial_tile = 0
         action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
         if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
             # Connections scale with bra rows, while forward scratch scales with
             # unique kets. Keep their overlapping workspaces separate.
             capacity = (workspace - action_row_bytes) // forward_row_bytes
-            # Larger batches amortize multi-column forwards. Retain at least
-            # half of any extra workspace for packed events and inverse maps.
+            max_kets = min(chunk, physical_eval_rows_local) * (1 + row_cap)
+            # Size the packed event window before tuning the forward tile.
             bound = 8192
             if (
                 k > 1
@@ -502,9 +504,24 @@ class MultiState:
                 and self.action_method in ("semistochastic", "systematic")
             ):
                 bound = max(bound, min(32768, capacity // 2))
-            neighbor_chunk = max(
-                chunk, min(bound, min(chunk, physical_eval_rows_local) * (1 + row_cap), capacity)
-            )
+                if is_volta(device) and not torch.are_deterministic_algorithms_enabled():
+                    # Larger Volta tiles can split again inside each column,
+                    # losing the common encoding of spatial configurations.
+                    if packed_spatial_order(self.model) is not None:
+                        spatial_tile = min(24576, max_kets)
+            neighbor_chunk = max(chunk, min(bound, max_kets, capacity))
+
+        action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
+        neighbor_workspace = None
+        if tuned_inference:
+            exact = self.action_method == "exact" or self.action_threshold <= 0
+            neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
+            # Keep the packed event budget (and therefore RNG blocks) unchanged.
+            if not exact and spatial_tile > neighbor_chunk:
+                extra = (spatial_tile - neighbor_chunk) * forward_row_bytes
+                if action_bytes + neighbor_workspace + extra <= workspace:
+                    neighbor_chunk = spatial_tile
+                    action_bytes += extra
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
@@ -576,11 +593,6 @@ class MultiState:
                 # gram_storage="auto" with CG/auto can fall back to implicit dual (zero R x R Gram)
                 solver_extra_bytes = 0
 
-        action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
-        neighbor_workspace = None
-        if tuned_inference:
-            exact = self.action_method == "exact" or self.action_threshold <= 0
-            neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
         stage_objective_bytes = (
             resident
             + graph_bytes
