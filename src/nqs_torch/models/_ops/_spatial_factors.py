@@ -5,7 +5,7 @@ from torch import nn
 from torch.nn.modules import module
 
 from nqs_torch._backend import has_triton, nvidia_arch
-from nqs_torch._dispatch import use_spatial_inference
+from nqs_torch._dispatch import use_spatial_inference, use_spatial_products
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._precision.runtime import precision_identity
@@ -106,14 +106,17 @@ def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
         or occupations.is_neg()
     ):
         return None
-    # The compact lists and per-site counts overlap both dense layer buffers.
-    peak = (
-        _storage_bytes(hidden.device, (occupations, hidden))
-        + 8 * batch * len(layer.bias)
-        + 4 * sites * (batch + 1)
+    free = (
+        budget - _storage_bytes(hidden.device, (occupations, hidden)) - 8 * batch * len(layer.bias)
     )
-    if peak > budget:
+    if free < 4 * sites * (batch + 1):
         return None
+    if use_spatial_products(hidden, sites):
+        from nqs_torch._kernels.triton.models.spatial import occupied_projection
+
+        result = occupied_projection(hidden, layer.weight, layer.bias, occupations, order, free)
+        if result is not None:
+            return reshape(result)
     from nqs_torch._native import native_operator
 
     op = native_operator(hidden.device, "occupied_projection")

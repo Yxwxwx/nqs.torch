@@ -266,6 +266,18 @@ def use_spatial_inference(x, execution):
     )
 
 
+def use_spatial_products(hidden, sites):
+    """Select an integer expansion only inside an eligible FP64 spatial value pass."""
+    return (
+        nvidia_arch(hidden.device) == (8, 9)
+        and len(hidden) >= 1024
+        and 12 <= sites <= 32
+        and 128 <= hidden.shape[1] <= 512
+        and hidden.shape[1] % 64 == 0
+        and not _INITIAL_MOMENTS.get()
+    )
+
+
 def use_balanced_spatial_split(codes):
     """Count charge runs for large paired Ada tiles within the int32 prefix range."""
     return (

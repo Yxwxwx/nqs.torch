@@ -29,6 +29,28 @@ Sampling, center evaluations, and connected-neighbor evaluations always share on
 
 - **Automatic qualification of plain `nn.Module` and built-in ansätze.** Stateless real PyTorch graphs qualify automatically for `float32` value/derivative execution when tracing is invariant across train/grad/`inference_mode`/`autocast` states. Built-in `NNBF` and `SpinAdaptedNNBF` lower spatial/backflow affine layers to `float32`, while `Transformer` lowers feed-forward expansions to `float32` and keeps attention, residuals, and logits in `float64` (reducing repeated CUDA token/phase gradients locally in `float64` without atomic table contention).
 
+## Occupied spatial orbitals in FP64
+
+On SM89, `SpinAdaptedNNBF(execution="auto")` can use integer Tensor Cores
+for the last occupied spatial affine map. Eligible value passes have a plain
+FP64 sequential backbone, at least 1,024 hidden rows, 12–32 sites, 8–64 outputs
+per site and hidden width 128–512 divisible by 64. Hooks, AD, explicit
+precision overrides and insufficient workspace retain the ordinary paths.
+Use `execution="torch"` on the model to request the PyTorch implementation.
+
+Each input and weight row has a power-of-two scale. Ten signed base-256 digits
+encode each scaled input exactly. Eleven product diagonals accumulate in
+int32, with at most $10\cdot512\cdot128^2$ per diagonal. Reconstruction
+adds the bias in FP64 before the low part. In units of the two scales'
+product the omitted tail is below $3.33\cdot10^{-24}$ and the low part
+is below $1.51\cdot10^{-7}$. An accepted output has magnitude at least
+$2^{-22}$ in these units. Combining the tail with the three FP64 roundings
+gives a relative error below $4\cdot2^{-53}$ for that affine output.
+Unsafe exponents, inexact encodings, cancellation below the threshold
+and nonfinite results trigger a direct FP64 dot product for affected entries.
+Determinants near nodes can amplify orbital errors. This bound covers only
+the affine map. The sampler and optimizer still operate in their original dtypes.
+
 ## Certified INT8 Tensor Core projection (`certified_projection`)
 
 On RTX 4090 D (SM89, PyTorch 2.12/2.14, CUDA 12.6 + Triton), `PrecisionPolicy.certified_projection()` accelerates large real unrestricted `float64` `NNBF` occupied-row projections using INT8 Tensor Cores (`int32` tile accumulation + `float64` reconstruction) with a strict per-configuration determinant error bound: any row whose estimated log-magnitude bound exceeds `1e-9`—including near-node or sign-uncertain configurations—is automatically recomputed in `float64`:

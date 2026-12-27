@@ -1765,10 +1765,71 @@ def test_occupied_projection_matches_fp64_dense_for_partial_tiles(native_namespa
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypatch):
+    from fractions import Fraction
+    from math import ulp
+
+    from nqs_torch import _native
+    from nqs_torch.models._ops._spatial_factors import _occupied_projection
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("Ada spatial products")
+    pytest.importorskip("triton")
+    gen = torch.Generator(device=device).manual_seed(938)
+    batch, sites, sets, order, width = 8257, 12, 3, 5, 128
+    layer = nn.Linear(width, sets * sites * order, device=device, dtype=torch.float64)
+    layer.weight.uniform_(-0.125, 0.125, generator=gen)
+    layer.bias.uniform_(-1, 1, generator=gen)
+    reshape = nn.Unflatten(1, (sets, sites, order))
+    x = torch.randn(batch, width, generator=gen, device=device, dtype=torch.float64)
+    occ = torch.randint(3, (batch, sites), generator=gen, device=device)
+    occ[:16].fill_(1)
+    occ[-1].zero_()
+    x[0].uniform_(0.5, 1.0, generator=gen)
+    x[0, 0] = 1 - 2.0**-53
+    layer.weight[0].uniform_(0.05, 0.1, generator=gen)
+    x[1].zero_()
+    x[2, 1] = 2.0**-60
+    x[3, 0] = 2.0**-1050
+    x[4].mul_(2.0**920)
+    x[5, 0] = float("nan")
+    x[6, 0] = float("inf")
+    layer.weight[1].zero_()
+    layer.weight[1, 0] = 1
+    layer.bias[1] = -1
+    x[7, 0] = 1 + 2.0**-50
+    layer.weight[2, 2] = 2.0**-80
+    monkeypatch.setattr(_native, "native_operator", lambda *_: None)
+
+    def evaluate(limit):
+        return _occupied_projection(layer, reshape, x, occ, order, limit)
+
+    live = (
+        x.untyped_storage().nbytes() + occ.untyped_storage().nbytes() + 8 * batch * len(layer.bias)
+    )
+    assert evaluate(live + 4 * sites * (batch + 1)) is None
+    actual = evaluate(1 << 28)
+    ref = torch.where(occ[:, None, :, None] != 0, reshape(layer(x)), 0)
+    torch.testing.assert_close(actual, ref, rtol=2e-12, atol=2e-13, equal_nan=True)
+    torch.testing.assert_close(actual, evaluate(1 << 28), rtol=0, atol=0, equal_nan=True)
+    assert actual[7, 0, 0, 1] == 2.0**-50
+    exact = Fraction(float(layer.bias[0])) + sum(
+        Fraction(a) * Fraction(b)
+        for a, b in zip(x[0].tolist(), layer.weight[0].tolist(), strict=True)
+    )
+    assert abs(float(actual[0, 0, 0, 0]) - float(exact)) <= 4 * ulp(float(exact))
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypatch):
     from nqs_torch import _native
+    from nqs_torch.models._ops import _spatial_factors
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
+    # Exercise the direct FP64 fallback independently of the wider integer expansion.
+    monkeypatch.setattr(_spatial_factors, "use_spatial_products", lambda *_: False)
     device = distributed_device
     if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
         pytest.skip("requires Volta or Ada spatial projection")
