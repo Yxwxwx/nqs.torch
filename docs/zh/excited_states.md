@@ -126,6 +126,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 同时设置 `gram_storage="replicated"`、`solver="auto"` 和 `preconditioner="auto"` 后，MinSR 也可复用计算力时的仿射因子。对于上述独立分块，求解器会先尝试以对角块精确解为预条件的切比雪夫半迭代。归一化非对角耦合的最大绝对行和须不超过 0.2，预估迭代次数须在 `max_steps` 之内。每个进程都会检查原始带阻尼方程的相对残差，限值为 `min(1e-10, 0.1 * tolerance)`。若任一进程拒绝迭代结果，所有进程共同尝试 Schur 消元。默认的 `solver="cholesky"` 跳过迭代。
 
+可选的 `MinSR(solver="refine32")` 对符合条件的复制式边缘估计方程采用[与 VMC 相同的校正上限](vmc.md)。它只用 FP32 构造耦合预条件器并求校正量，每次校正均用原始 FP64 分块和变换后的阻尼计算残差。变换前后的方程都必须满足更严格的相对残差上限 `min(2e-14, 0.01 * tolerance)`。任一进程拒绝结果，所有进程都会重试 Schur 消元，必要时回退到稠密 FP64 求解。
+
 可将无状态对象传给 `ExcitedVMC(preconditioner=...)`。对象只需实现 `solve_tangent(*, force, tangent, target, parallel, memory_budget_bytes)`。在参数空间求解时使用全局实数力和 `tangent.matvec(v)`。在样本空间求解时，如有 `target`，它是本进程的欧氏右端项。返回 `nqs_torch.optimizer.solver.SolveResult`，其中包含与力同设备、同形状的扁平 FP64 方向、有限相对残差和迭代次数。所有进程须按同一顺序参加集合通信。驱动会在更新前协调失败并拒绝无效结果。额外的求解器配置可通过 `checkpoint_metadata()` 纳入恢复检查。
 
 用 `tangent_workspace(sizes, rows, samples, ranks)` 声明显存需求。输入分别是各张量的实参数量、本地设计矩阵行数、本地采样单元数和进程数。返回模式与额外工作区字节数的二元组。显式构建设计矩阵用 `"dense"`，仅做切空间乘积用 `"matrix_free"`，能切换到更省内存的表示时用 `"bounded"`。求解过程须遵守各进程协商后的 `memory_budget_bytes`，包括矩阵构造临时量。估算阶段只做本地计算。

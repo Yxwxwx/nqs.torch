@@ -59,10 +59,56 @@ def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, mon
     w /= w.sum()
     design = (x - w @ x) * w.sqrt()[:, None]
     expected = torch.linalg.solve(design @ design.T + 0.1 * eye, rhs)
-    actual = _ntk._sample_coefficients(
-        gram, w, rhs, 0.1, 1, parallel, complete=True, compact_tolerance=1e-8
+    actual, steps = _ntk._sample_coefficients(
+        gram, w, rhs, 0.1, 1, parallel, replica=MinSR(), compact=True
     )
+    assert steps == 1
     torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-13)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_device, monkeypatch):
+    from nqs_torch.optimizer import _gram, _ntk
+
+    for kwargs in (
+        {"preconditioner": "jacobi"},
+        {"gram_storage": "sharded"},
+        {"gram_storage": "auto"},
+    ):
+        with pytest.raises(ValueError, match="refine32"):
+            MinSR(solver="refine32", **kwargs)
+    parallel = SampleParallel(dist.group.WORLD)
+    opts = dict(dtype=torch.float64, device=distributed_device)
+    x = torch.arange(17 * 4, **opts).view(17, 4).cos()
+    weights = torch.arange(1, 18, **opts)
+    weights /= weights.sum()
+    rhs = x[:, 0]
+    design = (x - weights @ x) * weights.sqrt()[:, None]
+    matrix = design @ design.T + torch.eye(len(x), **opts) * 0.17
+    ref = torch.linalg.solve(matrix, rhs)
+    saved = matrix.clone()
+    assert _gram.refine_gram(matrix, rhs, 1e-8, 8) is None
+    monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
+    assert _gram.refine_gram(matrix, rhs, 1e-8, 1) is None
+    singular = torch.ones((2, 2), **opts)
+    singular.diagonal().add_(1e-12)
+    assert _gram.refine_gram(singular, rhs[:2], 1e-8, 8) is None
+    for scale in (1.0, 1e-200, 0.0):
+        direction, iterations = _gram.refine_gram(matrix, rhs * scale, 1e-8, 8)
+        assert 1 <= iterations <= 8
+        torch.testing.assert_close(
+            direction / (scale or 1), ref if scale else ref * 0, rtol=2e-12, atol=2e-12
+        )
+    assert torch.equal(matrix, saved)
+    for reject in (False, True):
+        if reject and parallel.rank:
+            monkeypatch.setattr(_gram, "refine_gram", lambda *_: None)
+        actual, steps = _ntk._sample_coefficients(
+            x @ x.T, weights, rhs, 0.17, 1, parallel, replica=MinSR(solver="refine32"), compact=True
+        )
+        assert (steps == 1) == (reject and parallel.size > 1)
+        torch.testing.assert_close(actual, ref, rtol=2e-12, atol=2e-12)
 
 
 @pytest.mark.distributed

@@ -8,8 +8,8 @@ import torch
 import torch.distributed as dist
 
 from .._backend import nvidia_arch
-from .._dispatch import use_gram_overlap, use_repeated_gram
-from .._precision.failure import NumericalSolverError, before_collective
+from .._dispatch import use_gram_overlap, use_gram_refinement, use_repeated_gram
+from .._precision.failure import NumericalSolverError, before_collective, optional_collective
 from ..distributed import SampleParallel
 from .solver import (
     _extreme_square,
@@ -111,6 +111,66 @@ def _factor_workspace(matrix):
 
 def _solve_workspace(matrix, rhs):
     return _solve_factor(matrix, rhs) if _factor_workspace(matrix) else None
+
+
+def _refine(factor, rhs, apply, limit, max_steps):
+    """Use a disposable FP32 factor for corrections to the original FP64 equation."""
+    if not _factor_workspace(factor):
+        return None
+    x = torch.zeros_like(rhs)
+    error, previous = rhs, 1.0
+    for step in range(1, min(max_steps, 8) + 1):
+        # Normalize each correction before casting, including very small forces.
+        peak = error.abs().amax()
+        scale = torch.where(peak == 0, 1, peak)
+        b = (error / scale).float().reshape(-1, 1)
+        y = torch.linalg.solve_triangular(factor, b, upper=False)
+        delta = torch.linalg.solve_triangular(factor.T, y, upper=True)
+        x.add_(delta.reshape_as(x).double() * scale)
+        error = rhs - apply(x)
+        residual = float(relative_norm(error, rhs))
+        if residual <= limit:
+            return x, step
+        if not residual < previous:
+            break
+        previous = residual
+    return None
+
+
+@torch.no_grad()
+def refine_gram(gram, rhs, tolerance, max_steps):
+    if not use_gram_refinement(rhs):
+        return None
+    factor = gram.new_empty(gram.shape, dtype=torch.float32).T
+    factor.copy_(gram)
+    return _refine(factor, rhs, gram.mv, min(2e-13, tolerance * 0.01), max_steps)
+
+
+def solve_shifted(gram, rhs, parallel, method, tolerance, max_steps):
+    """Solve the same shifted matrix on all ranks, retrying in FP64 together."""
+    if method == "refine32":
+        result, _ = optional_collective(
+            refine_gram, parallel, gram.device, gram, rhs, tolerance, max_steps
+        )
+        if result is not None:
+            return result
+    return before_collective(positive_definite, gram, rhs), 1
+
+
+def _refine_columns(blocks, scale, ridge, target, limit, max_steps):
+    k, n, _ = blocks.shape
+    # Only the preconditioner needs all coupled blocks. Keep the FP64 action factored.
+    factor = blocks.new_zeros((k * n, k * n), dtype=torch.float32).T
+    grid = factor.view(k, n, k, n)
+    grid.diagonal(dim1=0, dim2=2).copy_(blocks.permute(1, 2, 0)).mul_(scale)
+    grid.diagonal(dim1=1, dim2=3).add_(ridge.float()[:, :, None])
+
+    def apply(z):
+        products = torch.bmm(blocks, z.unsqueeze(-1)).squeeze(-1)
+        return products.mul_(scale).addmm_(ridge, z)
+
+    result = _refine(factor, target.T.contiguous(), apply, limit, max_steps)
+    return None if result is None else (result[0].T, result[1])
 
 
 @torch.no_grad()
@@ -230,7 +290,7 @@ def _correct_columns(blocks, scale, ridge, target, max_steps):
 
 
 @torch.no_grad()
-def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0):
+def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0, refine=False):
     """Solve in independent columns and verify the original regularized system."""
     blocks, w, scale = gram.blocks, gram.mixing, gram.scale
     k, n, _ = blocks.shape
@@ -240,11 +300,17 @@ def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0):
         return None
     ridge = (u.T @ u) * shift
     target = rhs.view(n, k) @ u
-    result = (
-        _correct_columns(blocks, scale, ridge, target, max_steps)
-        if max_steps
-        else _eliminate_column(blocks, scale, ridge, target, potri)
-    )
+    limit = min(1e-10, 0.1 * tolerance)
+    if refine:
+        if not use_gram_refinement(rhs):
+            return None
+        # Check both coordinate systems tightly before lifting into adaptive moments.
+        limit = min(2e-14, 0.01 * tolerance)
+        result = _refine_columns(blocks, scale, ridge, target, limit, max_steps)
+    elif max_steps:
+        result = _correct_columns(blocks, scale, ridge, target, max_steps)
+    else:
+        result = _eliminate_column(blocks, scale, ridge, target, potri)
     if result is None:
         return None
     z, steps = result
@@ -256,7 +322,7 @@ def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0):
         return (y @ w).flatten().mul_(scale)
 
     error = apply(x).add_(x, alpha=shift).sub_(rhs)
-    if not (relative_norm(error, rhs) <= min(1e-10, 0.1 * tolerance)):
+    if not (relative_norm(error, rhs) <= limit):
         return None
     return gram.diagonal().amax(), x, error.dot(apply(error)), steps
 
@@ -816,12 +882,14 @@ class GramLayout:
         offset = self.offset
         diagonal = matrix[:, offset : offset + len(matrix)].diagonal().add_(shift)
         with torch.profiler.record_function("vmc::sample_space_solve"):
-            if method == "cholesky":
-                direction = before_collective(positive_definite, matrix, rhs)
+            if method in ("cholesky", "refine32"):
+                direction, iterations = solve_shifted(
+                    matrix, rhs, self.parallel, method, tolerance, max_steps
+                )
                 dual = relative_residual(matrix.mv, direction, rhs)
                 if not dual <= tolerance:
                     raise NumericalSolverError(f"MinSR Cholesky dual residual {dual:.3e}")
-                return direction, 1, dual
+                return direction, iterations, dual
 
             def apply(vector):
                 with torch.profiler.record_function("vmc::cg_local_matvec"):

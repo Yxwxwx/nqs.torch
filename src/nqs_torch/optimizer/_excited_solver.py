@@ -24,7 +24,6 @@ from ._qgt import QGT, diagonal_shift, operator_shift, relative_shift
 from .solver import (
     SolveResult,
     conjugate_gradient,
-    positive_definite,
     relative_norm,
     relative_residual,
 )
@@ -103,9 +102,12 @@ def _bounded_minsr(
         solution, iterations = None, 1
         if isinstance(gram, ColumnGram):
             args = parallel, rhs.device, gram, rhs, shift, solver.tolerance
-            if solver.solver == solver.preconditioner == "auto":
+            if solver.solver == "refine32" or solver.solver == solver.preconditioner == "auto":
                 solution, _ = optional_collective(
-                    solve_column_gram, *args, max_steps=solver.max_steps
+                    solve_column_gram,
+                    *args,
+                    max_steps=solver.max_steps,
+                    refine=solver.solver == "refine32",
                 )
             if solution is None:
                 potri, _ = optional_collective(pivot_operator, parallel, rhs.device, gram.blocks)
@@ -116,8 +118,7 @@ def _bounded_minsr(
             peak, coefficients, square, iterations = solution
         else:
             peak = gram.diagonal().amax()
-            gram.diagonal().add_(shift)
-            coefficients = before_collective(positive_definite, gram, rhs)
+            coefficients, iterations = solver._solve_replicated(gram, rhs, shift, parallel)
             # In exact arithmetic ||X.T e||² = e.T K e. A formed Gram cannot
             # account for cancellation or roundoff in lifting the coefficients.
             error = gram @ coefficients - rhs
@@ -419,7 +420,7 @@ def solve_natural_gradient(
                         block_columns=block_columns,
                     )
             if (
-                solver.solver != "cholesky"
+                solver.solver not in ("cholesky", "refine32")
                 and solver.preconditioner in ("auto", "none")
                 and 8 * (10 * rows + 8 * parameters) <= budget
             ):

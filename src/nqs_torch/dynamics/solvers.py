@@ -633,7 +633,7 @@ class MinSR:
     gram_storage: Literal["replicated", "sharded", "auto"] = field(
         default="replicated", kw_only=True
     )
-    solver: Literal["cholesky", "cg", "auto"] = field(default="cholesky", kw_only=True)
+    solver: Literal["cholesky", "cg", "auto", "refine32"] = field(default="cholesky", kw_only=True)
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=200, kw_only=True)
     preconditioner: Literal["auto", "none", "jacobi", "nystrom"] = field(

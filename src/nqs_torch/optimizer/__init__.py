@@ -21,7 +21,13 @@ from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
 from ._bounded_sgd import BoundedSGD
 from ._diis import DIIS
-from ._gram import GramLayout, implicit_dual_solve, sharded_dense_gram, symmetric_gram
+from ._gram import (
+    GramLayout,
+    implicit_dual_solve,
+    sharded_dense_gram,
+    solve_shifted,
+    symmetric_gram,
+)
 from ._ntk import factor_metadata, factored_minsr
 from ._qgt import QGT, diagonal_shift, operator_shift
 from ._rayleigh import RayleighMatrices
@@ -29,7 +35,6 @@ from .solver import (
     SolveResult,
     conjugate_gradient,
     lsmr,
-    positive_definite,
     relative_norm,
     relative_residual,
 )
@@ -266,7 +271,7 @@ class MinSR(_EnergySR):
     gram_storage: Literal["replicated", "sharded", "auto"] = field(
         default="replicated", kw_only=True
     )
-    solver: Literal["cholesky", "cg", "auto"] = field(default="cholesky", kw_only=True)
+    solver: Literal["cholesky", "cg", "auto", "refine32"] = field(default="cholesky", kw_only=True)
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=200, kw_only=True)
     verify_blocked_residual: bool = field(default=False, kw_only=True)
@@ -278,8 +283,14 @@ class MinSR(_EnergySR):
         super().__post_init__()
         if self.gram_storage not in ("replicated", "sharded", "auto"):
             raise ValueError("gram_storage must be 'replicated', 'sharded', or 'auto'")
-        if self.solver not in ("cholesky", "cg", "auto"):
-            raise ValueError("solver must be 'cholesky', 'cg', or 'auto'")
+        if self.solver not in ("cholesky", "cg", "auto", "refine32"):
+            raise ValueError("solver must be 'cholesky', 'cg', 'auto', or 'refine32'")
+        if self.solver == "refine32" and (
+            self.gram_storage != "replicated" or self.preconditioner != "auto"
+        ):
+            raise ValueError(
+                "refine32 requires gram_storage='replicated' and preconditioner='auto'"
+            )
         if self.gram_storage == "sharded" and self.solver == "cholesky":
             raise ValueError("a sharded Gram needs solver='cg' or 'auto'")
         if self.preconditioner not in ("auto", "none", "jacobi", "nystrom"):
@@ -291,7 +302,7 @@ class MinSR(_EnergySR):
 
     @property
     def _replicated_cholesky(self):
-        return self.gram_storage == "replicated" and self.solver == "cholesky"
+        return self.gram_storage == "replicated" and self.solver in ("cholesky", "refine32")
 
     @property
     def _replicated_tangent(self):
@@ -331,8 +342,15 @@ class MinSR(_EnergySR):
             counts = tuple(rows + (rank < extra) for rank in range(parallel.size))
         return GramLayout(counts, parallel, sharded)
 
+    def _solve_replicated(self, gram, rhs, shift, parallel):
+        gram.diagonal().add_(shift)
+        with torch.profiler.record_function("vmc::sample_space_solve"):
+            return solve_shifted(gram, rhs, parallel, self.solver, self.tolerance, self.max_steps)
+
     def _solve_gram(self, layout, matrix, rhs, shift, lift, force, *, preconditioner_budget=None):
-        solver = "cg" if layout.sharded or self.solver == "cg" else "cholesky"
+        solver = self.solver
+        if solver == "auto":
+            solver = "cg" if layout.sharded else "cholesky"
         threshold = 0.9 * min(self.tolerance, 1e-6)
 
         def accepted(sample_residual):
@@ -532,9 +550,8 @@ class MinSR(_EnergySR):
             return parallel.sum_(before_collective(torch.mv, rows.T, local))
 
         if self._replicated_cholesky:
-            gram.diagonal().add_(shift)
-            coefficients = before_collective(positive_definite, gram, epsilon)
-            iterations, dual = 1, None
+            coefficients, iterations = self._solve_replicated(gram, epsilon, shift, parallel)
+            dual = None
         else:
             coefficients, iterations, dual = self._solve_gram(
                 layout,

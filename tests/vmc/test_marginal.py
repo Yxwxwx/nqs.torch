@@ -137,7 +137,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
     from types import SimpleNamespace
 
     from nqs_torch.gradient._amplitude import ColumnGram
-    from nqs_torch.optimizer import MinSR, _excited_solver
+    from nqs_torch.optimizer import MinSR, _excited_solver, _gram
 
     parallel = SampleParallel(dist.group.WORLD)
     torch.manual_seed(15)
@@ -156,6 +156,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         return matrix.clone()
 
     gram = ColumnGram(d @ d.mT, w, 1.0, materialize)
+    monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
     if parallel.rank:
         monkeypatch.setattr(_excited_solver, "pivot_operator", lambda _: pytest.fail)
     tangent = SimpleNamespace(
@@ -164,6 +165,8 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
     for mode, solver, reject in (
         ("absolute", "cholesky", False),
         ("relative", "auto", False),
+        ("absolute", "refine32", False),
+        ("relative", "refine32", True),
         ("relative", "auto", True),
         ("relative", "cholesky", True),
     ):
@@ -174,7 +177,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         if reject and parallel.rank:
             from nqs_torch.optimizer._gram import solve_column_gram
 
-            def decline(*args, max_steps=0):
+            def decline(*args, max_steps=0, refine=False):
                 return None if max_steps or solver == "cholesky" else solve_column_gram(*args)
 
             monkeypatch.setattr(_excited_solver, "solve_column_gram", decline)
@@ -189,7 +192,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
             gram_lift=design.T.mv,
         )
         assert len(dense_calls) == int(reject and solver == "cholesky")
-        assert (actual.iterations > 1) == (solver == "auto" and not reject)
+        assert (actual.iterations > 1) == (solver != "cholesky" and not reject)
         assert actual.independently_recomputed_residual < 1e-11
         torch.testing.assert_close(actual.direction, ref, rtol=1e-11, atol=1e-11)
 

@@ -522,7 +522,7 @@ def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp
 
 
 def test_replicated_minsr_direct_solve_recovers_with_empty_rank(distributed_device, monkeypatch):
-    from nqs_torch import optimizer
+    from nqs_torch.optimizer import _gram
 
     parallel = SampleParallel(dist.group.WORLD)
     x = torch.tensor([[1, -2], [-3, 4], [2, 1]], device=distributed_device, dtype=torch.float64)
@@ -536,7 +536,7 @@ def test_replicated_minsr_direct_solve_recovers_with_empty_rank(distributed_devi
 
     with monkeypatch.context() as patch, pytest.raises(MemoryError):
         if parallel.rank == 0:
-            patch.setattr(optimizer, "positive_definite", fail)
+            patch.setattr(_gram, "positive_definite", fail)
         solver.solve_target(metric, y[local], euclidean=True)
     result = solver.solve_target(metric, y[local], euclidean=True)
     gram = x.T @ x

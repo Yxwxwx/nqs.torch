@@ -241,30 +241,30 @@ def _center_gram(gram, weights, components):
 
 
 def _sample_coefficients(
-    gram, weights, rhs, shift, components, parallel, *, complete=False, compact_tolerance=None
+    gram, weights, rhs, shift, components, parallel, *, replica=None, compact=False
 ):
     """Center the global Gram, then solve on the ranks that own it."""
 
-    def solve(*, centered=False):
-        if not centered:
-            _center_gram(gram, weights, components)
+    def solve():
+        _center_gram(gram, weights, components)
         gram.diagonal().add_(shift)
         with torch.profiler.record_function("vmc::sample_space_solve"):
             return positive_definite(gram, rhs)
 
-    if complete:
-        if compact_tolerance is not None:
-            before_collective(_center_gram, gram, weights, components)
+    if replica is not None:
+        before_collective(_center_gram, gram, weights, components)
+        if compact and replica.solver != "refine32":
             with torch.profiler.record_function("vmc::repeated_gram"):
                 result, _ = optional_collective(
-                    solve_repeated_gram, parallel, gram.device, gram, rhs, shift, compact_tolerance
+                    solve_repeated_gram, parallel, gram.device, gram, rhs, shift, replica.tolerance
                 )
-            return result if result is not None else before_collective(solve, centered=True)
-        return before_collective(solve)
+            if result is not None:
+                return result, 1
+        return replica._solve_replicated(gram, rhs, shift, parallel)
     group = parallel.group
     if not use_root_gram(gram, group):
         parallel.sum_(gram)
-        return before_collective(solve)
+        return before_collective(solve), 1
 
     root = dist.get_global_rank(group, 0)
     with torch.profiler.record_function("vmc::communication"):
@@ -287,7 +287,7 @@ def _sample_coefficients(
         raise NumericalSolverError("MinSR Gram factorization failed on group rank zero") from error
     if status == 2:
         raise RuntimeError("MinSR Gram factorization failed on group rank zero") from error
-    return packet[:-1]
+    return packet[:-1], 1
 
 
 def factor_metadata(x, budget, operand_bytes):
@@ -765,17 +765,17 @@ def factored_minsr(
 
     if root_solve:
         compact = complete and components == 1 and 3072 <= n <= 8192 and all(can_reduce)
-        coef = _sample_coefficients(
+        coef, iterations = _sample_coefficients(
             gram,
             weights,
             epsilon,
             shift,
             components,
             parallel,
-            complete=complete,
-            compact_tolerance=policy.tolerance if compact else None,
+            replica=policy if complete else None,
+            compact=compact,
         )
-        iterations, dual = 1, None
+        dual = None
         force = None
     else:
         force = energy_force()
