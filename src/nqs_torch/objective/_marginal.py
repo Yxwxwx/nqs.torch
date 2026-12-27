@@ -4,6 +4,8 @@ import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
+from nqs_torch._wavefunction_factors import _parameter_layout, _write_factor_adjoint
+from nqs_torch.gradient._amplitude import ReplicatedGram
 
 
 def _check_row_span(f, volumes, parallel):
@@ -169,10 +171,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         heads = resolve()
         if len(heads) != k or any(h is None or h.components != 1 for h in heads):
             return None
-        ids = [id(p) for h in heads for w, b in h.parameters for p in (w, *b) if p is not None]
-        if ids != list(map(id, layout.parameters)):
+        blocks = [pair for h in heads for pair in h.parameters]
+        widths = [width for h in heads for width in h.widths]
+        slices = _parameter_layout(layout.parameters, blocks, widths)
+        if slices is None:
             return None  # shared parameters have cross-column terms
-        return heads
+        return heads, slices
 
     def pack(heads, width):
         rows = psi.new_empty((len(x), width))
@@ -199,9 +203,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         # conversion. Cholesky reuses the allocation after these buffers die.
         if budget < 24 * (n * k) ** 2:
             return None
-        heads, _ = optional_collective(plan, parallel, x.device)
-        if heads is None:
+        planned, flags = optional_collective(
+            plan, parallel, x.device, metadata=(int(torch.are_deterministic_algorithms_enabled()),)
+        )
+        if planned is None:
             return None
+        heads, slices = planned
         width = k + sum(a + b for head in heads for a, b, _ in head.widths)
         padded = max(counts) // k * parallel.size
         peak = 8 * (6 * padded * width + n * n * (2 * k * k + k + 3) + k**3)
@@ -218,24 +225,35 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         def assemble():
             q = data[:, -k:] @ whitening
             grams = data.new_zeros((k, n, n))
+            # The same factors implement the transpose after the dual solve.
+            # Only keep their backing storage if it fits alongside Cholesky.
+            keep = 24 * (n * k) ** 2 + 8 * n * (width + 4 * k) <= budget and not any(
+                flag for (flag,) in flags
+            )
+            columns = []
+            params = iter(slices)
             start = 0
             for head, gram in zip(heads, grams, strict=True):
+                blocks = []
                 for left, right, bias in head.widths:
                     a = data[:, start : start + left]
                     start += left
                     d = data[:, start : start + right]
                     start += right
+                    if keep:
+                        blocks.append((a, d[:, None], *next(params)))
                     if left:
                         gram.addcmul_((a @ a.T).add_(bias), d @ d.T)
                     else:
                         gram.addmm_(d, d.T)
+                columns.append(blocks)
                 # Project on both sides with I - QQ^T, including cross-rank rows.
                 gram.addmm_(q, q.T @ gram, alpha=-1)
                 gram.addmm_(gram @ q, q.T, alpha=-1)
             # The whitening mixes head derivatives even for independent heads.
             outer = whitening[:, :, None] * whitening[:, None, :]
             mixed = grams.flatten(1).T @ outer.flatten(1)
-            return (
+            matrix = (
                 mixed.view(n, n, k, k)
                 .transpose(1, 2)
                 .contiguous()
@@ -243,6 +261,19 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 .mul_(reduction)
             )
 
+            @torch.no_grad()
+            def lift(coefficients):
+                # Every worker owns all rows in rank order. Apply X^T once
+                # without a second determinant backward or parameter reduction.
+                c = coefficients.view(n, k)
+                cot = ((c - q @ (q.T @ c)) @ whitening.T) * reduction**0.5
+                result = c.new_empty(layout.n_parameters)
+                for i, blocks in enumerate(columns):
+                    _write_factor_adjoint(result, blocks, cot[:, i : i + 1])
+                return result
+
+            return matrix, lift if keep else None
+
         return before_collective(assemble)
 
-    return compute
+    return ReplicatedGram(compute)

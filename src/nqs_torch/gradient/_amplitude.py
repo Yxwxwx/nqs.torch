@@ -425,6 +425,18 @@ def row_replacement_det_action(phi: torch.Tensor, action: torch.Tensor) -> torch
     return total
 
 
+@dataclass(frozen=True)
+class ReplicatedGram:
+    """Build a Gram and an optional solve-local lift for global dual coefficients."""
+
+    prepare: Callable
+
+    def __call__(self, counts, budget):
+        # A direct matrix query must not retain the builder's derivative buffers.
+        result = self.prepare(counts, budget)
+        return None if result is None else result[0]
+
+
 @dataclass
 class AmplitudeTangentOperator:
     """Method-neutral real-parameter tangent operator A: R^P -> Euclidean residual space.

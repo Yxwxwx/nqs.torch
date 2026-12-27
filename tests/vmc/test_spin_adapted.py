@@ -1003,11 +1003,18 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         assert t.replicated_gram_fn(counts, 1) is None
         g = t.replicated_gram_fn(counts, 1 << 28)
         torch.testing.assert_close(g, design @ design.T, atol=1e-10, rtol=1e-10)
+        _, lift = t.replicated_gram_fn.prepare(counts, 1 << 28)
+        v = torch.linspace(-1, 2, sum(counts), dtype=torch.float64, device=device)
+        torch.testing.assert_close(lift(v), design.T @ v, atol=1e-10, rtol=1e-10)
+        with monkeypatch.context() as patch:
+            patch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: parallel.rank == 0)
+            assert t.replicated_gram_fn.prepare(counts, 1 << 28)[1] is None
         ref = torch.linalg.solve(
             design.T @ design + 0.02 * torch.eye(width, dtype=torch.float64, device=device),
             ev.force,
         )
         monkeypatch.setattr(t, "design_matrix", lambda: pytest.fail("full Jacobian materialized"))
+        monkeypatch.setattr(t, "adjoint_euclidean", lambda _: pytest.fail("redundant VJP"))
         sol = solve_natural_gradient(
             MinSR(diag_shift=0.02, verify_blocked_residual=True),
             force=ev.force,

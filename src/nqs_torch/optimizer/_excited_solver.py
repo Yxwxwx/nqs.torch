@@ -8,7 +8,7 @@ import torch
 
 from nqs_torch._precision.failure import before_collective, coordinated, coordination_scope
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.gradient._amplitude import realify_residual
+from nqs_torch.gradient._amplitude import ReplicatedGram, realify_residual
 
 from . import SR, MatrixFreeSR, MinSR
 from ._gram import symmetric_gram
@@ -57,7 +57,16 @@ def _tangent_shift(solver, tangent, force, parallel):
 
 
 def _bounded_minsr(
-    solver, tangent, local_target, force, parallel, counts, *, block_columns=None, gram=None
+    solver,
+    tangent,
+    local_target,
+    force,
+    parallel,
+    counts,
+    *,
+    block_columns=None,
+    gram=None,
+    gram_lift=None,
 ):
     """Exact dual algebra using parameter blocks or tangent products."""
     shift = diagonal_shift(solver.diag_shift)
@@ -65,6 +74,8 @@ def _bounded_minsr(
     first = sum(counts[: parallel.rank])
 
     def lift(vector):
+        if gram_lift is not None:
+            return before_collective(gram_lift, vector)
         return tangent.adjoint_euclidean(vector[first : first + len(local_target)])
 
     def primal(vector):
@@ -292,10 +303,23 @@ def solve_natural_gradient(
             budget = -neg_budget
         build_gram = getattr(tangent, "replicated_gram_fn", None)
         if solver._replicated_cholesky and build_gram is not None:
-            gram = build_gram(counts, budget - 32 * parameters)
+            available = budget - 32 * parameters
+            gram_lift = None
+            if isinstance(build_gram, ReplicatedGram):
+                prepared = build_gram.prepare(counts, available)
+                gram, gram_lift = (None, None) if prepared is None else prepared
+            else:
+                gram = build_gram(counts, available)
             if gram is not None:
                 return _bounded_minsr(
-                    solver, tangent, local_target, force, parallel, counts, gram=gram
+                    solver,
+                    tangent,
+                    local_target,
+                    force,
+                    parallel,
+                    counts,
+                    gram=gram,
+                    gram_lift=gram_lift,
                 )
         layout = solver._layout(
             counts, parallel, dense_operands + gram_bytes, budget, device=local_target.device

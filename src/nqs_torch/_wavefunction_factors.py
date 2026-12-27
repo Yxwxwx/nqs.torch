@@ -34,6 +34,12 @@ def _parameter_layout(parameters, blocks, widths):
 def _factor_adjoint(blocks, target, n_parameters):
     """Apply the transpose for [sample, amplitude/phase] position weights."""
     vector = target.new_empty(n_parameters)
+    _write_factor_adjoint(vector, blocks, target)
+    return vector
+
+
+def _write_factor_adjoint(vector, blocks, target):
+    """Write disjoint parameter slices of an affine adjoint."""
     for activations, delta, weight, biases in blocks:
         if target.shape[1] == 1:
             weighted = delta[:, 0, :] * target[:, 0, None]
@@ -45,4 +51,3 @@ def _factor_adjoint(blocks, target, n_parameters):
             bias_value = weighted.sum(0)
             for bias in biases:
                 vector[bias].copy_(bias_value)
-    return vector
