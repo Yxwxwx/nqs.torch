@@ -1389,3 +1389,42 @@ def test_fused_spin_reduction_retains_fp64_nodes(distributed_device):
             expected = values.sign() * (expected_log - shift).exp()
             scaled = _weighted_sum(signs, logs, w, phase, shift)
             torch.testing.assert_close(scaled, expected, atol=0, rtol=0, equal_nan=True)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monkeypatch):
+    from nqs_torch.models._ops._spatial_factors import spatial_forward
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta FP64 inference")
+    from nqs_torch._kernels.triton.models import activation
+
+    calls = []
+    fused = activation.bias_silu_
+
+    def observed(values, bias):
+        calls.append(len(values))
+        return fused(values, bias)
+
+    monkeypatch.setattr(activation, "bias_silu_", observed)
+    gen = torch.Generator(device=device).manual_seed(951)
+    x = torch.randn((4415, 48), dtype=torch.float64, device=device, generator=gen)
+    for width in (112, 256, 512):
+        net = nn.Sequential(nn.Linear(48, width), nn.SiLU()).to(x)
+        net[0].weight.normal_(generator=gen)
+        net[0].bias.copy_(torch.linspace(-900, 900, width, device=device, dtype=x.dtype))
+        old = net[0].bias.clone()
+        ref = net(x)
+        actual = spatial_forward(net, x, "auto")
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        torch.testing.assert_close(net[0].bias, old, atol=0, rtol=0)
+        assert calls == [len(x)]
+        with net[0].register_forward_hook(lambda module, args, result: result + 1):
+            torch.testing.assert_close(spatial_forward(net, x, "auto"), net(x), rtol=0, atol=0)
+        with torch.enable_grad():
+            assert spatial_forward(net, x, "auto").requires_grad
+        torch.testing.assert_close(spatial_forward(net, x, "torch"), ref, rtol=0, atol=0)
+        assert calls == [len(x)]
+        calls.clear()

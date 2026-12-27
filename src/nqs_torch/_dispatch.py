@@ -203,6 +203,22 @@ def modern_fp64_lu_shape(order, count):
     return 8 <= order <= 32 and 128 <= count <= 4096
 
 
+def use_triton_bias_silu(x, execution):
+    """Avoid broadcast bias copies on long Volta FP64 inference batches."""
+    return (
+        len(x) >= 4096
+        and execution == "auto"
+        and is_volta(x.device)
+        and not torch.is_grad_enabled()
+        and not torch.is_autocast_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not torch.are_deterministic_algorithms_enabled()
+        and has_triton()
+    )
+
+
 def use_triton_fp64_features(hidden):
     """Select the Ada FP64 feature tile for measured inference shapes."""
     return (

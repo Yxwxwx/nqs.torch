@@ -4,8 +4,55 @@ import torch
 from torch import nn
 from torch.nn.modules import module
 
+from nqs_torch._dispatch import use_triton_bias_silu
+from nqs_torch._module_guards import has_plain_tree
+from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch.wavefunction import FactorLayout
+
+
+def spatial_forward(net, x, execution):
+    """Keep the GEMM in PyTorch. Only fuse bias and activation on unhooked layers."""
+    if (
+        type(net) is not nn.Sequential
+        or not use_triton_bias_silu(x, execution)
+        or precision_identity() is not None
+        or not has_plain_tree(net)
+    ):
+        return precision_forward(net, x)
+
+    layers = tuple(net)
+    i = 0
+    while i < len(layers):
+        layer = layers[i]
+        if (
+            type(layer) is nn.Linear
+            and i + 1 < len(layers)
+            and type(layers[i + 1]) is nn.SiLU
+            and not layers[i + 1].inplace
+            and type(x) is torch.Tensor
+            and x.ndim == 2
+            and 32 <= x.shape[1] <= 96
+            and (bias := layer.bias) is not None
+            and layer.weight.shape == (bias.numel(), x.shape[1])
+            and bias.ndim == 1
+            and 64 <= len(bias) <= 512
+            and len(x) * len(bias) < 2**31
+            and x.device == bias.device == layer.weight.device
+            and x.dtype == bias.dtype == layer.weight.dtype == torch.float64
+            and x.is_contiguous()
+            and layer.weight.is_contiguous()
+            and bias.is_contiguous()
+            and not bias.is_neg()
+        ):
+            from nqs_torch._kernels.triton.models.activation import bias_silu_
+
+            x = bias_silu_(x @ layer.weight.T, bias)
+            i += 2
+        else:
+            x = layer(x)
+            i += 1
+    return x
 
 
 def _leaves(net):

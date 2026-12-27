@@ -7,7 +7,6 @@ from torch import nn
 
 from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_nvidia_triton, use_warp_slogdet_shape, validate_execution
-from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._wavefunction import frozen_scale
 from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
 from nqs_torch.memory import _inference_budget
@@ -15,6 +14,7 @@ from nqs_torch.wavefunction import SpatialOrder
 
 from ._ops._determinant import tile_capacity
 from ._ops._occupation import check_shape, hole_phase, occupied_rows
+from ._ops._spatial_factors import spatial_forward, spatial_layout
 from ._ops._spin_slater import (
     grouped_spin_capacity,
     grouped_spin_inference,
@@ -580,7 +580,7 @@ class SpinAdaptedNNBF(nn.Module):
                     else (len(batch), self._n_orbital_sets, batch.shape[1], 0)
                 )
                 if backbone is None
-                else precision_forward(backbone, occupations)
+                else spatial_forward(backbone, occupations, self.execution)
             )
             grouped_shape = (count, self._n_orbital_sets, batch.shape[1], columns)
             if (
@@ -688,8 +688,6 @@ class SpinAdaptedNNBF(nn.Module):
 
     def log_derivative_factors(self):
         """Expose exact row factors for a real sequential spatial backbone."""
-        from ._ops._spatial_factors import spatial_layout
-
         if type(self) is not SpinAdaptedNNBF or self.execution != "auto":
             return None
         return spatial_layout(self)
