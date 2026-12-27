@@ -377,17 +377,24 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
             for (int k = h + 1; k < N; k++)
                 v[k] = (pivot[h] & (1u << k) ? v[h] : v[k]) - ratio[h][k] * d;
         }
-        double peak = -1.;
+        // Finite magnitudes have the same bit and numeric order. Free the scarce
+        // FP64 comparison slots on Ada without discarding mantissa tie breakers.
+#if __CUDA_ARCH__ == 890
+        auto magnitude = [](double x) { return __double_as_longlong(fabs(x)); };
+#else
+        auto magnitude = [](double x) { return fabs(x); };
+#endif
+        auto peak = magnitude(0.);
 #pragma unroll
         for (int k = i; k < N; k++) {
             invalid |= !isfinite(v[k]);
-            peak = fmax(peak, fabs(v[k]));
+            peak = max(peak, magnitude(v[k]));
         }
         // Tie breaks and the log reduction follow the original column order.
         int original = N;
 #pragma unroll
         for (int k = i; k < N; k++)
-            original = min(original, fabs(v[k]) == peak ? order[k] : N);
+            original = min(original, magnitude(v[k]) == peak ? order[k] : N);
         int p = i;
         double d = v[i];
 #pragma unroll

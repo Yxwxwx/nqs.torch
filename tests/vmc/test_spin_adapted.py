@@ -1350,6 +1350,9 @@ def test_indexed_spin_tiles(native_namespace):
                     a[1, :, 0, 1] = a[1, :, 0, 0]
                     a[2].mul_(1e-150)
                     a[3].mul_(1e150)
+                    a[4, :, 0, 0] = 16.0
+                    a[4, :, 0, 1] = -(16.0 + 2.0**-48)
+                    a[5, :, 1, 1] = -0.0
                 small = op(a, modes, trial, src)
                 large = op(a, modes.repeat(repeat, 1), trial, src.repeat(repeat))
                 for x, y in zip(small, large, strict=True):

@@ -60,17 +60,20 @@ def principal_submatrix(gram, rows):
 
 
 @triton.jit
-def _add_product(out, aa, dd, n, bias: tl.constexpr, B: tl.constexpr):
+def _add_product(out, aa, dd, diag, n, bias: tl.constexpr, B: tl.constexpr):
     if tl.program_id(1) < tl.program_id(0):
         return
     i = tl.program_id(1) * B + tl.arange(0, B)
     j = tl.program_id(0) * B + tl.arange(0, B)
-    # The upper triangle of both SYRK outputs is uninitialized, including in diagonal tiles.
-    src = tl.maximum(i[:, None], j[None, :]) * n + tl.minimum(i[:, None], j[None, :])
-    d = tl.load(dd + src)
+    row = tl.maximum(i[:, None], j[None, :])
+    col = tl.minimum(i[:, None], j[None, :])
+    d = tl.load(dd + row * n + col)
     a = tl.full((B, B), bias, tl.float64)
-    if aa is not None:
-        a += tl.load(aa + src)
+    if diag is not None:
+        # The second SYRK overwrote only the diagonal of the first triangle.
+        a += tl.where(row == col, tl.load(diag + i)[:, None], tl.load(dd + col * n + row))
+    elif aa is not None:
+        a += tl.load(aa + row * n + col)
     dst = out + i[:, None] * n + j[None, :]
     tl.store(dst, tl.fma(a, d, tl.load(dst)))
     if tl.program_id(1) != tl.program_id(0):
@@ -78,8 +81,8 @@ def _add_product(out, aa, dd, n, bias: tl.constexpr, B: tl.constexpr):
         tl.store(dst, tl.fma(a, d, tl.load(dst)))
 
 
-def add_factor_gram(syrk, gram, inputs, delta, bias):
-    """Add (A A^T + bias) * (D D^T) with at most two full-size scratch matrices."""
+def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None):
+    """Add (A A^T + bias) * (D D^T), sharing scratch between opposite triangles."""
     n = len(gram)
     if (
         n % 32
@@ -105,14 +108,18 @@ def add_factor_gram(syrk, gram, inputs, delta, bias):
             or rows.is_neg()
         ):
             return False
-    aa = None
-    if inputs is not None:
-        aa = torch.empty_like(gram)
-        syrk(aa, inputs)
     dd = torch.empty_like(gram)
+    aa = diag = None
+    if inputs is not None:
+        if upper is not None:
+            upper(dd, inputs)
+            diag = dd.diagonal().clone()
+        else:
+            aa = torch.empty_like(gram)
+            syrk(aa, inputs)
     syrk(dd, delta)
     with torch.cuda.device(gram.device):
-        _add_product[(n // 32, n // 32)](gram, aa, dd, n, bias, 32)
+        _add_product[(n // 32, n // 32)](gram, aa, dd, diag, n, bias, 32)
     return True
 
 

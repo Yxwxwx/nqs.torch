@@ -170,6 +170,13 @@ def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namesp
     torch.testing.assert_close(out.tril(), expected.tril(), atol=4e-14, rtol=1e-13)
     assert torch.equal(matrix, before)
     assert torch.isnan(out).sum().item() == 73 * 72 // 2
+    if hasattr(native_namespace, "syrk_upper_"):
+        saved = out.tril(-1)
+        upper = matrix[:, 11:55]
+        native_namespace.syrk_upper_(out, upper)
+        expected = (upper[:, None] * upper[None]).sum(-1)
+        assert torch.equal(out.tril(-1), saved)
+        torch.testing.assert_close(out.triu(), expected.triu(), atol=4e-14, rtol=1e-13)
     with pytest.raises(RuntimeError, match="separate"):
         op(out, out)
     with pytest.raises(RuntimeError, match="strides"):
@@ -209,6 +216,19 @@ def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, mo
     assert not kernel(gram, a, data.float(), 1)
     assert torch.equal(gram, before)
     assert _factor_gram_kernel(n - 1, device, parallel) is None
+    native = _native.native_operator
+    with monkeypatch.context() as patch:
+        if parallel.rank == 0:
+            patch.setattr(
+                _native,
+                "native_operator",
+                lambda d, k: None if k == "syrk_upper_" else native(d, k),
+            )
+        previous = _factor_gram_kernel(n, device, parallel)
+        assert previous is not None
+        a = data[:, :7]
+        assert previous(before, a, d, 2) and kernel(gram, a, d, 2)
+        torch.testing.assert_close(gram, before, atol=2e-12, rtol=4e-13)
     if parallel.rank == 0:
         monkeypatch.setattr(_native, "native_operator", lambda *args: None)
     assert _factor_gram_kernel(n, device, parallel) is None

@@ -2,17 +2,18 @@
 
 from functools import partial
 
+from ._backend import nvidia_arch
 from ._dispatch import use_triangular_factors
 from ._precision.failure import optional_collective
 
 
 def _factor_gram_kernel(n, device, parallel):
     """All replicas must agree on the native product before independent solves."""
+    from ._native import native_operator
 
     def resolve():
         if not use_triangular_factors(device, n):
             return None
-        from ._native import native_operator
 
         syrk = native_operator(device, "syrk_lower_")
         if syrk is None:
@@ -21,7 +22,14 @@ def _factor_gram_kernel(n, device, parallel):
 
         return partial(add_factor_gram, syrk)
 
-    return optional_collective(resolve, parallel, device)[0]
+    kernel, flags = optional_collective(
+        resolve, parallel, device, metadata=(nvidia_arch(device) == (8, 9),)
+    )
+    if kernel is None or not all(ada for (ada,) in flags):
+        return kernel
+    # A worker with an older wheel keeps every replica on the two-buffer path.
+    upper, _ = optional_collective(native_operator, parallel, device, device, "syrk_upper_")
+    return partial(kernel, upper=upper)
 
 
 def _parameter_layout(parameters, blocks, widths):

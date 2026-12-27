@@ -1,4 +1,4 @@
-// Write only the lower triangle of a row Gram into caller-owned scratch.
+// Write one triangle of a row Gram into caller-owned scratch.
 #include <ATen/core/Tensor.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/Exceptions.h>
@@ -13,7 +13,8 @@
 #endif
 
 namespace {
-void syrk_lower_(at::Tensor out, const at::Tensor& rows) {
+template <cublasFillMode_t Triangle>
+void syrk_(at::Tensor out, const at::Tensor& rows) {
     TORCH_CHECK(rows.is_cuda() && rows.device() == out.device() && rows.dim() == 2 &&
                     out.dim() == 2 && out.is_contiguous() && !out.is_alias_of(rows),
                 "expected separate CUDA feature and contiguous Gram matrices");
@@ -27,7 +28,7 @@ void syrk_lower_(at::Tensor out, const at::Tensor& rows) {
     c10::cuda::CUDAGuard guard(rows.device());
     constexpr double alpha = 1., beta = 0.;
     // The column-major cuBLAS view transposes both the input and the output.
-    TORCH_CUDABLAS_CHECK(cublasDsyrk(at::cuda::getCurrentCUDABlasHandle(), CUBLAS_FILL_MODE_UPPER,
+    TORCH_CUDABLAS_CHECK(cublasDsyrk(at::cuda::getCurrentCUDABlasHandle(), Triangle,
                                       CUBLAS_OP_T, n, k, &alpha, rows.const_data_ptr<double>(), ld,
                                       &beta, out.data_ptr<double>(), n));
 }
@@ -35,8 +36,10 @@ void syrk_lower_(at::Tensor out, const at::Tensor& rows) {
 
 TORCH_LIBRARY_FRAGMENT(NQS_SIMT_NAMESPACE, ops) {
     ops.def("syrk_lower_(Tensor(a!) out, Tensor rows) -> ()");
+    ops.def("syrk_upper_(Tensor(a!) out, Tensor rows) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(NQS_SIMT_NAMESPACE, CUDA, ops) {
-    ops.impl("syrk_lower_", TORCH_FN(syrk_lower_));
+    ops.impl("syrk_lower_", TORCH_FN(syrk_<CUBLAS_FILL_MODE_UPPER>));
+    ops.impl("syrk_upper_", TORCH_FN(syrk_<CUBLAS_FILL_MODE_LOWER>));
 }
