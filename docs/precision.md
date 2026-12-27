@@ -102,7 +102,7 @@ same ten-digit inputs for $A A^\mathsf{T}$ and $D D^\mathsf{T}$. These
 products retain eleven diagonals. Through width 512 the omitted tail
 is below $3.33\cdot10^{-24}$ and the minimum magnitude is $2^{-22}$.
 Each rank uses the
-smallest available panel budget across replicas. For 1,792 to 8,192 rows
+smallest available panel budget across replicas. For 1,792 to 22,528 rows
 aligned to 128, each feature block of width 32 through $\min(1024,n/2)$
 can use a panel padded to a multiple of 64. Above width 512 the accumulation
 and tail bounds double and the minimum accepted magnitude becomes $2^{-21}$.
@@ -110,6 +110,11 @@ The relative bound applies to each accepted dot product. It does not cover
 the assembled metric or the solution of an ill-conditioned system. Small
 budgets retain the cuBLAS triangular update. The solver and damping stay
 unchanged.
+
+For the larger single-state real Grams above 8,192 rows, the planner can
+replicate narrow factors when all ranks have room for the factors, the
+communication buffers and four FP64 matrices. Both temporary feature
+products are released before Cholesky uses the same workspace.
 
 The FP64 affine adjoint $D^\mathsf{T}A$ can reuse these panels for real
 multi-state factors. Sample counts from 512 to 2,048 must be multiples of 64.
@@ -120,7 +125,7 @@ the minimum accepted magnitude is $2^{-20}$, with at most
 $10\cdot2048\cdot128^2$ per integer diagonal. Globally replicated adjoints
 use the smallest available workspace on any rank.
 
-On SM89, a real replicated Cholesky solve of order 3,584 through 8,192
+On SM89, a real replicated Cholesky solve of order 3,584 through 22,528
 aligned to 32 can also use these products for the trailing updates. Each
 diagonal block and triangular solve stays in FP64. A rejected tile is
 subtracted exactly once using its original FP64 panel. The private factor

@@ -699,6 +699,20 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
             assert seen.pop() is not limited
             torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
             torch.testing.assert_close(result.direction, expected, atol=1e-10, rtol=1e-9)
+        if not phase:
+            # Fit four but not six matrices. Only change the shape gate for this fixture.
+            with monkeypatch.context() as patch:
+                patch.setattr(_ntk, "large_factor_rows", lambda n: n == len(ids))
+                patch.setattr(_ntk, "use_gram_reductions", lambda _: True)
+                for limited in (False, True):
+                    mib = 32 if limited and not parallel.rank else 40
+                    sr = MinSR(0.2, memory_budget_bytes=mib << 20)
+                    result, actual_force = sr._direction_with_force(
+                        model, est, chunk_size=128, parallel=parallel
+                    )
+                    assert seen.pop() is not limited
+                    torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
+                    torch.testing.assert_close(result.direction, expected, atol=1e-10, rtol=1e-9)
 
 
 @pytest.mark.gpu

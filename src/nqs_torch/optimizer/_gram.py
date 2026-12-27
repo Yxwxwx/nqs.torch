@@ -12,9 +12,9 @@ from .._dispatch import (
     cholesky_panel_width,
     use_column_gram,
     use_gram_overlap,
+    use_gram_reductions,
     use_gram_refinement,
     use_panel_cholesky,
-    use_repeated_gram,
 )
 from .._precision.failure import NumericalSolverError, before_collective, optional_collective
 from ..distributed import SampleParallel
@@ -239,7 +239,7 @@ def solve_repeated_gram(gram, rhs, shift, tolerance):
     order = order[permutation]
     values = rhs[order]
     mean = torch.segment_reduce(values, "mean", lengths=counts, unsafe=True)
-    if gram.is_contiguous() and len(gram) <= 8192 and use_repeated_gram(gram.device):
+    if gram.is_contiguous() and len(gram) <= 8192 and use_gram_reductions(gram.device):
         from .._kernels.triton.linalg.gram import principal_submatrix
 
         reduced = principal_submatrix(gram, reps)

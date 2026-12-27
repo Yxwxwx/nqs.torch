@@ -17,9 +17,9 @@ from nqs_torch.vqs._mc_state import MonteCarloEstimate
 @pytest.mark.distributed
 @torch.no_grad()
 def test_principal_submatrix_uses_column_major_storage(distributed_device):
-    from nqs_torch._dispatch import use_repeated_gram
+    from nqs_torch._dispatch import use_gram_reductions
 
-    if not use_repeated_gram(distributed_device):
+    if not use_gram_reductions(distributed_device):
         pytest.skip("requires Ada")
     from nqs_torch._kernels.triton.linalg.gram import principal_submatrix
 
@@ -273,6 +273,8 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     normal.diagonal().add_(shift)
     expected = (rhs - design @ torch.linalg.solve(normal, design.T @ rhs)) / shift
     width = _gram.cholesky_panel_width(n)
+    assert _gram.cholesky_panel_width(8224) == _gram.cholesky_panel_width(22528) == 256
+    assert _gram.cholesky_panel_width(22560) == _gram.cholesky_panel_width(8225) == 0
     result = _gram._checked_panel_solve(matrix, rhs, width, 1e-8)
     torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
     assert _gram._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
@@ -334,6 +336,7 @@ def test_balanced_affine_adjoint_preserves_samples_and_retry_inputs(distributed_
 @pytest.mark.distributed
 def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, monkeypatch):
     from nqs_torch import _native
+    from nqs_torch._dispatch import initial_moment_scope
     from nqs_torch._wavefunction_factors import _factor_gram_kernel
 
     device = distributed_device
@@ -346,6 +349,11 @@ def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, mo
         pytest.skip("requires cuBLAS SYRK")
     kernel = _factor_gram_kernel(n, device, parallel)
     assert kernel is not None
+    ada = torch.cuda.get_device_capability(device) == (8, 9)
+    assert (_factor_gram_kernel(22528, device, parallel) is not None) == ada
+    assert _factor_gram_kernel(22656, device, parallel) is None
+    with initial_moment_scope(True):
+        assert _factor_gram_kernel(16384, device, parallel) is None
     gen = torch.Generator(device=device).manual_seed(3279)
     data = torch.randn(n, 23, generator=gen, device=device, dtype=torch.float64)
     gram = torch.randn(n, n, generator=gen, device=device, dtype=data.dtype)

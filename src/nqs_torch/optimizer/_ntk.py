@@ -6,8 +6,9 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch._dispatch import (
+    large_factor_rows,
     use_gram_overlap,
-    use_repeated_gram,
+    use_gram_reductions,
     use_replicated_factors,
     use_root_gram,
     use_sharded_ntk,
@@ -299,7 +300,7 @@ def factor_metadata(x, budget, operand_bytes):
         budget,
         use_sharded_ntk(x.device),
         use_replicated_factors(x.device),
-        use_repeated_gram(x.device),
+        use_gram_reductions(x.device),
     )
 
 
@@ -562,19 +563,24 @@ def factored_minsr(
             # and the unpadded copy. Retain the cheaper sharded fallback.
             full_slots = ((parallel.size + 2) * longest * components + rows) * outputs
             full_bytes = 8 * (input_slots + full_slots)
+            # The two feature products expire before Cholesky. A fourth matrix
+            # covers panel scratch alongside the Gram and both products.
+            replica_peak = peak_gram
+            if components == 1 and all(can_reduce) and large_factor_rows(n):
+                replica_peak = 32 * rows**2
             if (
                 root_solve
                 and all(can_replicate)
                 and rows >= 1024
                 and 4 * outputs <= rows
-                and peak_gram + factor_work + full_bytes <= budget
+                and replica_peak + factor_work + full_bytes <= budget
             ):
                 sample_data, packed = _packed_factor_views(
                     factors, local_rows, counts, derivative_counts, parallel, True
                 )
                 complete = True
-                # Retain the solve reserve and two feature products. Lend the sixth matrix.
-                panel_bytes = 8 * rows**2 + budget - peak_gram - factor_work - full_bytes
+                tile = n
+                panel_bytes = 8 * rows**2 + budget - replica_peak - factor_work - full_bytes
             elif peak_gram + factor_work + packing <= budget:
                 sample_data, packed = _packed_factor_views(
                     factors, local_rows, counts, derivative_counts, parallel

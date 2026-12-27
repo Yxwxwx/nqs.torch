@@ -471,8 +471,8 @@ def use_gram_refinement(rhs):
     )
 
 
-def use_repeated_gram(device):
-    """Try reducing repeated equations only on measured replicated Ada solves."""
+def use_gram_reductions(device):
+    """Select measured reductions of replicated Gram storage after moment initialization."""
     return (
         nvidia_arch(device) == (8, 9)
         and not _INITIAL_MOMENTS.get()
@@ -504,7 +504,7 @@ def use_triangular_solve(factor, rhs):
 
 def cholesky_panel_width(n):
     """Panel size for aligned replicated FP64 systems, shared across ranks."""
-    if 3584 <= n <= 8192 and n % 32 == 0:
+    if 3584 <= n <= 22528 and n % 32 == 0:
         return 128 if n < 7168 else 256
     return 0
 
@@ -532,11 +532,18 @@ def use_triton_gram_center(gram, weights, components):
     )
 
 
+def large_factor_rows(n):
+    """Additional aligned real Gram sizes measured on Ada."""
+    return 8192 < n <= 22528 and n % 128 == 0
+
+
 def use_triangular_factors(device, n):
     """Use cuBLAS SYRK for large, aligned sample Grams with replicated factors."""
     return (
-        1792 <= n <= 8192
-        and n % 128 == 0
+        (
+            (1792 <= n <= 8192 and n % 128 == 0)
+            or (large_factor_rows(n) and use_gram_reductions(device))
+        )
         and use_replicated_factors(device)
         and has_triton()
         and not torch.compiler.is_compiling()
