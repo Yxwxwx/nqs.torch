@@ -96,13 +96,40 @@ def test_column_elimination_matches_explicit_design(distributed_device):
         rhs = torch.randn_like(matrix[0])
         ref = torch.linalg.solve(matrix, rhs)
         for amplitude in (1.0, 1e-200):
-            maximum, result, square = solve_column_gram(gram, rhs * amplitude, shift, 1e-8)
+            maximum, result, square, steps = solve_column_gram(gram, rhs * amplitude, shift, 1e-8)
+            assert steps == 1
             torch.testing.assert_close(result / amplitude, ref, rtol=2e-11, atol=2e-11)
             torch.testing.assert_close(maximum, peak, rtol=1e-13, atol=1e-13)
             assert abs(square) < 1e-21
         assert solve_column_gram(gram, rhs, shift, 1e-25) is None
         w[:, 0] *= 1e-12
         assert solve_column_gram(gram, rhs, shift, 1e-8) is None
+
+
+@pytest.mark.distributed
+def test_column_correction_keeps_small_rhs_and_iteration_cap(distributed_device):
+    from nqs_torch.gradient._amplitude import ColumnGram
+    from nqs_torch.optimizer._gram import solve_column_gram
+
+    opts = dict(device=distributed_device, dtype=torch.float64)
+    g = torch.Generator(device=distributed_device).manual_seed(8901)
+    n, k, shift = 17, 4, 0.002
+    d = torch.randn(k, n, 7, **opts, generator=g)
+    w = torch.eye(k, **opts)
+    w[0, 1] = 0.125
+    w[3, 2] = -0.075
+    gram = ColumnGram(d @ d.mT, w, 1 / k, lambda: pytest.fail("dense Gram"))
+    rhs = torch.randn(n * k, **opts, generator=g)
+    design = torch.einsum("hip,hj->ijhp", d, w).reshape(n * k, -1) / k**0.5
+    a = design @ design.T + shift * torch.eye(n * k, **opts)
+    expected = torch.linalg.solve(a, rhs)
+    assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=2) is None
+    for amplitude in (1.0, 1e-200):
+        _, result, _, steps = solve_column_gram(gram, rhs * amplitude, shift, 1e-8, max_steps=20)
+        assert 2 < steps <= 20
+        torch.testing.assert_close(result / amplitude, expected, atol=2e-9, rtol=2e-11)
+    w[0, 1] = 0.6
+    assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=20) is None
 
 
 @pytest.mark.distributed
@@ -115,7 +142,8 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
     parallel = SampleParallel(dist.group.WORLD)
     torch.manual_seed(15)
     d = torch.randn(3, 7, 9, dtype=torch.float64, device=distributed_device)
-    w = 0.1 * d[0, :3, :3] + torch.eye(3, dtype=d.dtype, device=d.device)
+    w = torch.eye(3, dtype=d.dtype, device=d.device)
+    w[2, 1] = -0.08
     design = torch.einsum("hip,hj->ijhp", d, w).reshape(21, -1)
     matrix = design @ design.T
     rhs = torch.randn_like(matrix[0])
@@ -133,15 +161,25 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
     tangent = SimpleNamespace(
         matvec=lambda v: design.T @ (design @ v), residual_shape=(len(local) // 3, 3)
     )
-    for mode, reject in (("absolute", False), ("relative", False), ("relative", True)):
+    for mode, solver, reject in (
+        ("absolute", "cholesky", False),
+        ("relative", "auto", False),
+        ("relative", "auto", True),
+        ("relative", "cholesky", True),
+    ):
         shift = 0.05 if mode == "absolute" else 0.05 * matrix.trace() / 7
         ref = design.T @ torch.linalg.solve(
             matrix + shift * torch.eye(21, device=d.device, dtype=d.dtype), rhs
         )
         if reject and parallel.rank:
-            monkeypatch.setattr(_excited_solver, "solve_column_gram", lambda *a: None)
+            from nqs_torch.optimizer._gram import solve_column_gram
+
+            def decline(*args, max_steps=0):
+                return None if max_steps or solver == "cholesky" else solve_column_gram(*args)
+
+            monkeypatch.setattr(_excited_solver, "solve_column_gram", decline)
         actual = _excited_solver._bounded_minsr(
-            MinSR(diag_shift=0.05, damping_mode=mode, verify_blocked_residual=True),
+            MinSR(diag_shift=0.05, solver=solver, damping_mode=mode, verify_blocked_residual=True),
             tangent,
             local,
             design.T @ rhs,
@@ -150,7 +188,8 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
             gram=gram,
             gram_lift=design.T.mv,
         )
-        assert len(dense_calls) == int(reject)
+        assert len(dense_calls) == int(reject and solver == "cholesky")
+        assert (actual.iterations > 1) == (solver == "auto" and not reject)
         assert actual.independently_recomputed_residual < 1e-11
         torch.testing.assert_close(actual.direction, ref, rtol=1e-11, atol=1e-11)
 

@@ -100,16 +100,20 @@ def _bounded_minsr(
         if solver.damping_mode == "relative":
             count = sum(parallel.row_counts(_samples(tangent, len(local_target)), rhs.device))
             shift = before_collective(lambda: relative_shift(shift, gram.trace(), count))
-        solution = None
+        solution, iterations = None, 1
         if isinstance(gram, ColumnGram):
-            potri, _ = optional_collective(pivot_operator, parallel, rhs.device, gram.blocks)
-            solution, _ = optional_collective(
-                solve_column_gram, parallel, rhs.device, gram, rhs, shift, solver.tolerance, potri
-            )
+            args = parallel, rhs.device, gram, rhs, shift, solver.tolerance
+            if solver.solver == solver.preconditioner == "auto":
+                solution, _ = optional_collective(
+                    solve_column_gram, *args, max_steps=solver.max_steps
+                )
+            if solution is None:
+                potri, _ = optional_collective(pivot_operator, parallel, rhs.device, gram.blocks)
+                solution, _ = optional_collective(solve_column_gram, *args, potri)
             if solution is None:
                 gram = before_collective(gram.dense)
         if solution is not None:
-            peak, coefficients, square = solution
+            peak, coefficients, square, iterations = solution
         else:
             peak = gram.diagonal().amax()
             gram.diagonal().add_(shift)
@@ -150,7 +154,7 @@ def _bounded_minsr(
         return SolveResult(
             vector,
             residual,
-            1,
+            iterations,
             estimated_primal_residual=proxy,
             independently_recomputed_residual=actual,
             residual_check_reason=reason or "estimated",
@@ -364,7 +368,7 @@ def solve_natural_gradient(
             ).tolist()
             budget = -neg_budget
         build_gram = getattr(tangent, "replicated_gram_fn", None)
-        if solver._replicated_cholesky and build_gram is not None:
+        if solver._replicated_tangent and build_gram is not None:
             available = budget - 32 * parameters
             gram_lift = None
             if isinstance(build_gram, ReplicatedGram):

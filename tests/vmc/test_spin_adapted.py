@@ -1215,14 +1215,15 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         )
         monkeypatch.setattr(t, "design_matrix", lambda: pytest.fail("full Jacobian materialized"))
         monkeypatch.setattr(t, "adjoint_euclidean", lambda _: pytest.fail("redundant VJP"))
-        sol = solve_natural_gradient(
-            MinSR(diag_shift=0.02, verify_blocked_residual=True),
-            force=ev.force,
-            target=ev.target,
-            tangent=t,
-            parallel=parallel,
-        )
-        torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
+        for solver in ("cholesky", "auto"):
+            sol = solve_natural_gradient(
+                MinSR(diag_shift=0.02, solver=solver, verify_blocked_residual=True),
+                force=ev.force,
+                target=ev.target,
+                tangent=t,
+                parallel=parallel,
+            )
+            torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
         if device.type == "cuda":
             from nqs_torch.objective import _nes

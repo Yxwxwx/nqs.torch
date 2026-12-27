@@ -566,7 +566,7 @@ class MultiState:
         if (
             marginal
             and neighbor_workspace
-            and getattr(preconditioner, "_replicated_cholesky", False)
+            and getattr(preconditioner, "_replicated_tangent", False)
         ):
             cap = preconditioner.memory_budget_bytes
             available = workspace if cap == "auto" else min(workspace, cap)

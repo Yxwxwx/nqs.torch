@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from itertools import accumulate, pairwise
+from math import ceil, log, sqrt
 
 import torch
 import torch.distributed as dist
@@ -101,11 +102,15 @@ def symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
     return out
 
 
-def _solve_workspace(matrix, rhs):
+def _factor_workspace(matrix):
     """Reuse a private column-major Gram buffer for the Cholesky factor."""
-    info = matrix.new_empty((), dtype=torch.int32)
+    info = matrix.new_empty(matrix.shape[:-2], dtype=torch.int32)
     torch.linalg.cholesky_ex(matrix, out=(matrix, info))
-    return None if info != 0 else _solve_factor(matrix, rhs)
+    return not (info.any() if info.ndim else info)
+
+
+def _solve_workspace(matrix, rhs):
+    return _solve_factor(matrix, rhs) if _factor_workspace(matrix) else None
 
 
 @torch.no_grad()
@@ -166,17 +171,8 @@ def _inverse_pivot(factor, potri):
     return symmetric_gram(inverse.T)
 
 
-@torch.no_grad()
-def solve_column_gram(gram, rhs, shift, tolerance, potri=None):
-    """Eliminate one independent column and check the original regularized system."""
-    blocks, w, scale = gram.blocks, gram.mixing, gram.scale
+def _eliminate_column(blocks, scale, ridge, target, potri):
     k, n, _ = blocks.shape
-    # With Z = X W.T the transformed ridge couples columns only by scalar multiples of I.
-    u, info = torch.linalg.inv_ex(w)
-    if not ((info == 0) & (w.norm() * u.norm() <= 8 * k)):
-        return None
-    ridge = (u.T @ u) * shift
-    target = rhs.view(n, k) @ u
     first = blocks[0] * scale
     first.diagonal().add_(ridge[0, 0])
     factor, info = torch.linalg.cholesky_ex(first)
@@ -199,7 +195,60 @@ def solve_column_gram(gram, rhs, shift, tolerance, potri=None):
     del schur
     tail = solution.view(k - 1, n).T
     head = pivot @ (target[:, 0] - tail @ a)
-    x = (torch.cat((head[:, None], tail), dim=1) @ u.T).flatten()
+    return torch.cat((head[:, None], tail), dim=1), 1
+
+
+def _correct_columns(blocks, scale, ridge, target, max_steps):
+    """Chebyshev semi-iteration with the exact diagonal blocks as preconditioner."""
+    diagonal = ridge.diagonal().clone()
+    coupling = ridge.fill_diagonal_(0)
+    # Each positive diagonal block dominates its scalar shift times the identity.
+    inv = diagonal.rsqrt()
+    rho = float((coupling.abs() * inv[:, None] * inv).sum(1).amax())
+    if not rho <= 0.2:
+        return None
+    rate = rho / (1 + sqrt(1 - rho**2))
+    steps = ceil(log(1e-15) / log(max(rate, 1e-30)))
+    if steps > max_steps:
+        return None
+    f = blocks.new_empty(blocks.shape).mT
+    torch.mul(blocks, scale, out=f)
+    f.diagonal(dim1=1, dim2=2).add_(diagonal[:, None])
+    if not _factor_workspace(f):
+        return None
+
+    def solve(b):
+        y = torch.linalg.solve_triangular(f, b.T.unsqueeze(-1), upper=False)
+        return torch.linalg.solve_triangular(f.mT, y, upper=True).squeeze(-1).T
+
+    prev = x = solve(target)
+    omega = 1.0
+    for i in range(1, steps):
+        omega = 1 / (1 - rho**2 * omega * (0.5 if i == 1 else 0.25))
+        prev, x = x, torch.lerp(prev, solve(target - x @ coupling), omega)
+    return x, steps
+
+
+@torch.no_grad()
+def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0):
+    """Solve in independent columns and verify the original regularized system."""
+    blocks, w, scale = gram.blocks, gram.mixing, gram.scale
+    k, n, _ = blocks.shape
+    # With Z = X W.T the transformed ridge couples columns only by scalar multiples of I.
+    u, info = torch.linalg.inv_ex(w)
+    if not ((info == 0) & (w.norm() * u.norm() <= 8 * k)):
+        return None
+    ridge = (u.T @ u) * shift
+    target = rhs.view(n, k) @ u
+    result = (
+        _correct_columns(blocks, scale, ridge, target, max_steps)
+        if max_steps
+        else _eliminate_column(blocks, scale, ridge, target, potri)
+    )
+    if result is None:
+        return None
+    z, steps = result
+    x = (z @ u.T).flatten()
 
     def apply(vector):
         z = vector.view(n, k) @ w.T
@@ -209,7 +258,7 @@ def solve_column_gram(gram, rhs, shift, tolerance, potri=None):
     error = apply(x).add_(x, alpha=shift).sub_(rhs)
     if not (relative_norm(error, rhs) <= min(1e-10, 0.1 * tolerance)):
         return None
-    return gram.diagonal().amax(), x, error.dot(apply(error))
+    return gram.diagonal().amax(), x, error.dot(apply(error)), steps
 
 
 def _reuse_cg_workspace(matrix, sharded, group):

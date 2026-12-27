@@ -293,6 +293,12 @@ class MinSR(_EnergySR):
     def _replicated_cholesky(self):
         return self.gram_storage == "replicated" and self.solver == "cholesky"
 
+    @property
+    def _replicated_tangent(self):
+        return self._replicated_cholesky or (
+            self.gram_storage == "replicated" and self.solver == self.preconditioner == "auto"
+        )
+
     def tangent_workspace(self, sizes, rows, samples, ranks):
         """Allow a blocked or implicit solve when the planned design exceeds the budget."""
         if self.gram_storage == "sharded":
