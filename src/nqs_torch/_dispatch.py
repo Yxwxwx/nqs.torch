@@ -375,7 +375,9 @@ def use_sharded_ntk(device):
 
 def use_replicated_factors(device):
     """Keep the original column reduction order in deterministic mode."""
-    return is_volta(device) and not torch.are_deterministic_algorithms_enabled()
+    return (
+        nvidia_arch(device) in {(7, 0), (8, 9)} and not torch.are_deterministic_algorithms_enabled()
+    )
 
 
 def _large_fp64_system(matrix, vector):
@@ -385,7 +387,7 @@ def _large_fp64_system(matrix, vector):
         and vector.ndim == 1
         and len(matrix) >= 1024
         and matrix.device == vector.device
-        and is_volta(matrix.device)
+        and nvidia_arch(matrix.device) in {(7, 0), (8, 9)}
         and not torch.are_deterministic_algorithms_enabled()
         and not torch.compiler.is_compiling()
         and not torch._C._are_functorch_transforms_active()
@@ -431,7 +433,7 @@ def use_triton_gram_mix(psi, n, k):
         2 <= k <= 5
         and 1024 <= n * k <= 46340
         and psi.dtype == torch.float64
-        and is_volta(psi.device)
+        and nvidia_arch(psi.device) in {(7, 0), (8, 9)}
         and has_triton()
         and not torch.are_deterministic_algorithms_enabled()
     )

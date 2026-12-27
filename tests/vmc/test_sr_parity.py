@@ -22,8 +22,8 @@ def test_weighted_gram_and_single_rhs_solve(distributed_device, monkeypatch):
     from nqs_torch.optimizer import _ntk, solver
 
     device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     gen = torch.Generator(device=device).manual_seed(3457)
     n = 1057
@@ -89,8 +89,8 @@ def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, mo
     device = distributed_device
     parallel = SampleParallel(dist.group.WORLD)
     n = 1792
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
-        pytest.skip("requires Volta")
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada")
     pytest.importorskip("triton")
     if _native.native_operator(device, "syrk_lower_") is None:
         pytest.skip("requires cuBLAS SYRK")
