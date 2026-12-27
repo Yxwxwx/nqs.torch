@@ -843,15 +843,21 @@ def _packed_stochastic(
         )
         row_bytes += getattr(provider, "extra_row_bytes", 0)
         peak_block = draw_rows * row_bytes
-        if peak_block > workspace and not direct:
+        tuned = _inference_budget.get() is not None
+        if not direct and (peak_block > workspace or (tuned and 1 < draw_rows < len(x))):
             # Keep one CUDA draw per original batch, even if available memory
             # drops between VMC steps. Direct proposals interleave other draws.
             levels_bytes = draw_rows * 16 * n_draws
-            row_chunk = (workspace - levels_bytes) // row_bytes
-            peak_block = levels_bytes + row_chunk * row_bytes
+            capacity = (workspace - levels_bytes) // row_bytes
+            # Reserve half for deduplication if the draw still fits in at most four passes.
+            if tuned and 4 * (capacity // 2) >= draw_rows:
+                capacity //= 2
+            row_chunk = min(draw_rows, capacity)
+            peak_block = row_chunk * row_bytes + (levels_bytes if row_chunk < draw_rows else 0)
         if row_chunk < 1 or peak_block > workspace:
             raise MemoryError("local energy budget cannot hold the stochastic proposal block")
-        event_limit = min(event_limit, (workspace - peak_block) // event_bytes)
+        available = (workspace - peak_block) // event_bytes
+        event_limit = available if tuned else min(event_limit, available)
     record = torch.profiler.record_function if _profiler_enabled() else nullcontext
     candidate_budget = None if workspace is None else workspace // 4
     site_amplitudes = None

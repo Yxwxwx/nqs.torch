@@ -718,6 +718,31 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
     with pytest.raises(MemoryError, match="stochastic proposal block"):
         energy(1024)
 
+    # Spare workspace joins complete draws, even if the legacy window is smaller.
+    windows = []
+    evaluate = _api._evaluate_packed
+
+    def observe(model, centers, *args, **kwargs):
+        windows.append(centers.shape[-1])
+        return evaluate(model, centers, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_api, "_evaluate_packed", observe)
+        patch.setattr(_api, "_PACKED_STOCHASTIC_EVENTS", 1)
+        separate, separate_state = energy(1 << 20)
+        assert windows == [8, len(rows) - 8]
+        windows.clear()
+        with _api._inference_workspace(1 << 20):
+            joined, joined_state = energy(1 << 20)
+        assert windows == [len(rows)]
+        assert torch.equal(separate_state, joined_state)
+        torch.testing.assert_close(joined, separate, rtol=0, atol=1e-14)
+        for budget in (64 << 10, 160 << 10):
+            with _api._inference_workspace(budget):
+                partial, partial_state = energy(budget)
+            assert torch.equal(separate_state, partial_state)
+            torch.testing.assert_close(partial, separate, rtol=0, atol=1e-14)
+
     def action(budget):
         generator = rng(11, x.device)
         blocks = [
