@@ -594,7 +594,7 @@ class MinSR(_EnergySR):
         euclidean=False,
     ):
         """Solve the sample-space system for an explicit complex or real target."""
-        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
+        if parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self.direction_target(
                     model,
@@ -630,7 +630,7 @@ class MinSR(_EnergySR):
             or getattr(self.solve, "__func__", None) is not MinSR.solve
         ):
             return None
-        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
+        if parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self._direction_with_force(
                     model, estimate, chunk_size=chunk_size, parallel=parallel
@@ -651,7 +651,7 @@ class MinSR(_EnergySR):
         return self._solve_with_force(qgt, estimate.centered_values, counts)
 
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
-        if not self._replicated_cholesky and parallel.group is not None and not coordinated():
+        if parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self.direction(
                     model, estimate, gradient, chunk_size=chunk_size, parallel=parallel

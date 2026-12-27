@@ -70,7 +70,7 @@ def _bounded_minsr(
 ):
     """Exact dual algebra using parameter blocks or tangent products."""
     shift = diagonal_shift(solver.diag_shift)
-    rhs = parallel.gather_vector(local_target, counts)
+    rhs = parallel.gather_vector(local_target, counts, prepare=before_collective)
     first = sum(counts[: parallel.rank])
 
     def lift(vector):
@@ -142,7 +142,9 @@ def _bounded_minsr(
 
     def dual_matvec(vector):
         rows = realify_residual(tangent.jvp(lift(vector)))
-        return parallel.gather_vector(rows, counts).add(vector, alpha=shift)
+        return parallel.gather_vector(rows, counts, prepare=before_collective).add(
+            vector, alpha=shift
+        )
 
     threshold = 0.9 * min(solver.tolerance, 1e-6)
     if not torch.any(force):

@@ -586,6 +586,17 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
         metric.diagonal().add_(0.2)
         expected = torch.linalg.solve(metric, force)
         est = MonteCarloEstimate(SampleBatch(basis[ids[local] % 10]), y[local], w[local], mean)
+        if not phase:
+
+            def fail(*args):
+                raise MemoryError("no Gram scratch")
+
+            with monkeypatch.context() as patch, pytest.raises(MemoryError):
+                if parallel.rank == 0:
+                    patch.setattr(_ntk, "_add_replicated_products", fail)
+                MinSR(0.2, memory_budget_bytes=1 << 29).direction_target(
+                    model, est, 2 * y[local], chunk_size=128, parallel=parallel
+                )
         # A single smaller rank must disable the full exchange on every peer.
         for limited in (False, True):
             budget = (32 << 20) * (4 if phase else 1) if limited and not parallel.rank else 1 << 29

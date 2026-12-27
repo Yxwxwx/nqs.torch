@@ -39,13 +39,17 @@ def _exchange_factor(factor, counts, derivative_counts, parallel):
     width = activations.shape[1]
     with torch.profiler.record_function("vmc::factor_exchange"):
         across = (
-            parallel.gather_vector(activations.flatten(), tuple(c * width for c in counts))
+            parallel.gather_vector(
+                activations.flatten(), tuple(c * width for c in counts), prepare=before_collective
+            )
             .view(sum(counts), width)
             .to(torch.float64)
             if width
             else None
         )
-        columns = parallel.shard_columns(delta, derivative_counts).to(torch.float64)
+        columns = parallel.shard_columns(delta, derivative_counts, prepare=before_collective).to(
+            torch.float64
+        )
     return across, columns, bias
 
 
@@ -371,6 +375,28 @@ def _packed_factor_views(factors, local_rows, counts, derivative_counts, paralle
     return sample_data, zip(across, columns, strict=True)
 
 
+def _add_replicated_products(gram, views, tile, components, add_factor):
+    """Accumulate all resident factors under one failure boundary, before the next collective."""
+    n = len(gram) // components
+    blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
+    for across, columns, bias in views:
+        if add_factor is not None and add_factor(gram, across, columns, bias):
+            continue
+        for first in range(0, n, tile):
+            last = min(first + tile, n)
+            update = (columns[first * components : last * components] @ columns.T).view(
+                last - first, components, n, components
+            )
+            update = update.permute(1, 3, 0, 2)
+            if across is None or not across.shape[1]:
+                blocks[:, :, first:last].add_(update, alpha=bias)
+            else:
+                activation = (across[first:last] @ across.T).add_(bias)
+                blocks[:, :, first:last].addcmul_(activation, update)
+                del activation
+            del update
+
+
 def factored_minsr(
     derivatives,
     layout,
@@ -479,7 +505,7 @@ def factored_minsr(
         )
         rhs = root_mass * energy
         force_cotangent = estimate.weights[:, None] * energy
-    local_rows = torch.cat((estimate.weights[:, None], rhs), dim=1)
+    local_rows = before_collective(torch.cat, (estimate.weights[:, None], rhs), dim=1)
     with torch.profiler.record_function("vmc::kernel_gram"):
         local_n, _ = gram_layout.shape
         gram = before_collective(
@@ -534,7 +560,9 @@ def factored_minsr(
                 packed_bytes = packing
         if packed is None:
             sample_data = parallel.gather_vector(
-                local_rows.flatten(), tuple(count * local_rows.shape[1] for count in counts)
+                local_rows.flatten(),
+                tuple(count * local_rows.shape[1] for count in counts),
+                prepare=before_collective,
             ).view(n, local_rows.shape[1])
         bundle_size = 1
         overlap = False
@@ -619,54 +647,49 @@ def factored_minsr(
             if complete and components == 1 and tile == n
             else None
         )
-        for activations, delta, bias_count in factors if bundle_size == 1 else ():
-            width = activations.shape[1]
-            # Replicate narrow activations and sum wide cotangent products once.
-            if packed is not None:
-                across, columns = next(packed)
-            else:
-                across, columns, _ = _exchange_factor(
-                    (activations, delta, bias_count), counts, derivative_counts, parallel
-                )
-            if add_factor is not None and add_factor(gram, across, columns, bias_count):
-                across = columns = None
-                continue
-            if gram_layout.sharded:
-                for owner, offset, first, last in gram_layout.tiles(tile):
-
-                    def product(columns: torch.Tensor = columns):
-                        gathered = across
-                        update = columns[first * components : last * components] @ columns.T
-                        if not width:
-                            return update.mul_(bias_count)
-                        assert gathered is not None
-                        activation_gram = gathered[first:last] @ gathered.T
-                        activation_gram.add_(bias_count)
-                        update.view(last - first, components, n, components).mul_(
-                            activation_gram[:, None, :, None]
-                        )
-                        return update
-
-                    update = before_collective(product)
-                    gram_layout.add(gram, update, owner, offset * components)
-                    del update
-            else:
-                for first in range(0, n, tile):
-                    last = min(first + tile, n)
-                    update = (columns[first * components : last * components] @ columns.T).view(
-                        last - first, components, n, components
+        if packed is not None and not gram_layout.sharded:
+            views = ((*next(packed), bias) for _, _, bias in factors)
+            before_collective(_add_replicated_products, gram, views, tile, components, add_factor)
+            del views
+        elif bundle_size == 1:
+            for activations, delta, bias_count in factors:
+                width = activations.shape[1]
+                # Replicate narrow activations and sum wide cotangent products once.
+                if packed is not None:
+                    across, columns = next(packed)
+                else:
+                    across, columns, _ = _exchange_factor(
+                        (activations, delta, bias_count), counts, derivative_counts, parallel
                     )
-                    update = update.permute(1, 3, 0, 2)
-                    if not width:
-                        blocks[:, :, first:last].add_(update, alpha=bias_count)
-                    else:
-                        assert across is not None
-                        activation_gram = across[first:last] @ across.T
-                        activation_gram.add_(bias_count)
-                        blocks[:, :, first:last].addcmul_(activation_gram, update)
-                        del activation_gram
-                    del update
-            across = columns = None
+                if gram_layout.sharded:
+                    for owner, offset, first, last in gram_layout.tiles(tile):
+
+                        def product(columns: torch.Tensor = columns):
+                            gathered = across
+                            update = columns[first * components : last * components] @ columns.T
+                            if not width:
+                                return update.mul_(bias_count)
+                            assert gathered is not None
+                            activation_gram = gathered[first:last] @ gathered.T
+                            activation_gram.add_(bias_count)
+                            update.view(last - first, components, n, components).mul_(
+                                activation_gram[:, None, :, None]
+                            )
+                            return update
+
+                        update = before_collective(product)
+                        gram_layout.add(gram, update, owner, offset * components)
+                        del update
+                else:
+                    before_collective(
+                        _add_replicated_products,
+                        gram,
+                        ((across, columns, bias_count),),
+                        tile,
+                        components,
+                        None,
+                    )
+                across = columns = None
         del packed
     assert sample_data is not None
     weights = sample_data[:, 0].contiguous()
