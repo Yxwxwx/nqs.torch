@@ -891,6 +891,8 @@ def _tensor_estimate(
     evaluation,
 ):
     row_chunk = min(chunk_size, 64, max(1, (1 << 17) // max(1, n_draws)))
+    draw_rows = None
+    compress = False
     plan = connections = None
     if method == "direct":
         plan, packed_direct = direct_plan(
@@ -911,9 +913,8 @@ def _tensor_estimate(
             )
         row_chunk = min(row_chunk, getattr(plan, "row_chunk", 64))
     else:
-        connections, capacity, logical = semistochastic_rows(
-            H, x, execution, n_draws > 0 and use_nvidia_triton(x.device, execution)
-        )
+        nvidia = n_draws > 0 and use_nvidia_triton(x.device, execution)
+        connections, capacity, logical = semistochastic_rows(H, x, execution, nvidia)
         if logical is not None and logical.slots and 0 < n_draws <= 4096:
             return _packed_stochastic(
                 logical,
@@ -928,6 +929,29 @@ def _tensor_estimate(
                 coefficient_size=H.dtype.itemsize,
             )
         row_chunk = min(row_chunk, max(1, (1 << 20) // max(1, capacity)))
+        if (
+            nvidia
+            and capacity
+            and len(x) > row_chunk
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            # Two windows can overlap while exchanging provider, event and unique-state buffers.
+            available = _STOCHASTIC_CANDIDATE_BYTES
+            if evaluation.workspace is not None:
+                available = min(available, evaluation.workspace // 2)
+            counted = n_draws >= 4 * capacity
+            events = capacity if counted else capacity + n_draws
+            per_row = events * (48 * x.shape[1] + 384) + (32 * n_draws if counted else 0)
+            limit = min(
+                chunk_size,
+                1024,
+                (1 << (21 if counted else 17)) // n_draws,
+                available // per_row,
+            )
+            if limit >= 2 * row_chunk:
+                compress = counted
+                draw_rows = row_chunk
+                row_chunk *= limit // row_chunk
 
     energies, statuses = [], []
     record = torch.profiler.record_function if _profiler_enabled() else nullcontext
@@ -941,7 +965,9 @@ def _tensor_estimate(
                 exact = packed.connections if packed else result
                 if packed:
                     exact = exact._replace(states=exact.states.movedim(-1, 0))
-                diagonal, strong, weak = row_events(exact, threshold, n_draws, generator)
+                diagonal, strong, weak = row_events(
+                    exact, threshold, n_draws, generator, draw_rows=draw_rows, compress=compress
+                )
             else:
                 diagonal, strong, weak = direct_events(plan, batch, n_draws, generator)
             bra, targets, values, multiplier = event_terms(strong, weak, n_draws)

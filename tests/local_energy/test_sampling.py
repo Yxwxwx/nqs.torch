@@ -735,6 +735,134 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
 
 
 @pytest.mark.distributed
+def test_ragged_row_batching_preserves_draws_and_denominators(distributed_device):
+    from nqs_torch._dispatch import use_nvidia_triton
+    from nqs_torch.hamiltonian import Connections
+    from nqs_torch.local_energy import apply_operator
+    from nqs_torch.memory import MemoryPolicy
+
+    device = distributed_device
+    lengths = torch.tensor([0, 1, 7, 3, 16, 2, 4, 8, 5] * 23, device=device)
+    lengths[64:128] = 0
+    lengths[120] = 16
+    batches = []
+
+    class Ragged:
+        dtype = torch.complex128
+        row_capacity = 17
+
+        def connections(self, x):
+            batches.append(len(x))
+            i, j = torch.where(torch.arange(17, device=device) <= lengths[x[:, 0], None])
+            values = (0.01 + 0.005j) * j.double() + 0.002j * x[i, 0].double()
+            values[j == 0] = 1.0j
+            offsets = torch.cat((i.new_zeros(1), (lengths[x[:, 0]] + 1).cumsum(0)))
+            return Connections(values.new_zeros(len(x)), offsets, x[i] + j[:, None] + 1, values)
+
+    x = torch.arange(len(lengths), device=device)[:, None]
+    h = Ragged()
+
+    def run(execution, draws, memory="auto"):
+        batches.clear()
+        g = rng(172, device)
+        result = local_energy(
+            h,
+            lambda y: y[:, 0].double() * (0.001 + 0.1j),
+            x,
+            execution=execution,
+            chunk_size=151,
+            memory=memory,
+            generator=g,
+            method="semistochastic",
+            threshold=0.65,
+            n_draws=draws,
+        )
+        return result, g.get_state()
+
+    for draws in (31, 512):
+        reference, state = run("torch", draws)
+        assert batches == [64, 64, 64, 15]
+        result, final = run("auto", draws)
+        if use_nvidia_triton(device) and not torch.are_deterministic_algorithms_enabled():
+            assert batches == [128, 79]
+        assert torch.equal(state, final)
+        torch.testing.assert_close(result, reference, rtol=2e-13, atol=2e-13)
+        small, final = run("auto", draws, MemoryPolicy(12 << 20, tune=False))
+        assert batches == [64, 64, 64, 15]
+        assert torch.equal(state, final)
+        torch.testing.assert_close(small, reference, rtol=2e-13, atol=2e-13)
+
+    class Family(torch.nn.Module):
+        n_states = 2
+
+        def forward(self, y):
+            z = y[:, 0].double() * (0.001 + 0.1j)
+            return torch.stack((z, -z), dim=1)
+
+    with torch.no_grad():
+        for method in ("semistochastic", "systematic"):
+            g = rng(171, device)
+            options = dict(method=method, threshold=0.65, n_draws=512, generator=g)
+            expected = apply_operator(h, Family(), x, execution="torch", **options)
+            state = g.get_state()
+            g.manual_seed(171)
+            actual = apply_operator(h, Family(), x, **options)
+            assert torch.equal(state, g.get_state())
+            torch.testing.assert_close(actual, expected, rtol=2e-13, atol=2e-13)
+
+
+@pytest.mark.distributed
+def test_compressed_tail_counts_match_integer_draws(distributed_device):
+    from nqs_torch.hamiltonian import Connections
+
+    device = distributed_device
+    g = rng(71, device)
+    levels = torch.cat(
+        [torch.randint(RNG_STEPS, (3, 255), generator=g, device=device) for _ in range(2)]
+    )
+    final = g.get_state()
+    v = torch.ones(12, dtype=torch.float64, device=device)
+    ids = torch.arange(12, device=device)
+    rows = Connections(v[:6], torch.arange(0, 13, 2, device=device), ids[:, None], v)
+    grid = torch.arange(255, device=device) * (RNG_STEPS // 255)
+    for systematic in (False, True):
+        expected = (levels[:, :1] + grid) % RNG_STEPS if systematic else levels
+        first = (expected < RNG_STEPS // 2).sum(1)
+        _, _, sample = row_events(
+            rows, 2.0, 255, g.manual_seed(71), draw_rows=3, compress=True, systematic=systematic
+        )
+        assert torch.equal(final, g.get_state())
+        assert torch.equal(sample.states[:, 0], ids)
+        assert torch.equal(sample.rows, ids // 2)
+        assert torch.equal(sample.count, torch.stack((first, 255 - first), dim=1).flatten())
+        torch.testing.assert_close(
+            sample.log_probability, torch.full_like(v, -np.log(2.0)), atol=1e-14, rtol=0
+        )
+
+
+@pytest.mark.distributed
+def test_draw_histogram_matches_integer_boundaries(distributed_device):
+    from nqs_torch._dispatch import use_triton_draw_counts
+
+    device = distributed_device
+    g = rng(717, device)
+    levels = torch.randint(RNG_STEPS, (257, 257), device=device, generator=g)
+    if not use_triton_draw_counts(levels, 1):
+        pytest.skip("Ada histogram")
+    from nqs_torch._kernels.triton.local_energy.sample import draw_counts
+
+    for width in (1, 31, 32, 65, 128):
+        cdf = torch.arange(1, width + 1, device=device) * (RNG_STEPS // width)
+        cdf[-1] = RNG_STEPS
+        levels[:, :width] = cdf - 1
+        levels[:, width : 2 * width - 1] = cdf[:-1]
+        observed = draw_counts(cdf.expand(len(levels), -1).contiguous(), levels)
+        bins = torch.searchsorted(cdf, levels, right=True)
+        expected = torch.zeros_like(observed).scatter_add_(1, bins, torch.ones_like(levels))
+        assert torch.equal(observed, expected)
+
+
+@pytest.mark.distributed
 def test_power_of_two_tails_keep_last_edge(distributed_device, monkeypatch):
     from nqs_torch.hamiltonian import Connections
     from nqs_torch.local_energy._sampling import row_events

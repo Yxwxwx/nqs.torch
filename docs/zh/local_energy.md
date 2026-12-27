@@ -52,4 +52,6 @@ $$\frac{h}{n_{\mathrm{draws}}\,p}\,\exp\!\bigl(\log\psi(y) - \log\psi(x)\bigr)�
 
 定宽矩阵行可以返回 `PackedRows(centers, PaddedConnections(diagonal, targets, values), bits)`。`values` 形状为 `[batch, slots]`，填充槽的权重为零，`capacity` 需包含填充槽。压缩目标与权重同形，多字时在最前面增加字轴，也可展平最后两轴。模型前向前会屏蔽零权重槽。符合条件的 GPU 精确归约可直接使用此布局，采样与精确对角化按行顺序压缩。
 
+在 NVIDIA GPU 上计算 `semistochastic` 局域能量时，声明行容量允许估计器按工作区和 `chunk_size` 合并多个小批次的矩阵行查询。各窗口沿用原来的随机抽样。重复抽取较多时，估计器可以在解码目标前把实际命中次数计入事件权重。冻结波函数时，`apply_operator` 对独立抽样和系统抽样也能合并重复事件。浮点求和次序会随之改变，可用 `execution="torch"` 核对未合并事件的结果。
+
 [自定义自旋链矩阵行](../../examples/custom_rows.py) 展示如何把含复数项的泡利哈密顿量与普通 PyTorch 模块组合。它用单自旋翻转的解析式核对位压缩与通用路径，检查 SR 和 MinSR 方向，再执行一次采样 VMC 更新。可直接用 Python 运行，也可用 `torchrun --standalone --nproc-per-node=2 examples/custom_rows.py`。

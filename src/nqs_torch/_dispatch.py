@@ -146,6 +146,18 @@ def use_triton_reduction(triton, dtype, capacity, packed_molecule):
     )
 
 
+def use_triton_draw_counts(levels, width):
+    """Count repeated weak draws in registers for narrow CDFs on Ada."""
+    return (
+        width <= 128
+        and 128 <= levels.shape[1] <= 4096
+        and levels.numel() >= 65536
+        and nvidia_arch(levels.device) == (8, 9)
+        and use_nvidia_triton(levels.device)
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
 def use_root_gram(gram, group):
     """Reduce to one solver rank within the measured NVIDIA NCCL range."""
     return (

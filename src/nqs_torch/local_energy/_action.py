@@ -459,20 +459,6 @@ def _frozen_polar_action(
     )
 
 
-def _sample_semistochastic_edges(
-    diagonal, offsets, states, values, threshold, draws, generator, *, systematic=False
-):
-    """Adapt shared replacement events to the action's row-contiguous layout."""
-    _, strong, weak = row_events(
-        Connections(diagonal, offsets, states, values),
-        threshold,
-        draws,
-        generator,
-        systematic=systematic,
-    )
-    return _event_rows(diagonal, strong, weak, draws)
-
-
 def _event_rows(diagonal, strong, weak, draws):
     rows, states, values, multiplier = event_terms(strong, weak, draws)
     # Even deterministic events may be grouped by operator path, not by bra.
@@ -674,6 +660,7 @@ def _apply_operator(
     logical = None
     proposal = None
     row_eval = None
+    counted_capacity = 0
     direct = method == "direct" and threshold > 0
     if method == "exact" or threshold <= 0.0:
         row_plan = exact_rows(H, x, chunk_size, execution, nvidia)
@@ -697,6 +684,8 @@ def _apply_operator(
             )
         else:
             row_eval, capacity, logical = semistochastic_rows(H, x, execution, packed_sampling)
+            if packed_sampling and not torch.are_deterministic_algorithms_enabled():
+                counted_capacity = capacity
             if logical is not None and not logical.slots:
                 logical = None
             limit = (
@@ -775,16 +764,19 @@ def _apply_operator(
                 diagonal, offsets, nbr_states, values = raw_rows
             if use_semi:
                 states = nbr_states.movedim(-1, 0) if packed is not None else nbr_states
-                offsets, states, values, log_multiplier = _sample_semistochastic_edges(
-                    diagonal,
-                    offsets,
-                    states,
-                    values,
+                _, strong, weak = row_events(
+                    Connections(diagonal, offsets, states, values),
                     threshold,
                     row_draws,
                     generator,
                     systematic=method == "systematic",
+                    compress=0 < 4 * counted_capacity <= row_draws
+                    and len(centers) * row_draws >= 8192,
                 )
+                offsets, states, values, log_multiplier = _event_rows(
+                    diagonal, strong, weak, row_draws
+                )
+                del strong, weak
                 nbr_states = states.movedim(0, -1) if packed is not None else states
 
         if not grad_enabled:

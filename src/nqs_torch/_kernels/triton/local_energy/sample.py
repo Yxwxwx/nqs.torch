@@ -196,6 +196,32 @@ def _tile_cdf(mass, tile_cdf, T: tl.constexpr, P: tl.constexpr, GRID: tl.constex
     tl.store(tile_cdf + row * T + q, level, q < T)
 
 
+@triton.jit(do_not_specialize=["width", "draws"])
+def _draw_counts(cdf, levels, counts, width, draws, BINS: tl.constexpr, D: tl.constexpr):
+    row = tl.program_id(0)
+    d = tl.arange(0, D)
+    u = tl.load(levels + row * draws + d, d < draws, 0)
+    col = tl.full((D,), 0, tl.int32)
+    step: tl.constexpr = BINS // 2
+    for i in tl.static_range(BINS.bit_length() - 1):
+        mid = col + (step >> i) - 1
+        hi = tl.load(cdf + row * width + mid, mid < width, 0)
+        col += tl.where((mid < width) & (u >= hi), step >> i, 0)
+    freq = tl.histogram(col, BINS, mask=d < draws)
+    slot = tl.arange(0, BINS)
+    tl.store(counts + row * width + slot, freq, slot < width)
+
+
+def draw_counts(cdf, levels):
+    """Histogram integer CDF draws without writing a row-by-draw index matrix."""
+    rows, draws = levels.shape
+    width = cdf.shape[1]
+    bins = max(32, triton.next_power_of_2(width))
+    counts = torch.empty_like(cdf)
+    _draw_counts[(rows,)](cdf, levels, counts, width, draws, bins, triton.next_power_of_2(draws))
+    return counts
+
+
 @triton.jit
 def _prefix_count(t, base, M: tl.constexpr, GRID: tl.constexpr):
     # Count unwrapped points before t and before t + GRID. The constant
