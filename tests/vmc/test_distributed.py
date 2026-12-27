@@ -404,6 +404,73 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
         torch.testing.assert_close(fused.direction, expected.direction, atol=1e-10, rtol=1e-9)
 
 
+@torch.no_grad()
+def test_packed_log_exchange_preserves_signs_and_declines_together(distributed_device):
+    from nqs_torch._backend import nvidia_arch
+    from nqs_torch._precision.failure import before_collective, coordination_scope
+    from nqs_torch.estimator._balance import evaluate_shared_logs
+    from nqs_torch.local_energy._api import _evaluate_packed
+    from nqs_torch.wavefunction import SpatialOrder
+
+    device = distributed_device
+    parallel = SampleParallel(dist.group.WORLD)
+    if parallel.size != 2 or nvidia_arch(device) != (8, 9):
+        pytest.skip("paired Ada spatial exchange")
+    pytest.importorskip("triton")
+    codes = torch.arange(135013 + 103 * parallel.rank, dtype=torch.int32, device=device)
+    budget = 128 << 20
+
+    def run(fn):
+        with coordination_scope(parallel, device):
+            return before_collective(evaluate_shared_logs, fn, parallel, device)
+
+    def fail(*_):
+        raise MemoryError("local value failed")
+
+    def offer(share):
+        return share(codes, 10, 0, budget, fail)
+
+    assert run(offer if parallel.rank else lambda _: None) is None
+    assert run(lambda s: s(codes, 10, 0, budget if parallel.rank else 1, fail)) is None
+    assert run(lambda s: s(codes, 10, parallel.rank, budget, fail)) is None
+    assert run(lambda s: s(torch.zeros_like(codes), 10, 0, budget, fail)) is None
+    with pytest.raises(MemoryError):
+        run(offer if parallel.rank else fail)
+    with pytest.raises(MemoryError):
+        run(lambda s: s(codes, 10, 0, budget, fail if parallel.rank else lambda rows, _: -rows))
+
+    class Signed(nn.Module):
+        real_amplitudes = True
+
+        def packed_spatial_order(self):
+            return SpatialOrder(0)
+
+        def forward(self, rows):
+            delta = (rows == 1).sum(1) - (rows == 2).sum(1)
+            sign = torch.where((rows == 3).sum(1) % 2 == 1, delta.sign(), 1)
+            return (sign * (1 + (rows != 0).sum(1))).to(torch.complex128).log()
+
+    model = Signed()
+    inputs = torch.cat((codes, codes[:127]))
+
+    def evaluate(share):
+        def required(*args):
+            result = share(*args)
+            assert result is not None and share(*args) is None
+            return result
+
+        logs, inverse = _evaluate_packed(
+            model, inputs[:64], inputs[64:], 10, 2, 8192, share=required
+        )
+        return logs[inverse]
+
+    rows = (inputs[:, None].long() >> (2 * torch.arange(10, device=device))) & 3
+    expected = model(rows)
+    actual = run(evaluate)
+    assert torch.equal(actual, expected)
+    assert actual.real.isneginf().any() and (actual.imag == torch.pi).any()
+
+
 def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp_path):
     from dataclasses import astuple
 

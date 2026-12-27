@@ -1,4 +1,4 @@
-"""Bounded, deterministic routing of exact center evaluations."""
+"""Bounded, deterministic routing of row-local evaluations."""
 
 from itertools import accumulate, pairwise
 from math import isfinite
@@ -6,7 +6,86 @@ from math import isfinite
 import torch
 import torch.distributed as dist
 
-from nqs_torch._precision.failure import before_collective, coordination_scope
+from nqs_torch._precision.failure import (
+    before_collective,
+    coordinated,
+    coordination_scope,
+    optional_collective,
+)
+from nqs_torch.wavefunction import SpatialOrder
+
+
+def _exchange(evaluate, outgoing, incoming, sent, receive, group):
+    """Evaluate routed inputs and return complex128 pairs in send order."""
+    with torch.profiler.record_function("vmc::task_route"):
+        dist.all_to_all_single(incoming, outgoing, receive, sent, group=group)
+
+    def values():
+        result = evaluate(incoming)
+        if result.shape != (len(incoming),) or result.device != incoming.device:
+            raise ValueError("routing evaluator must return [B] on the input device")
+        pairs = torch.view_as_real(result.to(torch.complex128).resolve_conj().resolve_neg())
+        return pairs.contiguous(), pairs.new_empty((len(outgoing), 2))
+
+    with torch.profiler.record_function("vmc::task_evaluate"):
+        evaluated, returned = before_collective(values)
+    with torch.profiler.record_function("vmc::task_return"):
+        dist.all_to_all_single(returned, evaluated, sent, receive, group=group)
+    return returned
+
+
+def evaluate_shared_logs(evaluate, parallel, device):
+    """Send equal spatial charges to one owner for one frozen value window."""
+    if parallel.size != 2 or device.type != "cuda" or not coordinated():
+        return evaluate(None)
+
+    joined = False
+
+    def share(codes, sites, parity, budget, run):
+        nonlocal joined
+        if joined or 64 * len(codes) > budget:
+            return None
+        # Multiplicative hashing sends both spin orders of a charge to the same rank.
+        charges = SpatialOrder._charges(codes).long()
+        owner = (charges * -7046029254386353131 < 0).to(torch.uint8)
+        second = int(owner.sum())
+        del charges
+        meta = (len(codes) - second, second, budget, sites, codes.element_size(), parity)
+        joined = True
+        ready, records = optional_collective(lambda: True, parallel, device, metadata=meta)
+        if not ready or any(row[3:] != meta[3:] for row in records):
+            return None
+        received = [sum(row[i] for row in records) for i in range(2)]
+        # Keep at most 9/16 of the input on one worker. Charge the exchange
+        # and inverse permutation alongside the destination's sort and value buffers.
+        if 16 * max(received) > 9 * sum(received) or any(
+            64 * (a + b) + 200 * n > limit
+            for n, (a, b, limit, *_) in zip(received, records, strict=True)
+        ):
+            return None
+        sent = list(meta[:2])
+        recv = [row[parallel.rank] for row in records]
+
+        def buffers():
+            order = owner.argsort(stable=True)
+            return order, codes[order], codes.new_empty(sum(recv))
+
+        order, outgoing, incoming = before_collective(buffers)
+
+        def local(batch):
+            return run(batch, budget - 64 * len(codes) - 8 * len(batch))
+
+        returned = _exchange(local, outgoing, incoming, sent, recv, parallel.group)
+        restored = torch.empty_like(returned)
+        restored[order] = returned
+        return torch.view_as_complex(restored)
+
+    try:
+        return evaluate(share)
+    finally:
+        # A failed, empty or incompatible worker must decline its peer's offer.
+        if not joined:
+            optional_collective(lambda: None, parallel, device, metadata=(0,) * 6)
 
 
 def _schedule(counts, costs, block_rows, capacity):
@@ -89,20 +168,7 @@ def evaluate_exact_balanced(
             return ordered, sent, receive, config, x.new_empty((sum(receive), x.shape[1]))
 
         ordered, sent, receive, outgoing, incoming = before_collective(prepare)
-        with torch.profiler.record_function("vmc::task_route"):
-            dist.all_to_all_single(incoming, outgoing, receive, sent, group=group)
-
-        def values():
-            result = evaluate(incoming)
-            if result.shape != (len(incoming),) or result.device != x.device:
-                raise ValueError("exact routing evaluator must return [B] on the input device")
-            return torch.view_as_real(result.to(torch.complex128).resolve_conj().contiguous())
-
-        with torch.profiler.record_function("vmc::task_evaluate"):
-            evaluated = before_collective(values)
-        returned = before_collective(evaluated.new_empty, (len(x), 2))
-        with torch.profiler.record_function("vmc::task_return"):
-            dist.all_to_all_single(returned, evaluated, sent, receive, group=group)
+        returned = _exchange(evaluate, outgoing, incoming, sent, receive, group)
 
         def restore():
             output = torch.empty_like(returned)

@@ -1,5 +1,6 @@
 """Batched local energy from Hamiltonian rows and a user wavefunction."""
 
+from collections.abc import Callable
 from contextlib import nullcontext
 from functools import wraps
 from itertools import accumulate
@@ -18,6 +19,7 @@ from .._dispatch import (
     TRITON_DIRECT_LATTICE_MAX_BATCH,
     packed_direct_value_budget,
     spatial_tile_rows,
+    use_balanced_spatial_split,
     use_nvidia_triton,
     use_spatial_inference,
     use_triton_reduction,
@@ -65,6 +67,7 @@ class _Values(NamedTuple):
     decode_limit: int | None
     graph: object
     tuning: _ValueTuning | None
+    share: Callable | None
 
 
 def _evaluate(model, states: torch.Tensor, chunk_size, *, parents=None) -> torch.Tensor:
@@ -302,6 +305,7 @@ def _evaluate_packed(
     decode_limit=None,
     graph=None,
     tuning=None,
+    share=None,
 ):
     from .._kernels.triton.hamiltonian.packed import unpack_cuda
 
@@ -343,12 +347,11 @@ def _evaluate_packed(
             lambda batch, option: evaluate(batch, option, capture=False),
         )
 
-    def run(batch):
-        # The cache keys are the original physical kets. Reorder only the misses.
-        # Reserve at most one quarter of the decode workspace. With no
-        # explicit policy, still cap optional sorting at 512 MiB.
-        budget = (512 << 20) if decode_limit is None else 8 * sites * decode_limit // 4
-        plan = _packed_order(model, batch, bits, chunk_size, budget, sites=sites)
+    # Reserve at most one quarter of the decode workspace for ordering and exchange.
+    budget = (512 << 20) if decode_limit is None else 8 * sites * decode_limit // 4
+
+    def ordered_logs(batch, limit=budget):
+        plan = _packed_order(model, batch, bits, chunk_size, limit, sites=sites)
         if plan is None:
             return evaluate(batch, chunk_size, capture=True)
         (ordered, restore, phase), scratch = plan
@@ -368,6 +371,25 @@ def _evaluate_packed(
                 logs = torch.complex(logs, torch.zeros_like(logs))
             logs.imag.copy_(torch.where(flip, torch.pi - logs.imag, logs.imag))
         return logs
+
+    def run(batch):
+        # Only cache misses may travel. The sampler, bras and edge reductions stay local.
+        if (
+            share is not None
+            and len(batch) >= max(1 << 17, 4 * chunk_size)
+            and (decode_limit is None or _inference_budget.get() is not None)
+            and use_balanced_spatial_split(batch)
+            and use_spatial_inference(batch, "auto")
+            and precision_identity() is None
+            and (layout := _packed_layout(model, batch, bits, chunk_size)) is not None
+            and layout.flip_parity is not None
+        ):
+            # A standalone sort limit does not include a second rank's transfer buffers.
+            limit = MemoryPolicy()._limit(batch.device, 0) // 4 if decode_limit is None else budget
+            values = share(batch, sites, layout.flip_parity, limit, ordered_logs)
+            if values is not None:
+                return values
+        return ordered_logs(batch)
 
     if cache is None:
         return run(inputs), inverse
@@ -874,6 +896,7 @@ def _packed_stochastic(
                 decode_limit=evaluation.decode_limit,
                 graph=evaluation.graph,
                 tuning=evaluation.tuning,
+                share=evaluation.share,
             )
         with record("local_energy.reduction"):
             energy, code = reduce_rows(
@@ -1127,6 +1150,7 @@ def _local_energy(
     graph=None,
     validated_dims=None,
     tuning=None,
+    share=None,
 ):
     budget = _resource_limit(
         amplitude_cache_bytes, 1 << 62, name="amplitude_cache_bytes", memory=memory, allow_zero=True
@@ -1194,7 +1218,7 @@ def _local_energy(
                 n_draws,
                 generator,
                 dims,
-                _Values(forward, cache, workspace, decode_limit, graph, tuning),
+                _Values(forward, cache, workspace, decode_limit, graph, tuning, share),
             )
 
     energies, statuses = [], []

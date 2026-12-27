@@ -1,5 +1,6 @@
 """Independent observable estimators for variational states."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from operator import index
@@ -82,6 +83,7 @@ class LocalEnergyEstimator:
     _neighbor_graph: object = field(default=None, kw_only=True, repr=False, compare=False)
     _centers_unique: bool = field(default=False, kw_only=True, repr=False, compare=False)
     _center_index: list | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _share: Callable | None = field(default=None, kw_only=True, repr=False, compare=False)
     _value_tuning: _ValueTuning | None = field(
         default=None, kw_only=True, repr=False, compare=False
     )
@@ -134,6 +136,7 @@ class LocalEnergyEstimator:
             graph=self._neighbor_graph,
             validated_dims=dims,
             tuning=self._value_tuning,
+            share=self._share,
         )
         return result if inverse is None else result[inverse]
 

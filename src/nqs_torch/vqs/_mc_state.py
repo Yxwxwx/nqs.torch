@@ -26,6 +26,7 @@ from nqs_torch._precision.runtime import (
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.estimator._balance import evaluate_shared_logs
 from nqs_torch.estimator._observations import center_observations, observe
 from nqs_torch.gradient import energy_gradient
 from nqs_torch.memory import (
@@ -722,9 +723,17 @@ class MCState:
                 weights = weights[positive]
 
         call = before_collective if coordinated() else self._local_call
-        obs = call(
-            observe, estimator, H, self.model, samples, self.estimator_rng, self.chunk_size, known
-        )
+
+        def evaluate(share=None):
+            local = estimator if share is None else replace(estimator, _share=share)
+            return observe(
+                local, H, self.model, samples, self.estimator_rng, self.chunk_size, known
+            )
+
+        if type(estimator) is LocalEnergyEstimator and estimator.method != "exact":
+            obs = call(evaluate_shared_logs, evaluate, self.parallel, self.sampler_rng.device)
+        else:
+            obs = call(evaluate)
         values, mean, centered = center_observations(obs, weights, self.parallel)
         rows = samples.configurations
         index = (rows, rows._version, None, None) if unique else next(iter(center_index), None)
