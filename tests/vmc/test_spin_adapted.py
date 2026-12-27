@@ -1323,6 +1323,15 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         assert calls == ([] if sets == 1 else [311])
         torch.testing.assert_close(result, expected, atol=0, rtol=0)
         if sets == 1:
+            # Graph capture cannot collapse repeated keys. Compare to the ordinary
+            # indexed LU on the same rows and the independent gathered reference.
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                result = model.amplitude(x, log_scale=shift)
+            graph.replay()
+            assert calls == [len(x)]
+            torch.testing.assert_close(result, actual, atol=0, rtol=0)
+            torch.testing.assert_close(result, reference, atol=1e-13, rtol=1e-10)
             continue
         # The gathered path splits these three orbital sets as two plus one.
         budget = len(x) * model.n_spin_terms * 192 * model.n_effective_electrons**2

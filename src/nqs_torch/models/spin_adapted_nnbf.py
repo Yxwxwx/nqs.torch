@@ -535,10 +535,11 @@ class SpinAdaptedNNBF(nn.Module):
             and use_nvidia_triton(x.device, self.execution)
         )
         # The static scan is capture-safe. Only the dynamic unique count requires a sync.
-        deduplicate = (
+        group_charges = (
             fast_rows and len(x) >= 1024 and getattr(backbone, "rowwise_occupations", False) is True
         )
-        if deduplicate:
+        deduplicate = False
+        if group_charges:
             with torch.cuda.device(x.device):
                 deduplicate = not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
@@ -622,7 +623,10 @@ class SpinAdaptedNNBF(nn.Module):
                 phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 source = None if inverse is None else inverse[start : start + chunk]
                 if (
-                    (can_group or (source is not None and spatial.ndim == 3))
+                    (
+                        can_group
+                        or (group_charges and not torch.is_grad_enabled() and spatial.ndim == 3)
+                    )
                     and not len(self._core_spin)
                     and len(term_factors) <= term_chunk
                 ):

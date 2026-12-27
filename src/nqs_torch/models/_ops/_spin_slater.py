@@ -236,7 +236,7 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
     matrices = len(modes) * sets * len(factors)
     if source is None:
         # Static sampler tiles have one orbital batch per row, including in CUDA graphs.
-        if not 64 <= len(modes) == len(spatial) or sets < 2 or n > 11:
+        if not 64 <= len(modes) == len(spatial) or n > 11:
             return None
         budget -= len(modes) * 8
     if (
