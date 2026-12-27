@@ -450,13 +450,14 @@ class Hamiltonian:
         return self._rows_checked(self.space.check(x, execution=execution), execution)
 
     def _rows_checked(self, x, execution="auto"):
-        packed = self._packed_rows(x, execution)
-        if packed is None:
-            return self._plan.rows(x)
-        _, rows, bits = packed
-        assert isinstance(rows, PackedConnections)
-        unpacked = rows.unpack(x.shape[1], bits)
-        return unpacked._replace(diagonal=unpacked.diagonal.to(self.dtype))
+        with torch.cuda.device_of(x):
+            packed = self._packed_rows(x, execution)
+            if packed is None:
+                return self._plan.rows(x)
+            _, rows, bits = packed
+            assert isinstance(rows, PackedConnections)
+            unpacked = rows.unpack(x.shape[1], bits)
+            return unpacked._replace(diagonal=unpacked.diagonal.to(self.dtype))
 
     def prepare_connections(self, *, threshold, device, execution="auto"):
         """Prepare a read-only direct proposal for validated states on the given device."""
@@ -546,7 +547,8 @@ class Hamiltonian:
             if bool((occupations > 1).any()):
                 raise ValueError("occupations must be binary")
             self.space.check(occupations[:, ::2] + 2 * occupations[:, 1::2])
-        return self._hubbard.padded(occupations, dense=True)
+        with torch.cuda.device_of(occupations):
+            return self._hubbard.padded(occupations, dense=True)
 
     def reference_connections(self, x):
         """Use the factor-by-factor CPU oracle for custom H, or portable tensor QC rows."""

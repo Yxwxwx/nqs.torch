@@ -112,5 +112,6 @@ def _mix(grams, outer, out, n, k: tl.constexpr, scale: tl.constexpr, block: tl.c
 def mix_gram(grams, outer, scale):
     k, n, _ = grams.shape
     matrix = grams.new_empty((n * k, n * k))
-    _mix[(triton.cdiv(n * k, 256), n * k)](grams, outer.contiguous(), matrix, n, k, scale, 256)
+    with torch.cuda.device(grams.device):
+        _mix[(triton.cdiv(n * k, 256), n * k)](grams, outer.contiguous(), matrix, n, k, scale, 256)
     return matrix

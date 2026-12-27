@@ -44,6 +44,16 @@ def test_packed_hopping_uses_local_matrices(device):
     if device == "cuda":
         bits = torch.stack((x & 1, x >> 1), dim=-1).flatten(1).byte()
         result = h.padded_fermion_connections(bits)
+        if torch.cuda.device_count() > 1:
+            other = (x.get_device() + 1) % torch.cuda.device_count()
+            with torch.cuda.device(other):
+                legal = h.space.contains(x)
+                compact = h.connections(x)
+                padded = h.padded_fermion_connections(bits)
+                assert torch.cuda.current_device() == other
+            assert legal.all()
+            torch.testing.assert_close(compact, actual, rtol=0, atol=0)
+            torch.testing.assert_close(padded, result, rtol=0, atol=0)
         assert len(result) == 3
         y, values, offsets = result
         target = (y[:, ::2] + 2 * y[:, 1::2]).cpu()

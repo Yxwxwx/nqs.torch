@@ -52,18 +52,19 @@ def space_flags_cuda(x, dims, table, operations, target, *, error_codes=False):
     flags = torch.empty(b, device=x.device, dtype=torch.uint8 if error_codes else torch.bool)
     if not b:
         return flags
-    _validate[(triton.cdiv(b, 32),)](
-        x.contiguous(),
-        dims,
-        table,
-        flags,
-        b,
-        sites,
-        table.shape[1],
-        operations,
-        target,
-        error_codes,
-        32,
-        triton.next_power_of_2(sites),
-    )
+    with torch.cuda.device(x.device):
+        _validate[(triton.cdiv(b, 32),)](
+            x.contiguous(),
+            dims,
+            table,
+            flags,
+            b,
+            sites,
+            table.shape[1],
+            operations,
+            target,
+            error_codes,
+            32,
+            triton.next_power_of_2(sites),
+        )
     return flags

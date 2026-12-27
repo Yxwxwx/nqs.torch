@@ -1,6 +1,7 @@
 """Batched local energy from Hamiltonian rows and a user wavefunction."""
 
 from contextlib import nullcontext
+from functools import wraps
 from itertools import accumulate
 from math import isfinite, prod
 from operator import index
@@ -1060,7 +1061,20 @@ def _energy_workspace(memory, H, model, x, known, chunk_cap, cache_cap, cache_in
     return forward, cache, workspace // 4
 
 
+def _on_row_device(evaluate):
+    """Run the entire row evaluation on the configuration device, including user callbacks."""
+
+    @wraps(evaluate)
+    def run(*args, **kwargs):
+        x = args[2] if len(args) > 2 else kwargs.get("x")
+        with torch.cuda.device_of(x) if isinstance(x, torch.Tensor) else nullcontext():
+            return evaluate(*args, **kwargs)
+
+    return run
+
+
 @torch.no_grad()
+@_on_row_device
 def _local_energy(
     H,
     model,

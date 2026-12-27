@@ -44,6 +44,7 @@ from ._api import (
     _draw_blocks,
     _join_sampled_rows,
     _occupation_prior,
+    _on_row_device,
     _ordered_reader,
     _packed_layout,
     _packed_order,
@@ -606,6 +607,7 @@ def apply_operator(
     )
 
 
+@_on_row_device
 def _apply_operator(
     H,
     family,

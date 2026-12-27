@@ -127,6 +127,43 @@ def test_registered_packed_rows_and_portable_fallback(device):
     assert "packed" in h.calls and "connections" in h.calls
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_packed_action_uses_configuration_device(distributed_device):
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.device_count() < 2:
+        pytest.skip("requires two visible CUDA devices")
+
+    class External(Operator):
+        def prepare_rows(self, *, device, execution):
+            assert torch.cuda.current_device() == device.index
+
+            def evaluate(x):
+                diagonal, offsets, codes, weights = self.row_data(x)
+                return PackedRows(
+                    codes, PackedConnections(diagonal, offsets, codes ^ 1, weights), 2
+                )
+
+            return PreparedRows(evaluate, capacity=1)
+
+    x = (torch.arange(1200, device=device) % 4)[:, None]
+    h = External()
+
+    def model(y):
+        return y[:, 0].double() * (0.25 - 0.2j)
+
+    psi = model(x).exp()
+    ref = local_energy(h, model, x, execution="torch")
+    other = (device.index + 1) % torch.cuda.device_count()
+    with torch.cuda.device(other):
+        local = local_energy(h, model, x)
+        assert torch.cuda.current_device() == other
+        action = apply_operator(h, model, x)
+        assert torch.cuda.current_device() == other
+    torch.testing.assert_close(local, ref)
+    torch.testing.assert_close(action, ref * psi)
+
+
 @devices
 def test_prepared_row_capacity_and_offsets_are_checked(device):
     if device == "cuda":

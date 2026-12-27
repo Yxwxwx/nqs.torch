@@ -30,6 +30,10 @@ def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
         if fused:
             portable = _mix_gram(grams, whitening, 1 / k, False)
             torch.testing.assert_close(actual, portable, rtol=2e-14, atol=2e-14)
+            if torch.cuda.device_count() > 1:
+                with torch.cuda.device((device.index + 1) % torch.cuda.device_count()):
+                    other = _mix_gram(grams, whitening, 1 / k, fused)
+                torch.testing.assert_close(other, actual, rtol=0, atol=0)
 
 
 @pytest.mark.distributed
