@@ -27,6 +27,7 @@ from nqs_torch.wavefunction import (
     packed_spatial_order,
     reusable_signed_logs,
     shared_log_values,
+    state_columns,
 )
 
 
@@ -489,6 +490,32 @@ class SharedBackboneStates(nn.Module):
     @property
     def real_amplitudes(self) -> bool:
         return getattr(self.module, "real_amplitudes", False) is True
+
+    def _transparent(self):
+        # A wrapper that mixes columns or intercepts a forward must keep its own semantics.
+        return (
+            type(self) is SharedBackboneStates
+            and has_plain_tree(self)
+            and "amplitude" not in vars(self)
+            and "amplitude" not in vars(self.module)
+        )
+
+    def state_columns(self):
+        return state_columns(self.module) if self._transparent() else None
+
+    def packed_spatial_order(self):
+        return packed_spatial_order(self.module) if self._transparent() else None
+
+    def reusable_signed_logs(self):
+        return self._transparent() and self.has_amplitude and reusable_signed_logs(self.module)
+
+    def shared_log_values(self, x, *, cache):
+        if torch.is_grad_enabled() or precision_identity() is not None or not self._transparent():
+            return None
+        values = shared_log_values(self.module, x, cache=cache)
+        if values is None:
+            return None
+        return _check_multistate_values(values, x, self._n_states)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         values = self.module(x)

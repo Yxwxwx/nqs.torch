@@ -1216,9 +1216,27 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         if device.type == "cuda":
             from nqs_torch.objective import _marginal, _nes
 
+            class ExternalModule(torch.nn.Module):
+                real_amplitudes = amplitude_supports_matrix_scale = True
+                n_states = k
+
+                def __init__(self, family):
+                    super().__init__()
+                    self.family = family
+
+                def forward(self, x):
+                    return self.family(x)
+
+                def amplitude(self, x, *, log_scale):
+                    return self.family.amplitude(x, log_scale=log_scale)
+
+            @state_columns.register(ExternalModule)
+            def independent(model):
+                return state_columns(model.family)
+
             single = MultiState(
                 space,
-                model=family,
+                model=ExternalModule(family) if k == 3 else family,
                 sampling=NESMetropolis(mode="born"),
                 n_samples=80,
                 parallel=parallel,

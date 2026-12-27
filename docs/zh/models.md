@@ -66,6 +66,8 @@ model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(128,), n_orbital_sets=1)
 
 精确返回类型（`PreparedNeighbors`、`PreparedLogAdjoint`、`LogLinearization`、`FactorLayout`、`RecurrentKernel`）见 [src/nqs_torch/wavefunction.py](../../src/nqs_torch/wavefunction.py)；新注册适配器后请结合 `execution="torch"` 核对数值一致性。
 
+对于带 `n_states` 的多头 `nn.Module`，可按需在原模块类型上直接注册 `state_columns`、`packed_spatial_order`、`shared_log_values` 和 `reusable_signed_logs`。当内外两层均保留原前向计算时，自动创建的 `SharedBackboneStates` 会转发这些操作。安装前向钩子或改用包装器子类会关闭转发。复用有符号对数还需要原模块提供 `amplitude` 方法。
+
 ### 空间占据分组与自旋反转
 
 逐行独立求值的模型可以声明支持按空间占据分组。每个格点占两比特，低位表示 alpha，高位表示 beta。外部适配器可以直接注册。

@@ -66,6 +66,8 @@ A plain `forward(x)` method is sufficient for every workflow. When a custom mode
 
 Inspect [src/nqs_torch/wavefunction.py](../src/nqs_torch/wavefunction.py) for exact return types (`PreparedNeighbors`, `PreparedLogAdjoint`, `LogLinearization`, `FactorLayout`, `RecurrentKernel`), and cross-check any custom adapter against `execution="torch"`.
 
+For a multi-head `nn.Module` with `n_states`, register `state_columns`, `packed_spatial_order`, `shared_log_values` and `reusable_signed_logs` directly on the module type as needed. The automatic `SharedBackboneStates` wrapper forwards these operations when both forwards are unmodified. Forward hooks or a wrapper subclass disable forwarding. Signed log reuse also requires the module's `amplitude` method.
+
 ### Spatial grouping and spin reversal
 
 A row-independent model may opt into grouping by spatial charge. In each two-bit field the low bit is alpha and the high bit is beta. A registered adapter needs no changes to the model.
