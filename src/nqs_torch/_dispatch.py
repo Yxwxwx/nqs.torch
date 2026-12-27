@@ -156,7 +156,12 @@ def use_triton_fermion_moves(x, bits, ms2):
 def use_triton_born_step(x):
     """A single block covers the selected row and the entire small tuple matrix."""
     _, k, sites = x.shape
-    return 0 < k <= 8 and 0 < sites <= 128 and is_volta(x.device) and has_triton()
+    return (
+        0 < k <= 8
+        and 0 < sites <= 128
+        and nvidia_arch(x.device) in {(7, 0), (8, 9)}
+        and has_triton()
+    )
 
 
 def use_triton_metropolis(x):

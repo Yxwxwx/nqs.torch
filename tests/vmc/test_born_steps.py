@@ -36,7 +36,7 @@ def test_born_step_preserves_retries_and_accepted_nulls(distributed_device):
     device = distributed_device
     x = torch.zeros((n, k, sites), device=device, dtype=torch.int64)
     if not use_triton_born_step(x):
-        pytest.skip("requires Volta with Triton")
+        pytest.skip("requires Volta or Ada with Triton")
     from nqs_torch._kernels.triton.sampler.metropolis import advance_born
 
     replica = torch.arange(n, device=device) % k
@@ -77,7 +77,7 @@ def test_born_trial_matrix_matches_signed_node_checks(distributed_device):
 
     device = distributed_device
     if not use_triton_born_step(torch.empty((1, 2, 5), device=device)):
-        pytest.skip("requires Volta with Triton")
+        pytest.skip("requires Volta or Ada with Triton")
     from nqs_torch._kernels.triton.sampler.metropolis import prepare_born
 
     n = 37

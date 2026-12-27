@@ -289,9 +289,9 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
 
 @pytest.mark.gpu
 @torch.no_grad()
-def test_volta_graph_only_captures_the_proposed_logs():
-    if torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("requires Volta proposal replay")
+def test_graph_only_captures_the_proposed_logs():
+    if torch.cuda.get_device_capability() not in {(7, 0), (8, 9)}:
+        pytest.skip("requires Volta or Ada proposal replay")
     device = torch.device("cuda", torch.cuda.current_device())
 
     class Lookup(nn.Module):
@@ -338,3 +338,8 @@ def test_volta_graph_only_captures_the_proposed_logs():
     with model.register_forward_hook(lambda m, x, y: y * 2):
         compare()
     assert samples[0].graph_report()["entries"] == 0
+    if sampler_graph.use_fp64_sampler_graph(device):
+        bounded = sampler_graph.SamplerGraphCache(budget=8 << 20)
+        samples[0]._graph_cache = bounded
+        compare()
+        assert samples[0]._graph_cache is bounded and not bounded.entries

@@ -81,7 +81,7 @@ print(evaluation.sampling_statistics(occupation))
 
 On eligible NVIDIA batches, `UniformExcitationRule` locates occupied and virtual orbitals via a Triton prefix scan over PyTorch random draws, active bond hops fuse edge selection and reverse-degree counting in Triton, and supported `(model, rule, device)` combinations replay Metropolis sweeps as CUDA Graphs (inspect `sampler.graph_report()`). Models or [external `nqs_torch.wavefunction` adapters](models.md#accelerating-a-custom-ansatz-without-subclassing) can also implement `prepare_metropolis(x)` to evaluate proposed log amplitudes incrementally along a trajectory (for example, large `float64` `Jastrow` batches reuse a triangular coupling matrix across sweeps).
 
-With a standalone sampler or `MCState(memory=None)` on Volta, a module can set `cuda_graph_safe = True` to replay its proposed log amplitudes for 64–2048 chains. The entire forward must be deterministic, capture-safe and free of side effects. Keep any changing input in registered parameters or buffers. Proposal rules and random draws still run eagerly. A prepared evaluator takes priority. Memory-managed states and deterministic-algorithm runs skip this opt-in cache.
+With a standalone sampler or `MCState(memory=None)` on V100 or RTX 4090 D, a module can set `cuda_graph_safe = True` to replay its proposed log amplitudes for 64–2048 chains. The entire forward must be deterministic, capture-safe and free of side effects. Keep any changing input in registered parameters or buffers. Proposal rules and random draws still run eagerly. A prepared evaluator takes priority. Memory-managed states and deterministic-algorithm runs skip this opt-in cache.
 
 ## Single-state parallel tempering
 
