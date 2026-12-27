@@ -23,7 +23,8 @@ preconditioner = MinSR(memory_budget_bytes="auto")
 
 - **按底层存储去重的阶段峰值核算。** 数值型 `budget_bytes` 约束规划器纳管的活跃工作区峰值，不会预先向 GPU 申请占位显存（`budget_bytes="auto"` 在 CUDA 上按实时可用显存推导，非 CUDA 设备默认以 2 GiB 为基准）。规划器按底层 `UntypedStorage` 去重（共享存储的张量切片只计一次），计入首步惰性创建的优化器状态，并将原生 CUDA 普通池中完全空闲的 segment 纳入下一步可用预算（排除私有池、部分占用段与待释放段）。由于自定义 `forward` 或第三方优化器可能在规划视野外分配显存，请结合 `peak_gpu_bytes` 与 `peak_gpu_reserved_bytes` 监控实际峰值。
 - **实相位 Gram 降维与分段随机流一致性。** 单卡复制式 Cholesky `MinSR` 将求导分块与线性求解峰值分开核算；对返回相位为 $0$ 或 $\pi$ 的带符号实波函数，当检查到相位导数恒为零时自动省去虚部行，在不丢弃任何样本的前提下将 Gram 维数减半。位压缩 `semistochastic` 局域能量先一次性抽取整批整数 CDF 随机数再切分小窗口执行，使分块轨迹与不分块严格一致。
-- **独立的矩阵行窗口与前向 Tile 校准。** 显式数值 `chunk_size` 与 `amplitude_cache_bytes` 始终作为硬上限生效（设 `tune=False` 可关闭多块合并窗口与邻居 CUDA Graph）。GPU 邻居前向 tile 独立于 Hamiltonian 行窗口定尺寸（`MultiState` 先对位压缩邻居编码去重再按前向 tile 解码；Ada SM89 上分组 `float64` `SpinAdaptedNNBF` 行列式在未设更紧上限时最多可从当前阶段空闲预算借用 4 GiB）。在符合条件的位压缩评估中，`MCState` 会在去重后的真实组态上对两个候选前向 tile 做一次性计时与数值一致性对拍，自动锁定更快尺寸且不改动 sampler 或 optimizer 状态。
+- **独立规划邻居与前向分块。** 显式设置的 `chunk_size`、`amplitude_cache_bytes` 和模型工作区上限始终有效。`tune=False` 可关闭自动分块调优、多块合并窗口和邻居 CUDA Graph。对于符合条件的位压缩求值，`MCState` 在去重后的组态上对两种分块计时，检查数值一致后缓存更快的尺寸。
+- **利用空闲显存提高吞吐。** `MultiState` 先确定随机事件窗口，让抽样序列独立于求值分块。按空间占据排序推理时，普通 `StateCollection` 保留共享输入和已经算出的各列，逐个执行其余头。规划器按激活存储最大的头估算峰值。SM89 上实测选出的分块为 32,768、65,536 和 98,304 行，实际大小取决于工作量和可用显存。多个较小的行列式分块可复用同一批空间占据编码。未显式限制模型时，分组 FP64 `SpinAdaptedNNBF` 推理可使用该阶段的可用工作区。规划结果见 `neighbor_chunk_size`、`neighbor_workspace_bytes` 和 `stage_peaks_bytes`。
 - **内置模型与 TDVP 联动。** `Transformer` 前向分块自动计入序列长度与注意力缓冲，并在自回归抽样结束后立即释放解码 KV 缓存；`FullSumState` 在组装新算符前先扣除已缓存 CSR 算符占用，抽样 `TDVP` 的 `MinSR` 则自动服从显式求解器上限与状态剩余工作区的较小者。
 
 ## 多 GPU 行分片与隐式对偶 `MinSR`

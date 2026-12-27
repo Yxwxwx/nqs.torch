@@ -25,14 +25,17 @@ def initial_moment_scope(initial: bool):
         _INITIAL_MOMENTS.reset(token)
 
 
-def spatial_tile_rows(device):
+def spatial_tile_rows(device, capacity=0):
     """Return the measured spatial tile size, or None for a portable value pass."""
     arch = nvidia_arch(device)
     # Ada's split-K GEMMs and indexed LU round differently. At zero second
     # moment Adam amplifies this difference by up to lr/eps for small gradient components.
-    if arch == (8, 9) and _INITIAL_MOMENTS.get() and not _GRAPH_KERNELS.get():
-        return None
-    return {(7, 0): 24576, (8, 9): 32768}.get(arch)
+    if arch == (8, 9):
+        if _INITIAL_MOMENTS.get() and not _GRAPH_KERNELS.get():
+            return None
+        # Larger shared charge windows amortize per-head launches up to 96 Ki rows.
+        return 32768 * max(1, min(3, capacity // 32768))
+    return 24576 if arch == (7, 0) else None
 
 
 @contextmanager

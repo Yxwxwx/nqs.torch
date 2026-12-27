@@ -506,8 +506,9 @@ class SpinAdaptedNNBF(nn.Module):
         budget = self._operator_budget
         if can_group and (available := _inference_budget.get()) is not None:
             if self._adaptive_operator_budget and nvidia_arch(x.device) == (8, 9):
-                budget = 4 << 30
-            budget = min(available, budget)
+                budget = available
+            else:
+                budget = min(available, budget)
         sample_chunk, term_chunk = self._tile_sizes(len(x), budget)
         columns = self.n_spatial_columns
         core_row_cap = None
@@ -557,9 +558,13 @@ class SpinAdaptedNNBF(nn.Module):
                 deduplicate = not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
+        # A prepared charge window can span several independently bounded LU tiles.
+        forward_chunk = inference_chunk
+        if groups is not None and can_group and deduplicate and core_row_cap is None:
+            forward_chunk = len(x)
         result = []
         scales = (
-            log_scale.split(inference_chunk)
+            log_scale.split(forward_chunk)
             if isinstance(log_scale, torch.Tensor) and log_scale.ndim
             else None
         )
@@ -571,7 +576,7 @@ class SpinAdaptedNNBF(nn.Module):
         projection_budget = budget
         if project and (available := _inference_budget.get()) is not None:
             projection_budget = min(available, budget)
-        for ib, batch in enumerate(x.split(inference_chunk)):
+        for ib, batch in enumerate(x.split(forward_chunk)):
             share = row_cache is not None and deduplicate and len(batch) == len(x)
             if share:
                 key = (

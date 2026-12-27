@@ -1999,3 +1999,69 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
         else:
             assert base["neighbor_chunk_size"] == tuned["neighbor_chunk_size"]
     assert plan(4 << 30, 37)["neighbor_chunk_size"] == 37
+    if arch == (8, 9):
+        h.row_capacity = 4096
+        for gib, expected in ((6, 65536), (10, 98304)):
+            tuned = plan(gib << 30)
+            with monkeypatch.context() as patch:
+                patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
+                baseline = plan(gib << 30)
+            assert tuned["neighbor_workspace_bytes"] == baseline["neighbor_workspace_bytes"]
+            assert tuned["neighbor_chunk_size"] == expected
+            assert tuned["stage_peaks_bytes"]["objective"] <= gib << 30
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monkeypatch):
+    from nqs_torch._backend import nvidia_arch
+    from nqs_torch.memory import _inference_workspace
+    from nqs_torch.models import spin_adapted_nnbf as sa
+    from nqs_torch.wavefunction import SpatialOrder
+
+    device = distributed_device
+    if nvidia_arch(device) != (8, 9):
+        pytest.skip("Ada spatial inference")
+    pytest.importorskip("triton")
+    torch.manual_seed(765)
+    space = _sz(12, 8, 0)
+    budget = 12 << 20
+    model = SpinAdaptedNNBF(
+        space,
+        two_s=0,
+        hidden_sizes=(64,),
+        n_orbital_sets=3,
+        decomposition="singlet_quadrature",
+        memory_budget_bytes=budget,
+    ).to(device)
+    ids = torch.randint(space.index.dimension, (4097,), device=device)
+    shift = 2 * torch.arange(12, device=device)
+    codes = (space.index.unrank(ids) << shift).sum(1)
+    order = model.packed_spatial_order()
+    ordered, _, _ = order(codes)
+    rows = (ordered[:, None] >> shift) & 3
+    scale = torch.linspace(-2, 2, len(rows), dtype=torch.float64, device=device)
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "execution", "torch")
+        expected = model.amplitude(rows, log_scale=scale)
+
+    forwards, tiles = [], []
+    original = sa.spatial_forward
+
+    def record(module, x, *args, **kwargs):
+        forwards.append(len(x))
+        return original(module, x, *args, **kwargs)
+
+    def fallback(spatial, occupied, *args):
+        tiles.append(len(occupied))
+        assert args[-1] == budget
+        return None
+
+    monkeypatch.setattr(sa, "spatial_forward", record)
+    monkeypatch.setattr(sa, "indexed_spin_slater", fallback)
+    groups = next(order.groups(ordered, len(rows)))
+    with _inference_workspace(1 << 30):
+        actual = model._evaluate(rows, scale, row_cache={SpatialOrder: groups})
+    assert forwards == [len(groups[0])]
+    assert len(tiles) > 1 and sum(tiles) == len(rows)
+    torch.testing.assert_close(actual, expected, rtol=2e-11, atol=1e-13)

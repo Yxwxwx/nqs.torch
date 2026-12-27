@@ -486,7 +486,7 @@ class MultiState:
             )
         chunk = min(cap, workspace // row_bytes)
         neighbor_chunk = chunk
-        spatial_tile = 0
+        spatial_rows = 0
         action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
         if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
             # Connections scale with bra rows, while forward scratch scales with
@@ -502,13 +502,12 @@ class MultiState:
             ):
                 bound = max(bound, min(32768, capacity // 2))
                 # Avoid splitting a shared encoding again inside each column.
-                target = spatial_tile_rows(device)
                 if (
-                    target
+                    spatial_tile_rows(device)
                     and not torch.are_deterministic_algorithms_enabled()
                     and packed_spatial_order(self.model) is not None
                 ):
-                    spatial_tile = min(target, max_kets)
+                    spatial_rows = max_kets
             neighbor_chunk = max(chunk, min(bound, max_kets, capacity))
 
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
@@ -517,11 +516,20 @@ class MultiState:
             exact = self.action_method == "exact" or self.action_threshold <= 0
             neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
             # Keep the packed event budget (and therefore RNG blocks) unchanged.
-            if not exact and spatial_tile > neighbor_chunk:
-                extra = (spatial_tile - neighbor_chunk) * forward_row_bytes
-                if action_bytes + neighbor_workspace + extra <= workspace:
-                    neighbor_chunk = spatial_tile
-                    action_bytes += extra
+            if not exact and spatial_rows > neighbor_chunk:
+                # StateCollection evaluates heads in sequence. Only the shared inputs,
+                # completed log columns and the largest head's activations overlap.
+                row = forward_row_bytes
+                if type(self.model) is StateCollection and (heads := self.model.state_columns()):
+                    row = 4 * max(_forward_row_bytes(h, n_sites) for h in heads) + 64 * k
+                capacity = min(
+                    spatial_rows, (workspace - action_row_bytes - neighbor_workspace) // row
+                )
+                # Ordered charge readers need at least four forward tiles.
+                target = spatial_tile_rows(device, min(capacity, spatial_rows // 4))
+                if target and min(target, spatial_rows) <= capacity:
+                    neighbor_chunk = max(neighbor_chunk, min(target, spatial_rows))
+                    action_bytes = max(action_bytes, action_row_bytes + neighbor_chunk * row)
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
