@@ -58,8 +58,9 @@ def _product(
     N: tl.constexpr,
 ):
     # Each radix diagonal contains at most 10 * H products of magnitude <= 128**2.
+    diagonals: tl.constexpr = 11 if bias is None else 10
     sums = ()
-    for i in tl.static_range(11):
+    for i in tl.static_range(diagonals):
         sums += (tl.zeros((M, N), tl.int32),)
     for block in range(H // 64):
         k = block * 64 + tl.arange(0, 64)
@@ -69,7 +70,7 @@ def _product(
             left += (tl.load(x + (i * rows + row[:, None]) * H + k[None, :]),)
             right += (tl.load(w + (i * F + col[None, :]) * H + k[:, None]),)
         updated = ()
-        for i in tl.static_range(11):
+        for i in tl.static_range(diagonals):
             acc = sums[i]
             for j in tl.static_range(i + 1):
                 if j < 10 and i - j < 10:
@@ -78,19 +79,22 @@ def _product(
         sums = updated
     hi = _word(sums[0], sums[1], sums[2], sums[3])
     mid = _word(sums[4], sums[5], sums[6], sums[7])
-    lo = (sums[8].to(tl.int64) << 16) + (sums[9].to(tl.int64) << 8) + sums[10]
-    tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 24), mid.to(tl.float64))
+    lo = (sums[8].to(tl.int64) << 8) + sums[9]
     power = tl.load(xp + row)[:, None] + tl.load(wp + col)[None, :]
     ok = tl.abs(power) <= 900
     # Add bias before the low word to preserve cancellation against the leading part.
     scale = ((tl.where(ok, power, 0).to(tl.int64) + 1023 - 40) << 52).to(tl.float64, bitcast=True)
     if bias is None:
+        lo = (lo << 8) + sums[10]
+        tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 24), mid.to(tl.float64))
+        threshold = tl.where(H <= 512, 262144.0, tl.where(H <= 1024, 524288.0, 1048576.0))
         top = hi.to(tl.float64) * scale
     else:
+        # The ten-diagonal projection bounds the omitted tail by 9*H*128²*2^-96*256/255.
+        tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 16), mid.to(tl.float64))
+        threshold = 12288.0 * H
         top = tl.fma(hi.to(tl.float64), scale, tl.load(bias + col)[None, :])
     y = tl.fma(tail, scale / (1 << 32), top)
-    # Doubling the inner dimension also doubles the worst-case discarded tail.
-    threshold = tl.where(H <= 512, 262144.0, tl.where(H <= 1024, 524288.0, 1048576.0))
     ok &= (tl.abs(y) >= scale * threshold) & (tl.abs(y) < float("inf"))
     return y, ok
 

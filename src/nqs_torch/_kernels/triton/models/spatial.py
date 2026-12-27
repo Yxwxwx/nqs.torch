@@ -39,7 +39,11 @@ def _project(
 ):
     site = tl.program_id(1)
     start = tl.program_id(0) * M
-    slot = tl.program_id(0) + tl.num_programs(0) * (site + tl.num_programs(1) * tl.program_id(2))
+    # Four smaller retry tiles share one flag from the integer pass.
+    split: tl.constexpr = 2 if RETRY else 1
+    slot = tl.program_id(0) // split + (tl.num_programs(0) // split) * (
+        site + tl.num_programs(1) * (tl.program_id(2) // split)
+    )
     if RETRY:
         if not tl.load(flags + slot):
             return
@@ -57,6 +61,8 @@ def _project(
     if RETRY:
         # Only replace failed entries. Atomic list ordering must not change a neighbor's result.
         prior = tl.load(dest, valid, 0.0)
+        if tl.sum((prior != prior).to(tl.int32)) == 0:
+            return
         value = tl.zeros((M, N), tl.float64)
         for block in range(H // 16):
             k = block * 16 + tl.arange(0, 16)
@@ -109,10 +115,11 @@ def occupied_projection(x, weight, bias, occupations, order, workspace):
                 width,
                 order,
                 x.shape[1],
-                m,
-                n,
             )
-            _project[grid](a, b, xp, wp, *args, False, num_warps=2, num_stages=1)
-            _project[grid](x[part], weight, None, None, *args, True, num_warps=2, num_stages=1)
+            _project[grid](a, b, xp, wp, *args, m, n, False, num_warps=2, num_stages=1)
+            retry = grid[0] * 2, sites, grid[2] * 2
+            _project[retry](
+                x[part], weight, None, None, *args, m // 2, n // 2, True, num_warps=1, num_stages=1
+            )
             del args, a, xp, indices, counts, flags
     return result

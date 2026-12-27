@@ -1951,6 +1951,49 @@ def test_spatial_product_digits_and_guarded_retries(distributed_device, monkeypa
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_spatial_projection_cancellation_across_retry_quadrants(distributed_device):
+    from fractions import Fraction
+
+    from nqs_torch._backend import nvidia_arch
+
+    if nvidia_arch(distributed_device) != (8, 9):
+        pytest.skip("requires Ada")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models.spatial import occupied_projection
+
+    gen = torch.Generator(device=distributed_device).manual_seed(101)
+    opts = dict(dtype=torch.float64, device=distributed_device)
+    rows, sites, order, sets = 67, 13, 5, 5
+    occupied = torch.ones((rows, sites), device=distributed_device, dtype=torch.int64)
+    occupied[1::2, 1:] = 0
+    for width in (128, 320, 512):
+        x = torch.empty(rows, width, **opts).uniform_(0.125, 0.375, generator=gen)
+        w = torch.empty(sets * sites * order, width, **opts).uniform_(0.125, 0.375, generator=gen)
+        bias = torch.zeros(len(w), **opts)
+        x[:, 0] = w[:, 0] = 0.3125  # Both row scales are exactly one.
+        threshold = 12288 * width * 2.0**-40
+        exact = {}
+        for i, j in ((0, 0), (17, 9), (33, 17), (63, 24)):
+            col = (j // order * sites) * order + j % order
+            dot = sum(
+                Fraction(a) * Fraction(b)
+                for a, b in zip(x[i].tolist(), w[col].tolist(), strict=True)
+            )
+            bias[col] = -float(dot) + 1.01 * threshold
+            exact[i, col] = dot + Fraction(float(bias[col]))
+            # Force the other half of this tile to retry without changing accepted dots.
+            x[i ^ 16, 3] = 2.0**-80
+        actual = occupied_projection(x, w, bias, occupied, order, 1 << 26)
+        for pos, expected in exact.items():
+            assert expected > threshold
+            assert abs(Fraction(float(actual[pos])) - expected) <= 4 * 2**-53 * float(expected)
+        dense = torch.nn.functional.linear(x, w, bias).view(rows, sets, sites, order)
+        ref = dense.masked_fill(occupied[:, None, :, None] == 0, 0)
+        torch.testing.assert_close(actual.view_as(dense), ref, rtol=2e-13, atol=2e-13)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypatch):
     from nqs_torch import _native
     from nqs_torch.models._ops import _spatial_factors

@@ -40,22 +40,27 @@ precision overrides and insufficient workspace retain the ordinary paths.
 Use `execution="torch"` on the model to request the PyTorch implementation.
 
 Each input and weight row has a power-of-two scale. Ten signed base-256 digits
-encode each scaled input exactly. Eleven product diagonals accumulate in
-int32, with at most $10\cdot512\cdot128^2$ per diagonal. Reconstruction
-adds the bias in FP64 before the low part. In units of the two scales'
-product the omitted tail is below $3.33\cdot10^{-24}$ and the low part
-is below $1.51\cdot10^{-7}$. An accepted output has magnitude at least
-$2^{-22}$ in these units. Combining the tail with the three FP64 roundings
-gives a relative error below $4\cdot2^{-53}$ for that affine output.
+encode each scaled input exactly. The occupied projection accumulates the
+first ten product diagonals in int32, with at most $10H\cdot128^2$ per
+diagonal for hidden width $H$. Reconstruction adds the bias in FP64
+before the low part. In units of the two scales' product, the minimum
+accepted magnitude is $T=12288H\cdot2^{-40}$. The omitted tail is bounded
+by $9H\cdot128^2\cdot2^{-96}\cdot256/255 < 1.51\cdot2^{-53}T$.
+The low part is smaller than $0.027T$. Including the three FP64 roundings
+gives a relative error below $4\cdot2^{-53}$ for each accepted output.
 Unsafe exponents, inexact encodings, cancellation below the threshold
-and nonfinite results trigger a direct FP64 dot product for affected entries.
+and nonfinite results trigger a direct FP64 dot product for affected entries
+in 16 by 8 subtiles. A retry leaves neighboring accepted values untouched.
 Determinants near nodes can amplify orbital errors. This bound covers only
 the affine map. The sampler and optimizer still operate in their original dtypes.
 
 ## Real sample Gram matrices in FP64
 
 After moment initialization, replicated affine factors on SM89 can use the
-same expansion for $A A^\mathsf{T}$ and $D D^\mathsf{T}$. Each rank uses the
+same ten-digit inputs for $A A^\mathsf{T}$ and $D D^\mathsf{T}$. These
+products retain eleven diagonals. Through width 512 the omitted tail
+is below $3.33\cdot10^{-24}$ and the minimum magnitude is $2^{-22}$.
+Each rank uses the
 smallest available panel budget across replicas. For 1,792 to 8,192 rows
 aligned to 128, each feature block of width 32 through $\min(1024,n/2)$
 can use a panel padded to a multiple of 64. Above width 512 the accumulation
