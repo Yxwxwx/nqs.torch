@@ -494,6 +494,23 @@ def use_triangular_solve(factor, rhs):
     return _large_fp64_system(factor, rhs)
 
 
+def cholesky_panel_width(n):
+    """Panel size for aligned replicated FP64 systems, shared across ranks."""
+    if 3584 <= n <= 8192 and n % 32 == 0:
+        return 128 if n < 7168 else 256
+    return 0
+
+
+def use_panel_cholesky(matrix, rhs):
+    return (
+        _large_fp64_system(matrix, rhs)
+        and matrix.shape == (len(rhs),) * 2
+        and not (matrix.is_neg() or rhs.is_neg())
+        and use_gram_products(matrix.device)
+        and has_triton()
+    )
+
+
 def use_triton_gram_center(gram, weights, components):
     """Center and weight one contiguous, real sample Gram in a single pass."""
     return (

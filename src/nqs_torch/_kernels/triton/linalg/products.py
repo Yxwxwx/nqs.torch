@@ -104,7 +104,9 @@ def _digits(x, shift=None):
 
 
 @triton.jit
-def _panel(out, x, y, a, b, xp, yp, flags, rows, cols, H, LOWER: tl.constexpr, RETRY: tl.constexpr):
+def _panel(
+    out, x, y, a, b, xp, yp, flags, rows, cols, H, lda, LOWER: tl.constexpr, RETRY: tl.constexpr
+):
     tl.multiple_of(H, 64)
     i = tl.program_id(0) * 32
     j = tl.program_id(1) * 16
@@ -117,7 +119,10 @@ def _panel(out, x, y, a, b, xp, yp, flags, rows, cols, H, LOWER: tl.constexpr, R
             return
     row = i + tl.arange(0, 32)
     col = j + tl.arange(0, 16)
-    destination = out + row[:, None] * cols + col[None, :]
+    if lda is None:
+        destination = out + row[:, None] * cols + col[None, :]
+    else:
+        destination = out + row[:, None] + col[None, :] * lda
     valid = row[:, None] >= col[None, :] if LOWER else tl.full((32, 16), 1, tl.int1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
@@ -127,27 +132,40 @@ def _panel(out, x, y, a, b, xp, yp, flags, rows, cols, H, LOWER: tl.constexpr, R
             left = tl.load(x + row[:, None] * H + k[None, :])
             right = tl.load(y + col[None, :] * H + k[:, None])
             value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
-        tl.store(destination, value, old != old)
+        if lda is None:
+            tl.store(destination, value, old != old)
+        else:
+            tl.store(destination, old - value, valid)
     else:
         result, ok = _product(a, b, xp, yp, None, row, col, rows, cols, H, 32, 16)
-        tl.store(destination, tl.where(ok, result, float("nan")), valid)
-        tl.store(flags + slot, tl.sum((valid & ~ok).to(tl.int32)) != 0)
+        failed = tl.sum((valid & ~ok).to(tl.int32)) != 0
+        tl.store(flags + slot, failed)
+        if lda is None:
+            tl.store(destination, tl.where(ok, result, float("nan")), valid)
+        elif not failed:
+            # Leave a failed tile intact for one FP64 subtraction on retry.
+            old = tl.load(destination, valid, 0.0)
+            tl.store(destination, old - result, valid)
 
 
-def _panels(out, x, y, shift, grid):
+def _panels(out, x, y, shift, grid, lda=None):
     m, h = x.shape
     a, xp = _digits(x, shift)
     b, yp = (a, xp) if shift is None else _digits(y, -shift)
     flags = out.new_empty(grid, dtype=torch.bool)
-    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, shift is None)
+    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, shift is None)
     for retry in (False, True):
         _panel[grid](*args, retry, num_warps=2, num_stages=1)
 
 
-def lower_product_(out, rows, workspace):
-    """Fill only the lower triangle when the padded panel and retry metadata fit."""
+def lower_product_(out, rows, workspace, *, subtract=False):
+    """Fill a row-major lower triangle or update a column-major Cholesky submatrix."""
     n, width = rows.shape
-    if n % 32 or not 32 <= width <= 1024:
+    if not n or n % 32 or not 32 <= width <= 1024 or out.shape != (n, n):
+        return False
+    if subtract and (out.stride(0) != 1 or not n <= out.stride(1) < 2**31 // n):
+        return False
+    if not subtract and not out.is_contiguous():
         return False
     h = triton.cdiv(width, 64) * 64
     grid = n // 32, n // 16
@@ -156,7 +174,7 @@ def lower_product_(out, rows, workspace):
         return False
     with torch.cuda.device(rows.device):
         x = torch.nn.functional.pad(rows, (0, h - width)) if h != width else rows.contiguous()
-        _panels(out, x, x, None, grid)
+        _panels(out, x, x, None, grid, out.stride(1) if subtract else None)
     return True
 
 

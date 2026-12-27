@@ -234,6 +234,61 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
         exact = sum(Fraction(x) * Fraction(y) for x, y in zip(*rows[:2].tolist(), strict=True))
         assert abs(float(out[1, 0]) - float(exact)) <= 4 * ulp(float(exact))
 
+        # One rejected dot must leave the entire live tile available for a single retry.
+        backing = rows.new_full((n + 13, n + 13), 1.0)
+        lower = backing.T[13:, 13:]
+        assert not lower_product_(out, rows, budget, subtract=True)
+        assert not lower_product_(lower, rows, budget - 1, subtract=True)
+        assert (backing == 1).all()
+        assert lower_product_(lower, rows, budget, subtract=True)
+        torch.testing.assert_close(
+            lower, 1 - expected.tril(), rtol=3e-12, atol=2e-12, equal_nan=True
+        )
+        assert lower[6, 5] == 1 - 2.0**-42
+        assert (backing[:13] == 1).all() and (backing[:, :13] == 1).all()
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_replicated_cholesky_panels_verify_original_shift_and_retry(
+    distributed_device, monkeypatch
+):
+    from nqs_torch.optimizer import _gram
+
+    parallel = SampleParallel(dist.group.WORLD)
+    n = 3616  # A final short panel.
+    opts = dict(dtype=torch.float64, device=distributed_device)
+    positions = torch.arange(n, **opts)
+    rhs = positions.sin()
+    if not _gram.use_panel_cholesky(rhs[:, None].expand(n, n), rhs):
+        pytest.skip("Ada panel Cholesky")
+    generator = torch.Generator(device=distributed_device).manual_seed(179)
+    design = torch.randn((n, 47), **opts, generator=generator) / 8
+    matrix = design @ design.T
+    shift = 0.125
+    matrix.diagonal().add_(shift)
+    saved = matrix.clone()
+    # Solve the equivalent small parameter-space equation independently.
+    normal = design.T @ design
+    normal.diagonal().add_(shift)
+    expected = (rhs - design @ torch.linalg.solve(normal, design.T @ rhs)) / shift
+    width = _gram.cholesky_panel_width(n)
+    result = _gram._checked_panel_solve(matrix, rhs, width, 1e-8)
+    torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
+    assert _gram._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
+    assert torch.equal(matrix, saved) and torch.equal(rhs, positions.sin())
+    private = matrix.T.clone()
+    private[0, 0] = -1
+    assert _gram._solve_workspace(private, rhs) is None
+
+    def decline(*args):
+        return None if parallel.rank == 0 else torch.zeros_like(rhs)
+
+    monkeypatch.setattr(_gram, "_checked_panel_solve", decline)
+    result, steps = _gram.solve_shifted(matrix, rhs, parallel, "cholesky", 1e-8, 1)
+    assert steps == 1 and torch.equal(matrix, saved)
+    torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
+
 
 @pytest.mark.distributed
 @torch.no_grad()

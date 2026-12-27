@@ -74,6 +74,16 @@ the minimum accepted magnitude is $2^{-20}$, with at most
 $10\cdot2048\cdot128^2$ per integer diagonal. Globally replicated adjoints
 use the smallest available workspace on any rank.
 
+On SM89, a real replicated Cholesky solve of order 3,584 through 8,192
+aligned to 32 can also use these products for the trailing updates. Each
+diagonal block and triangular solve stays in FP64. A rejected tile is
+subtracted exactly once using its original FP64 panel. The private factor
+and temporary panels fit the existing three-matrix allowance. A failed
+pivot or residual check on any rank triggers a collective retry. A direct
+solve must reach a relative residual of at most the smaller of $10^{-11}$
+and one tenth of the requested tolerance. Reduced systems are checked
+against their original shifted equations before acceptance.
+
 ## Certified INT8 Tensor Core projection (`certified_projection`)
 
 On RTX 4090 D (SM89, PyTorch 2.12/2.14, CUDA 12.6 + Triton), `PrecisionPolicy.certified_projection()` accelerates large real unrestricted `float64` `NNBF` occupied-row projections using INT8 Tensor Cores (`int32` tile accumulation + `float64` reconstruction) with a strict per-configuration determinant error bound: any row whose estimated log-magnitude bound exceeds `1e-9`—including near-node or sign-uncertain configurations—is automatically recomputed in `float64`:

@@ -8,7 +8,13 @@ import torch
 import torch.distributed as dist
 
 from .._backend import nvidia_arch
-from .._dispatch import use_gram_overlap, use_gram_refinement, use_repeated_gram
+from .._dispatch import (
+    cholesky_panel_width,
+    use_gram_overlap,
+    use_gram_refinement,
+    use_panel_cholesky,
+    use_repeated_gram,
+)
 from .._precision.failure import NumericalSolverError, before_collective, optional_collective
 from ..distributed import SampleParallel
 from .solver import (
@@ -109,7 +115,29 @@ def _factor_workspace(matrix):
     return not (info.any() if info.ndim else info)
 
 
+def _panel_solve(work, rhs, width):
+    """Factor a private column-major matrix, using the third Gram buffer for updates."""
+    from .._kernels.triton.linalg.products import lower_product_
+
+    n = len(work)
+    status = rhs.new_empty((n + width - 1) // width, dtype=torch.int32)
+    for lo in range(0, n, width):
+        hi = min(n, lo + width)
+        diag = work[lo:hi, lo:hi]
+        torch.linalg.cholesky_ex(diag, out=(diag, status[lo // width]))
+        if hi < n:
+            panel = work[hi:, lo:hi]
+            torch.linalg.solve_triangular(diag, panel.T, upper=False, out=panel.T)
+            if not lower_product_(work[hi:, hi:], panel, 8 * n * n, subtract=True):
+                return None
+    return None if status.any() else _solve_factor(work, rhs)
+
+
 def _solve_workspace(matrix, rhs):
+    width = cholesky_panel_width(len(rhs))
+    if width and matrix.stride(0) == 1 and use_panel_cholesky(matrix, rhs):
+        # Both reduced systems are checked against the original equation by the caller.
+        return _panel_solve(matrix, rhs, width)
     return _solve_factor(matrix, rhs) if _factor_workspace(matrix) else None
 
 
@@ -146,6 +174,18 @@ def refine_gram(gram, rhs, tolerance, max_steps):
     return _refine(factor, rhs, gram.mv, min(2e-13, tolerance * 0.01), max_steps)
 
 
+def _checked_panel_solve(gram, rhs, width, tolerance):
+    if not use_panel_cholesky(gram, rhs):
+        return None
+    work = gram.T.clone(memory_format=torch.contiguous_format).T
+    result = _panel_solve(work, rhs, width)
+    if result is not None and relative_norm(gram @ result - rhs, rhs) <= min(
+        1e-11, 0.1 * tolerance
+    ):
+        return result
+    return None
+
+
 def solve_shifted(gram, rhs, parallel, method, tolerance, max_steps):
     """Solve the same shifted matrix on all ranks, retrying in FP64 together."""
     if method == "refine32":
@@ -154,6 +194,12 @@ def solve_shifted(gram, rhs, parallel, method, tolerance, max_steps):
         )
         if result is not None:
             return result
+    elif rhs.is_cuda and (width := cholesky_panel_width(len(rhs))):
+        result, _ = optional_collective(
+            _checked_panel_solve, parallel, gram.device, gram, rhs, width, tolerance
+        )
+        if result is not None:
+            return result, 1
     return before_collective(positive_definite, gram, rhs), 1
 
 
