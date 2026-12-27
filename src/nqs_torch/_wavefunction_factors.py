@@ -72,15 +72,20 @@ def _factor_adjoint(blocks, target, n_parameters):
     return vector
 
 
-def _write_factor_adjoint(vector, blocks, target):
+def _write_factor_adjoint(vector, blocks, target, *, panel_bytes=0):
     """Write disjoint parameter slices of an affine adjoint."""
+    if panel_bytes:
+        from ._kernels.triton.linalg.products import adjoint_product_
+
     for activations, delta, weight, biases in blocks:
         if target.shape[1] == 1:
             weighted = delta[:, 0, :] * target[:, 0, None]
         else:
             weighted = (delta * target[:, :, None]).sum(dim=1)
         if weight is not None:
-            vector[weight].copy_((weighted.T @ activations.to(weighted.dtype)).flatten())
+            out = vector[weight]
+            if not panel_bytes or not adjoint_product_(out, weighted, activations, panel_bytes):
+                out.copy_((weighted.T @ activations.to(weighted.dtype)).flatten())
         if biases:
             bias_value = weighted.sum(0)
             for bias in biases:

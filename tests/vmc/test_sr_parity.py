@@ -236,6 +236,47 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
 
 
 @pytest.mark.distributed
+@torch.no_grad()
+def test_balanced_affine_adjoint_preserves_samples_and_retry_inputs(distributed_device):
+    from nqs_torch._backend import nvidia_arch
+
+    device = distributed_device
+    if nvidia_arch(device) != (8, 9):
+        pytest.skip("Ada integer products")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.linalg.products import adjoint_product_
+
+    gen = torch.Generator(device=device).manual_seed(931)
+    m, n = 160, 144
+    for h in (512, 960, 1920, 2048):
+        # The unscaled integers and their sums fit exactly in binary64.
+        values = torch.randint(-128, 128, (h, m + n + 3), device=device, generator=gen).double()
+        left, right = values[:, :m], values[:, m + 3 :]
+        powers = torch.randint(-300, 301, (h, 1), device=device, generator=gen)
+        delta = torch.ldexp(left, powers)
+        activations = right.clone()
+        right.copy_(torch.ldexp(activations, -powers))
+        expected = left.T @ activations
+        out = delta.new_full((m, n), -913)
+        budget = (m + n) * (18 * h + 4) + 16 * h + m * n // 512
+        assert not adjoint_product_(out, delta, right, budget - 1)
+        assert not adjoint_product_(out, delta[:-1], right[:-1], budget)
+        assert not adjoint_product_(out.T, delta, right, budget)
+        assert not adjoint_product_(out, delta.float(), right, budget)
+        assert (out == -913).all()
+        assert adjoint_product_(out, delta, right, budget)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    # One nonzero vanishes under equilibration. Retry using the original inputs.
+    delta[:, 0] = 0
+    delta[0, 0], delta[0, 1], right[0, 0] = 2.0**-1070, 2.0**590, 2.0**400
+    before = delta.clone(), right.clone()
+    assert adjoint_product_(out, delta, right, budget)
+    assert out[0, 0] == 2.0**-670
+    assert torch.equal(delta, before[0]) and torch.equal(right, before[1])
+
+
+@pytest.mark.distributed
 def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, monkeypatch):
     from nqs_torch import _native
     from nqs_torch._wavefunction_factors import _factor_gram_kernel

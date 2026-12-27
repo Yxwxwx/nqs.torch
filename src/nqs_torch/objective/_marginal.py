@@ -4,7 +4,12 @@ from functools import partial
 
 import torch
 
-from nqs_torch._dispatch import use_column_gram, use_triton_gram_mix
+from nqs_torch._dispatch import (
+    use_column_gram,
+    use_gram_products,
+    use_nvidia_triton,
+    use_triton_gram_mix,
+)
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch._wavefunction_factors import (
@@ -185,6 +190,11 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
     k = psi.shape[1]
     cached = None
 
+    def panel_bytes(available):
+        if available > 0 and use_gram_products(x.device) and use_nvidia_triton(x.device):
+            return available
+        return 0
+
     def plan():
         states = state_columns(family)
         if states is None or len(states) != k:
@@ -250,14 +260,16 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         if planned is None:
             return None
         heads, slices, width = planned
-        if 8 * (3 * len(x) * width + 4 * layout.n_parameters) > budget:
+        peak = 8 * (3 * len(x) * width + 4 * layout.n_parameters)
+        if peak > budget:
             return None
         rows = pack(heads, width)
         if rows is None:
             return None
         result = psi.new_empty(layout.n_parameters)
+        panel = panel_bytes(budget - peak)
         for i, column in enumerate(blocks(rows, heads, slices)):
-            _write_factor_adjoint(result, column, cotangent[:, i : i + 1])
+            _write_factor_adjoint(result, column, cotangent[:, i : i + 1], panel_bytes=panel)
         cached = rows
         return result
 
@@ -293,6 +305,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         padded = max(counts) // k * parallel.size
         copies = 1 if fused else 2
         peak = 8 * (6 * padded * width + n * n * (copies * k * k + k + 3) + 2 * k**3)
+        retained = solve_bytes + 8 * n * (width + 4 * k)
 
         def local_rows():
             if budget < peak:
@@ -305,11 +318,13 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             local_rows,
             parallel,
             x.device,
-            metadata=(width,),
+            metadata=(width, panel_bytes(budget - max(peak, retained))),
         )
         saved = None
-        if rows is None or any(size != (width,) for size in sizes):
+        if rows is None or any(size != width for size, _ in sizes):
             return None
+        # Replicas lift the coefficients independently and must choose the same arithmetic.
+        panel = min(available for _, available in sizes)
         data = parallel.gather_vector(
             rows.flatten(), [c // k * width for c in counts], prepare=before_collective
         ).view(n, width)
@@ -326,9 +341,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
             grams = data.new_zeros((k, n, n))
             # The same factors implement the transpose after the dual solve.
             # Only keep their backing storage if it fits alongside Cholesky.
-            keep = solve_bytes + 8 * n * (width + 4 * k) <= budget and not any(
-                flag for flag, _, _ in flags
-            )
+            keep = retained <= budget and not any(flag for flag, _, _ in flags)
             columns = list(blocks(data, heads, slices))
             for column, head, gram in zip(columns, heads, grams, strict=True):
                 for (a, delta, _, _), (_, _, bias) in zip(column, head.widths, strict=True):
@@ -356,7 +369,7 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
                 cot = ((c - q @ (q.T @ c)) @ whitening.T) * reduction**0.5
                 result = c.new_empty(layout.n_parameters)
                 for i, column in enumerate(columns):
-                    _write_factor_adjoint(result, column, cot[:, i : i + 1])
+                    _write_factor_adjoint(result, column, cot[:, i : i + 1], panel_bytes=panel)
                 return result
 
             return matrix, lift if keep else None

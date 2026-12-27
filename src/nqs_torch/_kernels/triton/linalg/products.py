@@ -1,4 +1,4 @@
-"""Guarded integer partial products for FP64 affine and symmetric maps on Ada."""
+"""Guarded integer partial products for FP64 affine maps, Grams and adjoints on Ada."""
 
 import torch
 import triton
@@ -7,10 +7,14 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit(do_not_specialize=["rows"])
-def _split(x, digits, powers, rows, H, B: tl.constexpr):
+def _split(x, digits, powers, rows, H, shift, B: tl.constexpr):
     row = tl.program_id(0)
     k = tl.arange(0, B)
     value = tl.load(x + row * H + k, k < H, 0.0)
+    if shift is not None:
+        # The exponent guard below catches subnormals and overflow, but not a lost nonzero.
+        adjusted = libdevice.ldexp(value, tl.load(shift + k, k < H, 0))
+        value = tl.where((value != 0) & (adjusted == 0), float("nan"), adjusted)
     bits = tl.abs(value).to(tl.uint64, bitcast=True)
     exponent = (bits >> 52).to(tl.int32)
     maximum = tl.max(bits, 0)
@@ -86,47 +90,58 @@ def _product(
         top = tl.fma(hi.to(tl.float64), scale, tl.load(bias + col)[None, :])
     y = tl.fma(tail, scale / (1 << 32), top)
     # Doubling the inner dimension also doubles the worst-case discarded tail.
-    threshold = tl.where(H <= 512, 262144.0, 524288.0)
+    threshold = tl.where(H <= 512, 262144.0, tl.where(H <= 1024, 524288.0, 1048576.0))
     ok &= (tl.abs(y) >= scale * threshold) & (tl.abs(y) < float("inf"))
     return y, ok
 
 
-def _digits(x):
+def _digits(x, shift=None):
     rows, width = x.shape
     digits = x.new_empty((10, rows, width), dtype=torch.int8)
     powers = x.new_empty((rows,), dtype=torch.int32)
-    _split[(rows,)](x, digits, powers, rows, width, triton.next_power_of_2(width))
+    _split[(rows,)](x, digits, powers, rows, width, shift, triton.next_power_of_2(width))
     return digits, powers
 
 
 @triton.jit
-def _lower(out, x, digits, powers, flags, rows, H, RETRY: tl.constexpr):
+def _panel(out, x, y, a, b, xp, yp, flags, rows, cols, H, LOWER: tl.constexpr, RETRY: tl.constexpr):
     tl.multiple_of(H, 64)
     i = tl.program_id(0) * 32
     j = tl.program_id(1) * 16
-    if i + 32 <= j:
-        return
+    if LOWER:
+        if i + 32 <= j:
+            return
     slot = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
     if RETRY:
         if not tl.load(flags + slot):
             return
     row = i + tl.arange(0, 32)
     col = j + tl.arange(0, 16)
-    destination = out + row[:, None] * rows + col[None, :]
-    valid = row[:, None] >= col[None, :]
+    destination = out + row[:, None] * cols + col[None, :]
+    valid = row[:, None] >= col[None, :] if LOWER else tl.full((32, 16), 1, tl.int1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
         value = tl.zeros((32, 16), tl.float64)
         for block in range(H // 16):
             k = block * 16 + tl.arange(0, 16)
-            a = tl.load(x + row[:, None] * H + k[None, :])
-            b = tl.load(x + col[None, :] * H + k[:, None])
-            value = tl.dot(a, b, value, input_precision="ieee", out_dtype=tl.float64)
+            left = tl.load(x + row[:, None] * H + k[None, :])
+            right = tl.load(y + col[None, :] * H + k[:, None])
+            value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
         tl.store(destination, value, old != old)
     else:
-        result, ok = _product(digits, digits, powers, powers, None, row, col, rows, rows, H, 32, 16)
+        result, ok = _product(a, b, xp, yp, None, row, col, rows, cols, H, 32, 16)
         tl.store(destination, tl.where(ok, result, float("nan")), valid)
         tl.store(flags + slot, tl.sum((valid & ~ok).to(tl.int32)) != 0)
+
+
+def _panels(out, x, y, shift, grid):
+    m, h = x.shape
+    a, xp = _digits(x, shift)
+    b, yp = (a, xp) if shift is None else _digits(y, -shift)
+    flags = out.new_empty(grid, dtype=torch.bool)
+    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, shift is None)
+    for retry in (False, True):
+        _panel[grid](*args, retry, num_warps=2, num_stages=1)
 
 
 def lower_product_(out, rows, workspace):
@@ -141,8 +156,37 @@ def lower_product_(out, rows, workspace):
         return False
     with torch.cuda.device(rows.device):
         x = torch.nn.functional.pad(rows, (0, h - width)) if h != width else rows.contiguous()
-        a, powers = _digits(x)
-        flags = rows.new_empty(grid, dtype=torch.bool)
-        for retry in (False, True):
-            _lower[grid](out, x, a, powers, flags, n, h, retry, num_warps=2, num_stages=1)
+        _panels(out, x, x, None, grid)
+    return True
+
+
+def adjoint_product_(out, delta, activations, workspace):
+    """Write D.T @ A, balancing each sample by reciprocal powers of two."""
+    h, m = delta.shape
+    n = activations.shape[1]
+    if (
+        not 512 <= h <= 2048
+        or h % 64
+        or not 128 <= m <= 8192
+        or not 128 <= n <= 8192
+        or m % 32
+        or n % 16
+        or len(activations) != h
+        or out.numel() != m * n
+        or not out.is_contiguous()
+        or any(
+            t.dtype != torch.float64 or t.device != out.device or t.is_neg() or t.requires_grad
+            for t in (out, delta, activations)
+        )
+    ):
+        return False
+    grid = m // 32, n // 16
+    if (m + n) * (18 * h + 4) + 16 * h + grid[0] * grid[1] > workspace:
+        return False
+    with torch.cuda.device(out.device):
+        ex = torch.frexp(delta.abs().amax(1)).exponent
+        ey = torch.frexp(activations.abs().amax(1)).exponent
+        shift = (ey - ex) // 2
+        x, y = delta.T.contiguous(), activations.T.contiguous()
+        _panels(out, x, y, shift, grid)
     return True

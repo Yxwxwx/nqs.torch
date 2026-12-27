@@ -65,6 +65,15 @@ the assembled metric or the solution of an ill-conditioned system. Small
 budgets retain the cuBLAS triangular update. The solver and damping stay
 unchanged.
 
+The FP64 affine adjoint $D^\mathsf{T}A$ can reuse these panels for real
+multi-state factors. Sample counts from 512 to 2,048 must be multiples of 64.
+Each sample is balanced with opposite powers of two before the expansion.
+A nonzero lost to underflow, subnormal scaled value or overflow triggers
+recomputation from the original FP64 inputs. For more than 1,024 samples
+the minimum accepted magnitude is $2^{-20}$, with at most
+$10\cdot2048\cdot128^2$ per integer diagonal. Globally replicated adjoints
+use the smallest available workspace on any rank.
+
 ## Certified INT8 Tensor Core projection (`certified_projection`)
 
 On RTX 4090 D (SM89, PyTorch 2.12/2.14, CUDA 12.6 + Triton), `PrecisionPolicy.certified_projection()` accelerates large real unrestricted `float64` `NNBF` occupied-row projections using INT8 Tensor Cores (`int32` tile accumulation + `float64` reconstruction) with a strict per-configuration determinant error bound: any row whose estimated log-magnitude bound exceeds `1e-9`—including near-node or sign-uncertain configurations—is automatically recomputed in `float64`:
