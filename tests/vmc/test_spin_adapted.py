@@ -1428,3 +1428,106 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
         torch.testing.assert_close(spatial_forward(net, x, "torch"), ref, rtol=0, atol=0)
         assert calls == [len(x)]
         calls.clear()
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_occupied_projection_matches_fp64_dense_for_partial_tiles(native_namespace):
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device=device).manual_seed(218)
+    op = native_namespace.occupied_projection
+    for width, order in ((16, 8), (24, 6), (32, 8), (40, 10), (48, 16), (56, 14), (64, 8)):
+        batch, sites, features = 197, 13, 80
+        a, w, b = (
+            torch.randn(shape, dtype=torch.float64, device=device, generator=gen)
+            for shape in ((batch, features), (sites * width, features), (sites * width,))
+        )
+        occupation = torch.randint(3, (batch, sites), device=device, generator=gen)
+        occupation[:, 0] = 0
+        occupation[:, 1] = 2
+        occupation[1:, 2] = 0
+        occupation[0, 2] = 1
+        active = (
+            (occupation[:, None, :, None] != 0)
+            .expand(-1, width // order, -1, order)
+            .reshape(batch, -1)
+        )
+        ref = torch.where(active, torch.nn.functional.linear(a, w, b), 0)
+        actual = op(a, w, b, occupation, order)
+        torch.testing.assert_close(actual, ref, atol=1e-12, rtol=1e-13)
+        assert not actual[~active].count_nonzero()
+    assert op(a[:0], w, b, occupation[:0], order).shape == (0, len(b))
+    with pytest.raises(RuntimeError, match="feature width"):
+        op(a[:, 1:].contiguous(), w[:, 1:].contiguous(), b, occupation, order)
+    with pytest.raises(RuntimeError, match="orbital columns"):
+        op(a, w, b, occupation, 3)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        op(a, w, b, occupation.to(torch.int32), order)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch.models._ops._spatial_factors import spatial_forward
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta spatial projection")
+    native = _native.native_operator
+    op = native(device, "occupied_projection")
+    if op is None:
+        pytest.skip("requires native occupied projection")
+    calls = []
+
+    def lookup(device, name):
+        if name != "occupied_projection":
+            return native(device, name)
+
+        def project(*args):
+            calls.append(len(args[0]))
+            return op(*args)
+
+        return project
+
+    torch.manual_seed(711)
+    sites, order, sets = 24, 8, 4
+    model = SpinAdaptedNNBF(
+        _sz(sites, order, 0),
+        two_s=0,
+        n_orbital_sets=sets,
+        hidden_sizes=(512,),
+        decomposition="singlet_quadrature",
+    ).to(device)
+    x = torch.randint(3, (4177, sites), device=device)
+    net = model.backbone
+    ref = net(x)
+    monkeypatch.setattr(_native, "native_operator", lookup)
+    out = spatial_forward(net, x, "auto", order=order, budget=1 << 30)
+    assert calls == [len(x)]
+    torch.testing.assert_close(
+        out, torch.where(x[:, None, :, None] != 0, ref, 0), atol=2e-13, rtol=1e-13
+    )
+    for execution, limit in (("torch", 1 << 30), ("auto", 1)):
+        torch.testing.assert_close(
+            spatial_forward(net, x, execution, order=order, budget=limit), ref, atol=0, rtol=0
+        )
+    with net[-2].register_forward_hook(lambda m, a, v: v * 2):
+        torch.testing.assert_close(
+            spatial_forward(net, x, "auto", order=order, budget=1 << 30), 2 * ref
+        )
+    assert calls == [len(x)]
+    # Compare the complete spin sum with dense execution on these same physical states.
+    gen = torch.Generator(device=device).manual_seed(501)
+    ids = torch.randint(model.space.index.dimension, (7103,), generator=gen, device=device)
+    rows = model.space.index.unrank(ids)
+    y = model.amplitude(rows)
+    assert len(calls) > 1
+    monkeypatch.setattr(
+        _native,
+        "native_operator",
+        lambda dev, name: None if name == "occupied_projection" else native(dev, name),
+    )
+    z = model.amplitude(rows)
+    torch.testing.assert_close(y, z, atol=1e-15, rtol=2e-11)
+    assert torch.equal(y == 0, z == 0)

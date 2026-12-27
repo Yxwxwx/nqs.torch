@@ -40,6 +40,11 @@ native = ["ninja>=1.11", "setuptools>=77"]
 where = ["src"]
 
 [tool.setuptools.data-files]
+"share/nqs-torch/csrc/cuda/models" = [
+    "csrc/cuda/models/occupied_projection.cu",
+    "csrc/cuda/models/occupied_projection.h",
+    "csrc/cuda/models/occupied_projection_bindings.cpp",
+]
 "share/nqs-torch/csrc/cuda/local_energy" = [
     "csrc/cuda/local_energy/packed_unique.cu",
     "csrc/cuda/local_energy/packed_unique.h",

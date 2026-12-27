@@ -203,8 +203,8 @@ def modern_fp64_lu_shape(order, count):
     return 8 <= order <= 32 and 128 <= count <= 4096
 
 
-def use_triton_bias_silu(x, execution):
-    """Avoid broadcast bias copies on long Volta FP64 inference batches."""
+def use_spatial_inference(x, execution):
+    """Allow row-wise FP64 inference fusions on long Volta batches."""
     return (
         len(x) >= 4096
         and execution == "auto"

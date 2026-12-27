@@ -580,7 +580,15 @@ class SpinAdaptedNNBF(nn.Module):
                     else (len(batch), self._n_orbital_sets, batch.shape[1], 0)
                 )
                 if backbone is None
-                else spatial_forward(backbone, occupations, self.execution)
+                else spatial_forward(
+                    backbone,
+                    occupations,
+                    self.execution,
+                    order=columns
+                    if can_group and group_charges and not len(self._core_spin)
+                    else None,
+                    budget=budget,
+                )
             )
             grouped_shape = (count, self._n_orbital_sets, batch.shape[1], columns)
             if (

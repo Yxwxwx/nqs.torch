@@ -1,57 +1,112 @@
-"""Per-configuration log derivatives for real row-wise spatial networks."""
+"""Row-wise spatial network inference and derivative factors."""
 
 import torch
 from torch import nn
 from torch.nn.modules import module
 
-from nqs_torch._dispatch import use_triton_bias_silu
+from nqs_torch._dispatch import use_spatial_inference
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._precision.runtime import precision_identity
+from nqs_torch.memory import _storage_bytes
 from nqs_torch.wavefunction import FactorLayout
 
 
-def spatial_forward(net, x, execution):
-    """Keep the GEMM in PyTorch. Only fuse bias and activation on unhooked layers."""
+def _linear_fp64(layer, x):
+    return (
+        type(layer) is nn.Linear
+        and type(x) is torch.Tensor
+        and x.ndim == 2
+        and (bias := layer.bias) is not None
+        and layer.weight.shape == (bias.numel(), x.shape[1])
+        and bias.ndim == 1
+        and len(x) * len(bias) < 2**31
+        and all(
+            t.dtype == torch.float64
+            and t.device == x.device
+            and t.is_contiguous()
+            and not t.is_neg()
+            for t in (x, layer.weight, bias)
+        )
+    )
+
+
+def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
+    """Only occupied sites of the final spatial orbital tensor will be read."""
+    batch, sites = occupations.shape
+    size = reshape.unflattened_size
+    if (
+        reshape.dim not in (1, -1)
+        or len(size) != 3
+        or size[1:] != (sites, order)
+        or size[0] * sites * order != len(layer.bias)
+        or order * 2 > sites
+        or not 16 <= order * size[0] <= 64
+        or order * size[0] % 8
+        or not 256 <= hidden.shape[1] <= 512
+        or hidden.shape[1] % 16
+        or sites > 65535
+        or hidden.numel() >= 2**31
+        or layer.weight.numel() >= 2**31
+        or len(hidden) != batch
+        or occupations.dtype != torch.int64
+        or occupations.device != hidden.device
+        or not occupations.is_contiguous()
+        or occupations.is_neg()
+    ):
+        return None
+    # The compact lists and per-site counts overlap both dense layer buffers.
+    peak = (
+        _storage_bytes(hidden.device, (occupations, hidden))
+        + 8 * batch * len(layer.bias)
+        + 4 * sites * (batch + 1)
+    )
+    if peak > budget:
+        return None
+    from nqs_torch._native import native_operator
+
+    op = native_operator(hidden.device, "occupied_projection")
+    if op is None:
+        return None
+    return reshape(
+        op(hidden.detach(), layer.weight.detach(), layer.bias.detach(), occupations, order)
+    )
+
+
+def spatial_forward(net, x, execution, *, order=None, budget=0):
+    """Apply optional epilogues only to plain sequential inference layers."""
     if (
         type(net) is not nn.Sequential
-        or not use_triton_bias_silu(x, execution)
+        or not use_spatial_inference(x, execution)
         or precision_identity() is not None
         or not has_plain_tree(net)
     ):
         return precision_forward(net, x)
 
     layers = tuple(net)
+    occupations = x
     i = 0
     while i < len(layers):
         layer = layers[i]
-        if (
-            type(layer) is nn.Linear
-            and i + 1 < len(layers)
-            and type(layers[i + 1]) is nn.SiLU
-            and not layers[i + 1].inplace
-            and type(x) is torch.Tensor
-            and x.ndim == 2
-            and 32 <= x.shape[1] <= 96
-            and (bias := layer.bias) is not None
-            and layer.weight.shape == (bias.numel(), x.shape[1])
-            and bias.ndim == 1
-            and 64 <= len(bias) <= 512
-            and len(x) * len(bias) < 2**31
-            and x.device == bias.device == layer.weight.device
-            and x.dtype == bias.dtype == layer.weight.dtype == torch.float64
-            and x.is_contiguous()
-            and layer.weight.is_contiguous()
-            and bias.is_contiguous()
-            and not bias.is_neg()
-        ):
-            from nqs_torch._kernels.triton.models.activation import bias_silu_
+        if i + 1 < len(layers) and _linear_fp64(layer, x):
+            nxt = layers[i + 1]
+            if (
+                type(nxt) is nn.SiLU
+                and not nxt.inplace
+                and 32 <= x.shape[1] <= 96
+                and 64 <= len(layer.bias) <= 512
+            ):
+                from nqs_torch._kernels.triton.models.activation import bias_silu_
 
-            x = bias_silu_(x @ layer.weight.T, bias)
-            i += 2
-        else:
-            x = layer(x)
-            i += 1
+                x = bias_silu_(x @ layer.weight.T, layer.bias)
+                i += 2
+                continue
+            if order and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
+                y = _occupied_projection(layer, nxt, x, occupations, order, budget)
+                if y is not None:
+                    return y
+        x = layer(x)
+        i += 1
     return x
 
 
