@@ -404,9 +404,14 @@ def test_cuda_excitation_preserves_proposals_and_generator(monkeypatch):
         x = storage[:, ::2]
         x.copy_(sample)
         if space.fermion_layout[0] == 2:
-            swapped, correction = SpinExchangeRule()(
-                space, x, generator=torch.Generator(device=x.device).manual_seed(924)
-            )
+            rng = torch.Generator(device=x.device).manual_seed(924)
+            cloned = rng.clone_state()
+            swapped, correction = SpinExchangeRule()(space, x, generator=rng)
+            with monkeypatch.context() as scope:
+                scope.setattr(rules, "use_triton_fermion_moves", lambda *_: False)
+                expected, _ = SpinExchangeRule()(space, x, generator=cloned)
+            assert torch.equal(swapped, expected)
+            assert torch.equal(rng.get_state(), cloned.get_state())
             eligible = (x == 1).any(1) & (x == 2).any(1)
             assert correction is None and space.contains(swapped).all()
             assert torch.equal((swapped != x).sum(1), eligible.long() * 2)

@@ -241,11 +241,16 @@ class SpinExchangeRule:
     """
 
     def __call__(self, space, x, *, generator):
-        if space.fermion_layout[0] != 2:
+        bits, _, ms2 = space.fermion_layout
+        if bits != 2:
             raise ValueError("SpinExchangeRule requires spatial orbital occupations")
+        u = torch.rand((len(x), 2), dtype=torch.float64, device=x.device, generator=generator)
+        if use_triton_fermion_moves(x, bits, ms2):
+            from nqs_torch._kernels.triton.sampler.excitation import spin_exchange
+
+            return spin_exchange(x, u), None
         mask = torch.stack((x == 1, x == 2), dim=1)
         count = mask.sum(-1)
-        u = torch.rand(count.shape, dtype=torch.float64, device=x.device, generator=generator)
         rank = (u * count).long() + 1
         chosen = (mask & (mask.cumsum(-1) == rank[..., None])).any(1)
         # A swap preserves both set sizes, hence the reverse probability.

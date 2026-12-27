@@ -6,6 +6,37 @@ import triton.language as tl
 
 
 @triton.jit
+def _exchange(x, u, out, count, sx, sp, sites: tl.constexpr, B: tl.constexpr, L: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    pos = tl.arange(0, L)
+    valid = (row[:, None] < count) & (pos[None, :] < sites)
+    state = tl.load(x + row[:, None] * sx + pos[None, :] * sp, valid, 0)
+    active = row < count
+    chosen = tl.full((B, L), False, tl.int1)
+    for spin in tl.static_range(2):
+        single = state == spin + 1
+        n = tl.sum(single.to(tl.int32), 1)
+        draw = tl.load(u + row * 2 + spin, row < count, 0.0)
+        rank = (draw * n).to(tl.int32) + 1
+        chosen |= single & (tl.cumsum(single.to(tl.int32), 1) == rank[:, None])
+        active &= n > 0
+    value = tl.where(active[:, None] & chosen, 3 - state, state)
+    tl.store(out + row[:, None] * sites + pos[None, :], value, valid)
+
+
+def spin_exchange(x, uniform):
+    """Use the same two FP64 draws per row as the portable exchange rule."""
+    out = x.new_empty(x.shape)
+    width = triton.next_power_of_2(x.shape[1])
+    rows = min(16, 128 // width)
+    with torch.cuda.device(x.device):
+        _exchange[(triton.cdiv(len(x), rows),)](
+            x, uniform, out, len(x), *x.stride(), x.shape[1], rows, width
+        )
+    return out
+
+
+@triton.jit
 def _select(states, sites, active, offsets, spin_ptr, src0, dst0, src1, dst1):
     spin = tl.load(spin_ptr + offsets, active, 0).to(tl.int32)
     donor_rank = tl.load(src0 + offsets, active, 0)

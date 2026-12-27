@@ -146,7 +146,8 @@ def use_triton_fermion_moves(x, bits, ms2):
     return (
         0 < len(x)
         and x.dtype == torch.int64
-        and x.shape[1] <= 128
+        and 0 < x.shape[1] <= 128
+        and not x.is_neg()
         and (bits == 1 or ms2 is not None)
         and _nvidia_triton_available(x.device, "auto")
     )
