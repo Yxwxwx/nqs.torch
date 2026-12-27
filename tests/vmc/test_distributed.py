@@ -660,9 +660,9 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
     seen = []
     solve = _ntk._sample_coefficients
 
-    def record(*args, complete, **kwargs):
-        seen.append(complete)
-        return solve(*args, complete=complete, **kwargs)
+    def record(*args, replica, **kwargs):
+        seen.append(replica is not None)
+        return solve(*args, replica=replica, **kwargs)
 
     monkeypatch.setattr(_ntk, "_sample_coefficients", record)
     monkeypatch.setattr(_ntk, "use_sharded_ntk", lambda _: True)
