@@ -1180,6 +1180,55 @@ def test_indexed_spin_tiles(native_namespace):
 
 
 @pytest.mark.distributed
+def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeypatch):
+    from nqs_torch.models._ops._spin_slater import spin_slater
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import cofactors
+
+    torch.manual_seed(72)
+    b, d, t, n = 9, 3, 4, 8
+    options = dict(device=device, dtype=torch.float64)
+    a = torch.randn(b, d, n, n, **options)
+    a[0, :, 0] = 0
+    a[1, :, :2] = 0
+    f = torch.randn(t, 2, n, **options)
+    w = torch.randn(t, **options)
+    spins = torch.randint(2, (b, n), device=device)
+    bits = f[torch.arange(t, device=device)[None, :, None], spins[:, None]]
+    matrices = a[:, :, None] * bits[:, None]
+    ids = torch.arange(n, device=device)
+    indices = ids.expand(n, n)[~torch.eye(n, device=device, dtype=torch.bool)].reshape(n, n - 1)
+    minors = matrices[..., indices[:, None, :, None], indices[None, :, None, :]]
+    signed = (1 - 2 * ((ids[:, None] + ids) % 2)) * torch.linalg.det(minors)
+    calls = []
+    original = cofactors.cofactors
+
+    def track(m, *args):
+        calls.append(m.shape[:-2])
+        return original(m, *args)
+
+    monkeypatch.setattr(cofactors, "cofactors", track)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    a.requires_grad_()
+    for scale in (a.new_tensor(1.0), torch.linspace(-2, 3, b, **options)):
+        factor = torch.exp(-scale).reshape(-1, 1, 1) * w
+        value = (torch.linalg.det(matrices) * factor).sum((1, 2))
+        grad = (signed * bits[:, None] * factor[..., None, None]).sum(2)
+        assert grad[0].abs().max() > 0 and grad[1].count_nonzero() == 0
+        for cap in (b * d * t, b * d * t - 1):
+            calls.clear()
+            out = spin_slater(a, spins, f, w, scale, t, "auto", False, None, cap)
+            actual = torch.autograd.grad(out.sum(), a)[0]
+            assert calls == ([(b, d, t)] if cap == b * d * t else [(b, t)] * d)
+            torch.testing.assert_close(out, value, atol=1e-10, rtol=1e-11)
+            torch.testing.assert_close(actual, grad, atol=1e-10, rtol=1e-11)
+
+
+@pytest.mark.distributed
 @torch.no_grad()
 def test_indexed_spin_dispatch(distributed_device, monkeypatch):
     from nqs_torch import _native

@@ -508,7 +508,7 @@ class SpinAdaptedNNBF(nn.Module):
             backbone is not None
             and len(x) >= 64
             and x.shape[1] > 0
-            and not torch.is_grad_enabled()
+            and (not torch.is_grad_enabled() or orbital_fn is not None)
             and not torch.compiler.is_compiling()
             and not torch._C._are_functorch_transforms_active()
             and use_nvidia_triton(x.device, self.execution)
@@ -649,7 +649,9 @@ class SpinAdaptedNNBF(nn.Module):
                         self.execution,
                         real_projection,
                         phase,
-                        grouped_spin_capacity(
+                        sample_chunk * term_chunk
+                        if torch.is_grad_enabled()
+                        else grouped_spin_capacity(
                             occupied.shape[1],
                             budget,
                             gathered.numel() * gathered.element_size(),

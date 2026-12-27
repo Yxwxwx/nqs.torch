@@ -66,12 +66,16 @@ def grouped_spin_row_tile(batch, row_tile, terms, orbital_sets, order, budget, *
     return candidate if launches(candidate) < launches(rows) else row_tile
 
 
+def _spin_values(spins, factors):
+    terms = torch.arange(len(factors), device=spins.device)
+    return factors[terms[None, :, None], spins[:, None, :]]
+
+
 def _tiles(spatial, spins, factors, weights, chunk):
     # The gathered spatial rows [B,N,N] are shared by every term. Advanced
     # indexing yields only the occupied spin factors [B,R_chunk,N,N].
     for group, coefficients in zip(factors.split(chunk), weights.split(chunk), strict=True):
-        terms = torch.arange(len(group), device=spins.device)
-        spin_values = group[terms[None, :, None], spins[:, None, :]]
+        spin_values = _spin_values(spins, group)
         yield spatial[:, None] * spin_values, spin_values, coefficients
 
 
@@ -83,14 +87,29 @@ class _SpinSum(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        spatial, spins, factors, weights, log_scale, chunk, execution, real_projection, accelerator
+        spatial,
+        spins,
+        factors,
+        weights,
+        log_scale,
+        chunk,
+        execution,
+        real_projection,
+        accelerator,
+        grouped,
     ):
         has_sets = spatial.ndim == 4
         peak = spatial.real.new_full((len(spatial), 1), -torch.inf)
         total = spatial.new_zeros(
             len(spatial), dtype=torch.promote_types(factors.dtype, spatial.dtype)
         )
-        if has_sets:
+        if grouped:
+            # Batch the independent factorizations, retaining set-by-set cancellation order.
+            bits = _spin_values(spins, factors)
+            signs, logs = torch.linalg.slogdet(spatial[:, :, None] * bits[:, None])
+            for sign, logabs in zip(signs.unbind(1), logs.unbind(1), strict=True):
+                total, peak = accumulate_polar(total, peak, sign, logabs, weights)
+        elif has_sets:
             for d in range(spatial.shape[1]):
                 for matrix, _, coefficients in _tiles(
                     spatial[:, d], spins, factors, weights, chunk
@@ -105,13 +124,25 @@ class _SpinSum(torch.autograd.Function):
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        spatial, spins, factors, weights, log_scale, chunk, _, real_projection, accelerator = inputs
+        (
+            spatial,
+            spins,
+            factors,
+            weights,
+            log_scale,
+            chunk,
+            _,
+            real_projection,
+            accelerator,
+            grouped,
+        ) = inputs
         _, peak = output
         ctx.mark_non_differentiable(peak)
         scale = peak if log_scale is None else log_scale.reshape(-1, 1)
         ctx.save_for_backward(spatial, spins, factors, weights, scale)
         ctx.save_for_forward(spatial, spins, factors, weights, scale)
         ctx.chunk = chunk
+        ctx.grouped = grouped
         ctx.real_projection = real_projection
         ctx.cofactors = (
             _cofactors if accelerator is None else partial(_cofactors, accelerator=accelerator)
@@ -120,7 +151,12 @@ class _SpinSum(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad, _grad_peak):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
-        if spatial.ndim == 4:
+        if ctx.grouped and not torch.is_grad_enabled():
+            bits = _spin_values(spins, factors)
+            matrix = spatial[:, :, None] * bits[:, None]
+            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:3]), scale[:, None])
+            result = grad[:, None, None, None] * (cofactor * bits[:, None]).sum(2)
+        elif spatial.ndim == 4:
             slices = []
             for d in range(spatial.shape[1]):
                 acc = torch.zeros_like(spatial[:, d])
@@ -138,7 +174,7 @@ class _SpinSum(torch.autograd.Function):
                 cofactor = ctx.cofactors(matrix, w.expand(matrix.shape[:2]), scale)
                 contribution = grad[:, None, None] * (cofactor * spin_values).sum(1).conj()
                 result = result + (contribution if spatial.is_complex() else contribution.real)
-        return result, None, None, None, None, None, None, None, None
+        return result, None, None, None, None, None, None, None, None, None
 
     @staticmethod
     def jvp(ctx, tangent, *_):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -262,7 +298,7 @@ def spin_slater(
     execution,
     real_projection,
     basis_phase,
-    inference_capacity,
+    matrix_capacity,
 ):
     """Evaluate on gathered rows; factors [R,2,N] and weights [R] are fixed."""
     dtype = torch.promote_types(factors.dtype, weights.dtype)
@@ -292,7 +328,7 @@ def spin_slater(
     if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
         execution = "torch"
     matrices_per_set = len(spatial) * min(len(weights), chunk)
-    group_sets = inference_capacity // max(1, matrices_per_set)
+    group_sets = matrix_capacity // max(1, matrices_per_set)
     single = spatial.ndim == 3
     # Large complex spin tiles saturate batched PyTorch LU on Volta.
     if (
@@ -392,8 +428,28 @@ def spin_slater(
                 del matrices
         value, peak = finish_sum(total.real if real_projection else total, peak, scale)
     else:
+        grouped = (
+            accelerator is not None
+            and not single
+            and 2 <= spatial.shape[1] <= group_sets
+            and len(weights) <= chunk
+            and spatial.dtype == factors.dtype == torch.float64
+            and spatial.shape[-1] <= 16
+            and nvidia_arch(spatial.device) == (7, 0)
+            and not torch.are_deterministic_algorithms_enabled()
+            and not torch._C._are_functorch_transforms_active()
+        )
         value, peak = _SpinSum.apply(
-            spatial, spins, factors, weights, scale, chunk, execution, real_projection, accelerator
+            spatial,
+            spins,
+            factors,
+            weights,
+            scale,
+            chunk,
+            execution,
+            real_projection,
+            accelerator,
+            grouped,
         )
     if basis_phase is not None:
         value = value * basis_phase
