@@ -743,7 +743,7 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
             assert torch.equal(separate_state, partial_state)
             torch.testing.assert_close(partial, separate, rtol=0, atol=1e-14)
 
-    def action(budget):
+    def action(budget, *, joined):
         generator = rng(11, x.device)
         blocks = [
             block
@@ -751,12 +751,15 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
                 provider, rows, 8, 0.5, 64, generator, 2, budget
             )
         ]
+        assert (len(blocks) == 1) == joined
         return _join_sampled_rows(blocks), generator.get_state()
 
-    whole, state = action(1 << 20)
-    split, split_state = action(96 << 10)
-    assert torch.equal(split_state, state)
-    torch.testing.assert_close(split, whole, rtol=0, atol=0)
+    whole, state = action(1 << 20, joined=True)
+    # The last partial proposal fits once we release its lookahead reserve.
+    for budget, joined in ((96 << 10, False), (248 << 10, True)):
+        split, split_state = action(budget, joined=joined)
+        assert torch.equal(split_state, state)
+        torch.testing.assert_close(split, whole, rtol=0, atol=0)
 
 
 @pytest.mark.distributed

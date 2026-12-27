@@ -494,6 +494,7 @@ def _packed_action_blocks(
     # Only the current window needs inverse maps and polar intermediates.
     event_bytes = 128 + 64 * n_states
     pending_bytes = 80
+    managed = budget is not None
     budget = 192 << 20 if budget is None else budget
     slots = (provider.packed_slots if direct else provider.slots) + draws
     row_bytes = (event_bytes + pending_bytes) * slots
@@ -511,10 +512,17 @@ def _packed_action_blocks(
             row_chunk = max(1, budget // row_bytes)
     else:
         draw_rows = row_chunk
-    retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
     site_amplitudes = (
         _occupation_prior(provider, x, budget) if not direct and n_states > 1 else None
     )
+    if managed and site_amplitudes is not None:
+        # A one-word proposal retains a key, coefficient and weight per event,
+        # plus a center, diagonal and at most two offsets per bra.
+        pending_row = 32 * slots + 40
+        retained_limit = budget // event_bytes
+    else:
+        pending_row = 0
+        retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
     blocks = []
     count = start = stop = 0
 
@@ -550,7 +558,9 @@ def _packed_action_blocks(
         blocks.append(block)
         count += size
         stop += len(batch)
-        if stop == len(x) or count >= retained_limit:
+        # Only an unjoined successor overlaps the current polar reduction.
+        pending = min(row_chunk, len(x) - stop) * pending_row
+        if stop == len(x) or count >= retained_limit or count * event_bytes + pending > budget:
             window = _join_sampled_rows(blocks)
             blocks.clear()
             del block
