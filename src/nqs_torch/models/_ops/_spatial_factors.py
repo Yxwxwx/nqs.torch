@@ -4,6 +4,7 @@ import torch
 from torch import nn
 from torch.nn.modules import module
 
+from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_spatial_inference
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
@@ -36,17 +37,28 @@ def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
     """Only occupied sites of the final spatial orbital tensor will be read."""
     batch, sites = occupations.shape
     size = reshape.unflattened_size
+    if len(size) not in (2, 3) or size[-2:] != (sites, order):
+        return None
+    width = order if len(size) == 2 else order * size[0]
+    features = hidden.shape[1]
+    if nvidia_arch(hidden.device) == (8, 9):
+        if batch < 128 or width < 8 or features < 96:
+            return None
+    elif (
+        len(size) != 3
+        or width < 16
+        or width % 8
+        or features < 256
+        or batch < (4096 if width < 32 else 2048)
+    ):
+        return None
     if (
         reshape.dim not in (1, -1)
-        or len(size) != 3
-        or size[1:] != (sites, order)
-        or size[0] * sites * order != len(layer.bias)
+        or sites * width != len(layer.bias)
         or order * 2 > sites
-        or not 16 <= order * size[0] <= 64
-        or (batch < 4096 and order * size[0] < 32)
-        or order * size[0] % 8
-        or not 256 <= hidden.shape[1] <= 512
-        or hidden.shape[1] % 16
+        or width > 64
+        or features > 512
+        or features % 16
         or sites > 65535
         or hidden.numel() >= 2**31
         or layer.weight.numel() >= 2**31
@@ -111,7 +123,11 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
                     x = bias_silu_(x @ layer.weight.T, layer.bias)
                 i += 2
                 continue
-            if len(x) >= 2048 and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
+            if i == len(layers) - 2 and type(nxt) is nn.Unflatten:
+                if order:
+                    y = _occupied_projection(layer, nxt, x, occupations, order, budget)
+                    if y is not None:
+                        return y
                 if (
                     len(x) >= 4096
                     and linear is not None
@@ -121,10 +137,6 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
                     return nxt(
                         linear(x.detach(), layer.weight.detach(), layer.bias.detach(), False)
                     )
-                if order:
-                    y = _occupied_projection(layer, nxt, x, occupations, order, budget)
-                    if y is not None:
-                        return y
         x = layer(x)
         i += 1
     return x

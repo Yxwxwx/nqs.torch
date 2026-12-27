@@ -549,9 +549,8 @@ class SpinAdaptedNNBF(nn.Module):
             and use_nvidia_triton(x.device, self.execution)
         )
         # The static scan is capture-safe. Only the dynamic unique count requires a sync.
-        group_charges = (
-            fast_rows and len(x) >= 1024 and getattr(backbone, "rowwise_occupations", False) is True
-        )
+        rowwise = fast_rows and getattr(backbone, "rowwise_occupations", False) is True
+        group_charges = rowwise and len(x) >= 1024
         deduplicate = False
         if group_charges:
             with torch.cuda.device(x.device):
@@ -564,7 +563,14 @@ class SpinAdaptedNNBF(nn.Module):
             if isinstance(log_scale, torch.Tensor) and log_scale.ndim
             else None
         )
-        fast_rows = deduplicate or (fast_rows and nvidia_arch(x.device) in {(7, 0), (8, 9)})
+        arch = nvidia_arch(x.device) if fast_rows else None
+        fast_rows = deduplicate or arch in {(7, 0), (8, 9)}
+        project = not len(self._core_spin) and (
+            (can_group and group_charges) or (rowwise and self.real_amplitudes and arch == (8, 9))
+        )
+        projection_budget = budget
+        if project and (available := _inference_budget.get()) is not None:
+            projection_budget = min(available, budget)
         for ib, batch in enumerate(x.split(inference_chunk)):
             share = row_cache is not None and deduplicate and len(batch) == len(x)
             if share:
@@ -602,10 +608,8 @@ class SpinAdaptedNNBF(nn.Module):
                     backbone,
                     occupations,
                     self.execution,
-                    order=columns
-                    if can_group and group_charges and not len(self._core_spin)
-                    else None,
-                    budget=budget,
+                    order=columns if project else None,
+                    budget=projection_budget,
                 )
             )
             grouped_shape = (count, self._n_orbital_sets, batch.shape[1], columns)

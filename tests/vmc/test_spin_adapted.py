@@ -1645,7 +1645,9 @@ def test_occupied_projection_matches_fp64_dense_for_partial_tiles(native_namespa
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(218)
     op = native_namespace.occupied_projection
-    for width, order in ((16, 8), (24, 6), (32, 8), (40, 10), (48, 16), (56, 14), (64, 8)):
+    narrow = [(n, n) for n in range(8, 16)]
+    wide = [(18, 9), (24, 6), (32, 8), (40, 10), (48, 16), (56, 14), (64, 8)]
+    for width, order in narrow + [(16, 8)] + wide:
         batch, sites, features = 197, 13, 80
         a, w, b = (
             torch.randn(shape, dtype=torch.float64, device=device, generator=gen)
@@ -1726,19 +1728,21 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
             spatial_forward(net, x, "auto", order=order, budget=1 << 30), 2 * ref
         )
     assert calls == [len(x)]
-    for count in (2047, 2048, 2713):
+    ada = torch.cuda.get_device_capability(device) == (8, 9)
+    for count in (1023, 2047, 2048, 2713):
         values = spatial_forward(net, x[:count], "auto", order=order, budget=1 << 30)
         dense = net(x[:count])
-        if count >= 2048:
+        if count >= (1024 if ada else 2048):
             dense = torch.where(x[:count, None, :, None] != 0, dense, 0)
         torch.testing.assert_close(values, dense, atol=2e-13, rtol=2e-13)
-    assert calls == [len(x), 2048, 2713]
+    assert calls == ([len(x), 2047, 2048, 2713] if ada else [len(x), 2048, 2713])
     # Compare the complete spin sum with dense execution on these same physical states.
     gen = torch.Generator(device=device).manual_seed(501)
     ids = torch.randint(model.space.index.dimension, (7103,), generator=gen, device=device)
     rows = model.space.index.unrank(ids)
+    calls.clear()
     y = model.amplitude(rows)
-    assert len(calls) > 3
+    assert calls
     monkeypatch.setattr(
         _native,
         "native_operator",
@@ -1747,6 +1751,50 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
     z = model.amplitude(rows)
     torch.testing.assert_close(y, z, atol=1e-15, rtol=2e-11)
     assert torch.equal(y == 0, z == 0)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_short_spatial_panels_preserve_spin_sums_and_workspace(distributed_device, monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch._dispatch import graph_kernels
+    from nqs_torch.memory import _inference_workspace
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("Ada spatial panels")
+    native = _native.native_operator
+    op = native(device, "occupied_projection")
+    if op is None:
+        pytest.skip("requires native projection")
+    calls = []
+
+    def track(*args):
+        calls.append(len(args[0]))
+        return op(*args)
+
+    gen = torch.Generator(device=device).manual_seed(158)
+    torch.manual_seed(81)
+    for electrons in (10, 30):
+        model = SpinAdaptedNNBF(
+            _sz(20, electrons, 0), two_s=0, hidden_sizes=(128,), decomposition="singlet_quadrature"
+        ).to(device)
+        ids = torch.randint(model.space.index.dimension, (321,), generator=gen, device=device)
+        rows = model.space.index.unrank(ids)
+        with graph_kernels():
+            monkeypatch.setattr(
+                _native,
+                "native_operator",
+                lambda d, n: track if n == "occupied_projection" else native(d, n),
+            )
+            calls.clear()
+            actual = model.amplitude(rows)
+            assert calls == [len(rows)]
+            with _inference_workspace(1):
+                dense = model.amplitude(rows)
+            assert calls == [len(rows)]
+        torch.testing.assert_close(actual, dense, atol=1e-15, rtol=2e-11)
+        assert torch.equal(actual == 0, dense == 0)
 
 
 @pytest.mark.distributed

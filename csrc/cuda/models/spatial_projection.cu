@@ -81,65 +81,73 @@ __global__ void select_rows(const int64_t* occupation, int* ids, int* counts, in
         ids[site * batch + base + __popc(active & ((1u << lane) - 1))] = row;
 }
 
-template <int Columns>
+template <int Columns, int Rows = 4, int Panel = 8>
 __global__ void project(const double* __restrict__ hidden, const double* __restrict__ weight,
                         const double* __restrict__ bias, double* __restrict__ output,
                         const int* ids, const int* counts, int batch, int features, int sites,
-                        int order) {
-    // One block owns 64 active rows for one site across all orbital sets.
-    constexpr int width = 8 * Columns;
-    const int site = blockIdx.y, start = blockIdx.x * 64;
+                        int order, int columns) {
+    // Short batches expose parallelism across orbital panels as well as sites.
+    constexpr int height = 16 * Rows, tile = Panel * Columns, loads = (height + Panel - 1) / Panel;
+    constexpr bool split = Rows == 1;
+    const int width = split ? columns : tile, offset = split ? blockIdx.z * tile : 0;
+    const int site = blockIdx.y, start = blockIdx.x * height;
     const int count = counts[site];
     if (start >= count)
         return;
-    const int tid = threadIdx.x, ii = tid / 8, jj = tid % 8;
+    const int tid = threadIdx.x, ii = tid / Panel, jj = tid % Panel;
     const int* list = ids + site * batch + start;
-    const bool tail = start + 64 > count;
-    int rows[4], cols[Columns], input[8], weights[Columns];
+    const bool tail = start + height > count;
+    int rows[Rows], cols[Columns], input[loads], weights[Columns];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < Rows; ++r) {
         const int i = ii + 16 * r;
         rows[r] = tail && start + i >= count ? -1 : list[i];
     }
 #pragma unroll
     for (int c = 0; c < Columns; ++c) {
-        const int j = jj + 8 * c;
+        const int j = offset + jj + Panel * c;
         cols[c] = (j / order * sites + site) * order + j % order;
-        const int k = tid / 16 + 8 * c;
-        weights[c] = ((k / order * sites + site) * order + k % order) * features + tid % 16;
+        const int k = offset + tid / 16 + Panel * c;
+        const int col = split && k >= width ? 0 : (k / order * sites + site) * order + k % order;
+        weights[c] = col * features + tid % 16;
     }
 #pragma unroll
-    for (int l = 0; l < 8; ++l) {
-        const int i = tid / 16 + 8 * l;
-        input[l] = (tail && start + i >= count ? 0 : list[i]) * features + tid % 16;
+    for (int l = 0; l < loads; ++l) {
+        const int i = tid / 16 + Panel * l;
+        if (i < height)
+            input[l] = (tail && start + i >= count ? 0 : list[i]) * features + tid % 16;
     }
 
-    __shared__ double x[16][64 + 3], w[16][width + 3];
-    double total[4][Columns] = {};
+    constexpr int pad = split ? 1 : 3;
+    __shared__ double x[16][height + pad], w[16][tile + pad];
+    double total[Rows][Columns] = {};
     for (int k = 0; k < features; k += 16) {
         __syncthreads();
 #pragma unroll
-        for (int l = 0; l < 8; ++l)
-            x[tid % 16][tid / 16 + 8 * l] = hidden[input[l] + k];
+        for (int l = 0; l < loads; ++l) {
+            const int i = tid / 16 + Panel * l;
+            if (i < height)
+                x[tid % 16][i] = hidden[input[l] + k];
+        }
 #pragma unroll
         for (int c = 0; c < Columns; ++c)
-            w[tid % 16][tid / 16 + 8 * c] = weight[weights[c] + k];
+            w[tid % 16][tid / 16 + Panel * c] = weight[weights[c] + k];
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 16; ++j) {
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < Rows; ++r) {
 #pragma unroll
                 for (int c = 0; c < Columns; ++c)
-                    total[r][c] = __fma_rn(x[j][ii + 16 * r], w[j][jj + 8 * c], total[r][c]);
+                    total[r][c] = __fma_rn(x[j][ii + 16 * r], w[j][jj + Panel * c], total[r][c]);
             }
         }
     }
 #pragma unroll
     for (int c = 0; c < Columns; ++c) {
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            if (rows[r] >= 0)
+        for (int r = 0; r < Rows; ++r) {
+            if (rows[r] >= 0 && (!split || offset + jj + Panel * c < width))
                 output[rows[r] * width * sites + cols[c]] = total[r][c] + bias[cols[c]];
         }
     }
@@ -197,7 +205,7 @@ at::Tensor occupied_projection(const at::Tensor& hidden, const at::Tensor& weigh
                     bias.numel() % sites == 0 && batch * bias.numel() <= INT_MAX,
                 "invalid site count, feature width or projection size");
     const int width = bias.numel() / sites;
-    TORCH_CHECK(width >= 16 && width <= 64 && width % 8 == 0 && order > 0 && width % order == 0,
+    TORCH_CHECK(width >= 8 && width <= 64 && order > 0 && width % order == 0,
                 "unsupported number of orbital columns per site");
 
     c10::cuda::CUDAGuard guard(hidden.device());
@@ -211,20 +219,36 @@ at::Tensor occupied_projection(const at::Tensor& hidden, const at::Tensor& weigh
         occupation.const_data_ptr<int64_t>(), ids.data_ptr<int>(), counts.data_ptr<int>(), batch,
         sites);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    auto launch = [&](auto columns) {
-        project<decltype(columns)::value><<<dim3((batch + 63) / 64, sites), threads, 0, stream>>>(
+    auto launch = [&](auto cols, auto panel) {
+        constexpr int n = decltype(cols)::value, p = decltype(panel)::value, r = n == 1 ? 1 : 4;
+        const dim3 grid((batch + 16 * r - 1) / (16 * r), sites, (width + p * n - 1) / (p * n));
+        project<n, r, p><<<grid, 16 * p, 0, stream>>>(
             hidden.const_data_ptr<double>(), weight.const_data_ptr<double>(),
             bias.const_data_ptr<double>(), output.data_ptr<double>(), ids.const_data_ptr<int>(),
-            counts.const_data_ptr<int>(), batch, features, sites, order);
+            counts.const_data_ptr<int>(), batch, features, sites, order, width);
     };
-    switch (width / 8) {
-    case 2: launch(std::integral_constant<int, 2>{}); break;
-    case 3: launch(std::integral_constant<int, 3>{}); break;
-    case 4: launch(std::integral_constant<int, 4>{}); break;
-    case 5: launch(std::integral_constant<int, 5>{}); break;
-    case 6: launch(std::integral_constant<int, 6>{}); break;
-    case 7: launch(std::integral_constant<int, 7>{}); break;
-    case 8: launch(std::integral_constant<int, 8>{}); break;
+    const auto* props = at::cuda::getCurrentDeviceProperties();
+    const auto one = std::integral_constant<int, 1>{};
+    const auto eight = std::integral_constant<int, 8>{};
+    if (width < 16 || width % 8 || (batch < 2048 && props->major == 8 && props->minor == 9)) {
+        if (width == 9 || width == 10)
+            launch(one, std::integral_constant<int, 10>{});
+        else if (width == 11 || width == 12)
+            launch(one, std::integral_constant<int, 12>{});
+        else if (width == 13 || width == 14)
+            launch(one, std::integral_constant<int, 14>{});
+        else
+            launch(one, eight);
+    } else {
+        switch (width / 8) {
+        case 2: launch(std::integral_constant<int, 2>{}, eight); break;
+        case 3: launch(std::integral_constant<int, 3>{}, eight); break;
+        case 4: launch(std::integral_constant<int, 4>{}, eight); break;
+        case 5: launch(std::integral_constant<int, 5>{}, eight); break;
+        case 6: launch(std::integral_constant<int, 6>{}, eight); break;
+        case 7: launch(std::integral_constant<int, 7>{}, eight); break;
+        case 8: launch(eight, eight); break;
+        }
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return output;
