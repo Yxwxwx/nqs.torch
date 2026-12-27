@@ -464,7 +464,7 @@ def use_gram_refinement(rhs):
     """Restrict optional FP32 corrections to measured, replicated FP64 systems."""
     return (
         rhs.dtype == torch.float64
-        and 3072 <= len(rhs) <= 8192
+        and 3072 <= len(rhs) <= 22528
         and nvidia_arch(rhs.device) == (8, 9)
         and not _INITIAL_MOMENTS.get()
         and not torch.are_deterministic_algorithms_enabled()

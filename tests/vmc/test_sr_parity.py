@@ -69,6 +69,7 @@ def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, mon
 @pytest.mark.distributed
 @torch.no_grad()
 def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_device, monkeypatch):
+    from nqs_torch._dispatch import initial_moment_scope
     from nqs_torch.optimizer import _gram, _ntk
 
     for kwargs in (
@@ -89,6 +90,11 @@ def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_devi
     ref = torch.linalg.solve(matrix, rhs)
     saved = matrix.clone()
     assert _gram.refine_gram(matrix, rhs, 1e-8, 8) is None
+    wide = rhs.new_empty(22528)
+    assert _gram.use_gram_refinement(wide) == _gram.use_gram_refinement(wide[:8192])
+    assert not _gram.use_gram_refinement(rhs.new_empty(22529))
+    with initial_moment_scope(True):
+        assert not _gram.use_gram_refinement(wide)
     monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
     assert _gram.refine_gram(matrix, rhs, 1e-8, 1) is None
     singular = torch.ones((2, 2), **opts)
