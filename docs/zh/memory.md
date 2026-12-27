@@ -19,6 +19,11 @@ preconditioner = MinSR()
 
 随时调用 `state.memory_report()`（或向独立 `local_energy` 传入 `cache_info={}`）即可查看规划得到的各项分块与工作区上限。
 
+省略 `LocalEnergyEstimator.chunk_size` 时，NVIDIA 上启用自动分块和调优的
+`MCState` 可在保持 4,096 行提议窗口的前提下扩大前向分块。
+显式指定 `chunk_size=4096` 会同时限制前向分块。独立估计器和未开启规划的状态
+沿用 4,096 行默认值。
+
 省略 `memory_budget_bytes` 或传入 `None` 时，`SR` 和 `MinSR` 默认继承
 VMC 或激发态训练当前步骤的求解工作区预算。多卡共同采用最小可用值。
 显式数字始终为上限，可设置 `memory_budget_bytes=256 << 20` 保留原来的上限。

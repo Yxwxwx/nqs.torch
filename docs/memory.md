@@ -19,6 +19,11 @@ preconditioner = MinSR()
 
 Inspect active limits at any time via `state.memory_report()` (or pass `cache_info={}` to standalone `local_energy`).
 
+An omitted `LocalEnergyEstimator.chunk_size` lets a tuned NVIDIA `MCState`
+use its automatic forward tiles when the 4,096-row proposal window is unchanged.
+An explicit `chunk_size=4096` keeps that cap for values too. Standalone estimators
+and states without a plan keep the 4,096-row default.
+
 With `memory_budget_bytes` omitted or set to `None`, `SR` and `MinSR` inherit
 the solver workspace from a memory-managed VMC or excited-state step. Workers
 use the smallest available budget. A number sets a hard upper limit even on

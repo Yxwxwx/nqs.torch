@@ -74,7 +74,7 @@ class LocalEnergyEstimator:
     method: str = "exact"
     threshold: float = 0.0
     n_draws: int = 100
-    chunk_size: int | Literal["auto"] = 4096
+    chunk_size: int | Literal["auto"] | None = None
     execution: str = "auto"
 
     amplitude_cache_bytes: int | Literal["auto"] = 0
@@ -91,8 +91,13 @@ class LocalEnergyEstimator:
     def __call__(self, H, model, x, *, generator=None):
         return self._evaluate(H, model, x, generator=generator)
 
+    @property
+    def _chunk(self):
+        # A standalone estimator has no state plan to size its value batches.
+        return 4096 if self.chunk_size is None else self.chunk_size
+
     def _evaluate(self, H, model, x, *, generator=None, known=None):
-        chunk_size = self.chunk_size
+        chunk_size = self._chunk
         if (
             self.method == "direct"
             and self.threshold != 0
@@ -148,6 +153,6 @@ class LocalEnergyEstimator:
         if samples.counts is None or self.method == "exact" or self.threshold == 0:
             return Observations(evaluate(H, model, samples.configurations, generator=generator))
         limit = _resource_limit(
-            self.chunk_size, chunk_size, name="estimator chunk_size", memory=self._memory
+            self._chunk, chunk_size, name="estimator chunk_size", memory=self._memory
         )
         return observe_counts(evaluate, H, model, samples, generator, min(chunk_size, limit))

@@ -75,8 +75,10 @@ def test_custom_connections_use_the_shared_compact_reduction(device, monkeypatch
 @torch.no_grad()
 def test_automatic_ordered_values_keep_caps_and_restore_all_rows(distributed_device):
     from nqs_torch._backend import nvidia_arch
+    from nqs_torch.estimator import LocalEnergyEstimator
     from nqs_torch.local_energy._api import _evaluate_packed
     from nqs_torch.memory import MemoryPolicy, _inference_workspace
+    from nqs_torch.vqs import MCState
     from nqs_torch.wavefunction import SpatialOrder
 
     device = distributed_device
@@ -104,6 +106,16 @@ def test_automatic_ordered_values_keep_caps_and_restore_all_rows(distributed_dev
     x = torch.tensor([[0], [3], [2]], device=device)
     h = Operator()
     ref = local_energy(h, model, x, execution="torch")
+    state = MCState(model, None, n_samples=len(x), device=device)
+    state._plan_memory(h)
+    default = LocalEnergyEstimator()
+    for estimator, limit in ((default, "auto"), (LocalEnergyEstimator(chunk_size=4096), 4096)):
+        prepared = state._estimator_with_memory(estimator, [])
+        assert prepared.chunk_size == limit
+        torch.testing.assert_close(prepared(h, model, x), ref, atol=1e-13, rtol=1e-13)
+    state.chunk_size = 128
+    assert state._estimator_with_memory(default, []).chunk_size == 4096
+    torch.testing.assert_close(default(h, model, x), ref, atol=1e-13, rtol=1e-13)
     for chunk, tune, cap in (
         ("auto", True, 32768 if arch == (8, 9) else 24576),
         (13, True, 13),

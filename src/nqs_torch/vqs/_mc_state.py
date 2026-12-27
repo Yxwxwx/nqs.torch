@@ -300,8 +300,18 @@ class MCState:
             return estimator
         assert self._memory_plan is not None
         budget = self._memory_plan["estimator_budget_bytes"]
+        chunk = estimator._chunk
+        # Expand value tiles only when this keeps the same random draw window.
+        if (
+            estimator.chunk_size is None
+            and self.memory.tune
+            and self.requested_chunk_size == "auto"
+            and self.chunk_size == chunk
+            and is_nvidia(self.sampler_rng.device)
+        ):
+            chunk = "auto"
         tuning = None
-        if self.memory.tune and estimator.chunk_size == "auto":
+        if self.memory.tune and chunk == "auto":
             if self._value_tuning is None:
                 self._value_tuning = _ValueTuning()
             tuning = self._value_tuning
@@ -309,12 +319,12 @@ class MCState:
             estimator,
             chunk_size=(
                 self.chunk_size
-                if estimator.chunk_size == "auto"
+                if chunk == "auto"
                 and (
                     self.requested_chunk_size != "auto"
                     or (estimator.method != "exact" and self.chunk_size < 4096)
                 )
-                else estimator.chunk_size
+                else chunk
             ),
             _memory=MemoryPolicy(budget, self.memory.tune),
             _neighbor_graph=self._neighbor_graph,

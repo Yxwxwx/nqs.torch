@@ -486,6 +486,13 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     batch = SampleBatch(torch.tensor([[1], [0], [0]]))
     before = original.state.estimate(H, estimator=original.estimator, samples=batch)
     after = managed.state.estimate(H, estimator=managed.estimator, samples=batch)
+    default = LocalEnergyEstimator()
+    torch.testing.assert_close(
+        managed.state.estimate(H, estimator=default, samples=batch).values, before.values
+    )
+    torch.testing.assert_close(
+        original.state.estimate(H, estimator=default, samples=batch).values, before.values
+    )
     assert after._center_index is not None
     assert after._center_index[2].shape == (2, 1)
     torch.testing.assert_close(after.values, before.values)
