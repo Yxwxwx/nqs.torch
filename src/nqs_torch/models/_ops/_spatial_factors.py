@@ -20,6 +20,7 @@ def _linear_fp64(layer, x):
         and (bias := layer.bias) is not None
         and layer.weight.shape == (bias.numel(), x.shape[1])
         and bias.ndim == 1
+        and x.numel() < 2**31
         and len(x) * len(bias) < 2**31
         and all(
             t.dtype == torch.float64
@@ -83,6 +84,9 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
     ):
         return precision_forward(net, x)
 
+    from nqs_torch._native import native_operator
+
+    linear = native_operator(x.device, "spatial_linear")
     layers = tuple(net)
     occupations = x
     i = 0
@@ -96,15 +100,24 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
                 and 32 <= x.shape[1] <= 96
                 and 64 <= len(layer.bias) <= 512
             ):
-                from nqs_torch._kernels.triton.models.activation import bias_silu_
+                if linear is not None:
+                    x = linear(x.detach(), layer.weight.detach(), layer.bias.detach(), True)
+                else:
+                    from nqs_torch._kernels.triton.models.activation import bias_silu_
 
-                x = bias_silu_(x @ layer.weight.T, layer.bias)
+                    x = bias_silu_(x @ layer.weight.T, layer.bias)
                 i += 2
                 continue
-            if order and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
-                y = _occupied_projection(layer, nxt, x, occupations, order, budget)
-                if y is not None:
-                    return y
+            # Short batches can use a different reduction order in the dense tail.
+            if len(x) >= 4096 and i == len(layers) - 2 and type(nxt) is nn.Unflatten:
+                if linear is not None and 64 <= x.shape[1] <= 128 and 96 <= len(layer.bias) <= 320:
+                    return nxt(
+                        linear(x.detach(), layer.weight.detach(), layer.bias.detach(), False)
+                    )
+                if order:
+                    y = _occupied_projection(layer, nxt, x, occupations, order, budget)
+                    if y is not None:
+                        return y
         x = layer(x)
         i += 1
     return x

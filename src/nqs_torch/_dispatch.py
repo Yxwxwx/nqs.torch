@@ -206,7 +206,7 @@ def modern_fp64_lu_shape(order, count):
 def use_spatial_inference(x, execution):
     """Allow row-wise FP64 inference fusions on long Volta batches."""
     return (
-        len(x) >= 4096
+        len(x) >= 1024
         and execution == "auto"
         and is_volta(x.device)
         and not torch.is_grad_enabled()

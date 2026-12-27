@@ -1437,6 +1437,7 @@ def test_fused_spin_reduction_retains_fp64_nodes(distributed_device):
 @pytest.mark.distributed
 @torch.no_grad()
 def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monkeypatch):
+    from nqs_torch import _native
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
     device = distributed_device
@@ -1444,6 +1445,7 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
         pytest.skip("requires Volta FP64 inference")
     from nqs_torch._kernels.triton.models import activation
 
+    monkeypatch.setattr(_native, "native_operator", lambda device, name: None)
     calls = []
     fused = activation.bias_silu_
 
@@ -1471,6 +1473,48 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
         torch.testing.assert_close(spatial_forward(net, x, "torch"), ref, rtol=0, atol=0)
         assert calls == [len(x)]
         calls.clear()
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_native_spatial_layers_match_dense_inference(distributed_device, monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch.models._ops._spatial_factors import spatial_forward
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("Volta spatial inference")
+    op = _native.native_operator(device, "spatial_linear")
+    if op is None:
+        pytest.skip("requires native spatial projection")
+
+    calls = []
+
+    def observe(x, weight, bias, silu):
+        calls.append(silu)
+        return op(x, weight, bias, silu)
+
+    monkeypatch.setattr(_native, "native_operator", lambda dev, name: observe)
+    gen = torch.Generator(device=device).manual_seed(333)
+    x = torch.randn((4123, 63), generator=gen, device=device, dtype=torch.float64)
+    net = nn.Sequential(
+        nn.Linear(63, 128), nn.SiLU(), nn.Linear(128, 180), nn.Unflatten(-1, (18, 10))
+    ).to(x)
+    net[0].bias.copy_(torch.linspace(-900, 900, 128, device=device, dtype=x.dtype))
+    for n, expected in [(0, []), (997, []), (2141, [True]), (4123, [True, False])]:
+        calls.clear()
+        ref = net(x[:n])
+        actual = spatial_forward(net, x[:n], "auto")
+        torch.testing.assert_close(actual, ref, atol=2e-14, rtol=2e-13)
+        assert calls == expected
+    calls.clear()
+    with net[2].register_forward_hook(lambda m, a, y: y + 1):
+        torch.testing.assert_close(spatial_forward(net, x, "auto"), net(x), atol=0, rtol=0)
+    assert not calls
+    with pytest.raises(RuntimeError, match="matching spatial bias"):
+        op(x, net[0].weight.detach(), net[0].bias.detach()[:1], True)
+    with pytest.raises(RuntimeError, match="FP64 inference"):
+        op(x, net[0].weight, net[0].bias, True)
 
 
 @pytest.mark.gpu

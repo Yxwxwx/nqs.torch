@@ -41,9 +41,9 @@ where = ["src"]
 
 [tool.setuptools.data-files]
 "share/nqs-torch/csrc/cuda/models" = [
-    "csrc/cuda/models/occupied_projection.cu",
-    "csrc/cuda/models/occupied_projection.h",
-    "csrc/cuda/models/occupied_projection_bindings.cpp",
+    "csrc/cuda/models/spatial_projection.cu",
+    "csrc/cuda/models/spatial_projection.h",
+    "csrc/cuda/models/spatial_projection_bindings.cpp",
 ]
 "share/nqs-torch/csrc/cuda/local_energy" = [
     "csrc/cuda/local_energy/packed_unique.cu",

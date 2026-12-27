@@ -20,9 +20,9 @@ _CHECKOUT = Path(__file__).resolve().parents[3]
 _CUDA_FLAGS = ["-O3"]
 _SOURCES = {
     "csrc/cuda/models": (
-        "occupied_projection_bindings.cpp",
-        "occupied_projection.cu",
-        "occupied_projection.h",
+        "spatial_projection_bindings.cpp",
+        "spatial_projection.cu",
+        "spatial_projection.h",
     ),
     "csrc/cuda/local_energy": ("packed_unique_bindings.cpp", "packed_unique.cu", "packed_unique.h"),
     "csrc/cuda/linalg": (

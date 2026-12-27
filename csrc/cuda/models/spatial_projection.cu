@@ -1,5 +1,5 @@
-// FP64 output layer restricted to occupied spatial rows. No dense gather of hidden vectors.
-#include "occupied_projection.h"
+// FP64 spatial networks with dense and occupied-site output tiles.
+#include "spatial_projection.h"
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -12,6 +12,57 @@
 namespace nqs_torch {
 namespace {
 constexpr int threads = 128;
+
+// Short inner dimensions on Volta. Each thread owns a 4 x 4 output tile.
+// Transpose both inputs in shared memory and add the bias after the last FMA.
+template <int M, int N, int K, bool Silu>
+__global__ void dense(const double* __restrict__ x, const double* __restrict__ weight,
+                      const double* __restrict__ bias, double* __restrict__ output, int batch,
+                      int width, int features) {
+    constexpr int nx = N / 4, ny = M / 4;
+    static_assert(nx * ny == threads && M * K % threads == 0 && N * K % threads == 0);
+    const int tid = threadIdx.x, ii = tid / nx, jj = tid % nx;
+    const int start = blockIdx.x * M, col = blockIdx.y * N;
+    double total[4][4] = {};
+    __shared__ double a[K][M + 2], w[K][N + 2];
+    for (int k = 0; k < features; k += K) {
+        __syncthreads();
+        const int j = k + tid % K;
+#pragma unroll
+        for (int l = 0; l < M * K / threads; ++l) {
+            const int i = (tid + l * threads) / K;
+            a[tid % K][i] = start + i < batch && j < features ? x[(start + i) * features + j] : 0.;
+        }
+#pragma unroll
+        for (int l = 0; l < N * K / threads; ++l) {
+            const int i = (tid + l * threads) / K;
+            w[tid % K][i] = col + i < width && j < features ? weight[(col + i) * features + j] : 0.;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < K; ++q) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    total[r][c] = __fma_rn(a[q][ii + ny * r], w[q][jj + nx * c], total[r][c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int j = col + jj + nx * c;
+        const double shift = j < width ? bias[j] : 0.;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int i = start + ii + ny * r;
+            if (i < batch && j < width) {
+                const double value = total[r][c] + shift;
+                output[i * width + j] = Silu ? __ddiv_rn(value, 1. + exp(-value)) : value;
+            }
+        }
+    }
+}
 
 __global__ void select_rows(const int64_t* occupation, int* ids, int* counts, int batch, int sites) {
     const int site = blockIdx.y, row = blockIdx.x * threads + threadIdx.x;
@@ -91,6 +142,40 @@ __global__ void project(const double* __restrict__ hidden, const double* __restr
     }
 }
 } // namespace
+
+at::Tensor spatial_linear(const at::Tensor& input, const at::Tensor& weight, const at::Tensor& bias,
+                          bool silu) {
+    TORCH_CHECK(input.is_cuda() && input.dim() == 2 && weight.dim() == 2 && bias.dim() == 1 &&
+                    input.size(1) == weight.size(1) && weight.size(0) == bias.numel(),
+                "expected CUDA matrices and a matching spatial bias");
+    for (const auto* tensor : {&input, &weight, &bias}) {
+        TORCH_CHECK(tensor->device() == input.device() && tensor->is_contiguous() &&
+                        !tensor->is_neg() && !tensor->requires_grad() &&
+                        tensor->scalar_type() == at::kDouble && tensor->numel() <= INT_MAX,
+                    "expected contiguous FP64 inference tensors on one GPU");
+    }
+    const int64_t batch = input.size(0), features = input.size(1), width = bias.numel();
+    TORCH_CHECK(features >= 32 && features <= 128 && width >= 64 && width <= 512 &&
+                    batch * width <= INT_MAX,
+                "unsupported spatial projection shape");
+    c10::cuda::CUDAGuard guard(input.device());
+    auto output = at::empty({batch, width}, input.options());
+    if (!batch)
+        return output;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const auto* x = input.const_data_ptr<double>();
+    const auto* w = weight.const_data_ptr<double>();
+    const auto* b = bias.const_data_ptr<double>();
+    if (silu) {
+        dense<32, 64, 8, true><<<dim3((batch + 31) / 32, (width + 63) / 64), threads, 0, stream>>>(
+            x, w, b, output.data_ptr<double>(), batch, width, features);
+    } else {
+        dense<64, 32, 16, false><<<dim3((batch + 63) / 64, (width + 31) / 32), threads, 0, stream>>>(
+            x, w, b, output.data_ptr<double>(), batch, width, features);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return output;
+}
 
 at::Tensor occupied_projection(const at::Tensor& hidden, const at::Tensor& weight,
                                const at::Tensor& bias, const at::Tensor& occupation, int64_t order) {
