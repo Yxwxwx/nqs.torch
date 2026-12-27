@@ -743,7 +743,19 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
             assert torch.equal(separate_state, partial_state)
             torch.testing.assert_close(partial, separate, rtol=0, atol=1e-14)
 
+    from nqs_torch.local_energy import _action
+
+    sizes = []
+    sample_block = _action._sample_packed_block
+
+    def record_block(provider, batch, *args, **kwargs):
+        sizes.append(len(batch))
+        return sample_block(provider, batch, *args, **kwargs)
+
+    monkeypatch.setattr(_action, "_sample_packed_block", record_block)
+
     def action(budget, *, joined, extra=0):
+        sizes.clear()
         generator = rng(11, x.device)
         blocks = [
             block
@@ -758,6 +770,11 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
     # The last partial proposal fits once we release its lookahead reserve.
     for budget, extra, joined in ((96, 0, False), (96, 168, True), (248, 0, True)):
         split, split_state = action(budget << 10, joined=joined, extra=extra << 10)
+        assert sum(sizes) == len(rows)
+        if extra:
+            assert sizes == [8, 7]
+        elif budget == 96:
+            assert max(sizes) < 8
         assert torch.equal(split_state, state)
         torch.testing.assert_close(split, whole, rtol=0, atol=0)
 

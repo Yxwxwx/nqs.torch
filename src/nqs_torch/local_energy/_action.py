@@ -527,6 +527,10 @@ def _packed_action_blocks(
         # plus a center, diagonal and at most two offsets per bra.
         pending_row = 32 * slots + 40
         retained_limit = window_budget // event_bytes
+        # The RNG call still spans draw_rows. Only widen work on the resulting levels.
+        if extra_bytes and draw_rows > row_chunk and budget >= row_bytes:
+            budget = window_budget
+            row_chunk = min(draw_rows, budget // row_bytes)
     else:
         pending_row = 0
         retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
