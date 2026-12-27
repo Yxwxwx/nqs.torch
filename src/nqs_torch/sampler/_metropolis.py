@@ -8,6 +8,7 @@ from typing import cast
 
 import torch
 
+from nqs_torch._backend import is_volta
 from nqs_torch._dispatch import use_fp64_sampler_graph, use_triton_metropolis
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.failure import (
@@ -336,7 +337,7 @@ class MetropolisSampler:
                 )
 
                 cache = self._graph_cache
-                if cache is None:
+                if not isinstance(cache, SamplerGraphCache):
                     cache = self._graph_cache = SamplerGraphCache()
                 result = replay_fp64_trajectory(
                     cache, self, model, x, logs, n_samples, steps, discard, generator
@@ -382,6 +383,21 @@ class MetropolisSampler:
             and (not isinstance(model, torch.nn.Module) or has_plain_tree(model))
         ):
             evaluate = prepare(x)
+        if (
+            fused
+            and evaluate is None
+            and self._fp64_graph_enabled
+            and is_volta(x.device)
+            and 64 <= len(x) <= 2048
+            and getattr(model, "cuda_graph_safe", False) is True
+            and isinstance(model, torch.nn.Module)
+            and not torch.are_deterministic_algorithms_enabled()
+        ):
+            from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
+
+            if not isinstance(self._graph_cache, RowAmplitudeGraph):
+                self._graph_cache = RowAmplitudeGraph()
+            evaluate = self._graph_cache.proposals(model, x)
         advance = counters = None
         if fused:
             from nqs_torch._kernels.triton.sampler.metropolis import advance

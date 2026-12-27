@@ -81,6 +81,8 @@ print(evaluation.sampling_statistics(occupation))
 
 在符合条件的 NVIDIA GPU 批次上，`UniformExcitationRule` 通过 Triton 前缀扫描从 PyTorch 随机数直接定位占据与空轨道，活跃键跳跃在 Triton 内融合可选边筛选与反向度计数，受支持的 `(model, rule, device)` 组合还会自动将 Metropolis 轨迹捕获为 CUDA Graph 重放（可通过 `sampler.graph_report()` 查看状态）。模型或[类外 `nqs_torch.wavefunction` 适配器](models.md#无侵入注册自定义-ansatz-加速钩子)还可实现 `prepare_metropolis(x)` 以在单段轨迹内增量计算候选组态的对数振幅（例如大批量 `float64` `Jastrow` 会在整段轨迹内复用三角耦合矩阵）。
 
+在 Volta 上直接使用采样器或设置 `MCState(memory=None)` 时，模型可声明 `cuda_graph_safe = True`，为 64–2048 条链重放候选组态的对数振幅。整个前向过程必须确定、无副作用且支持图捕获。变化的输入需保存在注册参数或缓冲区中。提议规则和随机数抽取照常执行。已准备的增量求值器优先。启用内存管理或强制确定性算法时跳过这项缓存。
+
 ## 单态并行回火
 
 从 `nqs_torch.sampler` 导入 `ParallelTempering`，用 `ParallelTempering(space, betas=(1, 0.5, 0), n_chains=64)` 创建采样器。规则及扫掠设置与 `MetropolisSampler` 相同。逆温度从一严格递减，Hastings 修正不缩放，零端点允许波函数节点。每轮交替交换相邻副本，只保留第一个副本的样本。状态按温度顺序存储全部副本。接受率统计所有局域提议，不计交换。恢复训练时保持相同温度序列、规则及链布局。

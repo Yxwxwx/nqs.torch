@@ -285,3 +285,56 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
         tight_state.sample()
         burn_in.assert_not_called()
     assert tight_state._sampler_graph is None and tight_sampler.graph_report() is None
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_volta_graph_only_captures_the_proposed_logs():
+    if torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires Volta proposal replay")
+    device = torch.device("cuda", torch.cuda.current_device())
+
+    class Lookup(nn.Module):
+        cuda_graph_safe = True
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("values", torch.arange(2, device=device, dtype=torch.float64))
+
+        def forward(self, x):
+            return torch.complex(self.values[x[:, 0]], self.values[x[:, 1]])
+
+    empty, occupied = (Q(n, groups=("U1Fermi",)) for n in (0, 1))
+    space = Space([(empty, occupied)] * 8, sector={0: 4})
+    samples = [
+        MetropolisSampler(space, rule=FermionHopRule(), n_chains=73, sweep_size=3, n_discard=2)
+        for _ in range(2)
+    ]
+    samples[1]._fp64_graph_enabled = False
+    model = Lookup()
+    generators = [torch.Generator(device=device).manual_seed(117) for _ in samples]
+
+    def compare():
+        (a, u), (b, v) = [
+            sampler.sample(model, n_samples=203, generator=g)
+            for sampler, g in zip(samples, generators, strict=True)
+        ]
+        torch.testing.assert_close(a.log_psi, b.log_psi, rtol=0, atol=0)
+        assert torch.equal(a.configurations, b.configurations)
+        assert u.accepted == v.accepted and torch.equal(u.configurations, v.configurations)
+        assert torch.equal(generators[0].get_state(), generators[1].get_state())
+        return a.log_psi
+
+    first = compare()
+    saved = first.clone()
+    model.values.mul_(0.25)
+    compare()
+    assert torch.equal(first, saved)
+    assert samples[0].graph_report()["captures"] == 1
+    model.values = -model.values
+    compare()
+    report = samples[0].graph_report()
+    assert report["captures"] == 2 and report["replays"] == 45
+    with model.register_forward_hook(lambda m, x, y: y * 2):
+        compare()
+    assert samples[0].graph_report()["entries"] == 0

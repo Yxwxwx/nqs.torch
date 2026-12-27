@@ -56,6 +56,11 @@ class RowAmplitudeGraph:
     captures: int = 0
     replays: int = 0
 
+    def report(self):
+        return dict(
+            entries=int(self.entry is not None), captures=self.captures, replays=self.replays
+        )
+
     def _key(self, family, rows, scales, chunk_size):
         from nqs_torch._precision.runtime import precision_identity
 
@@ -84,8 +89,7 @@ class RowAmplitudeGraph:
                 stream.cuda_stream,
                 rows.device,
                 rows.shape,
-                scales.shape,
-                scales.dtype,
+                None if scales is None else (scales.shape, scales.dtype),
                 module_bindings(family, tensors),
             )
 
@@ -98,7 +102,7 @@ class RowAmplitudeGraph:
             if self.entry is None or self.entry[0] != key:
                 self.entry = None
                 fixed = rows.contiguous().clone()
-                shift = scales.contiguous().clone()
+                shift = None if scales is None else scales.contiguous().clone()
                 graph = torch.cuda.CUDAGraph()
                 side = torch.cuda.Stream(device=rows.device)
                 side.wait_stream(stream)
@@ -111,7 +115,8 @@ class RowAmplitudeGraph:
                 self.entry = key, graph, fixed, shift, output
                 self.captures += 1
             _, graph, fixed, shift, output = self.entry
-            shift.copy_(scales)
+            if shift is not None:
+                shift.copy_(scales)
 
         def replay(x):
             fixed.copy_(x)
@@ -120,6 +125,17 @@ class RowAmplitudeGraph:
             return output.clone()
 
         return replay
+
+    def proposals(self, model, rows):
+        """Leave proposal generation, RNG and acceptance outside the log graph."""
+
+        def logs(model, x, scale, chunk):
+            return wavefunction_values(model, x)
+
+        replay = self.bind(model, rows, None, len(rows), logs)
+        if replay is not None:
+            return lambda current, log_psi, proposed: replay(proposed)
+        return None
 
     def born_steps(self, family, space, rule, generator, x, lu, phi, scales, chunk, step, count):
         """Run a single retained Born batch. Repeat eagerly on any range risk."""
