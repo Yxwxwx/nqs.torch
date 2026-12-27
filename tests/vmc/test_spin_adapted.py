@@ -1592,6 +1592,52 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, monkeypatch):
+    from nqs_torch._backend import nvidia_arch
+    from nqs_torch.models._ops._spatial_factors import spatial_forward
+
+    device = distributed_device
+    if nvidia_arch(device) != (8, 9):
+        pytest.skip("Ada spatial embedding")
+    from nqs_torch._kernels.triton.models import activation
+
+    calls = []
+    op = activation.site_silu
+
+    def observed(*args):
+        calls.append(len(args[0]))
+        return op(*args)
+
+    monkeypatch.setattr(activation, "site_silu", observed)
+    gen = torch.Generator(device=device).manual_seed(2477)
+    for sites, width in ((12, 128), (21, 352), (32, 512)):
+        cfg = torch.randint(3, (1031, sites), device=device, generator=gen)
+        net = nn.Sequential(
+            nn.Embedding(3, 3), nn.Flatten(), nn.Linear(sites * 3, width), nn.SiLU()
+        ).to(device=device, dtype=torch.float64)
+        for param in net.parameters():
+            param.normal_(generator=gen)
+        net[2].bias.copy_(torch.linspace(-850.0, 850.0, width, device=device))
+        budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) * width + 2 * sites * 3 * width)
+
+        def check(limit=budget):
+            actual = spatial_forward(net, cfg, "auto", budget=limit)
+            torch.testing.assert_close(actual, net(cfg), atol=2e-13, rtol=2e-13)
+
+        check()
+        net[0].weight.add_(0.5)
+        check()
+        check(budget - 1)
+        with net[1].register_forward_hook(lambda _m, _a, out: out + 2):
+            check()
+        net[0].max_norm = 0.5
+        check()
+        assert calls == [len(cfg)] * 2
+        calls.clear()
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_native_spatial_layers_match_dense_inference(distributed_device, monkeypatch):
     from nqs_torch import _native
     from nqs_torch._dispatch import graph_kernels

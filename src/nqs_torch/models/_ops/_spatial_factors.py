@@ -9,28 +9,61 @@ from nqs_torch._dispatch import use_spatial_inference
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.runtime import forward as precision_forward
 from nqs_torch._precision.runtime import precision_identity
+from nqs_torch._wavefunction import _require
 from nqs_torch.memory import _storage_bytes
 from nqs_torch.wavefunction import FactorLayout
 
 
-def _linear_fp64(layer, x):
+def _linear_fp64(layer, x, embedding=None):
+    features = 1 if embedding is None else embedding.shape[1]
     return (
         type(layer) is nn.Linear
         and type(x) is torch.Tensor
         and x.ndim == 2
         and (bias := layer.bias) is not None
-        and layer.weight.shape == (bias.numel(), x.shape[1])
+        and layer.weight.shape == (bias.numel(), x.shape[1] * features)
         and bias.ndim == 1
-        and x.numel() < 2**31
+        and x.numel() * features < 2**31
         and len(x) * len(bias) < 2**31
         and all(
             t.dtype == torch.float64
             and t.device == x.device
             and t.is_contiguous()
             and not t.is_neg()
-            for t in (x, layer.weight, bias)
+            for t in (x if embedding is None else embedding, layer.weight, bias)
         )
     )
+
+
+def _embedded_projection(layers, x, budget):
+    if len(layers) < 4 or len(x) < 1024 or nvidia_arch(x.device) != (8, 9):
+        return None
+    embed, flatten, linear, activation = layers[:4]
+    if (
+        type(embed) is not nn.Embedding
+        or embed.max_norm is not None
+        or embed.weight.shape != (3, 3)
+        or type(flatten) is not nn.Flatten
+        or (flatten.start_dim, flatten.end_dim) != (1, -1)
+        or type(activation) is not nn.SiLU
+        or activation.inplace
+        or x.dtype != torch.int64
+        or not x.is_contiguous()
+        or x.is_neg()
+        or not _linear_fp64(linear, x, embed.weight)
+        or not 12 <= x.shape[1] <= 32
+        or not 128 <= (width := len(linear.bias)) <= 512
+        or width % 32
+    ):
+        return None
+    # The table and a possible contiguous copy of the weights overlap the output.
+    peak = _storage_bytes(x.device, (x,)) + 8 * (len(x) * width + 2 * linear.weight.numel())
+    if peak > budget:
+        return None
+    from nqs_torch._kernels.triton.models.activation import site_silu
+
+    _require(((x >= 0) & (x < 3)).all(), "invalid spatial occupation")
+    return site_silu(x, embed.weight, linear.weight, linear.bias)
 
 
 def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
@@ -105,6 +138,10 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
     layers = tuple(net)
     occupations = x
     i = 0
+    hidden = _embedded_projection(layers, x, budget)
+    if hidden is not None:
+        x, i = hidden, 4
+        del hidden
     while i < len(layers):
         layer = layers[i]
         if i + 1 < len(layers) and _linear_fp64(layer, x):
