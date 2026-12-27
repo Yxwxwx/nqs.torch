@@ -438,28 +438,39 @@ class SpinAdaptedNNBF(nn.Module):
         return occupations, rows, phase
 
     def _prepare_rows(self, batch, fast_rows, deduplicate, budget):
-        occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
-        inverse = None
-        if deduplicate and occupations is not None and len(batch) >= 1024:
-            from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
+        if not deduplicate or len(batch) < 1024:
+            return (*self._encode_rows(batch, fast_rows), None)
+        from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda, unpack_cuda
 
+        if batch.shape[1] <= 32 and nvidia_arch(batch.device) == (7, 0):
+            from nqs_torch._kernels.triton.models.occupations import spin_words
+
+            codes, rows, basis_phase = spin_words(
+                batch,
+                self.n_effective_electrons,
+                self.representation == "hole",
+                self._spin_reversal,
+                self.two_s // 2,
+            )
+        else:
+            occupations, rows, basis_phase = self._encode_rows(batch, fast_rows)
+            if occupations is None:
+                return None, rows, basis_phase, None
             codes = pack_cuda(occupations, 2)
-            if codes.ndim == 1:
-                # Two int32 tables below 4N slots plus keys, positions and inverse.
-                packed = None
-                if budget >= 64 * len(codes) and not torch.are_deterministic_algorithms_enabled():
-                    from nqs_torch._kernels.native.cuda.local_energy.unique import (
-                        try_unique_codes,
-                    )
-
-                    packed = try_unique_codes(codes)
-                codes, inverse = (
-                    torch.unique(codes, return_inverse=True) if packed is None else packed
+        if codes.ndim == 1:
+            # Two int32 tables below 4N slots plus keys, positions and inverse.
+            packed = None
+            if budget >= 64 * len(codes) and not torch.are_deterministic_algorithms_enabled():
+                from nqs_torch._kernels.native.cuda.local_energy.unique import (
+                    try_unique_codes,
                 )
-            else:
-                selected, inverse = unique_word_indices(codes.unbind(0))
-                codes = codes[:, selected]
-            occupations = unpack_cuda(codes, batch.shape[1], 2)
+
+                packed = try_unique_codes(codes)
+            codes, inverse = torch.unique(codes, return_inverse=True) if packed is None else packed
+        else:
+            selected, inverse = unique_word_indices(codes.unbind(0))
+            codes = codes[:, selected]
+        occupations = unpack_cuda(codes, batch.shape[1], 2)
         return occupations, rows, basis_phase, inverse
 
     def shared_log_values(self, x, *, cache):

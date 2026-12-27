@@ -3,6 +3,7 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -130,3 +131,81 @@ def spin_rows(x, order, holes, reverse, spin):
             num_warps=1,
         )
     return charge, rows, phase
+
+
+@triton.jit
+def _spin_words(
+    x,
+    charge,
+    rows,
+    phase,
+    count,
+    sx,
+    sp,
+    spin,
+    SITES: tl.constexpr,
+    ORDER: tl.constexpr,
+    HOLES: tl.constexpr,
+    REVERSE: tl.constexpr,
+    B: tl.constexpr,
+    NS: tl.constexpr,
+    NM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    site = tl.arange(0, NS)
+    valid = (row[:, None] < count) & (site[None, :] < SITES)
+    state = tl.load(x + row[:, None] * sx + site[None, :] * sp, valid, 0).to(tl.uint64)
+    word = tl.sum(state << (2 * site[None, :]), axis=1).to(tl.uint64)
+    # Keep both spin strings in the low bit of each two-bit field.
+    alpha = word & 0x5555555555555555
+    beta = (word >> 1) & 0x5555555555555555
+    sign = tl.full((B,), 0, tl.int32)
+    if REVERSE:
+        singles = alpha ^ beta
+        flip = (singles & (0 - singles) & beta) != 0
+        sign = flip.to(tl.int32) & (libdevice.popc((singles & beta).to(tl.int64)) + spin)
+        word = tl.where(flip, (alpha << 1) | beta, word)
+    if HOLES:
+        word = word ^ tl.full((), (1 << (2 * SITES)) - 1, tl.uint64)
+        sign = sign ^ (libdevice.popc((word & 0xAAAAAAAAAAAAAAAA).to(tl.int64)) & 1)
+        keys = tl.full((), (2 * ((1 << (2 * SITES)) - 1)) // 3, tl.uint64) - (alpha + beta)
+    else:
+        keys = alpha + beta
+    tl.store(charge + row, keys, row < count)
+    tl.store(phase + row, 1 - 2 * sign, row < count)
+    mode = tl.arange(0, NM)
+    bit = tl.full((NM,), 1, tl.uint64) << mode
+    # Count occupied lower modes without an explicit prefix scan.
+    index = libdevice.popc((word[:, None] & (bit[None, :] - 1)).to(tl.int64))
+    active = ((word[:, None] & bit[None, :]) != 0) & (row[:, None] < count)
+    tl.store(rows + row[:, None] * ORDER + index, mode[None, :], active & (index < ORDER))
+    total = libdevice.popc(word.to(tl.int64))
+    fill = (row[:, None] < count) & (mode[None, :] >= total[:, None]) & (mode[None, :] < ORDER)
+    tl.store(rows + row[:, None] * ORDER + mode[None, :], 2 * SITES, fill)
+
+
+def spin_words(x, order, holes, reverse, spin):
+    """Emit packed charge keys, occupied modes and Fock phases for at most 32 sites."""
+    b = 8
+    count, sites = x.shape
+    rows = x.new_empty((count, order))
+    keys = x.new_empty(count, dtype=torch.int32 if sites <= 16 else torch.int64)
+    phase = x.new_empty(count)
+    with torch.cuda.device(x.device):
+        _spin_words[(triton.cdiv(count, b),)](
+            x,
+            keys,
+            rows,
+            phase,
+            count,
+            *x.stride(),
+            spin,
+            sites,
+            order,
+            holes,
+            reverse,
+            b,
+            triton.next_power_of_2(sites),
+            triton.next_power_of_2(2 * sites),
+        )
+    return keys, rows, phase

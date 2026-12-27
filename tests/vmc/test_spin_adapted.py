@@ -131,13 +131,13 @@ def test_shared_spin_inputs_are_batch_and_convention_local(distributed_device, m
     ]
     family = StateCollection(states)
     x = space.index.unrank(torch.arange(1063, device=device))
-    original, calls = SpinAdaptedNNBF._encode_rows, []
+    original, calls = SpinAdaptedNNBF._prepare_rows, []
 
-    def count(self, batch, reuse):
+    def count(self, batch, *args):
         calls.append(self)
-        return original(self, batch, reuse)
+        return original(self, batch, *args)
 
-    monkeypatch.setattr(SpinAdaptedNNBF, "_encode_rows", count)
+    monkeypatch.setattr(SpinAdaptedNNBF, "_prepare_rows", count)
     for batch in (x, x.flip(0)):
         expected = torch.stack([state(batch) for state in states], 1)
         calls.clear()
@@ -190,11 +190,11 @@ def test_static_sampler_rows_replay_with_default_scale(distributed_device):
 @torch.no_grad()
 def test_spin_row_scan_preserves_original_fermionic_basis():
     pytest.importorskip("triton")
-    from nqs_torch._kernels.triton.models.occupations import spin_rows
+    from nqs_torch._kernels.triton.models.occupations import spin_rows, spin_words
 
-    for sites in (5, 17, 32, 64):
+    for sites in (5, 16, 17, 32, 64):
         for ms, spin in ((0, 0), (0, 2), (2, 2)):
-            x = torch.nn.functional.pad(_sector(_sz(5, 4, ms)), (0, sites - 5))
+            x = torch.nn.functional.pad(_sector(_sz(5, 4, ms)), (sites - 5, 0))
             for holes in (False, True):
                 rows = 3 - x if holes else x
                 space = _sz(sites, 2 * sites - 4 if holes else 4, -ms if holes else ms)
@@ -205,6 +205,13 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                 torch.testing.assert_close((charge, modes), expected[:2], rtol=0, atol=0)
                 sign = torch.ones_like(phase) if expected[2] is None else expected[2]
                 torch.testing.assert_close(phase, sign, rtol=0, atol=0)
+                if sites <= 32 and torch.cuda.get_device_capability(batch.device) == (7, 0):
+                    keys, rows, p = spin_words(batch, 4, holes, ms == 0, spin // 2)
+                    offsets = 2 * torch.arange(sites, device=batch.device)
+                    packed = (expected[0] << offsets).sum(1).to(keys.dtype)
+                    torch.testing.assert_close(
+                        (keys, rows, p), (packed, modes, sign), rtol=0, atol=0
+                    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
