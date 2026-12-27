@@ -39,6 +39,12 @@ per site and hidden width 128–512 divisible by 64. Hooks, AD, explicit
 precision overrides and insufficient workspace retain the ordinary paths.
 Use `execution="torch"` on the model to request the PyTorch implementation.
 
+For a three-value occupation embedding followed by an affine map and SiLU,
+the SM89 lookup kernel can precompute all prefixes of seven sites for at
+least 8,192 rows. The extra table requires $8\cdot 3^7 H$ bytes at hidden
+width $H$. It uses the same FP64 additions in the original site order.
+With less workspace the kernel looks up each site separately.
+
 With spare workspace, narrow projections process up to 20,480 rows at a time.
 The planner limits the input digits to 50 MiB for cache reuse and includes
 the weight digits, exponents, row indices, counts and retry flags in the budget.

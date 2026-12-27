@@ -1761,7 +1761,7 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
     op = activation.site_silu
 
     def observed(*args):
-        calls.append(len(args[0]))
+        calls.append((len(args[0]), args[-1]))
         return op(*args)
 
     monkeypatch.setattr(activation, "site_silu", observed)
@@ -1786,9 +1786,18 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
         check(budget - 1)
         with net[1].register_forward_hook(lambda _m, _a, out: out + 2):
             check()
+        assert calls == [(len(cfg), 0)] * 2
+        calls.clear()
+        large = torch.randint(3, (8193, sites), device=device, generator=gen)
+        extra = 8 * 3**7 * width
+        limit = large.untyped_storage().nbytes() + 8 * (len(large) + 3 * sites) * width + extra
+        base = spatial_forward(net, large, "auto", budget=limit - 1)
+        cached = spatial_forward(net, large, "auto", budget=limit)
+        torch.testing.assert_close(cached, base, atol=0, rtol=0)
+        torch.testing.assert_close(cached, net(large), atol=2e-13, rtol=2e-13)
         net[0].max_norm = 0.5
         check()
-        assert calls == [len(cfg)] * 2
+        assert calls == [(len(large), 0), (len(large), 7)]
         calls.clear()
 
 

@@ -65,7 +65,8 @@ def _embedded_projection(layers, x, budget):
     from nqs_torch._kernels.triton.models.activation import site_silu
 
     _require(((x >= 0) & (x < 3)).all(), "invalid spatial occupation")
-    return site_silu(x, embed.weight, linear.weight, linear.bias)
+    prefix = 7 if len(x) >= 8192 and budget - peak >= 8 * 3**7 * width else 0
+    return site_silu(x, embed.weight, linear.weight, linear.bias, prefix)
 
 
 def _occupied_projection(layer, reshape, hidden, occupations, order, budget):
