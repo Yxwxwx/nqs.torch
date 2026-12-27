@@ -494,6 +494,7 @@ def _packed_action_blocks(
     direct=False,
     systematic=False,
     schedule=None,
+    extra_bytes=0,
 ):
     # A pending block retains packed codes, coefficients, weights and offsets.
     # Only the current window needs inverse maps and polar intermediates.
@@ -520,11 +521,12 @@ def _packed_action_blocks(
     site_amplitudes = (
         _occupation_prior(provider, x, budget) if not direct and n_states > 1 else None
     )
+    window_budget = budget + extra_bytes
     if managed and site_amplitudes is not None:
         # A one-word proposal retains a key, coefficient and weight per event,
         # plus a center, diagonal and at most two offsets per bra.
         pending_row = 32 * slots + 40
-        retained_limit = budget // event_bytes
+        retained_limit = window_budget // event_bytes
     else:
         pending_row = 0
         retained_limit = (budget - pending_bytes * row_chunk * slots) // event_bytes
@@ -565,7 +567,11 @@ def _packed_action_blocks(
         stop += len(batch)
         # Only an unjoined successor overlaps the current polar reduction.
         pending = min(row_chunk, len(x) - stop) * pending_row
-        if stop == len(x) or count >= retained_limit or count * event_bytes + pending > budget:
+        if (
+            stop == len(x)
+            or count >= retained_limit
+            or count * event_bytes + pending > window_budget
+        ):
             window = _join_sampled_rows(blocks)
             blocks.clear()
             del block
@@ -632,6 +638,7 @@ def _apply_operator(
     generator=None,
     return_polar=False,
     neighbor_chunk_size=None,
+    neighbor_extra_bytes=0,
     draw_schedule=None,
     share=None,
 ):
@@ -728,7 +735,10 @@ def _apply_operator(
     n_sites = x.shape[1]
 
     budget = _inference_budget.get()
+    inference_budget = budget
     if logical is not None:
+        if budget is not None:
+            inference_budget = (budget + neighbor_extra_bytes) // 2
         blocks = _packed_action_blocks(
             logical,
             x,
@@ -741,6 +751,7 @@ def _apply_operator(
             direct=direct,
             systematic=method == "systematic",
             schedule=draw_schedule,
+            extra_bytes=neighbor_extra_bytes // 2,
         )
         # map releases each packed window before the next one is assembled.
         windows = map(lambda block: (*block, n_draws), blocks)
@@ -795,9 +806,7 @@ def _apply_operator(
                 nbr_states = states.movedim(0, -1) if packed is not None else states
 
         if not grad_enabled:
-            with _inference_workspace(
-                budget // 2 if block is not None and budget is not None else budget
-            ):
+            with _inference_workspace(inference_budget):
                 res, peak_part = _frozen_polar_action(
                     family,
                     centers,

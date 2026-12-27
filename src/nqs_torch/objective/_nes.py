@@ -610,6 +610,7 @@ class NES:
                     generator=state.estimator_rng,
                     neighbor_chunk_size=getattr(state, "_neighbor_chunk_size", None),
                     neighbor_workspace=getattr(state, "_neighbor_workspace", None),
+                    neighbor_extra_bytes=getattr(state, "_neighbor_extra_bytes", 0),
                     share=share,
                 )
                 if row_offsets is None:

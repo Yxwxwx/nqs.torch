@@ -743,12 +743,12 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
             assert torch.equal(separate_state, partial_state)
             torch.testing.assert_close(partial, separate, rtol=0, atol=1e-14)
 
-    def action(budget, *, joined):
+    def action(budget, *, joined, extra=0):
         generator = rng(11, x.device)
         blocks = [
             block
             for _, _, block in _packed_action_blocks(
-                provider, rows, 8, 0.5, 64, generator, 2, budget
+                provider, rows, 8, 0.5, 64, generator, 2, budget, extra_bytes=extra
             )
         ]
         assert (len(blocks) == 1) == joined
@@ -756,8 +756,8 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
 
     whole, state = action(1 << 20, joined=True)
     # The last partial proposal fits once we release its lookahead reserve.
-    for budget, joined in ((96 << 10, False), (248 << 10, True)):
-        split, split_state = action(budget, joined=joined)
+    for budget, extra, joined in ((96, 0, False), (96, 168, True), (248, 0, True)):
+        split, split_state = action(budget << 10, joined=joined, extra=extra << 10)
         assert torch.equal(split_state, state)
         torch.testing.assert_close(split, whole, rtol=0, atol=0)
 

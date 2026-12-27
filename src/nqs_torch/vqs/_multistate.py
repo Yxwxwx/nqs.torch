@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._backend import is_nvidia
+from nqs_torch._backend import is_nvidia, nvidia_arch
 from nqs_torch._dispatch import spatial_tile_rows
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
@@ -142,6 +142,13 @@ class MultiState:
     def _neighbor_workspace(self) -> int | None:
         plan = self._memory_plan
         return None if plan is None else plan["neighbor_workspace_bytes"]
+
+    @property
+    def _neighbor_extra_bytes(self) -> int:
+        plan = self._memory_plan
+        if plan is None or plan["chunk_size"] != self.chunk_size:
+            return 0
+        return plan.get("neighbor_extra_bytes", 0)
 
     @property
     def _factor_workspace(self) -> int:
@@ -512,6 +519,7 @@ class MultiState:
 
         action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
         neighbor_workspace = None
+        neighbor_extra = 0
         if tuned_inference:
             exact = self.action_method == "exact" or self.action_threshold <= 0
             neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
@@ -530,6 +538,10 @@ class MultiState:
                 if target and min(target, spatial_rows) <= capacity:
                     neighbor_chunk = max(neighbor_chunk, min(target, spatial_rows))
                     action_bytes = max(action_bytes, action_row_bytes + neighbor_chunk * row)
+                if tuples and neighbor_chunk <= capacity and nvidia_arch(device) == (8, 9):
+                    # The sequential value pass can reuse space after fixing the draw partition.
+                    action_bytes = action_row_bytes + neighbor_chunk * row
+                    neighbor_extra = workspace - action_bytes - neighbor_workspace
 
         # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
         prec_name = None if preconditioner is None else type(preconditioner).__name__
@@ -589,6 +601,7 @@ class MultiState:
             + sample_bytes
             + action_bytes
             + (neighbor_workspace or 0)
+            + neighbor_extra
         )
         stage_solver_bytes = (
             resident
@@ -648,6 +661,7 @@ class MultiState:
             "chunk_size": chunk,
             "neighbor_chunk_size": neighbor_chunk,
             "neighbor_workspace_bytes": neighbor_workspace,
+            "neighbor_extra_bytes": neighbor_extra,
             "factor_workspace_bytes": factor_workspace,
             "n_states": k,
             "n_references": len(references),

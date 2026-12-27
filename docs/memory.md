@@ -42,6 +42,12 @@ allow larger temporary arrays when needed. They do not preallocate the GPU.
 - **Throughput with spare memory.** `MultiState` sizes the stochastic event window first, keeping the proposal stream independent of the value tile. For ordered spatial inference the plain `StateCollection` holds shared inputs and completed outputs while running one head at a time. The planner uses the largest head's activation estimate to admit larger tiles. On SM89 the measured targets are 32,768, 65,536 and 98,304 rows, subject to the workload and live budget. An ordered charge window can feed multiple smaller determinant tiles. Grouped FP64 `SpinAdaptedNNBF` inference can use the available stage workspace when the model has no explicit limit. Inspect `neighbor_chunk_size`, `neighbor_workspace_bytes` and `stage_peaks_bytes` in the memory plan.
 - **Model and TDVP integration.** `Transformer` forward tiles account for sequence length and attention buffers while releasing decode KV caches immediately after sampling. `FullSumState` charges retained CSR caches before assembling new operators, and sampled `TDVP` `MinSR` respects `min(solver_budget, remaining_state_workspace)`.
 
+For packed stochastic NES actions on SM89, `neighbor_workspace_bytes`
+sets the proposal partition. Once the forward tile is fixed, the planner can
+lend `neighbor_extra_bytes` to retaining more sampled neighbors and evaluating
+their distinct values. Sorting and evaluation use the same space in sequence.
+The extra space stays within the step budget and does not change the draws.
+
 On SM89, a factored MinSR calculation can use spare workspace before
 Gram assembly to differentiate multiple orbital sets together. The same
 applies to marginal Born NES after the Hamiltonian action finishes. The
