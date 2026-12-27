@@ -87,6 +87,8 @@ def spatial_forward(net, x, execution, *, order=None, budget=0):
     from nqs_torch._native import native_operator
 
     linear = native_operator(x.device, "spatial_linear")
+    if linear is None and len(x) < 1024:
+        return precision_forward(net, x)
     layers = tuple(net)
     occupations = x
     i = 0

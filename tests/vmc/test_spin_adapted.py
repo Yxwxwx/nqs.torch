@@ -1536,6 +1536,7 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
 @torch.no_grad()
 def test_native_spatial_layers_match_dense_inference(distributed_device, monkeypatch):
     from nqs_torch import _native
+    from nqs_torch._dispatch import graph_kernels
     from nqs_torch.models._ops._spatial_factors import spatial_forward
 
     device = distributed_device
@@ -1564,6 +1565,12 @@ def test_native_spatial_layers_match_dense_inference(distributed_device, monkeyp
         actual = spatial_forward(net, x[:n], "auto")
         torch.testing.assert_close(actual, ref, atol=2e-14, rtol=2e-13)
         assert calls == expected
+    with graph_kernels():
+        for n in (63, 64, 319, 512):
+            calls.clear()
+            actual = spatial_forward(net, x[:n], "auto")
+            torch.testing.assert_close(actual, net(x[:n]), atol=0, rtol=0)
+            assert calls == ([] if n < 64 else [True])
     calls.clear()
     with net[2].register_forward_hook(lambda m, a, y: y + 1):
         torch.testing.assert_close(spatial_forward(net, x, "auto"), net(x), atol=0, rtol=0)

@@ -1644,6 +1644,36 @@ class NESMetropolis:
                         if replay_rows is None
                         else replay_rows(prop_row)
                     ).to(phi_state.dtype)
+                    if capture is not None and use_triton_born_step(cur_x):
+                        from nqs_torch._kernels.triton.sampler.metropolis import (
+                            advance_born,
+                            prepare_born,
+                        )
+
+                        prop_phi, row_peak, prop_det_log = prepare_born(
+                            phi_state, new_phi_row, selected
+                        )
+                        prop_lu = 2.0 * (prop_det_log + scales.sum())
+                        u = torch.rand(
+                            n_chains, dtype=torch.float64, device=device, generator=generator
+                        )
+                        # Only graph-owned inputs can be updated in place and discarded on retry.
+                        advance_born(
+                            cur_x,
+                            cur_lu,
+                            phi_state,
+                            selected,
+                            prop_row,
+                            prop_lu,
+                            prop_phi,
+                            prop_det_log,
+                            row_peak,
+                            legal,
+                            corr,
+                            u,
+                            tally,
+                        )
+                        return cur_x, cur_lu, phi_state, lr_rows, row_scales
                     row_peak = new_phi_row.abs().amax(dim=1)
                     row_finite = row_peak.isfinite()
                     prop_phi = phi_state.clone()
@@ -1666,26 +1696,6 @@ class NESMetropolis:
                     u = torch.rand(
                         n_chains, dtype=torch.float64, device=device, generator=generator
                     )
-                    if capture is not None and use_triton_born_step(cur_x):
-                        from nqs_torch._kernels.triton.sampler.metropolis import advance_born
-
-                        # Only graph-owned inputs can be updated in place and discarded on retry.
-                        advance_born(
-                            cur_x,
-                            cur_lu,
-                            phi_state,
-                            selected,
-                            prop_row,
-                            prop_lu,
-                            prop_phi,
-                            prop_det_log,
-                            row_peak,
-                            legal,
-                            corr,
-                            u,
-                            tally,
-                        )
-                        return cur_x, cur_lu, phi_state, lr_rows, row_scales
                     log_u_rand = u.clamp_min(1e-300).log()
 
                     def acceptance(log_measure):

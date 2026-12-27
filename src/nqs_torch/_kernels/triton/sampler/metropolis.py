@@ -142,6 +142,65 @@ def advance(x, candidate, logs, trial, legal, correction, uniform, power, invali
 
 
 @triton.jit
+def _prepare_born(
+    phi,
+    rows,
+    replica,
+    trial,
+    peaks,
+    duplicates,
+    sr,
+    sc,
+    n,
+    K: tl.constexpr,
+    T: tl.constexpr,
+    B: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
+    j = tl.arange(0, T)
+    valid = i < n
+    col = j < K
+    row = tl.load(rows + i[:, None] * sr + j[None, :] * sc, valid[:, None] & col[None, :], 0.0)
+    peak = tl.max(tl.abs(row), 1)
+    peak = tl.where(tl.sum((row != row).to(tl.int32), 1) > 0, float("nan"), peak)
+    bad = libdevice.isfinited(peak) == 0
+    tl.store(peaks + i, peak, valid)
+    r = tl.load(replica + i, valid, 0)
+    pos = (i[:, None, None] * K + j[None, :, None]) * K + j[None, None, :]
+    mask = valid[:, None, None] & col[None, :, None] & col[None, None, :]
+    current = tl.load(phi + pos, mask, 0.0)
+    row = tl.where(bad[:, None], 0.0, row)
+    v = tl.where(j[None, :, None] == r[:, None, None], row[:, None, :], current)
+    tl.store(trial + pos, v, mask)
+    left = v[:, :, None, :]
+    right = v[:, None, :, :]
+    same = tl.sum((left != right).to(tl.int32), 3) == 0
+    opposite = tl.sum((left != -right).to(tl.int32), 3) == 0
+    pair = (j[None, :, None] < j[None, None, :]) & col[None, None, :]
+    any_pair = tl.sum(tl.sum(((same | opposite) & pair).to(tl.int32), 2), 1) > 0
+    tl.store(duplicates + i, any_pair, valid)
+
+
+def prepare_born(phi, rows, replica):
+    """Update one replica and check exact signed duplicates before ordinary pivoted LU."""
+    n, k, _ = phi.shape
+    if rows.shape != (n, k) or rows.device != phi.device:
+        raise ValueError("expected one amplitude per chain and state on the proposal device")
+    trial = torch.empty_like(phi)
+    peak = phi.new_empty(n)
+    duplicates = phi.new_empty(n, dtype=torch.bool)
+    t = triton.next_power_of_2(k)
+    # At most 512 pairwise component comparisons per program for K <= 8.
+    b = min(16, 512 // t**3)
+    with torch.cuda.device(phi.device):
+        _prepare_born[(triton.cdiv(n, b),)](
+            phi, rows, replica, trial, peak, duplicates, *rows.stride(), n, k, t, b, num_warps=1
+        )
+    det = torch.linalg.slogdet(trial).logabsdet
+    return trial, peak, det.masked_fill_(duplicates, -torch.inf)
+
+
+@triton.jit
 def _accept_born(
     x,
     lu,

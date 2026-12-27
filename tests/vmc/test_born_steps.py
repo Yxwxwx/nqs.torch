@@ -72,6 +72,44 @@ def test_born_step_preserves_retries_and_accepted_nulls(distributed_device):
 
 
 @pytest.mark.distributed
+def test_born_trial_matrix_matches_signed_node_checks(distributed_device):
+    from nqs_torch._dispatch import use_triton_born_step
+
+    device = distributed_device
+    if not use_triton_born_step(torch.empty((1, 2, 5), device=device)):
+        pytest.skip("requires Volta with Triton")
+    from nqs_torch._kernels.triton.sampler.metropolis import prepare_born
+
+    n = 37
+    generator = torch.Generator(device=device).manual_seed(393)
+    for k in (2, 3, 4, 5, 8):
+        phi = torch.randn(n, k, k, generator=generator, device=device, dtype=torch.float64)
+        rows = torch.randn(k, n, generator=generator, device=device, dtype=torch.float64).T
+        selected = torch.arange(n, device=device) % k
+        rows[0] = -phi[0, 1]
+        rows[1] = phi[1, 0]
+        rows[2, 0] = torch.nan
+        rows[3, 0] = torch.inf
+        rows[4].zero_()
+        if k > 2:
+            phi[5, (5 + 1) % k] = -phi[5, (5 + 2) % k]
+        peak = rows.abs().amax(1)
+        expected = phi.clone()
+        expected[torch.arange(n, device=device), selected] = torch.where(
+            peak.isfinite()[:, None], rows, 0
+        )
+        det = torch.linalg.slogdet(expected).logabsdet
+        for i in range(k):
+            for j in range(i):
+                for sign in (-1, 1):
+                    det[(expected[:, i] == sign * expected[:, j]).all(1)] = -torch.inf
+        actual = prepare_born(phi, rows, selected)
+        torch.testing.assert_close(actual, (expected, peak, det), atol=0, rtol=0, equal_nan=True)
+        with pytest.raises(ValueError, match="one amplitude"):
+            prepare_born(phi, rows[:, :-1], selected)
+
+
+@pytest.mark.distributed
 def test_replay_random_born(distributed_device):
     from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
 
