@@ -5,6 +5,7 @@ from math import isfinite
 
 import torch
 
+from nqs_torch._dispatch import use_triangular_solve
 from nqs_torch._precision.failure import NumericalSolverError
 
 
@@ -55,6 +56,9 @@ def positive_definite(matrix, rhs):
             spacing = torch.nextafter(peak, torch.full_like(peak, torch.inf)) - peak
             detail = f"largest diagonal magnitude {peak.item():.3e}, spacing {spacing.item():.3e}"
         raise NumericalSolverError(f"QGT factorization failed at pivot {info.item()} ({detail})")
+    if use_triangular_solve(factor, rhs):
+        y = torch.linalg.solve_triangular(factor, rhs[:, None], upper=False)
+        return torch.linalg.solve_triangular(factor.T, y, upper=True)[:, 0]
     return torch.cholesky_solve(rhs[:, None], factor)[:, 0]
 
 

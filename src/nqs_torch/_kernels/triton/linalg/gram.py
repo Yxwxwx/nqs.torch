@@ -6,6 +6,40 @@ import triton.language as tl
 
 
 @triton.jit
+def _center(g, proj, mean, root_w, n, C: tl.constexpr, B: tl.constexpr):
+    i = tl.program_id(1)
+    j = tl.program_id(0) * B + tl.arange(0, B)
+    row, col = i // C, j // C
+    # For complex derivatives the two components are interleaved by sample.
+    ab, ba = (i % C) * C + j % C, (j % C) * C + i % C
+    valid = j < n * C
+    entry = g + i * n * C + j
+    value = tl.load(entry, valid, 0.0)
+    left = tl.load(proj + ab * n + row)
+    right = tl.load(proj + ba * n + col, valid, 0.0)
+    value = value - left - right + tl.load(mean + ab)
+    value *= tl.load(root_w + row)
+    value *= tl.load(root_w + col, valid, 0.0)
+    tl.store(entry, value, valid)
+
+
+def center_gram_(gram, projection, mean, root_w):
+    """Preserve the reduction and rounding order of both centering projections."""
+    c, _, n = projection.shape
+    with torch.cuda.device(gram.device):
+        _center[(triton.cdiv(n * c, 256), n * c)](
+            gram,
+            projection.contiguous(),
+            mean.contiguous(),
+            root_w.contiguous(),
+            n,
+            c,
+            256,
+            enable_fp_fusion=False,
+        )
+
+
+@triton.jit
 def _add_product(out, aa, dd, n, bias: tl.constexpr, B: tl.constexpr):
     if tl.program_id(1) < tl.program_id(0):
         return

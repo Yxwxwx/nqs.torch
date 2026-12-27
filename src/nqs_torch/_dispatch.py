@@ -378,6 +378,40 @@ def use_replicated_factors(device):
     return is_volta(device) and not torch.are_deterministic_algorithms_enabled()
 
 
+def _large_fp64_system(matrix, vector):
+    return (
+        matrix.dtype == vector.dtype == torch.float64
+        and matrix.ndim == 2
+        and vector.ndim == 1
+        and len(matrix) >= 1024
+        and matrix.device == vector.device
+        and is_volta(matrix.device)
+        and not torch.are_deterministic_algorithms_enabled()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not (matrix.requires_grad or vector.requires_grad)
+    )
+
+
+def use_triangular_solve(factor, rhs):
+    """Avoid copying a large Cholesky factor for one real right-hand side."""
+    return _large_fp64_system(factor, rhs)
+
+
+def use_triton_gram_center(gram, weights, components):
+    """Center and weight one contiguous, real sample Gram in a single pass."""
+    return (
+        components in (1, 2)
+        and _large_fp64_system(gram, weights)
+        and len(gram) <= 46340
+        and gram.shape == (len(weights) * components,) * 2
+        and gram.is_contiguous()
+        and not gram.is_neg()
+        and has_triton()
+    )
+
+
 def use_triangular_factors(device, n):
     """Use cuBLAS SYRK for large, aligned sample Grams with replicated factors."""
     return (

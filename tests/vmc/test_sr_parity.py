@@ -14,6 +14,50 @@ from nqs_torch.sampler import SampleBatch
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_weighted_gram_and_single_rhs_solve(distributed_device, monkeypatch):
+    from nqs_torch._dispatch import use_triangular_solve, use_triton_gram_center
+    from nqs_torch._precision.failure import NumericalSolverError
+    from nqs_torch.optimizer import _ntk, solver
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (7, 0):
+        pytest.skip("requires Volta")
+    pytest.importorskip("triton")
+    gen = torch.Generator(device=device).manual_seed(3457)
+    n = 1057
+    w = torch.rand(n, device=device, generator=gen, dtype=torch.float64)
+    w[::13] = 0
+    w /= w.sum()
+    for c in (1, 2):
+        x = torch.randn(n, c, 15, device=device, generator=gen, dtype=w.dtype)
+        sample = x.flatten(0, 1)
+        g = sample @ sample.T
+        assert use_triton_gram_center(g, w, c)
+        centered = x - (x * w[:, None, None]).sum(0)
+        design = (w.sqrt()[:, None, None] * centered).flatten(0, 1)
+        portable = g.clone()
+        _ntk._center_gram(g, w, c)
+        torch.testing.assert_close(g, design @ design.T, atol=4e-16, rtol=2e-13)
+        with monkeypatch.context() as patch:
+            patch.setattr(_ntk, "use_triton_gram_center", lambda *args: False)
+            _ntk._center_gram(portable, w, c)
+        assert torch.equal(g, portable)
+        g.diagonal().add_(0.125)
+        answer = sample[:, 0]
+        rhs = (g @ sample[:, :2])[:, 0]
+        assert use_triangular_solve(g, rhs)
+        old_g, old_rhs = g.clone(), rhs.clone()
+        result = solver.positive_definite(g, rhs)
+        torch.testing.assert_close(result, answer, rtol=3e-13, atol=2e-13)
+        assert (g @ result - rhs).norm() < 1e-13 * rhs.norm()
+        assert torch.equal(g, old_g) and torch.equal(old_rhs, rhs)
+    g[0, 0] = -1
+    with pytest.raises(NumericalSolverError, match="pivot 1"):
+        solver.positive_definite(g, rhs)
+
+
 @pytest.mark.gpu
 def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namespace):
     if native_namespace is None or not hasattr(native_namespace, "syrk_lower_"):

@@ -10,6 +10,7 @@ from nqs_torch._dispatch import (
     use_replicated_factors,
     use_root_gram,
     use_sharded_ntk,
+    use_triton_gram_center,
 )
 from nqs_torch._precision.failure import (
     NumericalSolverError,
@@ -218,17 +219,27 @@ def _factor_project(blocks, vector):
     return projected
 
 
+def _center_gram(gram, weights, components):
+    n = len(weights)
+    blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
+    projection = blocks @ weights
+    mean = projection @ weights
+    root_w = weights.sqrt()
+    if use_triton_gram_center(gram, weights, components):
+        from nqs_torch._kernels.triton.linalg.gram import center_gram_
+
+        center_gram_(gram, projection, mean, root_w)
+    else:
+        blocks.sub_(projection[..., :, None]).sub_(projection.transpose(0, 1)[..., None, :])
+        blocks.add_(mean[..., None, None])
+        blocks.mul_(root_w[:, None]).mul_(root_w[None, :])
+
+
 def _sample_coefficients(gram, weights, rhs, shift, components, parallel, *, complete=False):
     """Center the global Gram, then solve on the ranks that own it."""
 
     def solve():
-        n = len(weights)
-        blocks = gram.view(n, components, n, components).permute(1, 3, 0, 2)
-        projection = blocks @ weights
-        blocks.sub_(projection[..., :, None]).sub_(projection.transpose(0, 1)[..., None, :])
-        blocks.add_((projection @ weights)[..., None, None])
-        root_w = weights.sqrt()
-        blocks.mul_(root_w[:, None]).mul_(root_w[None, :])
+        _center_gram(gram, weights, components)
         gram.diagonal().add_(shift)
         with torch.profiler.record_function("vmc::sample_space_solve"):
             return positive_definite(gram, rhs)
