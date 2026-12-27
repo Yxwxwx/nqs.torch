@@ -17,6 +17,7 @@ from .._dispatch import (
     TRITON_COMPACT_MAX_EDGES_WITHOUT_CAPACITY,
     TRITON_DIRECT_LATTICE_MAX_BATCH,
     packed_direct_value_budget,
+    spatial_tile_rows,
     use_nvidia_triton,
     use_spatial_inference,
     use_triton_reduction,
@@ -42,6 +43,7 @@ from ..memory import (
     _device_policy,
     _forward_chunk,
     _forward_row_bytes,
+    _inference_budget,
     _inference_workspace,
     _model_tensors,
     _resource_limit,
@@ -311,6 +313,8 @@ def _evaluate_packed(
         decode_chunk = max(1, (1 << 19) // (sites * chunk)) * chunk
         if decode_limit is not None:
             decode_chunk = min(decode_chunk, decode_limit)
+            if reader is not None:
+                decode_chunk -= decode_chunk % chunk
 
         def decode_and_evaluate(packed):
             states = unpack_cuda(packed.mT if packed.ndim == 2 else packed, sites, bits)
@@ -347,12 +351,16 @@ def _evaluate_packed(
         plan = _packed_order(model, batch, bits, chunk_size, budget, sites=sites)
         if plan is None:
             return evaluate(batch, chunk_size, capture=True)
-        (ordered, restore, phase), _ = plan
+        (ordered, restore, phase), scratch = plan
         # The sort workspace is free. Only full, aligned inference tiles can use its groups.
         reader = None
-        if graph is None and decode_limit is None:
+        available = _inference_budget.get()
+        if (graph is None and decode_limit is None) or (
+            decode_limit is not None and decode_limit >= chunk_size and available is not None
+        ):
             reader = _ordered_reader(model, ordered, chunk_size)
-        logs = evaluate(ordered, chunk_size, capture=reader is None, reader=reader)[restore]
+        with _inference_workspace(None if available is None else max(0, available - scratch)):
+            logs = evaluate(ordered, chunk_size, capture=reader is None, reader=reader)[restore]
         if phase is not None:
             # The signed-real log convention uses 0 or pi, with phase zero at nodes.
             flip = (phase < 0) & ~logs.real.isneginf()
@@ -1151,7 +1159,16 @@ def _local_energy(
             budget = 0
         # Proposal layout governs the explicit generator. A deterministic
         # forward budget may not change that layout.
-        forward_cap = 8192 if automatic and memory.tune and x.device.type == "cuda" else chunk_size
+        forward_cap = chunk_size
+        if automatic and memory.tune and x.device.type == "cuda":
+            forward_cap = 8192 if method == "exact" or tuning is None else chunk_size
+            if (
+                execution == "auto"
+                and (tile := spatial_tile_rows(x.device))
+                and packed_spatial_order(model) is not None
+                and not torch.are_deterministic_algorithms_enabled()
+            ):
+                forward_cap = tile
         forward, budget, workspace = _energy_workspace(
             memory, H, model, x, known, forward_cap, budget, cache_info
         )
@@ -1165,19 +1182,20 @@ def _local_energy(
             if budget or known is not None or cache_info is not None
             else None
         )
-        return _tensor_estimate(
-            H,
-            model,
-            x,
-            chunk_size,
-            execution,
-            method,
-            threshold,
-            n_draws,
-            generator,
-            dims,
-            _Values(forward, cache, workspace, decode_limit, graph, tuning),
-        )
+        with _inference_workspace(inference_budget):
+            return _tensor_estimate(
+                H,
+                model,
+                x,
+                chunk_size,
+                execution,
+                method,
+                threshold,
+                n_draws,
+                generator,
+                dims,
+                _Values(forward, cache, workspace, decode_limit, graph, tuning),
+            )
 
     energies, statuses = [], []
     nvidia = use_nvidia_triton(x.device, execution)

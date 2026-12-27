@@ -71,6 +71,66 @@ def test_custom_connections_use_the_shared_compact_reduction(device, monkeypatch
     assert calls == [True, True, True]
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_automatic_ordered_values_keep_caps_and_restore_all_rows(distributed_device):
+    from nqs_torch._backend import nvidia_arch
+    from nqs_torch.local_energy._api import _evaluate_packed
+    from nqs_torch.memory import MemoryPolicy, _inference_workspace
+    from nqs_torch.wavefunction import SpatialOrder
+
+    device = distributed_device
+    arch = nvidia_arch(device)
+    if arch not in {(7, 0), (8, 9)}:
+        pytest.skip("ordered spatial tiles")
+    pytest.importorskip("triton")
+    seen = []
+
+    class Model(torch.nn.Module):
+        def packed_spatial_order(self):
+            return SpatialOrder()
+
+        def forward(self, x):
+            return 0.125 * x.sum(1).to(torch.float64)
+
+        def shared_log_values(self, x, *, cache):
+            keys, inverse = cache[SpatialOrder]
+            charge = ((x & 1) + (x >> 1)) << (2 * torch.arange(x.size(1), device=x.device))
+            assert torch.equal(keys[inverse].long(), charge.sum(1))
+            seen.append(len(x))
+            return self(x)
+
+    model = Model()
+    x = torch.tensor([[0], [3], [2]], device=device)
+    h = Operator()
+    ref = local_energy(h, model, x, execution="torch")
+    for chunk, tune, cap in (
+        ("auto", True, 32768 if arch == (8, 9) else 24576),
+        (13, True, 13),
+        ("auto", False, 4096),
+    ):
+        info = {}
+        y = local_energy(
+            h,
+            model,
+            x,
+            chunk_size=chunk,
+            memory=MemoryPolicy(128 << 20, tune=tune),
+            cache_info=info,
+        )
+        torch.testing.assert_close(y, ref, atol=1e-13, rtol=1e-13)
+        assert info["forward_chunk"] == cap
+    codes = torch.arange(8465, dtype=torch.int32, device=device)
+    codes = torch.cat((codes, codes[:19]))
+    with _inference_workspace(256 << 20):
+        logs, inverse = _evaluate_packed(
+            model, codes[:17], codes[17:], 12, 2, 1024, decode_limit=160103, graph=object()
+        )
+    rows = (codes[:, None].long() >> (2 * torch.arange(12, device=device))) & 3
+    assert seen == [1024] * 8 + [273]
+    assert torch.equal(logs[inverse], model(rows))
+
+
 @devices
 def test_registered_packed_rows_and_portable_fallback(device):
     class External(Operator):

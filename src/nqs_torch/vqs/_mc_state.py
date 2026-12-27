@@ -304,7 +304,10 @@ class MCState:
             chunk_size=(
                 self.chunk_size
                 if estimator.chunk_size == "auto"
-                and (self.requested_chunk_size != "auto" or estimator.method != "exact")
+                and (
+                    self.requested_chunk_size != "auto"
+                    or (estimator.method != "exact" and self.chunk_size < 4096)
+                )
                 else estimator.chunk_size
             ),
             _memory=MemoryPolicy(budget, self.memory.tune),
