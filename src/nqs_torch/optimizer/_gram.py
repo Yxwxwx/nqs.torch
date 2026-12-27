@@ -10,6 +10,7 @@ import torch.distributed as dist
 from .._backend import nvidia_arch
 from .._dispatch import (
     cholesky_panel_width,
+    use_column_gram,
     use_gram_overlap,
     use_gram_refinement,
     use_panel_cholesky,
@@ -254,10 +255,58 @@ def solve_repeated_gram(gram, rhs, shift, tolerance):
     return result if residual <= min(1e-10, tolerance * 0.1) else None
 
 
+def _blocked_potri(factor):
+    """Invert a private FP64 Cholesky factor by merging pairs of diagonal blocks."""
+    from .._kernels.triton.linalg.products import adjoint_product_
+
+    n = len(factor)
+
+    def diagonal(matrix, d):
+        groups = n // d
+        return matrix.view(groups, d, groups, d).diagonal(dim1=0, dim2=2).movedim(-1, 0)
+
+    def product(left, right):
+        # The final merge can borrow two n-by-n buffers from the larger coupled solve.
+        if len(left) == 1:
+            out = left.new_empty(left.shape)
+            if adjoint_product_(out[0], left[0].T, right[0], 2 * factor.nbytes):
+                return out
+        return left @ right
+
+    d = n // 32
+    blocks = diagonal(factor, d)
+    eye = torch.eye(d, device=factor.device, dtype=factor.dtype)
+    inv = torch.linalg.solve_triangular(blocks.contiguous(), eye, upper=False)
+    factor.tril_()
+    blocks.copy_(inv)
+    result = torch.empty_like(factor)
+    diagonal(result, d).copy_(inv.mT @ inv)
+    while d < n:
+        # For L = [[A, 0], [B, C]], set Z = B A^-1 and D = (C C.T)^-1.
+        # The inverse of L L.T has off-diagonal -D Z and leading update Z.T D Z.
+        w = diagonal(factor, 2 * d)
+        v = diagonal(result, 2 * d)
+        z = product(w[:, d:, :d], w[:, :d, :d])
+        off = product(v[:, d:, d:], z).neg_()
+        if 2 * d < n:
+            w[:, d:, :d].copy_(-(w[:, d:, d:] @ z))
+            v[:, :d, :d].baddbmm_(z.mT, off, alpha=-1)
+        else:
+            v[:, :d, :d].sub_(product(z.mT, off))
+        v[:, d:, :d].copy_(off)
+        v[:, :d, d:].copy_(off.mT)
+        d *= 2
+    factor.copy_(result)
+    return 0
+
+
 def pivot_operator(blocks):
     """Resolve the optional inverse before agreeing on a common solve across ranks."""
     if blocks.shape[-1] < 1024 or nvidia_arch(blocks.device) != (8, 9):
         return None
+    n = blocks.shape[-1]
+    if n % 32 == 0 and use_column_gram(blocks, n, len(blocks)):
+        return _blocked_potri
     from .._native import native_operator
 
     return native_operator(blocks.device, "potri_lower_")

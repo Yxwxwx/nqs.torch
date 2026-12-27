@@ -75,6 +75,35 @@ def test_column_pivot_inverse_on_current_stream(distributed_device, monkeypatch)
         )
 
 
+@pytest.mark.gpu
+def test_blocked_pivot_against_low_rank_inverse(distributed_device):
+    from nqs_torch._dispatch import initial_moment_scope, use_column_gram
+    from nqs_torch.optimizer._gram import _blocked_potri, _inverse_pivot, pivot_operator
+
+    device = distributed_device
+    g = torch.Generator(device=device).manual_seed(618)
+    with torch.no_grad():
+        for n in (1024, 1056, 1920):
+            k = 4 if n < 1920 else 3
+            x = torch.randn(n, 31, dtype=torch.float64, device=device, generator=g) / n**0.5
+            if not use_column_gram(x, n, k):
+                pytest.skip("requires Ada and Triton")
+            eye = torch.eye(n, device=device, dtype=x.dtype)
+            gram = x @ x.T + 0.5 * eye
+            blocks = gram.expand(k, -1, -1)
+            with initial_moment_scope(True):
+                assert pivot_operator(blocks) is not _blocked_potri
+            assert pivot_operator(blocks) is _blocked_potri
+            factor = torch.linalg.cholesky(gram)
+            factor.masked_fill_(torch.ones_like(gram, dtype=torch.bool).triu_(1), torch.nan)
+            inv = _inverse_pivot(factor, pivot_operator(blocks))
+            small = x.T @ x
+            small.diagonal().add_(0.5)
+            expected = 2 * (eye - x @ torch.linalg.solve(small, x.T))
+            torch.testing.assert_close(inv, inv.T, rtol=0, atol=0)
+            torch.testing.assert_close(inv, expected, rtol=1e-11, atol=1e-12)
+
+
 @pytest.mark.distributed
 def test_column_elimination_matches_explicit_design(distributed_device):
     from nqs_torch.gradient._amplitude import ColumnGram

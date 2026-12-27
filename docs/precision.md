@@ -124,6 +124,12 @@ solve must reach a relative residual of at most the smaller of $10^{-11}$
 and one tenth of the requested tolerance. Reduced systems are checked
 against their original shifted equations before acceptance.
 
+For an aligned first pivot in a coupled real column solve on SM89, the
+solver starts with 32 independent triangular inverses and merges adjacent
+blocks in pairs. The last merge can reuse the FP64 product panels above
+within the coupled solve budget. The full shifted system must pass the
+residual test before the step can use this result.
+
 ## Certified INT8 Tensor Core projection (`certified_projection`)
 
 On RTX 4090 D (SM89, PyTorch 2.12/2.14, CUDA 12.6 + Triton), `PrecisionPolicy.certified_projection()` accelerates large real unrestricted `float64` `NNBF` occupied-row projections using INT8 Tensor Cores (`int32` tile accumulation + `float64` reconstruction) with a strict per-configuration determinant error bound: any row whose estimated log-magnitude bound exceeds `1e-9`—including near-node or sign-uncertain configurations—is automatically recomputed in `float64`:
