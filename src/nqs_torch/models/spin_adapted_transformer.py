@@ -118,11 +118,9 @@ class SpinAdaptedTransformer(nn.Module):
     def _decode(self, a):
         """Return log spatial amplitude and unit-norm complex spin coefficients."""
         singles = (a == 1).sum(1)
-        decoder = self.spatial.amplitude_model
-        hidden, _ = decoder.decode(self.spatial._tokens(a), hidden=True)
-        logits = decoder.head[1](hidden[:, :-1])
+        logits, last = self.spatial._spatial_readout(self.spatial._tokens(a))
         lp = _normalized(logits, self.spatial._masks(a)).gather(2, a.unsqueeze(-1))
-        z = self.tail(hidden[:, -1]).unflatten(1, (-1, 2))
+        z = self.tail(last).unflatten(1, (-1, 2))
         valid = torch.arange(z.shape[1], device=a.device) < self._blocks[singles, 2, None]
         z = z.masked_fill(~valid[..., None], 0)
         peak = z.detach().abs().amax((1, 2), keepdim=True)
@@ -150,7 +148,9 @@ class SpinAdaptedTransformer(nn.Module):
             and len(a) > 1
             and not torch._C._are_functorch_transforms_active()
         ):
-            first, inverse = unique_word_indices(pack_ids(a, 2).T)
+            # Low-first packing of reversed occupations makes adjacent prefixes contiguous.
+            keys = a.flip(1) if a.is_cuda and not torch.is_grad_enabled() else a
+            first, inverse = unique_word_indices(pack_ids(keys, 2).T)
             a = a[first]
         return a, inverse, row, active
 

@@ -11,6 +11,7 @@ from nqs_torch._dispatch import (
     prefix_projection_rows,
     use_triton_prefix_attention,
     use_triton_transformer_norm,
+    use_triton_tree_attention,
 )
 from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._precision.runtime import (
@@ -126,6 +127,19 @@ class _Block(nn.Module):
         return x + mlp.to(x.dtype) if mixed else x + mlp, history
 
 
+def _prefix_tree(tokens):
+    """Group adjacent identical prefixes. Each node points to one original token."""
+    rows, length = tokens.shape
+    first = torch.ones_like(tokens, dtype=torch.bool)
+    first[1:] = (tokens[1:] != tokens[:-1]).cumsum(1, dtype=torch.int32) > 0
+    starts = first.T.contiguous().flatten()
+    nodes = starts.nonzero().flatten()
+    depth = nodes // rows
+    positions = nodes.remainder(rows) * length + depth
+    links = (starts.cumsum(0, dtype=torch.int32) - 1).view(length, rows).T.contiguous()
+    return positions, depth, links
+
+
 class _Decoder(nn.Module):
     def __init__(self, length, dim, width, heads, layers, hidden, factory):
         super().__init__()
@@ -231,6 +245,19 @@ class _Decoder(nn.Module):
 
     def forward(self, tokens, *, project=None):
         return self.decode(tokens, project=project)[0]
+
+    def tree_readout(self, tokens):
+        """Project each prefix once and return the hidden state after the final input."""
+        from nqs_torch._kernels.triton.models.prefix_attention import tree_attention
+
+        positions, depth, links = _prefix_tree(tokens)
+        ids = tokens.flatten()[positions]
+        x = (self.tokens(ids) + self.position(depth))[:, None]
+        attend = partial(tree_attention, links=links, positions=positions.int())
+        for block in self.blocks:
+            x, _ = block(x, prefix_attention=attend)
+        hidden = self.head[0](x[:, 0])
+        return self.head[1](hidden)[links[:, :-1]], hidden[links[:, -1]]
 
 
 def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
@@ -618,6 +645,27 @@ class Transformer(Autoregressive):
             # The fused reduction and its output both stay in FP64.
             return super()._logits(tokens, project=_reference_projection)
         return super()._logits(tokens, **kwargs)
+
+    def _spatial_readout(self, tokens):
+        decoder = self.amplitude_model
+        if (
+            not torch.is_grad_enabled()
+            and tokens.is_cuda
+            and not torch.compiler.is_compiling()
+            and not torch._C._are_functorch_transforms_active()
+            and torch.autograd.forward_ad._current_level < 0
+            and type(decoder) is _Decoder
+            and use_triton_tree_attention(tokens, self.execution, decoder.width, decoder.heads)
+            and decoder.tokens.weight.dtype == torch.float64
+            and not torch.is_autocast_enabled()
+            and not torch.cuda.is_current_stream_capturing()
+            and precision_identity() is None
+            and self._can_reuse_decoder()
+            and all(type(block) is _Block for block in decoder.blocks)
+        ):
+            return decoder.tree_readout(tokens)
+        hidden, _ = decoder.decode(tokens, hidden=True)
+        return decoder.head[1](hidden[:, :-1]), hidden[:, -1]
 
     def _can_reuse_decoder(self):
         return (

@@ -105,3 +105,51 @@ def attend(qkv, layer, *, paths, page):
         num_warps=1 if t * d <= 256 else 4,
     )
     return output
+
+
+@triton.jit
+def _tree_attention(
+    qkv,
+    links,
+    positions,
+    output,
+    T: tl.constexpr,
+    W: tl.constexpr,
+    H: tl.constexpr,
+    L: tl.constexpr,
+    D: tl.constexpr,
+):
+    node, head = tl.program_id(0), tl.program_id(1)
+    pos = tl.load(positions + node)
+    depth = pos % L
+    t, d = tl.arange(0, T), tl.arange(0, D)
+    q = tl.load(qkv + node * (3 * W) + head * H + d, d < H, 0.0) * (H**-0.5)
+    ancestor = tl.load(links + (pos - depth) + t, t <= depth, 0)
+    kv = qkv + (ancestor * (3 * W) + W + head * H)[:, None] + d[None, :]
+    valid = (t[:, None] <= depth) & (d[None, :] < H)
+    k = tl.load(kv, valid, 0.0)
+    v = tl.load(kv + W, valid, 0.0)
+    score = tl.where(t <= depth, tl.sum(q[None, :] * k, 1), -float("inf"))
+    prob = libdevice.exp(score - tl.max(score, 0))
+    out = tl.sum((prob / tl.sum(prob, 0))[:, None] * v, 0)
+    tl.store(output + node * W + head * H + d, out, d < H)
+
+
+def tree_attention(qkv, layer, *, links, positions):
+    """Attend to inclusive ancestor paths of an already materialized prefix tree."""
+    nodes, _, _, heads, width = qkv.shape
+    length = links.shape[1]
+    output = qkv.new_empty((nodes, heads, 1, width))
+    _tree_attention[(nodes, heads)](
+        qkv.contiguous(),
+        links,
+        positions,
+        output,
+        triton.next_power_of_2(length),
+        heads * width,
+        width,
+        length,
+        triton.next_power_of_2(width),
+        num_warps=1,
+    )
+    return output

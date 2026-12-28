@@ -160,3 +160,49 @@ def test_spin_amplitude_derivatives_and_nodes():
         spin_model(orbitals(20, 20, 0), memory_budget_bytes=1 << 20)
     with pytest.raises(ValueError, match="two_s"):
         spin_model(space, 1)
+
+
+def test_adjacent_prefixes_and_full_sequence_readout(monkeypatch):
+    from nqs_torch.models.transformer import _Decoder, _prefix_tree
+
+    tokens = torch.tensor([[3, 1, 2, 0], [3, 1, 2, 0], [3, 1, 0, 0], [3, 2, 0, 0], [3, 1, 2, 0]])
+    positions, depth, links = _prefix_tree(tokens)
+    assert len(positions) == 12
+    torch.testing.assert_close(tokens.flatten()[positions][links], tokens)
+    torch.testing.assert_close(depth[links], torch.arange(4).expand_as(tokens))
+    for i in range(len(tokens)):
+        for j in range(4):
+            representative = int(positions[links[i, j]]) // 4
+            assert torch.equal(tokens[i, : j + 1], tokens[representative, : j + 1])
+
+    if not torch.cuda.is_available():
+        return
+    torch.manual_seed(1247)
+    model = SpinAdaptedTransformer(
+        orbitals(14, 22, 0), two_s=0, d_model=128, n_heads=4, n_layers=2, tail_hidden=32
+    ).cuda()
+    x = torch.tensor([3] * 8 + [1, 2] * 3)[torch.rand(3600, 14).argsort(1)].cuda()
+    calls = []
+    readout = _Decoder.tree_readout
+
+    def record(self, inputs):
+        calls.append(len(inputs))
+        return readout(self, inputs)
+
+    monkeypatch.setattr(_Decoder, "tree_readout", record)
+    with torch.no_grad():
+        fast = model.amplitude(x)
+        if torch.cuda.get_device_capability() == (7, 0):
+            pytest.importorskip("triton")
+            assert len(calls) == 1
+        calls.clear()
+        hook = model.spatial.amplitude_model.head[0].register_forward_hook(lambda *_: None)
+        try:
+            guarded = model.amplitude(x)
+        finally:
+            hook.remove()
+        model.spatial.execution = "torch"
+        reference = model.amplitude(x)
+        assert not calls
+        for result in (fast, guarded):
+            torch.testing.assert_close(result, reference, rtol=2e-11, atol=1e-13)
