@@ -104,6 +104,8 @@ For independently normalized heads, use [the three-singlet example](../examples/
 
 For direct integration use `objective=DirectAR()`, `sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)`, and `n_samples=B*K` for the same physical row count as $B$ tuples. This equal-weight objective uses independent physical rows with integration weights $n_x/(BKq(x))$, where $n_x$ counts occurrences. It skips tuple construction and overlap shape fitting. The resulting finite-batch estimates need not coincide with marginal NES.
 
+With many repeated determinants, set `coalesce_rows=True` on marginal `NES` or `DirectAR`. Each occurrence keeps its original operator action. Projection onto one derivative row per distinct configuration preserves the force and SR normal equations. The residual vector is shorter and its norm may change.
+
 ### Route C: Simultaneous penalty optimization (`JointPenalty`)
 
 `JointPenalty` optimizes all $K$ heads jointly under `ExactSum()` or `GuidedMixture` (`sampling="common"` or `"independent"`) with normalized pairwise overlap penalties and optional spin control ([examples/joint_penalty.py](../examples/joint_penalty.py)):

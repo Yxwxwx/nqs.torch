@@ -174,6 +174,31 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
     )
 
 
+def coalesce_subspace_rows(x, scales, phi, action):
+    """Compress repeated physical rows *after* drawing each stochastic action.
+
+    For equal configurations the scaled amplitudes and every derivative
+    differ only by a scalar. Project the actions onto that same direction.
+    The discarded part is orthogonal to both the states and their tangents.
+    """
+    rows, group = x.unique(dim=0, return_inverse=True)
+    if len(rows) == len(x):
+        return x, scales, phi, action
+    # Column offsets are global. Shift by each group's largest log amplitude.
+    offset = scales[:, 0]
+    base = offset.new_empty(len(rows))
+    base.scatter_reduce_(0, group, offset, "amin", include_self=False)
+    weight = (base[group] - offset).exp()
+    size = base.new_zeros(len(rows)).index_add_(0, group, weight.square()).sqrt_()
+    unit = (weight / size[group])[:, None]
+    gauge = (base - size.log())[:, None] + (scales[:1] - offset[:1, None])
+
+    def project(values):
+        return values.new_zeros(gauge.shape).index_add_(0, group, unit * values)
+
+    return rows, gauge, project(phi), project(action)
+
+
 def _mix_gram(grams, whitening, reduction, fused):
     # Whitening mixes head derivatives even for independent heads.
     k, n, _ = grams.shape

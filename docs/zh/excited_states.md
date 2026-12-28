@@ -104,6 +104,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 直接积分时用 `objective=DirectAR()`、`sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)` 和 `n_samples=B*K`，物理行数与 $B$ 个元组相同。这个等权目标在独立物理行上按 $n_x/(BKq(x))$ 积分，$n_x$ 是出现次数。它跳过元组构造和重叠矩阵形状估计，有限批结果与边际 NES 可能不同。
 
+行列式重复较多时，可以在边际 `NES` 或 `DirectAR` 上设置 `coalesce_rows=True`。每次出现的行都保留各自的算符作用，求导时投影到每个不同构型的一行，保持力和 SR 正规方程不变。压缩后残差向量缩短，其范数可能改变。
+
 ### 路线 C：多头联合惩罚（`JointPenalty`）
 
 `JointPenalty` 在 `ExactSum()` 或 `GuidedMixture`（`sampling="common"` 或 `"independent"`）下同时训练全部 $K$ 个输出头，施加成对归一化重叠惩罚与可选总自旋惩罚（[examples/joint_penalty.py](../../examples/joint_penalty.py)）：

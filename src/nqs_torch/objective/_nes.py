@@ -46,7 +46,7 @@ from nqs_torch.local_energy._action import (
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.wavefunction import state_columns
 
-from ._marginal import marginal_rows, subspace_gram
+from ._marginal import coalesce_subspace_rows, marginal_rows, subspace_gram
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -142,6 +142,8 @@ class NES:
       objective, force, and metric consistently by K (matching Grassmann normalization).
     - ``coalesce_tuples=True`` evaluates repeated unweighted Born tuples once with their count.
       Semistochastic action then shares the stochastic draw across occurrences of a tuple.
+    - ``coalesce_rows=True`` compresses repeated marginal derivatives after the action,
+      preserving independent weak draws and the SR normal equations.
     """
 
     def __init__(
@@ -150,6 +152,7 @@ class NES:
         energy_reduction: Literal["sum", "mean"] = "sum",
         rank_tol: float = 1e-12,
         coalesce_tuples: bool = False,
+        coalesce_rows: bool = False,
         born_estimator: Literal["tuple", "marginal"] = "tuple",
         root_weights=None,
         adaptive_draws: bool = False,
@@ -159,6 +162,9 @@ class NES:
         self.energy_reduction = energy_reduction
         self.rank_tol = _rank_tolerance(rank_tol)
         self.coalesce_tuples = coalesce_tuples
+        if not isinstance(coalesce_rows, bool):
+            raise TypeError("coalesce_rows must be a bool")
+        self.coalesce_rows = coalesce_rows
         if born_estimator not in ("tuple", "marginal"):
             raise ValueError("born_estimator must be 'tuple' or 'marginal'")
         self.born_estimator = born_estimator
@@ -191,6 +197,8 @@ class NES:
             config["born_estimator"] = self.born_estimator
         if self.adaptive_draws:
             config["adaptive_draws"] = True
+        if self.coalesce_rows:
+            config["coalesce_rows"] = True
         if self.root_weights is not None:
             config["root_weights"] = list(self.root_weights)
         return config
@@ -204,6 +212,8 @@ class NES:
         self, H, state, *, need_tangent: bool = False, diagnostics: bool = True
     ) -> ObjectiveEvaluation:
         """Evaluate NES objective, joint force, and optional joint Grassmann/wedge metric."""
+        if self.coalesce_rows and self.born_estimator != "marginal":
+            raise ValueError("coalesce_rows requires marginal Born NES")
         scope = (
             coordination_scope(state.parallel, state.device)
             if state.parallel.group is not None and not coordinated()
@@ -287,7 +297,12 @@ class NES:
         work_dtype = psi_det.dtype
         device = x.device
         scale_factor = self._reduction_factor(k)
+        physical_rows = len(x)
         with torch.no_grad():
+            if self.coalesce_rows and (marginal is not None or direct):
+                x, col_scales, psi_det, h_psi = before_collective(
+                    coalesce_subspace_rows, x, col_scales, psi_det, h_psi
+                )
             S = parallel.sum_(psi_det.mH @ psi_det)
             H_sub = parallel.sum_(psi_det.mH @ h_psi)
             S_herm = 0.5 * (S + S.mH)
@@ -528,16 +543,20 @@ class NES:
             "gram_eigenvalues": gram_eigs.tolist(),
             "gram_condition": float((max_e / min_e)),
         }
+        if self.coalesce_rows:
+            diag["n_derivative_rows_local"] = len(x)
         if direct:
             diag.update(
-                route="direct_ar", n_physical_rows_local=len(x), n_draws_local=batch.n_draws_local
+                route="direct_ar",
+                n_physical_rows_local=physical_rows,
+                n_draws_local=batch.n_draws_local,
             )
         if marginal is not None:
             diag.update(
                 marginal,
                 born_estimator="marginal",
                 n_tuples_local=batch.n_tuples,
-                n_evaluated_tuples_local=len(x) // k,
+                n_evaluated_tuples_local=physical_rows // k,
             )
             if diagnostics:
                 spectrum = torch.linalg.eigvals(M)

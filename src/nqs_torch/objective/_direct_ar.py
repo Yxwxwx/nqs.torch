@@ -25,8 +25,16 @@ class DirectAR(NES):
     physical_columns = True
     sampling = "mixture"
 
-    def __init__(self, *, energy_reduction: Literal["sum", "mean"] = "sum", rank_tol=1e-12):
-        super().__init__(energy_reduction=energy_reduction, rank_tol=rank_tol)
+    def __init__(
+        self,
+        *,
+        energy_reduction: Literal["sum", "mean"] = "sum",
+        rank_tol=1e-12,
+        coalesce_rows: bool = False,
+    ):
+        super().__init__(
+            energy_reduction=energy_reduction, rank_tol=rank_tol, coalesce_rows=coalesce_rows
+        )
 
     def evaluate(self, H, state, *, need_tangent=False, diagnostics=True) -> ObjectiveEvaluation:
         sampler = state.sampling

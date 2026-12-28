@@ -205,3 +205,50 @@ def test_empty_rank_ar_born_and_direct(distributed_device):
         for p in f.parameters():
             avg = parallel.sum_(p.detach().clone()) / parallel.size
             torch.testing.assert_close(p, avg, atol=1e-12, rtol=0)
+
+
+def test_compressed_derivatives_preserve_weak_draws():
+    H, f, _ = system()
+    for sampler, full, small in (
+        (
+            AutoregressiveBorn(),
+            NES(born_estimator="marginal"),
+            NES(born_estimator="marginal", coalesce_rows=True),
+        ),
+        (direct(), DirectAR(), DirectAR(coalesce_rows=True)),
+    ):
+        state = MultiState(
+            H.space,
+            model=f,
+            sampling=sampler,
+            n_samples=128,
+            seed=774,
+            action_method="systematic",
+            action_threshold=3.0,
+            action_draws=1,
+        )
+        batch = (
+            state.draw_tuple_batch()
+            if isinstance(sampler, AutoregressiveBorn)
+            else state.draw_physical_batch(f)[0]
+        )
+        state.set_fixed_batch(batch)
+        rng = state.estimator_rng.get_state()
+        ref = full.evaluate(H, state, need_tangent=True)
+        end = state.estimator_rng.get_state()
+        state.estimator_rng.set_state(rng)
+        compressed = small.evaluate(H, state, need_tangent=True)
+        assert torch.equal(state.estimator_rng.get_state(), end)
+        assert not torch.equal(rng, end)
+        assert compressed.diagnostics["n_derivative_rows_local"] <= 9
+        assert compressed.tangent is not None and ref.tangent is not None
+        assert compressed.target is not None and ref.target is not None
+        assert compressed.target.numel() < ref.target.numel()
+        torch.testing.assert_close(compressed.loss, ref.loss, atol=1e-11, rtol=0)
+        torch.testing.assert_close(compressed.force, ref.force, atol=1e-9, rtol=1e-10)
+        v = torch.randn_like(ref.force)
+        torch.testing.assert_close(
+            compressed.tangent.matvec(v), ref.tangent.matvec(v), atol=1e-9, rtol=1e-9
+        )
+        design = compressed.tangent.design_matrix()
+        torch.testing.assert_close(design.T @ compressed.target, ref.force, atol=1e-9, rtol=1e-10)
