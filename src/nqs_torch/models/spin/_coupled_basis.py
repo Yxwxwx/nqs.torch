@@ -56,6 +56,28 @@ def _paths(n, two_s):
     return tuple(path[1:] for path in paths)
 
 
+def _fill_table(out, spins, columns):
+    """Apply each spin-1/2 step in path order while retaining signed zeros."""
+    out.fill(1)
+    beta = np.zeros(len(spins), dtype=np.intp)
+    for i, step in enumerate(spins.T):
+        pairs = [(path[i - 1] if i else 0, path[i]) for path in columns]
+        values = {
+            (j, k): [
+                clebsch(j, m, 1, s, k) if abs(m) <= j else 0.0
+                for m in range(i, -i - 1, -2)
+                for s in (1, -1)
+            ]
+            for j, k in set(pairs)
+        }
+        factors = np.array([values[pair] for pair in pairs]).T.copy()
+        idx = 2 * beta + (step == 2)
+        beta += step == 2
+        for begin in range(0, len(out), 64):
+            block = out[begin : begin + 64]
+            np.multiply(block, factors[idx[begin : begin + 64]], out=block, where=block != 0)
+
+
 def coupled_basis(singles, two_s, two_m, budget):
     """Pack fixed-M spin rows in alpha-first lexicographic order, padding only columns."""
     nmax = singles[-1]
@@ -77,17 +99,9 @@ def coupled_basis(singles, two_s, two_m, budget):
         columns = paths[n] = _paths(n, two_s)
         blocks[n] = (start, count, dim)
         for i, alpha in enumerate(combinations(range(n), (n + two_m) // 2), start):
-            row = tuple(1 if site in alpha else -1 for site in range(n))
-            spins[i, :n] = [1 if s == 1 else 2 for s in row]
-            for j, path in enumerate(columns):
-                spin = m = 0
-                value = 1.0
-                for inc, target in zip(row, path, strict=True):
-                    value *= clebsch(spin, m, 1, inc, target)
-                    if not value:
-                        break
-                    spin, m = target, m + inc
-                table[i, j] = value
+            spins[i, :n] = [1 if site in alpha else 2 for site in range(n)]
+        block = slice(start, start + count)
+        _fill_table(table[block, :dim], spins[block, :n], columns)
         start += count
 
     # A beta skips every completion that would put an alpha at this position.
