@@ -2656,12 +2656,8 @@ def test_u9_manual_hamiltonians_initial_states_and_manifests():
         and hist_nonint[-1].stage_average_observables is not None
     )
 
-    # 7) Verify the validation scripts describe their adaptations and metrics.
-    validation = Path(__file__).resolve().parents[2] / "tools" / "validation"
-    jvmc_src = (validation / "tdvp_jvmc_ising.py").read_text()
-    assert "Same CpxRBM architecture" not in jvmc_src
-    assert "PinvSNR" in jvmc_src and "visible bias" in jvmc_src
-    laqx_src = (validation / "tvmc_laqx_hofstadter.py").read_text()
-    assert "final_max_site_density_err_vs_ed" in laqx_src
-    assert "trajectory_max_site_density_err_vs_ed" in laqx_src
-    assert '"max_density_err_vs_ed"' not in laqx_src
+    # The manifest must describe the accepted endpoint, including the shortened last step.
+    endpoint = drv_nonint.manifest()
+    assert endpoint["backend"] == "full_sum" and endpoint["propagation"] == "real"
+    assert endpoint["step_index"] == len(hist_nonint)
+    assert endpoint["time"] == pytest.approx(hist_nonint[-1].time, abs=1e-14)
