@@ -258,8 +258,6 @@ def _packed_layout(model, codes, bits, chunk_size):
     order = packed_spatial_order(model)
     if order is None or (isinstance(model, torch.nn.Module) and not has_plain_tree(model)):
         return None
-    if order.flip_parity is not None and getattr(model, "real_amplitudes", False) is not True:
-        raise ValueError("signed spin reversal requires real_amplitudes=True")
     return order
 
 
@@ -368,11 +366,16 @@ def _evaluate_packed(
         with _inference_workspace(None if available is None else max(0, available - scratch)):
             logs = evaluate(ordered, chunk_size, capture=reader is None, reader=reader)[restore]
         if phase is not None:
-            # The signed-real log convention uses 0 or pi, with phase zero at nodes.
             flip = (phase < 0) & ~logs.real.isneginf()
             if not logs.is_complex():
                 logs = torch.complex(logs, torch.zeros_like(logs))
-            logs.imag.copy_(torch.where(flip, torch.pi - logs.imag, logs.imag))
+            angle = logs.imag
+            if getattr(model, "real_amplitudes", False) is True:
+                reversed_phase = torch.pi - angle
+            else:
+                # Negate the complex amplitude, preserving arbitrary log phases.
+                reversed_phase = torch.atan2(-angle.sin(), -angle.cos())
+            angle.copy_(torch.where(flip, reversed_phase, angle))
         return logs
 
     def run(batch):

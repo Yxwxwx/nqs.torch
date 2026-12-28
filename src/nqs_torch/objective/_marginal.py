@@ -10,6 +10,7 @@ from nqs_torch._dispatch import (
     use_nvidia_triton,
     use_triton_gram_mix,
 )
+from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch._wavefunction_factors import (
@@ -19,7 +20,7 @@ from nqs_torch._wavefunction_factors import (
 )
 from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram
 from nqs_torch.memory import _inference_workspace
-from nqs_torch.wavefunction import amplitude_derivative_factors, state_columns
+from nqs_torch.wavefunction import amplitude_derivative_factors, packed_spatial_order, state_columns
 
 
 def _check_row_span(f, volumes, parallel):
@@ -174,7 +175,7 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
     )
 
 
-def coalesce_subspace_rows(x, scales, phi, action, parallel):
+def coalesce_subspace_rows(x, scales, phi, action, parallel, family):
     """Balance distinct physical rows across ranks when the pooled fields are small."""
     fields = (x, scales, phi, action)
     if parallel.size > 1:
@@ -183,19 +184,30 @@ def coalesce_subspace_rows(x, scales, phi, action, parallel):
         # Bound the padded gather. Large batches keep the local compression path.
         if parallel.size * max(counts) * row_bytes <= 8 << 20:
             pooled = (parallel.gather_rows(t, counts, prepare=before_collective) for t in fields)
-            reduced = before_collective(_project_rows, *pooled)
+            reduced = before_collective(_project_rows, family, *pooled)
             first, size = parallel.partition(len(reduced[0]))
             return tuple(t.narrow(0, first, size) for t in reduced)
-    return before_collective(_project_rows, *fields)
+    return before_collective(_project_rows, family, *fields)
 
 
-def _project_rows(x, scales, phi, action):
+def _project_rows(family, x, scales, phi, action):
     """Compress repeated physical rows *after* drawing each stochastic action.
 
     For equal configurations the scaled amplitudes and every derivative
     differ only by a scalar. Project the actions onto that same direction.
     The discarded part is orthogonal to both the states and their tangents.
     """
+    layout = packed_spatial_order(family)
+    if layout is not None and layout.flip_parity is not None and has_plain_tree(family):
+        # Choose alpha on the first single. Apply the same sign to the independently
+        # drawn actions before projecting them onto the span of the derivatives.
+        single = (x == 1) | (x == 2)
+        first = single.int().argmax(1, keepdim=True)
+        reverse = x.gather(1, first) == 2
+        parity = (x == 3).sum(1, keepdim=True) & 1
+        sign = 1 - 2 * (reverse & (parity != layout.flip_parity)).to(torch.int8)
+        x = torch.where(reverse & single, 3 - x, x)
+        phi, action = sign * phi, sign * action
     rows, group = x.unique(dim=0, return_inverse=True)
     if len(rows) == len(x):
         return x, scales, phi, action

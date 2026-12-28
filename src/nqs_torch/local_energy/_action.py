@@ -356,14 +356,17 @@ def shared_polar_rows(evaluate, parallel, device):
         ):
             return None
         k = family.n_states
-        metadata = (len(codes), budget, packed[0], codes.element_size(), k, layout.flip_parity)
+        real = getattr(family, "real_amplitudes", False) is True
+        width = 2 if real else 3
+        encoding = layout.flip_parity + 2 * int(layout.prefix_first) + 4 * int(real)
+        metadata = (len(codes), budget, packed[0], codes.element_size(), k, encoding)
         joined = True
         ready, records = optional_collective(lambda: True, parallel, device, metadata=metadata)
         if not ready or any(row[2:] != metadata[2:] for row in records):
             return None
         counts = [row[0] for row in records]
         # Padded codes, ordering scratch, inverse and both copies of polar values.
-        scratch = sum(counts) * (192 + 64 * k)
+        scratch = sum(counts) * (192 + 32 * width * k)
         if 3 * scratch > 2 * min(row[1] for row in records):
             return None
         pooled = parallel.gather_vector(codes, counts, prepare=before_collective)
@@ -374,21 +377,26 @@ def shared_polar_rows(evaluate, parallel, device):
             shards = torch.tensor_split(ordered, parallel.size)
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))
-            live += 32 * k * len(shards[parallel.rank])
+            live += 16 * width * k * len(shards[parallel.rank])
             unit, scale = _ordered_polar(
                 family, shards[parallel.rank], chunk_size, packed, budget - live
             )
-            if unit.is_complex() or unit.shape != (len(shards[parallel.rank]), k):
-                raise ValueError("expected one real polar value per packed row and state")
-            values = torch.stack((unit, scale), dim=-1)
-            return values.flatten(), [len(s) * 2 * k for s in shards], restore, phase
+            if (real and unit.is_complex()) or unit.shape != (len(shards[parallel.rank]), k):
+                raise ValueError("invalid polar values for packed rows")
+            if real:
+                values = torch.stack((unit, scale), dim=-1)
+            else:
+                unit = unit.to(torch.complex128)
+                values = torch.stack((unit.real, unit.imag, scale), dim=-1)
+            return values.flatten(), [len(s) * width * k for s in shards], restore, phase
 
         local, sizes, restore, phase = before_collective(shard)
         values = parallel.gather_vector(local, sizes, prepare=before_collective)
         start = sum(counts[: parallel.rank])
         section = slice(start, start + len(codes))
-        unit, scale = values.view(-1, k, 2)[restore[section]].unbind(-1)
-        return unit * phase[section, None], scale
+        parts = values.view(-1, k, width)[restore[section]].unbind(-1)
+        unit = parts[0] if real else torch.complex(parts[0], parts[1])
+        return unit * phase[section, None], parts[-1]
 
     try:
         return evaluate(share)

@@ -258,7 +258,7 @@ def test_compressed_derivatives_preserve_weak_draws():
         compressed = small.evaluate(H, state, need_tangent=True)
         assert torch.equal(state.estimator_rng.get_state(), end)
         assert not torch.equal(rng, end)
-        assert compressed.diagnostics["n_derivative_rows_local"] <= 9
+        assert compressed.diagnostics["n_derivative_rows_local"] <= 6
         assert compressed.tangent is not None and ref.tangent is not None
         assert compressed.target is not None and ref.target is not None
         assert compressed.target.numel() < ref.target.numel()
@@ -336,7 +336,8 @@ def test_independent_complex_panels_match_global_design(distributed_device):
     obj.coalesce_rows = True
     pooled = evaluate(parallel, slice(None))
     assert pooled.tangent is not None
-    assert pooled.diagnostics["n_derivative_rows_local"] == len(shards[parallel.rank])
+    # Three doubles and three pairs of spin-reversed singles.
+    assert pooled.diagnostics["n_derivative_rows_local"] == parallel.partition(6)[1]
     torch.testing.assert_close(pooled.force, full.force, atol=1e-9, rtol=1e-9)
     torch.testing.assert_close(
         pooled.tangent.matvec(expected), matrix.T @ (matrix @ expected), atol=1e-9, rtol=1e-8

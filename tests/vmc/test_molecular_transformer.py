@@ -67,7 +67,7 @@ def spin_model(space, spin=0, **kwargs):
 
 
 def test_packed_spatial_prefixes_include_the_sign_bit():
-    order = packed_spatial_order(spin_model(orbitals(4, 4, 0)))
+    order = packed_spatial_order(spin_model(orbitals(4, 4, 2), 2))
     assert order is not None and order.prefix_first
     for dtype in (torch.int32, torch.int64):
         bits = torch.iinfo(dtype).bits
@@ -97,9 +97,19 @@ def test_coupled_spin_and_sampling():
         model = spin_model(space, s)
         assert conditional_log_probs.resolve(model) is None
         order = packed_spatial_order(model)
-        assert order is not None and order.flip_parity is None
+        assert order is not None
+        assert order.flip_parity == (None if m else (n + s) // 2 % 2)
         x = space.index.unrank(torch.arange(space.index.dimension))
         v = model.amplitude(x)
+        if m == 0:
+            shifts = 2 * torch.arange(length)
+            packed = (x << shifts).sum(1)
+            ordered, inverse, phase = order(packed)
+            assert phase is not None
+            representative = (ordered[:, None] >> shifts) & 3
+            torch.testing.assert_close(
+                model.amplitude(representative)[inverse] * phase, v, rtol=1e-12, atol=1e-13
+            )
         torch.testing.assert_close(v.norm(), v.real.new_ones(()), rtol=0, atol=1e-12)
         torch.testing.assert_close(v, model(x).exp(), rtol=1e-12, atol=1e-13)
         torch.testing.assert_close(model(x[:0]).exp(), v[:0])

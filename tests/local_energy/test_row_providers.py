@@ -301,7 +301,8 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
             delta = (x == 1).sum(1) - (x == 2).sum(1)
             sign = torch.where((x == 3).sum(1) % 2 == 1, delta.sign(), 1)
             y = torch.stack((sign, -sign * (1 + (x != 0).sum(1))), dim=1)
-            return y.to(torch.complex128).log()
+            phase = 0 if self.real_amplitudes else 0.75 * (x == 3).sum(1, keepdim=True)
+            return y.to(torch.complex128).log() + 1j * phase
 
     @packed_spatial_order.register(External)
     def order(model):
@@ -334,6 +335,10 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
     unit, scale = run()
     torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
     assert (unit == 0).any() and (unit < 0).any()
+    family.real_amplitudes = False
+    unit, scale = run()
+    torch.testing.assert_close(unit * scale.exp(), family(x).exp(), atol=1e-13, rtol=1e-13)
+    family.real_amplitudes = True
 
     # Each rank can still order locally when a joint exchange would exceed its limit.
     budgets = []

@@ -301,7 +301,7 @@ class NES:
         with torch.no_grad():
             if self.coalesce_rows and (marginal is not None or direct):
                 x, col_scales, psi_det, h_psi = coalesce_subspace_rows(
-                    x, col_scales, psi_det, h_psi, parallel
+                    x, col_scales, psi_det, h_psi, parallel, family
                 )
             S = parallel.sum_(psi_det.mH @ psi_det)
             H_sub = parallel.sum_(psi_det.mH @ h_psi)
