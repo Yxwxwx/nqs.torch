@@ -5,14 +5,16 @@ from operator import index
 import torch
 
 
-def suffix_counts(space, budget=None):
+def suffix_counts(space, budget=None, *, terminal_remainders=None):
     """Count reachable tails with Python integers, optionally bounding DP construction."""
-    suffix = [{(0,) * len(space.axes): 1}]
+    if terminal_remainders is None:
+        terminal_remainders = ((0,) * len(space.axes),)
+    suffix = [dict.fromkeys(terminal_remainders, 1)]
     entry = used = 0
     if budget is not None:
         # Conservative dict/set entry, tuple, integer charges and arbitrary-precision count.
         entry = 256 + 48 * len(space.axes) + sum(d.bit_length() for d in space.dims) // 8
-        used = entry + 128 * (len(space.dims) + 1)
+        used = len(suffix[0]) * entry + 128 * (len(space.dims) + 1)
         if used > budget:
             raise MemoryError("suffix charge table exceeds the construction budget")
     for site in reversed(space.local):
@@ -32,11 +34,11 @@ def suffix_counts(space, budget=None):
 class PrefixConstraint:
     """Legal successor table per site. Node zero at site zero is the root."""
 
-    def __init__(self, space, *, memory_budget_bytes=256 << 20):
+    def __init__(self, space, *, memory_budget_bytes=256 << 20, terminal_remainders=None):
         budget = index(memory_budget_bytes)
         if budget < 1:
             raise ValueError("prefix table budget must be positive")
-        suffix = suffix_counts(space, budget // 2)
+        suffix = suffix_counts(space, budget // 2, terminal_remainders=terminal_remainders)
         if space.target not in suffix[0]:
             raise ValueError("selected charge sector is empty")
         self.space = space

@@ -21,6 +21,7 @@ from .rbm import RBM
 from .rnn import RNN
 from .slater import MultiSlater, Slater
 from .spin_adapted_nnbf import SpinAdaptedNNBF
+from .spin_adapted_transformer import SpinAdaptedTransformer
 from .symmetry_projected import SymmetryProjected
 from .tensor_network import TensorNetworkWavefunction
 from .transformer import Transformer
@@ -44,6 +45,7 @@ __all__ = [
     "SharedBackboneStates",
     "Slater",
     "SpinAdaptedNNBF",
+    "SpinAdaptedTransformer",
     "StateCollection",
     "SymmetryProjected",
     "TensorNetworkWavefunction",

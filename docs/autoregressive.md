@@ -55,6 +55,12 @@ The [molecular Transformer example](../examples/molecular_transformer.py) encode
 
 Following the [published architecture](https://arxiv.org/abs/2609.02929), this fixed-molecule example uses a four-head pre-norm decoder, GELU feed-forward layers of width four times the embedding size and no dropout. A separate `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` acts on complete one-hot configurations. This independent implementation uses no cross-molecule pretraining.
 
+### Sampling determinants at fixed total spin
+
+The [SpinAdaptedTransformer example](../examples/spin_adapted_transformer.py) uses interleaved spatial orbitals at fixed particle number and $2M$. Set `two_s=2*S` and use a Hamiltonian that conserves total spin. The ternary decoder draws spatial occupations $a$ subject to an exact suffix constraint, including any selected point group. After the last token, the network outputs normalized complex coefficients $c$ in a sequentially coupled spin basis. The conditional probability of spin string $\sigma$ is $|(C c)_\sigma|^2$. Even one-dimensional blocks retain a phase. An extra arbitrary spin-dependent phase can break spin purity.
+
+`AutoregressiveSampler` returns physical determinants and their log probabilities `2 * batch.log_psi.real`, with multiplicities in tree mode. The model implements `sample_physical_rows` and keeps sitewise spatial probabilities internal. Use `model.amplitude(x)` for raw derivatives at nodes. With `execution="auto"`, compatible batches share identical spatial strings. Use `execution="torch"` for rowwise comparison. Construction fails explicitly if the complete coupled basis exceeds `memory_budget_bytes`. The model uses electrons even at high filling, so callers need no particle-hole conversion or extra sign.
+
 ## Stabilizing early sign and amplitude training
 
 When a configuration carries an inaccurate sign, driving its amplitude toward zero can temporarily lower the variational energy; once prefix conditionals collapse, Born sampling rarely revisits that configuration ([Ou et al.](https://arxiv.org/abs/2510.02051); [Jreissaty et al.](https://arxiv.org/abs/2509.12365)). Three built-in tools prevent sign-collapse bottlenecks:

@@ -183,7 +183,9 @@ class _Decoder(nn.Module):
             )
         )
 
-    def decode(self, tokens, start=0, history=None, prefix_attention=None, project=None):
+    def decode(
+        self, tokens, start=0, history=None, prefix_attention=None, project=None, *, hidden=False
+    ):
         mixed = not torch.compiler.is_compiling() and uses_precision(self)
         if mixed and project is None:
             project = _mixed_projection
@@ -220,6 +222,8 @@ class _Decoder(nn.Module):
                 mixed=mixed,
             )
             keys.append(kv)
+        if hidden:
+            return self.head[0](x), tuple(keys)
         logits = self.head(x) if project is None else project(x, self.head[0], self.head[1])
         if mixed:
             logits = logits.to(self.tokens.weight.dtype)

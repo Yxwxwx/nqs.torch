@@ -230,6 +230,19 @@ def conditional_log_probs(model, prefix: torch.Tensor, *, site: int) -> torch.Te
     return model(prefix, site=site)
 
 
+@_operation
+def sample_physical_rows(model, *, draw, split, chunk_size, memory_budget_bytes):
+    """Return normalized physical rows, complex log amplitudes and optional counts.
+
+    draw(decoder) samples a latent autoregressive sequence. split(log_p, counts)
+    draws one conditional category per occurrence and returns parent, category,
+    multiplicity. No physical-site conditional law is required.
+    """
+    return model(
+        draw=draw, split=split, chunk_size=chunk_size, memory_budget_bytes=memory_budget_bytes
+    )
+
+
 class RecurrentKernel(NamedTuple):
     """One causal logits step and upper bounds in bytes per prefix.
 
@@ -293,6 +306,7 @@ def _sampling_signature(model, device):
         return None
     adapters = (
         conditional_log_probs,
+        sample_physical_rows,
         prepare_autoregressive,
         finalize_autoregressive,
         log_born_normalizer,

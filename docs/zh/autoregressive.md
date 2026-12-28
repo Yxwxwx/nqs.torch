@@ -55,6 +55,12 @@ VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=1e-3)).run
 
 [公开的固定分子配方](https://arxiv.org/abs/2609.02929) 使用四头 Pre-LN 解码器、四倍宽 GELU 前馈层和零 dropout。示例用 `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` 在完整 one-hot 组态上单独计算相位。这是库内独立实现，未使用跨分子预训练。
 
+### 固定总自旋的行列式抽样
+
+[SpinAdaptedTransformer 示例](../../examples/spin_adapted_transformer.py) 使用标准交错的空间轨道基，要求固定粒子数和 $2M$。传入 `two_s=2*S`，并使用与总自旋对易的 Hamiltonian。先抽取三值空间占据 $a$，前缀表只允许存在合法补全的分支，包含已选择的点群扇区。完整空间串的末态输出归一化的复自旋耦合系数 $c$，单占轨道按序耦合。自旋串 $\sigma$ 的条件概率为 $|(C c)_\sigma|^2$，一维块也保留相位。额外依赖自旋串的任意相位会破坏自旋纯度。
+
+`AutoregressiveSampler` 返回物理行列式，`2 * batch.log_psi.real` 是逐行对数概率，树模式另返回重数。该模型实现 `sample_physical_rows`，只在内部对空间占据做逐位条件抽样。用 `model.amplitude(x)` 取得包含零节点导数的原始振幅。`execution="auto"` 在兼容的批次中对空间串去重，`execution="torch"` 可用于逐行对照。构建时若完整自旋基超出 `memory_budget_bytes` 将显式失败。即使高填充时也沿用电子表象，无需调用者翻转粒子或补费米相位。
+
 ## 稳定早期相位与振幅训练
 
 当某构型的相位尚未对准时，压低其振幅也能暂时降低变分能量；一旦若干前缀条件概率坍缩至零附近，Born 抽样便极难再次访问该构型（[Ou et al.](https://arxiv.org/abs/2510.02051)；[Jreissaty et al.](https://arxiv.org/abs/2509.12365)）。以下三项内置机制可避免早期符号坍缩：

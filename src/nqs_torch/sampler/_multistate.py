@@ -29,7 +29,7 @@ from nqs_torch._wavefunction import (
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert._configuration import bounded_dimension
 from nqs_torch.linalg import repeated_rows
-from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer
+from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer, sample_physical_rows
 
 from ._autoregressive import AutoregressiveSampler
 from .rules import (
@@ -371,7 +371,11 @@ def _ar_component(module: torch.nn.Module) -> torch.nn.Module:
 
 
 def _can_sample_ar(module: torch.nn.Module) -> bool:
-    return conditional_log_probs.resolve(_ar_component(module)) is not None
+    raw = _ar_component(module)
+    return (
+        conditional_log_probs.resolve(raw) is not None
+        or sample_physical_rows.resolve(raw) is not None
+    )
 
 
 def _eval_log_abs_components(

@@ -16,6 +16,7 @@ from nqs_torch.wavefunction import (
     finalize_autoregressive,
     log_born_normalizer,
     prepare_autoregressive,
+    sample_physical_rows,
 )
 
 from ._state import SampleBatch
@@ -139,6 +140,55 @@ class AutoregressiveSampler:
                 raise ValueError("invalid normalization or nonzero forbidden probability")
         return values, cache
 
+    def _physical(self, model, sample, n_samples, generator):
+        def draw(decoder):
+            sampler = AutoregressiveSampler(
+                decoder.space,
+                method=self.method,
+                traversal=self.traversal,
+                cache=self.cache,
+                chunk_size=self.chunk_size,
+                memory_budget_bytes=self.memory_budget_bytes,
+                execution=self.execution,
+                validate=self.validate,
+            )
+            batch, _ = sampler.sample(decoder, n_samples=n_samples, generator=generator)
+            self.diagnostics.update(sampler.diagnostics, spatial_leaves=len(batch.configurations))
+            return batch.configurations, batch.counts
+
+        def split(logs, counts):
+            if self.validate and not (logs.logsumexp(-1).abs() < 1e-11).all():
+                raise ValueError("invalid conditional tail normalization")
+            if counts is None:
+                choice = torch.multinomial(logs.exp(), 1, generator=generator)
+                return torch.arange(len(logs), device=logs.device), choice[:, 0], None
+            mass = _multinomial_counts(logs, counts, generator)
+            i, j = mass.nonzero(as_tuple=True)
+            return i, j, mass[i, j]
+
+        x, logs, counts = sample(
+            draw=draw,
+            split=split,
+            chunk_size=self.chunk_size,
+            memory_budget_bytes=self.memory_budget_bytes,
+        )
+        batch = SampleBatch(x, counts=counts, log_psi=check_wavefunction_values(logs, x))
+        if x.shape[1] != len(self.space.dims) or x.device != generator.device:
+            raise ValueError("invalid physical sample layout")
+        if (counts is None) != (self.method == "iid") or (
+            len(x) != n_samples
+            if counts is None
+            else (counts <= 0).any() or counts.sum() != n_samples
+        ):
+            raise ValueError("incorrect physical sample multiplicities")
+        if not logs.isfinite().all():
+            raise NumericalValueError("physical sampler returned a node or nonfinite amplitude")
+        if self.validate:
+            self.space.check(x)
+            if not torch.allclose(logs, wavefunction_values(model, x), atol=1e-11, rtol=1e-10):
+                raise ValueError("physical sample amplitudes disagree with model forward")
+        return batch, None
+
     @torch.no_grad()
     def sample(self, model, *, n_samples, generator, state=None):
         n_samples = index(n_samples)
@@ -156,7 +206,8 @@ class AutoregressiveSampler:
         ):
             raise ValueError("model and sampler generator must use the same device")
         condition = conditional_log_probs.resolve(model)
-        if condition is None:
+        physical = sample_physical_rows.resolve(model)
+        if condition is None and physical is None:
             raise TypeError("AR sampling requires conditional_log_probs")
         length = len(self.space.dims)
         self.diagnostics = dict(
@@ -169,6 +220,9 @@ class AutoregressiveSampler:
         if not n_samples:
             x = torch.empty((0, length), device=device, dtype=torch.int64)
             return SampleBatch(x, counts=x[:, 0] if self.method == "tree" else None), None
+        if physical is not None:
+            return self._physical(model, physical, n_samples, generator)
+        assert condition is not None
         # A phase hook on the wavefunction must also see the completed samples.
         bypass = not isinstance(model, torch.nn.Module) or has_plain_forward(model)
         finalize = finalize_autoregressive.resolve(model) if bypass else None
