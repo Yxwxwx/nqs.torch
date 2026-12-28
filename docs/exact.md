@@ -35,12 +35,21 @@ Before returning, `diagonalize` independently recomputes relative and absolute e
 
 To distribute a single large sector across multiple GPUs, launch one process per GPU and pass each rank's `device` and initialized `process_group` to `H.diagonalize(...)` (`representation` in `{"auto", "csr", "matrix_free"}`; size `memory_budget_bytes` per rank with communication headroom):
 
-```bash
-torchrun --standalone --nproc-per-node=4 \
-  tools/validation/distributed_ed.py --device cuda --sites 24 --roots 4
+```python
+import os
+import torch
+import torch.distributed as dist
+
+device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+torch.cuda.set_device(device)
+dist.init_process_group("nccl")
+try:
+    result = H.diagonalize(k=4, device=device, process_group=dist.group.WORLD)
+finally:
+    dist.destroy_process_group()
 ```
 
-Each rank stores only its row shard (`result.basis_slice`) of the matrix and Krylov vectors, gathering the active vector block during matvecs and reducing inner products and residuals globally (use `--device cpu` to test the exact same sharded path over Gloo).
+Each rank stores only its row shard (`result.basis_slice`) of the matrix and Krylov vectors, gathering the active vector block during matvecs and reducing inner products and residuals globally.
 
 ## Finite-support measurements
 

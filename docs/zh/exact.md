@@ -35,12 +35,21 @@ print(result.eigenvalues, result.residuals, result.selection_reason)
 
 按每张 GPU 一进程启动，在各 rank 上构造相同的 `H`，并将本地 `device` 与已初始化的 `process_group` 传入 `H.diagonalize(...)`（`representation` 取 `"auto"`、`"csr"` 或 `"matrix_free"`，按 rank 设置 `memory_budget_bytes` 并预留通信缓冲）：
 
-```bash
-torchrun --standalone --nproc-per-node=4 \
-  tools/validation/distributed_ed.py --device cuda --sites 24 --roots 4
+```python
+import os
+import torch
+import torch.distributed as dist
+
+device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+torch.cuda.set_device(device)
+dist.init_process_group("nccl")
+try:
+    result = H.diagonalize(k=4, device=device, process_group=dist.group.WORLD)
+finally:
+    dist.destroy_process_group()
 ```
 
-每个 rank 仅持有本地行分片（`result.basis_slice`）的矩阵与 Krylov 向量，矩阵–向量乘时跨卡收集当前向量块，内积与残差做全局归约（传 `--device cpu` 可在 Gloo 后端上做本地多进程正确性对拍）。
+每个 rank 仅持有本地行分片（`result.basis_slice`）的矩阵与 Krylov 向量，矩阵–向量乘时跨卡收集当前向量块，内积与残差做全局归约。
 
 ## 有限支持集上的物理量
 

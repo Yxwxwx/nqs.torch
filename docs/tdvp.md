@@ -92,9 +92,7 @@ Every `step()` executes transactionally (`torch.no_grad()` `copy_`): stage failu
 - **FullSum caching and Ada CUDA Graph stages.** All devices use automatic `chunk_size` planning, cached basis states, a 4-entry CSR LRU cache across Hamiltonians and observables, and budgeted raw $G_0$ retention; qualified single-rank Ada SM89 `Dense` FullSum stages additionally replay via a bounded CUDA Graph (falling back automatically at nodes or hooks).
 - **Multi-GPU sharded `MinSR` and CG (SM70 & SM89 NCCL).** Combines upper-triangular symmetric GEMM with `reduce_scatter_tensor` (overlapped asynchronously on SM89 with control-stream failure rendezvous; synchronous on SM70) and GPU-resident block convergence checks in CG. See [Memory budgets](memory.md).
 
-## Validation suites and custom dynamics protocols
-
-Standalone validation scripts in `tools/validation/` reproduce standard community benchmarks: [tdvp_netket_ising.py](../tools/validation/tdvp_netket_ising.py) (10-spin 1D Ising quench), [tdvp_jvmc_ising.py](../tools/validation/tdvp_jvmc_ising.py) (6-spin unitary evolution), [tdvp_quantax_ising2d.py](../tools/validation/tdvp_quantax_ising2d.py) ($4\times 4$ 2D Ising quench), and [tvmc_laqx_hofstadter.py](../tools/validation/tvmc_laqx_hofstadter.py) ($8\times 6$ 4-fermion Hofstadter quench with frozen-backbone `NNBF`).
+## Custom dynamics protocols
 
 To prototype new dynamics methods without modifying `TDVP`, plug in a custom `EvolutionRHS` (`rhs=`), `TangentSolver` (`solver=`), `ExplicitRK(tableau=RKTableau(...))` (`integrator=`), or MC stage sampling policy (`sampling=`) from `nqs_torch.dynamics`.
 

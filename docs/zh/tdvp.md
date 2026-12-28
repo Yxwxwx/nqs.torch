@@ -92,9 +92,7 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 - **FullSum 缓存与 Ada CUDA Graph 阶段。** 全平台启用预算感知自动 `chunk_size`、不可变基矢缓存、跨 Hamiltonian 与观测算符的 4 槽 CSR LRU 缓存及预算内原始 $G_0$ 复用；Ada SM89 单卡纯张量 `Dense` FullSum 阶段进一步支持有界 CUDA Graph 重放（遇节点或 hook 自动回退）。
 - **多卡分布式行分片 `MinSR` 与 CG（SM70 与 SM89 NCCL）。** 采用上三角对称 GEMM 配合 `reduce_scatter_tensor`（SM89 启用异步归约重叠与独立控制流失败协调；SM70 采用同步归约）及 GPU 驻留分块收敛检查 CG，详见[显存预算](memory.md)。
 
-## 社区基准验证脚本与自定义动力学扩展
-
-`tools/validation/` 下提供四套单文件基准驱动：[tdvp_netket_ising.py](../../tools/validation/tdvp_netket_ising.py)（10 自旋一维 Ising 淬火）、[tdvp_jvmc_ising.py](../../tools/validation/tdvp_jvmc_ising.py)（6 自旋幺正演化）、[tdvp_quantax_ising2d.py](../../tools/validation/tdvp_quantax_ising2d.py)（$4\times 4$ 二维 Ising 淬火）与 [tvmc_laqx_hofstadter.py](../../tools/validation/tvmc_laqx_hofstadter.py)（$8\times 6$ 四费米子 Hofstadter 淬火，冻结主干 `NNBF`）。
+## 自定义动力学扩展
 
 研究新型动力学算法时，无需修改 `TDVP` 驱动本身，只需按 `nqs_torch.dynamics` 协议替换单一组件：自定义右端项 `EvolutionRHS`（`rhs=`）、切空间求解器 `TangentSolver`（`solver=`）、任意显式龙格–库塔表 `ExplicitRK(tableau=RKTableau(...))`（`integrator=`）或 MC 阶段抽样策略（`sampling=`）。
 

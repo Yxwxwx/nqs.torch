@@ -28,3 +28,9 @@ vmc.run(20, log="run.jsonl", log_every=10)
 所有 rank 须同步调用 `save_checkpoint` 与 `load_checkpoint`，并使用可唯一标识物理体系、基底、对称扇区与训练协议的 `fingerprint` 字符串；精确延续随机轨迹需保持相同的进程数（world size）与设备类型（仅调用 `load_model_state` 导入模型权重不会恢复游走链与随机数流）。
 
 Checkpoint 采用带校验信息的强类型 HDF5 数据集，待主机端暂存完成后以原子重命名方式发布。在 CUDA 上，相邻同类型小张量会合并至最多 8 MiB 的锁页主机缓冲区（pinned host buffer）批量传输，大模型则经由 CPU `state_dict` 逐项恢复，避免在显存中产生第二份完整模型副本。
+
+## 检查训练平台期
+
+在仓库根目录运行 `python tools/check_convergence.py run.jsonl --window 20 --atol 0.001`。工具检查最近 20 条日志观测，包含末步。若 `energy_real` 的最大值与最小值之差不超过绝对容差，退出码为 0。波动过大或数据不足返回 1，输入无效返回 2。可用 `--metric` 指定其他标量，容差单位与指标一致。
+
+采样链冻结也可能产生平坦曲线。判断物理收敛还需检查链的移动、组态覆盖和独立能量估计。

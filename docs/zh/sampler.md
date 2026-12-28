@@ -28,7 +28,7 @@ vmc.run(10)
 
 - **免枚举全扇区随机起点。** 默认情况下，每条链通过 `H.space.constrained_proposal` 逐格点从可达目标扇区的合法局域态中随机抽取起点，无需全局基矢编号即可覆盖整个对称扇区。
 - **固定电子数默认混合提案。** 在标准固定电子数基下，默认每个 sweep 依次执行 3 次单激发提案（含原地自环）与 1 次全扇区跳转，每次独立进行 Hastings 接受检验（当显式指定 `sweep_size != 4` 时按 3∶1 随机选择两类提案）；首次冷启动默认至少丢弃 16 个 sweep 且每链不少于 `20 * L` 次尝试。非电子空间默认每 sweep 执行 1 次 `ConstrainedRule` 全扇区提案（显式传入 `rule=ConstrainedRule()` 可在任意空间恢复旧版单一提案）。
-- **显式 HF 或 CI 初态注入。** 调用 `state.initialize_chains(hf)` 可将单个组态 `[L]`（空间轨道以 `0, 1, 2, 3` 编码 `[0, α, β, αβ]`）复制到所有本地链，传入 `[C, L]` 为各链分别赋值，或调用 `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` 按 CI 权重在所有 rank 上有放回抽取初态（从 checkpoint 恢复后请勿再次覆盖链状态；参见 [tools/molecular_vmc.py](../../tools/molecular_vmc.py)）。
+- **显式 HF 或 CI 初态注入。** 调用 `state.initialize_chains(hf)` 可将单个组态 `[L]`（空间轨道以 `0, 1, 2, 3` 编码 `[0, α, β, αβ]`）复制到所有本地链，传入 `[C, L]` 为各链分别赋值，或调用 `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` 按 CI 权重在所有 rank 上有放回抽取初态（从 checkpoint 恢复后请勿再次覆盖链状态）。
 
 ## 内置抽样器一览
 

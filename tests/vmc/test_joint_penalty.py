@@ -19,6 +19,7 @@ from nqs_torch.optimizer import SR, MinSR
 from nqs_torch.sampler import ExactSum, GuidedMixture, MeasureBatch
 from nqs_torch.vqs import MultiState
 
+from ._dense import _independent_spin_square, _TableState
 from .test_weighted_nes import Dense, Head, fixture
 
 
@@ -145,8 +146,6 @@ def test_joint_penalty():
             )
 
     # The symmetric physical H below projects to a real skew matrix under the tilted batch.
-    from .test_excited_states import _TableState
-
     real = torch.float64
     wave = torch.eye(2, dtype=real).repeat(2, 1)
     heads = [_TableState(space, col) for col in wave.T]
@@ -281,8 +280,6 @@ def test_wheeler():
 def test_joint_spin():
     from nqs_torch import HamiltonianDriver
     from nqs_torch.estimator import SpinSquaredOperator
-
-    from .test_excited_states import _independent_spin_square, _TableState
 
     for ms2 in (0, 2):
         builder = HamiltonianDriver()

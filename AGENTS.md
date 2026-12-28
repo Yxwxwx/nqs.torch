@@ -22,6 +22,8 @@ nqs.torch is an independent Python/PyTorch package for neural quantum states, la
 
 Keep the README introductory. Keep public guides in `docs/`, Simplified Chinese mirrors in `docs/zh/`, and complete standalone demonstrations in `examples/`. Keep development inputs in `runs/`, evidence in `logs/`, and local benchmark and profiling drivers in their ignored directories.
 
+Track only general project maintenance tools in `tools/` (environment checks, editor setup, job launchers and training diagnostics). Keep system-specific experiments and comparisons in ignored `tools/validation/`. Organize `tests/` by component. Use small deterministic fixtures, independent references and explicit tolerances. Keep examples, long training runs and performance comparisons out of the unit suite. Tests must run from a clean checkout without local experiments.
+
 Preserve unrelated work. Commit substantial, verified improvements together. External publication, pushes, and merges require authorization.
 
 ## Branch policy

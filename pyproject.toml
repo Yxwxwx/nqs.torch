@@ -89,5 +89,6 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.pyright]
 include = ["src", "tests", "examples", "tools"]
+exclude = ["tools/validation", "tools/molecular_vmc.py", "tools/nes_sa_nnbf.py"]
 # Triton specializes DSL code and accepts launch options outside the Python signature.
 ignore = ["src/nqs_torch/_kernels/triton"]

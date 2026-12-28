@@ -102,11 +102,11 @@ Launch one process per GPU, initialize a `torch.distributed` group, and pass the
 
 Call `save_checkpoint(vmc, path, fingerprint=key)` across all ranks to gather model parameters, optimizer state, iteration count, and per-rank chains and RNG states onto rank 0 and publish a single checksummed HDF5 `.chk` file via atomic rename. Reconstruct the matching `H`, model, sampler, optimizer, and `VMC` driver and call `load_checkpoint(vmc, path, fingerprint=key)` to resume (use `load_model_state(path)` when importing weights alone):
 
-```bash
-pip install 'nqs-torch[pyscf]'
-python tools/molecular_vmc.py --prepare-input n2-rhf.npz
-python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk --checkpoint-every 5
-python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
+```python
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+
+save_checkpoint(vmc, "state.chk", fingerprint=key)
+load_checkpoint(vmc, "state.chk", fingerprint=key)
 ```
 
 See [Training logs and restart](logging.md) for `vmc.run(..., log=..., log_every=k)` and JSONL / console reporting.

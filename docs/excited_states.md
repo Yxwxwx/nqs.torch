@@ -149,12 +149,6 @@ Evaluate trained states on frozen parameters and fresh RNG streams:
 
 - **Versioned checkpoints (`nqs-torch-excited` v2).** `save_checkpoint` and `load_checkpoint` persist model weights, submodule semantic identities (`MLPPhase`), parameter sharing, frozen reference hashes, optimizer state, stage/sampler settings (`n_samples`, `anchor_probe_batches`, `anchor_probe_size`, `coalesce_tuples`), transaction flags, `AdaptiveBetaSchedule`, chains, and all per-rank RNG streams (v1 checkpoints remain readable via `load_model_state` for weight import; `load_tuple_configurations` extracts saved walkers).
 - **Atomic staged resume.** Use `load_checkpoint_metadata(path)` to inspect saved `n_samples` and `diag_shift` before constructing `MinSR`; `load_checkpoint` preflights the restored `n_samples` against `MemoryPolicy` before mutating any state. Across stage boundaries `(n_samples, lr, diag_shift)`, update `MinSR` with `dataclasses.replace` and mix persistent chains via `state.warmup_chains(n_sweeps)`.
-- **Validation and multi-stage molecular CLI drivers.** Beyond [examples/nes_sa_nnbf.py](../examples/nes_sa_nnbf.py), see [tools/validation/molecular_excited_states.py](../tools/validation/molecular_excited_states.py) (H₄ $S=0/S=1$ staged `--stop-at` / `--resume` validation against PySCF FCI) and [tools/nes_sa_nnbf.py](../tools/nes_sa_nnbf.py) (JSON-configured multi-stage molecular NES with pilot-balanced `GuidedMixture` evaluation, optional `independent_proposal` tables, `spatial_mlp` backbones, `--monitor-updates`, and single- or multi-GPU `torchrun` execution):
-
-```bash
-python tools/validation/molecular_excited_states.py --two-s 0 --n-roots 2
-python tools/nes_sa_nnbf.py --config run.json --output results --device cuda
-```
 
 Hardware paths for excited-state VMC are verified on CPU and 1–2× NVIDIA RTX 4090 D (`float64` / `complex128`, CUDA 12.6); portable Volta (SM70) paths are preserved.
 

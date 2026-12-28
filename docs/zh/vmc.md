@@ -102,11 +102,11 @@ vmc.step()
 
 在所有 rank 上以相同路径调用 `save_checkpoint(vmc, path, fingerprint=key)`：Rank 0 汇总模型权重、优化器状态、步数及各 rank 的游走链与 RNG 状态，校验无误后通过原子重命名发布单个 HDF5 `.chk` 文件。恢复时重建一致的 `H`、模型、sampler、optimizer 与 `VMC` 并调用 `load_checkpoint(vmc, path, fingerprint=key)`（仅需导入模型权重做推理或迁移时调用 `load_model_state(path)`）：
 
-```bash
-pip install 'nqs-torch[pyscf]'
-python tools/molecular_vmc.py --prepare-input n2-rhf.npz
-python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk --checkpoint-every 5
-python tools/molecular_vmc.py --input n2-rhf.npz --steps 20 --checkpoint n2.chk --checkpoint-every 5 --resume
+```python
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+
+save_checkpoint(vmc, "state.chk", fingerprint=key)
+load_checkpoint(vmc, "state.chk", fingerprint=key)
 ```
 
 结构化终端 / JSONL 输出与恢复细节详见[训练日志与恢复](logging.md)。

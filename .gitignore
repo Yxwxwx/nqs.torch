@@ -24,3 +24,7 @@ plan/
 /csrc/benchmarks/
 /csrc/compile_commands.json
 /csrc/.cache/
+
+/tools/validation/
+/tools/molecular_vmc.py
+/tools/nes_sa_nnbf.py

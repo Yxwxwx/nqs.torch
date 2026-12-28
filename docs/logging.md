@@ -28,3 +28,9 @@ vmc.run(20, log="run.jsonl", log_every=10)
 Call `save_checkpoint` and `load_checkpoint` across **all** ranks with a `fingerprint` string identifying your Hamiltonian, basis, symmetry sector, and training protocol. Exact trajectory continuation requires matching world size and device type (`load_model_state` imports weights alone without restoring walkers or RNG streams).
 
 Checkpoints write typed HDF5 datasets with SHA-256 metadata and publish via atomic rename after staged transfers complete. On CUDA, adjacent same-dtype tensors batch through pinned host buffers up to 8 MiB, while large models restore through CPU state dictionaries to avoid holding a second full model copy in VRAM.
+
+## Check a training plateau
+
+From the repository root, run `python tools/check_convergence.py run.jsonl --window 20 --atol 0.001`. The check uses the last 20 logged observations, including the final step. It returns 0 if the maximum minus the minimum of `energy_real` is within the absolute tolerance, 1 for a larger range or insufficient data, and 2 for invalid input. Use `--metric` to check another scalar. Choose the tolerance in the metric’s units.
+
+A frozen sampler can also produce a flat trace. Check chain motion, coverage and independent energy estimates before claiming physical convergence.

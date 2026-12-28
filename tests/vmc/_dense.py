@@ -1,0 +1,105 @@
+"""Finite-space references shared by the VMC component tests."""
+
+import numpy as np
+import torch
+from torch import nn
+
+from nqs_torch.hamiltonian import Connections
+
+
+class _TableState(nn.Module):
+    """Complete finite-space complex amplitude table for independent math oracles."""
+
+    def __init__(self, space, real_init, imag_init=None):
+        super().__init__()
+        self.space = space
+        self.re = nn.Parameter(torch.as_tensor(real_init, dtype=torch.float64).clone())
+        self.im = (
+            nn.Parameter(torch.as_tensor(imag_init, dtype=torch.float64).clone())
+            if imag_init is not None
+            else None
+        )
+
+    def _raw(self, x):
+        idx = self.space.index.rank(x)
+        return self.re[idx] if self.im is None else torch.complex(self.re[idx], self.im[idx])
+
+    def amplitude(self, x, *, log_scale=0.0):
+        val = self._raw(x)
+        scale = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
+        return val * (-scale).exp()
+
+    def forward(self, x):
+        val = self._raw(x)
+        mag = val.abs()
+        phase = val.angle() if val.is_complex() else (val < 0).to(torch.float64) * torch.pi
+        return torch.complex(mag.log(), torch.where(mag == 0, 0.0, phase))
+
+
+class _DenseOp:
+    """Small exact dense Hermitian or non-Hermitian matrix operator on a finite Space."""
+
+    def __init__(self, space, matrix):
+        self.space = space
+        arr = np.asarray(matrix)
+        self.dtype = torch.complex128 if np.iscomplexobj(arr) else torch.float64
+        self._mat = torch.as_tensor(arr, dtype=self.dtype)
+
+    def connections(self, x, *, execution="auto"):
+        idx = self.space.index.rank(x)
+        d = self._mat.shape[0]
+        all_s = self.space.index.unrank(torch.arange(d, device=x.device))
+        diags = self._mat[idx, idx]
+        r_states, r_vals, counts = [], [], []
+        for r in idx.tolist():
+            row = self._mat[r]
+            cols = ((torch.arange(d) != r) & (row != 0)).nonzero(as_tuple=False).squeeze(-1)
+            counts.append(len(cols))
+            if len(cols):
+                r_states.append(all_s[cols])
+                r_vals.append(row[cols])
+        offsets = torch.zeros(len(idx) + 1, dtype=torch.int64, device=x.device)
+        if len(idx):
+            offsets[1:] = torch.tensor(counts, dtype=torch.int64).cumsum(0)
+        states = (
+            torch.cat(r_states, dim=0)
+            if r_states
+            else torch.empty((0, x.shape[1]), dtype=torch.int64, device=x.device)
+        )
+        vals = (
+            torch.cat(r_vals, dim=0)
+            if r_vals
+            else torch.empty(0, dtype=self.dtype, device=x.device)
+        )
+        return Connections(diagonal=diags, row_offsets=offsets, states=states, values=vals)
+
+
+def _independent_spin_square(x, n_sites):
+    def step(bits, mode, create):
+        if bool(bits & (1 << mode)) == create:
+            return None
+        return bits ^ (1 << mode), (-1) ** ((bits & ((1 << mode) - 1)).bit_count())
+
+    def ladder(bits, up):
+        out = {}
+        for orb in range(n_sites):
+            a, b = 2 * orb, 2 * orb + 1
+            ann, cre = (b, a) if up else (a, b)
+            first = step(bits, ann, False)
+            if first is not None:
+                second = step(first[0], cre, True)
+                if second is not None:
+                    out[second[0]] = first[1] * second[1]
+        return out
+
+    bitstrings = [sum(n << (2 * j) for j, n in enumerate(row)) for row in x.tolist()]
+    pos = {b: i for i, b in enumerate(bitstrings)}
+    mat = np.zeros((len(x), len(x)))
+    for i, (row, b) in enumerate(zip(x.tolist(), bitstrings, strict=True)):
+        mz = sum((n & 1) - (n >> 1) for n in row) / 2
+        mat[i, i] = mz**2
+        for up in (True, False):
+            for mid, c1 in ladder(b, up).items():
+                for dst, c2 in ladder(mid, not up).items():
+                    mat[pos[dst], i] += 0.5 * c1 * c2
+    return mat

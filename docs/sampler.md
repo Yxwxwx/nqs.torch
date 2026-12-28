@@ -28,7 +28,7 @@ vmc.run(10)
 
 - **Enumeration-free sector starts.** By default, each walker starts from an independent legal configuration sampled site-by-site via `H.space.constrained_proposal` (giving full support across the symmetry sector without global indexing).
 - **Automatic fixed-electron proposals.** On recognized fixed-electron bases, each default sweep runs three single-excitation proposals (including a self-loop) followed by one full-sector jump, each with an exact Hastings decision (or chooses them in a 3:1 ratio when a custom `sweep_size != 4` is requested). Cold burn-in defaults to at least 16 sweeps and at least `20 * L` proposals per chain; non-electronic spaces default to one full-sector `ConstrainedRule` proposal per sweep (`rule=ConstrainedRule()` restores legacy behavior everywhere).
-- **Explicit HF or CI starts.** Call `state.initialize_chains(hf)` to seed all local chains from a single determinant `[L]` (spatial occupations encoded as `0, 1, 2, 3` for `[0, α, β, αβ]`), `[C, L]` for distinct per-chain starts, or `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` to draw with replacement from a CI bank across all ranks (do not re-initialize chains after `load_checkpoint`; see [tools/molecular_vmc.py](../tools/molecular_vmc.py)).
+- **Explicit HF or CI starts.** Call `state.initialize_chains(hf)` to seed all local chains from a single determinant `[L]` (spatial occupations encoded as `0, 1, 2, 3` for `[0, α, β, αβ]`), `[C, L]` for distinct per-chain starts, or `state.initialize_chains(ci_dets, weights=ci_coeffs.abs().square())` to draw with replacement from a CI bank across all ranks (do not re-initialize chains after `load_checkpoint`).
 
 ## Built-in samplers
 

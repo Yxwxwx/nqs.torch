@@ -149,12 +149,6 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 - **版本化原子 Checkpoint（`nqs-torch-excited` v2）。** `save_checkpoint` / `load_checkpoint` 原子持久化模型权重、子模块语义身份（如 `MLPPhase`）、参数共享关系、冻结参考态指纹、优化器状态、阶段与采样设置（`n_samples`、`anchor_probe_batches`、`anchor_probe_size`、`coalesce_tuples`）、事务选项、`AdaptiveBetaSchedule`、采样链及各 rank 全部随机流（旧 v1 文件仍可通过 `load_model_state` 导入权重；`load_tuple_configurations` 可提取已保存的 tuple 坐标）。
 - **跨阶段原子恢复。** 续算前先用 `load_checkpoint_metadata(path)` 读取已保存阶段的 `n_samples` 与 `diag_shift` 以构造匹配的 `MinSR`；`load_checkpoint` 会在修改任何活跃状态前按待恢复的 `n_samples` 完成显存预检（OOM 时零状态污染）。跨阶段调整 `(n_samples, lr, diag_shift)` 时，用 `dataclasses.replace` 更新 `MinSR` 并调用 `state.warmup_chains(n_sweeps)` 预热持续链。
-- **分子验证与多阶段命令行驱动。** 除基础示例 [examples/nes_sa_nnbf.py](../../examples/nes_sa_nnbf.py) 外，仓库还提供 [tools/validation/molecular_excited_states.py](../../tools/validation/molecular_excited_states.py)（H₄ 单/三重态与 PySCF FCI 对照及 `--stop-at` / `--resume` 跨阶段续算验证）与 [tools/nes_sa_nnbf.py](../../tools/nes_sa_nnbf.py)（基于 JSON 配置的多阶段分子 NES 训练驱动，支持预采样质量均衡 `GuidedMixture` 独立评价、冻结 `independent_proposal` 表、`spatial_mlp` 主干、`--monitor-updates` 及单/多卡 `torchrun` 运行）：
-
-```bash
-python tools/validation/molecular_excited_states.py --two-s 0 --n-roots 2
-python tools/nes_sa_nnbf.py --config run.json --output results --device cuda
-```
 
 当前激发态求解层已在本地 CPU 与 1–2× NVIDIA RTX 4090 D（`float64` / `complex128`，CUDA 12.6）上完成数值与多卡验证，同时保留 Volta（SM70）可移植代码路径。
 
