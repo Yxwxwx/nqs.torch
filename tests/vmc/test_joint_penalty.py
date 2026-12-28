@@ -131,9 +131,8 @@ def test_joint_penalty():
         ("diagonal", "ritz"),
         ("diagonal", "projected"),
     ):
-        options = dict(energy_mode=mode, mixing=mix)
-        ref = JointPenalty(**options).evaluate(Dense(space, h), exact)
-        obj = JointPenalty(**options, sampling="independent")
+        ref = JointPenalty(energy_mode=mode, mixing=mix).evaluate(Dense(space, h), exact)
+        obj = JointPenalty(energy_mode=mode, mixing=mix, sampling="independent")
         ev = obj.evaluate(Dense(space, h), separate)
         torch.testing.assert_close(ev.loss, ref.loss, atol=1e-11, rtol=1e-11)
         torch.testing.assert_close(ev.force, ref.force, atol=1e-10, rtol=1e-10)
@@ -148,10 +147,11 @@ def test_joint_penalty():
     # The symmetric physical H below projects to a real skew matrix under the tilted batch.
     real = torch.float64
     wave = torch.eye(2, dtype=real).repeat(2, 1)
-    heads = [_TableState(space, col) for col in wave.T]
-    for head in heads:
-        head.real_amplitudes = True
-    models = StateCollection(heads)
+
+    class RealTable(_TableState):
+        real_amplitudes = True
+
+    models = StateCollection([RealTable(space, col) for col in wave.T])
     skew = torch.tensor([[0.0, -1.0], [1.0, 0.0]], dtype=real)
     a = torch.zeros(4, 4, dtype=real)
     a[:2, 2:] = skew
@@ -382,7 +382,8 @@ def test_real_joint_shared_updates(distributed_device):
                 outputs = []
                 for solver in (SR, MinSR):
                     op = Dense(space, h)
-                    model = SharedBackboneStates(Shared(), n_states=3)
+                    shared = Shared()
+                    model = SharedBackboneStates(shared, n_states=3)
                     obj = JointPenalty(sampling=sampling, sides=sides, alpha=1.7)
                     policy = (
                         ExactSum()
@@ -400,7 +401,7 @@ def test_real_joint_shared_updates(distributed_device):
                         parallel=parallel,
                     )
                     if exact:
-                        f = (model.module.trunk + model.module.heads).exp()
+                        f = (shared.trunk + shared.heads).exp()
                         u = f / f.norm(dim=0)
                         value = torch.trace(u.T @ h @ u)
                         lower = u.detach() if sides == "one" else u
@@ -428,7 +429,7 @@ def test_real_joint_shared_updates(distributed_device):
                         preconditioner=solver(diag_shift=0.1),
                     )
                     engine.step()
-                    assert not torch.equal(model.module.heads, table)
-                    assert model.module.trunk.norm() > 0
+                    assert not torch.equal(shared.heads, table)
+                    assert shared.trunk.norm() > 0
                     outputs.append(model.state_dict())
                 torch.testing.assert_close(outputs[0], outputs[1], atol=1e-10, rtol=1e-10)

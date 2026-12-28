@@ -1,6 +1,7 @@
 """Jointly optimize all columns with normalized pair-overlap penalties."""
 
 import warnings
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import asdict, replace
@@ -141,13 +142,14 @@ def _control_config(value):
     if isinstance(value, AdaptiveAlpha):
         return asdict(value)
     if callable(value):
-        if not callable(getattr(value, "checkpoint_config", None)):
+        config = getattr(value, "checkpoint_config", None)
+        if not callable(config):
             raise ValueError(
                 "a pure JointPenalty schedule must provide checkpoint_config() with JSON-compatible parameters for restart"
             )
         return {
             "schedule": f"{value.__module__}.{getattr(value, '__qualname__', type(value).__qualname__)}",
-            "config": value.checkpoint_config(),
+            "config": config(),
         }
     return torch.as_tensor(value, dtype=torch.float64).tolist()
 
@@ -241,7 +243,7 @@ def _independent_basis(packed, norms, rank_tol, mode):
 
 def _compose_basis(basis, scales, mix, dtype, policy):
     """Check the candidate in the unscaled current basis before composing it."""
-    info = {"mixing_applied": True}
+    info: dict[str, bool | float | str] = {"mixing_applied": True}
     if not dtype.is_complex and basis.is_complex():
         # The reference column fixes the common scale in the raw coefficients.
         peak = (basis.imag.abs().log() + (scales[0] - scales)[:, None]).amax()
@@ -269,6 +271,9 @@ def _compose_basis(basis, scales, mix, dtype, policy):
     return candidate.cpu(), info
 
 
+_Penalty = float | torch.Tensor | Sequence[Sequence[float]]
+
+
 class JointPenalty:
     """Train all heads with a common physical measure or independent Born chains.
 
@@ -284,8 +289,8 @@ class JointPenalty:
         self,
         *,
         energy_weights=None,
-        alpha=1.0,
-        beta=0.0,
+        alpha: _Penalty | AdaptiveAlpha | Callable[[int], _Penalty] = 1.0,
+        beta: float | Callable[[int], float] = 0.0,
         spin_operator=None,
         sides="both",
         sampling="common",
@@ -560,6 +565,7 @@ class JointPenalty:
                     )
                     if self.energy_mode == "subspace":
                         energy = roots.sum()
+                        assert correction is not None
                         left, right = correction
                         source += scale * (h @ left - f @ right)
                 else:
