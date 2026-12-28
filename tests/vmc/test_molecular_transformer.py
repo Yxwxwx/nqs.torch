@@ -11,7 +11,7 @@ from nqs_torch.gradient._amplitude import (
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import MLPPhase, SpinAdaptedTransformer, Transformer
 from nqs_torch.sampler import AutoregressiveSampler
-from nqs_torch.wavefunction import conditional_log_probs
+from nqs_torch.wavefunction import conditional_log_probs, packed_spatial_order
 
 
 def orbitals(length, n, m, *, pg=None):
@@ -78,6 +78,8 @@ def test_coupled_spin_and_sampling():
         space = orbitals(length, n, m, pg=pg)
         model = spin_model(space, s)
         assert conditional_log_probs.resolve(model) is None
+        order = packed_spatial_order(model)
+        assert order is not None and order.flip_parity is None
         x = space.index.unrank(torch.arange(space.index.dimension))
         v = model.amplitude(x)
         torch.testing.assert_close(v.norm(), v.real.new_ones(()), rtol=0, atol=1e-12)
