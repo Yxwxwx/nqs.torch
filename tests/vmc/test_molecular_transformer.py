@@ -66,6 +66,24 @@ def spin_model(space, spin=0, **kwargs):
     return SpinAdaptedTransformer(space, two_s=spin, d_model=8, n_layers=1, tail_hidden=8, **kwargs)
 
 
+def test_packed_spatial_prefixes_include_the_sign_bit():
+    order = packed_spatial_order(spin_model(orbitals(4, 4, 0)))
+    assert order is not None and order.prefix_first
+    for dtype in (torch.int32, torch.int64):
+        bits = torch.iinfo(dtype).bits
+        shifts = torch.arange(0, bits, 2)
+        # Vary both ends of a signed word, including both possible spins on single sites.
+        ids = torch.arange(256)
+        codes = ((ids & 63) | ((ids >> 6) << (bits - 2))).to(dtype)
+        ordered, restore, phase = order(codes)
+        assert phase is None and torch.equal(ordered[restore], codes)
+        d = (ordered[:, None].long() >> shifts) & 3
+        charges = (d & 1) + (d >> 1)
+        for depth in (1, 2, 3, len(shifts)):
+            prefix = charges[:, :depth]
+            assert len(prefix.unique_consecutive(dim=0)) == len(prefix.unique(dim=0))
+
+
 def test_coupled_spin_and_sampling():
     torch.manual_seed(119)
     for length, n, s, m, pg in [

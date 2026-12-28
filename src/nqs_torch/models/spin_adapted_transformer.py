@@ -107,7 +107,7 @@ class SpinAdaptedTransformer(nn.Module):
     def packed_spatial_order(self):
         if type(self) is SpinAdaptedTransformer:
             # The signed spin-reversal kernel accepts real amplitudes only.
-            return SpatialOrder()
+            return SpatialOrder(prefix_first=self.spatial.execution == "auto")
         return None
 
     def _memory_forward_workspace(self, sites):

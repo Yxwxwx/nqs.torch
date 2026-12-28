@@ -14,11 +14,14 @@ from ._extensions import _operation
 
 @dataclass(frozen=True)
 class SpatialOrder:
-    """Group equal spatial occupations before splitting packed inference batches."""
+    """Group spatial occupations, optionally keeping causal prefixes together."""
 
     flip_parity: int | None = None
+    prefix_first: bool = False
 
     def __post_init__(self):
+        if not isinstance(self.prefix_first, bool):
+            raise TypeError("prefix_first must be a bool")
         if self.flip_parity is not None:
             if index(self.flip_parity) not in (0, 1):
                 raise ValueError("flip_parity must be 0, 1 or None")
@@ -47,7 +50,11 @@ class SpatialOrder:
         """Return ordered codes, inverse and phase. Padded bits above sites must be zero."""
         if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of int32 or int64 spatial codes")
-        if self.flip_parity is not None and use_compact_spin_keys(codes, sites):
+        if (
+            not self.prefix_first
+            and self.flip_parity is not None
+            and use_compact_spin_keys(codes, sites)
+        ):
             from ._kernels.triton.models.occupations import unique_spin_keys
 
             codes, inverse, phase = unique_spin_keys(codes, sites, self.flip_parity)
@@ -56,7 +63,16 @@ class SpatialOrder:
             order = torch.arange(len(codes), device=codes.device)
         else:
             codes, inverse, phase = self._representatives(codes)
-            order = self._charges(codes).argsort()
+            keys = self._charges(codes)
+            if self.prefix_first:
+                # Move site zero to the high pair without reversing either spin bit.
+                width = 8 * codes.element_size()
+                shift = 2
+                while shift < width:
+                    mask = ((1 << width) - 1) // ((1 << shift) + 1)
+                    keys = ((keys >> shift) & mask) | ((keys & mask) << shift)
+                    shift *= 2
+            order = keys.argsort()
         if partitions == 2 and use_balanced_spatial_split(codes):
             # Rotate the ordered rows to balance both ket count and spatial network work.
             charges = self._charges(codes[order])
