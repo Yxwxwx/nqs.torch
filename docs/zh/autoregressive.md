@@ -49,6 +49,12 @@ VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=1e-3)).run
 - **MPS 初始化矩阵递推（`MPSRNN`）。** `MPSRNN(H.space, mps, edges=[(0, 3)])` 将开边界 `quimb` MPS 右正则化后作为递推初值，并以零初值引入长程前向边（[Wu et al.](https://arxiv.org/abs/2507.19276)）。扇区内的 MPS 初值精确重现原 MPS 的归一化振幅与相位；若需对未适配 MPS 做全局扇区投影抽样，请使用 [开边界 MPS 精确抽样](tensor_network.md#开边界-mps-精确抽样)。
 - **归一化密度后验混合（`AutoregressiveMixture`）。** `AutoregressiveMixture(H.space, [decoder_a, decoder_b], weights=(3, 1))` 构造 Born 密度为凸组合 $0.75\,P_a + 0.25\,P_b$ 的正波函数（丢弃各分量相位，并在 `"iid"` 与 `"tree"` 抽样中按前缀动态更新各分量的后验权重）。
 
+### 四态空间轨道
+
+[分子 Transformer 示例](../../examples/molecular_transformer.py) 将空、α、β 和双占编码为 0、1、2、3。BOS 与右移输入保证每一步只看到前缀。归一化前，后缀可达性表排除无法满足粒子数、自旋投影与所选点群的分支。该模型允许不同总自旋。
+
+[公开的固定分子配方](https://arxiv.org/abs/2609.02929) 使用四头 Pre-LN 解码器、四倍宽 GELU 前馈层和零 dropout。示例用 `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` 在完整 one-hot 组态上单独计算相位。这是库内独立实现，未使用跨分子预训练。
+
 ## 稳定早期相位与振幅训练
 
 当某构型的相位尚未对准时，压低其振幅也能暂时降低变分能量；一旦若干前缀条件概率坍缩至零附近，Born 抽样便极难再次访问该构型（[Ou et al.](https://arxiv.org/abs/2510.02051)；[Jreissaty et al.](https://arxiv.org/abs/2509.12365)）。以下三项内置机制可避免早期符号坍缩：

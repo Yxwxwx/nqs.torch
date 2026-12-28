@@ -49,6 +49,12 @@ Swap any decoder below while keeping the exact same `AutoregressiveSampler` and 
 - **MPS-initialized matrix recurrence (`MPSRNN`).** `MPSRNN(H.space, mps, edges=[(0, 3)])` right-canonicalizes an open-boundary `quimb` MPS seed and adds zero-initialized long-range forward edges ([Wu et al.](https://arxiv.org/abs/2507.19276)). An in-sector MPS reproduces exact normalized MPS amplitudes and phases; for global sector projection of an unadapted MPS, see [exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps).
 - **Posterior mixtures of normalized decoders (`AutoregressiveMixture`).** `AutoregressiveMixture(H.space, [decoder_a, decoder_b], weights=(3, 1))` forms a positive wavefunction whose Born density is the normalized convex combination $0.75\,P_a + 0.25\,P_b$ (discarding component phases and updating prefix posterior weights dynamically across both `"iid"` and `"tree"` sampling).
 
+### Four-state spatial orbitals
+
+The [molecular Transformer example](../examples/molecular_transformer.py) encodes empty, alpha, beta and double occupation as 0, 1, 2 and 3. A start token and right shift ensure each prediction sees only its prefix. Before normalization, a suffix reachability table masks choices that cannot satisfy particle number, spin projection and any selected point group. Total spin can vary.
+
+Following the [published architecture](https://arxiv.org/abs/2609.02929), this fixed-molecule example uses a four-head pre-norm decoder, GELU feed-forward layers of width four times the embedding size and no dropout. A separate `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` acts on complete one-hot configurations. This independent implementation uses no cross-molecule pretraining.
+
 ## Stabilizing early sign and amplitude training
 
 When a configuration carries an inaccurate sign, driving its amplitude toward zero can temporarily lower the variational energy; once prefix conditionals collapse, Born sampling rarely revisits that configuration ([Ou et al.](https://arxiv.org/abs/2510.02051); [Jreissaty et al.](https://arxiv.org/abs/2509.12365)). Three built-in tools prevent sign-collapse bottlenecks:

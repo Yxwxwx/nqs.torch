@@ -16,6 +16,7 @@ from nqs_torch._wavefunction import _require
 _ACTIVATIONS = {
     "tanh": torch.tanh,
     "gelu": F.gelu,
+    "relu": F.relu,
     "silu": F.silu,
 }
 
@@ -48,7 +49,7 @@ class MLPPhase(nn.Module):
         local_dims: Sequence[int],
         *,
         hidden_sizes: Sequence[int] = (16,),
-        activation: Literal["tanh", "gelu", "silu"] = "tanh",
+        activation: Literal["tanh", "gelu", "relu", "silu"] = "tanh",
         init_output_weight_scale: float = math.pi,
         init_output_bias_range: float = math.pi,
         dtype: torch.dtype = torch.float64,
