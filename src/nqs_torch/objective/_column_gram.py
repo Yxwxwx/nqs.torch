@@ -1,6 +1,7 @@
 """Independent-column Jacobian tiles for real parameters and complex residuals."""
 
 from functools import partial
+from itertools import accumulate
 
 import torch
 
@@ -43,6 +44,23 @@ def parameter_panels(parameters, width):
             start, total = end, 0
         total += size
     yield RealParameterLayout(parameters.model, parameter_names=parameters.names[start:])
+
+
+def _balanced_columns(columns, workers):
+    # A single leftover equal-sized head would serialize a full extra backward pass.
+    if len(columns) % workers != 1 or len({p.n_parameters for _, _, p in columns}) != 1:
+        yield from columns
+        return
+    yield from columns[:-1]
+    c, head, part = columns[-1]
+    offsets = list(accumulate(part.sizes, initial=0))
+    start = 0
+    for rank in range(1, workers + 1):
+        target = part.n_parameters * rank
+        end = min(range(start, len(offsets)), key=lambda i: abs(offsets[i] * workers - target))
+        if offsets[end] > offsets[start]:
+            yield c, head, RealParameterLayout(head, parameter_names=part.names[start:end])
+        start = end
 
 
 def _mix(grams, whitening, counts, reduction, panel):
@@ -146,7 +164,7 @@ def complex_column_gram(family, layout, x, scales, psi, whitening, reduction, pa
             grams = q.real.new_zeros((k, 2 * n, 2 * n))
             tasks = [
                 (c, head, part)
-                for c, head, params in columns
+                for c, head, params in _balanced_columns(columns, parallel.size)
                 for part in parameter_panels(params, width)
             ]
             load = [0] * parallel.size

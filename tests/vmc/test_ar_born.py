@@ -280,6 +280,23 @@ def test_compressed_derivatives_preserve_weak_draws():
         torch.testing.assert_close(*directions, atol=2e-9, rtol=2e-9)
 
 
+def test_spare_column_partitions_cover_each_parameter_once():
+    from nqs_torch.gradient._amplitude import RealParameterLayout
+    from nqs_torch.objective._column_gram import _balanced_columns
+
+    heads = [torch.nn.Sequential(*(torch.nn.Linear(8, 8) for _ in range(6))) for _ in range(3)]
+    columns = [(i, head, RealParameterLayout(head)) for i, head in enumerate(heads)]
+    for size in (1, 2, 3):
+        parts = list(_balanced_columns(columns, size))
+        assert [id(p) for _, _, part in parts for p in part.parameters] == [
+            id(p) for head in heads for p in head.parameters()
+        ]
+        if size == 2:
+            assert [part.n_parameters for _, _, part in parts] == [432, 432, 216, 216]
+        else:
+            assert parts == columns
+
+
 @pytest.mark.distributed
 def test_independent_complex_panels_match_global_design(distributed_device):
     parallel = SampleParallel(dist.group.WORLD)
