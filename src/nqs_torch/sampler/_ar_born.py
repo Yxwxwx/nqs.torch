@@ -8,6 +8,7 @@ import torch
 from nqs_torch._precision.failure import NumericalValueError, before_collective, coordination_scope
 from nqs_torch._wavefunction import amplitude_from_logs
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
 from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import log_born_normalizer, state_columns
 
@@ -107,6 +108,7 @@ class AutoregressiveBorn:
             passed=0,
             retained=n,
             forward_rows=0,
+            physical_rows=0,
             row_proposals=0,
             row_accepted=0,
             row_changed=0,
@@ -117,6 +119,22 @@ class AutoregressiveBorn:
                 x, torch.empty(0, device=device, dtype=torch.float64), n_draws_local=0
             ), None
         sampler = AutoregressiveSampler(space, method=self.draw_method, chunk_size=chunk)
+
+        physical = forwarded = 0
+
+        def evaluate(x):
+            nonlocal physical, forwarded
+            physical += len(x)
+            if self.draw_method == "tree":
+                bits = max(1, (max(space.dims) - 1).bit_length())
+                first, inverse = unique_word_indices(pack_ids(x, bits).T)
+                forwarded += len(first)
+                self.diagnostics.update(physical_rows=physical, forward_rows=forwarded)
+                unit, norm = _normalized_rows(family, x[first], chunk)
+                return unit[inverse], norm[inverse]
+            forwarded += len(x)
+            self.diagnostics.update(physical_rows=physical, forward_rows=forwarded)
+            return _normalized_rows(family, x, chunk)
 
         def propose(size):
             labels = torch.randint(k, (size,), device=device, generator=rng)
@@ -132,8 +150,7 @@ class AutoregressiveBorn:
                     rows = rows.repeat_interleave(batch.counts, dim=0, output_size=len(pos))
                     rows = rows[torch.randperm(len(pos), device=device, generator=rng)]
                 x[pos] = rows
-            self.diagnostics["forward_rows"] += size
-            return x, *_normalized_rows(family, x, chunk)
+            return x, *evaluate(x)
 
         if state is None:
             x, unit, norm, volume = self._reject(n, k, propose, rng, chunk)
@@ -141,10 +158,9 @@ class AutoregressiveBorn:
             x = state.configurations.clone()
             if x.shape != (n, k, sites) or x.device != device:
                 raise ValueError("persistent AR Born state must match local tuples and device")
-            unit, norm = _normalized_rows(family, x.flatten(0, 1), chunk)
+            unit, norm = evaluate(x.flatten(0, 1))
             unit, norm = unit.view(n, k, k), norm.view(n, k)
             volume = _volume(x, unit)
-            self.diagnostics["forward_rows"] += n * k
             if not volume.isfinite().all():
                 raise NumericalValueError("persistent AR Born chain lost support")
 
