@@ -59,6 +59,16 @@ def test_minsr_checks_lifted_direction_on_badly_scaled_rows():
     assert len(calls) == 2 and verified.residual_check_reason == "requested"
     assert verified.independently_recomputed_residual == verified.residual
     torch.testing.assert_close(clean.direction, verified.direction)
+    refined = blocked(x, replace(solver, verify_blocked_residual=True))
+    assert refined.residual_check_reason and "primal_cg" in refined.residual_check_reason
+    assert 1 < refined.iterations <= solver.max_steps
+    assert refined.independently_recomputed_residual == refined.residual <= solver.tolerance
+    matrix = x.T @ x + solver.diag_shift * torch.eye(2, dtype=x.dtype)
+    torch.testing.assert_close(
+        refined.direction, torch.linalg.solve(matrix, x.T @ y), rtol=1e-9, atol=1e-15
+    )
+    with pytest.raises(NumericalSolverError):
+        blocked(x, replace(solver, verify_blocked_residual=True, max_steps=1))
 
 
 def test_tiny_nonzero_force_survives_cg_and_implicit_minsr():

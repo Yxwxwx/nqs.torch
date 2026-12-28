@@ -149,7 +149,29 @@ def _bounded_minsr(
             if active
         ]
         reason = "+".join(reasons)
-        actual = relative_residual(primal, vector, force) if reasons else None
+        actual = None
+        if reasons:
+            measured = relative_norm(primal(vector) - force, force)
+            actual = float(parallel.max_(measured))
+            # Lifting an accurate dual solve can lose digits through cancellation.
+            # Refine the replicated direction against the original operator and RHS.
+            if (
+                solver.verify_blocked_residual
+                and limit < actual < 1
+                and not excessive
+                and iterations < solver.max_steps
+            ):
+                refined = conjugate_gradient(
+                    primal,
+                    force,
+                    tolerance=limit,
+                    max_steps=solver.max_steps - iterations,
+                    initial_guess=vector,
+                )
+                vector = refined.direction
+                iterations += refined.iterations
+                actual = relative_residual(primal, vector, force)
+                reason += "+primal_cg"
         residual = proxy if actual is None else actual
         solver._check_primal(residual, reason=reason or "estimated")
         return SolveResult(
