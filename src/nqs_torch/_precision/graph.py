@@ -19,6 +19,7 @@ from nqs_torch.wavefunction import (
     prepare_autoregressive,
     prepare_log_adjoint,
     prepare_neighbors,
+    scaled_amplitude_basis,
 )
 
 _LAYERS = (
@@ -51,6 +52,7 @@ _METHODS = ("to", "squeeze", "unsqueeze", "contiguous")
 _MODULE_ATTRIBUTES = frozenset(vars(nn.Module()))
 _OPTIONAL = (
     amplitude_derivative_factors,
+    scaled_amplitude_basis,
     prepare_neighbors,
     prepare_log_adjoint,
     linearize_log_wavefunction,

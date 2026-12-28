@@ -241,6 +241,16 @@ def amplitude_derivative_factors(model):
 
 
 @_operation
+def scaled_amplitude_basis(model, x, *, log_scale):
+    """Factor scaled raw amplitudes as a frozen real matrix times differentiable values.
+
+    Return (matrix, values) or None. For any nearby parameters, matrix @ values(model, ids)
+    must recover every scaled amplitude when ids enumerates all basis columns.
+    """
+    return model(x, log_scale=log_scale)
+
+
+@_operation
 def conditional_log_probs(model, prefix: torch.Tensor, *, site: int) -> torch.Tensor:
     """Normalized log Born probabilities for legal local successors at site."""
     return model(prefix, site=site)

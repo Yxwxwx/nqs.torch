@@ -349,6 +349,16 @@ def test_independent_complex_panels_match_global_design(distributed_device):
     torch.testing.assert_close(solution.direction, expected, atol=2e-8, rtol=2e-8)
     assert solution.residual < 1e-8
 
+    # A repeated support exercises the coefficient basis with uneven rank-local row counts.
+    expanded = evaluate(parallel, shards[parallel.rank].repeat(32))
+    assert expanded.tangent is not None and expanded.tangent.replicated_gram_fn is not None
+    repeated = [order[:, shard.repeat(32)].flatten() for shard in shards]
+    actual = expanded.tangent.replicated_gram_fn(tuple(map(len, repeated)), 128 << 20)
+    assert actual is not None
+    indices = torch.cat(repeated)
+    expected_gram = (matrix @ matrix.T)[indices][:, indices] / 32
+    torch.testing.assert_close(actual, expected_gram, atol=1e-9, rtol=1e-9)
+
     # Repeat each physical row on every rank, including nonuniform multiplicities.
     obj.coalesce_rows = True
     pooled = evaluate(parallel, slice(None))

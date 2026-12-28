@@ -266,3 +266,31 @@ def test_adjacent_prefixes_and_full_sequence_readout(monkeypatch):
         assert not calls
         for result in (fast, guarded):
             torch.testing.assert_close(result, reference, rtol=2e-11, atol=1e-13)
+
+
+def test_spin_basis_recovers_scaled_complex_gram():
+    from nqs_torch.objective._column_gram import _one_panel
+    from nqs_torch.wavefunction import scaled_amplitude_basis
+
+    torch.manual_seed(110)
+    space = orbitals(4, 4, 0)
+    model = SpinAdaptedTransformer(space, two_s=0, d_model=8, n_layers=1, tail_hidden=8)
+    x = space.index.unrank(torch.randperm(space.index.dimension))
+    scales = torch.randn(len(x), dtype=torch.float64)
+    factor = scaled_amplitude_basis(model, x, log_scale=scales)
+    assert factor is not None
+    matrix, values = factor
+    assert matrix.shape == (36, 20)
+    direct = model.amplitude(x, log_scale=scales)
+    z = values(model, torch.arange(matrix.shape[1]))
+    torch.testing.assert_close(matrix.to(z.dtype) @ z, direct, atol=2e-13, rtol=2e-13)
+
+    layout = RealParameterLayout(model)
+    n = 2 * len(x)
+    basis = torch.linalg.qr(torch.randn(n, 6, dtype=scales.dtype)).Q
+    grams = [torch.zeros((n, n), dtype=scales.dtype) for _ in range(2)]
+    for i, gram in enumerate(grams):
+        _one_panel(gram, model, layout, x, scales, basis, 7, compress=bool(i))
+    torch.testing.assert_close(*grams, atol=1e-10, rtol=1e-10)
+    # Widely separated gauges must retain the physical-row implementation.
+    assert scaled_amplitude_basis(model, x, log_scale=100 * torch.arange(36).double()) is None

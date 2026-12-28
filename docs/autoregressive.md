@@ -61,6 +61,8 @@ The [SpinAdaptedTransformer example](../examples/spin_adapted_transformer.py) us
 
 For sharply separated spatial supports, `spatial_prior=ε` mixes the learned spatial probability with a fixed distribution that chooses uniformly among legal next occupations at each prefix. The default is zero. The mixture changes the normalized wavefunction itself. Both sampling and row evaluation use its square root, with the same coherent conditional spin state. It can improve overlap at the cost of assigning mass to unlikely configurations. It cannot guarantee an identifiable empirical marginal estimator.
 
+When many rows share an occupation, complex MinSR can differentiate its spin coefficients once and reconstruct the scaled determinant Jacobian by a fixed real linear map. For each occupation the number of differentiated values is the smaller of its row count and its spin dimension. The projection keeps cross terms between all physical rows. This optimization leaves sampling, the Hamiltonian action and the number of trainable parameters unchanged.
+
 `AutoregressiveSampler` returns physical determinants and their log probabilities `2 * batch.log_psi.real`, with multiplicities in tree mode. The model implements `sample_physical_rows` and keeps sitewise spatial probabilities internal. Use `model.amplitude(x)` for raw derivatives at nodes. With `execution="auto"`, compatible batches share identical spatial strings. Use `execution="torch"` for rowwise comparison. Construction fails explicitly if the complete coupled basis exceeds `memory_budget_bytes`. The model uses electrons even at high filling, so callers need no particle-hole conversion or extra sign.
 
 ## Stabilizing early sign and amplitude training

@@ -186,7 +186,7 @@ class SpinAdaptedTransformer(nn.Module):
         spin = (self._coupling[row] * c).sum(1)
         return logabs, spin.masked_fill(~active, 0)
 
-    def amplitude(self, x, *, log_scale=0.0):
+    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
         """Preserve the derivative of a vanishing spin component."""
         logabs, spin = self._parts(x)
         value = scale_amplitude(spin, logabs - frozen_scale(log_scale, x.device))
@@ -195,6 +195,60 @@ class SpinAdaptedTransformer(nn.Module):
             "scaled spin amplitude overflow or underflow",
         )
         return value
+
+    def scaled_amplitude_basis(self, x, *, log_scale):
+        """Use all spin coefficients of a spatial occupation only when fewer than its rows."""
+        if (
+            type(self) is not SpinAdaptedTransformer
+            or self.spatial.execution != "auto"
+            or next(self.parameters()).dtype != torch.float64
+            or self._coupling.shape[1] > len(x)
+        ):
+            return None
+        a, inv, row, active = self._rows(x)
+        if inv is None:
+            return None
+        count = inv.new_zeros(len(a)).scatter_add_(0, inv, torch.ones_like(inv))
+        dim = self._blocks[(a == 1).sum(1), 2]
+        size = torch.minimum(count, dim)
+        rank = int(size.sum())
+        if rank >= len(x) or not bool(active.all()):
+            return None
+
+        # Mix physical amplitudes of small groups and individual CSFs of large groups.
+        order = inv.argsort()
+        pos = torch.arange(len(x), device=x.device) - (count.cumsum(0) - count)[inv[order]]
+        take = pos < size[inv[order]]
+        selected = order[take]
+        group = inv[selected]
+        large = count > dim
+        cols = torch.arange(self._coupling.shape[1], device=x.device)
+        weights = torch.where(
+            large[group, None], (pos[take, None] == cols), self._coupling[row[selected]]
+        )
+        scale = frozen_scale(log_scale, x.device).expand(len(x))
+        ref = scale.new_full(count.shape, torch.inf).scatter_reduce_(0, inv, scale, "amin")
+        shift = torch.where(large[group], ref[group], scale[selected])
+        # A common gauge keeps reconstruction factors bounded. Avoid underflow at extreme gauges.
+        idx = torch.where(large[inv])[0]
+        delta = ref[inv[idx]] - scale[idx]
+        if not bool((delta > math.log(torch.finfo(scale.dtype).eps)).all()):
+            return None
+        matrix = scale.new_zeros(len(x), rank)
+        matrix[selected, torch.arange(rank, device=x.device)] = 1
+        valid = cols < dim[inv[idx], None]
+        target = (size.cumsum(0) - size)[inv[idx], None] + cols
+        matrix[idx[:, None].expand_as(valid)[valid], target[valid]] = (
+            self._coupling[row[idx]] * delta.exp()[:, None]
+        )[valid]
+        spatial = a[group]
+
+        def values(module, ids):
+            lp, c = module._decode(spatial.index_select(0, ids))
+            spin = (c * weights.index_select(0, ids)).sum(1)
+            return scale_amplitude(spin, lp - shift.index_select(0, ids))
+
+        return matrix, values
 
     def forward(self, x):
         return self.shared_log_values(x, cache=None)
