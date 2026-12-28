@@ -47,9 +47,18 @@ def direct():
 def test_born_joint_law_and_persistent_refresh():
     H, f, x = system()
     rng = torch.Generator().manual_seed(118)
-    for method, draw in [("rejection", "iid"), ("rejection", "tree"), ("metropolis", "tree")]:
-        sampler = AutoregressiveBorn(method=method, draw_method=draw, row_updates=3)
+    for method, draw, margin in [
+        ("rejection", "iid", 0.0),
+        ("rejection", "iid", 3.0),
+        ("rejection", "tree", 0.0),
+        ("metropolis", "tree", 0.0),
+    ]:
+        sampler = AutoregressiveBorn(
+            method=method, draw_method=draw, row_updates=3, proposal_margin=margin
+        )
         batch, chain = sampler.sample_tuples(H.space, f, n_tuples=4096, generator=rng)
+        assert int(sampler.diagnostics["proposal_rounds"]) >= 1
+        assert sampler.checkpoint_config().get("proposal_margin", 0.0) == margin
         a = f.amplitude(x)
         det2 = (
             torch.linalg.det(a[torch.cartesian_prod(torch.arange(9), torch.arange(9))])
@@ -89,7 +98,12 @@ def test_born_joint_law_and_persistent_refresh():
             ).logabsdet
             torch.testing.assert_close(batch.log_measure, 2 * truth, atol=1e-11, rtol=1e-11)
     with pytest.raises(NumericalValueError, match="exhausted"):
-        AutoregressiveBorn(max_proposals=1).sample_tuples(H.space, f, n_tuples=2, generator=rng)
+        AutoregressiveBorn(max_proposals=1, proposal_margin=1e308).sample_tuples(
+            H.space, f, n_tuples=2, generator=rng
+        )
+    for bad in (-1.0, math.inf, math.nan):
+        with pytest.raises(ValueError, match="proposal_margin"):
+            AutoregressiveBorn(proposal_margin=bad)
 
 
 def test_exact_measures_force_and_metric():

@@ -100,6 +100,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 各头分别归一化时，可按[三个单重态示例](../../examples/ar_marginal_nes.py)搭配 `NES(born_estimator="marginal")`。一个样本是完整的 $K$ 行元组。`AutoregressiveBorn(method="rejection")` 从均匀混合分布 $q(x)=\sum_r |\psi_r(x)|^2/K$ 独立提议各行，按逐行归一化后振幅矩阵的行列式模方接受。平均接受率是 $K!\det(S)/K^K$。各头近似平行时容易耗尽 `max_proposals`（默认为本进程元组数的 256 倍），此时程序报错。`draw_method="tree"` 会在计数展开后随机打乱行序，再组装元组。
 
+拒绝抽样时，`proposal_margin` 可以按预计成功数的标准差给每轮提议留出余量。例如设为 `3.0` 可用额外候选换取更少的解码调用。采样器仍按原序保留先接受的元组，分块和提议总数上限依然生效。默认值为零。更改参数会改变随机数消耗，检查点记录此设置。
+
 `AutoregressiveBorn(method="metropolis", row_updates=3)` 以拒绝抽样初始化，每次调用从混合分布提出三次单行替换，每次随机选行。逐行归一化后行列式模方之比已包含提议概率修正。链跨步保留，每步重算当前密度，相邻样本可能相关。
 
 直接积分时用 `objective=DirectAR()`、`sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)` 和 `n_samples=B*K`，物理行数与 $B$ 个元组相同。这个等权目标在独立物理行上按 $n_x/(BKq(x))$ 积分，$n_x$ 是出现次数。它跳过元组构造和重叠矩阵形状估计，有限批结果与边际 NES 可能不同。

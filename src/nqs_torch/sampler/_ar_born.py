@@ -1,6 +1,6 @@
 """Pure determinant Born tuples from independently normalized autoregressive columns."""
 
-from math import exp, lgamma, log
+from math import exp, isfinite, lgamma, log, sqrt
 from operator import index
 
 import torch
@@ -43,17 +43,30 @@ class AutoregressiveBorn:
     Each rank keeps one chain per local tuple in Metropolis mode. A fresh chain
     starts with exact rejection and every call recomputes the current density.
     `max_proposals` bounds the total candidate tuples per local rejection call.
+    `proposal_margin` requests additional candidates in units of the estimated
+    standard deviation of the accepted count. The first successes are retained.
     """
 
     mode = "born"
 
-    def __init__(self, *, method="rejection", row_updates=1, draw_method="iid", max_proposals=None):
+    def __init__(
+        self,
+        *,
+        method="rejection",
+        row_updates=1,
+        draw_method="iid",
+        max_proposals=None,
+        proposal_margin: float = 0.0,
+    ):
         if method not in ("rejection", "metropolis") or draw_method not in ("iid", "tree"):
             raise ValueError("expected rejection/metropolis and iid/tree row sampling")
         self.method = method
         self.draw_method = draw_method
         self.row_updates = index(row_updates)
         self.max_proposals = None if max_proposals is None else index(max_proposals)
+        self.proposal_margin = float(proposal_margin)
+        if not isfinite(self.proposal_margin) or self.proposal_margin < 0:
+            raise ValueError("proposal_margin must be finite and nonnegative")
         if self.row_updates < 1 or (self.max_proposals is not None and self.max_proposals < 1):
             raise ValueError("row_updates and max_proposals must be positive")
         self.diagnostics = {}
@@ -64,6 +77,7 @@ class AutoregressiveBorn:
             row_updates=self.row_updates,
             draw_method=self.draw_method,
             max_proposals=self.max_proposals,
+            **({"proposal_margin": self.proposal_margin} if self.proposal_margin else {}),
         )
 
     @torch.no_grad()
@@ -107,6 +121,7 @@ class AutoregressiveBorn:
             proposed=0,
             passed=0,
             retained=n,
+            proposal_rounds=0,
             forward_rows=0,
             physical_rows=0,
             row_proposals=0,
@@ -209,12 +224,15 @@ class AutoregressiveBorn:
     def _reject(self, n, k, propose, rng, chunk):
         limit = self.max_proposals or 256 * n
         rate = exp(lgamma(k + 1) - k * log(k))
-        passed = total = 0
+        passed = total = rounds = 0
         kept = []
         while passed < n and total < limit:
-            size = min(
-                limit - total, max(1, chunk // k), int((n - passed) / max(rate, 1 / limit)) + 1
-            )
+            # A small surplus avoids whole decoder launches for a few missing tuples.
+            need = n - passed
+            goal = need + self.proposal_margin * sqrt(need * (1 - rate))
+            cap = min(limit - total, max(1, chunk // k))
+            size = int(min(cap - 1, goal / max(rate, 1 / limit))) + 1
+            rounds += 1
             x, unit, norm = propose(size * k)
             x, unit, norm = x.view(size, k, -1), unit.view(size, k, k), norm.view(size, k)
             volume = _volume(x, unit)
@@ -227,7 +245,9 @@ class AutoregressiveBorn:
             total += size
             passed += len(take)
             rate = max(passed, 1) / total
-        self.diagnostics.update(proposed=total, passed=passed, retained=min(n, passed))
+        self.diagnostics.update(
+            proposed=total, passed=passed, retained=min(n, passed), proposal_rounds=rounds
+        )
         if passed < n:
             raise NumericalValueError(
                 f"AR Born rejection exhausted after {total} proposals ({passed}/{n} tuples)"
