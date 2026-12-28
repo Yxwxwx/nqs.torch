@@ -141,6 +141,29 @@ def test_coupled_spin_and_sampling():
             torch.testing.assert_close(c.T @ c, torch.eye(cols, dtype=c.dtype), atol=2e-13, rtol=0)
 
 
+def test_wide_cpu_spin_blocks_preserve_physical_rows_and_conditionals():
+    torch.manual_seed(301)
+    space = orbitals(10, 10, 0)
+    model = spin_model(space, 2)
+    # Include a forbidden closed shell, repeated spatial strings and the widest block.
+    x = torch.tensor([[1, 2] * k + [0, 3] * (5 - k) for k in range(6)])
+    x = torch.cat((x, x.flip(1)))
+    expected = model.amplitude(x).detach()
+    assert expected[0] == 0
+    with torch.no_grad():
+        torch.testing.assert_close(
+            model.amplitude(x.repeat(256, 1)), expected.repeat(256), atol=2e-14, rtol=1e-12
+        )
+    for method in ("iid", "tree"):
+        sampler = AutoregressiveSampler(space, method=method, validate=True, chunk_size=32)
+        batch, _ = sampler.sample(
+            model, n_samples=128, generator=torch.Generator().manual_seed(301)
+        )
+        torch.testing.assert_close(
+            batch.log_psi.exp(), model.amplitude(batch.configurations), atol=2e-14, rtol=1e-12
+        )
+
+
 def test_mixed_spatial_density_matches_independent_prefix_counts():
     torch.manual_seed(449)
     space = orbitals(4, 4, 0, pg=0)

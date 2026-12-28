@@ -126,9 +126,7 @@ class SpinAdaptedTransformer(nn.Module):
             16 * sites + 12 * self._coupling.shape[1] + 4 * self.tail_hidden
         )
 
-    def _decode(self, a):
-        """Return log spatial amplitude and unit-norm complex spin coefficients."""
-        singles = (a == 1).sum(1)
+    def _readout(self, a):
         logits, last = self.spatial._spatial_readout(self.spatial._tokens(a))
         legal = self.spatial._masks(a)
         lp = _normalized(logits, legal).gather(2, a.unsqueeze(-1)).sum((1, 2))
@@ -137,14 +135,21 @@ class SpinAdaptedTransformer(nn.Module):
             lp = torch.logaddexp(
                 lp + math.log1p(-self.spatial_prior), prior + math.log(self.spatial_prior)
             )
-        z = self.tail(last).unflatten(1, (-1, 2))
-        valid = torch.arange(z.shape[1], device=a.device) < self._blocks[singles, 2, None]
-        z = z.masked_fill(~valid[..., None], 0)
+        return 0.5 * lp, self.tail(last).unflatten(1, (-1, 2))
+
+    @staticmethod
+    def _unit_spin(z):
         peak = z.detach().abs().amax((1, 2), keepdim=True)
         _require(((peak > 0) & peak.isfinite()).all(), "zero or nonfinite spin coefficient norm")
         z = z / peak
-        c = torch.view_as_complex(z / torch.linalg.vector_norm(z, dim=(1, 2), keepdim=True))
-        return 0.5 * lp, c
+        return torch.view_as_complex(z / torch.linalg.vector_norm(z, dim=(1, 2), keepdim=True))
+
+    def _decode(self, a):
+        """Return log spatial amplitude and unit-norm complex spin coefficients."""
+        singles = (a == 1).sum(1)
+        lp, z = self._readout(a)
+        valid = torch.arange(z.shape[1], device=a.device) < self._blocks[singles, 2, None]
+        return lp, self._unit_spin(z.masked_fill(~valid[..., None], 0))
 
     def _rows(self, x):
         check_shape(x, len(self.space.dims))
@@ -171,6 +176,13 @@ class SpinAdaptedTransformer(nn.Module):
             a = a[first]
         return a, inverse, row, active
 
+    def _active_blocks(self, singles):
+        for n, (start, size, dim) in enumerate(self._blocks.tolist()):
+            if size:
+                idx = (singles == n).nonzero().flatten()
+                if len(idx):
+                    yield idx, start, size, dim
+
     def _parts(self, x, cache=None):
         key = (id(self.space), self.two_s, self.spatial.execution)
         if cache is None:
@@ -180,6 +192,21 @@ class SpinAdaptedTransformer(nn.Module):
                 cache[key] = self._rows(x)
             rows = cache[key]
         a, inverse, row, active = rows
+        if (
+            x.device.type == "cpu"
+            and inverse is not None
+            and not torch.is_grad_enabled()
+            and torch.autograd.forward_ad._current_level < 0
+            and self._coupling.shape[1] * len(x) >= 1 << 18
+        ):
+            # Avoid padding every physical row to the largest possible spin block.
+            logabs, z = self._readout(a)
+            singles = (a == 1).sum(1)[inverse]
+            spin = torch.view_as_complex(z).new_empty(len(row))
+            for idx, _, _, dim in self._active_blocks(singles):
+                c = self._unit_spin(z[inverse[idx], :dim])
+                spin[idx] = (self._coupling[row[idx], :dim] * c).sum(1)
+            return logabs[inverse], spin.masked_fill(~active, 0)
         logabs, c = self._decode(a)
         if inverse is not None:
             logabs, c = logabs[inverse], c[inverse]
@@ -298,6 +325,15 @@ class SpinAdaptedTransformer(nn.Module):
         total = a.new_zeros(len(merged)).index_add_(0, inverse, torch.cat((mass[~replace], draws)))
         return merged, total
 
+    def _project_blocks(self, singles, c):
+        """Share the CPU coupling matrix among all strings with the same seniority."""
+        spin = c.new_zeros((len(c), self._max_spin_rows))
+        for idx, start, size, dim in self._active_blocks(singles):
+            basis = self._coupling[start : start + size, :dim]
+            values = basis @ torch.view_as_real(c[idx, :dim])
+            spin[idx, :size] = torch.view_as_complex(values)
+        return spin
+
     def sample_physical_rows(self, *, draw, split, chunk_size, memory_budget_bytes):
         """Draw spatial strings, then sample coherent spin projections within each block."""
         a, counts = draw(self.spatial)
@@ -305,23 +341,31 @@ class SpinAdaptedTransformer(nn.Module):
             a, counts = self._mix_spatial(a, counts, split, memory_budget_bytes)
         # Bound one tail tile including the gathered spin matrices and live spatial leaves.
         max_rows = self._max_spin_rows
-        per_row = self._memory_forward_workspace(a.shape[1]) + max_rows * (
-            64 + 8 * self._coupling.shape[1]
-        )
-        tile = min(chunk_size, (memory_budget_bytes - a.nbytes) // per_row)
+        per_row = self._memory_forward_workspace(a.shape[1]) + max_rows * 64
+        gather = max_rows * 8 * self._coupling.shape[1]
+        available = memory_budget_bytes - a.nbytes
+        grouped = a.device.type == "cpu" and (gather > per_row or available < per_row + gather)
+        # Keep existing RNG tile boundaries whenever a dense tile was feasible.
+        tile = min(chunk_size, available // (per_row + gather))
+        if tile < 1 and grouped:
+            tile = min(chunk_size, available // per_row)
         if tile < 1:
             raise MemoryError("one spin decoding tile exceeds the sampling budget")
         samples, logs, masses = [], [], []
         for start in range(0, len(a), tile):
             block = a[start : start + tile]
             lp, c = self._decode(block)
-            offset, size, _ = self._blocks[(block == 1).sum(1)].unbind(1)
-            col = torch.arange(max_rows, device=a.device)
-            ids = offset[:, None] + col
-            basis = self._coupling[ids.clamp_max(len(self._coupling) - 1)]
-            spin = torch.view_as_complex(torch.bmm(basis, torch.view_as_real(c))).masked_fill(
-                col >= size[:, None], 0
-            )
+            singles = (block == 1).sum(1)
+            offset, size, _ = self._blocks[singles].unbind(1)
+            if grouped:
+                spin = self._project_blocks(singles, c)
+            else:
+                col = torch.arange(max_rows, device=a.device)
+                ids = offset[:, None] + col
+                basis = self._coupling[ids.clamp_max(len(self._coupling) - 1)]
+                spin = torch.view_as_complex(torch.bmm(basis, torch.view_as_real(c))).masked_fill(
+                    col >= size[:, None], 0
+                )
             i, j, mass = split(
                 2 * spin.abs().log(), None if counts is None else counts[start : start + tile]
             )
