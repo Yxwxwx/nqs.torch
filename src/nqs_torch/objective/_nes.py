@@ -132,7 +132,7 @@ class NES:
       (when non-nodal support holds) and the general node-safe guided amplitude path
       with exact cofactor/row-replacement determinant action and polynomial derivatives.
     - ``born_estimator="marginal"`` integrates the other replica rows using
-      estimated leverage scores for equal-weight Born sampling. This is a
+      estimated leverage scores for determinant Born sampling. This is a
       ratio estimator with finite-sample bias. The overlap must be
       identifiable up to one global scale.
     - ``adaptive_draws=True`` redistributes systematic weak draws toward
@@ -184,15 +184,16 @@ class NES:
             self._count = len(w)
             if any(v != 1 for v in w):
                 self.root_weights = tuple(map(float, w))
-                if born_estimator == "marginal":
-                    raise ValueError("marginal NES requires equal unit weights")
 
     def checkpoint_config(self):
+        config: dict[str, object] = {}
         if self.born_estimator == "marginal":
-            if self.adaptive_draws:
-                return {"born_estimator": self.born_estimator, "adaptive_draws": True}
-            return {"born_estimator": self.born_estimator}
-        return {} if self.root_weights is None else {"root_weights": list(self.root_weights)}
+            config["born_estimator"] = self.born_estimator
+        if self.adaptive_draws:
+            config["adaptive_draws"] = True
+        if self.root_weights is not None:
+            config["root_weights"] = list(self.root_weights)
+        return config
 
     def _reduction_factor(self, k: int) -> float:
         if self._count is not None and self._count != k:
@@ -327,6 +328,13 @@ class NES:
                 V_src = resid_h @ S_inv
             else:
                 whitened = S_inv_sqrt @ H_sub @ S_inv_sqrt
+                if marginal is not None:
+                    # Only the Ritz problem is Hermitianized. The residual uses the raw action.
+                    skew = (whitened - whitened.mH) * 0.5
+                    marginal["relative_antihermitian"] = float(
+                        skew.norm() / whitened.norm().clamp_min(torch.finfo(skew.real.dtype).tiny)
+                    )
+                    whitened = (whitened + whitened.mH) * 0.5
                 projector, roots = _root_projector(whitened, self.root_weights, hermitian=True)
                 # Reproject after whitening so amplified roundoff along the span cannot drive the force.
                 R_H = _apply_proj_perp(R_H @ projector)

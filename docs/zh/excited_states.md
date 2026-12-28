@@ -6,6 +6,7 @@
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）** — 针对存储隔离冻结低能态（`FrozenState`）逐态顺序正交惩罚。
 - **路线 B（`NES`）** — 联合 Natural Excited States 子空间优化，最小化 $\operatorname{Tr}(S^{-1}H)$，支持等权迹、按根有序加权 `root_weights` 与单行边际 `born_estimator="marginal"` 估计器。
+- **边际估计与根权重。** `NES(born_estimator="marginal", root_weights=(2., 1., 1.), energy_reduction="mean")` 优化 $(2E_0+E_1+E_2)/3$。`mean` 的分母始终为根数 $K$。若要加权平均，可传归一化权重与 `"sum"`。权重按白化矩阵厄米部分的 Ritz 能量升序排列，作用于正交补残差。Born 测度、行积分权、弱边分配和 Grassmann 度量不变。有限样本力是总体导数的代入估计，`relative_antihermitian` 记录白化矩阵反厄米部分的相对范数。不可分辨的根需要相同权重。
 - **路线 C（`JointPenalty`）** — 多头同时优化，结合成对归一化重叠惩罚、`AdaptiveAlpha` 动态调度及可选总自旋惩罚。
 
 ## 快速上手
@@ -92,8 +93,8 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 ### 路线 B：联合子空间优化（`NES`）
 
 - **基础迹目标（`NES()`）。** 在 `ExactSum()` 下仅求值 $\mathcal{D} \times K$ 个物理振幅（不枚举 $\mathcal{D}^K$ 元组）并通过 $(I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$ 正交投影切空间；在 `NESMetropolis` 下抽样 `[B, K, L]` 元组批次（`coalesce_tuples=True` 压缩重复无权 Born 元组；`energy_reduction="mean"` 将损失、力与度量同步除以 $K$，等效阻尼满足 $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$）。
-- **有序根权重（`root_weights`）。** 传入严格为正且非递增的权重 `NES(root_weights=(1.5, 1.0, 0.5))` 可在优化联合子空间的同时按能量升序固定各物理根（[examples/weighted_nes.py](../../examples/weighted_nes.py)），诊断字典记录加权 `objective_value`、无权 `raw_trace` 与逐根 `root_energies`。
-- **边际 Born 单行估计器（`born_estimator="marginal"`）。** 配合 `NESMetropolis(mode="born")` 时，`NES(born_estimator="marginal", adaptive_draws=...)` 直接利用 $NK$ 个物理行的单行包含概率 $f_x S^{-1} f_x^\dagger$ 重建等权重叠矩阵 $S$（差全局常数因子），避免在残差中对每个随机元组求逆（[examples/marginal_nes.py](../../examples/marginal_nes.py)）。若跨元组的物理行张成空间掉秩，求解器会显式报错（`marginal_residual`），此时应增加独立链数 `n_chains` 或改用默认 `"tuple"` 估计器；配合 `action_method="systematic"` 时开启 `adaptive_draws=True` 可向小振幅行倾斜更多弱边抽样并严格无偏重加权。
+- **有序根权重（`root_weights`）。** 传入严格为正的权重（建议非递增） `NES(root_weights=(1.5, 1.0, 0.5))` 可在优化联合子空间的同时按能量升序固定各物理根（[examples/weighted_nes.py](../../examples/weighted_nes.py)），诊断字典记录加权 `objective_value`、无权 `raw_trace` 与逐根 `root_energies`。
+- **边际 Born 单行估计器（`born_estimator="marginal"`）。** 配合 `NESMetropolis(mode="born")` 时，`NES(born_estimator="marginal", adaptive_draws=...)` 直接利用 $NK$ 个物理行的单行包含概率 $f_x S^{-1} f_x^\dagger$ 重建重叠矩阵 $S$（差全局常数因子），避免在残差中对每个随机元组求逆（[examples/marginal_nes.py](../../examples/marginal_nes.py)）。若跨元组的物理行张成空间掉秩，求解器会显式报错（`marginal_residual`），此时应增加独立链数 `n_chains` 或改用默认 `"tuple"` 估计器；配合 `action_method="systematic"` 时开启 `adaptive_draws=True` 可向小振幅行倾斜更多弱边抽样并严格无偏重加权。
 
 ### 路线 C：多头联合惩罚（`JointPenalty`）
 

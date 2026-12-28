@@ -409,8 +409,6 @@ def test_marginal_update(distributed_device):
 
     parallel = SampleParallel(dist.group.WORLD)
     space, h, f = fixture(distributed_device)
-    with pytest.raises(ValueError, match="equal"):
-        NES(born_estimator="marginal", root_weights=[1, 2])
     objective = NES(born_estimator="marginal")
     model = StateCollection([Head(v) for v in f.T])
     state = MultiState(
