@@ -482,6 +482,7 @@ class AmplitudeTangentOperator:
     complex_residual: bool = False
     _design_cache: torch.Tensor | None = None
     _revision: tuple[tuple[int, int], ...] = ()
+    sample_rows_local: int | None = None  # Before compression, for relative damping.
 
     def __post_init__(self) -> None:
         self._revision = self.layout.version_signature()

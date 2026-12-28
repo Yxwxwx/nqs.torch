@@ -174,7 +174,22 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
     )
 
 
-def coalesce_subspace_rows(x, scales, phi, action):
+def coalesce_subspace_rows(x, scales, phi, action, parallel):
+    """Balance distinct physical rows across ranks when the pooled fields are small."""
+    fields = (x, scales, phi, action)
+    if parallel.size > 1:
+        counts = parallel.row_counts(len(x), x.device)
+        row_bytes = sum(t.element_size() * t.shape[1] for t in fields)
+        # Bound the padded gather. Large batches keep the local compression path.
+        if parallel.size * max(counts) * row_bytes <= 8 << 20:
+            pooled = (parallel.gather_rows(t, counts, prepare=before_collective) for t in fields)
+            reduced = before_collective(_project_rows, *pooled)
+            first, size = parallel.partition(len(reduced[0]))
+            return tuple(t.narrow(0, first, size) for t in reduced)
+    return before_collective(_project_rows, *fields)
+
+
+def _project_rows(x, scales, phi, action):
     """Compress repeated physical rows *after* drawing each stochastic action.
 
     For equal configurations the scaled amplitudes and every derivative

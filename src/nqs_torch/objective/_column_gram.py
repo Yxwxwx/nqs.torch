@@ -136,13 +136,9 @@ def complex_column_gram(family, layout, x, scales, psi, whitening, reduction, pa
         if tile < 1:
             return None
 
-        def gather(tensor):
-            d = tensor.shape[1]
-            return parallel.gather_vector(
-                tensor.flatten(), [s * d for s in sizes], prepare=before_collective
-            ).reshape(n, d)
-
-        rows, gauges, amplitudes = gather(x), gather(scales), gather(psi)
+        rows, gauges, amplitudes = (
+            parallel.gather_rows(a, sizes, prepare=before_collective) for a in (x, scales, psi)
+        )
 
         def build():
             q = amplitudes @ whitening

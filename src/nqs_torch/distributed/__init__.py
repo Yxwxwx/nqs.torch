@@ -111,6 +111,13 @@ class SampleParallel:
 
         return compact() if prepare is None else prepare(compact)
 
+    def gather_rows(self, local: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
+        """Gather an unevenly row-sharded matrix in rank order."""
+        width = local.shape[1]
+        vector = local.flatten() if prepare is None else prepare(local.flatten)
+        values = self.gather_vector(vector, [n * width for n in counts], prepare=prepare)
+        return values.reshape(sum(counts), width)
+
     def shard_columns(self, rows: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
         """Transpose distributed row ownership into parameter-column ownership."""
         if self.group is None:

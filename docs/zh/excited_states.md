@@ -104,7 +104,7 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 直接积分时用 `objective=DirectAR()`、`sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)` 和 `n_samples=B*K`，物理行数与 $B$ 个元组相同。这个等权目标在独立物理行上按 $n_x/(BKq(x))$ 积分，$n_x$ 是出现次数。它跳过元组构造和重叠矩阵形状估计，有限批结果与边际 NES 可能不同。
 
-行列式重复较多时，可以在边际 `NES` 或 `DirectAR` 上设置 `coalesce_rows=True`。每次出现的行都保留各自的算符作用，求导时投影到每个不同构型的一行，保持力和 SR 正规方程不变。压缩后残差向量缩短，其范数可能改变。
+行列式重复较多时，可以在边际 `NES` 或 `DirectAR` 上设置 `coalesce_rows=True`。每次出现的行都保留各自的算符作用，求导时投影到每个不同构型的一行，保持力和 SR 正规方程不变。相对阻尼沿用压缩前的物理行数。各进程补齐后的数据合计不超过 8 MiB 时，先全局去重，再均分给各进程。更大的批次在各进程内去重。压缩后残差向量缩短，其范数可能改变。
 
 ### 路线 C：多头联合惩罚（`JointPenalty`）
 

@@ -49,6 +49,9 @@ def _check_tangent(tangent) -> None:
 
 
 def _samples(tangent, rows):
+    samples = getattr(tangent, "sample_rows_local", None)
+    if samples is not None:
+        return samples
     shape = getattr(tangent, "residual_shape", None)
     return shape[0] if shape else rows // (2 if getattr(tangent, "complex_residual", False) else 1)
 

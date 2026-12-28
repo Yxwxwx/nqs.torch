@@ -300,8 +300,8 @@ class NES:
         physical_rows = len(x)
         with torch.no_grad():
             if self.coalesce_rows and (marginal is not None or direct):
-                x, col_scales, psi_det, h_psi = before_collective(
-                    coalesce_subspace_rows, x, col_scales, psi_det, h_psi
+                x, col_scales, psi_det, h_psi = coalesce_subspace_rows(
+                    x, col_scales, psi_det, h_psi, parallel
                 )
             S = parallel.sum_(psi_det.mH @ psi_det)
             H_sub = parallel.sum_(psi_det.mH @ h_psi)
@@ -543,6 +543,7 @@ class NES:
                 replicated_gram_fn=gram,
                 design_construction_peak_bytes=design_peak_fs,
                 residual_shape=(n_d, k),
+                sample_rows_local=physical_rows,
                 complex_residual=is_c_fs,
             )
 

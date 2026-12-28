@@ -270,6 +270,14 @@ def test_compressed_derivatives_preserve_weak_draws():
         )
         design = compressed.tangent.design_matrix()
         torch.testing.assert_close(design.T @ compressed.target, ref.force, atol=1e-9, rtol=1e-10)
+        method = MinSR(diag_shift=0.15, damping_mode="relative")
+        directions = [
+            solve_natural_gradient(
+                method, force=value.force, tangent=value.tangent, target=value.target
+            ).direction
+            for value in (ref, compressed)
+        ]
+        torch.testing.assert_close(*directions, atol=2e-9, rtol=2e-9)
 
 
 @pytest.mark.distributed
@@ -323,3 +331,13 @@ def test_independent_complex_panels_match_global_design(distributed_device):
     )
     torch.testing.assert_close(solution.direction, expected, atol=2e-8, rtol=2e-8)
     assert solution.residual < 1e-8
+
+    # Repeat each physical row on every rank, including nonuniform multiplicities.
+    obj.coalesce_rows = True
+    pooled = evaluate(parallel, slice(None))
+    assert pooled.tangent is not None
+    assert pooled.diagnostics["n_derivative_rows_local"] == len(shards[parallel.rank])
+    torch.testing.assert_close(pooled.force, full.force, atol=1e-9, rtol=1e-9)
+    torch.testing.assert_close(
+        pooled.tangent.matvec(expected), matrix.T @ (matrix @ expected), atol=1e-9, rtol=1e-8
+    )
