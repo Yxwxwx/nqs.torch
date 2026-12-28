@@ -279,6 +279,7 @@ class NES:
         need_tangent,
         *,
         marginal=None,
+        direct=False,
         factor_workspace=0,
         diagnostics=False,
     ):
@@ -519,7 +520,7 @@ class NES:
 
         diag: dict[str, Any] = {
             "route": "B_nes",
-            "mode": "fullsum" if marginal is None else "born",
+            "mode": "direct_ar" if direct else "fullsum" if marginal is None else "born",
             "energy_reduction": self.energy_reduction,
             "n_states": k,
             "energy_sum_real": float(energy_real.item()),
@@ -527,6 +528,10 @@ class NES:
             "gram_eigenvalues": gram_eigs.tolist(),
             "gram_condition": float((max_e / min_e)),
         }
+        if direct:
+            diag.update(
+                route="direct_ar", n_physical_rows_local=len(x), n_draws_local=batch.n_draws_local
+            )
         if marginal is not None:
             diag.update(
                 marginal,

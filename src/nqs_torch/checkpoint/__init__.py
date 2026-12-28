@@ -542,6 +542,8 @@ def _excited_identity(driver, fingerprint):
     replica_order = getattr(sampling, "replica_order", "cyclic")
     if replica_order != "cyclic":
         identity["sampling_replica_order"] = replica_order
+    if hasattr(sampling, "checkpoint_config"):
+        identity["sampling_config"] = sampling.checkpoint_config()
     if hasattr(driver.objective, "checkpoint_config"):
         config = driver.objective.checkpoint_config()
         if config:

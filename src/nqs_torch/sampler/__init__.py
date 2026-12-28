@@ -1,5 +1,6 @@
 """Rank-local sampling and persistent chains."""
 
+from ._ar_born import AutoregressiveBorn
 from ._autoregressive import AutoregressiveSampler
 from ._born import born_log_marginal_bound
 from ._exact import ExactSampler
@@ -37,6 +38,7 @@ def MetropolisHamiltonian(hamiltonian, **kwargs) -> MetropolisSampler:
 
 
 __all__ = [
+    "AutoregressiveBorn",
     "AutoregressiveSampler",
     "ExactSampler",
     "fixed_node_step",

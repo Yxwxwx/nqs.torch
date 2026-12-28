@@ -1,0 +1,207 @@
+"""Exact physical and tuple laws for independent normalized columns."""
+
+import math
+
+import numpy as np
+import pytest
+import torch
+import torch.distributed as dist
+
+from nqs_torch import HamiltonianDriver
+from nqs_torch._precision.failure import NumericalValueError
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+from nqs_torch.distributed import SampleParallel
+from nqs_torch.driver import ExcitedVMC
+from nqs_torch.models import SpinAdaptedTransformer, StateCollection
+from nqs_torch.objective import NES, DirectAR
+from nqs_torch.optimizer import MatrixFreeSR, solve_natural_gradient
+from nqs_torch.sampler import AutoregressiveBorn, ExactSum, GuidedMixture, MeasureBatch, TupleBatch
+from nqs_torch.vqs import MultiState
+
+
+def system(device="cpu"):
+    torch.manual_seed(7)
+    d = HamiltonianDriver()
+    d.set_symmetry_groups("U1Fermi", "U1")
+    d.initialize_system(3, target=d.Q(2, 0))
+    h = np.diag(np.ones(2), 1)
+    g = np.zeros((3,) * 4)
+    i = np.arange(3)
+    g[i, i, i, i] = 2.0
+    H = d.get_qc_hamiltonian(h1e=h + h.T, g2e=g, ecore=0.25)
+    family = StateCollection(
+        [
+            SpinAdaptedTransformer(H.space, two_s=0, d_model=4, n_layers=1, tail_hidden=4)
+            for _ in range(2)
+        ]
+    ).to(device)
+    x = H.space.index.unrank(torch.arange(9, device=device))
+    return H, family, x
+
+
+def direct():
+    return GuidedMixture(mode="ar_mixture", guide_strength=0.0)
+
+
+@torch.no_grad()
+def test_born_joint_law_and_persistent_refresh():
+    H, f, x = system()
+    rng = torch.Generator().manual_seed(118)
+    for method, draw in [("rejection", "iid"), ("rejection", "tree"), ("metropolis", "tree")]:
+        sampler = AutoregressiveBorn(method=method, draw_method=draw, row_updates=3)
+        batch, chain = sampler.sample_tuples(H.space, f, n_tuples=4096, generator=rng)
+        a = f.amplitude(x)
+        det2 = (
+            torch.linalg.det(a[torch.cartesian_prod(torch.arange(9), torch.arange(9))])
+            .abs()
+            .square()
+            .view(9, 9)
+        )
+        p = det2 / det2.sum()
+        ideal = math.factorial(2) * torch.linalg.det(a.mH @ a).real / 4
+        stats = sampler.diagnostics
+        rate = int(stats["passed"]) / int(stats["proposed"])
+        assert abs(rate - ideal) < 6 * (ideal * (1 - ideal) / int(stats["proposed"])).sqrt()
+        picked = batch.configurations
+        index = (picked[:, :, None] == x).all(-1).long().argmax(2)
+        freq = torch.bincount(index[:, 0] * 9 + index[:, 1], minlength=81).view(
+            9, 9
+        ).double() / len(picked)
+        assert ((freq - p).abs() < 6 * (p * (1 - p) / len(picked)).sqrt() + 2 / len(picked)).all()
+        torch.testing.assert_close(
+            freq.sum(0) + freq.sum(1),
+            (a @ torch.linalg.inv(a.mH @ a) @ a.mH).diagonal().real,
+            rtol=0,
+            atol=0.04,
+        )
+        torch.testing.assert_close(
+            batch.log_measure, det2[index[:, 0], index[:, 1]].log(), rtol=1e-10, atol=1e-11
+        )
+        if chain is not None:
+            next(f.parameters()).add_(0.15)
+            batch, new = sampler.sample_tuples(
+                H.space, f, n_tuples=len(picked), generator=rng, state=chain
+            )
+            assert new is not None and new.attempts == 2 * 3 * len(picked)
+            torch.testing.assert_close(chain.configurations, picked)
+            truth = torch.linalg.slogdet(
+                f.amplitude(batch.configurations.flatten(0, 1)).reshape(-1, 2, 2)
+            ).logabsdet
+            torch.testing.assert_close(batch.log_measure, 2 * truth, atol=1e-11, rtol=1e-11)
+    with pytest.raises(NumericalValueError, match="exhausted"):
+        AutoregressiveBorn(max_proposals=1).sample_tuples(H.space, f, n_tuples=2, generator=rng)
+
+
+def test_exact_measures_force_and_metric():
+    H, f, x = system()
+    a = f.amplitude(x).detach()
+    q = a.abs().square().mean(1)
+    counts = torch.arange(1, len(x) + 1)
+    physical = MultiState(H.space, model=f, sampling=direct())
+    physical.set_fixed_batch(MeasureBatch(x, q.log(), counts=counts, weights=q / counts))
+    plain = MultiState(H.space, model=f, sampling=ExactSum())
+    ref = NES().evaluate(H, plain, need_tangent=True)
+    rows = torch.combinations(torch.arange(len(x)), r=2)
+    w = torch.linalg.det(a[rows]).abs().square()
+    active = w > 1e-24
+    born = MultiState(H.space, model=f, sampling=AutoregressiveBorn())
+    born.set_fixed_batch(TupleBatch(x[rows[active]], w[active].log(), weights=w[active]))
+    vector = torch.randn_like(ref.force)
+    assert ref.tangent is not None
+    for obj, state in [(NES(born_estimator="marginal"), born), (DirectAR(), physical)]:
+        ev = obj.evaluate(H, state, need_tangent=True)
+        assert ev.tangent is not None and ev.target is not None
+        torch.testing.assert_close(ev.force, ref.force, atol=1e-9, rtol=1e-9)
+        torch.testing.assert_close(ev.loss, ref.loss, atol=1e-10, rtol=0)
+        design = ev.tangent.design_matrix()
+        torch.testing.assert_close(design.T @ ev.target, ref.force, atol=1e-9, rtol=1e-9)
+        torch.testing.assert_close(
+            design.T @ (design @ vector), ref.tangent.matvec(vector), atol=1e-8, rtol=1e-9
+        )
+        shift = 0.2
+        result = solve_natural_gradient(
+            MatrixFreeSR(diag_shift=shift, tolerance=1e-10, max_steps=80),
+            force=ev.force,
+            tangent=ev.tangent,
+            target=ev.target,
+        )
+        normal = design.T @ design
+        normal.diagonal().add_(shift)
+        torch.testing.assert_close(
+            result.direction, torch.linalg.solve(normal, ref.force), atol=1e-8, rtol=1e-8
+        )
+        assert result.residual < 1e-7
+    with pytest.raises(ValueError, match="ar_mixture"):
+        DirectAR().evaluate(H, plain)
+
+
+def test_equal_weight_restart(tmp_path):
+    H, f, _ = system()
+
+    def loop(H, model):
+        state = MultiState(
+            H.space,
+            model=model,
+            sampling=AutoregressiveBorn(method="metropolis", row_updates=3, draw_method="tree"),
+            seed=829,
+            n_samples=96,
+            action_method="systematic",
+            action_threshold=1.5,
+            action_draws=8,
+        )
+        return ExcitedVMC(
+            H,
+            state=state,
+            objective=NES(born_estimator="marginal"),
+            optimizer=torch.optim.AdamW(model.parameters(), lr=0.0007),
+        )
+
+    original = loop(H, f)
+    original.step()
+    file = tmp_path / "restart.h5"
+    save_checkpoint(original, file, fingerprint="ar-test")
+    expected = original.step()
+    new_h, fresh, _ = system()
+    restored = loop(new_h, fresh)
+    load_checkpoint(restored, file, fingerprint="ar-test")
+    actual = restored.step()
+    assert actual.iteration == expected.iteration == 2
+    assert actual.loss == expected.loss
+    for ref, p in zip(f.parameters(), fresh.parameters(), strict=True):
+        torch.testing.assert_close(ref, p, rtol=0, atol=0)
+    torch.testing.assert_close(
+        original.state.sampler_rng.get_state(), restored.state.sampler_rng.get_state()
+    )
+    torch.testing.assert_close(
+        original.state.estimator_rng.get_state(), restored.state.estimator_rng.get_state()
+    )
+
+
+@pytest.mark.distributed
+def test_empty_rank_ar_born_and_direct(distributed_device):
+    parallel = SampleParallel(dist.group.WORLD)
+    H, f, _ = system(distributed_device)
+    sampler = AutoregressiveBorn()
+    _, n = parallel.partition(1)
+    sample, _ = sampler.sample_tuples(
+        H.space,
+        f,
+        n_tuples=n,
+        generator=torch.Generator(device=distributed_device).manual_seed(129 + parallel.rank),
+        parallel=parallel,
+    )
+    assert sample.n_tuples == n
+    for sampling, obj, n in [
+        (sampler, NES(born_estimator="marginal"), 128),
+        (direct(), DirectAR(), 256),
+    ]:
+        state = MultiState(
+            H.space, model=f, sampling=sampling, n_samples=n, seed=1864, parallel=parallel
+        )
+        driver = ExcitedVMC(
+            H, state=state, objective=obj, optimizer=torch.optim.AdamW(f.parameters(), lr=1e-4)
+        )
+        assert driver.step().iteration == 1
+        for p in f.parameters():
+            avg = parallel.sum_(p.detach().clone()) / parallel.size
+            torch.testing.assert_close(p, avg, atol=1e-12, rtol=0)
