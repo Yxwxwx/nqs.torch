@@ -2,7 +2,7 @@
 
 [简体中文](zh/native_development.md) · [Documentation](README.md)
 
-`nqs-torch` runs out of the box on CPU with standard PyTorch. On NVIDIA GPUs, installing `nqs-torch[cuda]` (or `nqs-torch[cu126]` on V100) activates Triton kernels; adding a prebuilt architecture wheel—or compiling the C++/CUDA extension from source—further unlocks GPU hash deduplication for bit-packed configurations and specialized batched `slogdet` kernels.
+`nqs-torch` runs out of the box on CPU with standard PyTorch. On NVIDIA GPUs, installing `nqs-torch[cuda]` (or `nqs-torch[cu126]` on V100) activates Triton kernels; adding a prebuilt architecture wheel—or compiling the C++/CUDA extension from source—further unlocks GPU hash deduplication for bit-packed configurations, cuBLAS/cuSOLVER Gram acceleration, and specialized batched `slogdet` kernels.
 
 ## Installing native wheels
 
@@ -34,7 +34,7 @@ uv run --no-sync python -m nqs_torch._native.build --wheel legacy ./wheelhouse
 uv run --no-sync python -m nqs_torch._native.build --wheel modern ./wheelhouse
 ```
 
-The wheel builder uses `nvcc`, `cuobjdump`, `readelf`, and the host compiler (including on CPU-only build hosts). It isolates `legacy` (SM70) and `modern` (SM80/SM89) build trees, audits embedded cubins, and writes compiler versions, ABI metadata, ELF symbol versions, and SHA-256 checksums into the manifest.
+The wheel builder isolates `legacy` (SM70) and `modern` (SM80/SM89) build trees, audits embedded cubins via `cuobjdump` and `readelf`, and writes compiler versions, ABI metadata, ELF symbol versions, and SHA-256 checksums into the manifest.
 
 ### Manual shared-library build
 
@@ -51,21 +51,18 @@ import torch
 from nqs_torch.linalg import slogdet
 
 torch.ops.load_library("/absolute/path/to/nqs_cuda.so")
-sign_or_phase, logabsdet = slogdet(matrices)  # matrices: [..., n, n]
+matrices = torch.randn(128, 16, 16, device="cuda", dtype=torch.float64)
+sign_or_phase, logabsdet = slogdet(matrices)
 ```
 
 Registered operators execute asynchronously on the caller's active CUDA stream, and the public API stays identical whether dispatch selects a native kernel or falls back to PyTorch.
 
 ## Kernel dispatch and numerical guarantees
 
-The modern wheel links cuSOLVER. On RTX 4090 D, the optional block solve in [excited-state MinSR](excited_states.md) can call `cusolverDnDpotri` on a private column-major FP64 Cholesky factor. If any rank lacks the binding, all ranks use a triangular solve and a symmetric product. A request for more than two blocks of workspace triggers the dense retry.
-
-- **Real MinSR feature Grams on V100 and RTX 4090 D.** When every replica has matching native support, large aligned batches can use cuBLAS SYRK on row-strided FP64 activations and sensitivities. A Triton update reads only the initialized lower triangles and accumulates both halves of the Gram before centering or projection. This needs at most the same two square work matrices as the ordinary products. Deterministic mode, sharded tiles, complex components and unsupported shapes keep the PyTorch path. Floating-point summation order can differ between cuBLAS algorithms.
-- **Exact bit-packed configuration deduplication.** Eligible bit-packed occupation batches deduplicate targets through an exact full-key GPU hash table so `local_energy` and `apply_operator` decode and evaluate only unique configurations before reducing back into original sample order (out-of-range inputs fall back to sorting).
-- **Direct molecular estimator tiling (A100 & RTX 4090 D).** A100 runs packed Triton connection generation and sampling on eligible molecular `direct` workloads; both A100 and RTX 4090 D bound dense candidate tiles and merge sampled neighbors across tiles prior to wavefunction evaluation.
-- **Batched `slogdet` on V100 (SM70).** Eligible real `float64` inference batches select PyTorch for orders 1–16, warp-parallel pivoted LU for contiguous orders 33–64, multi-warp panel LU or cuBLAS batched LU + Triton reduction for larger orders (up to 128), and order/layout-aware warp LU or cuBLAS LU for `complex128`.
-- **Batched `slogdet` on A100 (SM80) & RTX 4090 D (SM89).** Contiguous real `float64` inference batches of order 8–32 (128–4096 matrices) and large multi-warp panel-LU shapes—as well as qualified large `complex128` batches on RTX 4090 D—dispatch to native LU / cuBLAS batched LU with a Triton log-magnitude and phase reduction independently of the active `PrecisionPolicy`. Differentiable (`requires_grad`) and `torch.compile` calls always use PyTorch.
-- **Pivot parity and singular matrices.** Reductions reconstruct permutation parity from LU pivots without mutating input tensors. Singular or exceptional matrices are rechecked in a private workspace, returning `0` for sign/phase and $-\infty$ for `logabsdet`.
+- **cuBLAS SYRK & cuSOLVER Gram helpers.** On V100 and RTX 4090 D, large aligned real `float64` `MinSR` batches use cuBLAS SYRK + Triton triangular accumulation without extra square work buffers, and RTX 4090 D multi-state block `MinSR` solves can invoke `cusolverDnDpotri` on private column-major FP64 Cholesky factors (falling back cleanly to triangular solves when unavailable).
+- **Exact bit-packed configuration deduplication.** Eligible bit-packed occupation batches deduplicate targets through an exact full-key GPU hash table so `local_energy` and `apply_operator` decode and evaluate only unique configurations before reducing back into sample order.
+- **Direct molecular estimator tiling (A100 & RTX 4090 D).** Bounds dense candidate tiles and merges sampled neighbors across tiles prior to wavefunction evaluation.
+- **Batched `slogdet` (SM70, SM80, SM89).** Dispatches non-differentiable `float64` and `complex128` batches across PyTorch, warp-parallel / multi-warp panel pivoted LU, and cuBLAS batched LU + Triton log-magnitude/phase reduction by matrix order and batch size. Singular matrices are rechecked in a private workspace, returning `0` for sign/phase and $-\infty$ for `logabsdet`; `requires_grad` and `torch.compile` calls always use PyTorch.
 
 ## Developing C++/CUDA sources
 
@@ -75,4 +72,8 @@ clang-format --dry-run --Werror csrc/cuda/*/*.{cpp,cu,h}
 clang-tidy -p csrc csrc/cuda/linalg/cublas_lu.cu
 ```
 
-`tools/clangd.py` probes local PyTorch include paths and C++ ABI flags to write `csrc/compile_commands.json` (defaulting to `sm_70`; pass `--cuda-arch sm_89` to change target SM). Re-run after switching virtual environments or CUDA toolkits.
+`tools/clangd.py` probes local PyTorch include paths and C++ ABI flags to write `csrc/compile_commands.json` (defaulting to `sm_70`; pass `--cuda-arch sm_89` to change target SM).
+
+---
+
+Related: [Wavefunction compute precision](precision.md) · [Memory budgets](memory.md) · [Documentation](README.md)

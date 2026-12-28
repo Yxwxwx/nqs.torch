@@ -1,4 +1,10 @@
-"""Build four H₂ Hamiltonians from PySCF and check each reference determinant."""
+"""Build RHF, UHF, GHF, and relativistic DHF Hamiltonians for H₂ from PySCF.
+
+    python examples/qc_hamiltonian.py
+
+Requires ``pip install 'nqs-torch[pyscf]'``. Verifies that the Slater–Condon diagonal
+on each mean-field reference determinant reproduces PySCF's total SCF energy to 1e-8 Eh.
+"""
 
 import numpy as np
 import torch

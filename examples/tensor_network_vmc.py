@@ -1,4 +1,10 @@
-"""Jointly train a neural correlator and a quimb MPS for a transverse-field chain."""
+"""Jointly train a quimb MPS and a neural correlator on an open transverse-field chain.
+
+    python examples/tensor_network_vmc.py
+
+Requires ``pip install 'nqs-torch[tensor-network]'``. Combines a differentiable
+``TensorNetworkWavefunction`` with a custom PyTorch ``nn.Module`` via ``ProductWavefunction``.
+"""
 
 import numpy as np
 import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
@@ -28,6 +34,8 @@ class Correlator(nn.Module):
 
 def main():
     torch.manual_seed(42)
+
+    # A. Build an open 6-site transverse-field Ising Hamiltonian.
     length = 6
     driver = HamiltonianDriver()
     driver.set_symmetry_groups()
@@ -37,19 +45,24 @@ def main():
     driver.ghamil = driver.get_custom_hamiltonian([basis] * length, [ops] * length)
     bonds = [j for i in range(length - 1) for j in (i, i + 1)]
     terms = driver.expr_builder().add_term("ZZ", bonds, -0.5).add_term("X", range(length), -1.0)
-    h = driver.get_hamiltonian(terms.finalize())
+    H = driver.get_hamiltonian(terms.finalize())
 
+    # B. Multiply a trainable quimb MPS by a zero-initialized neural correlator.
     mps = qtn.MPS_rand_state(length, 4, dtype="float64", seed=7)
     mps.apply_to_arrays(abs)  # Start with positive amplitudes for this sign-free Hamiltonian.
-    tn = TensorNetworkWavefunction(h.space, mps, site_inds=mps.site_inds, trainable=True)
+    tn = TensorNetworkWavefunction(H.space, mps, site_inds=mps.site_inds, trainable=True)
     model = ProductWavefunction(tn, Correlator(length))
-    sampler = MetropolisSampler(h.space, n_chains=32, n_discard=4)
+    sampler = MetropolisSampler(H.space, n_chains=32, n_discard=4)
     state = MCState(sampler, model, n_samples=256, seed=42)
-    vmc = VMC(h, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
+    vmc = VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.01))
     step = vmc.run(10)
+
+    # C. Compare the hybrid TN × NN energy with the exact ground-state eigenvalue.
     assert step is not None and step.statistics is not None
+    exact = H.diagonalize(k=1, representation="dense").eigenvalues.item()
     print(
-        f"Step {step.iteration}, energy {step.energy.real:.8f} ± {step.statistics.standard_error:.3g}"
+        f"Step {step.iteration}   TN×NN {step.energy.real:.8f} ± {step.statistics.standard_error:.3g}   "
+        f"ED {exact:.8f}"
     )
 
 

@@ -1,4 +1,10 @@
-"""Lowest eigenpairs of the spinful Hubbard model on a 2D lattice."""
+"""Lowest eigenpairs of the 2D spinful Fermi–Hubbard model under U(1) × U(1) symmetry.
+
+    python examples/hubbard_2d.py
+
+Builds local Fock operators explicitly via ``HamiltonianDriver`` and ``expr_builder``,
+then verifies the lowest three singlet-projection eigenpairs by sparse CSR diagonalization.
+"""
 
 import numpy as np
 
@@ -44,4 +50,4 @@ H = driver.get_hamiltonian(terms.finalize(fermionic_ops="cdCD"))
 result = H.diagonalize(k=3, device="cpu", representation="csr", tol=1e-10)
 print(f"sites={n_sites} bonds={len(bonds)} dimension={H.index.dimension}")
 for i, (e, residual) in enumerate(zip(result.eigenvalues.tolist(), result.residuals.tolist())):
-    print(f"E[{i}] = {e:.15f}   relative residual = {residual:.2e}")
+    print(f"E[{i}] = {e:.15f} t   relative residual = {residual:.2e}")

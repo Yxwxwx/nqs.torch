@@ -1,9 +1,11 @@
-"""Standalone CPU quantum-chemistry demonstration of SymmetryProjected (no PySCF required).
+"""Quantum-chemistry point-group and spin-flip projections with SymmetryProjected.
 
-Uses fixed minimal-basis H2 (STO-3G, R = 1.4 Bohr) integrals to demonstrate:
-  1. H2 canonical MO (g, u) pure-diagonal orbital-phase projection and AbelianPG equivalence.
-  2. H2 localized-orbital inversion permutation and exact physical equivalence to canonical MO.
-  3. Discrete Sz=0 spin-flip projection (F = -1 singlet vs F = +1 triplet for N_e = 2).
+    python examples/symmetry_projected_qc.py
+
+Uses fixed minimal-basis H₂ (STO-3G, R = 1.4 Bohr) integrals (no PySCF required) to show:
+  1. H₂ canonical MO (g, u) pure-diagonal orbital-phase projection and AbelianPG equivalence.
+  2. H₂ localized-orbital inversion permutation on the rotated localized-orbital Hamiltonian.
+  3. Discrete Sz = 0 spin-flip projection (F = -1 singlet vs F = +1 triplet for N_e = 2).
   4. Projected energies and sector weights via ``projected_energy_diagnostic``.
 """
 
@@ -68,6 +70,18 @@ def main() -> None:
     rot = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.float64) / np.sqrt(2.0)
     h1_loc, g2_loc = _rotate_integrals(h1_mo, g2_mo, rot)
     H_loc = _build_h2_hamiltonian(h1_loc, g2_loc, ecore)
+
+    # Verify both bases represent the exact same physical spectrum before neural projection.
+    spec_diff = float(
+        (
+            H_mo.diagonalize(k=4, representation="dense").eigenvalues
+            - H_loc.diagonalize(k=4, representation="dense").eigenvalues
+        )
+        .abs()
+        .max()
+        .item()
+    )
+    assert spec_diff < 1e-12
 
     model_mo = NNBF(H_mo.space, hidden_sizes=(8,), dtype=torch.float64)
     model_loc = NNBF(H_loc.space, hidden_sizes=(8,), dtype=torch.float64)

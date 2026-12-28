@@ -1,4 +1,11 @@
-"""Pretrain an ordinary PyTorch wavefunction, then refine it in FP64."""
+"""Pretrain an ordinary PyTorch wavefunction in FP32, then refine and audit in FP64.
+
+    python examples/mixed_precision_vmc.py
+
+Demonstrates two-stage ``PrecisionPolicy`` switching (``forward_dtype=torch.float32``
+for neural forward/backward passes, followed by ``"reference"`` ``float64`` refinement)
+while keeping ``float64`` parameter master weights and statistical accumulation throughout.
+"""
 
 import argparse
 
@@ -8,6 +15,7 @@ from torch import nn
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
+from nqs_torch.logging import ConsoleLogger
 from nqs_torch.precision import PrecisionPolicy
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.stats import energy_statistics
@@ -33,6 +41,7 @@ def main():
     args = parser.parse_args()
     torch.manual_seed(42)
 
+    # A. Build an 8-site periodic transverse-field Ising Hamiltonian.
     sites = 8
     driver = HamiltonianDriver()
     driver.set_symmetry_groups()
@@ -45,22 +54,28 @@ def main():
     terms.add_term("ZZ", [j for i in range(sites) for j in (i, (i + 1) % sites)], -0.5)
     H = driver.get_hamiltonian(terms.finalize())
 
+    # B. Stage 1: pretrain with FP32 neural evaluation and FP64 master weights.
     model = Wavefunction(sites, args.device)
     sampler = MetropolisSampler(H.space, n_chains=64, n_discard=16, sweep_size=sites)
     pretrain = PrecisionPolicy.mixed(forward_dtype=torch.float32, derivative_dtype=torch.float32)
-    state = MCState(sampler, model, n_samples=512, precision=pretrain)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.02)
-    vmc = VMC(H, state=state, optimizer=optimizer)
-    vmc.run(5, log_every=5)
-    print("Pretraining precision", state.precision_report()["effective"])
+    state = MCState(sampler, model, n_samples=512, seed=42, precision=pretrain)
+    vmc = VMC(H, state=state, optimizer=torch.optim.SGD(model.parameters(), lr=0.02))
+    logger = ConsoleLogger()
+    vmc.run(5, log=logger, log_every=5)
+    eff = state.precision_report()["effective"]
+    for name, (forward, derivative) in eff.items():
+        print(f"Pretrain {name}   forward={forward}  derivative={derivative}")
 
+    # C. Stage 2: switch the live state back to strict FP64 reference precision.
     state.set_precision("reference")
-    vmc.run(5, log_every=5)
+    vmc.run(5, log=logger, log_every=5)
 
+    # D. Certify the final state on an independent FP64 sample against exact diagonalization.
     reference = MCState(sampler, model, n_samples=4096, seed=123, precision="reference")
     estimate = reference.estimate(H)
     stats = energy_statistics(estimate.samples, estimate.values, estimate.weights, estimate.mean)
-    print(f"Reference energy {stats.real:.8f} ± {stats.standard_error:.3g}")
+    exact = H.diagonalize(k=1, representation="dense").eigenvalues.item()
+    print(f"Reference energy  {stats.real:.8f} ± {stats.standard_error:.3g}   ED {exact:.8f}")
 
 
 if __name__ == "__main__":

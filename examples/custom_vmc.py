@@ -1,4 +1,10 @@
-"""Optimize a user-defined wavefunction for a custom two-level Hamiltonian."""
+"""Optimize an ordinary PyTorch nn.Module for a custom two-level Hamiltonian.
+
+    python examples/custom_vmc.py
+
+Any deterministic ``nn.Module`` mapping ``int64[batch, sites] -> logψ[batch]`` plugs
+directly into ``FullSumState``, ``MCState``, ``VMC``, and ``TDVP`` without subclassing.
+"""
 
 import numpy as np
 import torch
@@ -20,6 +26,7 @@ class Wavefunction(nn.Module):
 
 
 def main():
+    # A. Compile H = -X + 0.4 Z on a single two-level site.
     driver = HamiltonianDriver()
     driver.set_symmetry_groups()
     driver.initialize_system(1)
@@ -29,12 +36,16 @@ def main():
     expr = driver.expr_builder().add_term("X", [0], -1.0).add_term("Z", [0], 0.4)
     H = driver.get_hamiltonian(expr.finalize())
 
+    # B. Optimize the custom PyTorch module over the full Hilbert space.
     model = Wavefunction()
     state = FullSumState(H.space, model)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
-    vmc = VMC(H, state=state, optimizer=optimizer)
+    vmc = VMC(H, state=state, optimizer=torch.optim.SGD(model.parameters(), lr=0.1))
     vmc.run(n_steps=30, log=ConsoleLogger(), log_every=10)
-    print(f"Trained energy  {state.expect(H).item():.10f}")
+
+    # C. Compare the variational energy against the exact eigenvalue -sqrt(1 + 0.4^2).
+    energy = state.expect(H).real.item()
+    exact = H.diagonalize(k=1, representation="dense").eigenvalues.item()
+    print(f"Trained {energy:.10f}   Exact {exact:.10f}   ΔE {energy - exact:+.2e}")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,10 @@
-"""Train a singlet SA-NNBF for H₂ and compare the final state with exact diagonalization."""
+"""Train a singlet SpinAdaptedNNBF ground state for H₂/6-31G and compare with ED.
+
+    python examples/spin_adapted_vmc.py
+
+Requires ``pip install 'nqs-torch[pyscf]'``. Enforces exact SU(2) singlet symmetry (S = 0)
+on top of the fixed-(N_e, 2S_z) Hilbert space.
+"""
 
 import torch
 from pyscf import gto, scf
@@ -35,4 +41,5 @@ vmc.run(300, log=ConsoleLogger(), log_every=60)
 # C. Compare the final variational energy with the lowest root of the same H.
 energy = state.expect(H).real.item()
 reference = H.diagonalize(k=1, representation="dense").eigenvalues.item()
-print(f"SA-NNBF {energy:.10f} Eh   ED {reference:.10f} Eh")
+delta_meh = (energy - reference) * 1e3
+print(f"SA-NNBF {energy:.10f} Eh   ED {reference:.10f} Eh   ΔE {delta_meh:+.4f} mEh")

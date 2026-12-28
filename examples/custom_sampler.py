@@ -1,4 +1,10 @@
-"""Sample a five-fermion Slater determinant with a custom number-conserving proposal."""
+"""Sample a five-fermion Slater determinant with a custom number-conserving proposal.
+
+    python examples/custom_sampler.py
+
+Shows how a plain Python callable ``rule(space, x, *, generator) -> (proposed, log_corr)``
+integrates with ``MetropolisSampler`` and ``MCState.sampling_statistics``.
+"""
 
 import torch
 
@@ -19,22 +25,31 @@ def swap_sites(space, x, *, generator):
     return proposed, None
 
 
-torch.manual_seed(0)
-basis = [Q(n, groups=("U1Fermi",)) for n in (0, 1)]
-space = Space([basis] * 16, sector={0: 5})
+def main():
+    torch.manual_seed(0)
 
-model = Slater(space)
-sampler = MetropolisSampler(space, rule=swap_sites, n_chains=16, sweep_size=16)
-state = MCState(sampler, model, n_samples=2**12, n_discard_per_chain=16)
+    # A. Define a 16-site spinless-fermion Hilbert space fixed to N = 5 particles.
+    basis = [Q(n, groups=("U1Fermi",)) for n in (0, 1)]
+    space = Space([basis] * 16, sector={0: 5})
 
-# Each row is one configuration. The first two axes label chain and time.
-print(state.samples.shape)
-print(state.samples[0, 0])
-assert state.samples.shape == (16, 256, 16)
-assert (state.samples.sum(dim=-1) == 5).all()
-print(state.sampling_statistics(lambda x: x[:, 0]))
+    # B. Sample a Slater determinant with the custom site-swap Metropolis proposal.
+    model = Slater(space)
+    sampler = MetropolisSampler(space, rule=swap_sites, n_chains=16, sweep_size=16)
+    state = MCState(sampler, model, n_samples=2**12, n_discard_per_chain=16, seed=0)
 
-# For orthonormal occupied orbitals the exact occupation is the projector diagonal.
-occupation = state.samples[:, :, 0].double().mean()
-exact = model.orbitals[0].detach().square().sum()
-print(f"Site 0 occupation = {occupation:.5f}, exact = {exact:.5f}")
+    # C. Inspect chain-time sample geometry, MCMC convergence diagnostics, and exact density.
+    assert state.samples.shape == (16, 256, 16)
+    assert (state.samples.sum(dim=-1) == 5).all()
+    stats = state.sampling_statistics(lambda x: x[:, 0])
+    exact = model.orbitals[0].detach().square().sum().item()
+    print(f"Samples shape     {tuple(state.samples.shape)}  (chains, steps, sites)")
+    print(
+        f"Chain diagnostics {stats.status}  R-hat={stats.split_r_hat}  "
+        f"tau_int={stats.autocorrelation_time}  ESS={stats.effective_samples}"
+    )
+    occupation = state.samples[..., 0].double().mean().item()
+    print(f"Site-0 occupation MC={occupation:.5f}  exact={exact:.5f}")
+
+
+if __name__ == "__main__":
+    main()

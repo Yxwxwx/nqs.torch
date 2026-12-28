@@ -87,16 +87,18 @@ def share(head, x, *, cache):
 
 
 def calculate(device, workers):
+    # A. Define a 10-spin complex Pauli ring and a 4-head product-state family.
     n = 10
     h = Chain(n)
     theta = 0.1 * torch.arange(n * 4, device=device, dtype=torch.float64).sin().view(n, 4)
-    family = StateCollection([Product(p.clone()) for p in theta.T])
-    model = family.states[0]
+    heads = [Product(p.clone()) for p in theta.T]
+    family = StateCollection(heads)
+    model = heads[0]
     states = torch.arange(1 << n, device=device)
     x = (states[:, None] >> torch.arange(n, device=device)) & 1
     part = slice(workers.rank, None, workers.size)
 
-    # The ratio for flipping spin i is exp(-2 z_i theta_i (1 + 0.5j)).
+    # B. Verify packed operator rows against closed-form ratios exp(-2 z_i theta_i (1 + 0.5j)).
     z = (-1.0) ** x
     jac = z * (1 + 0.5j)
     psi = (jac @ theta.to(jac.dtype)).exp()
@@ -110,7 +112,7 @@ def calculate(device, workers):
             torch.testing.assert_close(y, (e * psi)[part], atol=1e-12, rtol=1e-12)
             torch.testing.assert_close(u, e[part, 0], atol=1e-12, rtol=1e-12)
 
-    # Compare distributed directions with an explicit full-space covariance.
+    # C. Compare distributed SR and MinSR directions with an explicit full-space covariance.
     w = psi[:, 0].abs().square()
     w /= w.sum()
     de = e[:, 0] - (w * e[:, 0]).sum()
@@ -118,7 +120,9 @@ def calculate(device, workers):
     rhs = 2 * (centered.mH @ (w * de)).real
     metric = (centered.mH @ (w[:, None] * centered)).real
     reference = torch.linalg.solve(metric + 0.08 * torch.eye(n, device=device), rhs)
-    state = MCState(model, ExactSampler(h.space), n_samples=512, parallel=workers, memory=None)
+    state = MCState(
+        ExactSampler(h.space), model, n_samples=512, seed=42, parallel=workers, memory=None
+    )
     estimate = state.estimate(h, samples=SampleBatch(x[part], weights=w[part]))
     mean, grad = state.expectation_gradient(estimate)
     torch.testing.assert_close(grad[0], rhs, atol=1e-11, rtol=1e-11)
@@ -126,6 +130,7 @@ def calculate(device, workers):
         result = solver.direction(model, estimate, grad, chunk_size=256, parallel=workers)
         torch.testing.assert_close(result.direction, reference, atol=1e-10, rtol=1e-10)
 
+    # D. Run one sampled VMC update with MinSR.
     vmc = VMC(
         h,
         state=state,

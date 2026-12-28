@@ -1,4 +1,10 @@
-"""Optimize two H₂ singlets jointly with NES and compare both Ritz roots with FCI."""
+"""Optimize two H₂/6-31G singlets jointly with Natural Excited States (NES).
+
+    python examples/nes_sa_nnbf.py
+
+Requires ``pip install 'nqs-torch[pyscf]'``. Diagonalizes the Hamiltonian in the learned
+two-state SU(2)-adapted subspace and compares both Ritz roots and <S²> against singlet FCI.
+"""
 
 import torch
 from pyscf import fci, gto, scf
@@ -47,7 +53,8 @@ electronic, _ = fci.direct_spin0.FCI(mol).kernel(h1e, g2e, n, ne, nroots=roots)
 assert estimate.spin_squared is not None
 for i in range(roots):
     reference = electronic[i] + ecore
+    delta_meh = (float(estimate.energies[i]) - reference) * 1e3
     print(
         f"Singlet {i}  NES {estimate.energies[i]:.10f} Eh  "
-        f"FCI {reference:.10f} Eh  <S²> {estimate.spin_squared[i]:.3g}"
+        f"FCI {reference:.10f} Eh  ΔE {delta_meh:+.4f} mEh  <S²> {estimate.spin_squared[i]:.3g}"
     )

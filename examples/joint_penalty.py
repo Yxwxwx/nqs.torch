@@ -1,7 +1,10 @@
 """Train two singlets of a three-site Hubbard chain with a joint overlap penalty.
 
-Run with torchrun --standalone --nproc-per-node=2 examples/joint_penalty.py .
-Set --sampling common or --sampling independent for Metropolis updates.
+    python examples/joint_penalty.py
+    torchrun --standalone --nproc-per-node=2 examples/joint_penalty.py --sampling common
+
+Demonstrates ``JointPenalty`` with ``AdaptiveAlpha`` (Route C excited-state training)
+under exact enumeration or ``GuidedMixture`` Metropolis sampling.
 """
 
 import argparse
@@ -23,11 +26,12 @@ from nqs_torch.vqs import MultiState
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sampling", choices=["exact", "common", "independent"], default="exact")
     parser.add_argument("--sides", choices=["one", "both"], default="both")
     parser.add_argument("--steps", type=int, default=20)
     args = parser.parse_args()
+
     if torch.cuda.is_available():
         torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", "0")))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -35,6 +39,8 @@ def main():
         dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
     parallel = SampleParallel(dist.group.WORLD)
     torch.manual_seed(31)
+
+    # A. Build an open 3-site Hubbard chain (N_e = 2, 2S_z = 0).
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(3, target=driver.Q(2, 0))
@@ -43,6 +49,8 @@ def main():
     sites = np.arange(3)
     g[sites, sites, sites, sites] = 2.0
     H = driver.get_qc_hamiltonian(h1e=np.diag(hops, 1) + np.diag(hops, -1), g2e=g)
+
+    # B. Initialize two singlet SpinAdaptedNNBF heads and configure JointPenalty.
     model = StateCollection(
         [SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(8,)) for _ in range(2)]
     ).to(device)
@@ -67,26 +75,28 @@ def main():
         optimizer=torch.optim.SGD(model.parameters(), lr=0.03),
         preconditioner=MinSR(diag_shift=0.03),
     )
+
+    # C. Run joint penalty optimization and monitor per-head energies and squared overlap.
     for _ in range(args.steps):
         record = engine.step()
-        if not parallel.rank:
+        if not parallel.rank and (engine.iteration in (1, args.steps) or engine.iteration % 5 == 0):
+            e0, e1 = record.diagnostics["energies"]
+            ov2 = record.diagnostics["overlaps"][0][1]
             print(
-                engine.iteration,
-                "head energies before update",
-                record.diagnostics["energies"],
-                "overlap squared",
-                record.diagnostics["overlaps"][0][1],
+                f"Step {engine.iteration:3d}   head E = [{e0:+.6f}, {e1:+.6f}] t   "
+                f"|S_01|² = {ov2:.3e}"
             )
+
+    # D. Certify Ritz roots and <S²> in the learned 2D singlet subspace.
     estimate = estimate_subspace(
         H, states=model, sampling=ExactSum(), measure_spin=True, parallel=parallel
     )
     if not parallel.rank:
-        print(
-            "Final Ritz energies",
-            estimate.energies.tolist(),
-            "spin squared",
-            estimate.spin_squared.tolist(),
-        )
+        assert estimate.spin_squared is not None
+        for i, (e_ritz, s2) in enumerate(
+            zip(estimate.energies.tolist(), estimate.spin_squared.tolist())
+        ):
+            print(f"Singlet {i}   Ritz {e_ritz:+.8f} t   <S²> {s2:.3g}")
     if dist.is_initialized():
         dist.destroy_process_group()
 

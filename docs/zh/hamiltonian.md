@@ -2,57 +2,79 @@
 
 [English](../hamiltonian.md) · [技术文档](README.md)
 
-在 `nqs.torch` 中构建自定义 Hamiltonian 分为两步：先在各格点声明局域基矢与算符矩阵，再将有序算符串编译为 `Hamiltonian` 对象。编译所得的 `H` 以统一的 bra 行矩阵元接口同时服务[稀疏 ED](exact.md)、[批量 local energy](local_energy.md)、基态 [VMC](vmc.md)、[激发态多态 VMC](excited_states.md) 与 [TDVP / tVMC](tdvp.md)。
-
-运行半填充 $2 \times 3$ 周期 Hubbard 基准示例（$t=1$、$U=4$，自旋向上与向下电子各 3 个，扇区维数 400，基态能量 $\approx -3.789823071668$）：
+`nqs.torch` 采用与 `block2` 一致的四步工作流构建自定义 Hamiltonian：声明守恒 Abelian 对称轴、初始化目标对称扇区、注册每个站点的局域基矢与算符矩阵，再通过 `expr_builder()` 将有序算符串编译为 `Hamiltonian` 对象。生成的 `H` 为 [稀疏精确对角化](exact.md)、[批量局域能量](local_energy.md)、[基态 VMC](vmc.md)、[多态激发态 VMC](excited_states.md) 与 [TDVP / tVMC](tdvp.md) 提供统一的 bra 行接口。
 
 ```bash
 python examples/hubbard_2d.py
 ```
 
-## 定义对称空间与算符串
+## 定义空间、对称性与算符表达式
 
-1. **声明 Abelian 对称群轴。** 调用 `driver.set_symmetry_groups(*groups)` 并获取 `Q = driver.Q`。各轴组成有序 Abelian 直积（同一群类型可重复声明）：
-   - `U1`、`U1Fermi`、`LZ`、`JZ` 按整数加法合并；
-   - `Zk`、`ZkFermi` 按模 `k` 加法合并；
-   - `AbelianPG` 按位异或（XOR）合并。
-2. **初始化系统与目标扇区。** 调用 `driver.initialize_system(n_sites, target=Q(...))` 固定全部守恒荷，传入 `sector={0: N}` 仅约束指定下标的对称轴，或两者均省略以使用完整直积空间。Hubbard 模型通常以 `("U1Fermi", "U1")` 编码粒子数 $N$ 与两倍自旋投影 $2S_z$（可通过 `q.values` 查看量子数元组）。
-3. **注册局域基与局域算符。** 为每个格点提供 `[(Q(...), multiplicity), ...]` 局域基列表及按 `[bra, ket]` 索引的算符矩阵字典（`""` 固定为单位算符；也可写作 `(Q(...), matrix)` 显式校验算符荷转移），随后赋值给 `driver.ghamil = driver.get_custom_hamiltonian(site_basis, site_ops)`。
-4. **组装并编译表达式。** 使用 `driver.expr_builder()` 的 `add_term`、`add_terms`、`add_sum_term` 与 `add_const` 录入相互作用项，在 `builder.finalize(fermionic_ops="cdCD")` 中标出奇宇称费米子算符名，最后调用 `driver.get_hamiltonian(...)` 完成编译。
-
-### 费米子宇称与多体项录入
-
-标准四态电子基 `[0, α, β, αβ]` 按格点交错排列自旋轨道（`0α, 0β, 1α, 1β, ...`）。显式群模式下，局域费米宇称默认取所有 `*Fermi` 轴最低位的异或；若自定义基不符合该规则，可通过 `get_custom_hamiltonian(..., site_parity=...)` 显式传入。`add_term` 支持一维格点列表或每行一项的二维下标数组，`add_terms` 接收系数向量，`add_sum_term` 支持带轴置换的高阶系数张量（`cutoff=0` 保留所有有限非零项；`add_const` 仅在对角项计入一次）。
-
-## 晶格图与边界条件
+以下完整示例编译半满 $2 \times 3$ 周期性 Fermi–Hubbard 模型（$t = 1$，$U = 4$，$N = 6$，$2S_z = 0$，扇区维数 400）：
 
 ```python
+import numpy as np
+from nqs_torch import HamiltonianDriver
 from nqs_torch.lattice import grid_bonds
 
-bonds = grid_bonds((3, 4), periodic=(False, True))
-terms.add_term("ZZ", bonds, -1.0)
+shape = (2, 3)
+n_sites = 6
+driver = HamiltonianDriver()
+driver.set_symmetry_groups("U1Fermi", "U1")
+Q = driver.Q
+driver.initialize_system(n_sites=n_sites, target=Q(6, 0))
+
+# 标准 Fock 顺序局域基：[0, alpha, beta, alpha-beta]
+basis = [(Q(0, 0), 1), (Q(1, 1), 1), (Q(1, -1), 1), (Q(2, 0), 1)]
+up, down = np.zeros((4, 4)), np.zeros((4, 4))
+up[1, 0] = up[3, 2] = down[2, 0] = 1.0
+down[3, 1] = -1.0  # 越过已占据 alpha 模式的 Jordan-Wigner 反交换负号
+ops = {"": np.eye(4), "c": up, "d": up.T, "C": down, "D": down.T, "N": np.diag([0, 0, 0, 1])}
+driver.ghamil = driver.get_custom_hamiltonian([basis] * n_sites, [ops] * n_sites)
+
+bonds = grid_bonds(shape, periodic=True)
+directed = np.concatenate((bonds, bonds[:, ::-1]))
+terms = driver.expr_builder()
+terms.add_term("cd", directed, -1.0).add_term("CD", directed, -1.0).add_term(
+    "N", range(n_sites), 4.0
+)
+H = driver.get_hamiltonian(terms.finalize(fermionic_ops="cdCD"))
 ```
 
-`grid_bonds` 按行主序为格点编号，每对无向最近邻仅输出一次（`periodic` 支持单个布尔值或逐轴指定；长度 1 的轴不产生自环，长度 2 的周期轴不重复计键；有向跃迁需同时加入正反两个方向）。任意自定义连接图均可直接传入两列整数边表。参见[横场 Ising](../../examples/autoregressive_vmc.py) 与 [二维/三维 Hubbard](../../examples/hubbard_2d.py)。
+1. **声明 Abelian 对称轴。** 调用 `driver.set_symmetry_groups(*groups)` 并绑定 `Q = driver.Q`。各轴按有序直积组合（同一群类型可重复）：
+   - `U1`、`U1Fermi`、`LZ` 与 `JZ` 按整数加法合成；
+   - `Zk` 与 `ZkFermi` 按模 `k` 加法合成；
+   - `AbelianPG` 按按位异或（XOR）合成。
+2. **初始化体系与目标扇区。** 传入 `target=Q(...)` 固定全部对称轴，传入 `sector={0: N}` 按零基下标约束部分轴，或二者皆省以保留完整直积空间。
+3. **注册局域基矢与站点算符。** 以 `[(Q(...), multiplicity), ...]` 指定站点局域基，并提供局域 `[bra, ket]` 矩阵字典（`""` 表示单位阵；可显式附带电荷转移 `(Q(...), matrix)`），再赋值 `driver.ghamil = driver.get_custom_hamiltonian(site_basis, site_ops)`。
+4. **构建并编译算符表达式。** 通过 `driver.expr_builder()`（`add_term`、`add_terms`、`add_sum_term`、`add_const`）组装各项，在 `finalize(fermionic_ops="...")` 中声明奇费米宇称标签，再调用 `driver.get_hamiltonian(...)` 完成编译。
+
+### 费米宇称与格点键图
+
+在标准四态电子基 `[0, α, β, αβ]` 中，自旋轨道按站点交错排列（`0α, 0β, 1α, 1β, ...`）。局域费米宇称默认取所有 `*Fermi` 轴最低位的异或；若自定义基矢偏离该约定，可向 `get_custom_hamiltonian` 显式传入 `site_parity`。
+
+`nqs_torch.lattice.grid_bonds(shape, periodic=...)` 按行主序编号站点，每条无向最近邻键只输出一次（`periodic` 支持单个布尔值或逐轴标志，自动跳过长度为 1 的自环与周期长度为 2 的重复边）。任意自定义图结构亦可直接传入两列 `int64` 站点对数组。
 
 ## 查询矩阵行
 
-编译后，`H.connections(x)` 可直接在 `x` 所在设备上生成连通邻居与 bra 行矩阵元 $H_{xy} = \langle x | H | y \rangle$，无需构造全局扇区编号表：
+`H.connections(x)` 直接在输入 `x` 所在设备上生成连通构型及 bra 行矩阵元 $H_{xy} = \langle x | H | y \rangle$，无需枚举全局扇区索引：
 
 ```python
-rows = H.connections(x)  # x: 位于 CPU 或 GPU 上的 int64[batch, sites]
-i = 0
-start, end = rows.row_offsets[i : i + 2].tolist()
-diagonal = rows.diagonal[i]
+import torch
+
+x = H.index.unrank(torch.tensor([0, 1], dtype=torch.int64))  # int64[batch, sites]
+rows = H.connections(x)
+start, end = rows.row_offsets[0:2].tolist()
+diagonal = rows.diagonal[0]
 neighbors, coefficients = rows.states[start:end], rows.values[start:end]
 ```
 
-非对角元已合并去重并剔除零元（不同执行后端的邻居排列顺序可能不同）。外部自定义 Hamiltonian 既可直接实现该接口，也可注册设备专用行生成器——详见[接入自定义矩阵行](local_energy.md#接入自定义矩阵行)。
+非对角元会按唯一非零邻居合并。外部自定义 Hamiltonian 可实现相同接口或注册位压缩设备端生成器——详见 [接入自定义矩阵行](local_energy.md#接入自定义矩阵行) 与 [examples/custom_rows.py](../../examples/custom_rows.py)。
 
-## 编译期自动加速与参考对拍
+## 编译期加速路径与参考校验
 
-编译阶段会自动提公因式合并局域算符乘积并追踪守恒荷转移；当识别出实系数自旋守恒的 Hubbard 型跃迁或符合位翻转/奇偶符号规则的局域串时，后端会自动下沉至位压缩占据字（packed occupations）定宽核函数，同时保持一致的 `Connections` 输出合同。验证模型时可调用 `H.connections(x, execution="torch")` 运行可移植 PyTorch 张量路径，或调用 `H.reference_connections(x)` 在 CPU 上逐项独立核算。
+编译时，`Hamiltonian` 会提取共享局域算符乘积、预校验电荷守恒，并将符合条件的实数自旋守恒跃迁模型及 1–2 bit 自旋/费米算符串下降到位压缩占据字上执行，同时保持公开 `Connections` 结构不变。传入 `H.connections(x, execution="torch")` 可强制使用可移植 PyTorch 路径，调用 `H.reference_connections(x)` 可在 CPU 上逐项做独立参考核对。
 
 ---
 
-延伸阅读：[分子 Hamiltonian](molecular_local_energy.md) · [轴向角动量与 Abelian double groups](symmetry.md)
+下一步：[分子 Hamiltonian](molecular_local_energy.md) · [轴向角动量与 Abelian double groups](symmetry.md)

@@ -2,160 +2,102 @@
 
 [简体中文](zh/vmc.md) · [Documentation](README.md)
 
-`VMC` optimizes [backflow](models.md), [autoregressive](autoregressive.md), [tensor-network / hybrid](tensor_network.md), and custom PyTorch wavefunctions by composing a `Hamiltonian`, a variational state (`MCState` or `FullSumState`), a `LocalEnergyEstimator`, an optional natural-gradient preconditioner (`SR`, `MinSR`, or `MatrixFreeSR`), and any standard PyTorch optimizer.
+`VMC` optimizes [backflow](models.md), [symmetry-projected](symmetry_projected.md), [autoregressive](autoregressive.md), [tensor-network / hybrid](tensor_network.md), and custom PyTorch wavefunctions by composing a `Hamiltonian`, a variational state (`MCState` or `FullSumState`), a `LocalEnergyEstimator`, an optional natural-gradient preconditioner (`SR`, `MinSR`, `MatrixFreeSR`, or coupled `AdamSR` / `MARCH`), and any PyTorch optimizer.
 
-## MinSR with AdamW
-
-Start from the Hamiltonian `H` and `model` in [examples/spin_adapted_vmc.py](../examples/spin_adapted_vmc.py):
+## Quick start (`MinSR` + `AdamW`)
 
 ```python
+import numpy as np
 import torch
+from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import VMC
+from nqs_torch.models import SpinAdaptedNNBF
 from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs import MCState
 
-sampler = MetropolisSampler(H.space, n_chains=32)
-state = MCState(sampler, model, n_samples=512, seed=42)
+# 2-orbital H₂ STO-3G (0.74 Å) active space from arrays (or extract from PySCF)
+h1e = np.diag([-1.2533097866459775, -0.4750688487721778])
+g2e = np.array(
+    [0.6747559268144483, 0.0, 0.181210462015197, 0.6637114013508135, 0.0, 0.6976515044904626]
+)
+driver = HamiltonianDriver()
+driver.set_symmetry_groups("U1Fermi", "U1")
+driver.initialize_system(2, target=driver.Q(2, 0))
+H = driver.get_qc_hamiltonian(h1e=h1e, g2e=g2e, ecore=0.7151043390810812)
+
+model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(32,))
+state = MCState(MetropolisSampler(H.space, n_chains=32), model, n_samples=512, seed=42)
 optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-2)
 vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(diag_shift=1e-2))
 vmc.run(n_steps=20)
 ```
 
-At each iteration, `MinSR` solves for the sample-space natural-gradient direction and assigns it to parameter `.grad` fields so `AdamW` (or `SGD` / `BoundedSGD`) applies momentum, adaptive scaling, or step clipping seamlessly. Omit `preconditioner` for first-order variational gradients, or see [Born NES](excited_states.md#born-nes-with-minsr-and-adamw) for the multi-state counterpart.
+At each iteration, `MinSR` solves for the sample-space natural-gradient direction and writes it into parameter `.grad` fields so `AdamW` (or `SGD` / `BoundedSGD`) applies momentum, adaptive scaling, or step clipping seamlessly. Omit `preconditioner` for first-order variational gradients, or see [Born NES](excited_states.md#born-nes-with-minsr-and-adamw) for the multi-state counterpart.
 
-`LocalEnergyEstimator()` defaults to [exact local energy](local_energy.md); for Hamiltonians with long weak tails, pass `LocalEnergyEstimator(method="direct", threshold=0.01, n_draws=100)`. Outside the driver loop, `state.expect(H)` estimates $\langle H\rangle$ and `state.expect_and_grad(H)` evaluates the real-parameter variational force for real or complex wavefunctions:
+`LocalEnergyEstimator()` defaults to [exact local energy](local_energy.md); for long weak tails, pass `LocalEnergyEstimator(method="semistochastic", threshold=1e-3, n_draws=256)` or `method="direct"`. Outside the driver loop, `state.expect(H)` estimates $\langle H\rangle$ and `state.expect_and_grad(H)` evaluates the real-parameter variational force:
 
 $$\nabla_\theta E = 2\,\mathrm{Re}\,\mathbb{E}\!\left[\bigl(E_{\mathrm{loc}}(x) - \langle E_{\mathrm{loc}}\rangle\bigr)^*\,\nabla_\theta \log\psi_\theta(x)\right].$$
 
-For small symmetry sectors, `FullSumState(H.space, model)` sums all basis configurations deterministically (omit `estimator` and `preconditioner` when pairing `FullSumState` with ground-state `VMC`).
+## State lifecycle and selected-determinant subspaces
 
-## Inspecting batches and state lifecycle
+### `MCState` batch caching and views
 
-Using `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16)` (see [examples/custom_sampler.py](../examples/custom_sampler.py); legacy `(model, sampler)` positional order is also accepted, and keyword arguments are recommended whenever a custom sampler is itself callable):
+Using `state = MCState(sampler, model, n_samples=4096, n_discard_per_chain=16, seed=42)`:
 
-- **Lazy zero-copy views.** Accessing `state.samples` triggers a draw on demand. With 16 chains and 4,096 samples on one rank, `state.samples` returns a zero-copy `[16, 256, L]` view in `(chain, time, site)` order; partial final sweeps or independent samplers return flat `[B, L]` rows. `state.sample_batch` exposes the underlying `SampleBatch` (`configurations`, `weights`, `counts`, `chain_ids`, `time_ids`, and cached `log_psi`; counted-tree AR batches store unique rows with integer `counts`).
-- **Shared batch cache and invalidation.** `estimate`, `expect`, `expect_and_grad`, and [sampling diagnostics](sampler.md) reuse the current batch (stochastic local-energy tails still draw fresh weak events). Calling `state.sample()` forces a new batch, as does every `VMC` step. `state.reset()` drops the cached batch while keeping persistent chains; `state.reset(chains=True)` restarts chains as well. Standard PyTorch parameter/buffer mutations or `n_samples` changes invalidate the batch automatically—call `state.reset()` manually only if you mutate untracked Python closures, hooks, or external rule state (custom samplers can expose an immutable `sampling_key` property).
-- **Distributed consistency.** `state.n_samples_per_rank` reports local draws prior to count compression. In multi-rank runs, read batches in the same order across all ranks so group redraws stay synchronized.
+- **Lazy zero-copy views.** Accessing `state.samples` triggers a draw on demand, returning `[n_chains, steps_per_chain, L]` in `(chain, time, site)` order for complete Metropolis sweeps or flat `[B, L]` rows for independent samplers. `state.sample_batch` exposes the underlying `SampleBatch` (`configurations`, `weights`, `counts`, `chain_ids`, `time_ids`, and cached `log_psi`).
+- **Automatic invalidation.** `estimate`, `expect`, `expect_and_grad`, and [`sampling_statistics`](sampler.md) reuse the current batch. Parameter/buffer updates, `n_samples` changes, `state.sample()`, and each `VMC` step draw a fresh batch automatically; `state.reset(chains=True)` restarts Markov chains as well.
+- **Repeated observations (`counts` vs `weights`).** `SampleBatch(x, counts=c)` treats multiplicities as independent draws (taking separate weak-tail draws in stochastic `local_energy`), whereas `SampleBatch(unique_x, weights=c.double())` shares one evaluation per unique row.
 
-## Samplers and natural-gradient preconditioners
+### `FullSumState` and selected-determinant CI supervision
 
-### Sampling strategies
+For small sectors, `FullSumState(H.space, model)` sums all basis configurations deterministically. For larger spaces with a known selected-CI determinant support `rows` (`int64[D, L]`, replicated identically across ranks), restrict evaluation to that subspace via `FullSumState(H.space, model, configurations=rows, max_row_entries=bound)` (`bound` caps total off-diagonal connections per bra before subspace projection).
 
-See [Samplers](sampler.md) for initial chain placement, proposal construction, lattice bond rules, and `sampling_statistics` diagnostics:
+To warm-start a wavefunction against real or complex CI coefficients `coeffs` on `rows` (including phase and movable nodes), minimize $1 - |\langle\psi_{\mathrm{CI}}|\psi_\theta\rangle|^2 / (\|\psi_{\mathrm{CI}}\|^2\|\psi_\theta\|^2)$ via `loss, grads = state.infidelity_and_grad(coeffs)` before switching to an unrestricted `MCState` for VMC.
 
-- **Persistent Markov chains (`MetropolisSampler`).** Chains carry across parameter updates, refreshing $\log\psi$ at current weights before proposing moves (`n_discard` governs cold burn-in; `n_rethermalize` discards extra sweeps per update, defaulting to `0`; `n_discard_per_chain` overrides per-draw discard on `MCState`). Pass an ordered tuple `rule=(local, local, jump)` for sequential per-move Hastings tests (`sweep_size=3`), or `CompositeRule` for random per-attempt selection.
-- **Repeated observations (`counts` vs `weights`).** `SampleBatch(x, counts=c)` treats multiplicities as independent observations (drawing separate weak-tail samples in stochastic `local_energy`), whereas `SampleBatch(unique_x, weights=c.double())` shares one local-energy draw per distinct row while preserving unweighted chain ordering for autocorrelation analysis.
-- **Independent Born draws (`AutoregressiveSampler`).** Causal decoders and chain-ordered dense open-boundary MPS draw uncorrelated configurations directly from $|\psi(x)|^2$, sharing log-derivative evaluations across repeated centers via globally normalized multiplicity weights.
+## Natural-gradient preconditioners and coupled optimizers
 
-### Natural-gradient preconditioners (`SR`, `MinSR`, `MatrixFreeSR`)
-
-For explicit single-state MC loops, call `fixed, pending = solver.propose_damping(model, estimate, step=committed, state=cache, parallel=parallel)` on a relative `MatrixFreeSR`. Start with `cache=None`. Use `fixed.direction` on the same batch and persist `pending` only after the optimizer succeeds. The default eight Rademacher probes refresh every ten committed updates and use geometric smoothing. Reset the cache when changing the model or sampling measure. The ordinary relative solve still computes the exact trace.
-
-| Preconditioner | Linear system solved | Target regime |
+| Solver / optimizer | System solved | When to use |
 | --- | --- | --- |
-| `SR` | Dense $P \times P$ parameter-space quantum geometric tensor | Moderate parameter counts ($P \lesssim N_s$) |
-| `MinSR` | Sample-space $N_s \times N_s$ Gram system (replicated Cholesky, multi-GPU row-sharded CG, or zero-Gram implicit dual CG) | Overparameterized networks ($P \gg N_s$) |
-| `MatrixFreeSR` | Parameter-space conjugate gradients via chunked JVP/VJP products | Large $P$ and large $N_s$ without dense $B \times P$ or $P \times P$ matrices |
+| `SR` | $P \times P$ parameter-space QGT (dense Cholesky or design-only `solver="lsmr"`, optional `layer_groups`) | Moderate parameter counts ($P \lesssim N_s$) |
+| `MinSR` | $N_s \times N_s$ sample-space Gram (`"replicated"` Cholesky, `"refine32"`, multi-GPU `"sharded"` CG, or zero-Gram implicit dual CG) | Overparameterized neural ansätze ($P \gg N_s$) |
+| `MatrixFreeSR` | Parameter-space CG via chunked JVP/VJP products (plus amortized Rademacher trace probes via `.propose_damping(...)`) | Large $P$ and large $N_s$ without dense $B \times P$ or $P \times P$ storage |
+| `AdamSR` / `MARCH` | Coupled two-solve momentum + preconditioned residual natural-gradient optimizers | Single-state real MC training where one instance acts as both `optimizer` and `preconditioner` |
+| `BoundedSGD` / `DIIS` / `RayleighMatrices` | Global L2 displacement cap; post-step parameter extrapolation; dense small-model RGN / Linear Method (`[ψ, ∂ψ]`) | Step-norm control, late-stage plateau acceleration, or compact variational manifolds |
 
-The default `damping_mode="absolute"` keeps the original diagonal shift. With `damping_mode="relative"`, all three solvers use $\lambda=\text{diag_shift}\,\mathrm{tr}(X^T X)/N$ for the weighted design $X$. $N$ counts global input samples after any coalescing, before splitting complex rows or expanding a multi-state residual. Matrix-free solves compute the exact trace one coordinate at a time, which adds one metric product per parameter. This mode is expensive for large models.
-
-To solve independent blocks, use e.g. `SR(layer_groups=((0, 2), (1,)), damping_mode="relative")`. Indices enumerate trainable tensors in model order, skipping frozen tensors. Include each exactly once. Each block has its own trace and uses parameter space for at most $N$ coordinates and sample space otherwise. The latter requires a Euclidean target. The residual is the maximum over blocks. This approximation discards cross-block correlations and generally changes the update.
-
-All three solvers accept `phase_scale` for [split amplitude/phase target rates](autoregressive.md#stabilizing-early-sign-and-amplitude-training) and workspace caps (`memory_budget_bytes`, or `linearization_budget_bytes` on `MatrixFreeSR`), reporting primal `step.solver_residual` (and `solver_dual_residual` for CG `MinSR`). Eligible `NNBF` and `SpinAdaptedNNBF` layers factor log derivatives into layer activations and backpropagated sensitivities so distributed `MinSR` assembles global cross-rank Gram matrices without materializing per-sample parameter gradients, while `MatrixFreeSR` reuses Slater adjoints across CG iterations. `VMC` validates update finiteness before and after `optimizer.step()`, raising immediately if parameters become nonfinite (restore the last persisted checkpoint to continue).
-
-Choose `SR(solver="lsmr", tolerance=1e-8, max_steps=100)` to solve directly on the weighted design with linear iteration storage, also within each requested group. The design is materialized but the Gram matrix is omitted. The target must be available and satisfy $X^T y=g$. Convergence is verified against the true normal-equation residual. The lower-level `nqs_torch.optimizer.solver.lsmr` accepts operators and an optional `initial_guess`. Its penalty stays centered on zero during a warm start. A failed solve raises before any update.
-
-For real, replicated MinSR with absolute damping on RTX 4090 D, the solver can reduce the Cholesky dimension when the centered derivative Gram has enough repeated rows. It solves for each group sum and restores differences in the individual right-hand sides through the diagonal shift. The residual is measured on the full system. If any rank rejects the result, all ranks retry the original solve. Deterministic mode retains the full factorization.
-
-To opt into iterative refinement, set `MinSR(solver="refine32")` with the default `gram_storage="replicated"` and `preconditioner="auto"`. On Ada SM89 with 3,072–22,528 fully replicated real equations, each worker can build a disposable FP32 Cholesky factor. The solve accumulates corrections and measures the relative residual of the shifted system in FP64. It accepts at most `min(max_steps, 8)` corrections and requires a residual at most `min(2e-13, 0.01 * tolerance)`. A failed factorization, stalled residual or declined solve on any rank triggers an FP64 solve on every rank. The usual parameter-space check still applies. The solver retains the full FP64 fallback budget. Other sizes, root-only solves, deterministic execution and protected initial updates keep the FP64 path. The default solver remains `"cholesky"`.
-
-### Single-state AdamSR
-
-Use one instance in both roles with a sampled state, real log derivatives and real local energies. Its single parameter group must follow model order.
+- **Damping, `phase_scale`, and residual checks.** `SR`, `MinSR`, and `MatrixFreeSR` support `damping_mode="absolute"` (default $\lambda = \text{diag\_shift}$) and `"relative"` ($\lambda = \text{diag\_shift}\,\mathrm{tr}(X^\top X)/N$), [split amplitude/phase target rates (`phase_scale`)](autoregressive.md#stabilizing-early-sign-and-amplitude-training), and explicit `memory_budget_bytes` caps. Eligible `NNBF` / `SpinAdaptedNNBF` layers assemble distributed `MinSR` Grams from factored activations and sensitivities without materializing per-sample parameter Jacobians, and optional `MinSR(solver="refine32")` accelerates large replicated real solves via FP32 Cholesky iterative refinement verified against strict FP64 residuals (falling back automatically to FP64 on any rank rejection).
+- **Coupled `AdamSR` and `MARCH` (real single-state MC).** Pass the **same** instance to both `optimizer=` and `preconditioner=`:
 
 ```python
-from nqs_torch.optimizer import AdamSR, MinSR
+from nqs_torch.optimizer import MARCH, AdamSR, MinSR
 
-adam = AdamSR(
-    state.model.parameters(),
+adam_sr = AdamSR(
+    model.parameters(),
     lr=0.02,
     vanilla=MinSR(1e-3),
     correction=MinSR(0.1, damping_mode="relative"),
-    rhs_scale=2.0,
     max_norm=1.0,
 )
-vmc = VMC(H, state=state, optimizer=adam, preconditioner=adam)
-vmc.step()
+vmc = VMC(H, state=state, optimizer=adam_sr, preconditioner=adam_sr)
+
+# Or single-state MARCH with trust-region rate min(lr, norm_constraint / ||d||^2):
+march = MARCH(model.parameters(), lr=0.05, solver=MinSR(1e-2), norm_constraint=0.1)
+vmc_march = VMC(H, state=state, optimizer=march, preconditioner=march)
 ```
 
-The first solve fits $y=\text{rhs_scale}\sqrt{w}(E_L-\bar E)$ to the weighted, centered design $X$. Use `rhs_scale=1.0` for a covariance target or the default `2.0` for the energy gradient. Moments use the full first direction. After bias correction, $D_{ii}=1/(\hat v_i^{1/4}+\epsilon)$ and the second solve fits $y-X\hat m$ using $XD$. Only $\hat m+Dz$ is clipped to `max_norm`, before multiplying by `lr`. The optional limit schedule divides the bound by $1+\max(t-\mathrm{norm\_delay},0)/\mathrm{norm\_decay\_steps}$ starting at $t=1$.
+- **Post-step `DIIS` and small-model `RayleighMatrices`.** Construct `mixer = DIIS(flat_params, history=5, beta=0.01)` from `nqs_torch.optimizer` to extrapolate replicated real parameter vectors after committed updates, or build `p = RayleighMatrices.from_actions(B, HB, parallel=parallel)` on `B = [psi, dpsi]` to take dense `p.rgn()` or `p.linear_method()` steps on small real models.
 
-Each stage accepts `SR` or `MinSR` with an explicit byte budget. For grouped AdamSR use `SR` with identical `layer_groups` in both stages. The design matrix is materialized. Checkpoints retain committed moments and step count. Calling `zero_grad()` or restoring a checkpoint discards any pending proposal. Each `step()` requires a fresh successful solve.
+## Hybrid CI–VMC and stochastic PT2 diagnostics
+
+- **Joint CI + neural Ritz gradient (`ci_vmc_gradient`).** Given a [`SparseBasis`](model_space_refinement.md) of reference CI columns and Born samples from a full-support neural state, `nqs_torch.estimator.ci_vmc_gradient(H, model, samples, ci, parallel=parallel)` returns the lowest generalized Ritz energy and parameter gradients of the combined `[CI, ψ_θ]` subspace.
+- **Unbiased second-order perturbative estimate (`stochastic_pt2`).** `nqs_torch.estimator.stochastic_pt2(local_energy, diagonal, weights, replica=second_eloc, reference=e0, project=True, parallel=parallel)` estimates the real Epstein–Nesbet / second-order energy correction using conditionally independent local-energy replicas on the same configurations and an independent reference energy `e0`.
 
 ## Multi-GPU execution and atomic HDF5 checkpoints
 
-Launch one process per GPU, initialize a `torch.distributed` group, and pass the shared `SampleParallel(group)` instance to both `MCState` and `MetropolisSampler` with identical initial model weights on all ranks:
+Launch one process per GPU, initialize `torch.distributed`, and pass a shared `SampleParallel(group)` to `MCState` (`MCState.n_samples` sets the **global** sample count across ranks; `MetropolisSampler.n_chains` sets the **per-rank** chain count).
 
-- `MCState.n_samples` sets the **global** sample count summed across ranks; `MetropolisSampler.n_chains` sets the **per-rank** chain count.
-- Each rank maintains independent sampler and estimator RNG streams while reducing energy statistics, centered residuals, and gradients with globally normalized weights.
-
-Call `save_checkpoint(vmc, path, fingerprint=key)` across all ranks to gather model parameters, optimizer state, iteration count, and per-rank chains and RNG states onto rank 0 and publish a single checksummed HDF5 `.chk` file via atomic rename. Reconstruct the matching `H`, model, sampler, optimizer, and `VMC` driver and call `load_checkpoint(vmc, path, fingerprint=key)` to resume (use `load_model_state(path)` when importing weights alone):
-
-```python
-from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
-
-save_checkpoint(vmc, "state.chk", fingerprint=key)
-load_checkpoint(vmc, "state.chk", fingerprint=key)
-```
-
-See [Training logs and restart](logging.md) for `vmc.run(..., log=..., log_every=k)` and JSONL / console reporting.
+Call `save_checkpoint(vmc, "state.chk", fingerprint=key)` and `load_checkpoint(vmc, "state.chk", fingerprint=key)` from `nqs_torch.checkpoint` across all ranks to persist and restore parameters, optimizer moments, iteration counters, walker chains, and per-rank RNG streams atomically (use `load_model_state(path)` to import weights alone). See [Training logs and restart](logging.md) and opt-in post-VMC readout via [`OneStepLanczos`](one_step_lanczos.md) and [`ModelSpaceRefinement`](model_space_refinement.md).
 
 ---
 
-Related: [SA-NNBF VMC](../examples/spin_adapted_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets](memory.md) · [Wavefunction compute precision](precision.md) · [TDVP / tVMC](tdvp.md)
-
-### Selected determinants and CI supervision
-
-Use `state = FullSumState(space, model, configurations=rows, max_row_entries=bound)` for a finite determinant list. Replicate the same ordered, distinct rows on every rank. The bound covers **all** off-diagonal entries per bra before restriction. The row provider must honor it during generation. The state recomputes amplitudes, gathers the ket coefficients and drops edges outside the list. Energies and variances refer to the projected operator. Omit both arguments to enumerate the entire sector.
-
-For a CI vector in the same order, `loss, grads = state.infidelity_and_grad(coefficients)` minimizes one minus normalized squared overlap, including phase and movable nodes. Supply gradients in trainable parameter order to a PyTorch optimizer. Use a fresh full-sector or sampled state for subsequent unrestricted VMC. Include the ordered support in the checkpoint fingerprint.
-
-### MARCH
-
-Use the same `nqs_torch.optimizer.MARCH(model.parameters())` instance as optimizer and preconditioner for real single-state MC. Its default target is the centered energy. A regularized correction uses the previous momentum and an inverse fourth-root column scale. The new variance tracks squared changes in direction. The update rate is the smaller of the learning rate and `norm_constraint / direction.norm()**2`. Configure damping on the supplied SR solver. A successful update commits both moments.
-
-### DIIS
-
-Call `optimizer.DIIS(flat_parameters, history=5, beta=0.01)` once to create a mixer.
-After each committed optimizer step and before clearing gradients, call
-`mixed = mixer(updated_flat_parameters, -lr * flat_gradient)` and copy the
-result back in the same parameter order under `torch.no_grad()`. Use identical
-replicated real vectors on all ranks. Save its `state_dict()` alongside the optimizer.
-Warmup, singular solves and coefficients above 100 leave the current vector unchanged.
-
-### Rayleigh directions
-
-For a real FP64 state form the column matrix `B = [psi, dpsi]` and its
-columnwise Hamiltonian action `HB`. Pass local rows to
-`p = optimizer.RayleighMatrices.from_actions(B, HB, parallel=parallel)`.
-For Born samples multiply both matrices rowwise by `sqrt(weight) / psi`
-after applying H. Exact rows retain derivatives at nodes. Subtract
-`p.rgn()` or `p.linear_method()` times the learning rate from the parameters.
-These are dense small-model solvers. Budget for the input actions and
-quadratic solver workspace separately from the projection.
-
-### CI mixing and perturbative estimates
-
-`estimator.ci_vmc_gradient(H, model, samples, ci, parallel=parallel)` returns
-the Ritz result and parameter gradients of its lowest root. Supply a
-`SparseBasis` of CI columns and Born samples from a full-support neural
-column. It queries exact rows in chunks. Missing CI support or a dependent
-column can make the empirical Gram matrix singular. Off the exact measure
-the residual estimates a population gradient.
-
-`estimator.stochastic_pt2(local_energy, diagonal, weights, replica=second,
-reference=e0, project=True, parallel=parallel)` returns the real second-order
-correction, its slope at fixed samples and the projected correction.
-For stochastic actions use independent draws on the same configurations.
-Use an independent reference to avoid bias from estimating it on the same batch.
+Related: [SA-NNBF VMC](../examples/spin_adapted_vmc.py) · [Custom VMC](../examples/custom_vmc.py) · [Autoregressive VMC](../examples/autoregressive_vmc.py) · [Memory budgets](memory.md) · [Wavefunction compute precision](precision.md) · [One-step Lanczos](one_step_lanczos.md) · [Model-space refinement](model_space_refinement.md)

@@ -1,13 +1,12 @@
-"""Standalone public-API example for ModelSpaceRefinement (MSR).
+"""Opt-in model-space Rayleigh–Ritz refinement (ModelSpaceRefinement) for VMC and NES states.
 
-Demonstrates optional post-processing model-space refinement on a synthetic 4-orbital,
-4-electron (S=0) quantum chemistry Hamiltonian without any experimental branch or PySCF
-dependency:
-  1. Thin spin-complete CSF reference space ``SparseBasis.from_patterns``
-  2. Single-state ground-state refinement ``[T, f]``
-  3. Multi-state refinement ``[T, F]`` and optional explicit anchor ``[T, Z0, F]``
-  4. Automatic fallback when the bare state is already optimal
-  5. Self-verifying SHA-256 save & reload
+    python examples/model_space_refinement.py
+
+Demonstrates post-VMC readout on a 4-orbital, 4-electron singlet Hamiltonian (no PySCF required):
+  1. Thin spin-complete CSF reference space ``SparseBasis.from_patterns``.
+  2. Single-state ground-state refinement ``[T, f]`` (exact and non-enumerating MC).
+  3. Multi-state refinement ``[T, F]`` and optional explicit anchor ``[T, Z0, F]``.
+  4. Self-verifying SHA-256 checkpoint save and reload.
 """
 
 from __future__ import annotations
@@ -67,7 +66,7 @@ def make_sannbf(space, seed: int) -> SpinAdaptedNNBF:
 def main() -> None:
     H = build_h4_hamiltonian(seed=17)
 
-    # 1. Construct thin spin-complete CSF model space T (no global HT table)
+    # A. Construct a thin spin-complete CSF model space T.
     T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0], [2, 1, 1, 0]], two_s=0)
     refiner = ModelSpaceRefinement(
         H,
@@ -84,7 +83,7 @@ def main() -> None:
         n_discard=32,
     )
 
-    # 2. Single-state ground-state refinement [T, f] (exact small-space & MC)
+    # B. Single-state ground-state refinement [T, f] (exact small-space & MC).
     net = make_sannbf(H.space, seed=101)
     ground_ex = refiner.solve(FullSumState(H.space, net), seed=123)
     ground_mc = refiner.solve(net, seed=123, exact=False)
@@ -95,26 +94,34 @@ def main() -> None:
     )
     print(
         f"[Single-state MC   ] selected={ground_mc.selected} status={ground_mc.status} "
-        f"reason={ground_mc.reason} B_E={ground_mc.b_audit['candidates'][ground_mc.selected]['energies_Eh'][0]:.6f} Eh"
+        f"reason={ground_mc.reason} "
+        f"B_E={ground_mc.b_audit['candidates'][ground_mc.selected]['energies_Eh'][0]:.6f} Eh"
     )
 
-    # 3. Multi-state refinement [T, F] and optional explicit anchor [T, Z0, F]
+    # C. Multi-state refinement [T, F] and optional explicit anchor [T, Z0, F].
     nes_state = MultiState(
         H.space,
         model=StateCollection([make_sannbf(H.space, s) for s in (201, 202, 203)]),
         sampling=ExactSum(),
     )
     multi = refiner.solve(nes_state, n_roots=3, seed=456, exact=True)
-    print(f"[Multi-state T only] selected={multi.selected} status={multi.status}")
+    e_multi = ", ".join(
+        f"{e:.6f}" for e in multi.a_fits["subspaces"][multi.selected]["energies_Eh"]
+    )
+    print(f"[Multi-state T only] selected={multi.selected} status={multi.status} E=[{e_multi}] Eh")
 
-    # Optional explicit sparse anchor Z0 supplied by caller
     all_rows = H.space.index.unrank(torch.arange(int(H.space.index.dimension), dtype=torch.int64))
     z0_vals = torch.randn(10, 2, dtype=torch.float64, generator=torch.Generator().manual_seed(7))
     Z0 = SparseBasis.from_arrays(H.space, all_rows[:10], z0_vals, orthonormalize=True)
     with_anchor = refiner.solve(nes_state, anchors=Z0, n_roots=3, seed=456, exact=True)
-    print(f"[Multi-state + Z0  ] selected={with_anchor.selected} status={with_anchor.status}")
+    e_anc = ", ".join(
+        f"{e:.6f}" for e in with_anchor.a_fits["subspaces"][with_anchor.selected]["energies_Eh"]
+    )
+    print(
+        f"[Multi-state + Z0  ] selected={with_anchor.selected} status={with_anchor.status} E=[{e_anc}] Eh"
+    )
 
-    # 4. Self-verifying save & reload
+    # D. Self-verifying save and reload.
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "refined_ground.pt"
         ground_mc.save(out)

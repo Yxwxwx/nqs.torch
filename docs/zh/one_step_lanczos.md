@@ -1,12 +1,16 @@
 # 单基态一步 Lanczos 后处理（`OneStepLanczos`）
 
-`OneStepLanczos` 是面向已冻结单基态波函数 $f$ 的可选后处理精化器。原生 VMC 训练、采样器与优化器默认保持原样。
+[English](../one_step_lanczos.md) · [技术文档](README.md)
 
-若状态容器通过 `model` 提供 PyTorch 模型，且实现了 `normalized_state()` 和 `rayleigh_data(H)`，默认对整个扇区求和。直接传入普通模块时默认采用抽样。小扇区可显式设置 `exact=True`，需要抽样时可指定 `exact=False`。
+`OneStepLanczos` 是面向冻结单基态波函数 $f$ 的可选（默认关闭）一步 Krylov 后处理精化工具。原生 VMC 训练、抽样器与优化器保持完全不变。
 
-## 原理与路径
+```bash
+python examples/one_step_lanczos.py
+```
 
-给定冻结单态 $f$、厄米哈密顿量 $H$ 与实移位 $c$，在两列 Krylov 基 $D = [f, r]$（$r = (H - cI)f$）上构造 $2\times 2$ 广义特征问题：
+## 方法概述
+
+给定冻结单基态波函数 $f$ 与带实位移 $c$ 的厄米 Hamiltonian $H$，`OneStepLanczos` 在两列子空间 $D = [f, r]$（$r = (H - cI)f$）上求解 $2 \times 2$ 广义本征值问题：
 
 $$
 S = \begin{pmatrix} m_0 & m_1 \\ m_1 & m_2 \end{pmatrix}, \qquad
@@ -14,27 +18,35 @@ K_c = \begin{pmatrix} m_1 & m_2 \\ m_2 & m_3 \end{pmatrix}, \qquad
 m_j = \langle f | (H - cI)^j | f \rangle.
 $$
 
-- **小空间全求和参照**（`FullSumState` 或 `exact=True`）：精确计算四矩，并在精确本征态上安全回退为 `rank_one` / `no_gain`。
-- **MC 中心 + 精确行作用**（`method="exact"`）：从全支撑防御性 MH 提议（均值尺度标定 $\tau = \mathbb{E}_\pi[|f|^2/\pi]$ + 对称单跳/异自旋双跳）采样中心，按块对一跳邻居去重计算精确 $r_x$ 与 $(Ar)_x$，不枚举全空间也不构造 $H^2$。
-- **MC 中心 + 半随机四矩估计**（`method="semistochastic"`）：采用条件独立双副本（`apply_operator_pair`）估计有符号 $m_2$，并用独立外边与独立端点随机流估计 $m_3$。当确定性推理 $Hf(x)$ 代价过高时，可使用 `deploy_mode="estimate_only"` 仅输出诊断与冻结裸态，绝不部署带噪随机伪态。
+- **全扇区精确参照**（`FullSumState` 或小体系传 `exact=True`）：确定性计算全部四阶矩，并在精确本征态上自动执行秩 1 安全回退。
+- **MC 中心抽样 + 精确行作用**（`method="exact"`，`exact=False`）：从均值校准尺度的防御混合分布（$\tau = \mathbb{E}_\pi[|f|^2/\pi]$ + 对称单激发与异自旋双激发跃迁）抽取中心构型，按分块去重一跳邻居计算精确 $r_x$ 与 $((H - cI)r)_x$，无需构造 $H^2$ 或枚举整个 Hilbert 空间。
+- **MC 中心抽样 + 半随机四阶矩估计**（`method="semistochastic"`）：在 $m_2$ 上使用条件独立双副本（`apply_operator_pair`），在 $m_3$ 上使用独立外边与端点流；支持 `deploy_mode="estimate_only"`（当确定性推理 $Hf(x)$ 代价过高时仅输出认证能量，绝不将带噪随机振幅充当可部署波函数）。
 
-全流程严格隔离 **A 面板**（仅拟合）、**V 面板**（单侧 95% 配对 jackknife + Vehtari rank-normalized/folded split-$\hat{R}$ 与 bulk/tail ESS 质量门）和 **B 面板**（独立终审，不二次选态）。
+拟合与评估严格隔离为三张独立面板：**A 板**（仅拟合系数）、**V 板**（单侧 95% 配对留一 jackknife + Vehtari 秩归一化/折叠 split-$\hat{R}$ 与 bulk/tail ESS 质量门控）以及 **B 板**（独立终审报告，不再重新择优）。
 
 ## 最小用法
 
 ```python
-from nqs_torch.estimator import OneStepLanczos
+from nqs_torch.estimator import LanczosWavefunction, OneStepLanczos
 
+# 给定已编译的 Hamiltonian H 与训练好的 VMC 状态（或单态 nn.Module）：
 solver = OneStepLanczos(H, method="exact", chunk_size=1024)
 out = solver.solve(vmc.state, seed=1709)
-print(out.status, out.reason, out.selected, out.audit)
-psi = out.state          # 确定性冻结 LanczosWavefunction 或冻结原态
+
+print(out.status, out.selected, out.bare_energy_Eh, "->", out.candidate_energy_Eh)
+psi = out.state  # 冻结的确定性 LanczosWavefunction 或回退后的原冻结态
 out.save("lanczos.pt")
+reloaded = LanczosWavefunction.load("lanczos.pt", H=H, model=model_factory, verify=True)
 ```
 
-## 适用范围与保证
+`OneStepLanczosResult` 包含 `state`、`selected`（`"lanczos"` 或 `"bare"`）、`status`、`reason`、`bare_energy_Eh`、`candidate_energy_Eh`、`v_selection` 与 `audit`。
 
-- 仅面向**单基态**；多态输入（`MultiState`、`n_states`）与 `method="direct"` 会被显式拒绝。
-- 调用 `solve(...)` 不会修改调用方的参数、缓冲区、训练模式、优化器、采样链或随机流。
-- `LanczosWavefunction.load(path, H=H, model=template)` 校验逐张量 SHA-256 摘要与哈密顿量指纹，自动拒绝积分、`ecore`、轨道顺序或空间错配。
-- 完整独立 CPU 示例见 [examples/one_step_lanczos.py](../../examples/one_step_lanczos.py)。
+## 适用边界与安全保证
+
+- 仅限冻结**单基态**；多态输入（`MultiState`、`n_states`）及 `method="direct"` 会被显式拒绝。
+- 调用 `solve(...)` 绝不改动调用方的模型参数、缓冲区、`train`/`eval` 模式、优化器、抽样链或 CPU/CUDA 全局随机数状态。
+- `LanczosWavefunction.load(path, H=H, model=template)` 严格校验 SHA-256 参数摘要与 Hamiltonian 指纹，自动拒绝不匹配的积分、`ecore`、轨道顺序或 Hilbert 空间。
+
+---
+
+相关文档：[一步 Lanczos 示例](../../examples/one_step_lanczos.py) · [模型空间后处理读出](model_space_refinement.md) · [Variational Monte Carlo](vmc.md)

@@ -6,9 +6,11 @@ Once a [custom](hamiltonian.md) or [molecular](molecular_local_energy.md) Hamilt
 
 ```bash
 python examples/hubbard_2d.py
+python examples/molecular_ed.py
 ```
 
 ```python
+# Given any compiled Hamiltonian H (e.g. from examples/hubbard_2d.py):
 result = H.diagonalize(k=3, device="cpu", representation="auto", tol=1e-10)
 print(result.eigenvalues, result.residuals, result.selection_reason)
 ```
@@ -53,6 +55,32 @@ Each rank stores only its row shard (`result.basis_slice`) of the matrix and Kry
 
 ## Finite-support measurements
 
-`nqs_torch.estimator.ConfigurationDistribution(space, x, psi)` normalizes a complete amplitude vector on distinct rows. Omitted rows have zero amplitude. Its `ipr` and `entropy` are the sum of squared Born probabilities and Shannon entropy. Use `occupations()` for spin-orbital means and `renyi2(sites)` for the second Rényi entropy of tensor factors in the supplied occupation basis, in nats. The latter checks a dense matrix budget. Gather distributed rows first. Do not pass unweighted chain samples as amplitudes.
+Analyze exact eigenvectors (or deterministic full-support state vectors; gather distributed shards first and never pass unweighted MCMC chain draws as amplitudes) with the exact observable operators in `nqs_torch.estimator`:
 
-`SpinCorrelationOperator(space, left, right)` supplies exact bra rows for the spin dot product between disjoint groups of spatial orbitals. Use `SpinSquaredOperator(space)` for total spin squared.
+```python
+import torch
+from nqs_torch.estimator import (
+    ConfigurationDistribution,
+    OneBodyOperator,
+    SpinCorrelationOperator,
+    SpinSquaredOperator,
+)
+
+rows = H.index.unrank(torch.arange(H.index.dimension, dtype=torch.int64))
+psi0 = result.eigenvectors[:, 0]
+
+dist_info = ConfigurationDistribution(H.space, rows, psi0)
+print("IPR:", dist_info.ipr, "Shannon H:", dist_info.entropy)
+print("Orbital occupations:", dist_info.occupations())
+print("Half-system Rényi-2 (nats):", dist_info.renyi2(range(len(H.space.dims) // 2)))
+
+s2_op = SpinSquaredOperator(H.space)
+spin_corr = SpinCorrelationOperator(H.space, left=[0], right=[1])
+```
+
+- `ConfigurationDistribution` normalizes amplitudes over distinct basis rows (omitted rows carry zero amplitude) and checks dense matrix budgets before forming subsystem reduced densities in `renyi2(sites)`.
+- `SpinSquaredOperator(space)`, `SpinCorrelationOperator(space, left, right)` ($\hat{\mathbf{S}}_A \cdot \hat{\mathbf{S}}_B$ across disjoint spatial-orbital sets), and `OneBodyOperator(space, matrix)` expose the standard bra-row `connections(x)` contract for both exact expectation values and VMC `local_energy` measurements.
+
+---
+
+Related: [Custom Hamiltonians](hamiltonian.md) · [Molecular Hamiltonians](molecular_local_energy.md) · [Variational Monte Carlo](vmc.md)

@@ -1,10 +1,16 @@
-"""Resolve H₂ by electron number, spin projection and D2h irrep using arrays only."""
+"""Resolve H₂ by electron number, spin projection, and D₂h irrep using arrays only.
+
+    python examples/molecular_ed.py
+
+Compiles compressed 8-fold chemist integrals directly into ``AbelianPG`` symmetry sectors
+without requiring PySCF.
+"""
 
 import numpy as np
 
 from nqs_torch import HamiltonianDriver
 
-# RHF/STO-3G integrals in Hartree for H₂ at 0.74 Å, ordered as Ag and B1u.
+# A. RHF/STO-3G integrals in Hartree for H₂ at 0.74 Å, ordered as Ag (0) and B1u (5).
 h1e = np.diag([-1.2533097866459775, -0.4750688487721778])
 # The six s8 entries are (00|00), (10|00), (10|10), (11|00), (11|10), (11|11).
 g2e = np.array(
@@ -12,6 +18,7 @@ g2e = np.array(
 )
 ecore = 0.7151043390810812
 
+# B. Diagonalize the Ag and B1u two-electron sectors separately.
 driver = HamiltonianDriver()
 driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
 Q = driver.Q

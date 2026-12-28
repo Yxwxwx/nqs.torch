@@ -1,4 +1,10 @@
-"""Monte Carlo tVMC for an Ising quench with an analytic magnetization curve."""
+"""Monte Carlo tVMC for an Ising quench with an analytic magnetization curve.
+
+    python examples/tvmc.py
+
+Companion to ``examples/tdvp.py``: replaces exact enumeration with ``MCState`` and
+``ResampleEachStage`` RK4 integration while isolating observable measurement streams.
+"""
 
 import numpy as np
 import torch

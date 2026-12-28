@@ -1,4 +1,11 @@
-"""Run a sampled VMC update under an explicit byte budget."""
+"""Run a sampled VMC update under an explicit per-rank byte budget.
+
+    python examples/memory_budget_vmc.py
+    torchrun --standalone --nproc-per-node=2 examples/memory_budget_vmc.py
+
+Demonstrates ``MemoryPolicy`` workspace planning, sharded/replicated CG ``MinSR``,
+and ``state.memory_report()`` inspection.
+"""
 
 import argparse
 import os
@@ -28,6 +35,7 @@ class Wavefunction(nn.Module):
 
 
 def calculate(device, parallel):
+    # A. Build a single-qubit Hermitian operator A = 0.4 Z - Y.
     driver = HamiltonianDriver()
     driver.set_symmetry_groups()
     driver.initialize_system(1)
@@ -36,6 +44,7 @@ def calculate(device, parallel):
     )
     H = driver.get_hamiltonian(driver.expr_builder().add_term("A", [0], 1).finalize())
 
+    # B. Cap per-rank workspace at 64 MiB and inherit the budget in LocalEnergyEstimator and MinSR.
     model = Wavefunction().to(device)
     state = MCState(
         ExactSampler(H.space),
@@ -58,13 +67,23 @@ def calculate(device, parallel):
             solver="cg",
         ),
     )
+
+    # C. Execute one budgeted VMC step and inspect solver residuals and planned tile sizes.
     step = vmc.step()
     if parallel.rank == 0:
-        print(f"Sampled energy {step.energy.real:.10f}")
+        report = state.memory_report()
+        assert report is not None and report["plan"] is not None
+        plan = report["plan"]
+        exact = H.diagonalize(k=1, representation="dense").eigenvalues.item()
+        print(f"Sampled energy  {step.energy.real:.10f}   Exact ground {exact:.10f}")
         print(
-            f"MinSR residuals {step.solver_residual:.2e} primal, {step.solver_dual_residual:.2e} dual"
+            f"MinSR residuals primal={step.solver_residual:.2e}  "
+            f"dual={step.solver_dual_residual:.2e}"
         )
-        print(state.memory_report())
+        print(
+            f"Memory plan     budget={plan['effective_budget_bytes'] >> 20} MiB  "
+            f"derivative_chunk={plan['derivative_chunk']}  rows={plan['observed_rows']}"
+        )
 
 
 def main():

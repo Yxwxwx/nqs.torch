@@ -1,14 +1,16 @@
-"""Train equal-weight singlets with Born tuples and evaluate a fresh physical sample.
+"""Train equal-weight singlets with marginal Born tuples and audit on fresh physical samples.
 
+    python examples/marginal_nes.py --steps 25
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --steps 25
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --input FCIDUMP \
         --steps 4000 --chains 384 --width 512 --sets 4 --threshold 0.004 --draws 1024 \
         --orbital-init --warmup 1024 --rethermalize 12 --lr 0.002 \
         --final-lr-factor 0.02 --final-shift 0.0003
 
-The default is a half-filled four-site Hubbard chain. FCIDUMP import needs PySCF.
-Alternatively use an NPZ with real spatial integrals h, g in chemist notation,
-an optional scalar ecore, and either a scalar nelec or --electrons.
+The default is a half-filled four-site Hubbard chain (no extra dependencies).
+``FCIDUMP`` import requires ``pip install 'nqs-torch[pyscf]'``. Alternatively pass an
+``.npz`` with real spatial integrals ``h``, ``g`` in chemist notation, an optional scalar
+``ecore``, and either a scalar ``nelec`` or ``--electrons``.
 """
 
 import argparse
@@ -187,6 +189,7 @@ def main():
     if "RANK" in os.environ:
         dist.init_process_group("nccl" if cuda else "gloo")
     parallel = SampleParallel(dist.group.WORLD)
+    # A. Load integrals and compile the fixed-(N_e, 2S_z = 0) Hamiltonian.
     h, g, ne, core = integrals(args.input, args.electrons)
     if ne % 2 or not 0 < ne < 2 * len(h) or args.steps < 1 or args.states < 1:
         raise ValueError("use an even, partially filled sector and positive steps and states")
@@ -194,6 +197,8 @@ def main():
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(len(h), target=driver.Q(ne, 0))
     H = driver.get_qc_hamiltonian(h1e=h, g2e=g, ecore=core)
+
+    # B. Initialize singlet SpinAdaptedNNBF heads (singlet_quadrature) and Born tuple chains.
     heads = []
     for i in range(args.states):
         torch.manual_seed(args.seed + i)
@@ -226,9 +231,6 @@ def main():
         n_discard=args.warmup,
         n_rethermalize=args.rethermalize,
     )
-    action = dict(
-        action_method="systematic", action_threshold=args.threshold, action_draws=args.draws
-    )
     state = MultiState(
         H.space,
         model=family,
@@ -236,10 +238,13 @@ def main():
         n_samples=parallel.size * args.chains,
         seed=sampling_seed,
         parallel=parallel,
-        **action,
+        action_method="systematic",
+        action_threshold=args.threshold,
+        action_draws=args.draws,
     )
+    # C. Optimize the equal-weight NES trace with marginal Born row expectations.
     optimizer = torch.optim.AdamW(family.parameters(), lr=args.lr, weight_decay=0.0, eps=2e-8)
-    solver = MinSR(diag_shift=0.01, memory_budget_bytes="auto")
+    solver = MinSR(diag_shift=0.01)
     loop = ExcitedVMC(
         H,
         state=state,
@@ -250,7 +255,6 @@ def main():
     for step in range(1, args.steps + 1):
         if step in schedule:
             state.action_threshold, state.action_draws = schedule[step]
-            action.update(action_threshold=state.action_threshold, action_draws=state.action_draws)
         t = max(0.0, step / args.steps - args.decay_start) / (1.0 - args.decay_start)
         optimizer.param_groups[0]["lr"] = args.lr * args.final_lr_factor**t
         if args.final_shift != solver.diag_shift:
@@ -259,16 +263,12 @@ def main():
         record = loop.step()
         if parallel.rank == 0 and (step in (1, args.steps) or step % 100 == 0):
             print(
-                "update",
-                record.iteration,
-                "sampled trace",
-                record.loss,
-                "solve residual",
-                record.solver_residual,
+                f"Update {record.iteration:4d}   sampled trace {record.loss:+.8f} Eh   "
+                f"MinSR residual {record.solver_residual:.2e}",
                 flush=True,
             )
 
-    # The training trace cannot resolve physical roots. Use independent rows and RNG.
+    # D. Resolve physical roots on independent physical samples and an isolated RNG stream.
     exact = args.input is None
     physical = (
         ExactSum()
@@ -284,13 +284,17 @@ def main():
         require_full_rank=True,
         n_samples=None if exact else args.audit_samples,
         seed=sampling_seed + 1,
-        **({} if exact else action),
+        action_method="exact" if exact else "systematic",
+        action_threshold=0.0 if exact else state.action_threshold,
+        action_draws=state.action_draws,
     )
     if parallel.rank == 0:
         e = estimate.energies
-        print("Ritz energies (Eh)", e.tolist())
-        print("Excitation gaps (mEh)", ((e[1:] - e[0]) * 1000).tolist())
-        print("S²", estimate.spin_squared.tolist())
+        gaps_meh = ((e[1:] - e[0]) * 1000).tolist()
+        assert estimate.spin_squared is not None
+        for i, (e_i, s2_i) in enumerate(zip(e.tolist(), estimate.spin_squared.tolist())):
+            gap_str = "0.000 mEh" if i == 0 else f"{gaps_meh[i - 1]:+.3f} mEh"
+            print(f"Root {i}   Ritz {e_i:+.8f} Eh   gap {gap_str:>11s}   <S²> {s2_i:.3g}")
         if not exact:
             print(
                 "Independent MC estimate. Increase sampling and check uncertainty before drawing conclusions."

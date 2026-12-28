@@ -1,4 +1,10 @@
-"""Full-sum TDVP for an Ising quench with an analytic magnetization curve."""
+"""Deterministic full-sum TDVP for an Ising quench with an analytic magnetization curve.
+
+    python examples/tdvp.py
+
+Integrates projective McLachlan real-time dynamics with adaptive RK45 on a 6-spin ring
+and compares <Mx(t)> against the exact result cos²(2t).
+"""
 
 import numpy as np
 import torch

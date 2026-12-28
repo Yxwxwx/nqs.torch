@@ -1,10 +1,11 @@
-"""Standalone CPU demonstration of SymmetryProjected with momentum and fermionic signs.
+"""Project a 2x3 periodic Hubbard wavefunction onto 1D lattice momentum irreps.
+
+    python examples/symmetry_projected.py
 
 Demonstrates:
-  1. 2x3 periodic Hubbard model (spinful fermions, layout='sz') projected onto k = 0 and
-     non-zero complex momentum k = 2*pi/3 along the length-3 axis.
-  2. Sector weight w_chi, pre/post-projection energy, exact covariance defect, and wall time.
-  3. 4-site spinless fermion ring (layout='sgf') with k = pi/2 and SHA-256 verified reload.
+  1. Coherent C3 translation projection (k = 0 and complex k = 2*pi/3) with exact SZ fermionic signs.
+  2. Sector weight w_chi, projected energy, and independent exterior-sign covariance verification.
+  3. SHA-256 verified checkpoint save and reload.
 """
 
 from __future__ import annotations
@@ -46,12 +47,9 @@ def build_hubbard_2x3(t: float = 1.0, u: float = 4.0):
     return drv.get_hamiltonian(terms.finalize(fermionic_ops="cdCD"))
 
 
-def main() -> None:
-    torch.manual_seed(17)
-    H = build_hubbard_2x3()
-    all_x = H.space.index.unrank(torch.arange(H.space.index.dimension, dtype=torch.int64))
-    model = SpinAdaptedNNBF(
-        H.space,
+def make_sannbf(space) -> SpinAdaptedNNBF:
+    return SpinAdaptedNNBF(
+        space,
         two_s=0,
         two_sz=0,
         hidden_sizes=(12,),
@@ -62,7 +60,27 @@ def main() -> None:
         dtype=torch.float64,
     )
 
-    # C3 translations along the length-3 direction of the 2x3 periodic lattice
+
+def sz_permutation_signs(y: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
+    """Independent fermionic permutation sign (-1)^{# single-occupancy site inversions}."""
+    singly = ((y == 1) | (y == 2)).to(torch.int64)
+    idx = torch.arange(len(perm), device=y.device)
+    inv = ((idx[:, None] < idx[None, :]) & (perm[:, None] > perm[None, :])).to(torch.int64)
+    inversions = torch.einsum("bi,ij,bj->b", singly, inv, singly)
+    return torch.where(
+        (inversions & 1) == 0,
+        torch.ones(len(y), dtype=torch.float64, device=y.device),
+        -torch.ones(len(y), dtype=torch.float64, device=y.device),
+    )
+
+
+def main() -> None:
+    # A. Build the 2x3 half-filled periodic Hubbard Hamiltonian and bare singlet SA-NNBF.
+    torch.manual_seed(17)
+    H = build_hubbard_2x3()
+    all_x = H.space.index.unrank(torch.arange(H.space.index.dimension, dtype=torch.int64))
+    model = make_sannbf(H.space)
+
     perms_c3 = torch.tensor(
         [
             [0, 1, 2, 3, 4, 5],
@@ -72,12 +90,12 @@ def main() -> None:
         dtype=torch.int64,
     )
 
-    # Bare energy
     bare_diag = projected_energy_diagnostic(
         H, SymmetryProjected(model, permutations=[[0, 1, 2, 3, 4, 5]], layout="sz"), exact=True
     )
     print(f"[Bare 2x3 Hubbard] E = {bare_diag['energy_Eh']:.6f} t (dim={len(all_x)})")
 
+    # B. Project onto k = 0 and complex k = 2*pi/3 and check U_1 (P f) == chi[1] (P f).
     for k_idx, label in ((0, "k=0"), (1, "k=2pi/3")):
         t0 = perf_counter()
         chi = torch.exp((2j * np.pi * k_idx / 3.0) * torch.arange(3, dtype=torch.float64))
@@ -85,10 +103,9 @@ def main() -> None:
             model, permutations=perms_c3, characters=chi, layout="sz", group_chunk_size=2
         )
         diag = projected_energy_diagnostic(H, proj, commuting=True, exact=True)
-        # Verify covariance U_1 (P f) == chi[1] (P f)
         amp = proj.amplitude(all_x)
         y1 = all_x[:, perms_c3[1]]
-        s1 = proj._fermion_signs(y1.unsqueeze(0), 1, 2).squeeze(0)
+        s1 = sz_permutation_signs(y1, perms_c3[1])
         cov_err = float((s1 * proj.amplitude(y1) - chi[1] * amp).abs().max().item())
         dt = perf_counter() - t0
         print(
@@ -96,27 +113,14 @@ def main() -> None:
             f"cov_err={cov_err:.2e} cross_den_diff={diag['cross_den_diff']:.2e} ({dt:.3f}s)"
         )
 
-    # Save & reload check
+    # C. Save and reload with SHA-256 deploy_digest verification.
     chi1 = torch.exp((2j * np.pi / 3.0) * torch.arange(3, dtype=torch.float64))
     proj1 = SymmetryProjected(model, permutations=perms_c3, characters=chi1, layout="sz")
     with tempfile.TemporaryDirectory() as tmp:
         ckpt = Path(tmp) / "sym_hubbard.pt"
         proj1.save(ckpt)
         reloaded = SymmetryProjected.load(
-            ckpt,
-            model=lambda: SpinAdaptedNNBF(
-                H.space,
-                two_s=0,
-                two_sz=0,
-                hidden_sizes=(12,),
-                n_orbital_sets=1,
-                spin_tree=Couple(Spin(3), Spin(3), 0),
-                decomposition="fourier",
-                representation="hole",
-                dtype=torch.float64,
-            ),
-            space=H.space,
-            verify=True,
+            ckpt, model=lambda: make_sannbf(H.space), space=H.space, verify=True
         )
         diff = float((proj1.amplitude(all_x) - reloaded.amplitude(all_x)).abs().max().item())
         print(f"[Reload verified   ] digest={reloaded.deploy_digest()[:16]}... max_diff={diff:.2e}")
