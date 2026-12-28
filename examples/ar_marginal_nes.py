@@ -1,4 +1,6 @@
-"""Optimize three singlets with pure Born AR tuples and audit their physical Ritz energies."""
+"""Train three singlets from Born tuples or direct AR rows and audit the exact Ritz energies."""
+
+import argparse
 
 import numpy as np
 import torch
@@ -7,13 +9,18 @@ from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import estimate_subspace
 from nqs_torch.models import SpinAdaptedTransformer, StateCollection
-from nqs_torch.objective import NES
+from nqs_torch.objective import NES, DirectAR
 from nqs_torch.optimizer import MinSR
-from nqs_torch.sampler import AutoregressiveBorn, ExactSum
+from nqs_torch.sampler import AutoregressiveBorn, ExactSum, GuidedMixture, NESMetropolis
 from nqs_torch.vqs import MultiState
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--sampler", choices=("local", "rejection", "metropolis", "direct"), default="metropolis"
+    )
+    method = parser.parse_args().sampler
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(4, target=driver.Q(4, 0))
@@ -30,13 +37,25 @@ def main():
             SpinAdaptedTransformer(H.space, two_s=0, d_model=8, n_layers=1, tail_hidden=16)
         )
     family = StateCollection(heads)
-    # Each sampled item is a complete three-row determinant.
-    sampler = AutoregressiveBorn(method="metropolis", row_updates=3, draw_method="tree")
-    state = MultiState(H.space, model=family, sampling=sampler, n_samples=64, seed=10151)
+    # Keep the number of physical rows fixed. Only the direct route draws individual rows.
+    n_samples = 64
+    if method == "direct":
+        n_samples *= family.n_states
+        sampler = GuidedMixture(mode="ar_mixture", guide_strength=0.0)
+        objective = DirectAR()
+    else:
+        objective = NES(born_estimator="marginal")
+        if method == "local":
+            sampler = NESMetropolis(
+                mode="born", guide_jump_prob=0.0, n_chains=n_samples, n_rethermalize=3
+            )
+        else:
+            sampler = AutoregressiveBorn(method=method, row_updates=3, draw_method="tree")
+    state = MultiState(H.space, model=family, sampling=sampler, n_samples=n_samples, seed=10151)
     loop = ExcitedVMC(
         H,
         state=state,
-        objective=NES(born_estimator="marginal"),
+        objective=objective,
         optimizer=torch.optim.AdamW(family.parameters(), lr=0.001, weight_decay=0.0),
         preconditioner=MinSR(diag_shift=0.03, memory_budget_bytes=1 << 30),
     )

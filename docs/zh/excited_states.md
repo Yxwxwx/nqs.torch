@@ -106,6 +106,17 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 直接积分时用 `objective=DirectAR()`、`sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)` 和 `n_samples=B*K`，物理行数与 $B$ 个元组相同。这个等权目标在独立物理行上按 $n_x/(BKq(x))$ 积分，$n_x$ 是出现次数。它跳过元组构造和重叠矩阵形状估计，有限批结果与边际 NES 可能不同。
 
+运行 `python examples/ar_marginal_nes.py --sampler rejection`，在四站点 Hubbard 链上训练三个单重态。示例每步保留 192 条物理行，最后用独立全求和读取能量和自旋。
+
+| `--sampler` | 提议与更新 | 每步保留 |
+|---|---|---|
+| `local` | 以纯 Born 元组分布为目标的局部 Metropolis 移动 | 64 个元组 |
+| `rejection` | 用 AR 独立提出各行，按行列式接受 | 64 个元组 |
+| `metropolis`（默认） | 每条链随机选行替换三次，采用 AR 提议和 MH 校正 | 64 个元组 |
+| `direct` | 从 AR 混合分布独立抽样，用 `DirectAR` 积分 | 192 行 |
+
+只有前三种方式拟合边际行权。保留行数相同时，提议次数和有效独立样本数仍可能相差很大。例中的五步只演示接口，正式计算还要检查链的混合与训练收敛。
+
 行列式重复较多时，可以在边际 `NES` 或 `DirectAR` 上设置 `coalesce_rows=True`。每次出现的行都保留各自的算符作用，求导时投影到每个不同构型的一行，保持力和 SR 正规方程不变。相对阻尼沿用压缩前的物理行数。各进程补齐后的数据合计不超过 8 MiB 时，先全局去重，再均分给各进程。更大的批次在各进程内去重。压缩后残差向量缩短，其范数可能改变。
 
 ### 路线 C：多头联合惩罚（`JointPenalty`）

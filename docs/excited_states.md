@@ -106,6 +106,17 @@ For rejection sampling, an optional `proposal_margin` adds a multiple of the est
 
 For direct integration use `objective=DirectAR()`, `sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)`, and `n_samples=B*K` for the same physical row count as $B$ tuples. This equal-weight objective uses independent physical rows with integration weights $n_x/(BKq(x))$, where $n_x$ counts occurrences. It skips tuple construction and overlap shape fitting. The resulting finite-batch estimates need not coincide with marginal NES.
 
+Run `python examples/ar_marginal_nes.py --sampler rejection` to train three singlets on a four-site Hubbard chain. The example keeps the work at 192 retained physical rows per update and uses a separate exact sum for its final energies and spin.
+
+| `--sampler` | Proposal and update | Samples per step |
+|---|---|---|
+| `local` | Local Metropolis moves targeting the pure Born tuple law | 64 tuples |
+| `rejection` | Independent AR rows with determinant rejection | 64 tuples |
+| `metropolis` (default) | Three random row replacements per chain with an AR proposal and MH correction | 64 tuples |
+| `direct` | Independent AR mixture draws with `DirectAR` | 192 rows |
+
+Only the first three options fit marginal weights. The number of proposals and independent samples can differ substantially at the same retained row count. The five updates illustrate the interfaces. Assess chain mixing and convergence separately for a production run.
+
 With many repeated determinants, set `coalesce_rows=True` on marginal `NES` or `DirectAR`. Each occurrence keeps its original operator action. Projection onto one derivative row per distinct configuration preserves the force and SR normal equations. Relative damping uses the original physical row count. For a padded gather of at most 8 MiB, ranks split the global set of distinct configurations. Larger batches are compressed locally. The residual vector is shorter and its norm may change.
 
 ### Route C: Simultaneous penalty optimization (`JointPenalty`)
