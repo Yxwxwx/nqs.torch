@@ -14,7 +14,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.models import SpinAdaptedTransformer, StateCollection
 from nqs_torch.objective import NES, DirectAR
-from nqs_torch.optimizer import MatrixFreeSR, solve_natural_gradient
+from nqs_torch.optimizer import MatrixFreeSR, MinSR, solve_natural_gradient
 from nqs_torch.sampler import AutoregressiveBorn, ExactSum, GuidedMixture, MeasureBatch, TupleBatch
 from nqs_torch.vqs import MultiState
 
@@ -118,6 +118,13 @@ def test_exact_measures_force_and_metric():
         torch.testing.assert_close(
             design.T @ (design @ vector), ref.tangent.matvec(vector), atol=1e-8, rtol=1e-9
         )
+        build_gram = ev.tangent.replicated_gram_fn
+        assert build_gram is not None
+        counts = (len(design),)
+        assert build_gram(counts, 1) is None
+        gram = build_gram(counts, 64 << 20)
+        assert gram is not None
+        torch.testing.assert_close(gram, design @ design.T, atol=1e-9, rtol=1e-9)
         shift = 0.2
         result = solve_natural_gradient(
             MatrixFreeSR(diag_shift=shift, tolerance=1e-10, max_steps=80),
@@ -131,6 +138,13 @@ def test_exact_measures_force_and_metric():
             result.direction, torch.linalg.solve(normal, ref.force), atol=1e-8, rtol=1e-8
         )
         assert result.residual < 1e-7
+        dual = solve_natural_gradient(
+            MinSR(diag_shift=shift, verify_blocked_residual=True),
+            force=ev.force,
+            tangent=ev.tangent,
+            target=ev.target,
+        )
+        torch.testing.assert_close(dual.direction, result.direction, atol=1e-8, rtol=1e-8)
     with pytest.raises(ValueError, match="ar_mixture"):
         DirectAR().evaluate(H, plain)
 
@@ -199,7 +213,11 @@ def test_empty_rank_ar_born_and_direct(distributed_device):
             H.space, model=f, sampling=sampling, n_samples=n, seed=1864, parallel=parallel
         )
         driver = ExcitedVMC(
-            H, state=state, objective=obj, optimizer=torch.optim.AdamW(f.parameters(), lr=1e-4)
+            H,
+            state=state,
+            objective=obj,
+            optimizer=torch.optim.AdamW(f.parameters(), lr=1e-4),
+            preconditioner=MinSR(diag_shift=0.1, verify_blocked_residual=True),
         )
         assert driver.step().iteration == 1
         for p in f.parameters():

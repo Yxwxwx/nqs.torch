@@ -44,8 +44,8 @@ from nqs_torch.local_energy._action import (
     weight_nes_matrix,
 )
 from nqs_torch.memory import _inference_workspace
-from nqs_torch.wavefunction import state_columns
 
+from ._column_gram import complex_column_gram, independent_columns, parameter_panels
 from ._marginal import coalesce_subspace_rows, marginal_rows, subspace_gram
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
@@ -367,6 +367,19 @@ class NES:
         gram = factored_force = None
         if need_tangent and marginal is not None and not work_dtype.is_complex:
             gram, factored_force = subspace_gram(
+                family,
+                layout,
+                x,
+                col_scales,
+                psi_det,
+                S_inv_sqrt,
+                scale_factor,
+                parallel,
+                chunk_size,
+            )
+
+        if need_tangent and (marginal is not None or direct) and work_dtype.is_complex:
+            gram = complex_column_gram(
                 family,
                 layout,
                 x,
@@ -944,45 +957,14 @@ class NES:
                     out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
                 return out
 
-            def _column_blocks():
-                heads = state_columns(family)
-                if heads is None or len(heads) != k:
-                    return None
-                parts = [RealParameterLayout(head) for head in heads]
-                # Shared parameters must stay together because their state derivatives add.
-                if tuple(id(p) for part in parts for p in part.parameters) != tuple(
-                    id(p) for p in layout.parameters
-                ):
-                    return None
-                return tuple(
-                    (i, head, part)
-                    for i, (head, part) in enumerate(zip(heads, parts, strict=True))
-                    if part.n_parameters
-                )
-
-            blocks, _ = optional_collective(_column_blocks, parallel, device)
+            blocks, _ = optional_collective(
+                lambda: independent_columns(family, layout, k), parallel, device
+            )
             blocks = blocks or ()
 
             def _design_blocks(max_columns=None):
                 for i, head, parameters in blocks:
-                    if max_columns is None or parameters.n_parameters <= max_columns:
-                        parts = [parameters]
-                    else:
-                        parts = []
-                        start = width = 0
-                        for end, size in enumerate(parameters.sizes):
-                            if width and width + size > max_columns:
-                                parts.append(
-                                    RealParameterLayout(
-                                        head, parameter_names=parameters.names[start:end]
-                                    )
-                                )
-                                start, width = end, 0
-                            width += size
-                        parts.append(
-                            RealParameterLayout(head, parameter_names=parameters.names[start:])
-                        )
-                    for part in parts:
+                    for part in parameter_panels(parameters, max_columns):
                         design = _design_fn(head, part, slice(i, i + 1))
                         if rt_scale != 1.0:
                             design.mul_(rt_scale)
