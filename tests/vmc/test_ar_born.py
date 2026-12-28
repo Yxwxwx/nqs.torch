@@ -270,3 +270,56 @@ def test_compressed_derivatives_preserve_weak_draws():
         )
         design = compressed.tangent.design_matrix()
         torch.testing.assert_close(design.T @ compressed.target, ref.force, atol=1e-9, rtol=1e-10)
+
+
+@pytest.mark.distributed
+def test_independent_complex_panels_match_global_design(distributed_device):
+    parallel = SampleParallel(dist.group.WORLD)
+    H, _, x = system(distributed_device)
+    f = StateCollection(
+        [
+            SpinAdaptedTransformer(
+                H.space, two_s=0, d_model=12, n_heads=4, n_layers=1, tail_hidden=8
+            )
+            for _ in range(3)
+        ]
+    ).to(distributed_device)
+    q = f.amplitude(x).detach().abs().square().mean(1)
+    multiplicity = torch.arange(1, 10, device=x.device)
+    obj = DirectAR()
+
+    def evaluate(p, rows):
+        state = MultiState(H.space, model=f, sampling=direct(), parallel=p)
+        state.set_fixed_batch(MeasureBatch(x[rows], q[rows].log(), counts=multiplicity[rows]))
+        return obj.evaluate(H, state, need_tangent=True)
+
+    full = evaluate(SampleParallel(), slice(None))
+    assert full.tangent is not None and full.target is not None
+    matrix = full.tangent.design_matrix()
+    shift = 0.2
+    gram = matrix @ matrix.T
+    gram.diagonal().add_(shift)
+    expected = matrix.T @ torch.linalg.solve(gram, full.target)
+    shards = torch.tensor_split(torch.arange(len(x), device=x.device), parallel.size)
+    local = evaluate(parallel, shards[parallel.rank])
+    torch.testing.assert_close(local.force, full.force, atol=1e-9, rtol=1e-9)
+    assert local.tangent is not None and local.target is not None
+    build = local.tangent.replicated_gram_fn
+    assert build is not None
+    # Each rank owns both real and imaginary rows of its shard in the dual system.
+    order = torch.arange(len(matrix), device=x.device).reshape(2, len(x), 3)
+    chunks = [order[:, shard].flatten() for shard in shards]
+    budget = 640 << 10
+    actual = build(tuple(map(len, chunks)), budget)
+    assert actual is not None
+    permuted = matrix[torch.cat(chunks)]
+    torch.testing.assert_close(actual, permuted @ permuted.T, atol=1e-8, rtol=1e-9)
+    solution = solve_natural_gradient(
+        MinSR(diag_shift=shift, verify_blocked_residual=True),
+        force=local.force,
+        tangent=local.tangent,
+        target=local.target,
+        parallel=parallel,
+    )
+    torch.testing.assert_close(solution.direction, expected, atol=2e-8, rtol=2e-8)
+    assert solution.residual < 1e-8

@@ -4,6 +4,7 @@ from functools import partial
 
 import torch
 
+from nqs_torch._backend import is_volta
 from nqs_torch._precision.failure import before_collective, optional_collective
 from nqs_torch._wavefunction import scaled_wavefunction
 from nqs_torch.gradient._amplitude import (
@@ -11,6 +12,7 @@ from nqs_torch.gradient._amplitude import (
     ReplicatedGram,
     parameter_jacobian_rows,
 )
+from nqs_torch.linalg import _symmetric_gram
 from nqs_torch.memory import _forward_row_bytes
 from nqs_torch.wavefunction import state_columns
 
@@ -94,7 +96,10 @@ def _one_panel(gram, head, params, rows, scales, basis, chunk):
             jac[n + lo : n + hi].zero_()
         del block
     jac.addmm_(basis, basis.T @ jac, alpha=-1)
-    gram.addmm_(jac, jac.T)
+    if jac.is_cuda and is_volta(jac.device):
+        _symmetric_gram(jac, out=gram, accumulate=True)
+    else:
+        gram.addmm_(jac, jac.T)
 
 
 def complex_column_gram(family, layout, x, scales, psi, whitening, reduction, parallel, chunk):
