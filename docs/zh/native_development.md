@@ -6,7 +6,7 @@
 
 ## 安装预编译原生 wheel
 
-`nqs-torch` 将 Python API、Triton 内核与 C++/CUDA 源码一同分发。使用 `0.1.2` Linux x86-64 wheelhouse（CPython 3.12）时，请先从官方 CUDA 12.6 索引或本地 wheelhouse 安装经过验证的 `torch==2.14.1+cu126` 运行时：
+`nqs-torch` 将 Python API、Triton 内核与 C++/CUDA 源码一同分发。使用 `0.1.3` Linux x86-64 wheelhouse（CPython 3.12）时，请先从官方 CUDA 12.6 索引或本地 wheelhouse 安装经过验证的 `torch==2.14.1+cu126` 运行时：
 
 | Extra | 原生算子 wheel | 目标 GPU 架构 |
 | --- | --- | --- |
@@ -16,7 +16,7 @@
 ```bash
 python -m pip install "torch==2.14.1+cu126" --index-url https://download.pytorch.org/whl/cu126
 python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtime-wheelhouse \
-  'nqs-torch[sm89]==0.1.2'
+  'nqs-torch[sm89]==0.1.3'
 ```
 
 V100 选用 `sm70`，A100 与 RTX 4090 D 选用 `sm80` / `sm89`。原生算子保持默认的 `float64` / `complex128` 参考精度不变。首次命中加速条件时，惰性加载器会对照 wheel 清单严格校验动态库 SHA-256 校验和、核心包版本、Torch/CUDA ABI、内嵌 SM cubin 与宿主机 `glibc` 版本，随后绑定到张量所在设备。`legacy` 与 `modern` 两个 wheel 可在同一环境中并存。
