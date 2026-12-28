@@ -1,5 +1,6 @@
 """Autoregressive spatial occupations with a coherent, normalized fixed-spin tail."""
 
+import math
 from operator import index
 
 import torch
@@ -22,6 +23,8 @@ class SpinAdaptedTransformer(nn.Module):
     last hidden state gives complex coefficients in an orthonormal spin basis.
     Use an AutoregressiveSampler to draw complete determinants. The spatial
     decoder's conditionals are internal and do not condition on physical spins.
+    An optional spatial_prior mixes in a second normalized distribution with
+    equal probability for each legal next occupation at every prefix.
     """
 
     amplitude_supports_row_scale = True
@@ -43,6 +46,7 @@ class SpinAdaptedTransformer(nn.Module):
         n_layers=2,
         dim_feedforward=None,
         tail_hidden=64,
+        spatial_prior=0.0,
         memory_budget_bytes=256 << 20,
         dtype=torch.float64,
         device=None,
@@ -54,6 +58,9 @@ class SpinAdaptedTransformer(nn.Module):
             raise ValueError("expected a spatial SZ space with fixed N and matching two_sz")
         self.space = space
         self.two_s, self.two_sz = index(two_s), m
+        self.spatial_prior = float(spatial_prior)
+        if not 0 <= self.spatial_prior < 1:
+            raise ValueError("spatial_prior must be in [0, 1)")
         nmax = min(electrons, 2 * len(space.dims) - electrons)
         if not abs(m) <= self.two_s <= nmax or (self.two_s - m) % 2:
             raise ValueError("two_s is incompatible with N or two_sz")
@@ -102,6 +109,7 @@ class SpinAdaptedTransformer(nn.Module):
             basis="left-to-right/alpha-first/Condon-Shortley/v1",
             table_sha256=self._table_hash,
             heads=self.spatial.amplitude_model.heads,
+            **({"spatial_prior": self.spatial_prior} if self.spatial_prior else {}),
         )
 
     def packed_spatial_order(self):
@@ -122,7 +130,13 @@ class SpinAdaptedTransformer(nn.Module):
         """Return log spatial amplitude and unit-norm complex spin coefficients."""
         singles = (a == 1).sum(1)
         logits, last = self.spatial._spatial_readout(self.spatial._tokens(a))
-        lp = _normalized(logits, self.spatial._masks(a)).gather(2, a.unsqueeze(-1))
+        legal = self.spatial._masks(a)
+        lp = _normalized(logits, legal).gather(2, a.unsqueeze(-1)).sum((1, 2))
+        if self.spatial_prior:
+            prior = -legal.sum(-1).to(lp.dtype).log().sum(-1)
+            lp = torch.logaddexp(
+                lp + math.log1p(-self.spatial_prior), prior + math.log(self.spatial_prior)
+            )
         z = self.tail(last).unflatten(1, (-1, 2))
         valid = torch.arange(z.shape[1], device=a.device) < self._blocks[singles, 2, None]
         z = z.masked_fill(~valid[..., None], 0)
@@ -130,7 +144,7 @@ class SpinAdaptedTransformer(nn.Module):
         _require(((peak > 0) & peak.isfinite()).all(), "zero or nonfinite spin coefficient norm")
         z = z / peak
         c = torch.view_as_complex(z / torch.linalg.vector_norm(z, dim=(1, 2), keepdim=True))
-        return 0.5 * lp.sum((1, 2)), c
+        return 0.5 * lp, c
 
     def _rows(self, x):
         check_shape(x, len(self.space.dims))
@@ -194,9 +208,47 @@ class SpinAdaptedTransformer(nn.Module):
             raise ValueError("model and sampler must share the physical space")
         return torch.zeros((), device=device, dtype=torch.float64)
 
+    def _mix_spatial(self, a, counts, split, budget):
+        # Thin the decoder draws independently, even when a leaf carries many samples.
+        choice = torch.tensor(
+            [math.log1p(-self.spatial_prior), math.log(self.spatial_prior)],
+            dtype=torch.float64,
+            device=a.device,
+        )
+        parent, which, mass = split(choice.expand(len(a), 2), counts)
+        replace = which.bool()
+        indices = parent[replace]
+        if not len(indices):
+            return a, counts
+        n = len(indices) if mass is None else 1
+        draws = None if mass is None else mass[replace].sum().view(1)
+        prefix = a.new_empty((n, 0))
+        constraint = self.spatial.constraint
+        node = constraint.initial(n, device=a.device)
+        for table in constraint.tables(a.device):
+            # A count-tree prefix can branch into three children.
+            if 4 * a.nbytes + 3 * len(node) * (256 + 32 * a.shape[1]) > budget:
+                raise MemoryError("spatial prior prefix expansion exceeds the sampling budget")
+            transitions = table[node]
+            valid = (transitions >= 0).to(torch.float64)
+            logp = (valid / valid.sum(1, keepdim=True)).log()
+            i, token, draws = split(logp, draws)
+            prefix = torch.cat((prefix[i], token[:, None]), 1)
+            node = transitions[i, token]
+        if mass is None:
+            return a.index_copy(0, indices, prefix), None
+        assert draws is not None
+        merged, inverse = torch.unique(
+            torch.cat((a[parent[~replace]], prefix)), dim=0, return_inverse=True
+        )
+        total = a.new_zeros(len(merged)).index_add_(0, inverse, torch.cat((mass[~replace], draws)))
+        return merged, total
+
     def sample_physical_rows(self, *, draw, split, chunk_size, memory_budget_bytes):
         """Draw spatial strings, then sample coherent spin projections within each block."""
         a, counts = draw(self.spatial)
+        if self.spatial_prior:
+            a, counts = self._mix_spatial(a, counts, split, memory_budget_bytes)
         # Bound one tail tile including the gathered spin matrices and live spatial leaves.
         max_rows = self._max_spin_rows
         per_row = self._memory_forward_workspace(a.shape[1]) + max_rows * (

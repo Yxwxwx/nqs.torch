@@ -141,6 +141,38 @@ def test_coupled_spin_and_sampling():
             torch.testing.assert_close(c.T @ c, torch.eye(cols, dtype=c.dtype), atol=2e-13, rtol=0)
 
 
+def test_mixed_spatial_density_matches_independent_prefix_counts():
+    torch.manual_seed(449)
+    space = orbitals(4, 4, 0, pg=0)
+    x = space.index.unrank(torch.arange(space.index.dimension))
+    spatial, inverse = torch.unique((x & 1) + (x >> 1), dim=0, return_inverse=True)
+    prior = torch.ones(len(spatial), dtype=torch.float64)
+    for i, a in enumerate(spatial):
+        for j in range(len(a)):
+            matches = (spatial[:, :j] == a[:j]).all(1)
+            prior[i] /= len(spatial[matches, j].unique())
+    torch.testing.assert_close(prior.sum(), prior.new_ones(()))
+    base = spin_model(space)
+    model = spin_model(space, spatial_prior=0.37)
+    model.load_state_dict(base.state_dict())
+    assert model.checkpoint_identity() != base.checkpoint_identity()
+    raw = base.amplitude(x)
+    mass = torch.zeros_like(prior).index_add_(0, inverse, raw.abs().square())
+    expected = raw * (0.63 + 0.37 * prior[inverse] / mass[inverse]).sqrt()
+    torch.testing.assert_close(model.amplitude(x), expected, atol=1e-13, rtol=1e-12)
+    for method in ("tree", "iid"):
+        sampler = AutoregressiveSampler(space, method=method, validate=True)
+        batch, _ = sampler.sample(
+            model, n_samples=8192, generator=torch.Generator().manual_seed(723)
+        )
+        freq = (x[:, None] == batch.configurations).all(-1).double() @ batch.normalized_weights()
+        p = expected.abs().square()
+        assert ((freq - p).abs() <= 6 * (p * (1 - p) / 8192).sqrt() + 2 / 8192).all()
+    for invalid in (-0.1, 1.0, float("nan")):
+        with pytest.raises(ValueError, match="spatial_prior"):
+            spin_model(space, spatial_prior=invalid)
+
+
 def test_spin_amplitude_derivatives_and_nodes():
     torch.manual_seed(630)
     space = orbitals(4, 4, 0)
