@@ -296,6 +296,15 @@ class SymmetryProjected(nn.Module):
     (``layout="sz"``).
     """
 
+    permutations: torch.Tensor
+    characters: torch.Tensor
+    characters_conj: torch.Tensor
+    spin_flips: torch.Tensor | None
+    _spin_flip_lut: torch.Tensor | None
+    inversion_matrices: torch.Tensor | None
+    orbital_phases: torch.Tensor | None
+    orbital_phase_table: torch.Tensor | None
+
     def __init__(
         self,
         model: nn.Module,
@@ -643,7 +652,7 @@ class SymmetryProjected(nn.Module):
         return torch.where(w.abs() < 1e-11, zero, w)
 
     def _eval_model_amp(self, y_flat: torch.Tensor, shift_flat: torch.Tensor) -> torch.Tensor:
-        amp_fn = getattr(self.model, "amplitude", None)
+        amp_fn: Callable[..., torch.Tensor] | None = getattr(self.model, "amplitude", None)
         if callable(amp_fn):
             return amp_fn(y_flat, log_scale=shift_flat)
         logs = self.model(y_flat)

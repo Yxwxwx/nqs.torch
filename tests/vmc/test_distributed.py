@@ -25,6 +25,7 @@ from nqs_torch.sampler.rules import LocalRule
 from nqs_torch.vqs import FullSumState, MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
+from . import required
 from .test_core import single_site
 
 pytestmark = pytest.mark.distributed
@@ -693,8 +694,8 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
         for limited in (False, True):
             budget = (32 << 20) * (4 if phase else 1) if limited and not parallel.rank else 1 << 29
             sr = MinSR(0.2, memory_budget_bytes=budget)
-            result, actual_force = sr._direction_with_force(
-                model, est, chunk_size=128, parallel=parallel
+            result, actual_force = required(
+                sr._direction_with_force(model, est, chunk_size=128, parallel=parallel)
             )
             assert seen.pop() is not limited
             torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
@@ -707,8 +708,8 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
                 for limited in (False, True):
                     mib = 32 if limited and not parallel.rank else 40
                     sr = MinSR(0.2, memory_budget_bytes=mib << 20)
-                    result, actual_force = sr._direction_with_force(
-                        model, est, chunk_size=128, parallel=parallel
+                    result, actual_force = required(
+                        sr._direction_with_force(model, est, chunk_size=128, parallel=parallel)
                     )
                     assert seen.pop() is not limited
                     torch.testing.assert_close(actual_force, force, atol=1e-10, rtol=1e-9)
@@ -917,6 +918,7 @@ def test_full_update_and_resume(distributed_device, tmp_path, complex_phase):
     path = parallel.broadcast_object(str(tmp_path) if parallel.rank == 0 else None)
     save_checkpoint(vmc, path, fingerprint=str(complex_phase))
     if parallel.rank == 0:
+        assert isinstance(path, str)
         with h5py.File(os.path.join(path, "checkpoint.chk"), "r") as saved:
             ranks = saved["ranks"]
             assert isinstance(ranks, h5py.Group)

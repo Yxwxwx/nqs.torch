@@ -370,6 +370,7 @@ def shared_polar_rows(evaluate, parallel, device):
 
         def shard():
             ordered, restore, phase = layout(pooled, partitions=parallel.size, sites=packed[0])
+            assert phase is not None
             shards = torch.tensor_split(ordered, parallel.size)
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))

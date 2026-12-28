@@ -443,7 +443,8 @@ def spin_slater(
             and not torch._C._are_functorch_transforms_active()
         )
         if (
-            grouped
+            accelerator is not None
+            and grouped
             and spatial.shape[-1] > 8
             and matrices_per_set * spatial.shape[1] >= 4096
             and nvidia_arch(spatial.device) == (8, 9)

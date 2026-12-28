@@ -726,6 +726,7 @@ def test_mixture_normalization_and_conditionals(distributed_device):
         model.conditional_log_probs(x[:, :i], site=i).gather(1, x[:, i : i + 1])[:, 0]
         for i in range(4)
     )
+    assert isinstance(joint, torch.Tensor)
     torch.testing.assert_close(joint.exp(), ref, rtol=1e-12, atol=1e-14)
     sampler = AutoregressiveSampler(space, method="tree", validate=True)
     batch, _ = sampler.sample(

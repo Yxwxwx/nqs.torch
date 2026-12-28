@@ -31,6 +31,7 @@ def wheeler_weights_from_lambda_c(energies, lambda_c):
     if not isfinite(lambda_c) or lambda_c <= 0:
         raise ValueError("lambda_c must be finite and positive")
     low, high = 0.0, 1.0
+    w = ()
     for _ in range(64):
         w0 = (low + high) / 2
         w = tuple(w0 / (1 + (energy - e[0]) * w0 / lambda_c) for energy in e)
@@ -64,6 +65,7 @@ class AdaptiveAlpha:
         """Return the new mean energy, mean deviation and symmetric pair coefficients."""
         if not bool((energy.isfinite() & std.isfinite() & (std >= 0)).all()):
             raise ValueError("invalid energy statistics for AdaptiveAlpha")
+        last = None
         if previous is not None:
             mean, sigma, last = (t.to(energy) for t in previous)
             energy = mean.lerp(energy, self.rate)
@@ -74,7 +76,7 @@ class AdaptiveAlpha:
         if self.alpha_init is not None:
             alpha = (
                 torch.full_like(alpha, self.alpha_init).fill_diagonal_(0)
-                if previous is None
+                if last is None
                 else last.lerp(alpha, self.rate)
             )
         return energy, std, alpha

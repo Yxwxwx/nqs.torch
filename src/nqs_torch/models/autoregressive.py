@@ -301,6 +301,8 @@ class AutoregressiveMixture(nn.Module):
     probabilities on every reachable legal prefix, including other experts' prefixes.
     """
 
+    log_weights: torch.Tensor
+
     def __init__(self, space, experts, *, weights=None):
         super().__init__()
         from nqs_torch.wavefunction import conditional_log_probs
@@ -338,11 +340,14 @@ class AutoregressiveMixture(nn.Module):
         # Bayes update the component weights with the entire observed prefix.
         terms = []
         for model, prior in zip(self.experts, self.log_weights, strict=True):
+            conditional = conditional_log_probs.resolve(model)
+            if conditional is None:
+                raise ValueError("expert has no conditional probabilities")
             posterior = prior
             for j in range(site):
-                p = conditional_log_probs(model, prefix[:, :j], site=j)
+                p = conditional(prefix[:, :j], site=j)
                 posterior = posterior + p.gather(1, prefix[:, j : j + 1])
-            terms.append(posterior + conditional_log_probs(model, prefix, site=site))
+            terms.append(posterior + conditional(prefix, site=site))
         result = torch.stack(terms).logsumexp(0)
         return result - result.logsumexp(1, keepdim=True)
 

@@ -225,7 +225,7 @@ def amplitude_derivative_factors(model):
 
 
 @_operation
-def conditional_log_probs(model, prefix, *, site):
+def conditional_log_probs(model, prefix: torch.Tensor, *, site: int) -> torch.Tensor:
     """Normalized log Born probabilities for legal local successors at site."""
     return model(prefix, site=site)
 

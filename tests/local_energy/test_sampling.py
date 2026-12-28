@@ -1,6 +1,6 @@
 """Numerical checks of coalesced and path-based local-energy sampling."""
 
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import numpy as np
 import pytest
@@ -807,7 +807,7 @@ def test_ragged_row_batching_preserves_draws_and_denominators(distributed_device
     x = torch.arange(len(lengths), device=device)[:, None]
     h = Ragged()
 
-    def run(execution, draws, memory="auto"):
+    def run(execution, draws, memory: MemoryPolicy | Literal["auto"] = "auto"):
         batches.clear()
         g = rng(172, device)
         result = local_energy(
@@ -847,11 +847,22 @@ def test_ragged_row_batching_preserves_draws_and_denominators(distributed_device
     with torch.no_grad():
         for method in ("semistochastic", "systematic"):
             g = rng(171, device)
-            options = dict(method=method, threshold=0.65, n_draws=512, generator=g)
-            expected = apply_operator(h, Family(), x, execution="torch", **options)
+            assert method in ("semistochastic", "systematic")
+            expected = apply_operator(
+                h,
+                Family(),
+                x,
+                execution="torch",
+                method=method,
+                threshold=0.65,
+                n_draws=512,
+                generator=g,
+            )
             state = g.get_state()
             g.manual_seed(171)
-            actual = apply_operator(h, Family(), x, **options)
+            actual = apply_operator(
+                h, Family(), x, method=method, threshold=0.65, n_draws=512, generator=g
+            )
             assert torch.equal(state, g.get_state())
             torch.testing.assert_close(actual, expected, rtol=2e-13, atol=2e-13)
 
@@ -877,6 +888,7 @@ def test_compressed_tail_counts_match_integer_draws(distributed_device):
             rows, 2.0, 255, g.manual_seed(71), draw_rows=3, compress=True, systematic=systematic
         )
         assert torch.equal(final, g.get_state())
+        assert sample is not None and sample.count is not None
         assert torch.equal(sample.states[:, 0], ids)
         assert torch.equal(sample.rows, ids // 2)
         assert torch.equal(sample.count, torch.stack((first, 255 - first), dim=1).flatten())
@@ -922,6 +934,7 @@ def test_power_of_two_tails_keep_last_edge(distributed_device, monkeypatch):
     states = torch.arange(len(v), device=v.device)[:, None]
     rows = Connections(v[: len(end)], torch.cat((end.new_zeros(1), end)), states, v)
     _, _, events = row_events(rows, 2.0, 1, None)
+    assert events is not None and events.log_probability is not None
     order = events.rows.argsort()
     torch.testing.assert_close(events.states[order, 0], end - 1)
     torch.testing.assert_close(
@@ -966,6 +979,14 @@ def test_polar_rows_retain_sub_ulp_edges(distributed_device):
         torch.testing.assert_close(_reduce_polar_rows(*args), (z, peak), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("invalid", [1, 0])
+def test_adaptive_draws_rejects_integer_flags(invalid):
+    from nqs_torch.objective import NES
+
+    with pytest.raises(TypeError, match="bool"):
+        NES(born_estimator="marginal", adaptive_draws=invalid)
+
+
 @pytest.mark.distributed
 @torch.no_grad()
 def test_nes_weak_draw_allocation(distributed_device, monkeypatch):
@@ -974,8 +995,6 @@ def test_nes_weak_draw_allocation(distributed_device, monkeypatch):
 
     with pytest.raises(ValueError, match="marginal"):
         NES(adaptive_draws=True)
-    with pytest.raises(TypeError, match="bool"):
-        NES(born_estimator="marginal", adaptive_draws=1)
     plain = NES(born_estimator="marginal")
     opt = NES(born_estimator="marginal", adaptive_draws=True)
     assert plain.checkpoint_config() == {"born_estimator": "marginal"}
@@ -1066,7 +1085,9 @@ def test_indexed_polar_terms_match_ordered_reference_across_tiles():
         ref = _reduce_polar_rows(diag, ptr, values, u[:n], s[:n], u[n:], s[n:], multiplier)
         result = indexed_polar_rows(diag, ptr, values, unit, scale, idx, multiplier)
         torch.testing.assert_close(result, ref, rtol=0, atol=0)
-    assert indexed_polar_rows(diag, ptr, values, unit.cdouble(), scale, idx, None) is None
+    assert (
+        indexed_polar_rows(diag, ptr, values, unit.to(torch.complex128), scale, idx, None) is None
+    )
     assert indexed_polar_rows(diag, ptr, values, unit, scale, idx, values[:-1]) is None
     ptr[6] = -1
     with pytest.raises(ValueError, match="offsets"):

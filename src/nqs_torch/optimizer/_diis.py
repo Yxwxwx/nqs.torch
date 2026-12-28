@@ -13,6 +13,11 @@ class DIIS(torch.nn.Module):
     the new vector and residual. Save the mixer state with the optimizer.
     """
 
+    vectors: torch.Tensor
+    errors: torch.Tensor
+    steps: torch.Tensor
+    beta: torch.Tensor
+
     def __init__(self, template: torch.Tensor, *, history: int = 5, beta: float = 0.01):
         super().__init__()
         history = index(history)

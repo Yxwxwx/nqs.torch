@@ -287,11 +287,11 @@ class SpinAdaptedNNBF(nn.Module):
             or type(net) is not nn.Sequential
             or len(self._core_spin)
             or not len(net)
-            or type(net[0]) is not nn.Embedding
+            or type(embedding := net[0]) is not nn.Embedding
         ):
             return 0
         # Decoded inputs, modes, occupations, maps, phase and embedding can overlap.
-        width = (8 + net[0].embedding_dim) * sites + 16
+        width = (8 + embedding.embedding_dim) * sites + 16
         for layer in tuple(net)[1:]:
             if type(layer) is nn.Linear:
                 width += 3 * layer.out_features
@@ -435,7 +435,9 @@ class SpinAdaptedNNBF(nn.Module):
             )
         return sample_chunk
 
-    def _encode_rows(self, batch, reuse):
+    def _encode_rows(
+        self, batch: torch.Tensor, reuse: bool
+    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
         order = self.n_effective_electrons
         holes = self.representation == "hole"
         if (
@@ -609,8 +611,7 @@ class SpinAdaptedNNBF(nn.Module):
         if project and (available := _inference_budget.get()) is not None:
             projection_budget = min(available, budget)
         for ib, batch in enumerate(x.split(forward_chunk)):
-            share = row_cache is not None and deduplicate and len(batch) == len(x)
-            if share:
+            if row_cache is not None and deduplicate and len(batch) == len(x):
                 key = (
                     SpinAdaptedNNBF,
                     self.n_effective_electrons,

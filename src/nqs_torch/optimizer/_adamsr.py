@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, replace
 from math import isfinite
+from typing import Callable, Never, overload
 
 import torch
 
@@ -158,6 +159,12 @@ class _AdaptiveSR(torch.optim.Optimizer):
             qgt.rhs_euclidean(target), diag_shift=solver._shift(qgt), memory_budget_bytes=budget
         )
 
+    def _propose(self, qgt, target) -> tuple[dict, SolveResult]:
+        raise NotImplementedError
+
+    def _rate(self, g, norm) -> float:
+        raise NotImplementedError
+
     @torch.no_grad()
     def direction(self, model, estimate, gradient, *, chunk_size, parallel):
         self._pending = None
@@ -169,7 +176,7 @@ class _AdaptiveSR(torch.optim.Optimizer):
         derivatives = _derivatives(model, estimate, chunk_size)
         weights = estimate.weights
         energy = estimate.centered_values
-        budget = min(self.vanilla.memory_budget_bytes, self.correction.memory_budget_bytes)
+        budget = min(self.vanilla._budget(), self.correction._budget())
         _require_workspace(
             64 * len(weights) * derivatives.n_parameters + 128 * derivatives.n_parameters,
             budget,
@@ -191,6 +198,12 @@ class _AdaptiveSR(torch.optim.Optimizer):
             raise NumericalSolverError("nonfinite adaptive SR direction")
         self._pending = (proposed, tuple(p._version for p in self._params), direction.clone())
         return result
+
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> Never: ...
 
     @torch.no_grad()
     def step(self, closure=None):

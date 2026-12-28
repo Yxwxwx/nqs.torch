@@ -1001,10 +1001,13 @@ def _tensor_estimate(
             if plan is None:
                 assert connections is not None
                 result = connections(batch)
-                packed = result if isinstance(result, PackedRows) else None
-                exact = packed.connections if packed else result
-                if packed:
-                    exact = exact._replace(states=exact.states.movedim(-1, 0))
+                if isinstance(result, PackedRows):
+                    packed = result
+                    exact = packed.connections._replace(
+                        states=packed.connections.states.movedim(-1, 0)
+                    )
+                else:
+                    exact = result
                 diagonal, strong, weak = row_events(
                     exact, threshold, n_draws, generator, draw_rows=draw_rows, compress=compress
                 )

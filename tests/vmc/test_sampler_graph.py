@@ -15,6 +15,8 @@ from nqs_torch.sampler import MetropolisSampler, SamplerState
 from nqs_torch.sampler.rules import CompositeRule, DoubleExcitationRule, FermionHopRule
 from nqs_torch.vqs import MCState
 
+from . import output_hook, required
+
 
 @pytest.mark.gpu
 def test_sampler_graph_replays_live_parameters_rng_and_owns_outputs():
@@ -296,6 +298,7 @@ def test_graph_only_captures_the_proposed_logs():
 
     class Lookup(nn.Module):
         cuda_graph_safe = True
+        values: torch.Tensor
 
         def __init__(self):
             super().__init__()
@@ -321,23 +324,26 @@ def test_graph_only_captures_the_proposed_logs():
         ]
         torch.testing.assert_close(a.log_psi, b.log_psi, rtol=0, atol=0)
         assert torch.equal(a.configurations, b.configurations)
+        assert isinstance(u, SamplerState) and isinstance(v, SamplerState)
         assert u.accepted == v.accepted and torch.equal(u.configurations, v.configurations)
         assert torch.equal(generators[0].get_state(), generators[1].get_state())
         return a.log_psi
 
     first = compare()
+    assert first is not None
     saved = first.clone()
     model.values.mul_(0.25)
     compare()
     assert torch.equal(first, saved)
-    assert samples[0].graph_report()["captures"] == 1
+    assert required(samples[0].graph_report())["captures"] == 1
     model.values = -model.values
     compare()
     report = samples[0].graph_report()
+    assert report is not None
     assert report["captures"] == 2 and report["replays"] == 45
-    with model.register_forward_hook(lambda m, x, y: y * 2):
+    with model.register_forward_hook(output_hook(lambda y: y * 2)):
         compare()
-    assert samples[0].graph_report()["entries"] == 0
+    assert required(samples[0].graph_report())["entries"] == 0
     if sampler_graph.use_fp64_sampler_graph(device):
         bounded = sampler_graph.SamplerGraphCache(budget=8 << 20)
         samples[0]._graph_cache = bounded
@@ -363,18 +369,23 @@ def test_graph_only_captures_the_proposed_logs():
         for _ in range(2):
             a, b = managed.sample(), eager.sample()
             assert torch.equal(a.configurations, b.configurations)
+            assert a.log_psi is not None and b.log_psi is not None
             assert torch.equal(a.log_psi, b.log_psi)
+            assert isinstance(managed.sampler_state, SamplerState) and isinstance(
+                eager.sampler_state, SamplerState
+            )
             assert managed.sampler_state.accepted == eager.sampler_state.accepted
             assert torch.equal(managed.sampler_rng.get_state(), eager.sampler_rng.get_state())
             model.values.mul_(0.75)
             managed._plan_memory(None)
         info = managed.memory_report()
+        assert info is not None
         graph = info["sampler_graph"]
         assert graph["captures"] == 1 and graph["replays"] > 0
         assert 0 < graph["charged_bytes"] == info["plan"]["sampler_graph_budget_bytes"]
         assert graph["reserved_growth_bytes"] <= graph["planned_bytes"]
         assert managed.sampler.graph_report() is None
-        assert eager.memory_report()["sampler_graph"] is None
+        assert required(eager.memory_report())["sampler_graph"] is None
         managed.memory = MemoryPolicy(128 << 20)
         managed._plan_memory(None)
-        assert managed.memory_report()["sampler_graph"] is None
+        assert required(managed.memory_report())["sampler_graph"] is None

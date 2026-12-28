@@ -1,6 +1,7 @@
 """Independent spin and Fock-space oracles for spin-adapted wavefunctions."""
 
 from itertools import combinations
+from typing import Literal
 
 import numpy as np
 import pytest
@@ -22,6 +23,8 @@ from nqs_torch.optimizer import MinSR
 from nqs_torch.sampler import MetropolisSampler, SampleBatch
 from nqs_torch.vqs import MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
+
+from . import output_hook, required
 
 
 def _sz(sites, electrons, ms2):
@@ -110,6 +113,7 @@ def test_compact_spin_order_preserves_the_full_fock_word(distributed_device):
             assert torch.equal(ordered[restore], reps)
             assert len(ordered) == len(reps.unique())
             negative = (swapped < codes) & ((x == 3).sum(1) % 2 != parity)
+            assert phase is not None
             assert torch.equal(phase, 1 - 2 * negative.to(torch.int8))
             torch.testing.assert_close(
                 (ordered, restore, phase), plan(codes, partitions=partitions), atol=0, rtol=0
@@ -184,7 +188,8 @@ def test_packed_single_state_restores_phases_and_cache_keys():
         assert _packed_order(model, codes, 2, 1024, 64) is None
         with model.register_forward_hook(lambda *args: None):
             assert _packed_order(model, codes, 2, 1024, 1 << 23) is None
-        (ordered, _, sign), _ = _packed_order(model, codes, 2, 1024, 1 << 23)
+        (ordered, _, sign), _ = required(_packed_order(model, codes, 2, 1024, 1 << 23))
+        assert sign is not None
         assert len(ordered) < len(codes) and (sign < 0).any()
         model.execution = "torch"
         expected = model.amplitude(x)
@@ -236,7 +241,7 @@ def test_shared_spin_inputs_are_batch_and_convention_local(distributed_device, m
         torch.testing.assert_close(family(batch), expected, rtol=0, atol=0)
         assert calls == [states[0], *states[2:]]
         calls.clear()
-        with states[1].register_forward_hook(lambda m, args, out: out + 0.5):
+        with states[1].register_forward_hook(output_hook(lambda out: out + 0.5)):
             expected[:, 1] += 0.5
             torch.testing.assert_close(family(batch), expected, rtol=0, atol=0)
             assert calls == states
@@ -303,6 +308,7 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                 }:
                     keys, rows, p = spin_words(batch, 4, holes, ms == 0, spin // 2)
                     offsets = 2 * torch.arange(sites, device=batch.device)
+                    assert expected[0] is not None
                     packed = (expected[0] << offsets).sum(1).to(keys.dtype)
                     torch.testing.assert_close(
                         (keys, rows, p), (packed, modes, sign), rtol=0, atol=0
@@ -966,7 +972,7 @@ def test_large_complex_spin_tile_matches_triangular_reference():
     spatial = torch.eye(order, dtype=torch.float64, device="cuda").expand(batch, order, order)
     spins = torch.arange(batch, device="cuda")[:, None] % 2
     factors = torch.ones((4, 2, order), dtype=torch.complex128, device="cuda")
-    factors[:, 1, 0] = 1j
+    factors[:, 1, 0] = factors.new_tensor(1j)
     factors[2, :, -1] = 0
     weights = factors.new_tensor([1, -0.5, 3, 0.25j])
     result = spin_slater(
@@ -1074,8 +1080,9 @@ def test_half_warp_spin_pivots(native_namespace):
             return spin_slater(a, spins, f, w, None, 5, mode, False, None, b * 5)
 
         torch.testing.assert_close(evaluate("auto"), evaluate("torch"), atol=1e-10, rtol=1e-11)
-    with pytest.raises(RuntimeError):
-        native_namespace.spin_slogdet(a, spins[:, :-1].contiguous(), f)
+        if n == 16:
+            with pytest.raises(RuntimeError):
+                native_namespace.spin_slogdet(a, spins[:, :-1].contiguous(), f)
 
 
 @pytest.mark.distributed
@@ -1084,8 +1091,7 @@ def test_singlet_quadrature(distributed_device):
 
     dev = distributed_device
     for n in (1, 2, 3, 4, 5, 6, 11, 19):
-        args = dict(two_s=0, two_sz=0, decomposition="singlet_quadrature")
-        plan = prepare_spin_expansion(2 * n, **args)
+        plan = prepare_spin_expansion(2 * n, two_s=0, two_sz=0, decomposition="singlet_quadrature")
         assert len(plan.coefficients) == n // 2 + 1
         # One representative string for each beta count of the left block.
         i = torch.arange(2 * n, device=dev)
@@ -1099,15 +1105,26 @@ def test_singlet_quadrature(distributed_device):
         )
         torch.testing.assert_close(plan.coefficients.to(dev) @ values, ref, rtol=1e-12, atol=0)
         with pytest.raises(MemoryError):
-            prepare_spin_expansion(2 * n, memory_budget_bytes=1, **args)
+            prepare_spin_expansion(
+                2 * n, memory_budget_bytes=1, two_s=0, two_sz=0, decomposition="singlet_quadrature"
+            )
     with pytest.raises(ValueError, match="singlet"):
         prepare_spin_expansion(6, two_s=2, two_sz=0, decomposition="singlet_quadrature")
     torch.manual_seed(159)
     for rep in ("electron", "hole"):
         space = _sz(8, 6 if rep == "electron" else 10, 0)
-        kw = dict(two_s=0, hidden_sizes=(10,), n_orbital_sets=2, representation=rep)
-        a = SpinAdaptedNNBF(space, **kw).to(dev)
-        b = SpinAdaptedNNBF(space, decomposition="singlet_quadrature", **kw).to(dev)
+        a = SpinAdaptedNNBF(
+            space, two_s=0, hidden_sizes=(10,), n_orbital_sets=2, representation=rep
+        ).to(dev)
+        b = SpinAdaptedNNBF(
+            space,
+            decomposition="singlet_quadrature",
+            two_s=0,
+            hidden_sizes=(10,),
+            n_orbital_sets=2,
+            representation=rep,
+        ).to(dev)
+        assert a.backbone is not None and b.backbone is not None
         b.backbone.load_state_dict(a.backbone.state_dict())
         x = space.index.unrank(torch.arange(121, device=dev))
 
@@ -1137,6 +1154,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
 
     class Potential:
         dtype = torch.float64
+        space: Space
 
         def connections(self, x, *, execution="auto"):
             return Connections(
@@ -1183,6 +1201,8 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         obj = NES(born_estimator="marginal", energy_reduction="mean")
         ev = obj.evaluate(op, state, need_tangent=True)
         t = ev.tangent
+        assert t is not None and t.replicated_gram_fn is not None
+        prepare = getattr(t.replicated_gram_fn, "prepare")
         xlocal = t.design_matrix()
         counts = parallel.row_counts(len(xlocal), device)
         width = xlocal.shape[1]
@@ -1193,22 +1213,22 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         monkeypatch.setattr(_marginal, "use_column_gram", lambda *a: k == 3)
         g = t.replicated_gram_fn(counts, 1 << 28)
         torch.testing.assert_close(g, design @ design.T, atol=1e-10, rtol=1e-10)
-        gram, lift = t.replicated_gram_fn.prepare(counts, 1 << 28)
+        gram, lift = prepare(counts, 1 << 28)
         assert isinstance(gram, ColumnGram) == (k == 3)
         if k == 3:
             dense_bytes = 24 * sum(counts) ** 2
             blocks_bytes = 8 * k * (sum(counts) // k) ** 2
-            limited = t.replicated_gram_fn.prepare(counts, dense_bytes + blocks_bytes - 1)
+            limited = prepare(counts, dense_bytes + blocks_bytes - 1)
             assert limited is None or isinstance(limited[0], torch.Tensor)
         v = torch.linspace(-1, 2, sum(counts), dtype=torch.float64, device=device)
         torch.testing.assert_close(lift(v), design.T @ v, atol=1e-10, rtol=1e-10)
         with monkeypatch.context() as patch:
             patch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: parallel.rank == 0)
-            assert t.replicated_gram_fn.prepare(counts, 1 << 28)[1] is None
+            assert prepare(counts, 1 << 28)[1] is None
         if isinstance(family, ExternalFamily):
             with monkeypatch.context() as patch:
                 patch.setattr(family, "enabled", parallel.rank != 0)
-                assert t.replicated_gram_fn.prepare(counts, 1 << 28) is None
+                assert prepare(counts, 1 << 28) is None
         ref = torch.linalg.solve(
             design.T @ design + 0.02 * torch.eye(width, dtype=torch.float64, device=device),
             ev.force,
@@ -1256,10 +1276,14 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             )
             single.set_fixed_batch(ev.measure)
             limited = MinSR(diag_shift=0.02, memory_budget_bytes=2 << 20)
-            tight = single.plan_memory(op, objective=obj, preconditioner=limited, need_tangent=True)
+            tight = required(
+                single.plan_memory(op, objective=obj, preconditioner=limited, need_tangent=True)
+            )
+            assert isinstance(limited.memory_budget_bytes, int)
             assert tight["factor_workspace_bytes"] <= limited.memory_budget_bytes
             solver = MinSR(diag_shift=0.02)
             plan = single.plan_memory(op, objective=obj, preconditioner=solver, need_tangent=True)
+            assert plan is not None
             assert 0 < plan["factor_workspace_bytes"] <= plan["local_solver_budget_bytes"]
             with monkeypatch.context() as patch:
                 patch.setattr(
@@ -1270,7 +1294,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
                 factors = _marginal.amplitude_derivative_factors
 
                 def no_recompute(model):
-                    return factors(model)._replace(
+                    return required(factors(model))._replace(
                         evaluate=lambda *a, **kw: pytest.fail("repacked")
                     )
 
@@ -1418,12 +1442,11 @@ def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeyp
 
     torch.manual_seed(72)
     b, d, t, n = 9, 3, 4, 8
-    options = dict(device=device, dtype=torch.float64)
-    a = torch.randn(b, d, n, n, **options)
+    a = torch.randn(b, d, n, n, device=device, dtype=torch.float64)
     a[0, :, 0] = 0
     a[1, :, :2] = 0
-    f = torch.randn(t, 2, n, **options)
-    w = torch.randn(t, **options)
+    f = torch.randn(t, 2, n, device=device, dtype=torch.float64)
+    w = torch.randn(t, device=device, dtype=torch.float64)
     spins = torch.randint(2, (b, n), device=device)
     bits = f[torch.arange(t, device=device)[None, :, None], spins[:, None]]
     matrices = a[:, :, None] * bits[:, None]
@@ -1441,7 +1464,7 @@ def test_grouped_spin_vjp_keeps_nodes_and_matrix_cap(distributed_device, monkeyp
     monkeypatch.setattr(cofactors, "cofactors", track)
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
     a.requires_grad_()
-    for scale in (a.new_tensor(1.0), torch.linspace(-2, 3, b, **options)):
+    for scale in (a.new_tensor(1.0), torch.linspace(-2, 3, b, device=device, dtype=torch.float64)):
         factor = torch.exp(-scale).reshape(-1, 1, 1) * w
         value = (torch.linalg.det(matrices) * factor).sum((1, 2))
         grad = (signed * bits[:, None] * factor[..., None, None]).sum(2)
@@ -1502,6 +1525,7 @@ def test_factor_scratch_groups_orbitals_without_overriding_the_model_cap(
         monkeypatch.setattr(model, "_operator_budget", 1 << 18)
         layout = model.log_derivative_factors()
         calls.clear()
+        assert layout is not None
         narrow, _ = layout.evaluate(x)
         assert calls == [(16, 1)] * 4
         calls.clear()
@@ -1529,7 +1553,6 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
     from nqs_torch._kernels.triton.models import cofactors
 
     generator = torch.Generator(device=device).manual_seed(1827)
-    opts = dict(dtype=torch.float64, device=device, generator=generator)
     original = cofactors.cofactors
     calls = []
 
@@ -1541,16 +1564,16 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
     b, d, t = 513, 4, 2
     for n in (9, 10, 15, 16):
-        spatial = torch.randn(b, d, n, n, **opts)
+        spatial = torch.randn(b, d, n, n, dtype=torch.float64, device=device, generator=generator)
         spatial[::3, :, 0].zero_()
         spatial[1::5, :, :2].zero_()
         spatial[::7, :, :, 0] *= 1e-120
         spatial[::7, :, :, 2] *= 1e120
         spatial.requires_grad_()
         spins = torch.randint(2, (b, n), device=device, generator=generator)
-        factors = torch.randn(t, 2, n, **opts)
-        weights = torch.randn(t, **opts)
-        scales = torch.randn(b, **opts)
+        factors = torch.randn(t, 2, n, dtype=torch.float64, device=device, generator=generator)
+        weights = torch.randn(t, dtype=torch.float64, device=device, generator=generator)
+        scales = torch.randn(b, dtype=torch.float64, device=device, generator=generator)
         results = []
         for cap in (b * d * t - 1, b * d * t):
             calls.clear()
@@ -1587,7 +1610,7 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
 
         def capture(*args):
             calls.append(len(args[1]))
-            return original(dev, name)(*args)
+            return required(original(dev, name))(*args)
 
         return capture
 
@@ -1698,6 +1721,7 @@ def test_fused_spin_reduction_retains_fp64_nodes(distributed_device):
         reference = torch.complex(expected_log, (values < 0).double() * torch.pi)
         y = _weighted_sum(signs, logs, w, phase, None)
         torch.testing.assert_close(y, reference, atol=0, rtol=0, equal_nan=True)
+        assert y is not None
         torch.testing.assert_close(y.real.isneginf(), values == 0)
         for shift in (peak.nan_to_num(), peak.new_zeros(())):
             expected = values.sign() * (expected_log - shift).exp()
@@ -1729,15 +1753,17 @@ def test_spatial_linear_silu_preserves_values_and_hooks(distributed_device, monk
     x = torch.randn((4415, 48), dtype=torch.float64, device=device, generator=gen)
     for width in (112, 256, 512):
         net = nn.Sequential(nn.Linear(48, width), nn.SiLU()).to(x)
-        net[0].weight.normal_(generator=gen)
-        net[0].bias.copy_(torch.linspace(-900, 900, width, device=device, dtype=x.dtype))
-        old = net[0].bias.clone()
+        layer = net[0]
+        assert isinstance(layer, nn.Linear)
+        layer.weight.normal_(generator=gen)
+        layer.bias.copy_(torch.linspace(-900, 900, width, device=device, dtype=x.dtype))
+        old = layer.bias.clone()
         ref = net(x)
         actual = spatial_forward(net, x, "auto")
         torch.testing.assert_close(actual, ref, rtol=0, atol=0)
-        torch.testing.assert_close(net[0].bias, old, atol=0, rtol=0)
+        torch.testing.assert_close(layer.bias, old, atol=0, rtol=0)
         assert calls == [len(x)]
-        with net[0].register_forward_hook(lambda module, args, result: result + 1):
+        with layer.register_forward_hook(output_hook(lambda result: result + 1)):
             torch.testing.assert_close(spatial_forward(net, x, "auto"), net(x), rtol=0, atol=0)
         with torch.enable_grad():
             assert spatial_forward(net, x, "auto").requires_grad
@@ -1773,7 +1799,9 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
         ).to(device=device, dtype=torch.float64)
         for param in net.parameters():
             param.normal_(generator=gen)
-        net[2].bias.copy_(torch.linspace(-850.0, 850.0, width, device=device))
+        layer = net[2]
+        assert isinstance(layer, nn.Linear)
+        layer.bias.copy_(torch.linspace(-850.0, 850.0, width, device=device))
         budget = cfg.untyped_storage().nbytes() + 8 * (len(cfg) + 3 * sites) * width
 
         def check(limit=budget):
@@ -1781,10 +1809,12 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
             torch.testing.assert_close(actual, net(cfg), atol=2e-13, rtol=2e-13)
 
         check()
-        net[0].weight.add_(0.5)
+        embedding = net[0]
+        assert isinstance(embedding, nn.Embedding)
+        embedding.weight.add_(0.5)
         check()
         check(budget - 1)
-        with net[1].register_forward_hook(lambda _m, _a, out: out + 2):
+        with net[1].register_forward_hook(output_hook(lambda out: out + 2)):
             check()
         assert calls == [(len(cfg), 0)] * 2
         calls.clear()
@@ -1795,7 +1825,7 @@ def test_spatial_embedding_table_preserves_layer_contracts(distributed_device, m
         cached = spatial_forward(net, large, "auto", budget=limit)
         torch.testing.assert_close(cached, base, atol=0, rtol=0)
         torch.testing.assert_close(cached, net(large), atol=2e-13, rtol=2e-13)
-        net[0].max_norm = 0.5
+        embedding.max_norm = 0.5
         check()
         assert calls == [(len(large), 0), (len(large), 7)]
         calls.clear()
@@ -1856,7 +1886,9 @@ def test_native_spatial_layers_match_dense_inference(distributed_device, monkeyp
     net = nn.Sequential(
         nn.Linear(63, 128), nn.SiLU(), nn.Linear(128, 180), nn.Unflatten(-1, (18, 10))
     ).to(x)
-    net[0].bias.copy_(torch.linspace(-900, 900, 128, device=device, dtype=x.dtype))
+    layer = net[0]
+    assert isinstance(layer, nn.Linear)
+    layer.bias.copy_(torch.linspace(-900, 900, 128, device=device, dtype=x.dtype))
     for n, expected in [(0, []), (997, []), (2141, [True]), (4123, [True, False])]:
         calls.clear()
         ref = net(x[:n])
@@ -1870,11 +1902,11 @@ def test_native_spatial_layers_match_dense_inference(distributed_device, monkeyp
             torch.testing.assert_close(actual, net(x[:n]), atol=0, rtol=0)
             assert calls == ([] if n < 64 else [True])
     calls.clear()
-    with net[2].register_forward_hook(lambda m, a, y: y + 1):
+    with net[2].register_forward_hook(output_hook(lambda y: y + 1)):
         torch.testing.assert_close(spatial_forward(net, x, "auto"), net(x), atol=0, rtol=0)
     assert not calls
     with pytest.raises(RuntimeError, match="matching spatial bias"):
-        op(x, net[0].weight.detach(), net[0].bias.detach()[:1], True)
+        op(x, layer.weight.detach(), layer.bias.detach()[:1], True)
     with pytest.raises(RuntimeError, match="FP64 inference"):
         op(x, net[0].weight, net[0].bias, True)
 
@@ -1907,13 +1939,14 @@ def test_occupied_projection_matches_fp64_dense_for_partial_tiles(native_namespa
         actual = op(a, w, b, occupation, order)
         torch.testing.assert_close(actual, ref, atol=1e-12, rtol=1e-13)
         assert not actual[~active].count_nonzero()
-    assert op(a[:0], w, b, occupation[:0], order).shape == (0, len(b))
-    with pytest.raises(RuntimeError, match="feature width"):
-        op(a[:, 1:].contiguous(), w[:, 1:].contiguous(), b, occupation, order)
-    with pytest.raises(RuntimeError, match="orbital columns"):
-        op(a, w, b, occupation, 3)
-    with pytest.raises(RuntimeError, match="contiguous"):
-        op(a, w, b, occupation.to(torch.int32), order)
+        if (width, order) == wide[-1]:
+            assert op(a[:0], w, b, occupation[:0], order).shape == (0, len(b))
+            with pytest.raises(RuntimeError, match="feature width"):
+                op(a[:, 1:].contiguous(), w[:, 1:].contiguous(), b, occupation, order)
+            with pytest.raises(RuntimeError, match="orbital columns"):
+                op(a, w, b, occupation, 3)
+            with pytest.raises(RuntimeError, match="contiguous"):
+                op(a, w, b, occupation.to(torch.int32), order)
 
 
 @pytest.mark.distributed
@@ -2014,14 +2047,17 @@ def test_spatial_projection_cancellation_across_retry_quadrants(distributed_devi
     from nqs_torch._kernels.triton.models.spatial import occupied_projection
 
     gen = torch.Generator(device=distributed_device).manual_seed(101)
-    opts = dict(dtype=torch.float64, device=distributed_device)
     rows, sites, order, sets = 67, 13, 5, 5
     occupied = torch.ones((rows, sites), device=distributed_device, dtype=torch.int64)
     occupied[1::2, 1:] = 0
     for width in (128, 320, 512):
-        x = torch.empty(rows, width, **opts).uniform_(0.125, 0.375, generator=gen)
-        w = torch.empty(sets * sites * order, width, **opts).uniform_(0.125, 0.375, generator=gen)
-        bias = torch.zeros(len(w), **opts)
+        x = torch.empty(rows, width, dtype=torch.float64, device=distributed_device).uniform_(
+            0.125, 0.375, generator=gen
+        )
+        w = torch.empty(
+            sets * sites * order, width, dtype=torch.float64, device=distributed_device
+        ).uniform_(0.125, 0.375, generator=gen)
+        bias = torch.zeros(len(w), dtype=torch.float64, device=distributed_device)
         x[:, 0] = w[:, 0] = 0.3125  # Both row scales are exactly one.
         threshold = 12288 * width * 2.0**-40
         exact = {}
@@ -2036,6 +2072,7 @@ def test_spatial_projection_cancellation_across_retry_quadrants(distributed_devi
             # Force the other half of this tile to retry without changing accepted dots.
             x[i ^ 16, 3] = 2.0**-80
         actual = occupied_projection(x, w, bias, occupied, order, 1 << 26)
+        assert actual is not None
         for pos, expected in exact.items():
             assert expected > threshold
             assert abs(Fraction(float(actual[pos])) - expected) <= 4 * 2**-53 * float(expected)
@@ -2083,6 +2120,7 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
     ).to(device)
     x = torch.randint(3, (4177, sites), device=device)
     net = model.backbone
+    assert isinstance(net, nn.Sequential)
     ref = net(x)
     monkeypatch.setattr(_native, "native_operator", lookup)
     out = spatial_forward(net, x, "auto", order=order, budget=1 << 30)
@@ -2094,7 +2132,7 @@ def test_occupied_projection_dispatch_and_fallback(distributed_device, monkeypat
         torch.testing.assert_close(
             spatial_forward(net, x, execution, order=order, budget=limit), ref, atol=0, rtol=0
         )
-    with net[-2].register_forward_hook(lambda m, a, v: v * 2):
+    with net[-2].register_forward_hook(output_hook(lambda v: v * 2)):
         torch.testing.assert_close(
             spatial_forward(net, x, "auto", order=order, budget=1 << 30), 2 * ref
         )
@@ -2216,7 +2254,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     ).to(distributed_device)
     h = SimpleNamespace(row_capacity=256, space=space)
 
-    def plan(budget, chunk="auto"):
+    def plan(budget, chunk: int | Literal["auto"] = "auto"):
         state = MultiState(
             space,
             model=model,
@@ -2227,7 +2265,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
             chunk_size=chunk,
             memory=MemoryPolicy(budget_bytes=budget),
         )
-        return state.prepare_memory_plan(h)
+        return required(state.prepare_memory_plan(h))
 
     large = (4 if arch == (7, 0) else 6) << 30
     for budget in (512 << 20, large):
@@ -2249,7 +2287,9 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
         for gib, old_tile in ((6, 65536), (10, 98304)):
             tuned = plan(gib << 30)
             with monkeypatch.context() as patch:
-                patch.setattr(model.state_columns()[0], "_memory_ordered_workspace", lambda _: 0)
+                patch.setattr(
+                    required(model.state_columns())[0], "_memory_ordered_workspace", lambda _: 0
+                )
                 fallback = plan(gib << 30)
                 patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
                 baseline = plan(gib << 30)
@@ -2293,6 +2333,7 @@ def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monke
     shift = 2 * torch.arange(12, device=device)
     codes = (space.index.unrank(ids) << shift).sum(1)
     order = model.packed_spatial_order()
+    assert order is not None
     ordered, _, _ = order(codes)
     rows = (ordered[:, None] >> shift) & 3
     scale = torch.linspace(-2, 2, len(rows), dtype=torch.float64, device=device)

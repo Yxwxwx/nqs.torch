@@ -73,6 +73,7 @@ def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | N
             )
             gen = torch.Generator(device="cpu").manual_seed(20261225)
             probe_rows = prior.sample(4, gen)
+    assert probe_rows is not None
     rows_cpu = probe_rows.detach().to(device="cpu", dtype=torch.int64)
     conn = H.connections(rows_cpu)
     h.update(_tensor_digest(rows_cpu).encode("utf-8"))
@@ -95,7 +96,7 @@ def _eval_single_amp(
     model: nn.Module, x: torch.Tensor, log_scale: float | torch.Tensor = 0.0
 ) -> torch.Tensor:
     """Evaluate node-safe single-state raw amplitude ``[B]``."""
-    amp_fn = getattr(model, "amplitude", None)
+    amp_fn: Callable[..., torch.Tensor] | None = getattr(model, "amplitude", None)
     if callable(amp_fn):
         out = amp_fn(x, log_scale=log_scale)
     else:
@@ -320,6 +321,8 @@ class LanczosWavefunction(nn.Module):
     at nodes) and ``amplitude([B, L], log_scale=s) -> [B]`` (``e^{-s} g(x)``).
     Never exposes ``n_states`` or ``conditional_log_probs``.
     """
+
+    coeffs: torch.Tensor
 
     def __init__(
         self,
@@ -1281,6 +1284,7 @@ class OneStepLanczos:
             u_cand: np.ndarray | None = None
             if fit["status"] == "ok":
                 u_cand = fit["coeffs"]
+                assert u_cand is not None
                 if self.deploy_mode == "deterministic":
                     cand_wf = LanczosWavefunction(
                         self.H,

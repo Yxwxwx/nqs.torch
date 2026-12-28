@@ -16,6 +16,8 @@ from nqs_torch.local_energy import apply_operator
 from nqs_torch.models import RNN, SpinAdaptedNNBF, SymmetryProjected
 from nqs_torch.models.spin import Couple, Spin
 
+from . import required
+
 
 class _TableWavefunction(nn.Module):
     """Exact table-backed wavefunction supporting complex/real amplitudes and autograd."""
@@ -233,7 +235,7 @@ def test_sym_3_unsigned_spin_chain_and_fermion_hole_input():
     assert amp_h.is_complex() and amp_h.shape == (len(all_h),)
     # Verify U_1 (P f) == chi_c3[1] (P f) on full 2x3 sector (400 determinants)
     y1 = all_h[:, perms_c3[1]]
-    s1 = proj_h._fermion_signs(y1.unsqueeze(0), 1, 2).squeeze(0)
+    s1 = required(proj_h._fermion_signs(y1.unsqueeze(0), 1, 2)).squeeze(0)
     u1_pf = s1 * proj_h.amplitude(y1)
     torch.testing.assert_close(u1_pf, chi_c3[1] * amp_h, atol=1e-11, rtol=1e-11)
 
@@ -327,7 +329,7 @@ def test_sym_5_complex_amplitudes_exact_cancellation_node_grad_and_fd():
 
     loss0 = _loss()
     loss0.backward()
-    grad_w = net.w.grad.detach().clone()
+    grad_w = required(net.w.grad).detach().clone()
     eps = 1e-6
     fd_w = torch.zeros_like(grad_w)
     with torch.no_grad():
@@ -351,6 +353,8 @@ def test_sym_5_complex_amplitudes_exact_cancellation_node_grad_and_fd():
     a_n = proj_n.amplitude(all_x)
     assert float(a_n.abs().max().item()) == 0.0
     (a_n.real.sum()).backward()
+    assert isinstance(proj_n.model, _TableWavefunction)
+    assert proj_n.model.values.grad is not None
     assert torch.isfinite(proj_n.model.values.grad.real).all()
     assert float(proj_n.model.values.grad.abs().max().item()) > 0.0
 
@@ -385,10 +389,10 @@ def test_sym_6_ar_capability_hidden_chunking_and_grad_parity():
     # Gradient parity between chunked and unchunked
     ar.zero_grad()
     (a1.abs().square().sum()).backward()
-    g1 = [p.grad.detach().clone() for p in ar.parameters()]
+    g1 = [required(p.grad).detach().clone() for p in ar.parameters()]
     ar.zero_grad()
     (a2.abs().square().sum()).backward()
-    g2 = [p.grad.detach().clone() for p in ar.parameters()]
+    g2 = [required(p.grad).detach().clone() for p in ar.parameters()]
     for t1, t2 in zip(g1, g2, strict=True):
         torch.testing.assert_close(t1, t2, atol=1e-12, rtol=1e-12)
 
@@ -792,7 +796,7 @@ def test_sym_9_qc_orbital_phases_spin_flip_and_abelian_pg(tmp_path: Path):
     loss = amp_nnbf.abs().pow(2).sum()
     loss.backward()
     p0 = next(iter(nnbf.parameters()))
-    g_auto = float(p0.grad.reshape(-1)[0].item())
+    g_auto = float(required(p0.grad).reshape(-1)[0].item())
     eps = 1e-6
     with torch.no_grad():
         orig = p0.reshape(-1)[0].item()

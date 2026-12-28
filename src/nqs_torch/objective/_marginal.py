@@ -200,9 +200,12 @@ def subspace_gram(family, layout, x, scales, psi, whitening, reduction, parallel
         states = state_columns(family)
         if states is None or len(states) != k:
             return None
-        heads = [amplitude_derivative_factors(state) for state in states]
-        if any(h is None or h.components != 1 for h in heads):
-            return None
+        heads = []
+        for state in states:
+            head = amplitude_derivative_factors(state)
+            if head is None or head.components != 1:
+                return None
+            heads.append(head)
         blocks = [pair for h in heads for pair in h.parameters]
         widths = [width for h in heads for width in h.widths]
         slices = _parameter_layout(layout.parameters, blocks, widths)

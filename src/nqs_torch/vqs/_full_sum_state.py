@@ -380,6 +380,7 @@ class FullSumState:
             )
             if rows.values.numel():
                 if self._selected is None:
+                    order = None
                     indices = self.space.index.rank(rows.states)
                 else:
                     if rows.row_offsets.diff().max() > self._row_bound:
@@ -392,7 +393,7 @@ class FullSumState:
                     output_size=rows.values.numel(),
                 )
                 values = rows.values
-                if self._selected is not None:
+                if order is not None:
                     keep = indices >= 0
                     bra, values, indices = bra[keep], values[keep], order[indices[keep]]
                 diagonal.index_add_(0, bra, values * amplitude[indices])

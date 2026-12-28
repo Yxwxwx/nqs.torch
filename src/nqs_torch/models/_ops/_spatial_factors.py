@@ -1,5 +1,7 @@
 """Row-wise spatial network inference and derivative factors."""
 
+from typing import TypeGuard
+
 import torch
 from torch import nn
 from torch.nn.modules import module
@@ -14,7 +16,7 @@ from nqs_torch.memory import _storage_bytes
 from nqs_torch.wavefunction import FactorLayout
 
 
-def _linear_fp64(layer, x, embedding=None):
+def _linear_fp64(layer, x, embedding=None) -> TypeGuard[nn.Linear]:
     features = 1 if embedding is None else embedding.shape[1]
     return (
         type(layer) is nn.Linear

@@ -73,6 +73,7 @@ def test_systematic_portable(distributed_device):
     v = torch.full((8,), 0.125, device=device, dtype=torch.float64)
     row = Connections(v[:1], x.new_tensor([0, 8]), x[:, None], v)
     _, _, sample = row_events(row, 1.0, 8, g, systematic=True)
+    assert sample is not None and sample.log_probability is not None
     torch.testing.assert_close(sample.states[:, 0].sort().values, x)
     torch.testing.assert_close(sample.values * (-sample.log_probability).exp(), torch.ones_like(v))
     after = g.get_state()

@@ -1596,6 +1596,7 @@ class NESMetropolis:
             # The graph captures one random-replica proposal. Bind all mutable
             # inputs to its staging buffers, including the shared column gauges.
             scales, moves, walkers = col_scales, changes, walker_ids
+            tally = None
             if capture is not None:
                 scales, tally = capture
                 moves = tally[1]
@@ -1636,15 +1637,18 @@ class NESMetropolis:
                             _check_move(cur_row, prop_raw, corr)
                             legal = space.contains(prop_raw)
                             prop_row = torch.where(legal[:, None], prop_raw, cur_row)
-                            if track_guide:
-                                prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
+                            prop_row_lr = (
+                                guide.log_probability(prop_row).to(torch.float64)
+                                if track_guide
+                                else None
+                            )
                     # Evaluate ONLY the single proposed replica row [n_chains, K]
                     new_phi_row = (
                         _eval_family_rows_scaled(family, prop_row, scales, chunk_size)
                         if replay_rows is None
                         else replay_rows(prop_row)
                     ).to(phi_state.dtype)
-                    if capture is not None and use_triton_born_step(cur_x):
+                    if tally is not None and use_triton_born_step(cur_x):
                         from nqs_torch._kernels.triton.sampler.metropolis import (
                             advance_born,
                             prepare_born,
@@ -1683,7 +1687,9 @@ class NESMetropolis:
                         prop_scales = row_scales.clone()
                         prop_scales[rows] = 0
                     prop_lr_sum = (
-                        lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr if track_guide else cur_lu
+                        lr_rows.sum(dim=1) - lr_rows[rows] + prop_row_lr
+                        if prop_row_lr is not None
+                        else cur_lu
                     )
                     prop_det_log = _det_log_abs_from_phi(
                         prop_phi, None, family, None, scales, chunk_size
@@ -1714,7 +1720,7 @@ class NESMetropolis:
                         row_retry |= carried_scale
                         retry = retry | carried_scale
                     retry = legal & retry
-                    if capture is None:
+                    if tally is None:
                         accepted = int(
                             torch.where(retry, n_chains + 1, accept.to(torch.int64)).sum().item()
                         )
@@ -1764,7 +1770,7 @@ class NESMetropolis:
                         cur_x = cur_x.clone()
                         cur_x[rows] = torch.where(accept[:, None], prop_row, cur_row)
                         phi_state = torch.where(accept[:, None, None], prop_phi, phi_state)
-                        if track_guide:
+                        if prop_row_lr is not None:
                             lr_rows = lr_rows.clone()
                             lr_rows[rows] = torch.where(accept, prop_row_lr, lr_rows[rows])
                         cur_lu = torch.where(accept, prop_lu, cur_lu)

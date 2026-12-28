@@ -16,6 +16,8 @@ from nqs_torch.sampler import ExactSampler, SampleBatch
 from nqs_torch.vqs import MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
+from . import required
+
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_bounded_sgd_preserves_direction_and_restores_cap(device):
@@ -482,8 +484,9 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
             vmc = build(MemoryPolicy(1 << 30))
             vmc.preconditioner = solver_type(0.1, memory_budget_bytes=cap)
             result = vmc.step()
+            assert result.solver_residual is not None
             assert result.solver_residual < 1e-12
-            resolved = vmc.state.memory_report()["plan"]
+            resolved = required(vmc.state.memory_report())["plan"]
             assert resolved["derivative_budget_bytes"] > 1 << 28
             assert resolved["solver_budget_bytes"] == (cap or resolved["derivative_budget_bytes"])
             assert vmc.preconditioner.memory_budget_bytes == cap

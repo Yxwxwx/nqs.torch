@@ -10,6 +10,8 @@ from nqs_torch.hamiltonian import Connections
 class _TableState(nn.Module):
     """Complete finite-space complex amplitude table for independent math oracles."""
 
+    real_amplitudes: bool
+
     def __init__(self, space, real_init, imag_init=None):
         super().__init__()
         self.space = space

@@ -157,7 +157,7 @@ class MetropolisSampler:
         return sampler
 
     @property
-    def sampling_key(self):
+    def sampling_key(self) -> tuple[object, ...]:
         """Changes to the transition law invalidate a state's current draw."""
         return (
             id(self.space),

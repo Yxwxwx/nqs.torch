@@ -426,7 +426,7 @@ class MultiState:
             design_unit_rows = local_rows
             design_cols_per_unit = 1
 
-        if columns:
+        if columns and objective is not None:
             if tuples:
                 raise TypeError("a physical-column objective cannot use tuple sampling")
             if not is_exact and objective.sampling == "independent":
@@ -595,6 +595,7 @@ class MultiState:
         if (
             marginal
             and neighbor_workspace
+            and preconditioner is not None
             and getattr(preconditioner, "_replicated_tangent", False)
         ):
             cap = preconditioner.memory_budget_bytes

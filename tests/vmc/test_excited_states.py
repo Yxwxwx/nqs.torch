@@ -79,6 +79,7 @@ from nqs_torch.sampler import (
 )
 from nqs_torch.vqs import MultiState
 
+from . import required
 from ._dense import _DenseOp, _independent_spin_square, _TableState
 
 
@@ -104,6 +105,7 @@ def _external_tangent_step(parallel, device):
     )
     objective = NES()
     ev = objective.evaluate(h, state, need_tangent=True)
+    assert ev.tangent is not None
     design = ev.tangent.design_matrix()
     matrix = parallel.sum_(design.T @ design)
     matrix.diagonal().add_(0.125)
@@ -147,7 +149,9 @@ def _external_tangent_step(parallel, device):
     torch.testing.assert_close(nn.utils.parameters_to_vector(model.parameters()), before)
     solver.invalid = False
     report = engine.step()
+    assert report.solver_residual is not None
     assert report.solver_residual < 1e-12 and report.solver_iterations == 1
+    assert state._memory_plan is not None
     assert state._memory_plan["estimated_design_bytes"] == 0
     assert state._memory_plan["solver_extra_bytes"] == solver.workspace
     torch.testing.assert_close(
@@ -4567,20 +4571,26 @@ def test_external_sampler_and_fixed_batch_workspace():
     objective = NES(born_estimator="marginal")
     for real, rows in [(False, 48), (True, 24)]:
         for column in model.states:
+            assert isinstance(column, _TableState)
             column.real_amplitudes = real
         plan = state.plan_memory(op, objective=objective, preconditioner=MinSR(), need_tangent=True)
+        assert plan is not None
         assert plan["physical_eval_rows_local"] == 12 and plan["design_rows_local"] == rows
         assert plan["solver_extra_bytes"] == 24 * rows**2
         ev = objective.evaluate(op, state, need_tangent=True)
+        assert ev.tangent is not None
         assert ev.tangent.design_matrix().shape[0] == rows
     physical = state.plan_memory(op, objective=JointPenalty())
+    assert physical is not None
     assert physical["physical_eval_rows_local"] == 6
     state.set_fixed_batch(batch)
     frozen = state.prepare_memory_plan(op, n_samples=1, objective=objective)
+    assert frozen is not None
     assert frozen["physical_eval_rows_local"] == 12
     assert frozen["resident_bytes"] - plan["resident_bytes"] == bank.nbytes + 2 * weights.nbytes
     state.set_fixed_batch(MeasureBatch(bank[:5, 0], weights[:5], weights=weights[:5]))
     fixed = state.plan_memory(op, objective=JointPenalty())
+    assert fixed is not None
     assert fixed["physical_eval_rows_local"] == 5
     assert fixed["resident_bytes"] - plan["resident_bytes"] == bank.nbytes + weights.nbytes
 
@@ -4598,6 +4608,7 @@ def test_inherited_solver_workspace_and_dense_limit():
     space = Space([[Q(groups=())] * 4])
     model = StateCollection([_TableState(space, range(4)), _TableState(space, range(1, 5))])
     for column in model.states:
+        assert isinstance(column, _TableState)
         column.real_amplitudes = True
     op = _DenseOp(space, np.eye(4))
     state = MultiState(
@@ -4605,7 +4616,9 @@ def test_inherited_solver_workspace_and_dense_limit():
     )
 
     def plan(solver):
-        return state.plan_memory(op, objective=NES(), preconditioner=solver, need_tangent=True)
+        return required(
+            state.plan_memory(op, objective=NES(), preconditioner=solver, need_tangent=True)
+        )
 
     dense = plan(Direct())
     assert dense["solver_extra_bytes"] == 24 * 8**2
@@ -4633,7 +4646,7 @@ def test_adaptive_moment_initialization_survives_rollback_and_resume(monkeypatch
     seen = []
 
     class Observe(NES):
-        def evaluate(self, H, state, *, need_tangent, diagnostics=True):
+        def evaluate(self, H, state, *, need_tangent=False, diagnostics=True):
             seen.append(_dispatch.spatial_tile_rows(ada))
             assert _dispatch.spatial_tile_rows(volta) == 24576
             with _dispatch.graph_kernels():
@@ -4678,8 +4691,10 @@ def test_snapshot_tracks_gradient_views_and_live_optimizer_buffers(distributed_d
     opt = torch.optim.AdamW(model.parameters(), amsgrad=True)
     op = _DenseOp(space, np.eye(4))
     size = model.re.nbytes
+    assert isinstance(model.view, torch.Tensor)
     copies = size + model.view.nbytes
     cold = state.plan_memory(op, optimizer=opt)
+    assert cold is not None
     assert cold["resident_bytes"] == size
     assert cold["optimizer_initial_state_bytes"] == cold["optimizer_bytes"] >= 3 * size
     assert cold["snapshot_bytes"] == copies
@@ -4688,13 +4703,14 @@ def test_snapshot_tracks_gradient_views_and_live_optimizer_buffers(distributed_d
     opt.step()
     live = sum(t.nbytes for t in opt.state[model.re].values() if t.device == state.device)
     warm = state.plan_memory(op, optimizer=opt)
+    assert warm is not None
     assert warm["optimizer_initial_state_bytes"] == 0
     assert warm["optimizer_bytes"] == live
     assert warm["snapshot_bytes"] == copies + size + live
     assert (
         warm["stage_peaks_bytes"]["update"] == size + warm["snapshot_bytes"] + backing.nbytes + live
     )
-    assert state.plan_memory(op, optimizer=opt, atomic_step=False)["snapshot_bytes"] == 0
+    assert required(state.plan_memory(op, optimizer=opt, atomic_step=False))["snapshot_bytes"] == 0
 
 
 def test_memory_and_execution_paths(monkeypatch):

@@ -139,17 +139,27 @@ def test_replay_random_born(distributed_device):
         prev = None
         for _ in range(2):
             old = rng.get_state()
-            kw = dict(n_tuples=32, state=prev, parallel=parallel)
-            batch, st = sampler.sample_tuples(space, model, generator=rng, _row_graph=graph, **kw)
+            batch, st = sampler.sample_tuples(
+                space,
+                model,
+                generator=rng,
+                _row_graph=graph,
+                n_tuples=32,
+                state=prev,
+                parallel=parallel,
+            )
             info = sampler.diagnostics.copy()
             other = torch.Generator(device=device).set_state(old)
-            ref, expected = sampler.sample_tuples(space, model, generator=other, **kw)
+            ref, expected = sampler.sample_tuples(
+                space, model, generator=other, n_tuples=32, state=prev, parallel=parallel
+            )
             assert info.pop("trajectory_graph") == (not zeros)
             expected_info = sampler.diagnostics.copy()
             assert not expected_info.pop("trajectory_graph")
             assert info == expected_info
             torch.testing.assert_close(batch.configurations, ref.configurations, atol=0, rtol=0)
             torch.testing.assert_close(batch.log_measure, ref.log_measure, atol=1e-12, rtol=1e-12)
+            assert st is not None and expected is not None
             assert st.accepted == expected.accepted and st.attempts == expected.attempts
             assert torch.equal(rng.get_state(), other.get_state())
             prev = st

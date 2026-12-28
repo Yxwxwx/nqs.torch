@@ -7,6 +7,8 @@ import torch.distributed as dist
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.objective._marginal import marginal_rows
 
+from . import required
+
 
 @pytest.mark.distributed
 def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
@@ -69,6 +71,7 @@ def test_column_pivot_inverse_on_current_stream(distributed_device, monkeypatch)
         monkeypatch.setattr(_native, "native_operator", lambda device, name: run)
         inv = _inverse_pivot(factor, pivot_operator(gram[None]))
         assert calls == [True]
+        assert inv is not None
         torch.testing.assert_close(inv, inv.T, rtol=0, atol=0)
         torch.testing.assert_close(
             gram @ inv, torch.eye(n, device=device, dtype=gram.dtype), rtol=1e-11, atol=1e-11
@@ -100,6 +103,7 @@ def test_blocked_pivot_against_low_rank_inverse(distributed_device):
             small = x.T @ x
             small.diagonal().add_(0.5)
             expected = 2 * (eye - x @ torch.linalg.solve(small, x.T))
+            assert inv is not None
             torch.testing.assert_close(inv, inv.T, rtol=0, atol=0)
             torch.testing.assert_close(inv, expected, rtol=1e-11, atol=1e-12)
 
@@ -125,7 +129,9 @@ def test_column_elimination_matches_explicit_design(distributed_device):
         rhs = torch.randn_like(matrix[0])
         ref = torch.linalg.solve(matrix, rhs)
         for amplitude in (1.0, 1e-200):
-            maximum, result, square, steps = solve_column_gram(gram, rhs * amplitude, shift, 1e-8)
+            maximum, result, square, steps = required(
+                solve_column_gram(gram, rhs * amplitude, shift, 1e-8)
+            )
             assert steps == 1
             torch.testing.assert_close(result / amplitude, ref, rtol=2e-11, atol=2e-11)
             torch.testing.assert_close(maximum, peak, rtol=1e-13, atol=1e-13)
@@ -140,21 +146,22 @@ def test_column_correction_keeps_small_rhs_and_iteration_cap(distributed_device)
     from nqs_torch.gradient._amplitude import ColumnGram
     from nqs_torch.optimizer._gram import solve_column_gram
 
-    opts = dict(device=distributed_device, dtype=torch.float64)
     g = torch.Generator(device=distributed_device).manual_seed(8901)
     n, k, shift = 17, 4, 0.002
-    d = torch.randn(k, n, 7, **opts, generator=g)
-    w = torch.eye(k, **opts)
+    d = torch.randn(k, n, 7, device=distributed_device, dtype=torch.float64, generator=g)
+    w = torch.eye(k, device=distributed_device, dtype=torch.float64)
     w[0, 1] = 0.125
     w[3, 2] = -0.075
     gram = ColumnGram(d @ d.mT, w, 1 / k, lambda: pytest.fail("dense Gram"))
-    rhs = torch.randn(n * k, **opts, generator=g)
+    rhs = torch.randn(n * k, device=distributed_device, dtype=torch.float64, generator=g)
     design = torch.einsum("hip,hj->ijhp", d, w).reshape(n * k, -1) / k**0.5
-    a = design @ design.T + shift * torch.eye(n * k, **opts)
+    a = design @ design.T + shift * torch.eye(n * k, device=distributed_device, dtype=torch.float64)
     expected = torch.linalg.solve(a, rhs)
     assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=2) is None
     for amplitude in (1.0, 1e-200):
-        _, result, _, steps = solve_column_gram(gram, rhs * amplitude, shift, 1e-8, max_steps=20)
+        _, result, _, steps = required(
+            solve_column_gram(gram, rhs * amplitude, shift, 1e-8, max_steps=20)
+        )
         assert 2 < steps <= 20
         torch.testing.assert_close(result / amplitude, expected, atol=2e-9, rtol=2e-11)
     w[0, 1] = 0.6
@@ -199,6 +206,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         ("relative", "auto", True),
         ("relative", "cholesky", True),
     ):
+        assert mode in ("absolute", "relative") and solver in ("cholesky", "auto", "refine32")
         shift = 0.05 if mode == "absolute" else 0.05 * matrix.trace() / 7
         ref = design.T @ torch.linalg.solve(
             matrix + shift * torch.eye(21, device=d.device, dtype=d.dtype), rhs
@@ -222,6 +230,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         )
         assert len(dense_calls) == int(reject and solver == "cholesky")
         assert (actual.iterations > 1) == (solver != "cholesky" and not reject)
+        assert actual.independently_recomputed_residual is not None
         assert actual.independently_recomputed_residual < 1e-11
         torch.testing.assert_close(actual.direction, ref, rtol=1e-11, atol=1e-11)
 

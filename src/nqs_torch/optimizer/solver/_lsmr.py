@@ -70,6 +70,7 @@ def lsmr(
     rho = rho_bar = cosine = alpha.new_ones(())
     sine = alpha.new_zeros(())
     threshold = rhs.norm() * tolerance
+    step, residual = 0, float("inf")
     for step in range(1, max_steps + 1):
         # Golub-Kahan bidiagonalization of B, with its identity block implicit.
         u, r, beta = normalize(forward(v) - alpha * u, ridge * v - alpha * r)

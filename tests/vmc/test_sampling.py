@@ -745,6 +745,7 @@ def test_parallel_tempering_marginals(distributed_device):
 
     samples, state = sampler.sample(model, n_samples=32768, generator=rng)
     torch.testing.assert_close(samples.log_psi, model(samples.configurations), atol=0, rtol=0)
+    assert state is not None
     assert samples.configurations.double().mean().item() == pytest.approx(0.9, abs=0.015)
     torch.testing.assert_close(
         state.configurations.view(3, -1).double().mean(1),
@@ -759,6 +760,7 @@ def test_parallel_tempering_marginals(distributed_device):
 
     initial = sampler.initial_state([0], device=distributed_device)
     samples, state = sampler.sample(nodal, n_samples=4097, generator=rng, state=initial)
+    assert state is not None
     assert not samples.configurations.any()
     assert state.configurations.view(3, -1)[-1].any()
     for betas in ((1,), (0, 1), (1, 0.5, 0.5), (1, -1)):

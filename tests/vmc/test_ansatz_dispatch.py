@@ -101,6 +101,7 @@ def test_frozen_column_probe_rescales_an_opted_in_signed_batch_only():
     from nqs_torch.wavefunction import reusable_signed_logs
 
     class Signed(torch.nn.Module):
+        logs: torch.Tensor
         n_states = 2
 
         def forward(self, x):

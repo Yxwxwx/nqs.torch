@@ -4,7 +4,7 @@ from math import comb, sqrt
 
 import numpy as np
 
-from ._cg_tree import Spin, compact, string_coefficient
+from ._cg_tree import Couple, Spin, compact, string_coefficient
 
 
 def real_interpolation(tree, two_sz, max_terms, budget):
@@ -60,7 +60,14 @@ def singlet_quadrature(tree, two_sz, max_terms, budget):
     if (
         tree.two_s
         or two_sz
-        or (tree.slots and not (isinstance(tree.left, Spin) and isinstance(tree.right, Spin)))
+        or (
+            tree.slots
+            and not (
+                isinstance(tree, Couple)
+                and isinstance(tree.left, Spin)
+                and isinstance(tree.right, Spin)
+            )
+        )
     ):
         raise ValueError("singlet_quadrature requires two symmetric blocks coupled to a singlet")
     n = tree.slots // 2

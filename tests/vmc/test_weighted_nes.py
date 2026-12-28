@@ -14,6 +14,8 @@ from nqs_torch.optimizer import MinSR, solve_natural_gradient
 from nqs_torch.sampler import ExactSum, NESMetropolis, TupleBatch
 from nqs_torch.vqs import MultiState
 
+from . import required
+
 
 class Head(nn.Module):
     def __init__(self, v):
@@ -70,6 +72,7 @@ def check(device, parallel):
             [v.flatten() for v in torch.autograd.grad(value, tuple(model.parameters()))]
         )
         for mode in ["exact", "guided"] if node else ["exact", "born", "guided"]:
+            assert mode in ("exact", "born", "guided")
             state = MultiState(
                 space,
                 model=model,
@@ -93,6 +96,7 @@ def check(device, parallel):
             ev = objective.evaluate(Dense(space, h), state, need_tangent=True, diagnostics=False)
             torch.testing.assert_close(ev.loss, value, atol=1e-11, rtol=1e-11)
             torch.testing.assert_close(ev.force, expected, atol=1e-9, rtol=1e-9)
+            assert ev.tangent is not None and ev.target is not None
             x = ev.tangent.design_matrix()
             torch.testing.assert_close(
                 parallel.sum_(x.T @ ev.target), expected, atol=1e-9, rtol=1e-9
@@ -218,6 +222,7 @@ def test_real_weighted_roots(distributed_device):
         op = Dense(space, h)
         weights = [1.5, 1.0, 0.75, 0.25][:k]
         ev = NES(root_weights=weights).evaluate(op, state, need_tangent=True)
+        assert ev.tangent is not None and ev.target is not None
         x = ev.tangent.design_matrix()
         v = torch.arange(1.0, len(ev.force) + 1, device=device, dtype=h.dtype)
         torch.testing.assert_close(ev.tangent.jvp(v).flatten(), x @ v, atol=1e-9, rtol=1e-9)
@@ -238,6 +243,7 @@ def test_real_weighted_roots(distributed_device):
         )
         doubled = NES(root_weights=2 * w).evaluate(op, state, need_tangent=True)
         torch.testing.assert_close(doubled.force, 2 * ev.force)
+        assert doubled.tangent is not None
         torch.testing.assert_close(doubled.tangent.design_matrix(), x)
 
 
@@ -278,7 +284,7 @@ def test_value_precision_across_heads_and_updates(distributed_device):
         )
 
     state = build(torch.float32)
-    assert len(state.precision_report()["effective"]) == 2
+    assert len(required(state.precision_report())["effective"]) == 2
     ref = build(None)
     op = Dense(space, h.real.contiguous())
     obj = NES(root_weights=(1.5, 0.75))
@@ -301,7 +307,7 @@ def test_nonfinite_energy_aborts_both_ranks(distributed_device):
     from nqs_torch.driver import ExcitedVMC
 
     class FaultyNES(NES):
-        field = None
+        field: str | None = None
 
         def evaluate(self, *args, diagnostics=True, **kwargs):
             result = super().evaluate(*args, diagnostics=diagnostics, **kwargs)
@@ -374,6 +380,7 @@ def test_marginal_volume_measure(distributed_device):
         ev = obj.evaluate(Dense(space, h), state, need_tangent=True, diagnostics=False)
         torch.testing.assert_close(ev.loss, value, atol=2e-10, rtol=2e-10)
         torch.testing.assert_close(ev.force, force, atol=2e-10, rtol=2e-10)
+        assert ev.tangent is not None and ev.target is not None
         x = ev.tangent.design_matrix()
         torch.testing.assert_close(
             ev.tangent.adjoint_euclidean(ev.target), force, atol=2e-10, rtol=2e-10

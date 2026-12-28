@@ -33,7 +33,7 @@ def test_singlet_triplet_and_charge_entropy(distributed_device):
         dense = rows.diagonal.diag().to(v)
         dense[[0, 1], [1, 0]] = rows.values.to(v)
         for sign, energy in zip((-1, 1), expected, strict=True):
-            v[1] = sign * 1j
+            v[1] = v.new_tensor(sign * 1j)
             torch.testing.assert_close(dense @ v, energy * v, atol=1e-14, rtol=0)
     with pytest.raises(ValueError, match="distinct"):
         ConfigurationDistribution(space, x[[1, 1]], v[:2])

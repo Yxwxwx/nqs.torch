@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from itertools import accumulate
 from math import isfinite
 from operator import index
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -56,6 +56,10 @@ def _require_workspace(work, budget, device, parallel):
 @dataclass(frozen=True)
 class _EnergySR:
     """Weight the phase velocity of a single-state energy target, leaving the QGT intact."""
+
+    if TYPE_CHECKING:
+        diag_shift: float
+        memory_budget_bytes: int | Literal["auto"] | None = field(init=False)
 
     phase_scale: float = field(default=1.0, kw_only=True)
 
@@ -167,7 +171,7 @@ class SR(_EnergySR):
     def _solve_groups(self, qgt, sizes, local_samples, rhs, target, budget, *, correction=None):
         """Solve independent diagonal blocks with one ridge per block."""
         groups = self.layer_groups
-        if sum(map(len, groups)) != len(sizes) or not all(sizes):
+        if groups is None or sum(map(len, groups)) != len(sizes) or not all(sizes):
             raise ValueError("layer_groups must cover all nonempty trainable tensors")
         parallel, design = qgt.parallel, qgt.design
         samples = sum(parallel.row_counts(local_samples, design.device))
@@ -813,7 +817,6 @@ class MatrixFreeSR(_EnergySR):
             refreshes = state["refreshes"]
             if type(refreshes) is not int or refreshes < 1 or state["step"] >= step:
                 raise ValueError("invalid trace cache or uncommitted step")
-        scale = previous
         if previous is None or step % update_interval == 0:
             generator = torch.Generator(device="cpu").manual_seed((seed + refreshes) % 2**63)
             start = sum(counts[: parallel.rank])
@@ -832,6 +835,8 @@ class MatrixFreeSR(_EnergySR):
             if previous is not None:
                 scale = previous**0.5 * scale**0.5
             refreshes += 1
+        else:
+            scale = previous
         shift = diagonal_shift(diagonal_shift(self.diag_shift) * scale)
         return replace(self, damping_mode="absolute", diag_shift=shift), dict(
             scale=scale, signature=signature, refreshes=refreshes, step=step

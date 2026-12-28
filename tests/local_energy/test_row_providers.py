@@ -121,6 +121,7 @@ def test_automatic_ordered_values_keep_caps_and_restore_all_rows(distributed_dev
         (13, True, 13),
         ("auto", False, 4096),
     ):
+        assert isinstance(chunk, int) or chunk == "auto"
         info = {}
         y = local_energy(
             h,
@@ -365,9 +366,9 @@ def test_signed_polar_tiles_recover_only_nonfinite_batches(distributed_device):
     rows = torch.arange(2053, device=device).reshape(-1, 1)
     logs = torch.randn((len(rows), 3), device=device, generator=gen, dtype=torch.complex128)
     logs.imag[::13] *= 1e28
-    logs[8, 1] = complex(-torch.inf, torch.inf)
-    logs[1427, 0] = complex(0, torch.inf)
-    logs[-1, 2] = complex(-torch.inf, 0)
+    logs[8, 1] = logs.new_tensor(complex(-torch.inf, torch.inf))
+    logs[1427, 0] = logs.new_tensor(complex(0, torch.inf))
+    logs[-1, 2] = logs.new_tensor(complex(-torch.inf, 0))
 
     class Signed:
         n_states = 3
@@ -385,7 +386,7 @@ def test_signed_polar_tiles_recover_only_nonfinite_batches(distributed_device):
     unit, scale = _eval_family_polar_no_grad(model, rows, 1024, reader=model)
     torch.testing.assert_close((unit, scale), expected, atol=2e-15, rtol=2e-15)
     assert unit[8, 1] == 0 and scale[-1, 2] == 0
-    logs[1932, 0] = complex(-torch.inf, torch.nan)
+    logs[1932, 0] = logs.new_tensor(complex(-torch.inf, torch.nan))
     with pytest.raises(NumericalValueError, match="NaN log amplitudes"):
         _eval_family_polar_no_grad(model, rows, 1024, reader=model)
 

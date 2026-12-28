@@ -98,7 +98,7 @@ def _bounded_minsr(
     if gram is not None:
         if solver.damping_mode == "relative":
             count = sum(parallel.row_counts(_samples(tangent, len(local_target)), rhs.device))
-            shift = before_collective(lambda: relative_shift(shift, gram.trace(), count))
+            shift = before_collective(lambda gram=gram: relative_shift(shift, gram.trace(), count))
         solution, iterations = None, 1
         if isinstance(gram, ColumnGram):
             args = parallel, rhs.device, gram, rhs, shift, solver.tolerance

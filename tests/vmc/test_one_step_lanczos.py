@@ -457,7 +457,7 @@ def test_lanczos_7_save_reload_wrong_h_and_estimate_only_guard(tmp_path: Path):
     assert res_eo.selected == "bare" and res_eo.state.is_bare and res_eo.candidate_state is None
 
 
-def test_lanczos_8_non_enumeration_memory_guard_and_multistate_rejection():
+def test_lanczos_8_non_enumeration_memory_guard_and_multistate_rejection(monkeypatch):
     """Forbids full-sector unrank in MC mode, rejects method='direct' and multi-state inputs."""
     H_qc = _build_h4_qc(81)
     torch.manual_seed(82)
@@ -505,8 +505,8 @@ def test_lanczos_8_non_enumeration_memory_guard_and_multistate_rejection():
             raise RuntimeError(f"FORBIDDEN: unrank({len(keys)}) in MC mode")
         return orig_unrank(keys)
 
-    H_qc.space.index.unrank = _forbid
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(H_qc.space.index, "unrank", _forbid)
         res = OneStepLanczos(
             H_qc,
             method="exact",
@@ -520,5 +520,3 @@ def test_lanczos_8_non_enumeration_memory_guard_and_multistate_rejection():
             thin=1,
         ).solve(net, seed=83, exact=False)
         assert res.state is not None
-    finally:
-        H_qc.space.index.unrank = orig_unrank

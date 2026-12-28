@@ -386,6 +386,8 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
     from nqs_torch.estimator import _refinement as msr
 
     class _Table(torch.nn.Module):
+        values: torch.Tensor
+
         def __init__(self, vals):
             super().__init__()
             self.register_buffer("values", torch.as_tensor(vals))

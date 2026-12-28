@@ -79,6 +79,7 @@ def _spin_rows(x, diagonal, counts, alpha_only, beta_only, cross=None):
     b, n_sites = x.shape
     device = x.device
     weight = 1.0 if cross is None else 0.5
+    pair_mask = None
     if cross is not None:
         pair_mask = alpha_only[:, :, None] & beta_only[:, None, :]
         pair_mask &= cross
@@ -95,7 +96,7 @@ def _spin_rows(x, diagonal, counts, alpha_only, beta_only, cross=None):
             values=torch.empty(0, dtype=torch.float64, device=device),
         )
 
-    if cross is None:
+    if pair_mask is None:
         pair_mask = alpha_only[:, :, None] & beta_only[:, None, :]
     row_idx, p_idx, q_idx = pair_mask.nonzero(as_tuple=True)
     out_states = x[row_idx].clone()

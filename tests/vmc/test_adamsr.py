@@ -57,6 +57,7 @@ def check(device, parallel, grouped):
     opt = optimizer()
     theta = j.new_zeros(5)
     m, v = theta.clone(), theta.clone()
+    estimate = None
     for step in range(1, 11):
         values = e.roll(step)
         mean = w @ values
@@ -93,7 +94,8 @@ def check(device, parallel, grouped):
             state = deepcopy(opt.state_dict())
             opt = optimizer()
             opt.load_state_dict(state)
-    bad = MonteCarloEstimate(estimate.samples, values[ids] + 1j, w[ids], mean)
+    assert estimate is not None
+    bad = MonteCarloEstimate(estimate.samples, estimate.values + 1j, w[ids], estimate.mean)
     with pytest.raises(ValueError, match="real log derivatives"):
         opt.direction(model, bad, None, chunk_size=3, parallel=parallel)
     with pytest.raises(RuntimeError, match="fresh solve"):

@@ -13,6 +13,8 @@ from nqs_torch.optimizer._excited_solver import solve_natural_gradient
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
+from . import required
+
 
 @pytest.mark.distributed
 @torch.no_grad()
@@ -36,11 +38,14 @@ def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, mon
     from nqs_torch.optimizer import _ntk
 
     parallel = SampleParallel(dist.group.WORLD)
-    options = dict(dtype=torch.float64, device=distributed_device)
-    x = torch.tensor([[1, 0], [0, 1], [1, 0], [2, 1], [2, 1], [1, 0]], **options)
-    rhs = torch.tensor([0, 1, -3, 2, -4, 7], **options)
+    x = torch.tensor(
+        [[1, 0], [0, 1], [1, 0], [2, 1], [2, 1], [1, 0]],
+        dtype=torch.float64,
+        device=distributed_device,
+    )
+    rhs = torch.tensor([0, 1, -3, 2, -4, 7], dtype=torch.float64, device=distributed_device)
     gram = x @ x.T
-    eye = torch.eye(len(x), **options)
+    eye = torch.eye(len(x), dtype=torch.float64, device=distributed_device)
     solve = _ntk.solve_repeated_gram
     assert solve(eye, rhs, 0.1, 1e-8) is None
     answer = solve(gram, rhs, 0.1, 1e-8)
@@ -55,7 +60,7 @@ def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, mon
         return None if parallel.rank == 0 else torch.zeros_like(rhs)
 
     monkeypatch.setattr(_ntk, "solve_repeated_gram", decline)
-    w = torch.arange(1, len(x) + 1, **options)
+    w = torch.arange(1, len(x) + 1, dtype=torch.float64, device=distributed_device)
     w /= w.sum()
     design = (x - w @ x) * w.sqrt()[:, None]
     expected = torch.linalg.solve(design @ design.T + 0.1 * eye, rhs)
@@ -72,21 +77,22 @@ def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_devi
     from nqs_torch._dispatch import initial_moment_scope
     from nqs_torch.optimizer import _gram, _ntk
 
-    for kwargs in (
-        {"preconditioner": "jacobi"},
-        {"gram_storage": "sharded"},
-        {"gram_storage": "auto"},
+    for build in (
+        lambda: MinSR(solver="refine32", preconditioner="jacobi"),
+        lambda: MinSR(solver="refine32", gram_storage="sharded"),
+        lambda: MinSR(solver="refine32", gram_storage="auto"),
     ):
         with pytest.raises(ValueError, match="refine32"):
-            MinSR(solver="refine32", **kwargs)
+            build()
     parallel = SampleParallel(dist.group.WORLD)
-    opts = dict(dtype=torch.float64, device=distributed_device)
-    x = torch.arange(17 * 4, **opts).view(17, 4).cos()
-    weights = torch.arange(1, 18, **opts)
+    x = torch.arange(17 * 4, dtype=torch.float64, device=distributed_device).view(17, 4).cos()
+    weights = torch.arange(1, 18, dtype=torch.float64, device=distributed_device)
     weights /= weights.sum()
     rhs = x[:, 0]
     design = (x - weights @ x) * weights.sqrt()[:, None]
-    matrix = design @ design.T + torch.eye(len(x), **opts) * 0.17
+    matrix = (
+        design @ design.T + torch.eye(len(x), dtype=torch.float64, device=distributed_device) * 0.17
+    )
     ref = torch.linalg.solve(matrix, rhs)
     saved = matrix.clone()
     assert _gram.refine_gram(matrix, rhs, 1e-8, 8) is None
@@ -97,11 +103,11 @@ def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_devi
         assert not _gram.use_gram_refinement(wide)
     monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
     assert _gram.refine_gram(matrix, rhs, 1e-8, 1) is None
-    singular = torch.ones((2, 2), **opts)
+    singular = torch.ones((2, 2), dtype=torch.float64, device=distributed_device)
     singular.diagonal().add_(1e-12)
     assert _gram.refine_gram(singular, rhs[:2], 1e-8, 8) is None
     for scale in (1.0, 1e-200, 0.0):
-        direction, iterations = _gram.refine_gram(matrix, rhs * scale, 1e-8, 8)
+        direction, iterations = required(_gram.refine_gram(matrix, rhs * scale, 1e-8, 8))
         assert 1 <= iterations <= 8
         torch.testing.assert_close(
             direction / (scale or 1), ref if scale else ref * 0, rtol=2e-12, atol=2e-12
@@ -263,13 +269,15 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
 
     parallel = SampleParallel(dist.group.WORLD)
     n = 3616  # A final short panel.
-    opts = dict(dtype=torch.float64, device=distributed_device)
-    positions = torch.arange(n, **opts)
+    positions = torch.arange(n, dtype=torch.float64, device=distributed_device)
     rhs = positions.sin()
     if not _gram.use_panel_cholesky(rhs[:, None].expand(n, n), rhs):
         pytest.skip("Ada panel Cholesky")
     generator = torch.Generator(device=distributed_device).manual_seed(179)
-    design = torch.randn((n, 47), **opts, generator=generator) / 8
+    design = (
+        torch.randn((n, 47), dtype=torch.float64, device=distributed_device, generator=generator)
+        / 8
+    )
     matrix = design @ design.T
     shift = 0.125
     matrix.diagonal().add_(shift)
@@ -482,8 +490,12 @@ def check_relative(device, parallel):
         )
         for result in (single, multi):
             torch.testing.assert_close(result.direction, expected, rtol=1e-9, atol=1e-10)
-        with pytest.raises(ValueError, match="damping_mode"):
-            type(solver)(damping_mode="invalid")
+
+
+@pytest.mark.parametrize("solver", [SR, MinSR, MatrixFreeSR])
+def test_invalid_damping_mode(solver):
+    with pytest.raises(ValueError, match="damping_mode"):
+        solver(damping_mode="invalid")
 
 
 def test_relative():
@@ -592,7 +604,9 @@ def test_factored_relative_trace(distributed_device, monkeypatch):
         MinSR(0.1, damping_mode="relative"),
         MinSR(0.1, damping_mode="relative", gram_storage="sharded", solver="cg", tolerance=1e-10),
     ):
-        result, force = solver._direction_with_force(model, est, chunk_size=2, parallel=parallel)
+        result, force = required(
+            solver._direction_with_force(model, est, chunk_size=2, parallel=parallel)
+        )
         torch.testing.assert_close(force, rhs, rtol=1e-9, atol=1e-10)
         torch.testing.assert_close(result.direction, expected, rtol=1e-8, atol=1e-9)
 

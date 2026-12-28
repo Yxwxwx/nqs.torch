@@ -102,7 +102,7 @@ def evaluate_raw_columns(
     if ls_t.ndim == 1 and len(ls_t) == n_states and n_states > 1:
         ls_t = ls_t[None, :]
     scale_t = log_scale_axes(ls_t, n, n_states, x.device)
-    amp_fn = getattr(model, "amplitude", None)
+    amp_fn: Callable[..., torch.Tensor] | None = getattr(model, "amplitude", None)
 
     def _eval_chunk(xb: torch.Tensor, sb: torch.Tensor) -> torch.Tensor:
         if not is_multi:
@@ -162,6 +162,19 @@ class RefinedWavefunction(nn.Module):
     Intentionally does NOT expose autoregressive ``conditional_log_probs`` because a linear
     combination of model-space columns and an AR network is not normalized in Born space.
     """
+
+    ref_rows: torch.Tensor | None
+    ref_keys: torch.Tensor | None
+    ref_values: torch.Tensor | None
+    coef_ref: torch.Tensor | None
+    anchor_rows: torch.Tensor | None
+    anchor_keys: torch.Tensor | None
+    anchor_values: torch.Tensor | None
+    coef_anchor: torch.Tensor | None
+    coef_network: torch.Tensor | None
+    network_log_scales: torch.Tensor | None
+    coef_extra: torch.Tensor | None
+    extra_log_scales: torch.Tensor | None
 
     def __init__(
         self,
@@ -302,7 +315,7 @@ class RefinedWavefunction(nn.Module):
                 return False
         return True
 
-    def state_view(self, root_index: int) -> nn.Module:
+    def state_view(self, root_index: int) -> _RefinedRootView:
         if not (0 <= root_index < self._n_roots):
             raise IndexError(f"root_index {root_index} out of range for {self._n_roots} roots")
         return _RefinedRootView(self, root_index)

@@ -162,7 +162,7 @@ class SparseBasis:
     def from_arrays(
         cls,
         space: Any,
-        rows: torch.Tensor | np.ndarray,
+        rows: torch.Tensor | np.ndarray | Sequence[Sequence[int]],
         values: torch.Tensor | np.ndarray,
         *,
         orthonormalize: bool = False,
@@ -1554,8 +1554,7 @@ class ModelSpaceRefinement:
         dim_tot = col + n_net
 
         # Identify core support D of reference T (exact DD + source-side DO)
-        has_core = ref_sparse is not None and ref_sparse.n_rows > 0
-        rb = ref_sparse.to(device) if has_core else None
+        rb = ref_sparse.to(device) if ref_sparse is not None and ref_sparse.n_rows > 0 else None
         if rb is not None:
             x_keys = self.space.index.rank(uniq_x)
             in_core, _ = _lookup_sorted_keys(rb.keys, x_keys)

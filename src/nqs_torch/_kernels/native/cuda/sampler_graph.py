@@ -119,8 +119,7 @@ class RowAmplitudeGraph:
             stream = torch.cuda.current_stream()
             if self.entry is None or self.entry[0] != key:
                 self.entry = None
-                if self.budget:
-                    before = torch.cuda.memory_reserved(rows.device)
+                before = torch.cuda.memory_reserved(rows.device) if self.budget else 0
                 fixed = rows.contiguous().clone()
                 shift = None if scales is None else scales.contiguous().clone()
                 graph = torch.cuda.CUDAGraph()
