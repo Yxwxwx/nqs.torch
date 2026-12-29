@@ -1,5 +1,6 @@
 // Batched partial-pivot LU and warp-cooperative signed log determinants.
 #include "batched_lu.h"
+#include "subwarp_lu.h"
 
 #include <ATen/Functions.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -239,6 +240,13 @@ at::Tensor warp_slogdet(const at::Tensor& matrix) {
         const auto stream = at::cuda::getCurrentCUDAStream();
         if (complex) {
             using Scalar = c10::complex<double>;
+            const auto* props = at::cuda::getCurrentDeviceProperties();
+            if (width >= 3 && width <= 16 && props->major == 8 && props->minor == 9) {
+                small_lu[width - 3](matrix.const_data_ptr<Scalar>(), result.data_ptr<Scalar>(),
+                                    count, stream);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                return result;
+            }
             const int bytes = width * width * sizeof(Scalar);
             if (bytes > 48 * 1024)
                 // A fixed limit prevents concurrent launches from lowering one another's limit.
@@ -306,25 +314,7 @@ __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const
 #pragma unroll
     for (int i = 0; i < N; i++) {
         invalid |= (active & (1u << lane)) && !isfinite(v[i]);
-#if __CUDA_ARCH__ == 890
-        // Reduce the high word first. Only ties need the rest of the significand.
-        unsigned hi = active & (1u << lane) ? (__double2hiint(v[i]) & 0x7fffffffu) + 1u : 0;
-        unsigned peak = __reduce_max_sync(sync, hi);
-        unsigned best = __ballot_sync(sync, hi == peak) & sync;
-        if (__popc(best) > 1) {
-            unsigned lo = hi == peak ? unsigned(__double2loint(v[i])) : 0;
-            unsigned low = __reduce_max_sync(sync, lo);
-            best = __ballot_sync(sync, hi == peak && lo == low) & sync;
-        }
-        int p = __ffs(best) - 1 - offset;
-#else
-        double t = (active & (1u << lane)) ? fabs(v[i]) : -1.;
-        double z = t;
-#pragma unroll
-        for (int k = 8; k > 0; k /= 2)
-            z = fmax(z, __shfl_xor_sync(sync, z, k, 16));
-        int p = max(0, __ffs((__ballot_sync(sync, z == t) >> offset) & 65535u) - 1);
-#endif
+        int p = pivot_lane<16>(sync, offset, active & (1u << lane), v[i]);
         // Count the still-live rows preceding the pivot instead of swapping data.
         flip ^= __popc(active & ((1u << p) - 1));
         double d = __shfl_sync(sync, v[i], p, 16);

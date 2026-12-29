@@ -461,21 +461,24 @@ def test_ada_complex128_large_slogdet_dispatch(monkeypatch, native_namespace):
 def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch, native_namespace):
     from nqs_torch.linalg import slogdet
 
-    if native_namespace is None or torch.cuda.get_device_capability() != (7, 0):
-        pytest.skip("requires the Volta native operators")
-    op = native_namespace.cublas_lu
+    arch = torch.cuda.get_device_capability()
+    if native_namespace is None or arch not in {(7, 0), (8, 9)}:
+        pytest.skip("requires the Volta or Ada native operators")
+    name = "warp_slogdet" if arch == (8, 9) else "cublas_lu"
+    op = getattr(native_namespace, name)
     calls = []
 
     def observe(matrix):
         calls.append(torch.cuda.current_stream())
         return op(matrix)
 
-    monkeypatch.setattr(native_namespace, "cublas_lu", observe)
+    monkeypatch.setattr(native_namespace, name, observe)
     stream = torch.cuda.Stream()
     preference = torch.backends.cuda.preferred_linalg_library()
     with torch.cuda.stream(stream):
         gen = torch.Generator().manual_seed(189)
-        orig = torch.randn((2, 9, 68, 68), generator=gen, dtype=torch.complex128)
+        order = 10 if arch == (8, 9) else 68
+        orig = torch.randn((2, 9, order, order), generator=gen, dtype=torch.complex128)
         orig[0, 0, :, 0] = 0
         for host in (orig, orig.mT, orig[..., ::2, ::2]):
             a = host.cuda()
@@ -485,7 +488,7 @@ def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch
             torch.testing.assert_close(a.cpu(), host, rtol=0, atol=0)
         # A column with subnormal components is nonzero. The row exchange
         # flips its phase even when the vendor pivot score underflows.
-        small = torch.eye(36, dtype=torch.complex128)
+        small = torch.eye(8 if arch == (8, 9) else 36, dtype=torch.complex128)
         small[:2, :2] = torch.tensor(
             [[0, complex(1e-311, -1e-311)], [1, 2]], dtype=torch.complex128
         )
@@ -497,13 +500,25 @@ def test_complex_slogdet_preserves_inputs_stream_and_differentiation(monkeypatch
             logabs.cpu(), torch.tensor(np.log(1e-311) + np.log(2) / 2, dtype=logabs.dtype)
         )
         assert calls == [stream] * 4
+        if arch == (8, 9):
+            for n in (3, 4, 9, 16):
+                base = torch.randn((13, n, n), generator=gen, dtype=torch.complex128)
+                phase, logs = torch.linalg.slogdet(base)
+                base[:, :, 2] *= 1e-245
+                value = slogdet(base.cuda())
+                torch.testing.assert_close(value.sign.cpu(), phase, rtol=1e-11, atol=1e-11)
+                torch.testing.assert_close(
+                    value.logabsdet.cpu(), logs + np.log(1e-245), rtol=1e-13, atol=1e-11
+                )
+            assert calls == [stream] * 8
+        dispatched = len(calls)
         a = orig[1].cuda()
         direction = torch.ones_like(a)
         jvp = torch.func.jvp
         expected = jvp(torch.linalg.slogdet, (a,), (direction,))
         torch.testing.assert_close(jvp(slogdet, (a,), (direction,)), expected)
         torch.testing.assert_close(torch.func.vmap(slogdet)(a), torch.linalg.slogdet(a))
-        assert len(calls) == 4
+        assert len(calls) == dispatched
         # Inductor inspects registered operator schemas, including this namespace.
         monkeypatch.undo()
         compiled = torch.compile(slogdet, fullgraph=True)

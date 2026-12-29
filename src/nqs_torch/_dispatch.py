@@ -678,8 +678,10 @@ def _small_complex_warp(width, count):
 
 
 def use_warp_slogdet_shape(device, dtype, width, count):
-    """Select measured Volta factorization shapes before allocating a matrix tile."""
+    """Select measured factorization shapes before allocating a matrix tile."""
     if dtype == torch.complex128:
+        if nvidia_arch(device) == (8, 9):
+            return 3 <= width <= 16 and 1 <= count <= (2**31 - 1) // 2
         suitable = (
             width >= 1 and 1 <= count <= (2**31 - 1) // 2 and _small_complex_warp(width, count)
         ) or (1 <= width <= 64 and 256 <= count <= 2048)
@@ -689,7 +691,7 @@ def use_warp_slogdet_shape(device, dtype, width, count):
 
 
 def use_warp_slogdet(matrix):
-    """Dispatch contiguous FP64 and complex128 inference batches on Volta."""
+    """Dispatch eligible FP64 and complex128 inference batches."""
     if matrix.ndim < 2 or matrix.requires_grad or matrix.is_neg() or matrix.is_conj():
         return False
     width = matrix.shape[-1]

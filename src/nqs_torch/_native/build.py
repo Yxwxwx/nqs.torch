@@ -32,6 +32,7 @@ _SOURCES = {
         "cublas_lu.cu",
         "panel_slogdet.cu",
         "batched_lu.h",
+        "subwarp_lu.h",
     ),
 }
 
