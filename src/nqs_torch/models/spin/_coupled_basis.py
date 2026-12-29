@@ -7,7 +7,7 @@ from math import comb
 import numpy as np
 import torch
 
-from nqs_torch.hilbert import PrefixConstraint
+from nqs_torch.hilbert import PrefixConstraint, Space
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 
 from ._cg_tree import clebsch
@@ -16,7 +16,7 @@ from ._cg_tree import clebsch
 class SpatialOccupations:
     """Ternary prefix automaton. A single is provisionally beta until spin coupling."""
 
-    def __init__(self, space, two_m, singles, budget):
+    def __init__(self, space: Space, two_m: int, singles: range, budget: int) -> None:
         if not spin_exchange_invariant(space):
             raise ValueError("selected charge sector must be invariant under spin exchange")
         self.physical = space
@@ -39,7 +39,7 @@ class SpatialOccupations:
             self, memory_budget_bytes=budget, terminal_remainders=terminals
         )
 
-    def add(self, left, right, sign=1):
+    def add(self, left: tuple[int, ...], right: tuple[int, ...], sign: int = 1) -> tuple[int, ...]:
         charges = self.physical.add(left[:-1], right[:-1], sign)
         return (*charges, left[-1] + sign * right[-1])
 

@@ -270,7 +270,9 @@ def _check_mixed_transformer(device, monkeypatch):
             session = model.prepare_autoregressive(
                 space=space, device=device, cache="auto", memory_budget_bytes=64 << 20
             )
-            assert session is not None
+            from nqs_torch.models._transformer_decode import _DecodeSession
+
+            assert isinstance(session, _DecodeSession)
             try:
                 assert session.project_rows >= len(prefix)
                 incremental, _ = session.step(prefix, site=0, cache=session.initial(len(prefix)))
@@ -513,3 +515,5 @@ def test_mixture_normalization_and_conditionals(distributed_device):
     torch.testing.assert_close(freq, ref, atol=0.012, rtol=0)
     with pytest.raises(ValueError, match="weight"):
         AutoregressiveMixture(space, experts, weights=[1, -1])
+    with pytest.raises(ValueError, match="weight"):
+        AutoregressiveMixture(space, experts, weights=torch.tensor([1j + 1, 1], device=device))

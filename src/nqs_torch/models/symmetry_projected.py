@@ -433,8 +433,8 @@ class SymmetryProjected(nn.Module):
         self.layout: SymmetryLayout = layout
         self.n_sites = n_sites
         self.group_size = n_g
-        self.group_chunk_size = int(group_chunk_size) if group_chunk_size is not None else n_g
-        self.batch_chunk_size = int(batch_chunk_size) if batch_chunk_size is not None else 0
+        self.group_chunk_size: int = int(group_chunk_size) if group_chunk_size is not None else n_g
+        self.batch_chunk_size: int = int(batch_chunk_size) if batch_chunk_size is not None else 0
         self._chi_is_complex = chi_is_cplx
         self._phases_is_complex = phases_is_cplx
         id_row = torch.arange(n_sites, dtype=torch.int64)

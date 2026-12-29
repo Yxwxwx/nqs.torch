@@ -136,7 +136,11 @@ def test_recurrent_cuda():
 
 def test_optimized_decoders_respect_user_overrides():
     space = charge_space()
-    opts = dict(space=space, device=torch.device("cpu"), cache="auto", memory_budget_bytes=1 << 20)
+
+    def prepare(model: Autoregressive):
+        return model.prepare_autoregressive(
+            space=space, device=torch.device("cpu"), cache="auto", memory_budget_bytes=1 << 20
+        )
 
     class CustomRNN(RNN):
         def conditional_log_probs(self, prefix, *, site):
@@ -145,10 +149,10 @@ def test_optimized_decoders_respect_user_overrides():
     def add_phase(module, args, logs: torch.Tensor):
         return logs + 0.125j
 
-    assert CustomRNN(space).prepare_autoregressive(**opts) is None
+    assert prepare(CustomRNN(space)) is None
     for model in (RNN(space), Transformer(space, n_layers=1, neighbor_cache_bytes=1 << 20)):
         with model.amplitude_model.tokens.register_forward_hook(lambda *args: None):
-            assert model.prepare_autoregressive(**opts) is None
+            assert prepare(model) is None
             if isinstance(model, Transformer):
                 x = space.index.unrank(torch.arange(3))
                 assert model.prepare_neighbors(x, n_neighbors=10) is None

@@ -61,6 +61,17 @@ class ImportEdges(ast.NodeVisitor):
             (node.lineno, f"{module}.{alias.name}", self.deferred) for alias in node.names
         )
 
+    def visit_If(self, node: ast.If):
+        if isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            previous, self.deferred = self.deferred, True
+            for statement in node.body:
+                self.visit(statement)
+            self.deferred = previous
+            for statement in node.orelse:
+                self.visit(statement)
+        else:
+            self.generic_visit(node)
+
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         previous, self.deferred = self.deferred, True
         self.generic_visit(node)

@@ -250,10 +250,13 @@ def amplitude_derivative_factors(model) -> FactorLayout | None:
     return model()
 
 
+type _ScaledBasis = tuple[Tensor, Callable[[torch.nn.Module, Tensor], Tensor]]
+type _DrawRows = Callable[[torch.nn.Module], tuple[Tensor, Tensor | None]]
+type _SplitRows = Callable[[Tensor, Tensor | None], tuple[Tensor, Tensor, Tensor | None]]
+
+
 @_operation
-def scaled_amplitude_basis(
-    model, x: Tensor, *, log_scale: Tensor
-) -> tuple[Tensor, Callable[[torch.nn.Module, Tensor], Tensor]] | None:
+def scaled_amplitude_basis(model, x: Tensor, *, log_scale: Tensor) -> _ScaledBasis | None:
     """Factor scaled raw amplitudes as a frozen real matrix times differentiable values.
 
     Return (matrix, values) or None. For any nearby parameters, matrix @ values(model, ids)
@@ -272,8 +275,8 @@ def conditional_log_probs(model, prefix: torch.Tensor, *, site: int) -> torch.Te
 def sample_physical_rows(
     model,
     *,
-    draw: Callable[[torch.nn.Module], tuple[Tensor, Tensor | None]],
-    split: Callable[[Tensor, Tensor | None], tuple[Tensor, Tensor, Tensor | None]],
+    draw: _DrawRows,
+    split: _SplitRows,
     chunk_size: int,
     memory_budget_bytes: int,
 ) -> tuple[Tensor, Tensor, Tensor | None] | None:

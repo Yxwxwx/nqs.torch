@@ -5,13 +5,15 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from operator import index
-from typing import Any, Literal
+from typing import Literal
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 
 from nqs_torch._wavefunction import _require
+
+from ._ops import _Factory
 
 _ACTIVATIONS = {
     "tanh": torch.tanh,
@@ -85,17 +87,15 @@ class MLPPhase(nn.Module):
         self._uniform = all(d == dims[0] for d in dims)
         self.register_buffer("_labels", torch.arange(max(dims), device=device), persistent=False)
 
-        factory: dict[str, Any] = {"dtype": dtype}
-        if device is not None:
-            factory["device"] = device
+        factory: _Factory = {"dtype": dtype, "device": device}
 
         layers: list[nn.Linear] = []
         in_features = self.input_dim
         for width in hiddens:
             layers.append(nn.Linear(in_features, width, **factory))
             in_features = width
-        self.hidden_layers = nn.ModuleList(layers)
-        self.output_layer = nn.Linear(in_features, 1, **factory)
+        self.hidden_layers: nn.ModuleList = nn.ModuleList(layers)
+        self.output_layer: nn.Linear = nn.Linear(in_features, 1, **factory)
 
         # Match the verified O(pi) output initialization scale without extra RNG draws.
         if weight_scale > 0.0:
@@ -141,7 +141,7 @@ class MLPPhase(nn.Module):
         elem = self.output_layer.weight.element_size()
         return elem * (2 * self.input_dim + 4 * sum(self.hidden_sizes) + 4)
 
-    def checkpoint_identity(self) -> dict[str, Any]:
+    def checkpoint_identity(self) -> dict[str, object]:
         """Return semantic architecture identity beyond parameter tensor shapes."""
         return {
             "type": f"{type(self).__module__}.{type(self).__qualname__}",

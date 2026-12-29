@@ -1,25 +1,31 @@
 """Causal gated recurrent wavefunctions with batch-local hidden state."""
 
-from typing import Any
+from __future__ import annotations
+
+from collections.abc import Callable
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import RecurrentKernel
 
+from ._ops import _Factory
 from .autoregressive import Autoregressive
 
 
 class _GRUDecoder(nn.Module):
-    def __init__(self, dim, width, device, joint):
+    def __init__(
+        self, dim: int, width: int, device: torch.device | str | None, joint: bool
+    ) -> None:
         super().__init__()
-        self.width = width
-        factory: dict[str, Any] = dict(device=device, dtype=torch.float64)
-        self.tokens = nn.Embedding(dim + 1, width, **factory)
-        self.cell = nn.GRU(width, width, batch_first=True, **factory)
-        self.dim = dim
-        self.head = nn.Linear(width, 2 * dim if joint else dim, **factory)
+        self.width: int = width
+        factory: _Factory = {"device": device, "dtype": torch.float64}
+        self.tokens: nn.Embedding = nn.Embedding(dim + 1, width, **factory)
+        self.cell: nn.GRU = nn.GRU(width, width, batch_first=True, **factory)
+        self.dim: int = dim
+        self.head: nn.Linear = nn.Linear(width, 2 * dim if joint else dim, **factory)
 
     def _sequence(self, tokens):
         x = self.tokens(tokens)
@@ -61,33 +67,33 @@ class _GRUDecoder(nn.Module):
         return RecurrentKernel(self.step, self.width * 8, self.width * 8 * 24)
 
 
-class RNN(Autoregressive):
+class RNN(Autoregressive[_GRUDecoder, Space]):
     """GRU Born conditionals with a shared causal phase or a custom phase module."""
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        hidden_size=64,
-        complex_phase=True,
-        phase_model=None,
-        device=None,
-        execution="auto",
-    ):
+        hidden_size: int = 64,
+        complex_phase: bool = True,
+        phase_model: Callable[[Tensor], Tensor] | None = None,
+        device: str | torch.device | None = None,
+        execution: str = "auto",
+    ) -> None:
         if hidden_size < 1:
             raise ValueError("hidden_size must be positive")
         joint = complex_phase and phase_model is None
         decoder = _GRUDecoder(max(space.dims), hidden_size, device, joint)
         super().__init__(space, decoder, phase_model, execution=execution)
         self._joint = joint
-        self.sample_log_reuse = type(self) is RNN and phase_model is None
+        self.sample_log_reuse: bool = type(self) is RNN and phase_model is None
 
-    def finalize_autoregressive(self, x, *, log_probability):
+    def finalize_autoregressive(self, x: Tensor, *, log_probability: Tensor) -> Tensor | None:
         if self._joint:
             return None
         return super().finalize_autoregressive(x, log_probability=log_probability)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         if not self._joint:
             return super().forward(x)
         return self._joint_log_psi(x)

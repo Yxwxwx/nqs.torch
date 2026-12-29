@@ -1,11 +1,14 @@
 """Causal pre-norm Transformer with shared prefix and neighbor evaluation."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from functools import partial
 from operator import index
 from typing import cast
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 
 from nqs_torch._dispatch import (
     use_triton_transformer_norm,
@@ -18,17 +21,21 @@ from nqs_torch._precision.runtime import (
     precision_identity,
     uses_precision,
 )
-from nqs_torch.wavefunction import PreparedNeighbors
+from nqs_torch.hilbert import Space
+from nqs_torch.wavefunction import PreparedNeighbors, _DecodeSession
 
+from ._ops import _Factory
 from ._transformer_decode import (
-    _DecodeSession,
+    _DecodeSession as _TransformerSession,
+)
+from ._transformer_decode import (
     _mixed_decode_projection,
     _mixed_projection,
     _reference_normalization,
     _reference_projection,
     _tree_affines,
 )
-from .autoregressive import Autoregressive, _normalized
+from .autoregressive import Autoregressive, _CausalSpace, _normalized
 
 _MAX_LOOKUP_ELEMENTS = 1 << 20
 
@@ -150,15 +157,30 @@ def _prefix_tree(tokens):
 
 
 class _Decoder(nn.Module):
-    def __init__(self, length, dim, width, heads, layers, hidden, factory):
+    def __init__(
+        self,
+        length: int,
+        dim: int,
+        width: int,
+        heads: int,
+        layers: int,
+        hidden: int,
+        factory: _Factory,
+    ) -> None:
         super().__init__()
-        self.width, self.hidden, self.heads = width, hidden, heads
-        self.tokens = _TokenEmbedding(dim + 1, width, **factory)
-        self.position = nn.Embedding(length, width, **factory)
-        self.blocks = nn.ModuleList(_Block(width, heads, hidden, factory) for _ in range(layers))
-        self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
+        self.width: int = width
+        self.hidden: int = hidden
+        self.heads: int = heads
+        self.tokens: _TokenEmbedding = _TokenEmbedding(dim + 1, width, **factory)
+        self.position: nn.Embedding = nn.Embedding(length, width, **factory)
+        self.blocks: nn.ModuleList = nn.ModuleList(
+            _Block(width, heads, hidden, factory) for _ in range(layers)
+        )
+        self.head: nn.Sequential = nn.Sequential(
+            nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory)
+        )
 
-    def can_fuse_projections(self, *, call_linear=False):
+    def can_fuse_projections(self, *, call_linear: bool = False) -> bool:
         if not has_plain_tree(self):
             return False
         if type(self.head) is not nn.Sequential or len(self.head) != 2:
@@ -192,13 +214,13 @@ class _Decoder(nn.Module):
             for norm, linear in pairs
         )
 
-    def activation_dtype(self):
+    def activation_dtype(self) -> torch.dtype:
         """Use the native residual and K,V dtype when the logit head is protected."""
         if dense_dtype(self.head[1]) != "reference":
             return torch.float32
         return self.tokens.weight.dtype
 
-    def full_sequence_workspace(self, length):
+    def full_sequence_workspace(self, length: int) -> int:
         """Estimate one FP64 sequence's activations, projections and attention."""
         return (
             8
@@ -262,7 +284,7 @@ class _Decoder(nn.Module):
     def forward(self, tokens, *, project=None):
         return self.decode(tokens, project=project)[0]
 
-    def tree_readout(self, tokens, legal):
+    def tree_readout(self, tokens: Tensor, legal: Tensor) -> tuple[Tensor, Tensor]:
         """Project each prefix once and return the hidden state after the final input."""
         from nqs_torch._kernels.triton.models.prefix_attention import tree_attention
 
@@ -313,33 +335,31 @@ class _Phase(nn.Module):
         return self.angles.gather(1, x.T).sum(0)
 
 
-class Transformer(Autoregressive):
+class Transformer[S: Space | _CausalSpace](Autoregressive[_Decoder, S]):
     """Normalized decoder-only model on the declared sites, with optional learned phase."""
-
-    amplitude_model: _Decoder
 
     def __init__(
         self,
-        space,
+        space: S,
         *,
-        d_model=64,
-        n_heads=4,
-        n_layers=4,
-        dim_feedforward=256,
-        complex_phase=True,
-        neighbor_cache_bytes=0,
-        phase_model=None,
-        dtype=torch.float64,
-        device=None,
-        execution="auto",
-    ):
+        d_model: int = 64,
+        n_heads: int = 4,
+        n_layers: int = 4,
+        dim_feedforward: int = 256,
+        complex_phase: bool = True,
+        neighbor_cache_bytes: int = 0,
+        phase_model: Callable[[Tensor], Tensor] | None = None,
+        dtype: torch.dtype = torch.float64,
+        device: str | torch.device | None = None,
+        execution: str = "auto",
+    ) -> None:
         if min(d_model, n_heads, n_layers, dim_feedforward) < 1 or d_model % n_heads:
             raise ValueError(
                 "positive Transformer dimensions and d_model divisible by n_heads required"
             )
         if dtype != torch.float64:
             raise ValueError("autoregressive Transformer requires FP64 parameters")
-        factory = dict(dtype=dtype, device=device)
+        factory: _Factory = {"dtype": dtype, "device": device}
         dim = max(space.dims)
         decoder = _Decoder(
             len(space.dims), dim, d_model, n_heads, n_layers, dim_feedforward, factory
@@ -347,10 +367,10 @@ class Transformer(Autoregressive):
         if phase_model is None and complex_phase:
             phase_model = _Phase(len(space.dims), dim, factory)
         super().__init__(space, decoder, phase_model, execution=execution)
-        self.sample_log_reuse = type(self) is Transformer and (
+        self.sample_log_reuse: bool = type(self) is Transformer and (
             phase_model is None or type(phase_model) is _Phase
         )
-        self.neighbor_cache_bytes = index(neighbor_cache_bytes)
+        self.neighbor_cache_bytes: int = index(neighbor_cache_bytes)
         if self.neighbor_cache_bytes < 0:
             raise ValueError("neighbor cache bytes must be nonnegative")
 
@@ -408,7 +428,9 @@ class Transformer(Autoregressive):
             and has_plain_tree(self.amplitude_model)
         )
 
-    def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes):
+    def prepare_autoregressive(
+        self, *, space: S, device: torch.device, cache: str, memory_budget_bytes: int
+    ) -> _DecodeSession | None:
         if not self._can_reuse_decoder() or cache not in (
             "contiguous",
             "shared_prefix",
@@ -418,7 +440,7 @@ class Transformer(Autoregressive):
             return None
         if space is not self.space or self.amplitude_model.tokens.weight.device != device:
             raise ValueError("decode session requires the model's space and device")
-        return _DecodeSession(self, device, cache, memory_budget_bytes)
+        return _TransformerSession(self, device, cache, memory_budget_bytes)
 
     def _memory_forward_workspace(self, sites):
         total = self._phase_workspace(sites)
@@ -426,7 +448,7 @@ class Transformer(Autoregressive):
             total += self.amplitude_model.full_sequence_workspace(sites)
         return total
 
-    def precision_regions(self):
+    def precision_regions(self) -> dict[str, torch.dtype | bool] | None:
         """Lower feed-forward expansion to FP32 while protecting attention and logits."""
         decoder = self.amplitude_model
         if (
@@ -451,7 +473,7 @@ class Transformer(Autoregressive):
             if type(layer) is nn.Linear
         }
 
-    def prepare_neighbors(self, x, *, n_neighbors):
+    def prepare_neighbors(self, x: Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
         """Reuse center K,V up to the first changed token in compact exact rows."""
         if (
             not self.neighbor_cache_bytes
@@ -482,6 +504,8 @@ class Transformer(Autoregressive):
         partial = chosen.gather(2, x[:, :, None]).squeeze(2).cumsum(1)
         partial = nn.functional.pad(partial, (1, 0))
         centers = self.finalize_autoregressive(x, log_probability=partial[:, -1])
+        if centers is None:
+            return None
 
         def suffix(parent, y):
             changed = x[parent] != y
@@ -503,7 +527,8 @@ class Transformer(Autoregressive):
                     tail = _normalized(logits, allowed)
                     values = values + tail.gather(-1, y[rows, k + 1 :, None]).squeeze(-1).sum(1)
                 out[rows] = values
-            return self.finalize_autoregressive(y, log_probability=out)
+            values = self.finalize_autoregressive(y, log_probability=out)
+            return self(y) if values is None else values
 
         def evaluate(parent, y):
             if len(y) <= capacity:

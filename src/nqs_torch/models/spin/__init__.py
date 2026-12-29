@@ -164,7 +164,17 @@ def _validate_options(decomposition, representation, tol, rank_cap, term_cap, bu
         raise ValueError("spin_tol is a squared fitting tolerance between zero and one")
 
 
-def verify_expansion(plan, tree, two_sz, method, representation, tol, rank_cap, term_cap, budget):
+def verify_expansion(
+    plan: SpinExpansion,
+    tree: Spin | Couple,
+    two_sz: int,
+    method: str,
+    representation: str,
+    tol: float,
+    rank_cap: int,
+    term_cap: int,
+    budget: int,
+) -> tuple[torch.Tensor, torch.Tensor, float, np.ndarray | None]:
     _validate_options(method, representation, tol, rank_cap, term_cap, budget)
     if not isinstance(plan, SpinExpansion) or (
         (plan.tree, plan.two_sz, plan.decomposition, plan.representation, plan.version, plan.order)

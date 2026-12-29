@@ -1,9 +1,14 @@
 """A normalized Born amplitude on an ordered space and an optional phase."""
 
-from operator import index
+from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Sequence
+from operator import index
+from typing import Protocol
+
+import numpy as np
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 
 from nqs_torch._dispatch import use_nvidia_triton, validate_execution
@@ -11,7 +16,9 @@ from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import _require
-from nqs_torch.wavefunction import prepare_recurrent
+from nqs_torch.hilbert import Space
+from nqs_torch.hilbert._prefix import PrefixConstraint, _PrefixSpace
+from nqs_torch.wavefunction import _DecodeSession, prepare_recurrent
 
 from ._ops._occupation import check_shape
 
@@ -39,14 +46,26 @@ def _normalized(logits, allowed, *, sampling=False):
     return F.log_softmax(masked, dim=-1)
 
 
-class Autoregressive(nn.Module):
+class _CausalSpace(_PrefixSpace, Protocol):
+    @property
+    def prefix_constraint(self) -> PrefixConstraint: ...
+
+
+class Autoregressive[D: Callable[..., Tensor], S: Space | _CausalSpace](nn.Module):
     """Compose causal logits on right-shifted tokens and a real phase on complete rows."""
 
-    def __init__(self, space, amplitude_model, phase_model=None, *, execution="auto"):
+    def __init__(
+        self,
+        space: S,
+        amplitude_model: D,
+        phase_model: Callable[[Tensor], Tensor] | None = None,
+        *,
+        execution: str = "auto",
+    ) -> None:
         super().__init__()
         validate_execution(execution)
-        self.execution = execution
-        self.space = space
+        self.execution: str = execution
+        self.space: S = space
         self.amplitude_model = amplitude_model
         if isinstance(phase_model, nn.Module) and isinstance(amplitude_model, nn.Module):
             anchor = next(amplitude_model.parameters(), None)
@@ -56,11 +75,13 @@ class Autoregressive(nn.Module):
                         raise ValueError(
                             f"phase_model resides on {tensor.device}, expected {anchor.device}"
                         )
-        self.phase_model = phase_model
-        self.bos = max(space.dims)
-        self.constraint = space.prefix_constraint
+        self.phase_model: Callable[[Tensor], Tensor] | None = phase_model
+        self.bos: int = max(space.dims)
+        self.constraint: PrefixConstraint = space.prefix_constraint
 
-    def prepare_autoregressive(self, *, space, device, cache, memory_budget_bytes) -> object | None:
+    def prepare_autoregressive(
+        self, *, space: S, device: torch.device, cache: str, memory_budget_bytes: int
+    ) -> _DecodeSession | None:
         if space is not self.space:
             raise ValueError("recurrent sampling requires the model's space")
         decoder = self.amplitude_model
@@ -150,14 +171,14 @@ class Autoregressive(nn.Module):
             raise ValueError("amplitude_model must return logits [B,T,d_max] on the input device")
         return logits
 
-    def conditional_log_probs(self, prefix, *, site):
+    def conditional_log_probs(self, prefix: Tensor, *, site: int) -> Tensor:
         if not 0 <= site < len(self.space.dims) or prefix.ndim != 2 or prefix.shape[1] != site:
             raise ValueError("prefix width must equal the requested site")
         allowed = self._masks(prefix, last=True)
         logits = self._logits(self._tokens(prefix))[:, -1, : self.space.dims[site]]
         return _normalized(logits, allowed, sampling=True)
 
-    def finalize_autoregressive(self, x, *, log_probability):
+    def finalize_autoregressive(self, x: Tensor, *, log_probability: Tensor) -> Tensor | None:
         logabs = log_probability * 0.5
         if self.phase_model is None:
             return logabs
@@ -181,12 +202,15 @@ class Autoregressive(nn.Module):
         selected = _normalized(scores, allowed).gather(-1, x[..., None])
         return torch.complex(0.5 * selected.squeeze(-1).sum(1), angle)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         check_shape(x, len(self.space.dims))
         allowed = self._masks(x)
         logits = self._logits(self._tokens(x[:, :-1]))
         logs = _normalized(logits, allowed).gather(-1, x.unsqueeze(-1)).squeeze(-1)
-        return self.finalize_autoregressive(x, log_probability=logs.sum(-1))
+        result = self.finalize_autoregressive(x, log_probability=logs.sum(-1))
+        if result is None:
+            raise TypeError("joint phase models must implement their own forward")
+        return result
 
 
 class _RecurrentSession:
@@ -303,12 +327,18 @@ class AutoregressiveMixture(nn.Module):
 
     log_weights: torch.Tensor
 
-    def __init__(self, space, experts, *, weights=None):
+    def __init__(
+        self,
+        space: Space,
+        experts: Iterable[nn.Module],
+        *,
+        weights: Sequence[float] | Tensor | None = None,
+    ) -> None:
         super().__init__()
         from nqs_torch.wavefunction import conditional_log_probs
 
-        self.space = space
-        self.experts = nn.ModuleList(experts)
+        self.space: Space = space
+        self.experts: nn.ModuleList = nn.ModuleList(experts)
         if not self.experts or any(
             getattr(m, "space", space) is not space or conditional_log_probs.resolve(m) is None
             for m in self.experts
@@ -320,19 +350,24 @@ class AutoregressiveMixture(nn.Module):
         device = next(iter(devices), None)
         if weights is None:
             weights = [1.0] * len(self.experts)
+        complex_weights = (
+            weights.is_complex() if isinstance(weights, Tensor) else np.iscomplexobj(weights)
+        )
+        if complex_weights:
+            raise ValueError("expected real expert weights")
         w = torch.as_tensor(weights, device=device, dtype=torch.float64).detach()
         if w.shape != (len(self.experts),) or not (torch.isfinite(w) & (w > 0)).all():
             raise ValueError("expected a finite positive weight per expert")
         self.register_buffer("log_weights", w.log().log_softmax(0))
 
-    def component_log_prob(self, x):
+    def component_log_prob(self, x: Tensor) -> Tensor:
         """Return log Born probabilities with shape [batch, experts]."""
         return torch.stack([2 * m(x).real for m in self.experts], 1)
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         return 0.5 * (self.component_log_prob(x) + self.log_weights).logsumexp(1)
 
-    def conditional_log_probs(self, prefix, *, site):
+    def conditional_log_probs(self, prefix: Tensor, *, site: int) -> Tensor:
         from nqs_torch.wavefunction import conditional_log_probs
 
         if prefix.ndim != 2 or not 0 <= site < len(self.space.dims) or prefix.size(1) != site:
@@ -351,5 +386,5 @@ class AutoregressiveMixture(nn.Module):
         result = torch.stack(terms).logsumexp(0)
         return result - result.logsumexp(1, keepdim=True)
 
-    def finalize_autoregressive(self, x, *, log_probability):
+    def finalize_autoregressive(self, x: Tensor, *, log_probability: Tensor) -> Tensor | None:
         return log_probability * 0.5

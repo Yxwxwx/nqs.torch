@@ -1,14 +1,18 @@
 """Autoregressive spatial occupations with a coherent, normalized fixed-spin tail."""
 
+from __future__ import annotations
+
 import math
+from collections.abc import MutableMapping
 from operator import index
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 
 from nqs_torch._wavefunction import _require, frozen_scale, scale_amplitude
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
-from nqs_torch.wavefunction import SpatialOrder
+from nqs_torch.wavefunction import SpatialOrder, _DrawRows, _ScaledBasis, _SplitRows
 
 from ._ops._occupation import check_shape
 from .autoregressive import _normalized
@@ -38,38 +42,40 @@ class SpinAdaptedTransformer(nn.Module):
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        two_s,
-        two_sz=None,
-        d_model=64,
-        n_heads=4,
-        n_layers=2,
-        dim_feedforward=None,
-        tail_hidden=64,
-        spatial_prior=0.0,
-        memory_budget_bytes=256 << 20,
-        dtype=torch.float64,
-        device=None,
-        execution="auto",
-    ):
+        two_s: int,
+        two_sz: int | None = None,
+        d_model: int = 64,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        dim_feedforward: int | None = None,
+        tail_hidden: int = 64,
+        spatial_prior: float = 0.0,
+        memory_budget_bytes: int = 256 << 20,
+        dtype: torch.dtype = torch.float64,
+        device: str | torch.device | None = None,
+        execution: str = "auto",
+    ) -> None:
         super().__init__()
         bits, electrons, m = space.fermion_layout
         if bits != 2 or m is None or (two_sz is not None and index(two_sz) != m):
             raise ValueError("expected a spatial SZ space with fixed N and matching two_sz")
-        self.space = space
-        self.two_s, self.two_sz = index(two_s), m
-        self.spatial_prior = float(spatial_prior)
+        self.space: Space = space
+        self.two_s: int = index(two_s)
+        self.two_sz: int = m
+        self.spatial_prior: float = float(spatial_prior)
         if not 0 <= self.spatial_prior < 1:
             raise ValueError("spatial_prior must be in [0, 1)")
         nmax = min(electrons, 2 * len(space.dims) - electrons)
         if not abs(m) <= self.two_s <= nmax or (self.two_s - m) % 2:
             raise ValueError("two_s is incompatible with N or two_sz")
-        self.tail_hidden = index(tail_hidden)
+        self.tail_hidden: int = index(tail_hidden)
         if self.tail_hidden < 1:
             raise ValueError("tail_hidden must be positive")
         budget = index(memory_budget_bytes)
         singles = range(self.two_s, nmax + 1, 2)
+        self.paths: dict[int, tuple[tuple[int, ...], ...]]
         arrays, self.paths, self._table_hash = coupled_basis(singles, self.two_s, m, budget // 2)
         self._max_spin_rows = int(arrays[2][:, 1].max())
         occupations = SpatialOccupations(space, m, singles, budget // 2)
@@ -83,7 +89,7 @@ class SpinAdaptedTransformer(nn.Module):
             node = int(table[node, token])
             witness.append(token)
         self.register_buffer("_witness", torch.tensor(witness, device=device), persistent=False)
-        self.spatial = Transformer(
+        self.spatial: Transformer[SpatialOccupations] = Transformer(
             occupations,
             d_model=d_model,
             n_heads=n_heads,
@@ -97,13 +103,13 @@ class SpinAdaptedTransformer(nn.Module):
         self.spatial.amplitude_model.position = nn.Embedding(
             len(space.dims) + 1, d_model, device=device, dtype=dtype
         )
-        self.tail = nn.Sequential(
+        self.tail: nn.Sequential = nn.Sequential(
             nn.Linear(d_model, tail_hidden, device=device, dtype=dtype),
             nn.GELU(),
             nn.Linear(tail_hidden, 2 * self._coupling.shape[1], device=device, dtype=dtype),
         )
 
-    def checkpoint_identity(self):
+    def checkpoint_identity(self) -> dict[str, object]:
         return dict(
             two_s=self.two_s,
             two_sz=self.two_sz,
@@ -113,7 +119,7 @@ class SpinAdaptedTransformer(nn.Module):
             **({"spatial_prior": self.spatial_prior} if self.spatial_prior else {}),
         )
 
-    def packed_spatial_order(self):
+    def packed_spatial_order(self) -> SpatialOrder | None:
         if type(self) is SpinAdaptedTransformer:
             parity = None
             if self.two_sz == 0 and self.spatial.execution == "auto":
@@ -214,7 +220,7 @@ class SpinAdaptedTransformer(nn.Module):
         spin = (self._coupling[row] * c).sum(1)
         return logabs, spin.masked_fill(~active, 0)
 
-    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
+    def amplitude(self, x: Tensor, *, log_scale: float | torch.Tensor = 0.0) -> Tensor:
         """Preserve the derivative of a vanishing spin component."""
         logabs, spin = self._parts(x)
         value = scale_amplitude(spin, logabs - frozen_scale(log_scale, x.device))
@@ -224,7 +230,7 @@ class SpinAdaptedTransformer(nn.Module):
         )
         return value
 
-    def scaled_amplitude_basis(self, x, *, log_scale):
+    def scaled_amplitude_basis(self, x: Tensor, *, log_scale: Tensor) -> _ScaledBasis | None:
         """Use all spin coefficients of a spatial occupation only when fewer than its rows."""
         if (
             type(self) is not SpinAdaptedTransformer
@@ -278,14 +284,16 @@ class SpinAdaptedTransformer(nn.Module):
 
         return matrix, values
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         return self.shared_log_values(x, cache=None)
 
-    def shared_log_values(self, x, *, cache):
+    def shared_log_values(
+        self, x: Tensor, *, cache: MutableMapping[object, object] | None
+    ) -> Tensor:
         logabs, spin = self._parts(x, cache)
         return torch.complex(logabs + spin.abs().log(), spin.angle())
 
-    def log_born_normalizer(self, *, space, device):
+    def log_born_normalizer(self, *, space: Space, device: str | torch.device) -> Tensor:
         if space is not self.space:
             raise ValueError("model and sampler must share the physical space")
         return torch.zeros((), device=device, dtype=torch.float64)
@@ -335,7 +343,9 @@ class SpinAdaptedTransformer(nn.Module):
             spin[idx, :size] = torch.view_as_complex(values)
         return spin
 
-    def sample_physical_rows(self, *, draw, split, chunk_size, memory_budget_bytes):
+    def sample_physical_rows(
+        self, *, draw: _DrawRows, split: _SplitRows, chunk_size: int, memory_budget_bytes: int
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
         """Draw spatial strings, then sample coherent spin projections within each block."""
         a, counts = draw(self.spatial)
         if self.spatial_prior:

@@ -1,16 +1,24 @@
 """Autoregressive MPS initialization and bounded-degree recurrent updates."""
 
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
 from math import isfinite, sqrt
 from operator import index
+from typing import TYPE_CHECKING
 
 import torch
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 
 from nqs_torch._quimb._mps import canonical_banks
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import RecurrentKernel
 
 from .autoregressive import Autoregressive
+
+if TYPE_CHECKING:
+    from nqs_torch._quimb import MatrixProductState
 
 
 class _Site(nn.Module):
@@ -18,7 +26,7 @@ class _Site(nn.Module):
 
     def __init__(self, bank, dim, extra):
         super().__init__()
-        self.dim = dim
+        self.dim: int = dim
         self.width = bank.shape[1] // dim
         self.complex_values = bank.is_complex()
         weights = F.pad(bank, (0, 0, 0, extra + 1))
@@ -46,15 +54,19 @@ class _Site(nn.Module):
 
 
 class _GraphDecoder(nn.Module):
-    def __init__(self, banks, dims, edges):
+    def __init__(
+        self, banks: Sequence[Tensor], dims: Sequence[int], edges: Iterable[tuple[int, int]]
+    ) -> None:
         super().__init__()
-        self.dim = max(dims)
+        self.dim: int = max(dims)
         widths = [b.shape[1] // d for b, d in zip(banks, dims, strict=True)]
-        self.sites = nn.ModuleList()
-        self.live = []
-        self.parents = []
-        self.phase = nn.ParameterList()
-        self.edges = tuple(sorted((index(a), index(b)) for a, b in edges))
+        self.sites: nn.ModuleList = nn.ModuleList()
+        self.live: list[tuple[int, ...]] = []
+        self.parents: list[tuple[int, ...]] = []
+        self.phase: nn.ParameterList = nn.ParameterList()
+        self.edges: tuple[tuple[int, int], ...] = tuple(
+            sorted((index(a), index(b)) for a, b in edges)
+        )
         if len(set(self.edges)) != len(self.edges) or any(
             not 0 <= a < b - 1 < len(dims) - 1 for a, b in self.edges
         ):
@@ -76,7 +88,7 @@ class _GraphDecoder(nn.Module):
             active = tuple(a for a in incoming if any(j == a and b > i for j, b in self.edges))
             self.live.append(tuple(incoming.index(a) for a in active))
             size = max(size, d * widths[i] + sum(widths[a] for a in active))
-        self.state_bytes = banks[0].element_size() * size
+        self.state_bytes: int = banks[0].element_size() * size
 
     def step(self, token, state, *, site):
         if site:
@@ -120,7 +132,7 @@ class _GraphDecoder(nn.Module):
         return scores if target is None else (scores, torch.stack(angles, 1).sum(1))
 
 
-class MPSRNN(Autoregressive):
+class MPSRNN(Autoregressive[_GraphDecoder, Space]):
     """Li et al. matrix-edge graph RNN seeded by a right-canonical quimb MPS.
 
     Extra (source, destination) edges start at zero. Masks renormalize each
@@ -129,7 +141,16 @@ class MPSRNN(Autoregressive):
     It sets the RMS norm per row, independent of the physical and bond dimensions.
     """
 
-    def __init__(self, space, mps, *, edges=(), init_noise=0.0, device=None, execution="auto"):
+    def __init__(
+        self,
+        space: Space,
+        mps: MatrixProductState,
+        *,
+        edges: Iterable[tuple[int, int]] = (),
+        init_noise: float = 0.0,
+        device: str | torch.device | None = None,
+        execution: str = "auto",
+    ) -> None:
         if isinstance(init_noise, bool) or not isfinite(init_noise) or init_noise < 0:
             raise ValueError("init_noise must be finite and nonnegative")
         banks = canonical_banks(mps, space.dims, device)
@@ -137,14 +158,13 @@ class MPSRNN(Autoregressive):
             for bank in banks:
                 bank.add_(torch.randn_like(bank), alpha=init_noise / sqrt(bank.shape[1]))
         super().__init__(space, _GraphDecoder(banks, space.dims, edges), execution=execution)
-        self.sample_log_reuse = type(self) is MPSRNN
+        self.sample_log_reuse: bool = type(self) is MPSRNN
 
-    def checkpoint_identity(self):
+    def checkpoint_identity(self) -> dict[str, tuple[tuple[int, int], ...]]:
         return {"edges": self.amplitude_model.edges}
 
-    def finalize_autoregressive(self, x, *, log_probability):
-        # The phase is a function of the selected hidden vectors, not of the Born law.
+    def finalize_autoregressive(self, x: Tensor, *, log_probability: Tensor) -> Tensor | None:
         return None
 
-    def forward(self, x):
+    def forward(self, x: Tensor) -> Tensor:
         return self._joint_log_psi(x, allow_nodes=True)
