@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 from nqs_torch.hamiltonian import Connections
+from nqs_torch.hilbert import Q, Space
 
 
 class _TableState(nn.Module):
@@ -47,7 +48,11 @@ class _DenseOp:
         self.dtype = torch.complex128 if np.iscomplexobj(arr) else torch.float64
         self._mat = torch.as_tensor(arr, dtype=self.dtype)
 
-    def connections(self, x, *, execution="auto"):
+    @classmethod
+    def one_site(cls, matrix: torch.Tensor):
+        return cls(Space([[Q(groups=())] * len(matrix)]), matrix)
+
+    def connections(self, x, *, execution="auto") -> Connections:
         idx = self.space.index.rank(x)
         matrix = self._mat.to(x.device)
         indices = torch.arange(matrix.shape[0], device=x.device)

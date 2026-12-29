@@ -16,6 +16,7 @@ from nqs_torch._wavefunction import (
     scale_amplitude,
     scaled_wavefunction,
 )
+from nqs_torch.hilbert import Space
 
 from . import _deployment
 from .multistate import _same_space, freeze_wavefunction_module
@@ -93,7 +94,7 @@ class _RefinedRootView(nn.Module):
         super().__init__()
         self._parent = parent
         self._root_index = int(root_index)
-        self.space = parent.space
+        self.space: Space = parent.space
 
     @property
     def real_amplitudes(self) -> bool:
@@ -130,7 +131,7 @@ class RefinedWavefunction(nn.Module):
 
     def __init__(
         self,
-        space: Any,
+        space: Space,
         *,
         n_roots: int,
         ref_rows: torch.Tensor | None = None,
@@ -160,9 +161,9 @@ class RefinedWavefunction(nn.Module):
         # Expose ``n_states`` ONLY for multi-root wavefunctions so single-root states
         # follow the ordinary 1D ``[B]`` public operator contract.
         if self._n_roots > 1:
-            self.n_states = self._n_roots
-        self.chunk_size = int(chunk_size)
-        self.label = str(label)
+            self.n_states: int = self._n_roots
+        self.chunk_size: int = int(chunk_size)
+        self.label: str = str(label)
         self.metadata: dict[str, Any] = copy.deepcopy(metadata or {})
 
         # Determine common work dtype (float64 or complex128)
@@ -465,7 +466,7 @@ class RefinedWavefunction(nn.Module):
     def from_state_dict_payload(
         cls,
         payload: dict[str, Any],
-        space: Any,
+        space: Space,
         *,
         network: nn.Module | Callable[[], nn.Module] | None = None,
         extra_modules: Sequence[nn.Module | Callable[[], nn.Module]] = (),
@@ -550,7 +551,7 @@ class RefinedWavefunction(nn.Module):
     def load(
         cls,
         path: str | Path,
-        space: Any,
+        space: Space,
         *,
         network: nn.Module | Callable[[], nn.Module] | None = None,
         extra_modules: Sequence[nn.Module | Callable[[], nn.Module]] = (),

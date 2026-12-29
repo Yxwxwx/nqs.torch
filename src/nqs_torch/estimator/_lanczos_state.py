@@ -5,21 +5,24 @@ from __future__ import annotations
 import copy
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
-import numpy as np
 import torch
+from numpy.typing import ArrayLike
 from torch import nn
 
 from nqs_torch._wavefunction import scaled_wavefunction
+from nqs_torch.hilbert import Space
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.models import _deployment
 from nqs_torch.models.multistate import freeze_wavefunction_module
 
-from ._defensive import _DefensiveFermionPrior
+from ._defensive import _DefensiveFermionPrior, _RefinementOperator
 
 
-def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | None = None) -> str:
+def _hamiltonian_fingerprint(
+    H: _RefinementOperator, space: Space, *, probe_rows: torch.Tensor | None = None
+) -> str:
     """Compute a deterministic content fingerprint of ``H`` without enumerating large sectors."""
     h = sha256()
     dims = tuple(int(d) for d in space.dims)
@@ -83,10 +86,10 @@ class LanczosWavefunction(nn.Module):
 
     def __init__(
         self,
-        H: Any,
+        H: _RefinementOperator,
         base_model: nn.Module,
         *,
-        coeffs: Sequence[float] | np.ndarray | torch.Tensor,
+        coeffs: ArrayLike | torch.Tensor,
         center_c: float,
         chunk_size: int = 1024,
         label: str = "lanczos",
@@ -98,11 +101,13 @@ class LanczosWavefunction(nn.Module):
         if hasattr(base_model, "n_states"):
             raise ValueError("LanczosWavefunction supports single-state wavefunctions only")
         self.H = H
-        self.space = H.space
-        self.base_model = base_model if already_frozen else freeze_wavefunction_module(base_model)
-        self.center_c = float(center_c)
-        self.chunk_size = int(chunk_size)
-        self.label = str(label)
+        self.space: Space = H.space
+        self.base_model: nn.Module = (
+            base_model if already_frozen else freeze_wavefunction_module(base_model)
+        )
+        self.center_c: float = float(center_c)
+        self.chunk_size: int = int(chunk_size)
+        self.label: str = str(label)
         self.metadata: dict[str, Any] = copy.deepcopy(metadata or {})
 
         dev = torch.device("cpu")
@@ -223,7 +228,7 @@ class LanczosWavefunction(nn.Module):
         cls,
         path: str | Path,
         *,
-        H: Any,
+        H: _RefinementOperator,
         model: nn.Module | Callable[[], nn.Module],
         device: str | torch.device = "cpu",
         verify: bool = True,

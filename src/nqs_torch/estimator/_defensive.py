@@ -4,17 +4,39 @@ from __future__ import annotations
 
 from hashlib import sha256
 from math import comb
-from typing import Any
+from typing import Any, Protocol
 
 import torch
 from torch import nn
 
 from nqs_torch._wavefunction import model_device
+from nqs_torch.hamiltonian._providers import _ConnectionSource
+from nqs_torch.hilbert import Space
 from nqs_torch.models._refinement import _lookup_sorted_keys
 from nqs_torch.models.multistate import _same_space
 
 
-def _refinement_input(state, space, *, single=False):
+class _RefinementOperator(_ConnectionSource, Protocol):
+    @property
+    def space(self) -> Space: ...
+
+
+class _ModelState(Protocol):
+    @property
+    def model(self) -> nn.Module: ...
+
+
+class _ColumnState(Protocol):
+    @property
+    def states(self) -> nn.Module: ...
+
+
+type _RefinementInput = nn.Module | _ModelState | _ColumnState
+
+
+def _refinement_input(
+    state: _RefinementInput, space: Space, *, single: bool = False
+) -> tuple[nn.Module, torch.device, bool]:
     """Resolve a module or state wrapper without guessing from the class name."""
     bare = isinstance(state, nn.Module)
     model = state if bare else getattr(state, "model", None)

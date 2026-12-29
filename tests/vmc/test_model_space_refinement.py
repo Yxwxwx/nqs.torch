@@ -380,10 +380,11 @@ def test_msr_5_non_enumeration_sentinel_and_space_guard():
 
 def test_msr_6_anchor_cross_block_complex_and_module_separation():
     """Verifies Bug A (anchor DO cross-block, real & complex) and Bug B (extra_modules pair & split)."""
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from nqs_torch.estimator import _refinement_moments as msr
+
+    from ._dense import _DenseOp
 
     class _Table(torch.nn.Module):
         values: torch.Tensor
@@ -396,35 +397,9 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
             ls = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
             return self.values[x[:, 0]] * torch.exp(-ls)
 
-    class _SmallH:
-        def __init__(self, h):
-            self.h = h
-            self.space = SimpleNamespace(
-                dims=(3,),
-                index=SimpleNamespace(
-                    dimension=3,
-                    rank=lambda x: x[:, 0],
-                    unrank=lambda i: i[:, None],
-                ),
-            )
-
-        def connections(self, rows):
-            ids = rows[:, 0]
-            h = self.h[ids]
-            mask = (h != 0) & (ids[:, None] != torch.arange(3))
-            i, j = mask.nonzero(as_tuple=True)
-            return SimpleNamespace(
-                diagonal=self.h.diagonal()[ids],
-                values=h[i, j],
-                states=j[:, None],
-                row_offsets=torch.cat((torch.zeros(1, dtype=torch.long), mask.sum(1).cumsum(0))),
-            )
-
     def _dense_act(H, model, x, **kwargs):
-        return (
-            H.h.to(torch.promote_types(H.h.dtype, model.values.dtype))
-            @ model.values.to(torch.promote_types(H.h.dtype, model.values.dtype))
-        )[x[:, 0]]
+        dtype = torch.promote_types(H._mat.dtype, model.values.dtype)
+        return (H._mat.to(dtype) @ model.values.to(dtype))[x[:, 0]]
 
     def _quad(*args, **kwargs):
         s = torch.full((3,), 1.0 / 3.0, dtype=torch.float64)
@@ -432,7 +407,7 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
 
     # 1. Real 3-state exact anchor cross-block (T=e1, Z=e2, f=(1,1,0.1))
     h_real = torch.tensor([[1.0, 0.2, 0.0], [0.2, 1.0, 0.0], [0.0, 0.0, 2.0]], dtype=torch.float64)
-    H_r = _SmallH(h_real)
+    H_r = _DenseOp.one_site(h_real)
     t_r = SparseBasis.from_arrays(H_r.space, [[0]], torch.ones(1, 1, dtype=torch.float64))
     z_r = SparseBasis.from_arrays(H_r.space, [[1]], torch.ones(1, 1, dtype=torch.float64))
     f_r = _Table(torch.tensor([1.0, 1.0, 0.1], dtype=torch.float64))
@@ -477,7 +452,7 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
         [[1.0, 0.2 - 0.15j, 0.05j], [0.2 + 0.15j, 1.5, 0.1], [-0.05j, 0.1, 2.0]],
         dtype=torch.complex128,
     )
-    H_c = _SmallH(h_c)
+    H_c = _DenseOp.one_site(h_c)
     t_c = SparseBasis.from_arrays(
         H_c.space, [[0]], torch.tensor([[1.0 + 0.0j]], dtype=torch.complex128)
     )
@@ -522,7 +497,7 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
     np.testing.assert_allclose(kc_mc, kc_mc.conj().T, atol=1e-12)
 
     # 3. Bug B: _evaluate_refined_action_pair includes extra_modules & solve separates module ref vs anchors
-    H_id = _SmallH(torch.eye(3, dtype=torch.float64))
+    H_id = _DenseOp.one_site(torch.eye(3, dtype=torch.float64))
     x3 = torch.arange(3)[:, None]
     wf_ext = RefinedWavefunction(
         H_id.space,

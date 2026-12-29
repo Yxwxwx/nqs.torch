@@ -21,6 +21,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from nqs_torch.hilbert import Space
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.models._deployment import _module_digest
 from nqs_torch.models._refinement import RefinedWavefunction, evaluate_raw_columns
@@ -30,6 +31,8 @@ from ._defensive import (
     _DefensiveFermionPrior,
     _derive_seed,
     _refinement_input,
+    _RefinementInput,
+    _RefinementOperator,
 )
 from ._refinement_moments import _assemble_exact_moments, _assemble_mc_moments_a
 from ._refinement_panel import _evaluate_candidates_on_panel
@@ -95,7 +98,7 @@ class ModelSpaceRefinement:
 
     def __init__(
         self,
-        H: Any,
+        H: _RefinementOperator,
         *,
         reference: SparseBasis | nn.Module | Sequence[nn.Module] | None = None,
         method: ActionMethod = "semistochastic",
@@ -122,30 +125,30 @@ class ModelSpaceRefinement:
         min_ess: float = 16.0,
     ) -> None:
         self.H = H
-        self.space = H.space
+        self.space: Space = H.space
         self.reference = reference
         self.method: ActionMethod = method
-        self.threshold = float(threshold)
-        self.n_draws = int(n_draws)
-        self.chunk_size = int(chunk_size)
-        self.n_centers_a = int(n_centers_a)
-        self.n_centers_v = int(n_centers_v)
-        self.n_centers_b = int(n_centers_b)
-        self.v_groups = int(v_groups)
-        self.b_groups = int(b_groups)
-        self.n_chains = int(n_chains)
-        self.n_discard = int(n_discard)
-        self.thin = int(thin)
-        self.alpha = float(alpha)
-        self.rank_tol = float(rank_tol)
-        self.gs_drift_tol_mEh = float(gs_drift_tol_mEh)
-        self.family_alpha = float(family_alpha)
-        self.exact_tol_Eh = float(exact_tol_Eh)
-        self.compute_residual = bool(compute_residual)
-        self.compute_spin = bool(compute_spin)
-        self.max_group_mass = float(max_group_mass)
-        self.max_rhat = float(max_rhat)
-        self.min_ess = float(min_ess)
+        self.threshold: float = float(threshold)
+        self.n_draws: int = int(n_draws)
+        self.chunk_size: int = int(chunk_size)
+        self.n_centers_a: int = int(n_centers_a)
+        self.n_centers_v: int = int(n_centers_v)
+        self.n_centers_b: int = int(n_centers_b)
+        self.v_groups: int = int(v_groups)
+        self.b_groups: int = int(b_groups)
+        self.n_chains: int = int(n_chains)
+        self.n_discard: int = int(n_discard)
+        self.thin: int = int(thin)
+        self.alpha: float = float(alpha)
+        self.rank_tol: float = float(rank_tol)
+        self.gs_drift_tol_mEh: float = float(gs_drift_tol_mEh)
+        self.family_alpha: float = float(family_alpha)
+        self.exact_tol_Eh: float = float(exact_tol_Eh)
+        self.compute_residual: bool = bool(compute_residual)
+        self.compute_spin: bool = bool(compute_spin)
+        self.max_group_mass: float = float(max_group_mass)
+        self.max_rhat: float = float(max_rhat)
+        self.min_ess: float = float(min_ess)
 
     def _candidate(
         self,
@@ -192,7 +195,7 @@ class ModelSpaceRefinement:
     @torch.no_grad()
     def solve(
         self,
-        state: Any,
+        state: _RefinementInput,
         *,
         anchors: SparseBasis | nn.Module | Sequence[nn.Module] | None = None,
         n_roots: int | None = None,

@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import math
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -23,41 +22,11 @@ from nqs_torch.estimator import (
 from nqs_torch.estimator import (
     _lanczos_panel as panel,
 )
-from nqs_torch.hamiltonian import Connections
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin
 
-
-class _SmallH:
-    """Minimal dense Hermitian Hamiltonian satisfying H.connections and H.space contracts."""
-
-    def __init__(self, h: torch.Tensor) -> None:
-        self.h = h.clone()
-        dim = int(h.shape[0])
-        self.space = SimpleNamespace(
-            dims=(dim,),
-            index=SimpleNamespace(
-                dimension=dim,
-                rank=lambda x: x[:, 0],
-                unrank=lambda i: i[:, None],
-            ),
-        )
-
-    def connections(self, rows: torch.Tensor):
-        ids = rows[:, 0]
-        h = self.h[ids]
-        dim = int(self.h.shape[0])
-        mask = (h != 0) & (ids[:, None] != torch.arange(dim, device=ids.device))
-        i, j = mask.nonzero(as_tuple=True)
-        return Connections(
-            diagonal=self.h.diagonal()[ids],
-            values=h[i, j],
-            states=j[:, None],
-            row_offsets=torch.cat(
-                (torch.zeros(1, dtype=torch.long, device=ids.device), mask.sum(1).cumsum(0))
-            ),
-        )
+from ._dense import _DenseOp
 
 
 class _TableMod(nn.Module):
@@ -113,7 +82,7 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
     c0 = -0.17
 
     # Complex case
-    Hc = _SmallH(h_c)
+    Hc = _DenseOp.one_site(h_c)
     module = _TableMod(Hc.space, f_c)
     module.register_buffer("states", torch.arange(len(f_c)))
     res_c = OneStepLanczos(Hc, method="exact", center_c=c0).solve(module, exact=True)
@@ -122,7 +91,7 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
     assert abs(res_c.candidate_energy_Eh - (-1.5352452059890525)) < 1e-10
 
     # Real case
-    Hr = _SmallH(h_c.real.clone())
+    Hr = _DenseOp.one_site(h_c.real.clone())
     res_r = OneStepLanczos(Hr, method="exact", center_c=c0).solve(
         _TableMod(Hr.space, f_c.real.clone()), exact=True
     )
@@ -130,7 +99,7 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
     assert abs(res_r.candidate_energy_Eh - (-1.4711777959286383)) < 1e-10
 
     # Shift H and c by -116, scale f by (1.2 - 0.4j), and change center_c to 1.7 -> identical gain!
-    Hsh = _SmallH(h_c - 116.0 * torch.eye(4, dtype=torch.complex128))
+    Hsh = _DenseOp.one_site(h_c - 116.0 * torch.eye(4, dtype=torch.complex128))
     res_sh = OneStepLanczos(Hsh, method="exact", center_c=c0 - 116.0).solve(
         _TableMod(Hsh.space, (1.2 - 0.4j) * f_c), exact=True
     )
@@ -150,7 +119,7 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
 
 def test_lanczos_2_rank_one_near_rank_deficient_and_indefinite_gram():
     """Exact eigenstate returns rank_one/no_gain (no ridge), negative Gram returns unresolved."""
-    H_diag = _SmallH(torch.diag(torch.tensor([1.0, 2.0], dtype=torch.float64)))
+    H_diag = _DenseOp.one_site(torch.diag(torch.tensor([1.0, 2.0], dtype=torch.float64)))
     f_eig = torch.tensor([1.0, 0.0], dtype=torch.float64)
     res = OneStepLanczos(H_diag, method="exact", center_c=1.0).solve(
         _TableMod(H_diag.space, f_eig), exact=True
@@ -172,7 +141,7 @@ def test_lanczos_3_node_counterexample_extreme_log_and_single_state_contract():
     """2D exact node counterexample gives 1-sqrt(2), extreme logs stay finite, single-state contract holds."""
     h0 = torch.tensor([[0.0, 1.0j], [-1.0j, 2.0]], dtype=torch.complex128)
     f0 = torch.tensor([1.0, 0.0], dtype=torch.complex128)
-    H0 = _SmallH(h0)
+    H0 = _DenseOp.one_site(h0)
     res = OneStepLanczos(H0, method="exact", center_c=0.0).solve(
         _TableMod(H0.space, f0), exact=True
     )
