@@ -11,6 +11,7 @@ from nqs_torch.local_energy._action import _eval_family_scaled_grad
 from nqs_torch.memory import _inference_workspace
 
 from ._nes import NES
+from ._nes_subspace import evaluate_subspace
 from ._protocols import ObjectiveEvaluation
 
 
@@ -86,7 +87,8 @@ class DirectAR(NES):
                     )
                 )
                 dtype = torch.complex128 if is_complex else torch.float64
-            return self._subspace(
+            return evaluate_subspace(
+                self,
                 family,
                 layout,
                 x,
