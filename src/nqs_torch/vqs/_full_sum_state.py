@@ -14,7 +14,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
-from nqs_torch.hamiltonian import _row_query, _uses_compiled_rows
+from nqs_torch.hamiltonian._providers import _row_query, _uses_compiled_rows
 from nqs_torch.hamiltonian._sector_rows import SectorRows
 from nqs_torch.hilbert._configuration import bounded_dimension, lookup_packed, pack_ids
 from nqs_torch.sampler import SampleBatch

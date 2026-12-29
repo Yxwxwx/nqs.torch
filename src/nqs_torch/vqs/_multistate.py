@@ -16,7 +16,7 @@ from nqs_torch._precision.policy import PrecisionPolicy
 from nqs_torch._precision.runtime import PrecisionExecution
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.hamiltonian._local_rows import _row_capacity
+from nqs_torch.hamiltonian._providers import _row_capacity
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.memory import (
     MemoryPolicy,

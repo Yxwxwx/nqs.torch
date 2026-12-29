@@ -5,8 +5,16 @@ from operator import index
 
 import torch
 
-from . import Connections, PackedConnections, PackedRows, _row_query, _uses_compiled_rows
-from ._local_rows import _external_rows, _prepared, _row_capacity
+from ._packed import PackedConnections
+from ._providers import (
+    PackedRows,
+    _external_rows,
+    _prepared,
+    _row_capacity,
+    _row_query,
+    _uses_compiled_rows,
+)
+from ._rows import Connections
 
 
 class SectorRows:

@@ -179,7 +179,7 @@ def test_overridden_matrix_rows_reach_sampled_and_full_sum_estimators(device, mo
     def opaque_signature(_):
         raise ValueError("native binding has no Python signature")
 
-    monkeypatch.setattr("nqs_torch.hamiltonian.signature", opaque_signature)
+    monkeypatch.setattr("nqs_torch.hamiltonian._providers.signature", opaque_signature)
     assert FullSumState(base.space, model).expect(base).real.item() == pytest.approx(5)
     torch.testing.assert_close(local_energy(shifted, model, x, execution="torch"), expected)
 

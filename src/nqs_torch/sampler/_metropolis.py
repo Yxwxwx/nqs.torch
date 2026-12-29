@@ -115,7 +115,7 @@ class MetropolisSampler:
         sweep retains full sector support. No model or Hamiltonian is stored.
         Rebuild from the same model snapshot for checkpoint replay.
         """
-        from nqs_torch.hamiltonian._local_rows import _row_capacity
+        from nqs_torch.hamiltonian._providers import _row_capacity
 
         space = H.space
         if not _has_fermion_layout(space):
