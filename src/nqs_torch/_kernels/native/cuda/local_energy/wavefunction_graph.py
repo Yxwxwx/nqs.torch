@@ -1,7 +1,7 @@
 """Replay fixed-size wavefunction log batches for local-energy rows."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from inspect import unwrap
 from typing import cast
 
@@ -22,23 +22,29 @@ from .._graph import model_graph_key, module_bindings
 
 @dataclass
 class NeighborGraph:
-    """One capture shape for an opt-in caller's memory plan."""
+    """Bound the live captures for one model, stream and input layout."""
 
     budget: int
     capture: tuple | None = None
     charged_bytes: int = 0
     reserved_growth: int = 0
+    spatial: dict[int, tuple] = field(default_factory=dict)
 
     def clear(self):
         self.capture = None
+        self.spatial.clear()
         self.charged_bytes = self.reserved_growth = 0
 
     def bind(self, model, batch, stream, key, requested, groups=None):
-        self.clear()
+        if groups is None:
+            self.clear()
         before = torch.cuda.memory_reserved(batch.device)
         self.capture = _capture(None, model, batch, stream, key, groups)
-        self.charged_bytes = requested
-        self.reserved_growth = max(0, torch.cuda.memory_reserved(batch.device) - before)
+        if groups is not None:
+            self.spatial[len(groups[0])] = self.capture
+        growth = max(0, torch.cuda.memory_reserved(batch.device) - before)
+        self.charged_bytes += max(requested, growth)
+        self.reserved_growth += growth
         return self.capture
 
 
@@ -61,6 +67,7 @@ def neighbor_graph_workspace(current, model, device, budget):
     if budget <= 32 << 20:
         return None
     if type(model) is NNBF:
+        budget = min(budget, 128 << 20)
         if (
             model.phase is not None
             or model.spin_restricted
@@ -122,16 +129,23 @@ def ordered_spin_reader(workspace, model, codes, chunk):
     tensors = (*model.parameters(), *model.buffers())
     if any(t.device != codes.device or torch.is_inference(t) for t in tensors):
         return None
-    # Half a tile bounds padding. Less repetitive tiles use the original variable-size path.
-    capacity = chunk // 2
+    # Choose the finest partition whose captures all fit, even if every size is used.
+    limit = chunk // 2
     per_row = 128 * terms + 8 * (model._identity["sites"] + model.n_effective_electrons + 8)
-    requested = (32 << 20) + 2 * capacity * row_bytes + chunk * per_row
-    if requested > workspace.budget:
+    fixed_bytes = (32 << 20) + chunk * per_row
+    for count in (4, 2, 1):
+        if count > 1 and (limit < 1024 * count or limit % (256 * count)):
+            continue
+        if count * fixed_bytes + (count + 1) * limit * row_bytes <= workspace.budget:
+            break
+    else:
         return None
+    step = limit // count
     stream = torch.cuda.current_stream(codes.device)
     key = (
         stream,
         chunk,
+        step,
         codes.dtype,
         model.representation,
         model.two_s,
@@ -141,13 +155,18 @@ def ordered_spin_reader(workspace, model, codes, chunk):
 
     def replay(batch, groups):
         keys, inverse = groups
-        if len(batch) != chunk or len(keys) > capacity:
+        if len(batch) != chunk or not 0 < len(keys) <= limit:
             return None
-        capture = workspace.capture
-        if capture is None or capture[0] != key:
-            if requested > (_inference_budget.get() or 0):
+        if workspace.capture is not None and workspace.capture[0] != key:
+            workspace.clear()
+        capacity = ((len(keys) + step - 1) // step) * step
+        capture = workspace.spatial.get(capacity)
+        if capture is None:
+            requested = fixed_bytes + 2 * capacity * row_bytes
+            if requested > min(
+                _inference_budget.get() or 0, workspace.budget - workspace.charged_bytes
+            ):
                 return None
-            del capture
             packed = keys[:1].expand(capacity).clone()
             packed[: len(keys)].copy_(keys)
             with _inference_workspace(requested):

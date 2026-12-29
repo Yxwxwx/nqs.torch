@@ -201,6 +201,7 @@ class MCState:
             else {
                 "planned_bytes": self._neighbor_graph.charged_bytes,
                 "reserved_growth_bytes": self._neighbor_graph.reserved_growth,
+                "spatial_capacities": sorted(self._neighbor_graph.spatial),
             },
             sampler_graph=None if self._sampler_graph is None else self._sampler_graph.report(),
             calibration=None
@@ -250,9 +251,8 @@ class MCState:
                 neighbor_graph_workspace,
             )
 
-            graph = neighbor_graph_workspace(
-                self._neighbor_graph, self.model, device, min(128 << 20, workspace // 4)
-            )
+            reserve = min(512 << 20, max(128 << 20, workspace // 16), workspace // 4)
+            graph = neighbor_graph_workspace(self._neighbor_graph, self.model, device, reserve)
         self._neighbor_graph = graph
         graph_bytes = graph.budget if graph is not None else 0
         workspace -= graph_bytes

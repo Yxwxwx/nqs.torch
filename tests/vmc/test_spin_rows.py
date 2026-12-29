@@ -489,7 +489,7 @@ def test_ordered_spin_graph_updates_rows_and_parameters():
         decomposition="real_interpolation",
         memory_budget_bytes=512 << 20,
     ).to(device)
-    graph = neighbor_graph_workspace(None, model, device, 128 << 20)
+    graph = neighbor_graph_workspace(None, model, device, 256 << 20)
     if graph is None:
         pytest.skip("ordered CUDA graph backend unavailable")
 
@@ -500,7 +500,14 @@ def test_ordered_spin_graph_updates_rows_and_parameters():
     plan = required(model.packed_spatial_order())
     ordered, _, _ = plan(words)
     # A dense tile, several tiles with repeats, and a short unaligned tail.
-    codes = torch.cat((ordered[:chunk], ordered[chunk:].repeat_interleave(5))).int()
+    split = chunk + chunk // 4
+    codes = torch.cat(
+        (
+            ordered[:chunk],
+            ordered[chunk:split].repeat_interleave(4),
+            ordered[split:].repeat_interleave(3),
+        )
+    ).int()
     x = (codes.long()[:, None] >> shift) & 3
 
     def evaluate():
@@ -520,6 +527,7 @@ def test_ordered_spin_graph_updates_rows_and_parameters():
         result = evaluate()
         capture = graph.capture
         assert capture is not None and 0 < graph.charged_bytes <= graph.budget
+        assert sorted(graph.spatial) == [1024, 2048]
         model.execution = "torch"
         expected = torch.cat([model.amplitude(rows) for rows in x.split(256)])
         model.execution = "auto"
@@ -533,4 +541,4 @@ def test_ordered_spin_graph_updates_rows_and_parameters():
         torch.testing.assert_close(evaluate(), changed, rtol=1e-12, atol=1e-14)
         assert graph.capture is not capture
     assert neighbor_graph_workspace(graph, model, device, (32 << 20) + 1) is graph
-    assert graph.capture is None
+    assert graph.capture is None and not graph.spatial and graph.charged_bytes == 0

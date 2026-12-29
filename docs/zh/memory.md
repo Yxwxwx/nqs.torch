@@ -36,7 +36,7 @@ print(state.memory_report())
 
 - **按底层存储去重的活跃峰值核算。** 规划器按 `UntypedStorage` 去重共享张量、预留首步惰性优化器状态，并计入普通 CUDA 池中完全空闲的分段（不清空分配器）。完成一步后，可通过 `state.memory_report()["plan"]` 查看 `effective_budget_bytes` 和 `solver_budget_bytes`。`MCState` 还提供 `derivative_chunk`，`MultiState` 还提供 `neighbor_workspace_bytes` 和 `stage_peaks_bytes`（自定义模块若存在规划器视野外的分配，请同时关注 `peak_gpu_bytes` 与 `peak_gpu_reserved_bytes`）。
 - **解耦的提案窗口、前向分块与导数分块。** 位压缩 `semistochastic` 与多态 `NES` 将随机抽样提案窗口与去重波函数求值分块解耦——跨窗口拆分时严格保持相同的随机数轨迹，并将富余阶段显存按需借给保留邻居去重、空间占据分组、多轨道组因子化求导以及捕获安全的 Metropolis 提案 CUDA Graph（`model.cuda_graph_safe = True`）。
-- **有序邻居重放。** 在 SM89 上，符合条件的 FP64 `SpinAdaptedNNBF` 可以通过 `MCState` 复用 CUDA Graph，处理空间占据重复的完整邻居分块。独立占据过多的分块、末尾不足一块的行和自定义前向仍按原路径求值。通过 `state.memory_report()["graph"]` 可查看计划字节数和显存池实际增量。设置 `MemoryPolicy(tune=False)` 可关闭该捕获。
+- **有序邻居重放。** 在 SM89 上，符合条件的 FP64 `SpinAdaptedNNBF` 可以通过 `MCState` 复用 CUDA Graph，处理空间占据重复的完整邻居分块。规划器按预算预留一档、两档或四档容量，按需捕获，并选取能容纳当前独立空间占据的最小一档。若缩减预算后已有的图超出上限，将释放整组图。报告中的 `spatial_capacities` 列出已捕获的容量。独立占据过多的分块、末尾不足一块的行和自定义前向仍按原路径求值。通过 `state.memory_report()["graph"]` 可查看计划字节数和显存池实际增量。设置 `MemoryPolicy(tune=False)` 可关闭该捕获。
 - **实符号波函数 Gram 减半。** 对返回相位为 $0$ 或 $\pm\pi$ 的复对数且相位导数恒为零的带符号实波函数，单卡 Cholesky `MinSR` 自动省略虚部方程，在不丢弃任何样本的前提下将 Gram 阶数减半。
 
 ## 多 GPU 行分片与隐式对偶 `MinSR`
