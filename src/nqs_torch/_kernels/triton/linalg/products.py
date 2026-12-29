@@ -151,7 +151,7 @@ def _digits(x, shift=None, *, rounded=False):
 
 # Share the compiled tile across fresh Grams, Cholesky updates and shifted output views.
 @triton.jit(
-    do_not_specialize=["rows", "cols", "lda", "width", "stride"],
+    do_not_specialize=["rows", "cols", "lda", "width"],
     do_not_specialize_on_alignment=["out"],
 )
 def _panel(
@@ -169,16 +169,18 @@ def _panel(
     lda,
     bias,
     width,
-    stride,
     RETRY: tl.constexpr,
     STEP: tl.constexpr = 64,
 ):
     tl.multiple_of(H, 64)
-    i = tl.program_id(0) * 32
-    j = tl.program_id(1) * 16
+    # Short products and wide Jacobians favor opposite tile orientations on Ada.
+    M: tl.constexpr = 32 if width is None else 16
+    N: tl.constexpr = 16 if width is None else 32
+    i = tl.program_id(0) * M
+    j = tl.program_id(1) * N
     # lda < 0 marks a rectangular adjoint, 0 a fresh Gram or projection, > 0 a Cholesky update.
     if bias is None:
-        if (lda >= 0) & (i + 32 <= j):
+        if (lda >= 0) & (i + M <= j):
             return
     slot = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
     if width is not None:
@@ -188,8 +190,8 @@ def _panel(
     if RETRY:
         if not tl.load(flags + slot):
             return
-    row = i + tl.arange(0, 32)
-    col = j + tl.arange(0, 16)
+    row = i + tl.arange(0, M)
+    col = j + tl.arange(0, N)
     if lda <= 0:
         destination = out + row[:, None] * cols + col[None, :]
     else:
@@ -202,16 +204,11 @@ def _panel(
         col = tl.minimum(col, cols - 1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
-        value = tl.zeros((32, 16), tl.float64)
+        value = tl.zeros((M, N), tl.float64)
         for block in range(H // 16):
             k = block * 16 + tl.arange(0, 16)
-            if width is None:
-                left = tl.load(x + row[:, None] * H + k[None, :])
-                right = tl.load(y + col[None, :] * H + k[:, None])
-            else:
-                k += panel * H
-                left = tl.load(x + row[:, None] * stride + k[None, :], k[None, :] < width, 0.0)
-                right = tl.load(y + col[None, :] * stride + k[:, None], k[:, None] < width, 0.0)
+            left = tl.load(x + row[:, None] * H + k[None, :])
+            right = tl.load(y + col[None, :] * H + k[:, None])
             value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
         if bias is not None:
             value += tl.load(bias + col)[None, :]
@@ -225,7 +222,7 @@ def _panel(
             col += panel * cols
             rows *= tl.num_programs(2)
             cols *= tl.num_programs(2)
-        result, ok = _product(a, b, xp, yp, bias, row, col, rows, cols, H, 32, 16, True, lda, STEP)
+        result, ok = _product(a, b, xp, yp, bias, row, col, rows, cols, H, M, N, True, lda, STEP)
         failed = tl.sum((valid & ~ok).to(tl.int32)) != 0
         tl.store(flags + slot, failed)
         if lda <= 0:
@@ -249,7 +246,7 @@ def _panels(out, x, y, shift, grid, lda=0, *, bias=None):
     else:
         b, yp = _digits(y, rounded=True)
     flags = out.new_empty(grid, dtype=torch.bool)
-    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, bias, None, None)
+    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, bias, None)
     # Short reductions benefit from smaller register tiles on large triangular updates.
     step = 32 if h <= 256 and (lda > 0 or (rounded and bias is None and m >= 2048)) else 64
     for retry in (False, True):
@@ -286,13 +283,43 @@ def affine_projection(x, weight, bias, workspace):
         return out
 
 
+@triton.jit(do_not_specialize=["rows", "width", "stride"])
+def _retry_wide(out, x, flags, rows, width, stride, H):
+    i = tl.program_id(0) * 16
+    j = tl.program_id(1) * 32
+    panel = tl.program_id(2)
+    if i + 16 <= j:
+        return
+    slot = (tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)) * tl.num_programs(2) + panel
+    if not tl.load(flags + slot):
+        return
+    # Cancellations can be scattered across a wide panel. Only revisit affected 8×4 blocks.
+    for tile in range(16):
+        row = i + (tile // 8) * 8 + tl.arange(0, 8)
+        col = j + (tile % 8) * 4 + tl.arange(0, 4)
+        dest = out + (panel * rows + row[:, None]) * rows + col[None, :]
+        valid = (row[:, None] < rows) & (row[:, None] >= col[None, :])
+        old = tl.load(dest, valid, 0.0)
+        retry = old != old
+        if tl.sum(retry.to(tl.int32)) != 0:
+            row = tl.minimum(row, rows - 1)
+            col = tl.minimum(col, rows - 1)
+            value = tl.zeros((8, 4), tl.float64)
+            for block in range(H // 32):
+                k = panel * H + block * 32 + tl.arange(0, 32)
+                left = tl.load(x + row[:, None] * stride + k[None, :], k[None, :] < width, 0.0)
+                right = tl.load(x + col[None, :] * stride + k[:, None], k[:, None] < width, 0.0)
+                value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
+            tl.store(dest, value, retry)
+
+
 def wide_gram(matrix, workspace):
     """Stream a wide FP64 Jacobian through independently scaled column panels."""
     from .gram import mirror_lower_
 
     n, width = matrix.shape
     h = 1024
-    tiles = triton.cdiv(n, 32), triton.cdiv(n, 16)
+    tiles = triton.cdiv(n, 16), triton.cdiv(n, 32)
     # Reuse all buffers across slabs. One extra square holds the FP64 panel reduction.
     per_panel = n * (10 * h + 4 + 8 * n) + tiles[0] * tiles[1]
     depth = min(32, triton.cdiv(width, h), (workspace - 8 * n * n) // per_panel)
@@ -310,10 +337,9 @@ def wide_gram(matrix, workspace):
             rows = n * panels
             _split[(rows,)](x, digits, powers, rows, h, None, h, n, cols, stride, 1)
             args = parts, x, x, digits, digits, powers, powers, flags, n, n, h, 0
-            for retry in (False, True):
-                _panel[(*tiles, panels)](
-                    *args, None, cols, stride, retry, num_warps=2, num_stages=2
-                )
+            grid = (*tiles, panels)
+            _panel[grid](*args, None, cols, False, num_warps=2, num_stages=2)
+            _retry_wide[grid](parts, x, flags, n, cols, stride, h, num_warps=1, num_stages=2)
             gram.add_(parts[:panels].sum(0))
         mirror_lower_(gram)
         return gram
