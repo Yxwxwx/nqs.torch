@@ -10,12 +10,14 @@ from ._rows import Connections
 
 
 class PackedConnections(NamedTuple):
+    """Variable-width rows with off-diagonal destinations encoded as integer words."""
+
     diagonal: torch.Tensor
     row_offsets: torch.Tensor
     states: torch.Tensor
     values: torch.Tensor
 
-    def unpack(self, sites, bits):
+    def unpack(self, sites: int, bits: int) -> Connections:
         return Connections(
             self.diagonal, self.row_offsets, unpack(self.states, sites, bits), self.values
         )
@@ -29,7 +31,7 @@ class PaddedConnections(NamedTuple):
     values: torch.Tensor
 
     @property
-    def row_offsets(self):
+    def row_offsets(self) -> None:
         return None
 
 

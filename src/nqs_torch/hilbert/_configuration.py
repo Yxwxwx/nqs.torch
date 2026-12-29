@@ -2,8 +2,12 @@
 
 from math import log
 from operator import index
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from ._space import Space
 
 
 def bounded_dimension(space, *, max_states, memory_budget_bytes, bytes_per_state):
@@ -91,7 +95,7 @@ class ConstrainedProposal:
         return log_probability
 
 
-def pack_configurations(space, x):
+def pack_configurations(space: "Space", x: torch.Tensor) -> torch.Tensor:
     """Pack legal states into int64 [B,words], low bits first, with no word-count limit."""
     return pack_ids(space.check(x), max(1, (max(space.dims) - 1).bit_length()))
 
@@ -133,7 +137,7 @@ def unique_word_indices(keys):
     return order[heads], inverse
 
 
-def unpack_configurations(space, words):
+def unpack_configurations(space: "Space", words: torch.Tensor) -> torch.Tensor:
     """Decode a signed-word representation created by pack_configurations."""
     bits = max(1, (max(space.dims) - 1).bit_length())
     sites = len(space.dims)

@@ -55,7 +55,7 @@ class Eigenpairs:
 class ConvergenceError(RuntimeError):
     """The solve stalled or returned inaccurate pairs. Partial diagnostics are in result."""
 
-    def __init__(self, message, result):
+    def __init__(self, message: str, result: Eigenpairs) -> None:
         super().__init__(message)
         self.result = result
 

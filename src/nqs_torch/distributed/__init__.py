@@ -1,12 +1,18 @@
 """Explicit sample-parallel collectives with a single-process default."""
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from operator import index
+from typing import Protocol, SupportsIndex
 
 import torch
 import torch.distributed as dist
 
 _gather_tensor = getattr(dist, "all_gather_single", None) or dist.all_gather_into_tensor
+
+
+class _Prepare(Protocol):
+    def __call__[T](self, operation: Callable[[], T], /) -> T: ...
 
 
 @dataclass(frozen=True)
@@ -16,14 +22,14 @@ class SampleParallel:
     group: dist.ProcessGroup | None = None
 
     @property
-    def rank(self):
+    def rank(self) -> int:
         return 0 if self.group is None else dist.get_rank(self.group)
 
     @property
-    def size(self):
+    def size(self) -> int:
         return 1 if self.group is None else dist.get_world_size(self.group)
 
-    def partition(self, total):
+    def partition(self, total: SupportsIndex) -> tuple[int, int]:
         """Return the rank's starting offset and count for a global integer budget."""
         total = index(total)
         if total < 0:
@@ -44,17 +50,17 @@ class SampleParallel:
                 value.copy_(dense)
         return value
 
-    def sum_(self, value):
+    def sum_(self, value: torch.Tensor) -> torch.Tensor:
         """All-reduce a detached scalar or array in place."""
         return self._reduce(value, dist.ReduceOp.SUM, "vmc::communication")
 
-    def max_(self, value):
+    def max_(self, value: torch.Tensor) -> torch.Tensor:
         """Reduce a real diagnostics tensor to the maximum across ranks."""
         if value.is_complex():
             raise TypeError("max reduction requires real values")
         return self._reduce(value, dist.ReduceOp.MAX, "vmc::communication_max")
 
-    def broadcast_object(self, value):
+    def broadcast_object[T](self, value: T) -> T:
         """Broadcast small checkpoint metadata from the first process."""
         if self.group is not None:
             payload = [value]
@@ -64,7 +70,7 @@ class SampleParallel:
             return payload[0]
         return value
 
-    def row_counts(self, rows, device):
+    def row_counts(self, rows: int, device: torch.device | str) -> tuple[int, ...]:
         """Read the exact rank-local row counts once for a variable-size collective."""
         if self.group is None:
             return (rows,)
@@ -74,7 +80,9 @@ class SampleParallel:
             dist.all_gather(list(gathered.split(1)), tensor, group=self.group)
         return tuple(gathered.tolist())
 
-    def gather_vector(self, local: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
+    def gather_vector(
+        self, local: torch.Tensor, counts: Sequence[int], *, prepare: _Prepare | None = None
+    ) -> torch.Tensor:
         """Gather small uneven scalar rows in rank order."""
         if self.group is None:
             return local
@@ -111,14 +119,18 @@ class SampleParallel:
 
         return compact() if prepare is None else prepare(compact)
 
-    def gather_rows(self, local: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
+    def gather_rows(
+        self, local: torch.Tensor, counts: Sequence[int], *, prepare: _Prepare | None = None
+    ) -> torch.Tensor:
         """Gather an unevenly row-sharded matrix in rank order."""
         width = local.shape[1]
         vector = local.flatten() if prepare is None else prepare(local.flatten)
         values = self.gather_vector(vector, [n * width for n in counts], prepare=prepare)
         return values.reshape(sum(counts), width)
 
-    def shard_columns(self, rows: torch.Tensor, counts, *, prepare=None) -> torch.Tensor:
+    def shard_columns(
+        self, rows: torch.Tensor, counts: Sequence[int], *, prepare: _Prepare | None = None
+    ) -> torch.Tensor:
         """Transpose distributed row ownership into parameter-column ownership."""
         if self.group is None:
             return rows

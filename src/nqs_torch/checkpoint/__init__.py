@@ -126,7 +126,7 @@ def _dynamics_metadata(file):
     return {key: attrs[key] for key in ("generation", "identity", "world_size", "version")}
 
 
-def load_checkpoint_metadata(path) -> dict[str, Any]:
+def load_checkpoint_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read complete HDF5 checkpoint header and excited/dynamics metadata without loading tensors."""
     target = _checkpoint_file(Path(path))
     with h5py.File(target, "r") as file:
@@ -159,7 +159,7 @@ def load_checkpoint_metadata(path) -> dict[str, Any]:
         }
 
 
-def load_tuple_configurations(path) -> torch.Tensor:
+def load_tuple_configurations(path: str | os.PathLike[str]) -> torch.Tensor:
     """Read NES starts from all ranks, without any saved measure, RNG or optimizer."""
     batches = []
     with h5py.File(_checkpoint_file(Path(path)), "r") as file:
@@ -180,7 +180,7 @@ def load_tuple_configurations(path) -> torch.Tensor:
     return torch.cat(batches)
 
 
-def load_model_state(path):
+def load_model_state(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Read the CPU model state dict from a complete HDF5 or legacy checkpoint."""
     path = Path(path)
     target = _checkpoint_file(path)

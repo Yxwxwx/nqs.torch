@@ -36,7 +36,7 @@ class MemoryPolicy:
     budget_bytes: int | Literal["auto"] = "auto"
     tune: bool = True
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.budget_bytes != "auto":
             limit = index(self.budget_bytes)
             if limit <= 0 or isinstance(self.budget_bytes, bool):

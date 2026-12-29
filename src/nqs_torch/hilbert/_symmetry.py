@@ -1,8 +1,10 @@
 """Abelian charges in block2 group order."""
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from numbers import Integral
+from typing import SupportsIndex
 
 _XOR = -1
 _SUM = 0
@@ -63,7 +65,9 @@ class Q:
     _axes: tuple[_Axis, ...] = field(hash=False)
     values: tuple[int, ...]
 
-    def __init__(self, *values, groups=None, **charges):
+    def __init__(
+        self, *values: SupportsIndex, groups: Iterable[str] | None = None, **charges: SupportsIndex
+    ) -> None:
         if charges:
             remaining = _LEGACY_CHARGES[len(values) :]
             if groups is not None or charges.keys() != set(remaining):
@@ -88,34 +92,34 @@ class Q:
         return q
 
     @property
-    def types(self):
+    def types(self) -> tuple[str, ...]:
         return tuple(axis.group for axis in self._axes)
 
     @property
-    def is_fermion(self):
+    def is_fermion(self) -> bool:
         """Fock parity is the XOR of the low bits of the Fermi-labelled charges."""
         return bool(sum(v for axis, v in zip(self._axes, self.values) if axis.fermionic) & 1)
 
     @property
-    def n(self):
+    def n(self) -> int:
         return next(
             (v for axis, v in zip(self._axes, self.values) if axis.group in ("U1Fermi", "U1")), 0
         )
 
     @property
-    def two_sz(self):
+    def two_sz(self) -> int:
         if self._axes != _LEGACY_AXES:
             raise AttributeError("read custom charges by position")
         return self.values[1]
 
     @property
-    def pg(self):
+    def pg(self) -> int:
         return next((v for axis, v in zip(self._axes, self.values) if axis.operation == _XOR), 0)
 
-    def as_tuple(self):
+    def as_tuple(self) -> tuple[int, ...]:
         return self.values
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         charges = ", ".join(f"{axis.group}={value}" for axis, value in zip(self._axes, self.values))
         return f"Q({charges})"
 
@@ -127,11 +131,11 @@ class Q:
         values = _combine(self.values, other.values, (axis.operation for axis in self._axes), sign)
         return Q._from_axes(self._axes, values)
 
-    def __add__(self, other):
+    def __add__(self, other: "Q") -> "Q":
         return self._apply(other, 1)
 
-    def __sub__(self, other):
+    def __sub__(self, other: "Q") -> "Q":
         return self._apply(other, -1)
 
-    def __neg__(self):
+    def __neg__(self) -> "Q":
         return Q._from_axes(self._axes, ()) - self
