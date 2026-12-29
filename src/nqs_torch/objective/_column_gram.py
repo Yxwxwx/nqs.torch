@@ -106,7 +106,11 @@ def _one_panel(gram, head, params, rows, scales, basis, chunk, *, compress=False
         n = matrix.shape[1]
     else:
         values = full_values
-    jac = gram.new_empty((2 * n, params.n_parameters))
+    capacity = n
+    if gram.is_cuda and 256 <= n < len(rows):
+        # Reuse large allocations as the basis rank fluctuates. The plan covers len(rows).
+        capacity = min(len(rows), (n + 63) // 64 * 64)
+    jac = gram.new_empty((2 * capacity, params.n_parameters))[: 2 * n]
     ids = torch.arange(n, device=rows.device)
     for lo in range(0, n, chunk):
         hi = min(lo + chunk, n)
