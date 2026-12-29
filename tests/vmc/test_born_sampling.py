@@ -178,6 +178,7 @@ def test_replica_motion_ignores_single_observations_and_zero_weights():
     assert not any(empty.values())
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
 def test_born_graph_replays_live_parameters_scales_and_preserves_rng():
     from nqs_torch.memory import MemoryPolicy

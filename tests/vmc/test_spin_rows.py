@@ -291,6 +291,7 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                     )
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("sites", [7, 37])
 def test_frozen_charge_reuse_preserves_spin_and_row_scales(sites):
