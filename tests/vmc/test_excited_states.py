@@ -4145,7 +4145,8 @@ def test_frozen_states_and_restart(tmp_path: Path):
 # U8: Ritz whitening, rank deficiency, non-Hermitian NES matrix, transitions, degeneracy
 # ---------------------------------------------------------------------------
 def test_shuffled_chain_ritz_matches_independent_complex_pencils():
-    from nqs_torch.estimator._cross_state import _estimate_mcmc_tau_int, _jackknife_ritz
+    from nqs_torch.estimator._cross_state import _estimate_mcmc_tau_int
+    from nqs_torch.estimator._jackknife import _jackknife_ritz
 
     rng = np.random.default_rng(22735)
     chains = np.repeat([-17, 5, 2**41, 2**44], 6)
@@ -4332,7 +4333,7 @@ def test_ritz_transitions_and_degeneracy():
     assert est_dis.sampling_diagnostics["statistical_status"] == "disabled"
 
     # Mandatory 2-state rank-dropping counterexample: independent NumPy oracle + real _jackknife_ritz & estimate_subspace!
-    from nqs_torch.estimator._cross_state import _jackknife_ritz
+    from nqs_torch.estimator._jackknife import _jackknife_ritz
 
     H2_np = np.array([[0.0, 1.0], [1.0, 0.0]])
     f_np = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]])
@@ -4478,7 +4479,7 @@ def test_ritz_transitions_and_degeneracy():
     replicas = torch.stack(omitted)
     torch.testing.assert_close(est_val.jackknife_energies, replicas)
     # Omitting one high-influence chain can dominate uncertainty even at high weight ESS.
-    from nqs_torch.estimator._cross_state import _jackknife_variance_share
+    from nqs_torch.estimator._jackknife import _jackknife_variance_share
 
     delta = replicas.numpy() - replicas.numpy().mean(axis=0)
     sq = delta**2
@@ -4499,7 +4500,7 @@ def test_ritz_transitions_and_degeneracy():
     torch.testing.assert_close(est_val.gap_errors, gaps.std(dim=0, unbiased=False) * math.sqrt(3))
 
     # Subcase U8.6 (C1.2): Shift-invariant degeneracy clustering under energy-zero shifts (e.g. ecore)
-    from nqs_torch.estimator._cross_state import _find_degenerate_clusters
+    from nqs_torch.estimator._jackknife import _find_degenerate_clusters
 
     e_pair = torch.tensor([-1.0, -0.9995], dtype=torch.float64)
     for shift in (0.0, 1000.0, -1000.0):

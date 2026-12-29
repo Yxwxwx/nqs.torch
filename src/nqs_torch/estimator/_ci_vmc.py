@@ -7,7 +7,7 @@ from nqs_torch._wavefunction import wavefunction_logs
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
 
-from ._cross_state import solve_generalized_ritz
+from ._ritz import solve_generalized_ritz
 
 
 def _actions(H, model, x, ci, chunk):

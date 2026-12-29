@@ -14,11 +14,8 @@ from nqs_torch.wavefunction import inference_chunk_size
 
 from ._ci_vmc import ci_vmc_gradient
 from ._cross_state import (
-    GeneralizedRitzResult,
     SubspaceEstimate,
     estimate_subspace,
-    solve_generalized_ritz,
-    subspace_principal_angles,
 )
 from ._distribution import ConfigurationDistribution
 from ._lanczos import (
@@ -35,6 +32,7 @@ from ._refinement import (
     ModelSpaceRefinement,
     ModelSpaceRefinementResult,
 )
+from ._ritz import GeneralizedRitzResult, solve_generalized_ritz, subspace_principal_angles
 from ._sparse_basis import SparseBasis
 from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 

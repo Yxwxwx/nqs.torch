@@ -6,7 +6,6 @@ import itertools
 import math
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -21,6 +20,10 @@ from nqs_torch.estimator import (
 from nqs_torch.estimator import (
     _lanczos as lz,
 )
+from nqs_torch.estimator import (
+    _lanczos_panel as panel,
+)
+from nqs_torch.hamiltonian import Connections
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.models.spin import Couple, Spin
@@ -47,7 +50,7 @@ class _SmallH:
         dim = int(self.h.shape[0])
         mask = (h != 0) & (ids[:, None] != torch.arange(dim, device=ids.device))
         i, j = mask.nonzero(as_tuple=True)
-        return SimpleNamespace(
+        return Connections(
             diagonal=self.h.diagonal()[ids],
             values=h[i, j],
             states=j[:, None],
@@ -82,14 +85,6 @@ class _TableMod(nn.Module):
         return torch.complex(la, ph)
 
 
-def _dense_apply(H, model, x, **kwargs):
-    ls = torch.as_tensor(kwargs.get("log_scale", 0.0), dtype=torch.float64, device=x.device)
-    vals = model.values
-    tdt = torch.promote_types(H.h.dtype, vals.dtype)
-    hv = (H.h.to(tdt) @ vals.to(tdt))[x[:, 0]]
-    return hv * torch.exp(-ls)
-
-
 def _build_h4_qc(seed: int = 1):
     rng = np.random.default_rng(seed)
     a = rng.normal(size=(4, 4))
@@ -117,51 +112,49 @@ def test_lanczos_1_real_complex_2d_ritz_qr_and_shift_scale_invariance():
     f_c = torch.tensor([1.0, 0.0, 0.3 + 0.7j, -0.6j], dtype=torch.complex128)
     c0 = -0.17
 
-    with patch.object(lz, "apply_operator", _dense_apply):
-        # Complex case
-        Hc = _SmallH(h_c)
-        module = _TableMod(Hc.space, f_c)
-        module.register_buffer("states", torch.arange(len(f_c)))
-        res_c = OneStepLanczos(Hc, method="exact", center_c=c0).solve(module, exact=True)
-        assert res_c.status == "accepted" and res_c.selected == "lanczos"
-        assert abs(res_c.bare_energy_Eh - 0.7402061855670102) < 1e-10
-        assert abs(res_c.candidate_energy_Eh - (-1.5352452059890525)) < 1e-10
+    # Complex case
+    Hc = _SmallH(h_c)
+    module = _TableMod(Hc.space, f_c)
+    module.register_buffer("states", torch.arange(len(f_c)))
+    res_c = OneStepLanczos(Hc, method="exact", center_c=c0).solve(module, exact=True)
+    assert res_c.status == "accepted" and res_c.selected == "lanczos"
+    assert abs(res_c.bare_energy_Eh - 0.7402061855670102) < 1e-10
+    assert abs(res_c.candidate_energy_Eh - (-1.5352452059890525)) < 1e-10
 
-        # Real case
-        Hr = _SmallH(h_c.real.clone())
-        res_r = OneStepLanczos(Hr, method="exact", center_c=c0).solve(
-            _TableMod(Hr.space, f_c.real.clone()), exact=True
-        )
-        assert abs(res_r.bare_energy_Eh - 1.515596330275229) < 1e-10
-        assert abs(res_r.candidate_energy_Eh - (-1.4711777959286383)) < 1e-10
+    # Real case
+    Hr = _SmallH(h_c.real.clone())
+    res_r = OneStepLanczos(Hr, method="exact", center_c=c0).solve(
+        _TableMod(Hr.space, f_c.real.clone()), exact=True
+    )
+    assert abs(res_r.bare_energy_Eh - 1.515596330275229) < 1e-10
+    assert abs(res_r.candidate_energy_Eh - (-1.4711777959286383)) < 1e-10
 
-        # Shift H and c by -116, scale f by (1.2 - 0.4j), and change center_c to 1.7 -> identical gain!
-        Hsh = _SmallH(h_c - 116.0 * torch.eye(4, dtype=torch.complex128))
-        res_sh = OneStepLanczos(Hsh, method="exact", center_c=c0 - 116.0).solve(
-            _TableMod(Hsh.space, (1.2 - 0.4j) * f_c), exact=True
-        )
-        res_c2 = OneStepLanczos(Hc, method="exact", center_c=1.7).solve(
-            _TableMod(Hc.space, f_c), exact=True
-        )
-        g_base = res_c.bare_energy_Eh - res_c.candidate_energy_Eh
-        assert abs((res_sh.bare_energy_Eh - res_sh.candidate_energy_Eh) - g_base) < 1e-10
-        assert abs((res_c2.bare_energy_Eh - res_c2.candidate_energy_Eh) - g_base) < 1e-10
+    # Shift H and c by -116, scale f by (1.2 - 0.4j), and change center_c to 1.7 -> identical gain!
+    Hsh = _SmallH(h_c - 116.0 * torch.eye(4, dtype=torch.complex128))
+    res_sh = OneStepLanczos(Hsh, method="exact", center_c=c0 - 116.0).solve(
+        _TableMod(Hsh.space, (1.2 - 0.4j) * f_c), exact=True
+    )
+    res_c2 = OneStepLanczos(Hc, method="exact", center_c=1.7).solve(
+        _TableMod(Hc.space, f_c), exact=True
+    )
+    g_base = res_c.bare_energy_Eh - res_c.candidate_energy_Eh
+    assert abs((res_sh.bare_energy_Eh - res_sh.candidate_energy_Eh) - g_base) < 1e-10
+    assert abs((res_c2.bare_energy_Eh - res_c2.candidate_energy_Eh) - g_base) < 1e-10
 
-        # Deployed LanczosWavefunction amplitude matches exact Rayleigh quotient
-        all_x = torch.arange(4)[:, None]
-        g_vec = res_c.state.amplitude(all_x)
-        e_phys = (torch.vdot(g_vec, h_c @ g_vec) / torch.vdot(g_vec, g_vec)).real.item()
-        assert abs(e_phys - res_c.candidate_energy_Eh) < 1e-11
+    # Deployed LanczosWavefunction amplitude matches exact Rayleigh quotient
+    all_x = torch.arange(4)[:, None]
+    g_vec = res_c.state.amplitude(all_x)
+    e_phys = (torch.vdot(g_vec, h_c @ g_vec) / torch.vdot(g_vec, g_vec)).real.item()
+    assert abs(e_phys - res_c.candidate_energy_Eh) < 1e-11
 
 
 def test_lanczos_2_rank_one_near_rank_deficient_and_indefinite_gram():
     """Exact eigenstate returns rank_one/no_gain (no ridge), negative Gram returns unresolved."""
     H_diag = _SmallH(torch.diag(torch.tensor([1.0, 2.0], dtype=torch.float64)))
     f_eig = torch.tensor([1.0, 0.0], dtype=torch.float64)
-    with patch.object(lz, "apply_operator", _dense_apply):
-        res = OneStepLanczos(H_diag, method="exact", center_c=1.0).solve(
-            _TableMod(H_diag.space, f_eig), exact=True
-        )
+    res = OneStepLanczos(H_diag, method="exact", center_c=1.0).solve(
+        _TableMod(H_diag.space, f_eig), exact=True
+    )
     assert res.selected == "bare" and res.status == "no_gain"
     assert res.a_fit["fit"]["status"] == "rank_one"
     assert abs(res.bare_energy_Eh - 1.0) < 1e-12
@@ -180,10 +173,9 @@ def test_lanczos_3_node_counterexample_extreme_log_and_single_state_contract():
     h0 = torch.tensor([[0.0, 1.0j], [-1.0j, 2.0]], dtype=torch.complex128)
     f0 = torch.tensor([1.0, 0.0], dtype=torch.complex128)
     H0 = _SmallH(h0)
-    with patch.object(lz, "apply_operator", _dense_apply):
-        res = OneStepLanczos(H0, method="exact", center_c=0.0).solve(
-            _TableMod(H0.space, f0), exact=True
-        )
+    res = OneStepLanczos(H0, method="exact", center_c=0.0).solve(
+        _TableMod(H0.space, f0), exact=True
+    )
     assert res.status == "accepted"
     np.testing.assert_allclose(res.a_fit["moments"], [1.0, 0.0, 1.0, 2.0], atol=1e-12)
     assert abs(res.candidate_energy_Eh - (1.0 - math.sqrt(2.0))) < 1e-12
@@ -320,9 +312,9 @@ def test_lanczos_5_sampling_paths_frozen_chain_injection_and_avb_isolation():
     )
     # 1. Frozen chain detection in _rank_folded_split_rhat_ess
     const_trace = np.ones((8, 16), dtype=np.float64)
-    d_frozen = lz._rank_folded_split_rhat_ess(const_trace, accept_rate=0.0)
+    d_frozen = panel._rank_folded_split_rhat_ess(const_trace, accept_rate=0.0)
     assert d_frozen["status"] == "frozen_chain" and not np.isfinite(d_frozen["rhat"])
-    d_active = lz._rank_folded_split_rhat_ess(const_trace, accept_rate=0.5)
+    d_active = panel._rank_folded_split_rhat_ess(const_trace, accept_rate=0.5)
     assert d_active["status"] == "constant_trace" and d_active["rhat"] == 1.0
 
     # 2. A/V/B panel IDs are strictly distinct and strict quality gate forces unresolved fallback

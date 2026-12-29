@@ -1,41 +1,20 @@
-"""One-step Lanczos post-processing for frozen single ground states and symmetry energy diagnostics.
-
-Implements:
-  - ``LanczosWavefunction``: frozen, mutation-isolated, deterministic single-state callable
-    wavefunction ``g(x) = u_0 f(x) + u_1 (H - cI) f(x)`` with SHA-256 verified save/load.
-  - ``OneStepLanczos`` / ``OneStepLanczosResult``:
-      * Exact full-sector reference (``FullSumState`` or ``exact=True`` on small spaces)
-      * Non-enumerating MC centers + exact row action (``method="exact"``)
-      * Non-enumerating MC centers + conditionally independent semistochastic 4-moment
-        estimator (``method="semistochastic"``) with explicit ``deploy_mode``
-        (``"deterministic"`` or ``"estimate_only"`` — never deploys noisy stochastic amplitudes)
-      * Strict A (fit) / V (paired selection) / B (independent report) isolation with
-        Vehtari rank-normalized & folded split-Rhat + bulk/tail ESS certification gates.
-  - ``projected_energy_diagnostic``: optional §6.2 energy & sector-weight diagnostic for
-    ``SymmetryProjected`` supporting two-sided evaluation and explicit commuting-symmetry
-    shortcut ``<Pf|Hf>/<Pf|Pf>`` with ``<Pf|f>`` cross-check.
-"""
+"""One-step Lanczos fitting, independent selection and final evaluation."""
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass, field
-from hashlib import sha256
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Literal, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
-from scipy.stats import norm, rankdata
 from scipy.stats import t as student_t
 from torch import nn
 
-from nqs_torch._wavefunction import scaled_wavefunction
 from nqs_torch.local_energy import apply_operator, apply_operator_pair
 from nqs_torch.models._refinement import (
     _module_digest,
-    _tensor_digest,
     freeze_wavefunction_module,
 )
 
@@ -44,9 +23,11 @@ from ._defensive import (
     _derive_seed,
     _make_gen,
     _refinement_input,
-    _sample_defensive_mh,
     _sync,
 )
+from ._lanczos_panel import _evaluate_moments_on_panel
+from ._lanczos_state import LanczosWavefunction, _eval_single_amp, _hamiltonian_fingerprint
+from ._projected_energy import projected_energy_diagnostic
 
 LanczosStatus = Literal[
     "accepted",
@@ -55,58 +36,6 @@ LanczosStatus = Literal[
     "invalid",
     "estimate_only",
 ]
-
-
-def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | None = None) -> str:
-    """Compute a deterministic content fingerprint of ``H`` without enumerating large sectors."""
-    h = sha256()
-    dims = tuple(int(d) for d in space.dims)
-    h.update(f"dims:{dims}|dim:{int(space.index.dimension)}".encode("utf-8"))
-    if probe_rows is None:
-        dim = int(space.index.dimension)
-        if dim <= 64:
-            probe_rows = space.index.unrank(torch.arange(min(dim, 8), dtype=torch.int64))
-        else:
-            # Deterministic valid state via _DefensiveFermionPrior without full-sector unrank
-            prior = _DefensiveFermionPrior(
-                space, core_rows=None, core_keys=None, ref_row=None, device=torch.device("cpu")
-            )
-            gen = torch.Generator(device="cpu").manual_seed(20261225)
-            probe_rows = prior.sample(4, gen)
-    assert probe_rows is not None
-    rows_cpu = probe_rows.detach().to(device="cpu", dtype=torch.int64)
-    conn = H.connections(rows_cpu)
-    h.update(_tensor_digest(rows_cpu).encode("utf-8"))
-    h.update(_tensor_digest(conn.diagonal).encode("utf-8"))
-    h.update(_tensor_digest(conn.row_offsets).encode("utf-8"))
-    if len(conn.values) > 0:
-        # Sort within each row by destination rank for permutation-invariant digest
-        rk = space.index.rank(conn.states)
-        offs = conn.row_offsets.detach().cpu().tolist()
-        for r_i in range(len(rows_cpu)):
-            s0, s1 = int(offs[r_i]), int(offs[r_i + 1])
-            if s1 > s0:
-                ord_i = torch.argsort(rk[s0:s1])
-                h.update(_tensor_digest(rk[s0:s1][ord_i]).encode("utf-8"))
-                h.update(_tensor_digest(conn.values[s0:s1][ord_i]).encode("utf-8"))
-    return h.hexdigest()
-
-
-def _eval_single_amp(
-    model: nn.Module, x: torch.Tensor, log_scale: float | torch.Tensor = 0.0
-) -> torch.Tensor:
-    """Evaluate node-safe single-state raw amplitude ``[B]``."""
-    amp_fn: Callable[..., torch.Tensor] | None = getattr(model, "amplitude", None)
-    if callable(amp_fn):
-        out = amp_fn(x, log_scale=log_scale)
-    else:
-        s_t = torch.as_tensor(log_scale, dtype=torch.float64, device=x.device)
-        out = scaled_wavefunction(model, x, s_t)
-    if out.ndim == 2 and out.shape[1] == 1:
-        out = out[:, 0]
-    if out.ndim != 1:
-        raise ValueError(f"expected single-state amplitude [B], got shape {tuple(out.shape)}")
-    return out
 
 
 def _solve_lanczos_2x2(
@@ -205,307 +134,6 @@ def _solve_lanczos_2x2(
         "cond_balanced": cond_bal,
         "schur": schur,
     }
-
-
-def _split_rhat_and_ess_1d(arr: np.ndarray) -> tuple[float, float]:
-    """Compute split-Rhat and Geyer IPS ESS on a 2D ``[M, N]`` array (``M >= 2, N >= 4``)."""
-    m_ch, n_st = arr.shape
-    half = n_st // 2
-    split = np.concatenate([arr[:, :half], arr[:, half : 2 * half]], axis=0)
-    ms, ns = split.shape
-    means = split.mean(axis=1)
-    vars_ = split.var(axis=1, ddof=1)
-    w_var = float(vars_.mean())
-    b_var = float(ns * means.var(ddof=1))
-    var_hat = ((ns - 1.0) / float(ns)) * w_var + b_var / float(ns)
-    if w_var <= 1e-300:
-        if b_var <= 1e-300:
-            return 1.0, float(m_ch * n_st)
-        return float("inf"), 1.0
-    rhat = float(np.sqrt(max(var_hat, w_var) / w_var))
-
-    centered = split - means[:, None]
-    max_lag = min(ns - 1, 64)
-    rho_vals: list[float] = []
-    for lag in range(1, max_lag + 1):
-        cov_l = float(np.mean(np.sum(centered[:, :-lag] * centered[:, lag:], axis=1) / float(ns)))
-        rho_vals.append(1.0 - (w_var - cov_l) / max(var_hat, 1e-300))
-    tau = 1.0
-    for k in range(0, len(rho_vals) - 1, 2):
-        pair = rho_vals[k] + rho_vals[k + 1]
-        if pair <= 0.0:
-            break
-        tau += 2.0 * pair
-    tau = max(tau, 1.0)
-    ess = float((ms * ns) / tau)
-    return rhat, ess
-
-
-def _rank_folded_split_rhat_ess(
-    chains_2d: np.ndarray, *, accept_rate: float | None = None
-) -> dict[str, Any]:
-    """Vehtari et al. (2019) rank-normalized & folded split-Rhat plus bulk/tail ESS.
-
-    Distinguishes true constant traces (e.g. exact eigenstate with active chain moves) from
-    frozen chains (``accept_rate <= 0``), which fail certification.
-    """
-    arr = np.asarray(chains_2d, dtype=np.float64)
-    if arr.ndim != 2:
-        return {"status": "invalid_shape", "rhat": None, "bulk_ess": None, "tail_ess": None}
-    m_ch, n_st = arr.shape
-    if m_ch < 2 or n_st < 4:
-        return {
-            "status": "insufficient_samples_per_chain",
-            "rhat": None,
-            "bulk_ess": None,
-            "tail_ess": None,
-        }
-    if not np.isfinite(arr).all():
-        return {"status": "nonfinite_trace", "rhat": None, "bulk_ess": None, "tail_ess": None}
-
-    if accept_rate is not None and accept_rate <= 0.0:
-        return {
-            "status": "frozen_chain",
-            "rhat": float("inf"),
-            "rhat_raw": float("inf"),
-            "bulk_ess": 0.0,
-            "tail_ess": 0.0,
-        }
-
-    # Check exact constant trace
-    if float(np.max(arr) - np.min(arr)) <= 1e-300:
-        return {
-            "status": "constant_trace",
-            "rhat": 1.0,
-            "rhat_raw": 1.0,
-            "bulk_ess": float(m_ch * n_st),
-            "tail_ess": float(m_ch * n_st),
-        }
-
-    rhat_raw, ess_raw = _split_rhat_and_ess_1d(arr)
-
-    def _rank_norm(x2d: np.ndarray) -> np.ndarray:
-        flat = x2d.ravel()
-        ranks = rankdata(flat, method="average")
-        u = (ranks - 0.375) / (len(flat) + 0.25)
-        return norm.ppf(np.clip(u, 1e-12, 1.0 - 1e-12)).reshape(x2d.shape)
-
-    z_bulk = _rank_norm(arr)
-    rhat_rank, bulk_ess = _split_rhat_and_ess_1d(z_bulk)
-
-    folded = np.abs(arr - np.median(arr))
-    z_fold = _rank_norm(folded)
-    rhat_fold, _ = _split_rhat_and_ess_1d(z_fold)
-
-    q05, q95 = float(np.quantile(arr, 0.05)), float(np.quantile(arr, 0.95))
-    _, ess_q05 = _split_rhat_and_ess_1d((arr <= q05).astype(np.float64))
-    _, ess_q95 = _split_rhat_and_ess_1d((arr <= q95).astype(np.float64))
-    tail_ess = float(min(ess_q05, ess_q95))
-
-    return {
-        "status": "ok",
-        "rhat": float(max(rhat_rank, rhat_fold)),
-        "rhat_rank": float(rhat_rank),
-        "rhat_folded": float(rhat_fold),
-        "rhat_raw": float(rhat_raw),
-        "ess_raw": float(ess_raw),
-        "bulk_ess": float(bulk_ess),
-        "tail_ess": float(tail_ess),
-    }
-
-
-class LanczosWavefunction(nn.Module):
-    """Frozen, deterministic one-step Lanczos wavefunction ``g(x) = u_0 f(x) + u_1 (H - cI) f(x)``.
-
-    Single-state contract: ``forward([B, L]) -> [B]`` (complex log-amplitude with exact ``-inf``
-    at nodes) and ``amplitude([B, L], log_scale=s) -> [B]`` (``e^{-s} g(x)``).
-    Never exposes ``n_states`` or ``conditional_log_probs``.
-    """
-
-    coeffs: torch.Tensor
-
-    def __init__(
-        self,
-        H: Any,
-        base_model: nn.Module,
-        *,
-        coeffs: Sequence[float] | np.ndarray | torch.Tensor,
-        center_c: float,
-        chunk_size: int = 1024,
-        label: str = "lanczos",
-        metadata: dict[str, Any] | None = None,
-        already_frozen: bool = False,
-        h_fingerprint: str | None = None,
-    ) -> None:
-        super().__init__()
-        if hasattr(base_model, "n_states"):
-            raise ValueError("LanczosWavefunction supports single-state wavefunctions only")
-        self.H = H
-        self.space = H.space
-        self.base_model = base_model if already_frozen else freeze_wavefunction_module(base_model)
-        self.center_c = float(center_c)
-        self.chunk_size = int(chunk_size)
-        self.label = str(label)
-        self.metadata: dict[str, Any] = copy.deepcopy(metadata or {})
-
-        dev = torch.device("cpu")
-        for t in (*self.base_model.parameters(), *self.base_model.buffers()):
-            dev = t.device
-            break
-        c_t = torch.as_tensor(coeffs, dtype=torch.float64, device=dev).reshape(2).clone()
-        self.register_buffer("coeffs", c_t)
-        self._h_fingerprint = (
-            str(h_fingerprint)
-            if h_fingerprint is not None
-            else _hamiltonian_fingerprint(self.H, self.space)
-        )
-
-        self.eval()
-        for p in self.parameters():
-            p.requires_grad_(False)
-
-    @property
-    def is_bare(self) -> bool:
-        return abs(float(self.coeffs[1].item())) == 0.0
-
-    @property
-    def real_amplitudes(self) -> bool:
-        return bool(getattr(self.base_model, "real_amplitudes", False))
-
-    @torch.no_grad()
-    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
-        """Evaluate deterministic ``e^{-log_scale} (u_0 f(x) + u_1 (H - cI) f(x))`` of shape ``[B]``."""
-        dev = x.device
-        n = len(x)
-        if n == 0:
-            return torch.empty(0, dtype=torch.float64, device=dev)
-        u0 = self.coeffs[0].to(dev)
-        u1 = self.coeffs[1].to(dev)
-        f_x = _eval_single_amp(self.base_model, x, log_scale=log_scale)
-        if abs(float(u1.item())) == 0.0:
-            return u0.to(f_x.dtype) * f_x
-
-        hf_x = apply_operator(
-            self.H,
-            self.base_model,
-            x,
-            log_scale=log_scale,
-            method="exact",
-            chunk_size=self.chunk_size,
-        )
-        if hf_x.ndim == 2 and hf_x.shape[1] == 1:
-            hf_x = hf_x[:, 0]
-        tdtype = torch.promote_types(f_x.dtype, hf_x.dtype)
-        r_x = hf_x.to(tdtype) - self.center_c * f_x.to(tdtype)
-        return u0.to(tdtype) * f_x.to(tdtype) + u1.to(tdtype) * r_x
-
-    @torch.no_grad()
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Evaluate log-amplitude ``[B]`` with exact nodal ``-inf`` and zero NaN."""
-        dev = x.device
-        n = len(x)
-        if n == 0:
-            return torch.empty(0, dtype=torch.complex128, device=dev)
-        # Use detached per-row log scale from base_model to avoid overflow on extreme rows
-        base_logs = self.base_model(x)
-        if base_logs.ndim == 2 and base_logs.shape[1] == 1:
-            base_logs = base_logs[:, 0]
-        re = base_logs.real.to(torch.float64)
-        shift = torch.where(torch.isfinite(re), re, torch.zeros_like(re))
-        amp_s = self.amplitude(x, log_scale=shift)
-        mag = amp_s.abs()
-        nz = mag > 0
-        safe_mag = torch.where(nz, mag, torch.ones_like(mag))
-        log_abs = torch.where(
-            nz, safe_mag.log() + shift.to(mag.dtype), torch.full_like(mag, -torch.inf)
-        )
-        if amp_s.is_complex():
-            phase = torch.where(nz, amp_s.angle(), torch.zeros_like(mag))
-        else:
-            phase = torch.where(
-                nz & (amp_s < 0), torch.full_like(mag, torch.pi), torch.zeros_like(mag)
-            )
-        return torch.complex(log_abs, phase)
-
-    def deploy_digest(self) -> str:
-        h = sha256()
-        h.update(
-            f"label:{self.label}|c:{self.center_c:.17g}|H:{self._h_fingerprint}".encode("utf-8")
-        )
-        h.update(_tensor_digest(self.coeffs).encode("utf-8"))
-        h.update(_module_digest(self.base_model).encode("utf-8"))
-        return h.hexdigest()
-
-    def to_state_dict_payload(self) -> dict[str, Any]:
-        return {
-            "format": "nqs_torch.LanczosWavefunction.v1",
-            "label": self.label,
-            "center_c": self.center_c,
-            "chunk_size": self.chunk_size,
-            "coeffs": self.coeffs.detach().cpu(),
-            "space_dims": tuple(int(d) for d in self.space.dims),
-            "space_dim": int(self.space.index.dimension),
-            "h_fingerprint": self._h_fingerprint,
-            "base_model_state_dict": {
-                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
-                for k, v in self.base_model.state_dict().items()
-            },
-            "metadata": copy.deepcopy(self.metadata),
-            "deploy_digest": self.deploy_digest(),
-        }
-
-    def save(self, path: str | Path) -> Path:
-        p = Path(path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(self.to_state_dict_payload(), p)
-        return p
-
-    @classmethod
-    def load(
-        cls,
-        path: str | Path,
-        *,
-        H: Any,
-        model: nn.Module | Callable[[], nn.Module],
-        device: str | torch.device = "cpu",
-        verify: bool = True,
-    ) -> LanczosWavefunction:
-        payload = torch.load(Path(path), map_location="cpu", weights_only=False)
-        if payload.get("format") != "nqs_torch.LanczosWavefunction.v1":
-            raise ValueError(f"unsupported LanczosWavefunction format: {payload.get('format')!r}")
-        dev = torch.device(device)
-        if tuple(int(d) for d in H.space.dims) != tuple(payload["space_dims"]) or int(
-            H.space.index.dimension
-        ) != int(payload["space_dim"]):
-            raise ValueError("supplied Hamiltonian Space does not match saved LanczosWavefunction")
-        h_fp = _hamiltonian_fingerprint(H, H.space)
-        if verify and h_fp != payload.get("h_fingerprint"):
-            raise ValueError(
-                "Hamiltonian fingerprint mismatch on LanczosWavefunction.load "
-                "(mismatched integrals, ecore, or orbital order)"
-            )
-        mod = (
-            model()
-            if callable(model) and not isinstance(model, nn.Module)
-            else copy.deepcopy(model)
-        )
-        assert isinstance(mod, nn.Module)
-        mod.load_state_dict(payload["base_model_state_dict"], strict=True)
-        mod = freeze_wavefunction_module(mod.to(dev))
-        obj = cls(
-            H,
-            mod,
-            coeffs=payload["coeffs"].to(dev),
-            center_c=float(payload["center_c"]),
-            chunk_size=int(payload.get("chunk_size", 1024)),
-            label=str(payload.get("label", "lanczos")),
-            metadata=payload.get("metadata"),
-            already_frozen=True,
-            h_fingerprint=h_fp,
-        )
-        if verify and obj.deploy_digest() != payload.get("deploy_digest"):
-            raise ValueError("LanczosWavefunction deploy_digest mismatch on reload")
-        return obj
 
 
 @dataclass
@@ -828,254 +456,6 @@ class OneStepLanczos:
         return out, stats
 
     @torch.no_grad()
-    def _evaluate_moments_on_panel(
-        self,
-        frozen_f: nn.Module,
-        prior: _DefensiveFermionPrior,
-        *,
-        c_shift: float,
-        tau: float,
-        n_centers: int,
-        n_groups: int,
-        seed: int,
-        panel_role: str,
-        device: torch.device,
-        u_cand: np.ndarray | None = None,
-    ) -> dict[str, Any]:
-        """Evaluate 4 moments on ``n_groups`` independent defensive-MH chain groups with real chain diagnostics."""
-        t0 = perf_counter()
-        per_group = max(16, n_centers // max(n_groups, 1))
-        nc_g = (
-            min(max(2, self.n_chains), max(2, per_group // 4))
-            if per_group >= 8
-            else max(1, per_group)
-        )
-
-        def _density(xq: torch.Tensor) -> torch.Tensor:
-            amp = _eval_single_amp(frozen_f, xq)
-            return amp.abs().square().to(torch.float64) / tau
-
-        g_moments = np.zeros((n_groups, 4), dtype=np.float64)
-        tr_m_list: list[np.ndarray] = []  # each [nc_act, nw_act, 4]
-        acc_rates: list[float] = []
-        op_stats_tot: dict[str, int] = {}
-
-        for g_idx in range(n_groups):
-            uniq_x, counts, s_val, _, _, tr = _sample_defensive_mh(
-                prior,
-                _density,
-                n_samples=per_group,
-                n_chains=nc_g,
-                n_discard=self.n_discard,
-                thin=self.thin,
-                alpha=self.alpha,
-                gen=_make_gen(device, _derive_seed(seed, f"{panel_role}_mh", g_idx)),
-                return_trace=True,
-            )
-            acc_rates.append(float(tr["accept_rate"]))
-            inv_idx = tr["inv"]
-            nw_act = int(tr["n_waves"])
-            nc_act = int(tr["n_chains"])
-            n_full = nw_act * nc_act
-            w_u = 1.0 / s_val.clamp_min(1e-300)
-
-            if self.method == "exact":
-                v_u, st = self._row_moments_exact(frozen_f, uniq_x, c_shift)
-            else:
-                # Independent streams per group (never share noise across groups!)
-                v_u, st = self._row_moments_semistochastic(
-                    frozen_f,
-                    uniq_x,
-                    c_shift,
-                    gen_pair=_make_gen(device, _derive_seed(seed, f"{panel_role}_pair", g_idx)),
-                    gen_outer=_make_gen(device, _derive_seed(seed, f"{panel_role}_outer", g_idx)),
-                    gen_endpoint=_make_gen(device, _derive_seed(seed, f"{panel_role}_ep", g_idx)),
-                )
-            for k_s, v_s in st.items():
-                op_stats_tot[k_s] = op_stats_tot.get(k_s, 0) + int(v_s)
-
-            # Weighted per-unique-row moments [U, 4]
-            wm_u = w_u[:, None] * v_u
-            g_moments[g_idx] = (
-                (counts.to(torch.float64)[:, None] * wm_u).sum(dim=0).detach().cpu().numpy()
-            )
-
-            if n_full > 0 and nw_act >= 1:
-                inv_tr = inv_idx[:n_full]
-                # [nc_act, nw_act, 4]
-                tr_4 = (
-                    wm_u[inv_tr].reshape(nw_act, nc_act, 4).permute(1, 0, 2).detach().cpu().numpy()
-                )
-                tr_m_list.append(tr_4)
-
-        tot_m = g_moments.sum(axis=0)
-        loo_m = tot_m[None, :] - g_moments  # [G, 4]
-        fac = (n_groups - 1.0) / float(n_groups)
-        mean_acc = float(np.mean(acc_rates)) if acc_rates else 0.0
-
-        out: dict[str, Any] = {
-            "panel_id": f"{panel_role}_{seed}",
-            "n_groups": n_groups,
-            "per_group": per_group,
-            "group_moments": g_moments.tolist(),
-            "total_moments": tot_m.tolist(),
-            "mean_accept_rate": mean_acc,
-            "op_stats": op_stats_tot,
-        }
-
-        if not (np.isfinite(tot_m).all() and tot_m[0] > 0.0 and np.all(loo_m[:, 0] > 0.0)):
-            out["status"] = "unresolved"
-            out["quality_issues"] = ["nonpositive_or_nonfinite_bare_norm"]
-            out["seconds"] = perf_counter() - t0
-            return out
-
-        e_bare = float(c_shift + tot_m[1] / tot_m[0])
-        jk_bare = c_shift + loo_m[:, 1] / loo_m[:, 0]
-        se_bare = float(1000.0 * np.sqrt(fac * np.sum((jk_bare - jk_bare.mean()) ** 2)))
-        max_mass_bare = float(np.max(g_moments[:, 0] / max(tot_m[0], 1e-300)))
-
-        # Chain diagnostics on bare energy influence series: (m1 - (E_bare-c)*m0) / mean(m0)
-        tr_all = np.concatenate(tr_m_list, axis=0) if len(tr_m_list) == n_groups else None
-        bare_diag = {
-            "status": "insufficient_samples_per_chain",
-            "rhat": None,
-            "bulk_ess": None,
-            "tail_ess": None,
-        }
-        if tr_all is not None:
-            d_bar = max(float(tr_all[:, :, 0].mean()), 1e-300)
-            infl_bare = (tr_all[:, :, 1] - (e_bare - c_shift) * tr_all[:, :, 0]) / d_bar
-            bare_diag = _rank_folded_split_rhat_ess(infl_bare, accept_rate=mean_acc)
-
-        issues: list[str] = []
-        if max_mass_bare > self.max_group_mass:
-            issues.append(f"bare_weight_concentration({max_mass_bare:.3f}>{self.max_group_mass})")
-        if bare_diag["status"] == "frozen_chain":
-            issues.append("frozen_chain")
-        if bare_diag["rhat"] is not None and (
-            not np.isfinite(bare_diag["rhat"]) or bare_diag["rhat"] > self.max_rhat
-        ):
-            issues.append(f"bare_rhat({bare_diag['rhat']:.3f}>{self.max_rhat})")
-        if bare_diag["bulk_ess"] is not None and bare_diag["bulk_ess"] < self.min_bulk_ess:
-            issues.append(f"bare_bulk_ess({bare_diag['bulk_ess']:.1f}<{self.min_bulk_ess})")
-        if bare_diag["tail_ess"] is not None and bare_diag["tail_ess"] < self.min_tail_ess:
-            issues.append(f"bare_tail_ess({bare_diag['tail_ess']:.1f}<{self.min_tail_ess})")
-
-        out["bare"] = {
-            "energy_Eh": e_bare,
-            "se_mEh": se_bare,
-            "max_group_mass": max_mass_bare,
-            "chain_diag": bare_diag,
-        }
-
-        if u_cand is not None:
-            u = np.asarray(u_cand, dtype=np.float64).reshape(2)
-
-            # D_u = u^T S u = u0^2 m0 + 2 u0 u1 m1 + u1^2 m2
-            # N_u = u^T K_c u = u0^2 m1 + 2 u0 u1 m2 + u1^2 m3
-            def _nd(m_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                du = (
-                    (u[0] ** 2) * m_arr[..., 0]
-                    + 2.0 * u[0] * u[1] * m_arr[..., 1]
-                    + (u[1] ** 2) * m_arr[..., 2]
-                )
-                nu = (
-                    (u[0] ** 2) * m_arr[..., 1]
-                    + 2.0 * u[0] * u[1] * m_arr[..., 2]
-                    + (u[1] ** 2) * m_arr[..., 3]
-                )
-                return nu, du
-
-            nu_tot, du_tot = _nd(tot_m)
-            nu_g, du_g = _nd(g_moments)
-            nu_loo, du_loo = _nd(loo_m)
-            if not (
-                np.isfinite(nu_tot)
-                and np.isfinite(du_tot)
-                and du_tot > 0.0
-                and np.all(du_loo > 0.0)
-            ):
-                issues.append("nonpositive_or_nonfinite_candidate_norm")
-                out["candidate"] = {"status": "unresolved"}
-                out["paired"] = {"status": "unresolved"}
-            else:
-                e_cand = float(c_shift + nu_tot / du_tot)
-                jk_cand = c_shift + nu_loo / du_loo
-                se_cand = float(1000.0 * np.sqrt(fac * np.sum((jk_cand - jk_cand.mean()) ** 2)))
-                max_mass_cand = float(np.max(np.abs(du_g) / max(float(du_tot), 1e-300)))
-                # Stable paired gain G = (m1 * D_u - m0 * N_u) / (m0 * D_u)
-                gain_mEh = float(
-                    1000.0 * (tot_m[1] * du_tot - tot_m[0] * nu_tot) / (tot_m[0] * du_tot)
-                )
-                jk_gain = (
-                    1000.0 * (loo_m[:, 1] * du_loo - loo_m[:, 0] * nu_loo) / (loo_m[:, 0] * du_loo)
-                )
-                se_gain = float(np.sqrt(fac * np.sum((jk_gain - jk_gain.mean()) ** 2)))
-
-                cand_diag = {
-                    "status": "insufficient_samples_per_chain",
-                    "rhat": None,
-                    "bulk_ess": None,
-                    "tail_ess": None,
-                }
-                gain_diag = {
-                    "status": "insufficient_samples_per_chain",
-                    "rhat": None,
-                    "bulk_ess": None,
-                    "tail_ess": None,
-                }
-                if tr_all is not None:
-                    tr_nu, tr_du = _nd(tr_all)
-                    du_bar = max(float(tr_du.mean()), 1e-300)
-                    infl_cand = (tr_nu - (e_cand - c_shift) * tr_du) / du_bar
-                    cand_diag = _rank_folded_split_rhat_ess(infl_cand, accept_rate=mean_acc)
-                    d_bar = max(float(tr_all[:, :, 0].mean()), 1e-300)
-                    infl_bare = (tr_all[:, :, 1] - (e_bare - c_shift) * tr_all[:, :, 0]) / d_bar
-                    gain_diag = _rank_folded_split_rhat_ess(
-                        infl_bare - infl_cand, accept_rate=mean_acc
-                    )
-
-                if max_mass_cand > self.max_group_mass:
-                    issues.append(
-                        f"cand_weight_concentration({max_mass_cand:.3f}>{self.max_group_mass})"
-                    )
-                for label_d, d_obj in (("cand", cand_diag), ("gain", gain_diag)):
-                    if d_obj["rhat"] is not None and (
-                        not np.isfinite(d_obj["rhat"]) or d_obj["rhat"] > self.max_rhat
-                    ):
-                        issues.append(f"{label_d}_rhat({d_obj['rhat']:.3f}>{self.max_rhat})")
-                    if d_obj["bulk_ess"] is not None and d_obj["bulk_ess"] < self.min_bulk_ess:
-                        issues.append(
-                            f"{label_d}_bulk_ess({d_obj['bulk_ess']:.1f}<{self.min_bulk_ess})"
-                        )
-                    if d_obj["tail_ess"] is not None and d_obj["tail_ess"] < self.min_tail_ess:
-                        issues.append(
-                            f"{label_d}_tail_ess({d_obj['tail_ess']:.1f}<{self.min_tail_ess})"
-                        )
-
-                t95_2s = float(student_t.ppf(0.975, max(n_groups - 1, 1)))
-                out["candidate"] = {
-                    "status": "ok" if not issues else "unresolved",
-                    "energy_Eh": e_cand,
-                    "se_mEh": se_cand,
-                    "max_group_mass": max_mass_cand,
-                    "chain_diag": cand_diag,
-                }
-                out["paired"] = {
-                    "status": "ok" if not issues else "unresolved",
-                    "gain_mEh": gain_mEh,
-                    "se_gain_mEh": se_gain,
-                    "ci95_mEh": [gain_mEh - t95_2s * se_gain, gain_mEh + t95_2s * se_gain],
-                    "chain_diag": gain_diag,
-                    "groups": n_groups,
-                }
-
-        out["quality_issues"] = issues
-        out["status"] = "unresolved" if issues else "ok"
-        out["seconds"] = perf_counter() - t0
-        return out
-
-    @torch.no_grad()
     def solve(
         self,
         state: Any,
@@ -1235,7 +615,8 @@ class OneStepLanczos:
 
             # Panel A: fit 4 moments & 2x2 pencil (with leave-one-group-out Schur check!)
             t_a0 = perf_counter()
-            a_panel = self._evaluate_moments_on_panel(
+            a_panel = _evaluate_moments_on_panel(
+                self,
                 frozen_f,
                 prior,
                 c_shift=c_shift,
@@ -1308,7 +689,8 @@ class OneStepLanczos:
 
             if u_cand is None:
                 status = "no_gain" if fit["status"] == "rank_one" else "unresolved"
-                b_aud = self._evaluate_moments_on_panel(
+                b_aud = _evaluate_moments_on_panel(
+                    self,
                     frozen_f,
                     prior,
                     c_shift=c_shift,
@@ -1323,7 +705,8 @@ class OneStepLanczos:
                 t_b_s = float(b_aud["seconds"])
             else:
                 # Panel V: paired selection only
-                v_sel = self._evaluate_moments_on_panel(
+                v_sel = _evaluate_moments_on_panel(
+                    self,
                     frozen_f,
                     prior,
                     c_shift=c_shift,
@@ -1359,7 +742,8 @@ class OneStepLanczos:
                         reason = f"lanczos_no_gain(lcb={lcb:+.3f})"
 
                 # Panel B: independent final report (never re-selects!)
-                b_aud = self._evaluate_moments_on_panel(
+                b_aud = _evaluate_moments_on_panel(
+                    self,
                     frozen_f,
                     prior,
                     c_shift=c_shift,
@@ -1433,153 +817,6 @@ class OneStepLanczos:
                 "selected_deploy_digest": ret_state.deploy_digest(),
             },
         )
-
-
-@torch.no_grad()
-def projected_energy_diagnostic(
-    H: Any,
-    projected: nn.Module,
-    *,
-    commuting: bool = False,
-    exact: bool = True,
-    n_centers: int = 2048,
-    n_groups: int = 16,
-    n_chains: int = 16,
-    n_discard: int = 128,
-    thin: int = 4,
-    alpha: float = 0.80,
-    seed: int = 0,
-    chunk_size: int = 1024,
-) -> dict[str, Any]:
-    """Optional §6.2 energy & sector-weight diagnostic for :class:`SymmetryProjected`.
-
-    Always computes sector weight ``w_chi = <Pf|Pf>/<f|f>`` and physical energy ``E_chi``.
-    Uses the single-action shortcut ``<Pf|Hf>/<Pf|Pf>`` ONLY when ``commuting=True`` is
-    explicitly declared by the caller, and cross-checks against ``<Pf|f>``.
-    Returns ``status="zero_sector_weight"`` when ``<Pf|Pf> == 0``.
-    """
-    space = H.space
-    dev = torch.device("cpu")
-    for t in (*projected.parameters(), *projected.buffers()):
-        dev = t.device
-        break
-    base_mod = getattr(projected, "model", None)
-
-    if exact:
-        dim = int(space.index.dimension)
-        if dim > 100000:
-            raise RuntimeError(f"exact projected_energy_diagnostic forbidden on dim={dim}")
-        all_x = space.index.unrank(torch.arange(dim, dtype=torch.int64, device=dev))
-        pf = _eval_single_amp(projected, all_x)
-        pf_norm2 = float((pf.conj() * pf).real.sum().item())
-        f_norm2 = (
-            float((_eval_single_amp(base_mod, all_x).abs().square()).sum().item())
-            if base_mod is not None
-            else float("nan")
-        )
-        w_chi = pf_norm2 / f_norm2 if (np.isfinite(f_norm2) and f_norm2 > 0.0) else float("nan")
-        if pf_norm2 <= 1e-24 * max(f_norm2, 1.0):
-            return {
-                "status": "zero_sector_weight",
-                "w_chi": 0.0,
-                "energy_Eh": float("nan"),
-                "commuting_shortcut": bool(commuting),
-            }
-        if commuting and base_mod is not None:
-            hf = apply_operator(H, base_mod, all_x, method="exact", chunk_size=chunk_size)
-            if hf.ndim == 2 and hf.shape[1] == 1:
-                hf = hf[:, 0]
-            num = torch.vdot(
-                pf.to(torch.promote_types(pf.dtype, hf.dtype)),
-                hf.to(torch.promote_types(pf.dtype, hf.dtype)),
-            )
-            f_v = _eval_single_amp(base_mod, all_x)
-            cross_den = torch.vdot(
-                pf.to(torch.promote_types(pf.dtype, f_v.dtype)),
-                f_v.to(torch.promote_types(pf.dtype, f_v.dtype)),
-            )
-            return {
-                "status": "ok",
-                "w_chi": w_chi,
-                "energy_Eh": float(num.real.item() / pf_norm2),
-                "imag_energy_Eh": float(num.imag.item() / pf_norm2) if num.is_complex() else 0.0,
-                "cross_den_diff": float(
-                    abs(cross_den.real.item() - pf_norm2) / max(pf_norm2, 1e-300)
-                ),
-                "commuting_shortcut": True,
-            }
-        h_pf = apply_operator(H, projected, all_x, method="exact", chunk_size=chunk_size)
-        if h_pf.ndim == 2 and h_pf.shape[1] == 1:
-            h_pf = h_pf[:, 0]
-        tdt = torch.promote_types(pf.dtype, h_pf.dtype)
-        num = torch.vdot(pf.to(tdt), h_pf.to(tdt))
-        return {
-            "status": "ok",
-            "w_chi": w_chi,
-            "energy_Eh": float(num.real.item() / pf_norm2),
-            "imag_energy_Eh": float(num.imag.item() / pf_norm2) if num.is_complex() else 0.0,
-            "commuting_shortcut": False,
-        }
-
-    # MC full-support defensive diagnostic (never uses bare Born alone!)
-    prior = _DefensiveFermionPrior(space, core_rows=None, core_keys=None, ref_row=None, device=dev)
-    per_group = max(16, n_centers // max(n_groups, 1))
-    nc_g = min(max(2, n_chains), max(2, per_group // 4)) if per_group >= 8 else max(1, per_group)
-    x_pil = prior.sample(
-        min(512, max(128, per_group)), _make_gen(dev, _derive_seed(seed, "sym_pil"))
-    )
-    pi_pil = prior.prob(x_pil).clamp_min(1e-300)
-    sq_p = _eval_single_amp(projected, x_pil).abs().square().to(torch.float64)
-    tau_p = float((sq_p / pi_pil).mean().item())
-    tau_p = tau_p if (tau_p > 0.0 and np.isfinite(tau_p)) else 1.0
-
-    def _dens(xq: torch.Tensor) -> torch.Tensor:
-        return _eval_single_amp(projected, xq).abs().square().to(torch.float64) / tau_p
-
-    g_num, g_den, g_fden = np.zeros(n_groups), np.zeros(n_groups), np.zeros(n_groups)
-    g_imag = np.zeros(n_groups)
-    for g_idx in range(n_groups):
-        ux, cnt, sv, _, _ = _sample_defensive_mh(
-            prior,
-            _dens,
-            n_samples=per_group,
-            n_chains=nc_g,
-            n_discard=n_discard,
-            thin=thin,
-            alpha=alpha,
-            gen=_make_gen(dev, _derive_seed(seed, "sym_mh", g_idx)),
-        )
-        w = cnt.to(torch.float64) / sv.clamp_min(1e-300)
-        pf = _eval_single_amp(projected, ux)
-        g_den[g_idx] = float((w * pf.abs().square().to(torch.float64)).sum().item())
-        if base_mod is not None:
-            fv = _eval_single_amp(base_mod, ux)
-            g_fden[g_idx] = float((w * fv.abs().square().to(torch.float64)).sum().item())
-        target_mod = base_mod if (commuting and base_mod is not None) else projected
-        h_v = apply_operator(H, target_mod, ux, method="exact", chunk_size=chunk_size)
-        if h_v.ndim == 2 and h_v.shape[1] == 1:
-            h_v = h_v[:, 0]
-        tdt = torch.promote_types(pf.dtype, h_v.dtype)
-        prod = pf.to(tdt).conj() * h_v.to(tdt)
-        g_num[g_idx] = float((w * prod.real.to(torch.float64)).sum().item())
-        g_imag[g_idx] = float((w * prod.imag.to(torch.float64)).sum().item())
-
-    tot_d = float(g_den.sum())
-    tot_f = float(g_fden.sum())
-    if tot_d <= 1e-24 * max(tot_f, 1.0):
-        return {"status": "zero_sector_weight", "w_chi": 0.0, "energy_Eh": float("nan")}
-    fac = (n_groups - 1.0) / float(n_groups)
-    e_val = float(g_num.sum() / tot_d)
-    jk = (g_num.sum() - g_num) / np.maximum(tot_d - g_den, 1e-300)
-    se_mEh = float(1000.0 * np.sqrt(fac * np.sum((jk - jk.mean()) ** 2)))
-    return {
-        "status": "ok",
-        "w_chi": float(tot_d / tot_f) if tot_f > 0 else float("nan"),
-        "energy_Eh": e_val,
-        "se_mEh": se_mEh,
-        "imag_energy_Eh": float(g_imag.sum() / tot_d),
-        "commuting_shortcut": bool(commuting),
-    }
 
 
 __all__ = [
