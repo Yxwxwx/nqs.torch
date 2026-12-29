@@ -1,11 +1,28 @@
-"""Shared process group for tests launched together by torchrun."""
+"""Default test scope and shared process group for torchrun."""
 
 import os
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Check expanded unit cases before marker filtering or device sharding."""
+    root = Path(__file__).parent / "unit"
+    unit = [item for item in items if item.path.is_relative_to(root)]
+    files = len({item.path for item in unit})
+    if len(unit) > 170 or files > 46:
+        raise pytest.UsageError(
+            f"tests/unit has {len(unit)}/170 cases in {files}/46 files. "
+            "Keep workflow and hardware checks in tests/regression."
+        )
+    for item in unit:
+        if any(m.name in {"gpu", "distributed"} for m in item.iter_markers()):
+            raise pytest.UsageError(f"Move {item.nodeid} to tests/regression for device testing.")
 
 
 def _worker_device() -> torch.device:
