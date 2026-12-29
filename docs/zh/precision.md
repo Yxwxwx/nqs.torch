@@ -42,7 +42,7 @@ sm89_state = MCState(sampler, model, n_samples=1024, precision="mixed")
 即便在严格的 `"reference"`（`float64`）模式下，RTX 4090 D（Ada SM89）上的 `execution="auto"` 也会在 `MemoryPolicy` 工作区预算内透明加速三类 `float64` 热点，同时强制执行 ULP 级精度控制与全系统残差复核：
 
 1. **精确 base-256 整数 Tensor Core FP64 矩阵积（`SpinAdaptedNNBF` 与 `MinSR`）。** 大型对齐 `float64` 已占轨道投影、复制单态/多态 `MinSR` 特征 Gram（$A A^\mathsf{T}$、$D D^\mathsf{T}$、$D^\mathsf{T} A$）以及复制 Cholesky 尾块更新将按 2 的幂缩放后的 `float64` 输入精确编码为 10 位有符号 base-256 数字并在 `int32` Tensor Core 上累加（单个接受内积的相对误差 $< 4 \cdot 2^{-53}$）。遇到不安全指数、相消过小或非有限值的子块自动回退直接 `float64` 内积重算，且每次 Cholesky / 耦合求解均在原始 `float64` 位移方程上严格校验相对残差（任一 rank 未达标即跨卡重跑标准 `float64` 求解）。 RTX 4090 D 还可用原生 FP64 内核分解 1536 至 4096 阶实矩阵的对角块。各进程先确认可用性，若分解失败或原方程残差超限，则共同回退。
-2. **1-ULP 修正索引自旋行列式 LU。** 8–11 阶 `SpinAdaptedNNBF` 索引自旋矩阵采用 warp/半 warp 主元 LU，并通过 FMA 残差判据对主元倒数商做 1-ULP 舍入修正，在节点处严格保持奇异矩阵路径。
+2. **1-ULP 修正索引自旋行列式 LU。** 8–11 阶 `SpinAdaptedNNBF` 使用半 warp 或单线程寄存器分解。寄存器路径通过 FMA 残差判据修正主元商。两条路径按同一列顺序累积主元。若其绝对值均在 $[2^{-76},2^{77})$，先求补偿乘积再取一次对数，11 项相乘仍在 FP64 正常范围。遇到零主元、极端值或非有限值则沿用逐项对数归约。
 3. **可移植参考路径切换。** 在模型或估计器上设置 `execution="torch"`（或开启 `torch.use_deterministic_algorithms(True)`）即可随时强制使用纯 PyTorch `float64` 算术。
 
 ## 带误差上界认证的 INT8 Tensor Core 投影（`certified_projection`）

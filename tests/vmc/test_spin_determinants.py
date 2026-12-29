@@ -426,6 +426,33 @@ def test_indexed_spin_pivot_quotients(native_namespace):
 
 
 @pytest.mark.gpu
+def test_indexed_spin_log_products_cover_extreme_scales(native_namespace):
+    import math
+    from decimal import Decimal
+
+    if native_namespace is None or not hasattr(native_namespace, "indexed_spin_slogdet"):
+        pytest.skip("requires indexed spin inference")
+    op = native_namespace.indexed_spin_slogdet
+    for n in (8, 9, 10, 11):
+        diagonals = [[2.0**e] * n for e in (-400, -77, -76, 76, 77, 400)] + [
+            [(-1.25 if j == 0 else 1.125) * 2.0 ** (76 if j % 2 else -76) for j in range(n)],
+            [1.0 + 2.0**-52, 1.0 - 2.0**-52] + [1.0] * (n - 2),
+        ]
+        a = torch.tensor(diagonals, dtype=torch.float64, device="cuda").diag_embed()[:, None]
+        expected = a.new_tensor(
+            [float(abs(math.prod(map(Decimal, row), start=Decimal(1))).ln()) for row in diagonals]
+        )
+        signs = a[:, 0, 0, 0].sign()
+        factors = a.new_ones(1, 2, n)
+        for rows in (len(a), 3072, 12289):
+            src = torch.arange(rows, device=a.device) % len(a)
+            modes = (2 * torch.arange(n, device=a.device)).repeat(rows, 1)
+            sign, logabs = op(a, modes, factors, src)
+            assert torch.equal(sign[:, 0], signs[src])
+            torch.testing.assert_close(logabs[:, 0], expected[src], rtol=2e-15, atol=2e-13)
+
+
+@pytest.mark.gpu
 @torch.no_grad()
 def test_indexed_spin_tiles(native_namespace):
     from nqs_torch.models._ops._spin_slater import indexed_spin_slater

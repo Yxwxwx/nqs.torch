@@ -257,6 +257,21 @@ at::Tensor warp_slogdet(const at::Tensor& matrix) {
 }
 
 namespace {
+// A common pivot order keeps the half-warp and register kernels consistent across tile sizes.
+struct PivotProduct {
+    double hi = 1., lo = 0.;
+    bool bounded = true;
+
+    __device__ __forceinline__ void include(double d) {
+        // Up to eleven factors in [2^-76, 2^77) keep the product well inside FP64 range.
+        const unsigned exponent = (__double2hiint(d) >> 20) & 2047u;
+        bounded &= exponent - (1023u - 76u) <= 152u;
+        const double next = __dmul_rn(hi, d);
+        lo = __fma_rn(lo, d, __fma_rn(hi, d, -next));
+        hi = next;
+    }
+};
+
 template <int N, bool Indexed>
 __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const double* f,
                            double* sign, double* logs, int m, int terms, const int64_t* source,
@@ -323,10 +338,24 @@ __global__ void spin_polar(const double* __restrict__ a, const int64_t* s, const
     }
     flip ^= __popc((__ballot_sync(sync, diag < 0) >> offset) & 65535u);
     bool zero = __any_sync(sync, diag == 0);
-    double logd = log(fabs(diag));
+    PivotProduct product;
+#if __CUDA_ARCH__ == 890
+    if constexpr (Indexed && N <= 11) {
 #pragma unroll
-    for (int k = 8; k > 0; k /= 2)
-        logd += __shfl_xor_sync(sync, logd, k, 16);
+        for (int k = 0; k < N; ++k)
+            product.include(__shfl_sync(sync, diag, k, 16));
+    } else
+#endif
+        product.bounded = false;
+    double logd;
+    if (product.bounded) {
+        logd = log(fabs(product.hi + product.lo));
+    } else {
+        logd = log(fabs(diag));
+#pragma unroll
+        for (int k = 8; k > 0; k /= 2)
+            logd += __shfl_xor_sync(sync, logd, k, 16);
+    }
     if (__any_sync(sync, invalid))
         logd = CUDART_NAN;
     if (lane == 0) {
@@ -458,14 +487,25 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
             ratio[i][k] = d == 0 ? 0 : x / d;
         }
     }
+#if __CUDA_ARCH__ == 890
+    PivotProduct product;
 #pragma unroll
-    for (int k = 0; k < N; k++)
-        diag[k] = log(fabs(diag[k]));
+    for (int k = 0; k < N; ++k)
+        product.include(diag[k]);
+    if (product.bounded) {
+        diag[0] = log(fabs(product.hi + product.lo));
+    } else
+#endif
+    {
 #pragma unroll
-    for (int stride = 8; stride > 0; stride /= 2) {
+        for (int k = 0; k < N; k++)
+            diag[k] = log(fabs(diag[k]));
 #pragma unroll
-        for (int k = 0; k < stride && k + stride < N; k++)
-            diag[k] += diag[k + stride];
+        for (int stride = 8; stride > 0; stride /= 2) {
+#pragma unroll
+            for (int k = 0; k < stride && k + stride < N; k++)
+                diag[k] += diag[k + stride];
+        }
     }
     sign[j] = zero ? 0. : (negative ? -1. : 1.);
     logs[j] = invalid ? CUDART_NAN : diag[0];
