@@ -20,15 +20,15 @@ class PT2Estimate:
 
 @torch.no_grad()
 def stochastic_pt2(
-    local_energy,
-    diagonal,
-    weights,
+    local_energy: torch.Tensor,
+    diagonal: torch.Tensor,
+    weights: torch.Tensor,
     *,
-    replica=None,
-    reference=None,
-    project=False,
-    parallel=SampleParallel(),
-):
+    replica: torch.Tensor | None = None,
+    reference: float | None = None,
+    project: bool = False,
+    parallel: SampleParallel = SampleParallel(),
+) -> PT2Estimate:
     """Estimate PT2 on aligned rows with globally normalized sample weights.
 
     Supply an independent local-energy replica on the same rows when the

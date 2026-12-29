@@ -6,8 +6,11 @@ from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import wavefunction_logs
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters, vjp
+from nqs_torch.hamiltonian._providers import _ConnectionSource
+from nqs_torch.sampler import SampleBatch
 
-from ._ritz import solve_generalized_ritz
+from ._ritz import GeneralizedRitzResult, solve_generalized_ritz
+from ._sparse_basis import SparseBasis
 
 
 def _actions(H, model, x, ci, chunk):
@@ -40,7 +43,15 @@ def _actions(H, model, x, ci, chunk):
 
 
 @torch.no_grad()
-def ci_vmc_gradient(H, model, samples, ci, *, chunk_size=256, parallel=SampleParallel()):
+def ci_vmc_gradient(
+    H: _ConnectionSource,
+    model: torch.nn.Module,
+    samples: SampleBatch,
+    ci: SparseBasis,
+    *,
+    chunk_size: int = 256,
+    parallel: SampleParallel = SampleParallel(),
+) -> tuple[GeneralizedRitzResult, tuple[torch.Tensor, ...]]:
     """Return Ritz data and ground-root gradient for [SparseBasis, model].
 
     Supply Born samples of a full-support neural state. Exact bra rows are

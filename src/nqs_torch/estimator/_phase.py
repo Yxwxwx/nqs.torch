@@ -6,10 +6,19 @@ from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import scale_amplitude, wavefunction_logs, wavefunction_values
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import _accumulate_vjp, trainable_parameters, vjp
+from nqs_torch.hamiltonian._providers import _ConnectionSource
+from nqs_torch.sampler import SampleBatch
 
 
 @torch.no_grad()
-def direct_energy_gradient(H, model, samples, *, chunk_size=4096, parallel=SampleParallel()):
+def direct_energy_gradient(
+    H: _ConnectionSource,
+    model: torch.nn.Module,
+    samples: SampleBatch,
+    *,
+    chunk_size: int = 4096,
+    parallel: SampleParallel = SampleParallel(),
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """Return energy and a real-parameter gradient for Born samples of a Hermitian H.
 
     Keep the covariance estimator for log magnitude. Differentiate only the
