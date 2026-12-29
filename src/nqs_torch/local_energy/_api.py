@@ -1,6 +1,6 @@
 """Batched local energy from Hamiltonian rows and a user wavefunction."""
 
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from contextlib import nullcontext
 from math import isfinite
 from operator import index
@@ -26,6 +26,7 @@ from ..hamiltonian._local_rows import (
     semistochastic_rows,
 )
 from ..hamiltonian._packed import unpack
+from ..hamiltonian._providers import _RowOperator
 from ..memory import (
     MemoryPolicy,
     _device_policy,
@@ -365,20 +366,20 @@ def _tensor_estimate(
 
 @torch.no_grad()
 def local_energy(
-    H,
-    model,
-    x,
+    H: _RowOperator,
+    model: Callable[[torch.Tensor], torch.Tensor],
+    x: torch.Tensor,
     *,
     chunk_size: int | Literal["auto"] | None = None,
-    execution="auto",
-    method="exact",
-    threshold=0.0,
-    n_draws=100,
-    generator=None,
+    execution: str = "auto",
+    method: str = "exact",
+    threshold: float = 0.0,
+    n_draws: int = 100,
+    generator: torch.Generator | None = None,
     amplitude_cache_bytes: int | Literal["auto"] = 0,
-    cache_info=None,
+    cache_info: MutableMapping[str, int] | None = None,
     memory: MemoryPolicy | Literal["auto"] | None = "auto",
-):
+) -> torch.Tensor:
     """Evaluate per-sample Hψ/ψ from integer site IDs [B,L] and a logψ callable.
 
     The callable returns log|ψ| plus, for complex output, i times the phase.

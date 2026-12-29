@@ -8,9 +8,11 @@ from typing import Literal
 
 import torch
 
+from nqs_torch.hamiltonian._providers import _RowOperator
 from nqs_torch.local_energy._api import _local_energy
 from nqs_torch.local_energy._values import _unique_centers
 from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
+from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import inference_chunk_size
 
 from ._audit import SpectrumAudit, audit_subspace
@@ -94,7 +96,14 @@ class LocalEnergyEstimator:
         default=None, kw_only=True, repr=False, compare=False
     )
 
-    def __call__(self, H, model, x, *, generator=None):
+    def __call__(
+        self,
+        H: _RowOperator,
+        model: Callable[[torch.Tensor], torch.Tensor],
+        x: torch.Tensor,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
         return self._evaluate(H, model, x, generator=generator)
 
     @property
@@ -151,7 +160,16 @@ class LocalEnergyEstimator:
         )
         return result if inverse is None else result[inverse]
 
-    def estimate_batch(self, H, model, samples, *, generator, chunk_size, known_logs=None):
+    def estimate_batch(
+        self,
+        H: _RowOperator,
+        model: Callable[[torch.Tensor], torch.Tensor],
+        samples: SampleBatch,
+        *,
+        generator: torch.Generator | None,
+        chunk_size: int,
+        known_logs: torch.Tensor | None = None,
+    ) -> Observations:
         """Compute means and within-row moments for independent repeated draws."""
         evaluate = self
         if known_logs is not None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import isfinite
 from operator import index
 from typing import Literal, cast
@@ -31,6 +32,7 @@ from nqs_torch.hamiltonian._local_rows import (
     semistochastic_rows,
 )
 from nqs_torch.hamiltonian._packed import unpack
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.linalg import repeated_rows
 from nqs_torch.memory import _inference_budget, _inference_workspace
 
@@ -190,8 +192,8 @@ def _packed_action_blocks(
 
 
 def apply_operator(
-    H,
-    family,
+    H: _ActionOperator,
+    family: Callable[[torch.Tensor], torch.Tensor],
     x: torch.Tensor,
     *,
     log_scale: float | torch.Tensor = 0.0,
@@ -619,8 +621,8 @@ def weight_nes_matrix(matrix, weights, col_offsets):
 
 
 def apply_operator_pair(
-    H,
-    family,
+    H: _ActionOperator,
+    family: Callable[[torch.Tensor], torch.Tensor],
     x: torch.Tensor,
     *,
     log_scale: float | torch.Tensor = 0.0,

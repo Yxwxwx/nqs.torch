@@ -1,8 +1,12 @@
 """Observables on a finite list of configurations in the occupation basis."""
 
+from collections.abc import Iterable
 from operator import index
+from typing import SupportsIndex
 
 import torch
+
+from nqs_torch.hilbert import Space
 
 
 class ConfigurationDistribution:
@@ -12,12 +16,19 @@ class ConfigurationDistribution:
     Bipartitions refer to tensor factors in the supplied site basis.
     """
 
-    def __init__(self, space, configurations, amplitudes, *, memory_budget_bytes=1 << 28):
-        self.budget = index(memory_budget_bytes)
+    def __init__(
+        self,
+        space: Space,
+        configurations: torch.Tensor,
+        amplitudes: torch.Tensor,
+        *,
+        memory_budget_bytes: SupportsIndex = 1 << 28,
+    ) -> None:
+        self.budget: int = index(memory_budget_bytes)
         x = space.check(configurations)
         if not len(x) or amplitudes.shape != (len(x),):
             raise ValueError("expected a nonempty amplitude vector matching the rows")
-        self.workspace = self.budget - len(x) * (64 * x.size(1) + 192)
+        self.workspace: int = self.budget - len(x) * (64 * x.size(1) + 192)
         if self.workspace < 0:
             raise MemoryError("configuration table exceeds memory budget")
         if len(torch.unique(x, dim=0)) != len(x):
@@ -26,23 +37,23 @@ class ConfigurationDistribution:
         scale = f.abs().max()
         if not torch.isfinite(scale) or not scale:
             raise ValueError("amplitudes must have finite nonzero norm")
-        self.space = space
-        self.rows = x.clone()
-        self.amplitudes = f / scale
+        self.space: Space = space
+        self.rows: torch.Tensor = x.clone()
+        self.amplitudes: torch.Tensor = f / scale
         self.amplitudes /= self.amplitudes.norm()
-        self.probabilities = self.amplitudes.abs().square()
+        self.probabilities: torch.Tensor = self.amplitudes.abs().square()
 
     @property
-    def ipr(self):
+    def ipr(self) -> torch.Tensor:
         """Inverse participation ratio in the supplied basis."""
         return self.probabilities.square().sum()
 
     @property
-    def entropy(self):
+    def entropy(self) -> torch.Tensor:
         """Shannon entropy, with zero probability contributing zero."""
         return torch.special.entr(self.probabilities).sum()
 
-    def occupations(self):
+    def occupations(self) -> torch.Tensor:
         """Mean occupation per mode, alpha then beta within each spatial orbital."""
         bits, _, _ = self.space.fermion_layout
         if bits not in (1, 2):
@@ -50,7 +61,7 @@ class ConfigurationDistribution:
         x = self.rows if bits == 1 else torch.stack((self.rows & 1, self.rows >> 1), -1).flatten(1)
         return self.probabilities @ x.double()
 
-    def renyi2(self, sites):
+    def renyi2(self, sites: Iterable[SupportsIndex]) -> torch.Tensor:
         """Second Rényi entropy from the smaller reduced density matrix."""
         ids = tuple(map(index, sites))
         n = self.rows.size(1)

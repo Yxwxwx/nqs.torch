@@ -11,6 +11,7 @@ from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator
 
 from nqs_torch._backend import available_memory, resolve_device
 from nqs_torch._dispatch import prefer_binary_matvec, use_nvidia_csr, validate_execution
+from nqs_torch.hamiltonian._providers import _RowOperator
 from nqs_torch.hamiltonian._sector_rows import SectorRows
 from nqs_torch.hilbert import Space
 from nqs_torch.memory import MemoryPolicy
@@ -186,13 +187,11 @@ def _check_matrix_free(h, assume):
     return "streamed full-sector reverse-entry comparison (1e-12 absolute)"
 
 
-class _SectorOperator(Protocol):
+class _SectorOperator(_RowOperator, Protocol):
     """Common metadata for operators with native rows or registered adapters."""
 
     @property
     def space(self) -> Space: ...
-    @property
-    def dtype(self) -> torch.dtype: ...
 
 
 def diagonalize(

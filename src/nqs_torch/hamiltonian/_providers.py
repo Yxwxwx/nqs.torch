@@ -3,7 +3,7 @@
 from functools import partial
 from inspect import Parameter, signature
 from operator import index
-from typing import Callable, NamedTuple, cast
+from typing import Callable, NamedTuple, Protocol, cast
 
 import torch
 
@@ -14,6 +14,21 @@ from ._operator import Hamiltonian
 from ._packed import PackedConnections, PaddedConnections, compact_torch
 from ._proposal import _DirectProposal
 from ._rows import Connections
+
+
+class _RowOperator(Protocol):
+    """Operator metadata shared by native rows and registered adapters."""
+
+    @property
+    def dtype(self) -> torch.dtype: ...
+
+
+class _ConnectionSource(Protocol):
+    def connections(self, x: torch.Tensor, /) -> Connections: ...
+
+
+# Raw actions also accept operators whose coefficients supply the dtype at evaluation.
+type _ActionOperator = _RowOperator | _ConnectionSource
 
 
 class PackedRows(NamedTuple):
