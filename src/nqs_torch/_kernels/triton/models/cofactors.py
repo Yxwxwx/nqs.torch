@@ -7,6 +7,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from nqs_torch._dispatch import use_native_cofactors
+
 
 @triton.jit
 def _cofactors(
@@ -113,19 +115,29 @@ def cofactors(matrix, weight, scale, *, num_warps=4):
     """Evaluate signed, weighted cofactors for physical [..., N, N] FP64 batches."""
     count = prod(matrix.shape[:-2])
     order = matrix.shape[-1]
+    if not count:
+        return torch.empty_like(matrix, memory_format=torch.contiguous_format)
+    weight = weight.contiguous()
+    inputs = matrix.contiguous(), weight, scale.expand_as(weight).contiguous()
+    if use_native_cofactors(matrix, count) and all(
+        t.dtype == torch.float64 and not t.requires_grad and not t.is_neg() for t in inputs
+    ):
+        from nqs_torch._native import native_operator
+
+        sweep = native_operator(matrix.device, "weighted_cofactors")
+        if sweep is not None:
+            return sweep(*inputs)
+
     result = torch.empty_like(matrix, memory_format=torch.contiguous_format)
-    if count:
-        with torch.cuda.device(matrix.device):
-            _cofactors[(count,)](
-                matrix.contiguous(),
-                weight.contiguous(),
-                scale.expand_as(weight).contiguous(),
-                result,
-                order,
-                triton.next_power_of_2(order),
-                num_warps == 1 and 8 < order <= 16,
-                num_warps=num_warps,
-            )
+    with torch.cuda.device(matrix.device):
+        _cofactors[(count,)](
+            *inputs,
+            result,
+            order,
+            triton.next_power_of_2(order),
+            num_warps == 1 and 8 < order <= 16,
+            num_warps=num_warps,
+        )
     return result
 
 

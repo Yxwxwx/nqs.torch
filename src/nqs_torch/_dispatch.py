@@ -444,6 +444,16 @@ def use_native_parameter_jvp(vector):
     )
 
 
+def use_native_cofactors(matrix, count):
+    """Half-warp FP64 sweeps with the same reduction order as 16-wide Triton tiles."""
+    return (
+        9 <= matrix.shape[-1] <= 16
+        and count >= 512
+        and matrix.numel() <= 2**31 - 1
+        and nvidia_arch(matrix.device) == (8, 9)
+    )
+
+
 def use_triton_cofactors(spatial, factors, execution):
     """Select qualified real FP64 paths with rank-deficient derivatives."""
     arch = nvidia_arch(spatial.device)

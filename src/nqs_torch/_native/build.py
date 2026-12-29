@@ -65,7 +65,10 @@ def _sources(family):
     ]
     if family == "modern":
         files.extend(
-            _operator_sources("csrc/cuda/linalg", ("cholesky_bindings.cpp", "cholesky_panel.cu"))
+            _operator_sources(
+                "csrc/cuda/linalg",
+                ("cholesky_bindings.cpp", "cholesky_panel.cu", "weighted_cofactors.cu"),
+            )
         )
     return files
 
