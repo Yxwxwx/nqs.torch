@@ -64,6 +64,7 @@ def _sources(family):
         path for folder, names in _SOURCES.items() for path in _operator_sources(folder, names)
     ]
     if family == "modern":
+        files.extend(_operator_sources("csrc/cuda/models", ("tree_attention.cu",)))
         files.extend(
             _operator_sources(
                 "csrc/cuda/linalg",

@@ -772,6 +772,22 @@ def use_triton_tree_attention(tokens, execution, width, heads):
     )
 
 
+def use_native_tree_attention(qkv, links, positions):
+    """Two half-warps cover the FP64 32-coordinate head on Ada."""
+    return (
+        qkv.shape[-1] == 32
+        and 17 <= links.shape[1] <= 32
+        and qkv.dtype == torch.float64
+        and links.dtype == positions.dtype == torch.int32
+        and nvidia_arch(qkv.device) == (8, 9)
+        and all(
+            t.is_contiguous() and not t.is_neg() and not t.requires_grad
+            for t in (qkv, links, positions)
+        )
+        and qkv.data_ptr() % 16 == 0
+    )
+
+
 def use_triton_count_tree(device, execution, dims):
     """Use the measured small-alphabet FP64 tree kernels on Volta and Ada."""
     return (

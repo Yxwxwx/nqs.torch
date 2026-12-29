@@ -302,6 +302,7 @@ def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
         "cholesky_bindings.cpp",
         "cholesky_panel.cu",
         "weighted_cofactors.cu",
+        "tree_attention.cu",
     }
 
     path = tmp_path / "manifest.json"

@@ -4,6 +4,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from nqs_torch._dispatch import use_native_tree_attention
+
 
 @triton.jit
 def _extend(previous, page, paths, length, row_stride, page_stride, T: tl.constexpr):
@@ -144,6 +146,13 @@ def _tree_attention(
 
 def tree_attention(qkv, layer, *, links, positions):
     """Attend to inclusive ancestor paths of an already materialized prefix tree."""
+    if use_native_tree_attention(qkv, links, positions):
+        from nqs_torch._native import native_operator
+
+        attend = native_operator(qkv.device, "tree_attention")
+        if attend is not None:
+            return attend(qkv, links, positions)
+
     nodes, _, _, heads, width = qkv.shape
     length = links.shape[1]
     queries = len(positions)

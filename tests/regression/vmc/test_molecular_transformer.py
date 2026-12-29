@@ -91,6 +91,9 @@ def test_tree_attention_matches_dense_paths_at_extreme_scales():
     probabilities = scores.masked_fill(mask[..., None], -torch.inf).softmax(1)
     expected = (probabilities[..., None] * value[paths]).sum(1)
     torch.testing.assert_close(actual[:, :, 0], expected, rtol=2e-13, atol=2e-13)
+    selected = positions[1::3].int().contiguous()
+    sparse = tree_attention(qkv, 0, links=links, positions=selected)
+    torch.testing.assert_close(sparse[:, :, 0], expected[1::3], rtol=2e-13, atol=2e-13)
 
 
 @pytest.mark.gpu
