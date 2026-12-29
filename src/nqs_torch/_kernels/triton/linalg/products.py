@@ -36,11 +36,20 @@ def _split(x, digits, powers, rows, H, shift, B: tl.constexpr, height, width, st
         unsafe = (largest == 2047) | (tl.abs(scale) > 450)
         code = tl.where(unsafe, 4096, tl.where(maximum == 0, -8192, scale))
     tl.store(powers + row, code)
-    fixed = libdevice.ldexp(tl.where(unsafe, 0.0, value), 40 - scale)
-    hi = libdevice.llrint(fixed)
-    # Offset each base-256 digit by 128, propagating the carry between the two words.
-    lo = libdevice.llrint((fixed - hi.to(tl.float64)) * 1099511627776.0) + 0x8080808080
-    upper = hi + 0x8080808080 + (lo >> 40)
+    # In units of 2**(scale - 80), a normal FP64 value is its signed
+    # significand times 2**(exponent - 1023 - 52 + 80 - scale).
+    mantissa = (bits.to(tl.int64) & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    mantissa = tl.where(unsafe | (exponent == 0), 0, tl.where(value < 0, -mantissa, mantissa))
+    delta = exponent - scale - 995
+    # Arithmetic right shift plus a tie-to-even bias also rounds negative values.
+    right = tl.minimum(54, tl.maximum(1, -delta))
+    half = tl.full((), 1, tl.int64) << (right - 1)
+    nearest = (mantissa + (half - 1) + ((mantissa >> right) & 1)) >> right
+    mantissa = tl.where(delta < 0, nearest, mantissa)
+    # A valid row has at most 26 left shifts. Pack two biased 40-bit words.
+    left = tl.minimum(26, tl.maximum(0, delta))
+    lo = ((mantissa << left) & 0xFFFFFFFFFF) + 0x8080808080
+    upper = (mantissa >> (40 - left)) + 0x8080808080 + (lo >> 40)
     for i in tl.static_range(10):
         word = upper if i < 5 else lo
         part = ((word >> (8 * (4 - i % 5))) & 255).to(tl.int32) - 128

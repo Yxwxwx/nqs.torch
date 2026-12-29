@@ -286,7 +286,17 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
     if nvidia_arch(device) != (8, 9):
         pytest.skip("Ada integer products")
     pytest.importorskip("triton")
-    from nqs_torch._kernels.triton.linalg.products import lower_product_
+    from nqs_torch._kernels.triton.linalg.products import _digits, lower_product_
+
+    # Reconstruct base-256 digits at signed half-way ties, including a carry.
+    values = [1.0, -1.0, *(n * 2.0**-79 for n in (1, 3, 5, -1, -3, -5, 255, -255))]
+    digits, scale = _digits(
+        torch.tensor([values], device=device, dtype=torch.float64), rounded=True
+    )
+    assert scale.item() == 2
+    for value, column in zip(values, digits[:, 0].T.tolist(), strict=True):
+        actual = sum(d << (8 * i) for i, d in enumerate(reversed(column)))
+        assert actual == round(Fraction(value) * 2**78)
 
     generator = torch.Generator(device=device).manual_seed(2992)
     for n, width in ((65, 61), (64, 192), (79, 800), (64, 1024)):
