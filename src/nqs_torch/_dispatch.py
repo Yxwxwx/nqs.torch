@@ -588,6 +588,20 @@ def use_wide_gram(matrix):
     )
 
 
+def wide_syrk_rows(matrix):
+    """Keep full waves of 64 by 32 triangular tiles on 114-SM Ada."""
+    n = len(matrix)
+    if (
+        960 <= n <= 1696
+        and torch.cuda.get_device_properties(matrix.device).multi_processor_count == 114
+    ):
+        # Beyond each full wave, a short rectangular product avoids another long traversal.
+        for rows in (928, 1152, 1312, 1472, 1632):
+            if rows < n <= rows + (96 if rows <= 1152 else 64):
+                return rows
+    return n
+
+
 def use_triton_gram_mix(psi, n, k):
     """The fused kernel uses signed int32 offsets into a dense (n*k)^2 matrix."""
     return (

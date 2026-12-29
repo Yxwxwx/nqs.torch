@@ -3,7 +3,13 @@
 import torch
 
 from ._backend import has_triton
-from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet, use_wide_gram
+from ._dispatch import (
+    use_cublas_slogdet,
+    use_panel_slogdet,
+    use_warp_slogdet,
+    use_wide_gram,
+    wide_syrk_rows,
+)
 
 
 def _mirror_cpu_diagonal(tile):
@@ -21,7 +27,8 @@ def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
         raise ValueError("accumulating a Gram needs an output tensor")
     if block is None:
         wide = use_wide_gram(matrix)
-        if wide and out is None and m >= 1024 and has_triton():
+        rows = wide_syrk_rows(matrix) if wide and out is None else m
+        if wide and out is None and (m >= 1024 or rows < m) and has_triton():
             from ._native import native_operator
 
             syrk = native_operator(matrix.device, "syrk_lower_")
@@ -29,7 +36,14 @@ def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
                 from ._kernels.triton.linalg.gram import mirror_lower_
 
                 gram = matrix.new_empty((m, m))
-                syrk(gram, matrix)
+                if rows == m:
+                    syrk(gram, matrix)
+                else:
+                    # The compressed basis budget includes a second square workspace.
+                    core = matrix.new_empty((rows, rows))
+                    syrk(core, matrix[:rows])
+                    gram[:rows, :rows].copy_(core)
+                    torch.mm(matrix[rows:], matrix.T, out=gram[rows:])
                 mirror_lower_(gram)
                 return gram
         # Short, wide products underfill one SYRK grid. Use smaller diagonal
