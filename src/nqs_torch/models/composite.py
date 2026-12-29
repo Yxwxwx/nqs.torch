@@ -12,6 +12,7 @@ from nqs_torch._wavefunction import (
     scaled_wavefunction,
     wavefunction_values,
 )
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import PreparedNeighbors, prepare_neighbors
 
 
@@ -22,11 +23,16 @@ class ProductWavefunction(nn.Module):
 
     amplitude_supports_row_scale = True
 
-    def __init__(self, *factors):
+    space: Space | None = None
+    factors: nn.ModuleList
+
+    def __init__(self, *factors: nn.Module) -> None:
         super().__init__()
         if not factors or not all(isinstance(factor, nn.Module) for factor in factors):
             raise TypeError("supply one or more PyTorch module factors")
-        spaces = [factor.space for factor in factors if getattr(factor, "space", None) is not None]
+        spaces: list[Space] = [
+            space for factor in factors if (space := getattr(factor, "space", None)) is not None
+        ]
         if spaces:
             self.space = spaces[0]
             for other in spaces[1:]:
@@ -47,16 +53,18 @@ class ProductWavefunction(nn.Module):
             return torch.complex(logs.real, torch.where(logs.real.isneginf(), 0.0, logs.imag))
         return logs
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Sum the log amplitudes and resolve phases at exact nodes."""
         return self._combine(wavefunction_values(f, x) for f in self.factors)
 
-    def precision_components(self):
+    def precision_components(self) -> dict[str, None]:
         """Resolve each factor's independent compute capability."""
         if type(self) is ProductWavefunction and has_plain_forward(self):
             return {f"factors.{i}": None for i in range(len(self.factors))}
         return {}
 
-    def prepare_neighbors(self, x, *, n_neighbors):
+    def prepare_neighbors(self, x: torch.Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
+        """Reuse any factor with a prepared neighbor evaluator."""
         if type(self) is not ProductWavefunction or not has_plain_forward(self):
             return None
         plans = [
@@ -76,7 +84,7 @@ class ProductWavefunction(nn.Module):
 
         return PreparedNeighbors(combine(None, x), combine)
 
-    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Scale each factor independently and preserve finite-factor and exact-node tangents."""
         product = 1
         total = -log_scale

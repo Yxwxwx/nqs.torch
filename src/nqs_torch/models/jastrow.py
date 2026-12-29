@@ -1,8 +1,11 @@
 """Positive Jastrow wavefunction with independent pair correlations."""
 
+from collections.abc import Callable
+
 import torch
 from torch import nn
 
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import PreparedNeighbors
 
 from ._ops._neighbors import sparse_changes, supports_cpu_neighbors
@@ -13,16 +16,18 @@ class Jastrow(nn.Module):
     """Each trainable coupling multiplies one unordered off-diagonal pair."""
 
     _pairs: torch.Tensor
+    couplings: nn.Parameter
+    visible_bias: nn.Parameter | None
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        encoding="binary",
-        use_visible_bias=False,
-        dtype=torch.float64,
-        device=None,
-    ):
+        encoding: str = "binary",
+        use_visible_bias: bool = False,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         if dtype not in (torch.float32, torch.float64):
@@ -39,7 +44,7 @@ class Jastrow(nn.Module):
             else None
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return a real [B] log amplitude in the selected occupation encoding."""
         if not torch.is_grad_enabled() and type(self) is Jastrow:
             prepared = self._quadratic(x)
@@ -50,7 +55,9 @@ class Jastrow(nn.Module):
         result = (visible[:, left] * visible[:, right]) @ self.couplings
         return result if self.visible_bias is None else result + visible @ self.visible_bias
 
-    def prepare_metropolis(self, x):
+    def prepare_metropolis(
+        self, x: torch.Tensor
+    ) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None:
         """Reuse pair couplings without expanding all pairs per chain and proposal."""
         if type(self) is not Jastrow:
             return None
@@ -81,7 +88,7 @@ class Jastrow(nn.Module):
 
         return evaluate
 
-    def prepare_neighbors(self, x, *, n_neighbors):
+    def prepare_neighbors(self, x: torch.Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
         """Cache the symmetric pair field for short CPU occupation changes."""
         # For small pair sums, ordinary forward and configuration deduplication win.
         if (

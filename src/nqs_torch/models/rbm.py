@@ -1,9 +1,12 @@
 """Positive real restricted Boltzmann wavefunction."""
 
 from operator import index
+from typing import SupportsIndex
 
 import torch
 from torch import nn
+
+from nqs_torch.hilbert import Space
 
 from ._ops._occupation import visible_bits, visible_features
 
@@ -11,17 +14,20 @@ from ._ops._occupation import visible_bits, visible_features
 class RBM(nn.Module):
     """Real log amplitude on binary sites or interleaved SZ occupations."""
 
+    hidden: nn.Linear
+    visible_bias: nn.Parameter | None
+
     def __init__(
         self,
-        space,
-        alpha=1,
+        space: Space,
+        alpha: SupportsIndex = 1,
         *,
-        encoding="binary",
-        use_visible_bias=True,
-        use_hidden_bias=True,
-        dtype=torch.float64,
-        device=None,
-    ):
+        encoding: str = "binary",
+        use_visible_bias: bool = True,
+        use_hidden_bias: bool = True,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         alpha = index(alpha)
@@ -39,7 +45,7 @@ class RBM(nn.Module):
             else None
         )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return a real [B] log amplitude using stable log(2 cosh)."""
         visible = visible_features(x, self._sites, self._bits, self.hidden.weight.dtype)
         field = self.hidden(visible)

@@ -1,12 +1,15 @@
 """Single and weighted sums of Slater determinants in the ordered Fock basis."""
 
 from operator import index
+from typing import SupportsIndex
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 from torch import nn
 
 from nqs_torch._dispatch import validate_execution
+from nqs_torch.hilbert import Space
 from nqs_torch.linalg import slogdet
 from nqs_torch.wavefunction import PreparedNeighbors
 
@@ -56,19 +59,23 @@ class Slater(nn.Module):
     """A trainable determinant with [spin orbitals, electrons] orbital columns."""
 
     _modes: torch.Tensor
+    n_electrons: int
+    execution: str
+    orbitals: nn.Parameter
+    orbitals_imag: nn.Parameter | None
 
     amplitude_supports_row_scale = True
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        orbitals=None,
-        complex_orbitals=False,
-        execution="auto",
-        dtype=torch.float64,
-        device=None,
-    ):
+        orbitals: torch.Tensor | ArrayLike | None = None,
+        complex_orbitals: bool = False,
+        execution: str = "auto",
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         validate_execution(execution)
@@ -91,21 +98,21 @@ class Slater(nn.Module):
     def real_amplitudes(self) -> bool:
         return self.orbitals_imag is None
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return [B] complex log amplitude in ascending spin-orbital order."""
         # A single nonzero log determinant has an LU-based differential.
         factor = torch.linalg.slogdet if self.execution == "torch" else slogdet
         phase, logabs = factor(self._occupied_matrix(x))
         return torch.complex(logabs, torch.where(phase == 0, 0.0, phase.angle()))
 
-    def amplitude(self, x, *, log_scale=0.0):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Evaluate scaled amplitudes, including their derivatives at nodes."""
         matrix = self._occupied_matrix(x).unsqueeze(1)
         return determinant_sum(
             matrix, matrix.new_ones(1), log_scale=log_scale, execution=self.execution
         )
 
-    def prepare_neighbors(self, x, *, n_neighbors):
+    def prepare_neighbors(self, x: torch.Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
         """Reuse fixed-within-call orbitals for rank-one and rank-two row changes."""
         order = self.n_electrons
         width = len(self._modes)
@@ -163,23 +170,31 @@ class Slater(nn.Module):
 class MultiSlater(nn.Module):
     """A trainable weighted sum of determinants and independent orbital sets."""
 
+    _modes: torch.Tensor
+    n_electrons: int
+    execution: str
+    orbitals: nn.Parameter
+    orbitals_imag: nn.Parameter | None
+    coefficients: nn.Parameter
+    coefficients_imag: nn.Parameter | None
+
     amplitude_supports_row_scale = True
 
     def __init__(
         self,
-        space,
-        n_determinants=2,
+        space: Space,
+        n_determinants: SupportsIndex = 2,
         *,
-        orbitals=None,
-        coefficients=None,
-        complex_orbitals=False,
-        complex_coefficients=False,
-        determinant_chunk_size=None,
-        memory_budget_bytes=256 << 20,
-        execution="auto",
-        dtype=torch.float64,
-        device=None,
-    ):
+        orbitals: torch.Tensor | ArrayLike | None = None,
+        coefficients: torch.Tensor | ArrayLike | None = None,
+        complex_orbitals: bool = False,
+        complex_coefficients: bool = False,
+        determinant_chunk_size: SupportsIndex | None = None,
+        memory_budget_bytes: SupportsIndex = 256 << 20,
+        execution: str = "auto",
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         validate_execution(execution)
@@ -233,10 +248,10 @@ class MultiSlater(nn.Module):
     def real_amplitudes(self) -> bool:
         return self.orbitals_imag is None and self.coefficients_imag is None
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return [B] complex log amplitude, with real part -inf at a node."""
         return self._evaluate(x, None)
 
-    def amplitude(self, x, *, log_scale=0.0):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Evaluate the differentiable scaled sum, including singular terms."""
         return self._evaluate(x, log_scale)

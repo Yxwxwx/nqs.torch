@@ -199,6 +199,8 @@ def test_product_nodes_law_and_capability_isolation():
 
     f = Field()
     product = ProductWavefunction(m, f)
+    assert product.space is m.space
+    assert ProductWavefunction(f).space is None
     x = torch.tensor([[0], [1]])
     torch.testing.assert_close(
         product.amplitude(x, log_scale=0), m.amplitude(x, log_scale=0) * f(x).exp()
