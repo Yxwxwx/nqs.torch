@@ -1826,6 +1826,47 @@ def _chain_rows(state: object) -> torch.Tensor:
     return state.configurations
 
 
+def _check_sampler_retries(driver):
+    from nqs_torch.driver._tdvp_state import _sampler_restore
+
+    class Chain:
+        def __init__(self):
+            self.rows = torch.tensor([3])
+
+        def get_state(self):
+            return self.rows
+
+        def set_state(self, rows):
+            self.rows = rows
+
+    chain = Chain()
+    saved = _sampler_restore(chain)
+    nested = {"rows": chain.rows}
+    saved_nested = _sampler_restore(nested)
+    built_in = SamplerState(chain.rows, sweeps=7)
+    saved_builtin = _sampler_restore(built_in)
+    for _ in range(2):
+        chain.rows.zero_()
+        assert saved() is chain and chain.rows.item() == 3
+        restored = saved_nested()
+        assert restored["rows"].item() == 3
+        restored["rows"].zero_()
+        standard = saved_builtin()
+        assert standard.sweeps == 7 and standard.configurations.item() == 3
+        standard.configurations.zero_()
+
+    class Incomplete:
+        def get_state(self):
+            return 1
+
+    driver.measurement_sampler_state = Incomplete()
+    driver.state.model.train()
+    with pytest.raises(TDVPContractError, match="set_state"):
+        driver.measure({"invalid": None})
+    assert driver.state.model.training
+    driver.measurement_sampler_state = None
+
+
 def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp_path: Path):
     H2 = _build_ising(2, [(0, 1)], j_zz=-1.0, h_x=-0.7)
     Mx = _build_ising(2, [], j_zz=0.0, h_x=0.5)
@@ -1844,6 +1885,7 @@ def test_u7_transactional_rollback_checkpoint_independent_rng_and_vmc_compat(tmp
         solver=solvers.Dense(diag_shift=1e-2),
         integrator=integrators.RK4(dt=0.01),
     )
+    _check_sampler_retries(drv_rb)
     drv_rb.step()  # establish non-trivial chains and time > 0
     params_before = [p.detach().clone() for p in model_rb.parameters()]
     chains_before = _chain_rows(st_rb.sampler_state).clone()

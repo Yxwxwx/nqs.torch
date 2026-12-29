@@ -1,6 +1,7 @@
 """Time-dependent variational principle (TDVP) and tVMC components."""
 
 from . import integrators, operators, sampling, solvers
+from ._mclachlan import McLachlanRHS
 from ._protocols import (
     ActiveParameterLayout,
     EvolutionRHS,
@@ -12,7 +13,7 @@ from ._protocols import (
     TangentSolver,
     TDVPContractError,
 )
-from ._tangent import FullSumTangentMap, McLachlanRHS, MCTangentMap, projection_residual
+from ._tangent import FullSumTangentMap, MCTangentMap, projection_residual
 
 __all__ = [
     "ActiveParameterLayout",

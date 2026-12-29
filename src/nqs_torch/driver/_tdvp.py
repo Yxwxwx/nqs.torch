@@ -16,15 +16,14 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.dynamics._mclachlan import McLachlanRHS
 from nqs_torch.dynamics._protocols import (
     ActiveParameterLayout,
     LowESSError,
-    ParameterSnapshot,
     StepRejectedError,
     TDVPContractError,
 )
 from nqs_torch.dynamics._tangent import (
-    McLachlanRHS,
     MCTangentMap,
     compute_mc_raw_variance,
     projection_residual,
@@ -34,90 +33,12 @@ from nqs_torch.dynamics.operators import as_operator_schedule
 from nqs_torch.dynamics.sampling import ResampleEachStage, ReweightWithinStep
 from nqs_torch.dynamics.solvers import MatrixFree, MinSR, Spectral
 from nqs_torch.estimator import LocalEnergyEstimator
-from nqs_torch.sampler import MetropolisSampler, SamplerState
+from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs._full_sum_state import FullSumState
 from nqs_torch.vqs._mc_state import MCState
 
 from ._loop import reporter
-
-
-def _snapshot_sampler_state(sampler_state):
-    """Clone persistent sampler state explicitly; reject opaque uncloneable user states."""
-    if sampler_state is None:
-        return None
-    if isinstance(sampler_state, SamplerState):
-        return SamplerState(
-            configurations=sampler_state.configurations.detach().clone(),
-            sweeps=sampler_state.sweeps,
-            accepted=sampler_state.accepted,
-            attempts=sampler_state.attempts,
-        )
-    if hasattr(sampler_state, "copy") and callable(sampler_state.copy):
-        return sampler_state.copy()
-    if hasattr(sampler_state, "get_state") and callable(sampler_state.get_state):
-        return ("stateful", sampler_state.get_state())
-    raise TDVPContractError(
-        f"custom sampler state {type(sampler_state).__name__!r} must implement copy() "
-        "or get_state()/set_state() for transactional TDVP rollback"
-    )
-
-
-def _restore_sampler_state(target_holder, saved):
-    if saved is None:
-        return None
-    if isinstance(saved, tuple) and len(saved) == 2 and saved[0] == "stateful":
-        if target_holder is None or not hasattr(target_holder, "set_state"):
-            raise TDVPContractError("cannot restore custom sampler state without set_state()")
-        target_holder.set_state(saved[1])
-        return target_holder
-    return saved
-
-
-@dataclass(frozen=True)
-class _FSALRecord:
-    """Validated deterministic FullSum FSAL endpoint cache for RK23/RK45."""
-
-    time: float
-    segment_index: int
-    operator_sig: tuple[int, Any]
-    active_versions: tuple[int, ...]
-    nonactive_sig: tuple[tuple[int, int], ...]
-    buffer_sig: tuple[tuple[int, int], ...]
-    payload: tuple[Any, ...]
-
-
-@dataclass(frozen=True)
-class _DriverSnapshot:
-    params: ParameterSnapshot
-    time: float
-    step_index: int
-    dt: float
-    segment_index: int
-    total_rhs_evals: int
-    total_rejected_steps: int
-    cpu_rng: torch.Tensor
-    cuda_rng: torch.Tensor | None
-    sampler_state: Any
-    sampler_rng: torch.Tensor | None
-    estimator_rng: torch.Tensor | None
-    measurement_rng: torch.Tensor
-    measurement_estimator_rng: torch.Tensor
-    measurement_sampler_state: Any
-    validation_rng: torch.Tensor
-    validation_estimator_rng: torch.Tensor
-    validation_sampler_state: Any
-    prev_velocity: torch.Tensor | None = None
-    fsal_cache: _FSALRecord | None = None
-
-
-@dataclass(frozen=True)
-class _MeasurementSnapshot:
-    """Lightweight diagnostic-stream snapshot for standalone TDVP.measure() rollback."""
-
-    measurement_rng: torch.Tensor
-    measurement_estimator_rng: torch.Tensor
-    measurement_sampler_state: Any
-    fresh: Any
+from ._tdvp_state import _DriverSnapshot, _FSALRecord, _SampleStream
 
 
 def _optional_float(mapping: dict[str, Any], key: str) -> float | None:
@@ -306,25 +227,25 @@ class TDVP:
         return cache.payload
 
     def _validate_contracts(self) -> None:
-        """Enforce Phase-1 explicit rejection boundaries with no silent fallbacks."""
+        """Reject incompatible estimators, solvers and sampling policies."""
         if not self.is_full_sum:
             if self.integrator.adaptive:
                 raise TDVPContractError(
-                    "adaptive RK integration is not supported with MCState in Phase 1; "
+                    "adaptive RK integration is not supported with MCState; "
                     "use fixed-step Euler, Heun, or RK4 for tVMC, or FullSumState for RK23/RK45"
                 )
             if self.estimator is not None:
                 if isinstance(self.estimator, LocalEnergyEstimator):
                     if self.estimator.method != "exact" or self.estimator.threshold != 0.0:
                         raise TDVPContractError(
-                            "Phase 1 tVMC only supports exact LocalEnergyEstimator "
+                            "tVMC only supports exact LocalEnergyEstimator "
                             "(method='exact', threshold=0.0); direct/semistochastic estimators "
                             "are rejected"
                         )
             if isinstance(self.solver, Spectral) and self.solver.snr_tol > 0.0:
                 if isinstance(self.sampling, ReweightWithinStep):
                     raise TDVPContractError(
-                        "real-force SNR filtering cannot be combined with ReweightWithinStep in Phase 1"
+                        "real-force SNR filtering cannot be combined with ReweightWithinStep"
                     )
                 assert isinstance(self.state, MCState)
                 if (
@@ -365,88 +286,6 @@ class TDVP:
             sites = len(space.dims) if space is not None else 1
             total += rows * (8 * sites + 48)
         return int(total)
-
-    def _snapshot(self) -> _DriverSnapshot:
-        cuda_rng = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
-        if isinstance(self.state, MCState):
-            s_state = _snapshot_sampler_state(self.state.sampler_state)
-            s_rng = self.state.sampler_rng.get_state()
-            e_rng = self.state.estimator_rng.get_state()
-        else:
-            s_state = s_rng = e_rng = None
-        return _DriverSnapshot(
-            params=self.layout.snapshot(),
-            time=self.time,
-            step_index=self.step_index,
-            dt=self.dt,
-            segment_index=self.segment_index,
-            total_rhs_evals=self.total_rhs_evals,
-            total_rejected_steps=self.total_rejected_steps,
-            cpu_rng=torch.get_rng_state(),
-            cuda_rng=cuda_rng,
-            sampler_state=s_state,
-            sampler_rng=s_rng,
-            estimator_rng=e_rng,
-            measurement_rng=self.measurement_rng.get_state(),
-            measurement_estimator_rng=self.measurement_estimator_rng.get_state(),
-            measurement_sampler_state=_snapshot_sampler_state(self.measurement_sampler_state),
-            validation_rng=self.validation_rng.get_state(),
-            validation_estimator_rng=self.validation_estimator_rng.get_state(),
-            validation_sampler_state=_snapshot_sampler_state(self.validation_sampler_state),
-            prev_velocity=None if self._prev_velocity is None else self._prev_velocity.clone(),
-            fsal_cache=self._fsal_cache,
-        )
-
-    def _restore(self, snap: _DriverSnapshot) -> None:
-        self.layout.restore(snap.params)
-        self.time = snap.time
-        self.step_index = snap.step_index
-        self.dt = snap.dt
-        self.segment_index = snap.segment_index
-        self.total_rhs_evals = snap.total_rhs_evals
-        self.total_rejected_steps = snap.total_rejected_steps
-        torch.set_rng_state(snap.cpu_rng)
-        if self.device.type == "cuda" and snap.cuda_rng is not None:
-            torch.cuda.set_rng_state(snap.cuda_rng, self.device)
-        if isinstance(self.state, MCState):
-            self.state.sampler_state = _restore_sampler_state(
-                self.state.sampler_state, snap.sampler_state
-            )
-            assert snap.sampler_rng is not None and snap.estimator_rng is not None
-            self.state.sampler_rng.set_state(snap.sampler_rng)
-            self.state.estimator_rng.set_state(snap.estimator_rng)
-            self.state.reset(chains=False)
-        else:
-            self.state.reset(operator=False)
-        self.measurement_rng.set_state(snap.measurement_rng)
-        self.measurement_estimator_rng.set_state(snap.measurement_estimator_rng)
-        self.measurement_sampler_state = _restore_sampler_state(
-            self.measurement_sampler_state, snap.measurement_sampler_state
-        )
-        self.validation_rng.set_state(snap.validation_rng)
-        self.validation_estimator_rng.set_state(snap.validation_estimator_rng)
-        self.validation_sampler_state = _restore_sampler_state(
-            self.validation_sampler_state, snap.validation_sampler_state
-        )
-        self._prev_velocity = None if snap.prev_velocity is None else snap.prev_velocity.clone()
-        self._fsal_cache = snap.fsal_cache
-
-    def _snapshot_measurement(self) -> _MeasurementSnapshot:
-        return _MeasurementSnapshot(
-            measurement_rng=self.measurement_rng.get_state(),
-            measurement_estimator_rng=self.measurement_estimator_rng.get_state(),
-            measurement_sampler_state=_snapshot_sampler_state(self.measurement_sampler_state),
-            fresh=getattr(self.state, "_fresh", None) if isinstance(self.state, MCState) else None,
-        )
-
-    def _restore_measurement(self, snap: _MeasurementSnapshot) -> None:
-        self.measurement_rng.set_state(snap.measurement_rng)
-        self.measurement_estimator_rng.set_state(snap.measurement_estimator_rng)
-        self.measurement_sampler_state = _restore_sampler_state(
-            self.measurement_sampler_state, snap.measurement_sampler_state
-        )
-        if isinstance(self.state, MCState):
-            self.state._fresh = snap.fresh
 
     @torch.no_grad()
     def _measure_body(self, observe: dict[str, Any]) -> dict[str, Any]:
@@ -496,10 +335,17 @@ class TDVP:
         """
         if not observe:
             return None
+        with coordination_scope(self.parallel, self.device):
+            snap = before_collective(
+                _SampleStream.capture,
+                self.measurement_rng,
+                self.measurement_estimator_rng,
+                self.measurement_sampler_state,
+            )
+        fresh = self.state._fresh if isinstance(self.state, MCState) else None
         prev_training = self.state.model.training
         if self.eval_mode and prev_training:
             self.state.model.eval()
-        snap = self._snapshot_measurement()
         error: Exception | None = None
         code = 0
         results: dict[str, Any] | None = None
@@ -513,7 +359,11 @@ class TDVP:
             if self.eval_mode and prev_training:
                 self.state.model.train(prev_training)
         if self._sync_outcome(code) != 0:
-            self._restore_measurement(snap)
+            self.measurement_sampler_state = snap.restore(
+                self.measurement_rng, self.measurement_estimator_rng
+            )
+            if isinstance(self.state, MCState):
+                self.state._fresh = fresh
             if error is not None:
                 raise error
             raise RuntimeError("TDVP measurement failed on another rank")
@@ -618,7 +468,8 @@ class TDVP:
             with coordination_scope(self.parallel, self.device):
                 before_collective(self.state._plan_memory, H_plan, extra_resident_bytes=extra_bytes)
 
-        snap = self._snapshot()
+        with coordination_scope(self.parallel, self.device):
+            snap = before_collective(_DriverSnapshot.capture, self)
         theta_n = self.layout.flatten()
 
         rejections = 0
@@ -639,7 +490,7 @@ class TDVP:
                 step_dt = ceiling - self.time
                 clipped = True
             if step_dt <= 0.0:
-                self._restore(snap)
+                snap.restore(self)
                 raise ValueError(f"nonpositive step size {step_dt} at t={self.time}")
 
             orig_policy = getattr(self.rhs, "sampling_policy", None)
@@ -679,7 +530,7 @@ class TDVP:
             global_code = self._sync_outcome(outcome_code)
 
             if global_code != 0:
-                self._restore(snap)
+                snap.restore(self)
                 if (
                     global_code == 1
                     and isinstance(self.sampling, ReweightWithinStep)
@@ -704,7 +555,7 @@ class TDVP:
 
             # Rejected adaptive step: rollback to clean accepted state and shrink dt
             retry_stage0 = attempt.stage0_cache if can_fsal else None
-            self._restore(snap)
+            snap.restore(self)
             stage0_reuse = retry_stage0
             rejections += 1
             if rejections > self.integrator.max_rejections:
@@ -854,7 +705,7 @@ class TDVP:
             post_code = 1
 
         if self._sync_outcome(post_code) != 0:
-            self._restore(snap)
+            snap.restore(self)
             if post_error is not None:
                 raise post_error
             raise RuntimeError("TDVP commit/measurement phase failed on another rank")
