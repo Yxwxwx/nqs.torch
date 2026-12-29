@@ -23,7 +23,7 @@ from nqs_torch.gradient._amplitude import (
     parameter_vjp_from_output,
     realify_residual,
 )
-from nqs_torch.local_energy._action import apply_operator
+from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 
 from ._protocols import ObjectiveEvaluation, _rank_tolerance

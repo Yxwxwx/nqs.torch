@@ -361,7 +361,7 @@ def test_cuda_packed_unique_on_current_stream(native_namespace):
     from nqs_torch._dispatch import use_native_unique
     from nqs_torch._kernels.native.cuda.local_energy.unique import try_unique_codes
     from nqs_torch.hamiltonian._packed import unpack
-    from nqs_torch.local_energy._api import _distinct_packed_states
+    from nqs_torch.local_energy._values import _distinct_packed_states
 
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):

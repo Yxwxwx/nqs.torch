@@ -16,7 +16,7 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction import amplitude_from_logs, log_scale_axes, model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import ActionMethod, apply_operator, apply_operator_pair
-from nqs_torch.local_energy._api import _unique_state_rows
+from nqs_torch.local_energy._values import _unique_state_rows
 
 from ._jackknife import (
     DEFAULT_DEGENERACY_GAP_TOL,

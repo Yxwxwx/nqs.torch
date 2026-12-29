@@ -7,7 +7,7 @@ import torch
 from nqs_torch._precision.failure import NumericalValueError, before_collective, coordination_scope
 from nqs_torch.gradient._amplitude import RealParameterLayout
 from nqs_torch.local_energy import apply_operator
-from nqs_torch.local_energy._action import _eval_family_scaled_grad
+from nqs_torch.local_energy._polar import _eval_family_scaled_grad
 from nqs_torch.memory import _inference_workspace
 
 from ._nes import NES

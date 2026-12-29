@@ -25,8 +25,8 @@ from nqs_torch.gradient._amplitude import (
 from nqs_torch.local_energy._action import (
     apply_operator,
     nes_operator_rows,
-    shared_polar_rows,
 )
+from nqs_torch.local_energy._polar import shared_polar_rows
 from nqs_torch.memory import _inference_workspace
 
 from ._marginal import marginal_rows

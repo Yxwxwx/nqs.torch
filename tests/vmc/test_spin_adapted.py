@@ -40,7 +40,7 @@ def _sector(space):
 
 @torch.no_grad()
 def test_packed_spatial_order_restores_signed_multistate_rows():
-    from nqs_torch.local_energy._action import _packed_polar
+    from nqs_torch.local_energy._polar import _packed_polar
     from nqs_torch.memory import _inference_workspace
     from nqs_torch.wavefunction import packed_spatial_order
 
@@ -123,7 +123,7 @@ def test_compact_spin_order_preserves_the_full_fock_word(distributed_device):
 @pytest.mark.distributed
 @torch.no_grad()
 def test_ordered_charge_tiles_keep_electron_and_hole_rows(distributed_device, monkeypatch):
-    from nqs_torch.local_energy import _action, _api
+    from nqs_torch.local_energy import _polar, _values
     from nqs_torch.memory import _inference_workspace
 
     device = distributed_device
@@ -158,11 +158,11 @@ def test_ordered_charge_tiles_keep_electron_and_hole_rows(distributed_device, mo
 
     monkeypatch.setattr(SpinAdaptedNNBF, "_prepare_rows", record)
     with _inference_workspace(128 << 20):
-        units, scales = _action._packed_polar(family, codes, 1024, (9, 2))
+        units, scales = _polar._packed_polar(family, codes, 1024, (9, 2))
     assert all(seen.count(head) >= 4 for head in models)
     torch.testing.assert_close(units * scales.exp(), expected, rtol=2e-10, atol=1e-12)
     seen.clear()
-    logs, inverse = _api._evaluate_packed(models[1], codes[:1], codes[1:], 9, 2, 1024)
+    logs, inverse = _values._evaluate_packed(models[1], codes[:1], codes[1:], 9, 2, 1024)
     assert len(seen) >= 4
     torch.testing.assert_close(logs[inverse].exp().real, expected[:, 1], rtol=2e-10, atol=1e-12)
 
@@ -175,7 +175,7 @@ def test_packed_single_state_restores_phases_and_cache_keys():
     pytest.importorskip("triton")
     from nqs_torch._kernels.triton.hamiltonian.packed import pack_cuda
     from nqs_torch.local_energy._amplitudes import AmplitudeCache
-    from nqs_torch.local_energy._api import _evaluate_packed, _packed_order
+    from nqs_torch.local_energy._values import _evaluate_packed, _packed_order
 
     torch.manual_seed(456)
     space = _sz(8, 6, 0)
@@ -1246,7 +1246,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
         if device.type == "cuda":
-            from nqs_torch.objective import _nes
+            from nqs_torch.objective import _nes_subspace
 
             class ExternalModule(torch.nn.Module):
                 real_amplitudes = amplitude_supports_matrix_scale = True
@@ -1287,7 +1287,9 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             assert 0 < plan["factor_workspace_bytes"] <= plan["local_solver_budget_bytes"]
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    _nes, "parameter_vjp_from_output", lambda *args: pytest.fail("redundant VJP")
+                    _nes_subspace,
+                    "parameter_vjp_from_output",
+                    lambda *args: pytest.fail("redundant VJP"),
                 )
                 shared = obj.evaluate(op, single, need_tangent=True)
                 torch.testing.assert_close(shared.force, ev.force, atol=1e-10, rtol=1e-10)

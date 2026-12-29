@@ -19,7 +19,7 @@ from nqs_torch._wavefunction import global_column_scales, rescale_signed_logs, s
 from nqs_torch.estimator import solve_generalized_ritz
 from nqs_torch.gradient._amplitude import realify_residual
 from nqs_torch.linalg import _ordered_eigensystem
-from nqs_torch.local_energy._action import apply_operator
+from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import GuidedMixture
 

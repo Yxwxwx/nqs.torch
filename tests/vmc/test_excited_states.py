@@ -1356,7 +1356,7 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
         def forward(self, x):
             return self.values[x[:, 0]]
 
-    from nqs_torch.local_energy._action import _eval_family_polar_no_grad
+    from nqs_torch.local_energy._polar import _eval_family_polar_no_grad
 
     class RecoveredLogRows(LogRows):
         def amplitude(self, x, *, log_scale=0.0):

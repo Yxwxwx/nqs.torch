@@ -17,7 +17,7 @@ from nqs_torch.driver import VMC
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.hamiltonian import Connections
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.local_energy import _api
+from nqs_torch.local_energy import _values
 from nqs_torch.models import NNBF
 from nqs_torch.sampler import (
     ExactSampler,
@@ -109,13 +109,13 @@ def test_cpu_direct_estimator_tiles_nnbf(monkeypatch, sites, restricted, cap):
     x = H.space.random_states(3, generator=torch.Generator().manual_seed(17))
     model = NNBF(H.space, hidden_sizes=(3,), spin_restricted=restricted)
     seen = []
-    evaluate = _api._evaluate
+    evaluate = _values._evaluate
 
     def observe(model, states, chunk_size):
         seen.append(chunk_size)
         return evaluate(model, states, chunk_size)
 
-    monkeypatch.setattr(_api, "_evaluate", observe)
+    monkeypatch.setattr(_values, "_evaluate", observe)
     estimator = partial(LocalEnergyEstimator, method="direct", threshold=0.01, n_draws=3)
     auto = estimator()
     reference = estimator(execution="torch")

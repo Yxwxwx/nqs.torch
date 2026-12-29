@@ -40,7 +40,7 @@ class Operator:
 @devices
 def test_custom_connections_use_the_shared_compact_reduction(device, monkeypatch):
     if device == "cpu":
-        from nqs_torch.local_energy import _api as reduction
+        from nqs_torch.local_energy import _reduction as reduction
 
         name = "_reduce_cpu"
     else:
@@ -76,7 +76,7 @@ def test_custom_connections_use_the_shared_compact_reduction(device, monkeypatch
 def test_automatic_ordered_values_keep_caps_and_restore_all_rows(distributed_device):
     from nqs_torch._backend import nvidia_arch
     from nqs_torch.estimator import LocalEnergyEstimator
-    from nqs_torch.local_energy._api import _evaluate_packed
+    from nqs_torch.local_energy._values import _evaluate_packed
     from nqs_torch.memory import MemoryPolicy, _inference_workspace
     from nqs_torch.vqs import MCState
     from nqs_torch.wavefunction import SpatialOrder
@@ -275,8 +275,8 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
 ):
     from nqs_torch._precision.failure import before_collective, coordination_scope
     from nqs_torch.distributed import SampleParallel
-    from nqs_torch.local_energy import _action
-    from nqs_torch.local_energy._action import shared_polar_rows
+    from nqs_torch.local_energy import _polar
+    from nqs_torch.local_energy._polar import shared_polar_rows
     from nqs_torch.memory import _inference_workspace
     from nqs_torch.wavefunction import SpatialOrder, packed_spatial_order
 
@@ -342,16 +342,16 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
 
     # Each rank can still order locally when a joint exchange would exceed its limit.
     budgets = []
-    ordered = _action._ordered_polar
+    ordered = _polar._ordered_polar
 
     def record(family, keys, chunk, packed, budget):
         budgets.append(budget)
         return ordered(family, keys, chunk, packed, budget)
 
-    monkeypatch.setattr(_action, "_ordered_polar", record)
+    monkeypatch.setattr(_polar, "_ordered_polar", record)
     for per_key in (256, 384):
         with _inference_workspace(per_key * len(codes)):
-            unit, scale = _action._packed_polar(family, codes, 8192, (10, 2))
+            unit, scale = _polar._packed_polar(family, codes, 8192, (10, 2))
         torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
     assert len(budgets) == 1
     assert 160 * len(codes) < budgets[0] < 384 * len(codes)
@@ -361,7 +361,7 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
 @torch.no_grad()
 def test_signed_polar_tiles_recover_only_nonfinite_batches(distributed_device):
     from nqs_torch._precision.failure import NumericalValueError
-    from nqs_torch.local_energy._action import _eval_family_polar_no_grad
+    from nqs_torch.local_energy._polar import _eval_family_polar_no_grad
 
     device = distributed_device
     if device.type != "cuda" or torch.cuda.get_device_capability(device) not in {(7, 0), (8, 9)}:

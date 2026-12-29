@@ -20,7 +20,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.gradient import vjp
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hilbert import Q, Space
-from nqs_torch.local_energy import _api
+from nqs_torch.local_energy import _values
 from nqs_torch.models import NNBF, Transformer
 from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
 from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SamplerState
@@ -543,11 +543,11 @@ def test_cuda_fp16_value_fp32_replay_keep_master_parameters(monkeypatch):
 
     states = x.repeat((3, 1))
     with torch.no_grad(), precision_scope(model, "mixed"):
-        logs = _api._evaluate_states(model, states, 256, None, "auto")
+        logs = _values._evaluate_states(model, states, 256, None, "auto")
         identity = precision_identity()
         assert identity is not None
         assert (identity[0].neighbor_graph is not None) == capture_supported
-        expected_logs = _api._evaluate_states(model, states, 256, None, "torch")
+        expected_logs = _values._evaluate_states(model, states, 256, None, "torch")
         torch.testing.assert_close(logs, expected_logs, atol=2e-12, rtol=0)
 
     groups = ("U1Fermi",)

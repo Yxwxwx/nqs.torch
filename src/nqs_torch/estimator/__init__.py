@@ -8,7 +8,8 @@ from typing import Literal
 
 import torch
 
-from nqs_torch.local_energy._api import _local_energy, _unique_centers
+from nqs_torch.local_energy._api import _local_energy
+from nqs_torch.local_energy._values import _unique_centers
 from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
 from nqs_torch.wavefunction import inference_chunk_size
 

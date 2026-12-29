@@ -250,7 +250,7 @@ def test_sampling_replay_on_nondefault_stream(monkeypatch):
 @pytest.mark.gpu
 def test_occupation_proposal_preserves_complex_coefficients_and_probabilities():
     from nqs_torch._kernels.triton.local_energy.sample import occupation_mass, sample_rows
-    from nqs_torch.local_energy._api import _site_amplitudes
+    from nqs_torch.local_energy._packed_sampling import _site_amplitudes
 
     x = torch.zeros((8, 32), dtype=torch.int64, device="cuda")
     x[:6, 0] = 1
@@ -635,9 +635,9 @@ def test_emit_packed_events_matches_slot_selection_and_rng():
 @pytest.mark.gpu
 def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
     from nqs_torch.hamiltonian._local_rows import semistochastic_rows
-    from nqs_torch.local_energy import _api
+    from nqs_torch.local_energy import _api, _packed_sampling
     from nqs_torch.local_energy._action import _packed_action_blocks
-    from nqs_torch.local_energy._api import (
+    from nqs_torch.local_energy._packed_sampling import (
         _join_sampled_rows,
         _sample_packed_block,
         _site_amplitudes,
@@ -687,7 +687,7 @@ def test_occupation_proposal_is_invariant_to_candidate_slicing(monkeypatch):
         a = local_energy(h, constant_log, x, generator=rng(7, x.device), **options)
         assert len(seen) > 1 and all(item is seen[0] for item in seen)
         torch.testing.assert_close(seen[0], prior)
-        patch.setattr(_api, "_STOCHASTIC_CANDIDATE_BYTES", provider.slots * 40)
+        patch.setattr(_packed_sampling, "_STOCHASTIC_CANDIDATE_BYTES", provider.slots * 40)
         b = local_energy(h, constant_log, x, generator=rng(7, x.device), **options)
         torch.testing.assert_close(a, b, rtol=0, atol=1e-14)
 
@@ -945,7 +945,7 @@ def test_power_of_two_tails_keep_last_edge(distributed_device, monkeypatch):
 @pytest.mark.distributed
 @torch.no_grad()
 def test_polar_rows_retain_sub_ulp_edges(distributed_device):
-    from nqs_torch.local_energy._action import _reduce_polar_rows
+    from nqs_torch.local_energy._polar import _reduce_polar_rows
 
     device = distributed_device
     n = 4096
@@ -1062,7 +1062,7 @@ def test_indexed_polar_terms_match_ordered_reference_across_tiles():
     if torch.cuda.get_device_capability() not in {(7, 0), (8, 9)}:
         pytest.skip("Volta or Ada FP64 polar rows")
     from nqs_torch._kernels.triton.local_energy.reduce import indexed_polar_rows
-    from nqs_torch.local_energy._action import _reduce_polar_rows
+    from nqs_torch.local_energy._polar import _reduce_polar_rows
 
     g = rng(951, "cuda")
     n = 131

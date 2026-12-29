@@ -410,7 +410,7 @@ def test_packed_log_exchange_preserves_signs_and_declines_together(distributed_d
     from nqs_torch._backend import nvidia_arch
     from nqs_torch._precision.failure import before_collective, coordination_scope
     from nqs_torch.estimator._balance import evaluate_shared_logs
-    from nqs_torch.local_energy._api import _evaluate_packed
+    from nqs_torch.local_energy._values import _evaluate_packed
     from nqs_torch.wavefunction import SpatialOrder
 
     device = distributed_device
