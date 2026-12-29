@@ -131,7 +131,12 @@ def _tree_attention(
     v = tl.load(kv + W, valid, 0.0)
     score = tl.where(t <= depth, tl.sum(q[None, :] * k, 1), -float("inf"))
     prob = libdevice.exp(score - tl.max(score, 0))
-    out = tl.sum((prob / tl.sum(prob, 0))[:, None] * v, 0)
+    # Share one reciprocal, correcting its rounding before the weighted sum.
+    total = tl.sum(prob, 0)
+    inverse = 1.0 / total
+    weight = prob * inverse
+    weight = tl.fma(tl.fma(-weight, total, prob), inverse, weight)
+    out = tl.sum(weight[:, None] * v, 0)
     tl.store(output + node * W + head * H + d, out, d < H)
 
 

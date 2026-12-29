@@ -261,6 +261,35 @@ def test_adjacent_prefixes():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tree_attention_matches_dense_paths_at_extreme_scales():
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models.prefix_attention import tree_attention
+    from nqs_torch.models.transformer import _prefix_tree
+
+    generator = torch.Generator(device="cuda").manual_seed(737)
+    tokens = torch.randint(3, (17, 21), generator=generator, device="cuda")
+    tokens[:, 0] = 3
+    tokens[1] = tokens[0]
+    positions, depth, links = _prefix_tree(tokens)
+    qkv = torch.randn(
+        (len(positions), 1, 3, 2, 32), generator=generator, dtype=torch.float64, device="cuda"
+    )
+    qkv[:, 0, :2, 0] *= 7
+    # A uniform average is finite even when summing the unnormalized values would overflow.
+    qkv[:, 0, :2, 1] = 0
+    qkv[:, 0, 2, 1] = 1e307
+    actual = tree_attention(qkv, 0, links=links, positions=positions.int())
+    query, key, value = qkv[:, 0].unbind(1)
+    paths = links[positions // tokens.shape[1]].long()
+    scores = (query[:, None] * key[paths]).sum(-1) / 32**0.5
+    mask = torch.arange(tokens.shape[1], device="cuda")[None, :] > depth[:, None]
+    probabilities = scores.masked_fill(mask[..., None], -torch.inf).softmax(1)
+    expected = (probabilities[..., None] * value[paths]).sum(1)
+    torch.testing.assert_close(actual[:, :, 0], expected, rtol=2e-13, atol=2e-13)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_full_sequence_tree_readout(monkeypatch):
     from nqs_torch.models.transformer import _Decoder
 
