@@ -75,6 +75,8 @@ uv run --no-sync python -m nqs_torch._native.build --wheel modern ./wheelhouse
 
 构建器将 `legacy`（SM70）与 `modern`（SM80/SM89）编译目录完全隔离，通过 `cuobjdump` 与 `readelf` 审计内嵌 cubin 与 ELF 符号版本，并将编译器信息、ABI 元数据与 SHA-256 摘要写入清单。
 
+为支持从源码构建，仓库的 uv 锁定配置排除了原生 wheel。在仓库内安装本地构建的包时，请用 `uv --no-config pip install` 指定目标解释器和匹配的 wheel 文件，避免 uv 静默跳过原生扩展。安装后在每张目标卡上确认 `runtime_info("cuda")["native_status"] == "loaded"`。
+
 ### 手动编译独立共享库
 
 针对自定义 PyTorch/CUDA 环境，可直接编译并加载独立 `.so` 共享库（按目标显卡设置 `TORCH_CUDA_ARCH_LIST`，如 `7.0` 或 `8.9`）：

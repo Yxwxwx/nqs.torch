@@ -79,6 +79,8 @@ uv run --no-sync python -m nqs_torch._native.build --wheel modern ./wheelhouse
 
 The wheel builder isolates `legacy` (SM70) and `modern` (SM80/SM89) build trees, audits embedded cubins via `cuobjdump` and `readelf`, and writes compiler versions, ABI metadata, ELF symbol versions, and SHA-256 checksums into the manifest.
 
+This checkout excludes native wheels from the uv lock so the source tree can build them. When installing locally built wheels from inside the checkout, use `uv --no-config pip install` with the target interpreter and the matching wheel files. Otherwise uv can silently skip the native package. Verify `runtime_info("cuda")["native_status"] == "loaded"` on each target GPU.
+
 ### Manual shared-library build
 
 To target a custom PyTorch/CUDA stack, build and load a standalone shared library directly (set `TORCH_CUDA_ARCH_LIST` for your GPU, e.g. `7.0` or `8.9`):
