@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
+from copy import deepcopy
 from dataclasses import replace
 from operator import index
 from typing import TYPE_CHECKING, Any, Literal
@@ -302,12 +303,13 @@ class MultiState:
         self._memory_plan = None
 
     def memory_report(self) -> dict[str, Any] | None:
+        """Return a snapshot of stage budgets, peaks and sampler graph use."""
         if self.memory is None:
             return None
         return {
             "requested_budget_bytes": self.memory.budget_bytes,
             "requested_chunk_size": self.requested_chunk_size,
-            "plan": None if self._memory_plan is None else dict(self._memory_plan),
+            "plan": deepcopy(self._memory_plan),
             "sampler_graph": None if self._row_graph is None else self._row_graph.report(),
         }
 

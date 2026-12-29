@@ -255,6 +255,13 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
     sg = mem_rep["sampler_graph"]
     assert sg["captures"] == 3 and sg["hits"] == 3 and sg["evictions"] == 0
 
+    sg["last_decision"].clear()
+    after = state.memory_report()
+    assert (
+        after is not None
+        and after["sampler_graph"]["last_decision"]["path"] == "fp64_short_block_graph"
+    )
+
     # 3. RNG rollback reproduces exact trajectory on replay
     snap_rng = gens[0].get_state().clone()
     snap_st = deepcopy(states[0])

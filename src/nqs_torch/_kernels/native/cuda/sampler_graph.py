@@ -338,7 +338,7 @@ class SamplerGraphCache:
             "misses": self.misses,
             "evictions": self.evictions,
             "invalidations": dict(self.invalidations),
-            "last_decision": self.last_decision,
+            "last_decision": None if self.last_decision is None else self.last_decision.copy(),
         }
 
 

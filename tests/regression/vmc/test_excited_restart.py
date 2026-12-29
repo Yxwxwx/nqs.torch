@@ -740,6 +740,8 @@ def test_snapshot_tracks_gradient_views_and_live_optimizer_buffers(distributed_d
     live = sum(t.nbytes for t in opt.state[model.re].values() if t.device == state.device)
     warm = state.plan_memory(op, optimizer=opt)
     assert warm is not None
+    report = required(state.memory_report())
+    report["plan"]["stage_peaks_bytes"].clear()
     assert warm["optimizer_initial_state_bytes"] == 0
     assert warm["optimizer_bytes"] == live
     assert warm["snapshot_bytes"] == copies + size + live
