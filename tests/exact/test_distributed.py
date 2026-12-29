@@ -1,5 +1,7 @@
 """Verify a single distributed eigenproblem against a full independent residual."""
 
+from unittest.mock import sentinel
+
 import numpy as np
 import pytest
 import torch
@@ -87,4 +89,4 @@ def test_ed_requires_initialized_process_group(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     h = binary_chain(5, False)
     with pytest.raises(RuntimeError, match="initialize torch.distributed"):
-        h.diagonalize(process_group=object())
+        h.diagonalize(process_group=sentinel.group)

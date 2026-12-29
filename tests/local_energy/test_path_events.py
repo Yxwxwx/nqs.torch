@@ -60,6 +60,8 @@ def test_registered_direct_action_counts_and_noncontiguous_bras():
 @pytest.mark.gpu
 @torch.no_grad()
 def test_signed_hopping_paths_match_portable_rows_and_draws():
+    from nqs_torch.hamiltonian._row_proposal import RowProposal
+
     # Long Jordan-Wigner strings, strong and weak hops, projectors, and a 64th bit.
     for n in (12, 64):
         driver = HamiltonianDriver()
@@ -76,7 +78,7 @@ def test_signed_hopping_paths_match_portable_rows_and_draws():
         x = torch.arange(n, device="cuda")
         x = ((x[None, :] + torch.arange(69, device="cuda")[:, None]) % n < n // 2).long()
         plan = h.prepare_connections(threshold=0.25, device=x.device)
-        assert plan.packed_slots > 0
+        assert isinstance(plan, RowProposal) and plan.packed_slots > 0
 
         def model(y):
             return 0.2j * y[:, :3].sum(1, dtype=torch.float64)

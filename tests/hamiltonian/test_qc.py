@@ -169,7 +169,9 @@ def test_qc_packing_point_group_and_constant():
                 rtol=0,
             )
         v = np.arange(h.index.dimension) + 1j
-        np.testing.assert_allclose(h.as_linear_operator() @ v, reference @ v, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(
+            np.asarray(h.as_linear_operator() @ v), reference @ v, atol=1e-12, rtol=0
+        )
         expected = np.linalg.eigvalsh(reference)[0]
         ground = h.diagonalize(k=1, representation="csr")
         assert ground.eigenvalues.item() == pytest.approx(expected)

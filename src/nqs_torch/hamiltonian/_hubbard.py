@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from functools import reduce
+from typing import Literal, overload
 
 import numpy as np
 import torch
@@ -77,6 +78,16 @@ class HubbardRows:
             np.asarray([*hopping, self.interaction, self.constant], dtype=np.float64),
         )
         self._device_tables = {}
+
+    @overload
+    def padded(
+        self, x: torch.Tensor, *, dense: bool, with_codes: Literal[False] = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]: ...
+
+    @overload
+    def padded(
+        self, x: torch.Tensor, *, dense: bool, with_codes: Literal[True]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]: ...
 
     def padded(self, x, *, dense, with_codes=False):
         """Use one diagonal slot and two spin slots per edge, padding with bra states/zero weights."""

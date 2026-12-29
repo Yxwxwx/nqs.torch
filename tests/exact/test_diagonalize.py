@@ -8,6 +8,28 @@ from scipy.sparse import csr_matrix
 from nqs_torch import HamiltonianDriver, Q, exact
 
 
+def test_hamiltonian_shortcuts_accept_the_solver_keywords():
+    from inspect import Parameter, signature
+    from typing import get_type_hints
+
+    from nqs_torch.exact._operator import as_linear_operator, to_scipy_csr
+    from nqs_torch.hamiltonian._operator import _CSROptions, _EigenOptions, _LinearOptions
+
+    for fn, options in (
+        (as_linear_operator, _LinearOptions),
+        (to_scipy_csr, _CSROptions),
+        (exact.diagonalize, _EigenOptions),
+    ):
+        keywords = {
+            key for key, p in signature(fn).parameters.items() if p.kind == Parameter.KEYWORD_ONLY
+        }
+        assert keywords == options.__optional_keys__
+    hints = get_type_hints(exact.diagonalize)
+    assert get_type_hints(_EigenOptions) == {
+        key: hints[key] for key in _EigenOptions.__annotations__
+    }
+
+
 def _one_site(matrix):
     n = len(matrix)
     driver = HamiltonianDriver()

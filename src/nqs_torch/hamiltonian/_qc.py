@@ -7,9 +7,12 @@ from math import comb
 
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 
+from nqs_torch.hilbert import Q
 from nqs_torch.hilbert._symmetry import _combine
 
+from ._packed import PackedConnections, PaddedConnections
 from ._qc_integrals import _general_integrals, _legacy_integrals, _numeric_array
 from ._rows import Connections
 
@@ -94,7 +97,26 @@ class MolecularRows:
     hermitian = True
     possible_leak = None
 
-    def __init__(self, h1e, g2e, ecore, bits, ne, ms2, *, irreps, charges):
+    dtype: torch.dtype
+    constant: float
+    forbidden_count: int
+    forbidden_max: float
+    fixed_spinors: int | None
+    fixed_sz: tuple[int, int] | None
+    permutation_roundoff: tuple[int, float] | None
+
+    def __init__(
+        self,
+        h1e: ArrayLike,
+        g2e: ArrayLike,
+        ecore: ArrayLike,
+        bits: int,
+        ne: int | None,
+        ms2: int | None,
+        *,
+        irreps: tuple[tuple[int, ...], ...] | None,
+        charges: tuple[Q, ...] | None,
+    ) -> None:
         self.bits = bits
         spin_resolved = self.bits == 2
         off = _numeric_array(ecore, "ecore")
@@ -180,19 +202,19 @@ class MolecularRows:
         return self._as_tensors(double, weight.astype(dtype))
 
     @property
-    def n_singles(self):
+    def n_singles(self) -> int:
         return len(self._singles[2])
 
     @property
-    def n_doubles(self):
+    def n_doubles(self) -> int:
         return len(self._doubles[0])
 
     @property
-    def slot_count(self):
+    def slot_count(self) -> int:
         return self.n_singles + self.n_doubles
 
     @cached_property
-    def row_capacity(self):
+    def row_capacity(self) -> int:
         if self.fixed_sz is None:
             return self.slot_count
         na, nb = self.fixed_sz
@@ -216,7 +238,9 @@ class MolecularRows:
             len(h) // self.bits, na, nb, self.bits, h, direct, mode_ids, pair_ids, self.constant
         )
 
-    def packed(self, x, nvidia, *, padded=False):
+    def packed(
+        self, x: torch.Tensor, nvidia: bool, *, padded: bool = False
+    ) -> tuple[torch.Tensor, PackedConnections | PaddedConnections] | None:
         """Dispatch packed fixed-occupation rows with multiword support on NVIDIA."""
         if not nvidia and x.shape[1] * self.bits > 64:
             return None
@@ -224,7 +248,7 @@ class MolecularRows:
             return None
         return self.logical.rows(x, nvidia, padded=padded)
 
-    def rows(self, x):
+    def rows(self, x: torch.Tensor) -> Connections:
         """Compact only legal nonzero connections and unpack just the emitted configurations."""
         if x.device not in self._devices:
             self._devices[x.device] = tuple(

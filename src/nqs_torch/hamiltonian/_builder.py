@@ -217,14 +217,18 @@ class HamiltonianDriver:
             return self.Q(*values, irrep) if pg else self.Q(*values)
 
         if sz:
-            irreps = orbital_labels if split else (orbital_labels, orbital_labels)
+            irreps = cast(
+                tuple[tuple[int, ...], ...],
+                orbital_labels if split else (orbital_labels, orbital_labels),
+            )
             charges = tuple(
                 (q(0, 0), q(1, 1, irrep=a), q(1, -1, irrep=b), q(2, 0, irrep=a ^ b))
                 for a, b in zip(*irreps, strict=True)
             )
         else:
-            irreps = (orbital_labels,)
-            charges = tuple((q(0), q(1, irrep=g)) for g in cast(tuple[int, ...], orbital_labels))
+            flat = cast(tuple[int, ...], orbital_labels)
+            irreps = (flat,)
+            charges = tuple((q(0), q(1, irrep=g)) for g in flat)
         return charges, irreps, ne, ms2
 
     def _initialized(self) -> int:

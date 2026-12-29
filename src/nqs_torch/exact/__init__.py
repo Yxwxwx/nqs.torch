@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
-from typing import Callable, Literal
+from typing import Callable, Literal, Protocol
 
 import numpy as np
 import torch
@@ -12,6 +12,7 @@ from scipy.sparse.linalg import ArpackError, ArpackNoConvergence, LinearOperator
 from nqs_torch._backend import available_memory, resolve_device
 from nqs_torch._dispatch import prefer_binary_matvec, use_nvidia_csr, validate_execution
 from nqs_torch.hamiltonian._sector_rows import SectorRows
+from nqs_torch.hilbert import Space
 from nqs_torch.memory import MemoryPolicy
 
 from ._binary import lower_binary
@@ -185,23 +186,32 @@ def _check_matrix_free(h, assume):
     return "streamed full-sector reverse-entry comparison (1e-12 absolute)"
 
 
+class _SectorOperator(Protocol):
+    """Common metadata for operators with native rows or registered adapters."""
+
+    @property
+    def space(self) -> Space: ...
+    @property
+    def dtype(self) -> torch.dtype: ...
+
+
 def diagonalize(
-    h,
+    h: _SectorOperator,
     *,
-    k=1,
-    tol=1e-10,
-    maxiter=None,
-    which="SA",
-    device="cpu",
-    representation="auto",
+    k: int = 1,
+    tol: float = 1e-10,
+    maxiter: int | None = None,
+    which: str = "SA",
+    device: torch.device | str = "cpu",
+    representation: str = "auto",
     memory_budget_bytes: int | Literal["auto"] = DEFAULT_BUDGET,
-    seed=0,
-    chunk_size=4096,
-    dense_max_dimension=256,
-    assume_hermitian=False,
-    execution="auto",
-    process_group=None,
-):
+    seed: int = 0,
+    chunk_size: int = 4096,
+    dense_max_dimension: int = 256,
+    assume_hermitian: bool = False,
+    execution: str = "auto",
+    process_group: torch.distributed.ProcessGroup | None = None,
+) -> Eigenpairs:
     """Return lowest eigenpairs with independently recomputed residuals and basis metadata.
 
     CPU sparse solves use ARPACK. Other PyTorch devices use device-resident
