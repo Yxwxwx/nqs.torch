@@ -302,10 +302,10 @@ def _apply_operator(
             not grad_enabled and 0 < n_draws <= 4096 and use_nvidia_triton(x.device, execution)
         )
         if direct:
-            proposal, packed = direct_plan(
+            proposal, packed_proposal = direct_plan(
                 H, threshold=threshold, device=x.device, execution=execution
             )
-            logical = proposal if packed and packed_sampling else None
+            logical = packed_proposal if packed_sampling else None
             limit = (
                 packed_direct_value_budget(x.device)
                 // max(getattr(logical, "draw_slots", logical.packed_slots), n_draws)

@@ -2,7 +2,7 @@
 
 from functools import partial, singledispatch, wraps
 from inspect import getattr_static
-from typing import Callable, Protocol, cast
+from typing import Callable, Concatenate, Protocol, cast
 
 
 class _Operation[**P, T](Protocol):
@@ -11,12 +11,14 @@ class _Operation[**P, T](Protocol):
     __name__: str
     register: Callable
     implementation: Callable[[type], Callable]
-    resolve: Callable[[object], Callable[..., T] | None]
+    resolve: Callable[[object], Callable[P, T] | None]
 
-    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> T | None: ...
+    def __call__(self, model: object, *args: P.args, **kwargs: P.kwargs) -> T | None: ...
 
 
-def _operation[**P, T](function: Callable[P, T]) -> _Operation[P, T]:
+def _operation[**P, T](
+    function: Callable[Concatenate[Callable, P], T],
+) -> _Operation[P, T]:
     """Resolve once, including before a caller allocates optional workspace."""
     registry = singledispatch(function)
     bind = cast(Callable[..., T], function)

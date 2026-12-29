@@ -3,7 +3,7 @@
 from functools import partial
 from inspect import Parameter, signature
 from operator import index
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, cast
 
 import torch
 
@@ -12,6 +12,7 @@ from nqs_torch._extensions import _operation
 
 from ._operator import Hamiltonian
 from ._packed import PackedConnections, PaddedConnections, compact_torch
+from ._proposal import _DirectProposal
 from ._rows import Connections
 
 
@@ -46,7 +47,12 @@ class PreparedRows(NamedTuple):
 
 
 @_operation
-def prepare_rows(prepare, *, device, execution="auto"):
+def prepare_rows(
+    prepare: Callable[..., PreparedRows | None],
+    *,
+    device: torch.device | str,
+    execution: str = "auto",
+) -> PreparedRows | None:
     """Select an optional exact-row evaluator, or return None to use connections."""
     return _with_execution(prepare, execution, opaque_keyword=True)(device=device)
 
@@ -75,10 +81,17 @@ def _with_execution(method, execution, *, opaque_keyword=False):
 
 
 @_operation
-def prepare_connections(prepare, *, threshold, device, execution="auto"):
+def prepare_connections(
+    prepare: Callable[..., _DirectProposal | None],
+    *,
+    threshold: float,
+    device: torch.device | str,
+    execution: str = "auto",
+) -> _DirectProposal | None:
     """Resolve a direct proposal supplied by the operator or a registered adapter."""
     if getattr(prepare, "__func__", None) is Hamiltonian.prepare_connections:
-        if getattr(prepare.__self__.connections, "__func__", None) is not Hamiltonian.connections:
+        source = cast(Hamiltonian, getattr(prepare, "__self__"))
+        if getattr(source.connections, "__func__", None) is not Hamiltonian.connections:
             return None
         return prepare(threshold=threshold, device=device, execution=execution)
     return _with_execution(prepare, execution)(threshold=threshold, device=device)

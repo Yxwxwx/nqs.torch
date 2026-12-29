@@ -252,9 +252,9 @@ def _tensor_estimate(
         plan, packed_direct = direct_plan(
             H, threshold=threshold, device=x.device, execution=execution
         )
-        if packed_direct and 0 < n_draws <= 4096:
+        if packed_direct is not None and 0 < n_draws <= 4096:
             return _packed_stochastic(
-                plan,
+                packed_direct,
                 model,
                 x,
                 chunk_size,

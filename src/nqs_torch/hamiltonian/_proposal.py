@@ -1,7 +1,7 @@
 """Shared event representation and sampling primitives for connection proposals."""
 
 from math import log
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -22,6 +22,23 @@ class ConnectionEvents(NamedTuple):
     log_probability: torch.Tensor | None = None
     # NamedTuple field shadows tuple.count to preserve the public count payload.
     count: torch.Tensor | None = None  # pyright: ignore[reportIncompatibleMethodOverride]
+
+
+class _DirectProposal(Protocol):
+    """The direct-sampling interface shared by custom and built-in operators."""
+
+    def deterministic(self, x: torch.Tensor, /) -> tuple[torch.Tensor, ConnectionEvents]: ...
+
+    def draw(
+        self, x: torch.Tensor, /, *, n_draws: int, generator: torch.Generator
+    ) -> ConnectionEvents | None: ...
+
+
+class _PackedProposal(_DirectProposal, Protocol):
+    """Optional device layout of a validated packed draw provider."""
+
+    packed_slots: int
+    bits: int
 
 
 def log_magnitude(values):

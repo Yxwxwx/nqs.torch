@@ -1,6 +1,6 @@
 """Resolve Hamiltonian row providers independently of the wavefunction consumer."""
 
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, cast
 
 import torch
 
@@ -12,6 +12,7 @@ from .._dispatch import (
 )
 from ..hilbert import Space
 from ._operator import Hamiltonian
+from ._proposal import _PackedProposal
 from ._providers import (
     PackedRows,
     external_provider,
@@ -135,4 +136,4 @@ def direct_plan(h, *, threshold, device, execution):
         and getattr(plan, "packed_slots", 0) > 0
         and callable(getattr(plan, "sample_packed", None))
     )
-    return plan, packed
+    return plan, cast(_PackedProposal, plan) if packed else None
