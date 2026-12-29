@@ -6,9 +6,7 @@ from math import log
 
 import torch
 
-from nqs_torch._wavefunction import (
-    wavefunction_values,
-)
+from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer, sample_physical_rows
 
 from ._autoregressive import AutoregressiveSampler
@@ -19,6 +17,12 @@ def _resolve_guide(space, guide):
     if not hasattr(resolved, "sample") or not hasattr(resolved, "log_probability"):
         raise TypeError("guide must provide .sample(n, generator=...) and .log_probability(x)")
     return resolved
+
+
+def _guide_jump(probability, generator):
+    # Preserve the proposal stream at both endpoints without a host synchronization.
+    coin = torch.rand(1, dtype=torch.float64, device=generator.device, generator=generator)
+    return probability == 1.0 or (probability > 0.0 and coin.item() < probability)
 
 
 def _guide_identity(guide) -> str:
@@ -73,10 +77,14 @@ def _mixture_density(components, log_w, comp_scales, guide, eps, chunk_size):
     log_eps = log(eps) if eps > 0.0 else -float("inf")
 
     def eval_log_u(
-        states_batch: torch.Tensor, known_log_r: torch.Tensor | None = None
+        states_batch: torch.Tensor,
+        known_log_r: torch.Tensor | None = None,
+        *,
+        log_abs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        la = _eval_log_abs_components(components, states_batch, chunk_size)
-        terms = log_w[None, :] + 2.0 * (la - comp_scales[None, :])
+        if log_abs is None:
+            log_abs = _eval_log_abs_components(components, states_batch, chunk_size)
+        terms = log_w[None, :] + 2.0 * (log_abs - comp_scales[None, :])
         if eps > 0.0:
             lr = (
                 guide.log_probability(states_batch).to(torch.float64)

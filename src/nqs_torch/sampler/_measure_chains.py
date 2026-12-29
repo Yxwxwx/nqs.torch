@@ -20,12 +20,11 @@ from ._mixture import (
     _eval_log_abs_components,
     _extract_components,
     _guide_identity,
+    _guide_jump,
     _mixture_density,
     _resolve_guide,
 )
-from .rules import (
-    _check_move,
-)
+from .rules import _check_move
 
 if TYPE_CHECKING:
     from ._multistate import GuidedMixture
@@ -47,6 +46,9 @@ def sample_measure(
     n_samples = index(n_samples)
     if n_samples < 0:
         raise ValueError("n_samples must be nonnegative")
+    chunk_size = index(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
     device = generator.device
     guide = _resolve_guide(space, sampler.guide)
     gid = _guide_identity(guide)
@@ -70,106 +72,48 @@ def sample_measure(
     if fixed_scales is not None:
         before_collective(sampler._bind_fixed_measure, target, components, guide)
 
-    if n_samples == 0:
-        if effective_mode == "metropolis" and parallel.group is not None:
-            # Participate in coordinated local-peak + bounded witness probe collectives with -inf sentinels
-            def _empty_gm_peaks():
-                return torch.full((m,), -torch.inf, dtype=torch.float64, device=device)
-
-            neg_inf_comp = before_collective(_empty_gm_peaks)
-            global_comp_peak = parallel.max_(neg_inf_comp)
-            probe_attempts = 0
-            while (
-                bool((~global_comp_peak.isfinite()).any().item())
-                and probe_attempts < sampler.anchor_probe_batches
-            ):
-                probe_attempts += 1
-                cand_peak = before_collective(lambda: global_comp_peak.clone())
-                global_comp_peak = parallel.max_(cand_peak)
-            if bool((~global_comp_peak.isfinite()).any().item()):
-                failed_comps = [
-                    i for i, bad in enumerate((~global_comp_peak.isfinite()).tolist()) if bad
-                ]
-                sampler.diagnostics = {
-                    "mode": "metropolis",
-                    "n_samples_local": 0,
-                    "anchor_status": "anchor_not_found",
-                    "anchor_probe_attempts": probe_attempts,
-                    "anchor_probes_evaluated": 0,
-                    "failed_components": failed_comps,
-                }
-                raise NumericalValueError(
-                    f"anchor_not_found: GuidedMixture could not find a nonzero amplitude witness "
-                    f"for component(s) {failed_comps} after {probe_attempts} bounded probe batch(es); "
-                    "bounded probe failure does not prove identically zero wavefunctions"
-                )
-            # Mirror the chain-initialization and chain-sweep rendezvous of non-empty ranks.
-            before_collective(lambda: None)
-            before_collective(lambda: None)
-        elif effective_mode != "metropolis":
-            before_collective(lambda: None)
-        empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
-        empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+    def empty_batch():
         sampler.diagnostics = {
             "mode": effective_mode,
             "n_samples_local": 0,
             "acceptance_rate": None,
         }
-        return MeasureBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
+        return MeasureBatch._empty((len(space.dims),), device, gid), state
 
-    def draw_importance():
-        x, log_q = guide.sample(n_samples, generator=generator)
+    if not n_samples and parallel.group is None:
+        return empty_batch()
+
+    def draw_independent():
+        if not n_samples:
+            return empty_batch()
+        use_ar = effective_mode == "ar_mixture"
+        proposal = (
+            _ARMixture(space, components, w_comp, guide, sampler.guide_strength, chunk_size)
+            if use_ar
+            else guide
+        )
+        x, log_q = proposal.sample(n_samples, generator=generator)
+        log_q = log_q.to(torch.float64)
         sampler.diagnostics = {
-            "mode": "importance",
+            "mode": effective_mode,
             "n_samples_local": n_samples,
-            "acceptance_rate": None,
+            "acceptance_rate": 1.0 if use_ar else None,
             "guide_identity": gid,
         }
-        return (
-            MeasureBatch(
-                configurations=x,
-                log_measure=log_q.to(torch.float64),
-                proposal_log_prob=log_q.to(torch.float64),
-                guide_identity=gid,
-                n_draws_local=n_samples,
-            ),
-            None,
-        )
+        return MeasureBatch(
+            x, log_q, proposal_log_prob=log_q, guide_identity=gid, n_draws_local=n_samples
+        ), None
 
-    def draw_ar():
+    if effective_mode != "metropolis":
+        return before_collective(draw_independent)
 
-        proposal = _ARMixture(space, components, w_comp, guide, sampler.guide_strength, chunk_size)
-        x_out, log_u = proposal.sample(n_samples, generator=generator)
-        sampler.diagnostics = {
-            "mode": "ar_mixture",
-            "n_samples_local": n_samples,
-            "acceptance_rate": 1.0,
-            "guide_identity": gid,
-        }
-        return (
-            MeasureBatch(
-                configurations=x_out,
-                log_measure=log_u,
-                proposal_log_prob=log_u,
-                guide_identity=gid,
-                n_draws_local=n_samples,
-            ),
-            None,
-        )
-
-    if effective_mode == "importance":
-        return before_collective(draw_importance)
-    if effective_mode == "ar_mixture":
-        return before_collective(draw_ar)
-
-    # General Metropolis-Hastings on common unnormalized measure u(x)
-    # Freeze per-component log-scales s_a using current chain states (globally balanced).
-    # The guide r(x) is already normalized (sum_x r(x) = 1), so using eps * r(x) directly
-    # keeps the total guide mass bounded by pi_g <= eps / (sum_a w_a + eps) (<= eps / (1 + eps)
-    # for default unit or normalized weights sum_a w_a >= 1) regardless of Hilbert dimension D.
+    # A rank with no rows contributes -inf to the same peak and probe reductions.
     n_chains = sampler.n_chains
 
     def _local_gm_peaks():
+        if not n_samples:
+            rows = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
+            return rows, 0, w_comp.new_full((m,), -torch.inf), w_comp.new_empty(0), None
         if state is None or state.configurations.shape != (n_chains, len(space.dims)):
             x_loc, _ = guide.sample(n_chains, generator=generator)
             burn_loc = sampler.n_discard
@@ -186,18 +130,16 @@ def sample_measure(
             raise NumericalValueError(
                 "nonfinite (NaN or +inf) guide log-probability encountered in GuidedMixture"
             )
-        return x_loc, burn_loc, probe_log_abs.amax(dim=0).clone(), probe_log_r
+        return x_loc, burn_loc, probe_log_abs.amax(dim=0), probe_log_r, probe_log_abs
 
-    x, burn_in, local_comp_peak, probe_log_r = before_collective(_local_gm_peaks)
+    x, burn_in, local_comp_peak, probe_log_r, probe_logs = before_collective(_local_gm_peaks)
     global_comp_peak = parallel.max_(local_comp_peak)
 
     # Bounded witness recovery if any component had no finite nonzero amplitude on initial probe.
     # Normal finite-witness paths skip this loop completely with zero extra RNG or collectives.
     anchor_probe_attempts = 0
     anchor_probes_evaluated = 0
-    probe_n = (
-        sampler.anchor_probe_size if sampler.anchor_probe_size is not None else max(64, n_chains)
-    )
+    probe_n = (sampler.anchor_probe_size or max(64, n_chains)) if n_samples else 0
     while (
         bool((~global_comp_peak.isfinite()).any().item())
         and anchor_probe_attempts < sampler.anchor_probe_batches
@@ -205,13 +147,15 @@ def sample_measure(
         anchor_probe_attempts += 1
 
         def _local_gm_witness_probe():
+            if not probe_n:
+                return global_comp_peak.clone()
             px, _ = guide.sample(probe_n, generator=generator)
             pla = _eval_log_abs_components(components, px, chunk_size)
             if bool(torch.isnan(pla).any()) or bool(torch.isposinf(pla).any()):
                 raise NumericalValueError(
                     "nonfinite (NaN or +inf) log-amplitude encountered in GuidedMixture witness probe"
                 )
-            return torch.maximum(global_comp_peak, pla.amax(dim=0)).clone()
+            return torch.maximum(global_comp_peak, pla.amax(dim=0))
 
         cand_peak = before_collective(_local_gm_witness_probe)
         global_comp_peak = parallel.max_(cand_peak)
@@ -246,11 +190,13 @@ def sample_measure(
     eps = sampler.guide_strength
     eval_log_u = _mixture_density(components, log_w, comp_scales, guide, eps, chunk_size)
 
-    def _init_chains_gm():
+    def _init_chains_gm(probe_logs):
         # Rank-local chain initialization (including node-avoiding retries) completes
         # before the rendezvous, so a local fault cannot strand other ranks.
+        if not n_samples:
+            return x, probe_log_r
         x_cur = x
-        lu = eval_log_u(x_cur, probe_log_r)
+        lu = eval_log_u(x_cur, probe_log_r, log_abs=probe_logs)
         if eps == 0.0:
             for _ in range(32):
                 dead = ~torch.isfinite(lu)
@@ -265,17 +211,16 @@ def sample_measure(
                 )
         return x_cur, lu
 
-    x, log_u = before_collective(_init_chains_gm)
+    x, log_u = before_collective(_init_chains_gm, probe_logs)
+    del probe_logs
+    if not n_samples:
+        return before_collective(empty_batch)
 
-    accepted_total = 0
-    attempts_total = 0
-    sweeps_done = 0
+    accepted_total = torch.zeros((), dtype=torch.int64, device=device)
 
     def one_sweep(cur_x: torch.Tensor, cur_lu: torch.Tensor):
-        nonlocal accepted_total, attempts_total, sweeps_done
         for _ in range(sampler.sweep_size):
-            u_jump = torch.rand(1, dtype=torch.float64, device=device, generator=generator).item()
-            if u_jump < sampler.guide_jump_prob:
+            if _guide_jump(sampler.guide_jump_prob, generator):
                 prop, prop_lr = guide.sample(n_chains, generator=generator)
                 cur_lr = guide.log_probability(cur_x).to(torch.float64)
                 prop_lu = eval_log_u(prop, prop_lr)
@@ -296,9 +241,7 @@ def sample_measure(
             accept = legal & (u.clamp_min(1e-300).log() < log_acc)
             cur_x = torch.where(accept[:, None], prop, cur_x)
             cur_lu = torch.where(accept, prop_lu, cur_lu)
-            accepted_total += int(accept.sum().item())
-            attempts_total += n_chains
-        sweeps_done += 1
+            accepted_total.add_(accept.sum())
         return cur_x, cur_lu
 
     if _warmup_only_sweeps is not None:
@@ -310,22 +253,17 @@ def sample_measure(
         cx, clu = x, log_u
         for _ in range(burn_in):
             cx, clu = one_sweep(cx, clu)
-        chain_range = (
-            torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
-        )
-
-        xs, lus, cids, tids = [], [], [], []
-        for t in range(steps_needed):
+        xs, lus = [], []
+        for _ in range(steps_needed):
             cx, clu = one_sweep(cx, clu)
             xs.append(cx.clone())
             lus.append(clu.clone())
-            cids.append(chain_range)
-            tids.append(torch.full((n_chains,), t, dtype=torch.int64, device=device))
+        sweeps_done = burn_in + steps_needed
         new_state = MeasureSamplerState(
             configurations=cx.detach().clone(),
             sweeps=(state.sweeps if state is not None else 0) + sweeps_done,
-            accepted=accepted_total,
-            attempts=attempts_total,
+            accepted=int(accepted_total.item()),
+            attempts=sweeps_done * sampler.sweep_size * n_chains,
             guide_identity=gid,
         )
         sampler.diagnostics = {
@@ -345,25 +283,7 @@ def sample_measure(
         }
         if _warmup_only_sweeps is not None:
             sampler.diagnostics["sweeps_discarded"] = sweeps_done
-            empty_x = torch.empty((0, len(space.dims)), dtype=torch.int64, device=device)
-            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
-            return MeasureBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), new_state
-
-        all_x = torch.cat(xs, dim=0)[:n_samples]
-        all_lu = torch.cat(lus, dim=0)[:n_samples]
-        all_cid = torch.cat(cids, dim=0)[:n_samples]
-        all_tid = torch.cat(tids, dim=0)[:n_samples]
-
-        return (
-            MeasureBatch(
-                configurations=all_x,
-                log_measure=all_lu,
-                chain_ids=all_cid,
-                time_ids=all_tid,
-                guide_identity=gid,
-                n_draws_local=n_samples,
-            ),
-            new_state,
-        )
+            return MeasureBatch._empty((len(space.dims),), device, gid), new_state
+        return MeasureBatch._from_sweeps(xs, lus, n_samples, parallel.rank, gid), new_state
 
     return before_collective(_run_chains_gm)

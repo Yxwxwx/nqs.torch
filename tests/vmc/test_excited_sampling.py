@@ -733,3 +733,49 @@ def test_ordered_born_sweep(device):
     assert torch.equal(rng.get_state(), ref_rng.get_state())
     assert combined.attempts == 4 * n and combined.sweeps == 1
     assert combined.accepted == mid.accepted + end.accepted
+
+
+def test_partial_sweeps_keep_time_order_and_the_proposal_stream():
+    space = Space([[Q(groups=())] * 4])
+    first = _TableState(space, [1.0, 2.0, 3.0, 4.0])
+    second = _TableState(space, [4.0, 3.0, 2.0, 1.0])
+    initial = torch.arange(3)[:, None]
+
+    def identity(space, x, *, generator):
+        return x, None
+
+    generator = torch.Generator().manual_seed(6157)
+    reference = torch.Generator().manual_seed(6157)
+    visits = []
+    sampler = GuidedMixture(
+        mode="metropolis", rule=identity, n_chains=3, n_discard=0, guide_jump_prob=0
+    )
+    with first.register_forward_hook(lambda _, inputs, output: visits.append(len(inputs[0]))):
+        physical, state = sampler.sample_measure(
+            space,
+            [first, second],
+            n_samples=7,
+            generator=generator,
+            state=MeasureSamplerState(initial),
+        )
+    assert visits == [3] * 4  # One peak probe reused for initialization, then three proposals.
+    assert state is not None and state.accepted == state.attempts == 9
+    torch.testing.assert_close(physical.configurations, initial.repeat(3, 1)[:7])
+    family = StateCollection([first, second])
+    walkers = torch.stack([initial, initial + 1], dim=1)
+    tuples = NESMetropolis(
+        mode="born", rule=identity, n_chains=3, n_rethermalize=0, guide_jump_prob=0
+    )
+    ordered, chains = tuples.sample_tuples(
+        space, family, n_tuples=7, generator=generator, state=TupleSamplerState(walkers)
+    )
+    assert chains is not None and chains.accepted == chains.attempts == 18
+    torch.testing.assert_close(ordered.configurations, walkers.repeat(3, 1, 1)[:7])
+    for batch in (physical, ordered):
+        torch.testing.assert_close(batch.chain_ids, torch.tensor([0, 1, 2, 0, 1, 2, 0]))
+        torch.testing.assert_close(batch.time_ids, torch.tensor([0, 0, 0, 1, 1, 1, 2]))
+    # Every proposal consumes one guide coin and three MH uniforms, including at probability zero.
+    for _ in range(9):
+        torch.rand(1, generator=reference, dtype=torch.float64)
+        torch.rand(3, generator=reference, dtype=torch.float64)
+    assert torch.equal(generator.get_state(), reference.get_state())

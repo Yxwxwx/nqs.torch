@@ -31,6 +31,7 @@ from ._mixture import (
     _can_sample_ar,
     _extract_components,
     _guide_identity,
+    _guide_jump,
     _resolve_guide,
 )
 from .rules import (
@@ -127,6 +128,75 @@ def _eval_det_log_abs(
     return _det_log_abs_from_phi(phi, row_scales, family, x_tuples, col_scales, chunk_size)
 
 
+def _freeze_measure(
+    sampler: NESMetropolis, family, guide, x, local_peak, n_tuples, generator, parallel, chunk_size
+):
+    """Choose shared column gauges and a nonzero determinant witness for a guided measure."""
+    k = x.shape[1]
+    peak = parallel.max_(local_peak)
+    scales = torch.where(peak.isfinite(), peak, 0.0)
+    if sampler.mode == "born":
+        return scales, None, 0, 0
+
+    probe_n = (sampler.anchor_probe_size or max(64, sampler.n_chains)) if n_tuples else 0
+
+    def determinant_peak(batch, label):
+        if not len(batch):
+            return peak.new_full((), -torch.inf)
+        values = _eval_det_log_abs(family, batch, scales, chunk_size)
+        if bool((values.isnan() | values.isposinf()).any()):
+            raise NumericalValueError(
+                f"nonfinite (NaN or +inf) log|det Phi| encountered in NESMetropolis {label} probe"
+            )
+        return values.max()
+
+    def witness_rows():
+        if not probe_n:
+            return x, peak.clone()
+        rows, _ = guide.sample(probe_n * k, generator=generator)
+        candidate, _ = column_log_peaks(
+            family, rows, chunk_size, "in NESMetropolis anchor witness probe"
+        )
+        return rows.reshape(probe_n, k, -1), torch.maximum(peak, candidate)
+
+    batch = x
+    for attempt in range(sampler.anchor_probe_batches + 1):
+        if attempt:
+            batch, candidate = before_collective(witness_rows)
+            peak = parallel.max_(candidate)
+            scales = torch.where(peak.isfinite(), peak, 0.0)
+        # Missing support in a global column rules out a witness on every rank.
+        complete = peak.isfinite().all()
+        if attempt and not bool(complete):
+            continue
+        label = "witness" if attempt else "anchor"
+        det_peak = parallel.max_(before_collective(determinant_peak, batch, label))
+        if bool(complete & det_peak.isfinite()):
+            return scales, det_peak, attempt, attempt * probe_n
+
+    failed_cols = [i for i, bad in enumerate((~peak.isfinite()).tolist()) if bad]
+    attempts = sampler.anchor_probe_batches
+    sampler.diagnostics = {
+        "mode": sampler.mode,
+        "n_tuples_local": n_tuples,
+        "n_states": k,
+        "n_chains": sampler.n_chains,
+        "guide_identity": _guide_identity(guide),
+        "guide_strength": sampler.guide_strength,
+        "guide_anchor_mode": "normalized_guide",
+        "anchor_status": "anchor_not_found",
+        "anchor_probe_attempts": attempts,
+        "anchor_probes_evaluated": attempts * probe_n,
+        "failed_columns": failed_cols,
+    }
+    raise NumericalValueError(
+        f"anchor_not_found: NESMetropolis could not find a nonzero determinant witness "
+        f"after {attempts} bounded probe batch(es) ({attempts * probe_n} "
+        f"local probe tuples, failed_columns={failed_cols}). Bounded probe failure does "
+        "not prove global subspace rank deficiency"
+    )
+
+
 def sample_tuples(
     sampler: NESMetropolis,
     space,
@@ -144,6 +214,9 @@ def sample_tuples(
     n_tuples = index(n_tuples)
     if n_tuples < 0:
         raise ValueError("n_tuples must be nonnegative")
+    chunk_size = index(chunk_size)
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
     k = int(getattr(family, "n_states", 1))
     n_sites = len(space.dims)
     device = generator.device
@@ -158,57 +231,7 @@ def sample_tuples(
             "NESMetropolis(mode='ar_mh') requires all K components to support normalized AR sampling"
         )
 
-    if n_tuples == 0:
-        if parallel.group is not None:
-            # Participate in coordinated local-peak + global scale/anchor + witness probe collectives
-            def _empty_nes_col_peak():
-                return torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
-
-            neg_inf_col = before_collective(_empty_nes_col_peak)
-            global_col_peak = parallel.max_(neg_inf_col)
-            if sampler.mode in ("guided", "ar_mh"):
-
-                def _empty_nes_anchors():
-                    return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-
-                neg_inf_det = before_collective(_empty_nes_anchors)
-                global_det_peak = parallel.max_(neg_inf_det)
-                has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
-                    global_col_peak.isfinite().all().item()
-                )
-                if not has_witness:
-                    probe_attempts = 0
-                    while not has_witness and probe_attempts < sampler.anchor_probe_batches:
-                        probe_attempts += 1
-                        cand_col = before_collective(lambda: global_col_peak.clone())
-                        global_col_peak = parallel.max_(cand_col)
-                        cand_det = before_collective(_empty_nes_anchors)
-                        global_det_peak = parallel.max_(cand_det)
-                        has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
-                            global_col_peak.isfinite().all().item()
-                        )
-                    if not has_witness:
-                        failed_cols = [
-                            i for i, bad in enumerate((~global_col_peak.isfinite()).tolist()) if bad
-                        ]
-                        sampler.diagnostics = {
-                            "mode": sampler.mode,
-                            "n_tuples_local": 0,
-                            "n_states": k,
-                            "anchor_status": "anchor_not_found",
-                            "anchor_probe_attempts": probe_attempts,
-                            "anchor_probes_evaluated": 0,
-                            "failed_columns": failed_cols,
-                        }
-                        raise NumericalValueError(
-                            f"anchor_not_found: NESMetropolis could not find a nonzero determinant "
-                            f"witness after {probe_attempts} bounded probe batch(es) "
-                            f"(failed_columns={failed_cols}); bounded probe failure does not prove "
-                            "global subspace rank deficiency"
-                        )
-            before_collective(lambda: None)
-        empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
-        empty_lm = torch.empty(0, dtype=torch.float64, device=device)
+    def empty_batch():
         sampler.diagnostics = {
             "mode": sampler.mode,
             "n_tuples_local": 0,
@@ -224,7 +247,10 @@ def sample_tuples(
             "retained_physical_rows_local": 0,
             "acceptance_rate": None,
         }
-        return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), state
+        return TupleBatch._empty((k, n_sites), device, gid), state
+
+    if not n_tuples and parallel.group is None:
+        return empty_batch()
 
     def row_proposal():
         if all_ar and sampler.mode in ("ar_mh", "importance"):
@@ -237,6 +263,10 @@ def sample_tuples(
     if sampler.mode == "importance":
         # Balance per-column log scales globally so |det Phi|^2 / q(X) ESS never overflows/underflows
         def _local_imp_col_peak():
+            if not n_tuples:
+                rows = torch.empty((0, n_sites), dtype=torch.int64, device=device)
+                logs = torch.empty(0, dtype=torch.float64, device=device)
+                return rows, logs, logs.new_full((k,), -torch.inf)
             proposal = row_proposal()
             flat_rows_loc, flat_log_q_loc = proposal.sample(n_tuples * k, generator=generator)
             peak, _ = column_log_peaks(
@@ -248,6 +278,8 @@ def sample_tuples(
         global_col_peak = parallel.max_(local_col_peak)
 
         def _finish_importance():
+            if not n_tuples:
+                return empty_batch()
             x_tup = flat_rows.reshape(n_tuples, k, n_sites)
             log_q_tup = flat_log_q.reshape(n_tuples, k).sum(dim=1)
             col_scales = torch.where(
@@ -281,9 +313,9 @@ def sample_tuples(
                 proposal_log_prob=log_q_tup,
                 guide_identity=gid,
                 n_draws_local=n_tuples,
-            )
+            ), None
 
-        return before_collective(_finish_importance), None
+        return before_collective(_finish_importance)
 
     return _run_chains(
         sampler,
@@ -291,6 +323,7 @@ def sample_tuples(
         family,
         guide,
         row_proposal,
+        empty_batch,
         state,
         n_tuples,
         generator,
@@ -307,6 +340,7 @@ def _run_chains(
     family,
     guide,
     row_proposal,
+    empty_batch,
     state,
     n_tuples,
     generator,
@@ -324,6 +358,10 @@ def _run_chains(
 
     # Freeze per-column log scales and determinant anchor across ranks
     def _local_nes_col_peak():
+        if not n_tuples:
+            rows = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
+            peak = torch.full((k,), -torch.inf, dtype=torch.float64, device=device)
+            return rows, 0, peak, None, guide
         proposal = row_proposal()
         if state is None or state.configurations.shape != (n_chains, k, n_sites):
             init_rows, _ = proposal.sample(n_chains * k, generator=generator)
@@ -362,97 +400,11 @@ def _run_chains(
         return x_loc, burn_loc, peak, logs, proposal
 
     x, burn_in, local_col_peak, probe_logs, proposal = before_collective(_local_nes_col_peak)
-    global_col_peak = parallel.max_(local_col_peak)
-    col_scales = torch.where(
-        global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
+    col_scales, det_anchor, anchor_probe_attempts, anchor_probes_evaluated = _freeze_measure(
+        sampler, family, guide, x, local_col_peak, n_tuples, generator, parallel, chunk_size
     )
-
-    def _local_nes_anchor():
-        init_det_log = _eval_det_log_abs(family, x, col_scales, chunk_size)
-        if bool(torch.isnan(init_det_log).any()) or bool(torch.isposinf(init_det_log).any()):
-            raise NumericalValueError(
-                "nonfinite (NaN or +inf) log|det Phi| encountered in NESMetropolis anchor probe"
-            )
-        return init_det_log.max().clone()
-
-    # Bounded witness recovery if initial probe tuples had no finite nonzero determinant
-    # (or an all-zero column). Normal finite-witness paths skip this completely with zero
-    # extra RNG consumption or collectives.
-    anchor_probe_attempts = 0
-    anchor_probes_evaluated = 0
-    global_det_peak = None
-    if sampler.mode != "born":
-        global_det_peak = parallel.max_(before_collective(_local_nes_anchor))
-        has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
-            global_col_peak.isfinite().all().item()
-        )
-    else:
-        has_witness = True
-    if not has_witness:
-        probe_n = (
-            sampler.anchor_probe_size
-            if sampler.anchor_probe_size is not None
-            else max(64, n_chains)
-        )
-        while not has_witness and anchor_probe_attempts < sampler.anchor_probe_batches:
-            anchor_probe_attempts += 1
-
-            def _local_nes_witness_col_peak():
-                prows, _ = guide.sample(probe_n * k, generator=generator)
-                pcol, _ = column_log_peaks(
-                    family, prows, chunk_size, "in NESMetropolis anchor witness probe"
-                )
-                return (
-                    prows.reshape(probe_n, k, n_sites),
-                    torch.maximum(global_col_peak, pcol).clone(),
-                )
-
-            probe_x, cand_col_peak = before_collective(_local_nes_witness_col_peak)
-            global_col_peak = parallel.max_(cand_col_peak)
-            col_scales = torch.where(
-                global_col_peak.isfinite(), global_col_peak, torch.zeros_like(global_col_peak)
-            )
-
-            def _local_nes_witness_det_peak():
-                if not bool(global_col_peak.isfinite().all().item()):
-                    return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-                pdet = _eval_det_log_abs(family, probe_x, col_scales, chunk_size)
-                if bool(torch.isnan(pdet).any()) or bool(torch.isposinf(pdet).any()):
-                    raise NumericalValueError(
-                        "nonfinite (NaN or +inf) log|det Phi| encountered in NESMetropolis witness probe"
-                    )
-                fdet = torch.where(torch.isfinite(pdet), pdet, torch.full_like(pdet, -torch.inf))
-                return fdet.max().clone()
-
-            local_pdet = before_collective(_local_nes_witness_det_peak)
-            global_det_peak = parallel.max_(local_pdet)
-            anchor_probes_evaluated += probe_n
-            has_witness = bool(torch.isfinite(global_det_peak).item()) and bool(
-                global_col_peak.isfinite().all().item()
-            )
-
-        if not has_witness:
-            failed_cols = [i for i, bad in enumerate((~global_col_peak.isfinite()).tolist()) if bad]
-            sampler.diagnostics = {
-                "mode": sampler.mode,
-                "n_tuples_local": n_tuples,
-                "n_states": k,
-                "n_chains": n_chains,
-                "guide_identity": gid,
-                "guide_strength": sampler.guide_strength,
-                "guide_anchor_mode": "normalized_guide",
-                "anchor_status": "anchor_not_found",
-                "anchor_probe_attempts": anchor_probe_attempts,
-                "anchor_probes_evaluated": anchor_probes_evaluated,
-                "failed_columns": failed_cols,
-            }
-            raise NumericalValueError(
-                f"anchor_not_found: NESMetropolis could not find a nonzero determinant witness "
-                f"after {anchor_probe_attempts} bounded probe batch(es) ({anchor_probes_evaluated} "
-                f"local probe tuples, failed_columns={failed_cols}); bounded probe failure does "
-                "not prove global subspace rank deficiency"
-            )
-    det_anchor = global_det_peak
+    if not n_tuples:
+        return before_collective(empty_batch)
     col_scale_sum = col_scales.sum()
 
     eps = sampler.guide_strength if sampler.mode != "born" else 0.0
@@ -478,6 +430,26 @@ def _run_chains(
     walker_ids = torch.arange(n_chains, device=device) if random_replica else slice(None)
 
     track_guide = sampler.mode != "born" or sampler.guide_jump_prob > 0.0
+
+    def propose(rule, current, batch, guide_logs, rows):
+        if sampler.mode == "ar_mh":
+            candidate, log_q = proposal.sample(n_chains, generator=generator)
+            correction = proposal.log_probability(current) - log_q
+            log_r = guide.log_probability(candidate).to(torch.float64)
+        elif _guide_jump(sampler.guide_jump_prob, generator):
+            candidate, log_r = guide.sample(n_chains, generator=generator)
+            log_r = log_r.to(torch.float64)
+            correction = guide_logs[rows] - log_r
+        else:
+            raw, correction = _propose_row(
+                rule, space, current, batch if sampler.mode == "born" else None, generator=generator
+            )
+            _check_move(current, raw, correction)
+            legal = space.contains(raw)
+            candidate = torch.where(legal[:, None], raw, current)
+            log_r = guide.log_probability(candidate).to(torch.float64) if track_guide else None
+            return candidate, log_r, correction, legal
+        return candidate, log_r, correction, torch.ones(n_chains, dtype=torch.bool, device=device)
 
     def one_sweep(
         cur_x: torch.Tensor,
@@ -506,37 +478,7 @@ def _run_chains(
                 )
                 rows = (walkers, selected)
                 cur_row = cur_x[rows]
-                if sampler.mode == "ar_mh":
-                    prop_row, prop_lq = proposal.sample(n_chains, generator=generator)
-                    cur_lq = proposal.log_probability(cur_row)
-                    prop_row_lr = guide.log_probability(prop_row).to(torch.float64)
-                    corr = cur_lq - prop_lq
-                    legal = torch.ones(n_chains, dtype=torch.bool, device=device)
-                else:
-                    # Preserve the proposal stream even when guide jumps are disabled.
-                    u_jump = torch.rand(1, dtype=torch.float64, device=device, generator=generator)
-                    if sampler.guide_jump_prob and u_jump.item() < sampler.guide_jump_prob:
-                        prop_row, prop_row_lr = guide.sample(n_chains, generator=generator)
-                        prop_row_lr = prop_row_lr.to(torch.float64)
-                        corr = lr_rows[rows] - prop_row_lr
-                        legal = torch.ones(n_chains, dtype=torch.bool, device=device)
-                    else:
-                        prop_raw, corr = _propose_row(
-                            rule,
-                            space,
-                            cur_row,
-                            cur_x if sampler.mode == "born" else None,
-                            generator=generator,
-                        )
-                        _check_move(cur_row, prop_raw, corr)
-                        legal = space.contains(prop_raw)
-                        prop_row = torch.where(legal[:, None], prop_raw, cur_row)
-                        prop_row_lr = (
-                            guide.log_probability(prop_row).to(torch.float64)
-                            if track_guide
-                            else None
-                        )
-                # Evaluate ONLY the single proposed replica row [n_chains, K]
+                prop_row, prop_row_lr, corr, legal = propose(rule, cur_row, cur_x, lr_rows, rows)
                 new_phi_row = (
                     _eval_family_rows_scaled(family, prop_row, scales, chunk_size)
                     if replay_rows is None
@@ -734,18 +676,12 @@ def _run_chains(
             )
         for _ in range(burn_in if trajectory is None else 0):
             cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
-        chain_range = (
-            torch.arange(n_chains, dtype=torch.int64, device=device) + parallel.rank * n_chains
-        )
-
-        xs, lus, cids, tids = [], [], [], []
-        for t in range(steps_needed):
+        xs, lus = [], []
+        for _ in range(steps_needed):
             if trajectory is None:
                 cx, clu, cphi, clr, row_scales = one_sweep(cx, clu, cphi, clr, row_scales)
             xs.append(cx.clone())
             lus.append(clu.clone())
-            cids.append(chain_range)
-            tids.append(torch.full((n_chains,), t, dtype=torch.int64, device=device))
         anchor_mode = "born_unweighted" if sampler.mode == "born" else "normalized_guide"
         anchor_status = "not_applicable" if sampler.mode == "born" else "found"
 
@@ -792,26 +728,9 @@ def _run_chains(
             "col_scale_sum": float(col_scale_sum.item()),
         }
         if _warmup_only_sweeps is not None:
-            empty_x = torch.empty((0, k, n_sites), dtype=torch.int64, device=device)
-            empty_lm = torch.empty(0, dtype=torch.float64, device=device)
-            return TupleBatch(empty_x, empty_lm, guide_identity=gid, n_draws_local=0), new_state
+            return TupleBatch._empty((k, n_sites), device, gid), new_state
 
         sampler.diagnostics["n_physical_evals_local"] = n_tuples * k
-        all_x = torch.cat(xs, dim=0)[:n_tuples]
-        all_lu = torch.cat(lus, dim=0)[:n_tuples]
-        all_cid = torch.cat(cids, dim=0)[:n_tuples]
-        all_tid = torch.cat(tids, dim=0)[:n_tuples]
-
-        return (
-            TupleBatch(
-                configurations=all_x,
-                log_measure=all_lu,
-                chain_ids=all_cid,
-                time_ids=all_tid,
-                guide_identity=gid,
-                n_draws_local=n_tuples,
-            ),
-            new_state,
-        )
+        return TupleBatch._from_sweeps(xs, lus, n_tuples, parallel.rank, gid), new_state
 
     return before_collective(_run_chains_nes)

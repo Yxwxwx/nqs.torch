@@ -76,6 +76,29 @@ class _MeasuredBatch:
         if self.counts is not None and (self.chain_ids is not None or self.time_ids is not None):
             raise ValueError("counts cannot replace ordered chain observations")
 
+    @classmethod
+    def _empty(cls, shape, device, guide_identity) -> Self:
+        return cls(
+            torch.empty((0, *shape), dtype=torch.int64, device=device),
+            torch.empty(0, dtype=torch.float64, device=device),
+            guide_identity=guide_identity,
+            n_draws_local=0,
+        )
+
+    @classmethod
+    def _from_sweeps(cls, xs, logs, size, rank, guide_identity) -> Self:
+        """Flatten time-major sweeps, including a possibly partial last sweep."""
+        chains = len(xs[0])
+        ids = torch.arange(size, device=xs[0].device)
+        return cls(
+            configurations=(xs[0] if len(xs) == 1 else torch.cat(xs))[:size],
+            log_measure=(logs[0] if len(logs) == 1 else torch.cat(logs))[:size],
+            chain_ids=ids % chains + rank * chains,
+            time_ids=ids // chains,
+            guide_identity=guide_identity,
+            n_draws_local=size,
+        )
+
     def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
         """Return local FP64 weights whose global sum over ``parallel`` equals 1."""
         return _normalized_batch_weights(self, parallel)
