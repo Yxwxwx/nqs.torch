@@ -46,3 +46,32 @@ python tools/check_convergence.py run.jsonl --metric energy_real --window 20 --a
 ---
 
 相关文档：[Variational Monte Carlo](vmc.md) · [激发态与多态 VMC](excited_states.md) · [含时变分原理（TDVP / tVMC）](tdvp.md)
+
+## 训练更新吞吐量
+
+从相同检查点重建一个专供测试的 `VMC` 或 `ExcitedVMC`，在所有进程调用 `benchmark_updates`。
+调用会实际推进优化器和采样随机流。请用输入、断点、精度、模型、采样器、优化器和全局工作量
+生成同一份任务标识，例如上述配置及文件校验值的哈希。
+
+```python
+import json
+from nqs_torch.driver import benchmark_updates
+
+report = benchmark_updates(vmc, workload=fingerprint, warmup=3, steps_per_window=10, windows=3)
+if rank == 0:
+    with open("candidate.json", "x", encoding="utf-8") as stream:
+        json.dump(report, stream, allow_nan=False)
+```
+
+每个窗口关闭诊断，计时覆盖完整的已提交更新，取各进程最大耗时。计时器仅在窗口边界同步。
+首步计入预热，构建模型和恢复断点的时间单独计算。GPU 峰值覆盖预热及测量期，调用会重置
+PyTorch 的峰值计数器。CPU 峰值为进程启动以来的最高常驻内存。请独立核对设备型号、时钟、
+输入哈希、参数更新和科学误差。若要求稳态速比至少达到 0.98，可执行
+
+```bash
+python tools/check_performance.py baseline.json candidate.json --min-speedup 0.98
+```
+
+速比为基线窗口耗时中位数除以候选窗口耗时中位数。退出码 0、1、2 分别表示通过、低于阈值、
+记录有误或不可比。工具核对任务标识、记录中的硬件与软件栈、计数、重试和受精度回退影响的步数。
+请在目标设备上重复实测后再确定阈值。

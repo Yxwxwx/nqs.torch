@@ -46,3 +46,36 @@ Inspects the last `--window` logged observations (including the final step) and 
 ---
 
 Related: [Variational Monte Carlo](vmc.md) · [Excited states and multi-state VMC](excited_states.md) · [TDVP / tVMC](tdvp.md)
+
+## Measuring update throughput
+
+Use `benchmark_updates` with a disposable `VMC` or `ExcitedVMC` restored from a fixed checkpoint.
+Run on every rank. The call advances the optimizer and sampling streams. Give the two runs
+the same workload identifier covering the input, checkpoint, precision, model, sampler,
+optimizer and global work. A hash of this information is convenient.
+
+```python
+import json
+from nqs_torch.driver import benchmark_updates
+
+report = benchmark_updates(vmc, workload=fingerprint, warmup=3, steps_per_window=10, windows=3)
+if rank == 0:
+    with open("candidate.json", "x", encoding="utf-8") as stream:
+        json.dump(report, stream, allow_nan=False)
+```
+
+Each window times complete committed updates with diagnostics disabled and takes the maximum
+elapsed time over ranks. Synchronization is at window boundaries. The first step is included
+in warmup. Driver construction and checkpoint loading are outside the timer. GPU peaks include
+warmup and reset PyTorch's peak counters. CPU peak RSS covers the process lifetime.
+Check the same devices, clocks, input hashes, parameter updates and scientific tolerances
+independently. For example, to require a hot speed ratio of at least 0.98, run
+
+```bash
+python tools/check_performance.py baseline.json candidate.json --min-speedup 0.98
+```
+
+The ratio is baseline divided by candidate median window time. Exit codes 0, 1 and 2 indicate
+a pass, a missed threshold and invalid or mismatched records, respectively. The tool checks
+the workload identifier, reported hardware and stack, counters, retries and updates affected by
+precision fallback. Choose the threshold from repeated runs on the target devices.

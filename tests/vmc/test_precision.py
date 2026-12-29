@@ -15,7 +15,7 @@ from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch._wavefunction_factors import _factor_adjoint, _parameter_layout
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
-from nqs_torch.driver import VMC
+from nqs_torch.driver import VMC, benchmark_updates
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.gradient import vjp
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
@@ -291,6 +291,14 @@ def test_failed_mixed_step_resamples_and_commits_once():
     assert not torch.equal(original, vmc.state.sampler_rng.get_state())
     vmc.step(diagnostics=False)
     assert _chains(vmc).sweeps > sweep and calls == [1, 1]
+
+    fresh = _vmc(fp32_policy(), estimator=SometimesInvalid())
+    for expected in (1, 0):
+        report = benchmark_updates(
+            fresh, workload="injected fallback", warmup=1, steps_per_window=1, windows=1
+        )
+        assert report["retries"] == expected
+        assert report["precision_fallback_steps"] == 2
 
 
 def test_pretraining_switch_preserves_masters_optimizer_and_rng(tmp_path):

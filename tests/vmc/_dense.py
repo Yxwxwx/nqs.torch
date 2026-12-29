@@ -49,20 +49,21 @@ class _DenseOp:
 
     def connections(self, x, *, execution="auto"):
         idx = self.space.index.rank(x)
-        d = self._mat.shape[0]
-        all_s = self.space.index.unrank(torch.arange(d, device=x.device))
-        diags = self._mat[idx, idx]
+        matrix = self._mat.to(x.device)
+        indices = torch.arange(matrix.shape[0], device=x.device)
+        all_s = self.space.index.unrank(indices)
+        diags = matrix[idx, idx]
         r_states, r_vals, counts = [], [], []
         for r in idx.tolist():
-            row = self._mat[r]
-            cols = ((torch.arange(d) != r) & (row != 0)).nonzero(as_tuple=False).squeeze(-1)
+            row = matrix[r]
+            cols = ((indices != r) & (row != 0)).nonzero(as_tuple=False).squeeze(-1)
             counts.append(len(cols))
             if len(cols):
                 r_states.append(all_s[cols])
                 r_vals.append(row[cols])
         offsets = torch.zeros(len(idx) + 1, dtype=torch.int64, device=x.device)
         if len(idx):
-            offsets[1:] = torch.tensor(counts, dtype=torch.int64).cumsum(0)
+            offsets[1:] = torch.tensor(counts, dtype=torch.int64, device=x.device).cumsum(0)
         states = (
             torch.cat(r_states, dim=0)
             if r_states
