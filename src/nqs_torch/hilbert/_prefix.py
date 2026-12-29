@@ -1,11 +1,27 @@
 """Bounded charge automaton for prefixes in the declared local basis order."""
 
+from collections.abc import Iterable, Sequence
 from operator import index
+from typing import Protocol, SupportsIndex
 
 import torch
 
 
-def suffix_counts(space, budget=None, *, terminal_remainders=None):
+class _PrefixSpace(Protocol):
+    """Charge data used by both physical configurations and spatial occupations."""
+
+    @property
+    def axes(self) -> Sequence[int]: ...
+    @property
+    def dims(self) -> Sequence[int]: ...
+    @property
+    def target(self) -> tuple[int, ...]: ...
+    @property
+    def local(self) -> Sequence[Sequence[tuple[int, ...]]]: ...
+    def add(self, x: tuple[int, ...], y: tuple[int, ...], /, sign: int = 1) -> tuple[int, ...]: ...
+
+
+def suffix_counts(space: _PrefixSpace, budget=None, *, terminal_remainders=None):
     """Count reachable tails with Python integers, optionally bounding DP construction."""
     if terminal_remainders is None:
         terminal_remainders = ((0,) * len(space.axes),)
@@ -34,7 +50,13 @@ def suffix_counts(space, budget=None, *, terminal_remainders=None):
 class PrefixConstraint:
     """Legal successor table per site. Node zero at site zero is the root."""
 
-    def __init__(self, space, *, memory_budget_bytes=256 << 20, terminal_remainders=None):
+    def __init__(
+        self,
+        space: _PrefixSpace,
+        *,
+        memory_budget_bytes: SupportsIndex = 256 << 20,
+        terminal_remainders: Iterable[tuple[int, ...]] | None = None,
+    ) -> None:
         budget = index(memory_budget_bytes)
         if budget < 1:
             raise ValueError("prefix table budget must be positive")
@@ -72,11 +94,11 @@ class PrefixConstraint:
             layout.extend((offset, t.shape[1]))
             offset += t.numel()
         packed = torch.cat([torch.tensor(layout, dtype=torch.int64), *(t.view(-1) for t in levels)])
-        self.nbytes = packed.nbytes
+        self.nbytes: int = packed.nbytes
         self._packed = {torch.device("cpu"): packed}
         self._devices = {}
 
-    def packed_tables(self, device):
+    def packed_tables(self, device: str | torch.device) -> torch.Tensor:
         """Level (offset, width) pairs followed by row-major successor IDs."""
         device = torch.device(device)
         if device.index is None and device.type != "cpu":
@@ -85,7 +107,8 @@ class PrefixConstraint:
             self._packed[device] = self._packed[torch.device("cpu")].to(device)
         return self._packed[device]
 
-    def tables(self, device):
+    def tables(self, device: str | torch.device) -> tuple[torch.Tensor, ...]:
+        """Return one [node, local state] transition table per site."""
         packed = self.packed_tables(device)
         device = packed.device
         if device not in self._devices:
@@ -95,19 +118,21 @@ class PrefixConstraint:
             )
         return self._devices[device]
 
-    def widths(self, device):
+    def widths(self, device: str | torch.device) -> torch.Tensor:
         """Local alphabet widths from the device's packed transition metadata."""
         return self.packed_tables(device)[1 : 2 * len(self._levels) : 2]
 
-    def initial(self, batch_size, *, device):
+    def initial(self, batch_size: int, *, device: str | torch.device) -> torch.Tensor:
+        """Start every row at the root of the constraint table."""
         return torch.zeros(batch_size, device=device, dtype=torch.int64)
 
-    def allowed(self, node, *, site):
+    def allowed(self, node: torch.Tensor, *, site: int) -> torch.Tensor:
+        """Return a boolean mask of reachable next values for each prefix."""
         table = self.tables(node.device)[site]
         valid = (node >= 0) & (node < len(table))
         return (table[node.clamp(0, len(table) - 1)] >= 0) & valid[:, None]
 
-    def advance(self, node, *, site, values):
+    def advance(self, node: torch.Tensor, *, site: int, values: torch.Tensor) -> torch.Tensor:
         """Advance validated IDs; an illegal transition has destination -1."""
         table = self.tables(node.device)[site]
         valid = (node >= 0) & (node < len(table)) & (values >= 0) & (values < table.shape[1])

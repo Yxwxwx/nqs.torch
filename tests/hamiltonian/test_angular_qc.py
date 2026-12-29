@@ -322,7 +322,7 @@ def test_double_group_characters_and_fusion():
         assert dg.convention == 0x4151434447000100 + index
         with pytest.raises(ValueError, match="convention"):
             AbelianDoubleGroup(name, convention=0)
-        for value in (-1, len(signatures), True, 0.0):
+        for value in (-1, len(signatures)):
             with pytest.raises((TypeError, ValueError)):
                 dg.encode(value)
         with pytest.raises(ValueError):
@@ -330,6 +330,13 @@ def test_double_group_characters_and_fusion():
     for name in ("D2*", "C2v*", "D2h*", "C2"):
         with pytest.raises(ValueError, match="unsupported"):
             AbelianDoubleGroup(name)
+
+
+@pytest.mark.parametrize("invalid", [True, 0.0])
+def test_double_group_rejects_noninteger_labels(invalid):
+    for name in CHARACTERS:
+        with pytest.raises(TypeError, match="integer"):
+            AbelianDoubleGroup(name).encode(invalid)
 
 
 def test_double_group_fock_blocks_and_joint_sector():

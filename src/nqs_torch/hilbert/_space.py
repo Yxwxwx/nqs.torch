@@ -1,7 +1,9 @@
 """Ordered product bases and lazy Abelian sector indexing."""
 
+from collections.abc import Iterable, Iterator, Mapping
 from functools import cached_property
 from numbers import Integral
+from typing import SupportsIndex
 
 import torch
 
@@ -9,13 +11,28 @@ from nqs_torch._dispatch import use_triton_validation
 
 from ._configuration import ConstrainedProposal, fermion_layout
 from ._prefix import PrefixConstraint, suffix_counts
-from ._symmetry import _LEGACY_AXES, _XOR, Q, _combine
+from ._symmetry import _LEGACY_AXES, _XOR, Q, _Axis, _combine
 
 
 class Space:
     """Local charges in declared basis order and the selected global charges."""
 
-    def __init__(self, charges, sector=None, charge_axes=None, *, target=None):
+    charges: tuple[tuple[Q, ...], ...]
+    dims: tuple[int, ...]
+    axes: tuple[int, ...]
+    operations: tuple[int, ...]
+    target: tuple[int, ...]
+    local: tuple[tuple[tuple[int, ...], ...], ...]
+    legacy_parity: bool
+
+    def __init__(
+        self,
+        charges: Iterable[Iterable[Q]],
+        sector: Mapping[int, SupportsIndex] | Iterable[tuple[int, SupportsIndex]] | None = None,
+        charge_axes: tuple[_Axis, ...] | None = None,
+        *,
+        target: Q | None = None,
+    ) -> None:
         self.charges = tuple(map(tuple, charges))
         self.dims = tuple(map(len, self.charges))
         if not self.dims or not all(self.dims):
@@ -27,19 +44,20 @@ class Space:
         if target is not None:
             if sector is not None or not isinstance(target, Q) or target._axes != charge_axes:
                 raise ValueError("target must be the sole sector specifier and match the basis")
-            sector = dict(enumerate(target.values))
-        sector = {} if sector is None else dict(sector)
+            selected: dict[int, SupportsIndex] = dict(enumerate(target.values))
+        else:
+            selected = {} if sector is None else dict(sector)
         if any(
             not isinstance(axis, Integral)
             or isinstance(axis, bool)
             or not 0 <= axis < len(charge_axes)
-            for axis in sector
+            for axis in selected
         ):
             raise ValueError("sector axes must be positions in the ordered symmetry product")
         self.legacy_parity = charge_axes is _LEGACY_AXES
-        self.axes = tuple(sorted(sector))
+        self.axes = tuple(sorted(selected))
         self.operations = tuple(charge_axes[axis].operation for axis in self.axes)
-        self.target = tuple(charge_axes[axis].normalize(sector[axis]) for axis in self.axes)
+        self.target = tuple(charge_axes[axis].normalize(selected[axis]) for axis in self.axes)
         if any(q._axes != charge_axes for site in self.charges for q in site):
             raise ValueError("local basis charges must match the driver's symmetry groups")
         self.local = tuple(
@@ -47,16 +65,17 @@ class Space:
             for site in self.charges
         )
         limit = torch.iinfo(torch.int64).max
-        for j, (operation, target) in enumerate(zip(self.operations, self.target)):
+        for j, (operation, value) in enumerate(zip(self.operations, self.target)):
             largest = [max(abs(q[j]) for q in site) for site in self.local]
             state_bound = max(largest) if operation == _XOR else sum(largest)
-            if max(abs(target), state_bound, operation) > limit:
+            if max(abs(value), state_bound, operation) > limit:
                 raise ValueError(
                     "selected local/total charges exceed signed int64 tensor arithmetic"
                 )
         self._tables = {}
 
-    def add(self, x, y, sign=1):
+    def add(self, x: Iterable[int], y: Iterable[int], sign: int = 1) -> tuple[int, ...]:
+        """Combine conserved components using the operation of each selected axis."""
         return _combine(x, y, self.operations, sign)
 
     def _integer_states(self, x):
@@ -114,7 +133,7 @@ class Space:
             valid = valid & (total == target)
         return valid
 
-    def contains(self, x, *, execution="auto"):
+    def contains(self, x: torch.Tensor, *, execution: str = "auto") -> torch.Tensor:
         """Return a device-local boolean mask for the legal states in an integer batch."""
         x = self._integer_states(x)
         dims, table, sites = self._device_tables(x.device)
@@ -126,7 +145,7 @@ class Space:
         safe = torch.where(in_bounds, x, 0)
         return in_bounds.all(1) & self._charge_mask(safe, table, sites)
 
-    def check(self, x, *, execution="torch"):
+    def check(self, x: torch.Tensor, *, execution: str = "torch") -> torch.Tensor:
         """Validate local state IDs and conserved charges without building an index."""
         x = self._integer_states(x)
         dims, table, sites = self._device_tables(x.device)
@@ -155,25 +174,26 @@ class Space:
         return suffix_counts(self)
 
     @cached_property
-    def prefix_constraint(self):
+    def prefix_constraint(self) -> PrefixConstraint:
         """Reusable legal-prefix transitions without global sector indexing."""
         return PrefixConstraint(self)
 
     @cached_property
-    def index(self):
+    def index(self) -> "SectorIndex":
+        """Build the lexicographic sector index on first access."""
         return SectorIndex(self)
 
     @cached_property
-    def constrained_proposal(self):
+    def constrained_proposal(self) -> ConstrainedProposal:
         """A full-support proposal on this space, independent of Hamiltonian rows."""
         return ConstrainedProposal(self)
 
-    def random_states(self, size, *, generator):
+    def random_states(self, size: SupportsIndex, *, generator: torch.Generator) -> torch.Tensor:
         """Draw random legal states using a generator on the desired device."""
         return self.constrained_proposal.sample(size, generator=generator)[0]
 
     @cached_property
-    def fermion_layout(self):
+    def fermion_layout(self) -> tuple[int, int, int | None]:
         """Bit width, electron count, and optional spin projection in molecular order."""
         return fermion_layout(self)
 
@@ -181,13 +201,14 @@ class Space:
 class SectorIndex:
     """Lexicographic rank/unrank using Python-int suffix counts and tensor traversal."""
 
-    def __init__(self, space):
+    def __init__(self, space: Space) -> None:
         self.space = space
         self._suffix = space._suffix
-        self.dimension = self._suffix[0].get(space.target, 0)
+        self.dimension: int = self._suffix[0].get(space.target, 0)
         self._tables = {}
 
-    def require_int64(self):
+    def require_int64(self) -> None:
+        """Reject indexing if the full sector dimension exceeds signed int64."""
         if self.dimension > torch.iinfo(torch.int64).max:
             raise MemoryError(f"sector D={self.dimension} exceeds signed int64 indexing")
 
@@ -221,7 +242,7 @@ class SectorIndex:
             self._tables[device] = levels
         return self._tables[device]
 
-    def rank(self, states):
+    def rank(self, states: torch.Tensor) -> torch.Tensor:
         """Return [B] int64 lexicographic indices for legal [B,L] local state IDs."""
         return self._rank(self.space.check(states))
 
@@ -234,7 +255,7 @@ class SectorIndex:
             node = next_ids[node, s]
         return ranks
 
-    def unrank(self, ranks):
+    def unrank(self, ranks: torch.Tensor) -> torch.Tensor:
         """Return [B,L] local IDs for a 1D int64 tensor of sector indices."""
         if not isinstance(ranks, torch.Tensor) or ranks.ndim != 1 or ranks.dtype != torch.int64:
             raise TypeError("ranks must be a 1D int64 torch tensor")
@@ -274,7 +295,14 @@ class SectorIndex:
             node = next_ids[node, s]
         return np.stack(states, axis=1)
 
-    def iter_chunks(self, chunk_size=4096, device="cpu", *, start=0, stop=None):
+    def iter_chunks(
+        self,
+        chunk_size: int = 4096,
+        device: str | torch.device = "cpu",
+        *,
+        start: int = 0,
+        stop: int | None = None,
+    ) -> Iterator[torch.Tensor]:
         """Yield contiguous chunks of the sector basis in ascending rank order."""
         if chunk_size < 1:
             raise ValueError("chunk_size must be positive")

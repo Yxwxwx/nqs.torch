@@ -1,6 +1,8 @@
 """AutoQC Cartesian double-group labels as ordered cyclic charges."""
 
+from collections.abc import Iterable
 from numbers import Integral
+from typing import SupportsIndex
 
 _ROTATION = ((0,), (2,), (3,), (1,))
 # External label order is fixed by the Cartesian lifts U(Rπ) = −iσ.
@@ -16,7 +18,11 @@ _TABLES = {
 class AbelianDoubleGroup:
     """Convert a versioned AutoQC irrep to charges for a driver's Q product."""
 
-    def __init__(self, group, *, convention=None):
+    groups: tuple[str, ...]
+    group: str
+    convention: int
+
+    def __init__(self, group: str, *, convention: SupportsIndex | None = None) -> None:
         if group not in _TABLES:
             raise ValueError(f"unsupported Abelian double group {group!r}")
         offset, self.groups, self._labels = _TABLES[group]
@@ -27,7 +33,7 @@ class AbelianDoubleGroup:
         ):
             raise ValueError(f"unknown {group} convention {convention!r}")
 
-    def encode(self, irrep, *, spinor=False):
+    def encode(self, irrep: SupportsIndex, *, spinor: bool = False) -> tuple[int, ...]:
         """Return canonical charges. A single spinor must change sign under 2π."""
         if not isinstance(irrep, Integral) or isinstance(irrep, bool):
             raise TypeError("irrep must be an integer")
@@ -39,7 +45,7 @@ class AbelianDoubleGroup:
             raise ValueError(f"{self.group} irrep {irrep} has positive central sign")
         return charges
 
-    def decode(self, charges):
+    def decode(self, charges: Iterable[SupportsIndex]) -> int:
         """Return the external irrep for a canonical cyclic-charge tuple."""
         charges = tuple(charges)
         if any(not isinstance(x, Integral) or isinstance(x, bool) for x in charges):

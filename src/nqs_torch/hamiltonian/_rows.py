@@ -8,8 +8,10 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 
 from nqs_torch._backend import resolve_device
+from nqs_torch.hilbert import Q
 
 
 class Connections(NamedTuple):
@@ -23,9 +25,9 @@ class Connections(NamedTuple):
 
 @dataclass
 class LocalDefinition:
-    charges: tuple
-    operators: tuple
-    parity: tuple
+    charges: tuple[tuple[Q, ...], ...]
+    operators: tuple[dict[str, NDArray[np.float64 | np.complex128]], ...]
+    parity: tuple[tuple[int, ...] | None, ...]
 
 
 def _product(term, odd, definition, parities, cache):

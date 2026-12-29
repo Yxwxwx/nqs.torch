@@ -2,7 +2,7 @@
 
 from math import log
 from operator import index
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, SupportsIndex
 
 import torch
 
@@ -30,7 +30,7 @@ class ConstrainedProposal:
     site. Joint probabilities multiply along the path and need not be uniform.
     """
 
-    def __init__(self, space):
+    def __init__(self, space: "Space") -> None:
         self.space = space
         self._tables = {}
         self._unconstrained_dims = {}
@@ -55,7 +55,9 @@ class ConstrainedProposal:
             self._tables[device] = levels
         return self._tables[device]
 
-    def sample(self, size, *, generator):
+    def sample(
+        self, size: SupportsIndex, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return legal state IDs [B,L] and the log joint proposal probability [B]."""
         size = index(size)
         if size < 0:
@@ -83,7 +85,7 @@ class ConstrainedProposal:
             node = transitions[node, state]
         return torch.stack(columns, dim=1), log_probability
 
-    def log_probability(self, x):
+    def log_probability(self, x: torch.Tensor) -> torch.Tensor:
         """Compute proposal log probabilities for previously validated legal states."""
         if self._uniform_log_probability is not None:
             return x.new_full((len(x),), self._uniform_log_probability, dtype=torch.float64)
