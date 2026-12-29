@@ -17,7 +17,7 @@ from nqs_torch.memory import _forward_row_bytes, _inference_budget, _inference_w
 from nqs_torch.models import NNBF, SpinAdaptedNNBF
 from nqs_torch.wavefunction import SpatialOrder, shared_log_values
 
-from .._graph import model_graph_key, module_bindings
+from .._graph import model_graph_key, module_bindings, private_pool_bytes
 
 
 @dataclass
@@ -39,13 +39,19 @@ class NeighborGraph:
         if groups is None:
             self.clear()
         before = torch.cuda.memory_reserved(batch.device)
-        self.capture = _capture(None, model, batch, stream, key, groups)
+        capture = _capture(None, model, batch, stream, key, groups)
+        fixed = batch.nbytes + sum(t.nbytes for t in groups or ())
+        retained = fixed + private_pool_bytes(capture[1], batch.device)
+        growth = max(retained, torch.cuda.memory_reserved(batch.device) - before)
+        charge = max(requested, growth)
+        if charge > self.budget - self.charged_bytes:
+            return None
+        self.capture = capture
         if groups is not None:
-            self.spatial[len(groups[0])] = self.capture
-        growth = max(0, torch.cuda.memory_reserved(batch.device) - before)
-        self.charged_bytes += max(requested, growth)
+            self.spatial[len(groups[0])] = capture
+        self.charged_bytes += charge
         self.reserved_growth += growth
-        return self.capture
+        return capture
 
 
 def _ordered_row_bytes(model, device):
@@ -173,7 +179,11 @@ def ordered_spin_reader(workspace, model, codes, chunk):
                 capture = workspace.bind(
                     model, batch, stream, key, requested, (packed, inverse.clone())
                 )
-        _, graph, fixed, logs, _, (packed, ids) = capture
+        if capture is None:
+            return None
+        _, graph, fixed, logs, _, buffers = capture
+        assert buffers is not None
+        packed, ids = buffers
         fixed.copy_(batch)
         packed[: len(keys)].copy_(keys)
         ids.copy_(inverse)
@@ -239,6 +249,8 @@ def replay_neighbors(model, states, chunk_size, *, external=False, workspace=Non
             capture = workspace.bind(model, batch, stream, key, requested)
         else:
             capture = execution.neighbor_graph = _capture(execution, model, batch, stream, key)
+    if capture is None:
+        return None
     _, graph, fixed, logs, copies, _ = capture
     # Refresh once for this block. Each full chunk reuses the same storage and dtype.
     for master, view in copies:

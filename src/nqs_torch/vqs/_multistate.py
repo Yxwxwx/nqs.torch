@@ -308,6 +308,7 @@ class MultiState:
             "requested_budget_bytes": self.memory.budget_bytes,
             "requested_chunk_size": self.requested_chunk_size,
             "plan": None if self._memory_plan is None else dict(self._memory_plan),
+            "sampler_graph": None if self._row_graph is None else self._row_graph.report(),
         }
 
     def prepare_memory_plan(
@@ -458,12 +459,13 @@ class MultiState:
             solver_budget = -int(self.parallel.max_(neg).item())
         plan["solver_budget_bytes"] = solver_budget
         self.chunk_size = int(plan["chunk_size"])
-        if not plan["sampler_graph_bytes"]:
+        budget = plan["sampler_graph_bytes"]
+        if not budget:
             self._row_graph = None
-        elif self._row_graph is None:
+        elif self._row_graph is None or self._row_graph.budget != budget:
             from nqs_torch._kernels.native.cuda.sampler_graph import RowAmplitudeGraph
 
-            self._row_graph = RowAmplitudeGraph()
+            self._row_graph = RowAmplitudeGraph(budget=budget)
         self._memory_plan = plan
         return self._memory_plan
 

@@ -166,6 +166,12 @@ def test_native_precision_neighbor_graph_replays_live_parameters_on_caller_strea
         with model.register_forward_hook(lambda _model, _args, out: out):
             assert replay_neighbors(model, x, 256, workspace=workspace) is None
         assert workspace.capture is None and workspace.charged_bytes == 0
+        with patch(
+            "nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph.private_pool_bytes",
+            return_value=workspace.budget,
+        ):
+            assert replay_neighbors(model, x, 256, workspace=workspace) is None
+        assert workspace.capture is None and workspace.charged_bytes == 0
     caller.wait_stream(stream)
 
 
@@ -256,6 +262,26 @@ def test_fp64_short_block_sampler_graph_multistream_and_memory_policy():
     gens[0].set_state(snap_rng)
     bb, _ = state._sample_stream(generator=gens[0], state=snap_st, update_diagnostics=False)
     assert torch.equal(ba.configurations, bb.configurations)
+
+    cache = state._sampler_graph
+    assert isinstance(cache, sampler_graph.SamplerGraphCache)
+    pools = {entry.graph.pool() for entry in cache.entries.values()}
+    assert len(pools) == 1
+    if torch.cuda.get_allocator_backend() == "native":
+        pool_bytes = sum(
+            seg["total_size"]
+            for seg in torch.cuda.memory_snapshot(include_traces=False)
+            if seg["device"] == device.index and seg["segment_pool_id"] in pools
+        )
+        fixed = sum(
+            x.nbytes
+            for entry in cache.entries.values()
+            for x in (entry.static_x, entry.static_logs, entry.static_counters)
+        )
+        assert pool_bytes > 0 and cache.reserved_growth == pool_bytes + fixed
+    cache.set_budget(1)
+    assert not cache.entries
+    assert cache.reserved_growth == cache.charged_bytes == 0
 
     # 4. Forward hooks invalidate graph; NaN fails cleanly; tight MemoryPolicy disables cache
     hook_hits = [0]

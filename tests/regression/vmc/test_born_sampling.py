@@ -132,7 +132,7 @@ def test_born_graph_replays_live_parameters_scales_and_preserves_rng():
     plan = state.plan_memory(h)
     assert plan is not None and plan["sampler_graph_bytes"] > 0
     graph = state._row_graph
-    assert graph is not None
+    assert graph is not None and graph.budget == plan["sampler_graph_bytes"]
 
     def compare():
         rng = state.sampler_rng.get_state()
@@ -160,6 +160,9 @@ def test_born_graph_replays_live_parameters_scales_and_preserves_rng():
         next(model.buffers()).add_(0.4)
     compare()
     assert graph.captures == 1 and graph.replays > 1
+    report = state.memory_report()
+    assert report is not None and report["sampler_graph"] == graph.report()
+    assert 0 < graph.reserved_growth <= graph.budget
     assert torch.equal(first.log_measure, values)
     model.states[0] = Head(-0.8)
     compare()
@@ -294,13 +297,16 @@ def test_replay_random_born(distributed_device):
         graph = RowAmplitudeGraph()
         rng = torch.Generator(device=device).manual_seed(401 + parallel.rank)
         prev = None
-        for _ in range(2):
+        bounded = RowAmplitudeGraph(
+            budget=1 << 20 if torch.cuda.get_allocator_backend() == "native" else 1
+        )
+        for cache in (graph, graph, bounded):
             old = rng.get_state()
             batch, st = sampler.sample_tuples(
                 space,
                 model,
                 generator=rng,
-                _row_graph=graph,
+                _row_graph=cache,
                 n_tuples=32,
                 state=prev,
                 parallel=parallel,
@@ -310,7 +316,7 @@ def test_replay_random_born(distributed_device):
             ref, expected = sampler.sample_tuples(
                 space, model, generator=other, n_tuples=32, state=prev, parallel=parallel
             )
-            assert info.pop("trajectory_graph") == (not zeros)
+            assert info.pop("trajectory_graph") == (cache is graph and not zeros)
             expected_info = sampler.diagnostics.copy()
             assert not expected_info.pop("trajectory_graph")
             assert info == expected_info
@@ -322,5 +328,6 @@ def test_replay_random_born(distributed_device):
             prev = st
             with torch.no_grad():
                 next(model.parameters()).mul_(1.35)
+        assert bounded.entry is None and bounded.charged_bytes == 0
         if not zeros:
             assert graph.captures == 1

@@ -31,7 +31,7 @@ from nqs_torch.sampler.rules import (
     UniformExcitationRule,
 )
 
-from ._graph import has_plain_forward, model_graph_key, module_bindings
+from ._graph import has_plain_forward, model_graph_key, module_bindings, private_pool_bytes
 
 _FP64_MAX_BLOCK_PROPOSALS = 12
 _FP64_FALLBACK_BLOCK_PROPOSALS = 8
@@ -60,6 +60,19 @@ class RowAmplitudeGraph:
     replays: int = 0
     budget: int = 0
     reserved_growth: int = 0
+    _oversized: dict[str, tuple] = field(default_factory=dict)
+
+    def _fits(self, kind, key, graph, before, *fixed):
+        if not self.budget:
+            return True
+        device = fixed[0].device
+        retained = private_pool_bytes(graph, device) + sum(t.nbytes for t in fixed if t is not None)
+        growth = max(retained, torch.cuda.memory_reserved(device) - before)
+        if growth > self.budget:
+            self._oversized[kind] = key
+            return False
+        self.reserved_growth = growth
+        return True
 
     @property
     def charged_bytes(self):
@@ -92,10 +105,12 @@ class RowAmplitudeGraph:
             or any(not has_plain_forward(m) or "amplitude" in vars(m) for m in family.modules())
         ):
             self.entry = None
+            self.reserved_growth = 0
             return None
         tensors = (*family.parameters(), *family.buffers())
         if any(t.device != rows.device or torch.is_inference(t) for t in tensors):
             self.entry = None
+            self.reserved_growth = 0
             return None
         with torch.cuda.device(rows.device):
             if torch.cuda.is_current_stream_capturing():
@@ -111,14 +126,18 @@ class RowAmplitudeGraph:
 
     def bind(self, family, rows, scales, chunk_size, evaluate):
         key = self._key(family, rows, scales, chunk_size)
-        if key is None:
-            if self.entry is None:
-                self.reserved_growth = 0
+        if key is None or self._oversized.get("rows") == key:
             return None
         with torch.cuda.device(rows.device):
             stream = torch.cuda.current_stream()
             if self.entry is None or self.entry[0] != key:
+                if (
+                    self.budget
+                    and rows.nbytes + (0 if scales is None else scales.nbytes) > self.budget
+                ):
+                    return None
                 self.entry = None
+                self.reserved_growth = 0
                 before = torch.cuda.memory_reserved(rows.device) if self.budget else 0
                 fixed = rows.contiguous().clone()
                 shift = None if scales is None else scales.contiguous().clone()
@@ -131,12 +150,8 @@ class RowAmplitudeGraph:
                         output = evaluate(family, fixed, shift, chunk_size)
                 stream.wait_stream(side)
                 output.record_stream(stream)
-                if self.budget:
-                    growth = max(0, torch.cuda.memory_reserved(rows.device) - before)
-                    if growth > self.budget:
-                        self.reserved_growth = 0
-                        return None
-                    self.reserved_growth = growth
+                if not self._fits("rows", key, graph, before, fixed, shift):
+                    return None
                 self.entry = key, graph, fixed, shift, output
                 self.captures += 1
             _, graph, fixed, shift, output = self.entry
@@ -173,10 +188,19 @@ class RowAmplitudeGraph:
         if key is None:
             return None
         key = (key, id(space), id(rule), proposal, id(generator))
+        if self._oversized.get("steps") == key:
+            return None
         inputs = x, lu, phi, scales
         with torch.cuda.device(x.device):
             if self.entry is None or self.entry[0] != key:
+                if (
+                    self.budget
+                    and sum(v.nbytes for v in inputs) + 3 * len(x) * x.element_size() > self.budget
+                ):
+                    return None
                 self.entry = None
+                self.reserved_growth = 0
+                before = torch.cuda.memory_reserved(x.device) if self.budget else 0
                 fixed = tuple(v.contiguous().clone() for v in inputs)
                 tally = x.new_zeros(3, len(x))
 
@@ -186,6 +210,8 @@ class RowAmplitudeGraph:
                         dst.copy_(value)
 
                 graph, _ = _capture(draw, x.device, generator, register_generator=True)
+                if not self._fits("steps", key, graph, before, *fixed, tally):
+                    return None
                 # Retain the exact rule and space owning the captured device tables.
                 self.entry = key, graph, fixed, tally, (space, rule, generator)
                 self.captures += 1
@@ -233,8 +259,7 @@ def _capture(draw, device, generator, operands=nullcontext, *, register_generato
 
 @dataclass
 class _FP64BlockEntry:
-    key: tuple
-    generator: torch.Generator
+    stream: torch.cuda.Stream
     static_x: torch.Tensor
     static_logs: torch.Tensor
     static_counters: torch.Tensor
@@ -249,7 +274,6 @@ class SamplerGraphCache:
     budget: int = 64 << 20
     max_entries: int = 4
     entries: OrderedDict = field(default_factory=OrderedDict)
-    _pools: dict = field(default_factory=dict)
     charged_bytes: int = 0
     reserved_growth: int = 0
     captures: int = 0
@@ -262,38 +286,44 @@ class SamplerGraphCache:
 
     def clear(self) -> None:
         self.entries.clear()
-        self._pools.clear()
         self.charged_bytes = 0
         self.reserved_growth = 0
 
     def set_budget(self, budget: int) -> None:
         self.budget = int(budget)
-        while self.entries and self.charged_bytes > self.budget:
-            _, evicted = self.entries.popitem(last=False)
-            self.charged_bytes = max(0, self.charged_bytes - evicted.estimated_bytes)
+        self._trim(0)
+
+    def _account(self) -> None:
+        # Graphs on the same stream share a private pool. Count it only once.
+        pools = {}
+        fixed = estimated = 0
+        for entry in self.entries.values():
+            pool = entry.graph.pool()
+            if pool not in pools:
+                pools[pool] = private_pool_bytes(entry.graph, entry.static_x.device)
+            fixed += entry.static_x.nbytes + entry.static_logs.nbytes + entry.static_counters.nbytes
+            estimated += entry.estimated_bytes
+        self.reserved_growth = sum(pools.values()) + fixed
+        self.charged_bytes = max(self.reserved_growth, estimated)
+
+    def _trim(self, needed_bytes: int) -> None:
+        limit = self.max_entries - int(needed_bytes > 0)
+        while self.entries and (
+            len(self.entries) > limit or self.charged_bytes + needed_bytes > self.budget
+        ):
+            self.entries.popitem(last=False)
             self.evictions += 1
+            self._account()
 
     def _note_decline(self, reason: str, **extra) -> None:
         self.invalidations[reason] = self.invalidations.get(reason, 0) + 1
         self.last_decision = {"path": "eager", "reason": reason, **extra}
 
-    def _evict_for(self, needed_bytes: int) -> bool:
-        if needed_bytes > self.budget or self.max_entries < 1:
-            return False
-        while self.entries and (
-            len(self.entries) >= self.max_entries or self.charged_bytes + needed_bytes > self.budget
-        ):
-            _, evicted = self.entries.popitem(last=False)
-            self.charged_bytes = max(0, self.charged_bytes - evicted.estimated_bytes)
-            self.evictions += 1
-        return self.charged_bytes + needed_bytes <= self.budget
-
     def _pool_for(self, stream):
-        pool = self._pools.get(stream)
-        if pool is None:
-            pool = torch.cuda.graph_pool_handle()
-            self._pools[stream] = pool
-        return pool
+        for entry in self.entries.values():
+            if entry.stream == stream:
+                return entry.graph.pool()
+        return torch.cuda.graph_pool_handle()
 
     def report(self) -> dict:
         return {
@@ -438,11 +468,12 @@ def replay_fp64_trajectory(
     if entry is None:
         cache.misses += 1
         est_bytes = _estimate_fp64_block_bytes(model, x, logs, block)
-        if not cache._evict_for(est_bytes):
+        if est_bytes > cache.budget or cache.max_entries < 1:
             cache._note_decline(
                 "budget_exceeded", required_bytes=est_bytes, budget_bytes=cache.budget
             )
             return None
+        cache._trim(est_bytes)
         static_x = x.clone()
         static_logs = logs.clone()
         static_counters = x.new_zeros(2)
@@ -474,7 +505,6 @@ def replay_fp64_trajectory(
             static_logs.copy_(cur_logs)
             return None
 
-        before_reserved = torch.cuda.memory_reserved(x.device)
         pool = cache._pool_for(current)
         try:
             graph, _ = _capture(
@@ -485,13 +515,12 @@ def replay_fp64_trajectory(
                 pool=pool,
             )
         except RuntimeError as exc:
+            cache._account()
+            cache._trim(0)
             cache._note_decline("capture_failed", error=str(exc))
             return None
-        after_reserved = torch.cuda.memory_reserved(x.device)
-        cache.reserved_growth += max(0, after_reserved - before_reserved)
         entry = _FP64BlockEntry(
-            key=stream_key,
-            generator=generator,
+            stream=current,
             static_x=static_x,
             static_logs=static_logs,
             static_counters=static_counters,
@@ -499,8 +528,12 @@ def replay_fp64_trajectory(
             estimated_bytes=est_bytes,
         )
         cache.entries[stream_key] = entry
-        cache.charged_bytes += est_bytes
         cache.captures += 1
+        cache._account()
+        cache._trim(0)
+        if stream_key not in cache.entries:
+            cache._note_decline("budget_exceeded", budget_bytes=cache.budget)
+            return None
     else:
         cache.hits += 1
         cache.entries.move_to_end(stream_key)

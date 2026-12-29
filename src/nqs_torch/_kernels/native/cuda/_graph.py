@@ -8,6 +8,14 @@ from nqs_torch._native import native_operator
 from nqs_torch.models import NNBF
 
 
+def private_pool_bytes(graph, device):
+    """Capture can release idle segments, hiding a private pool in the device-wide delta."""
+    if torch.cuda.get_allocator_backend() != "native":
+        return 0
+    segments = torch.cuda.memory_snapshot(graph.pool(), include_traces=False)
+    return sum(segment["total_size"] for segment in segments if segment["device"] == device.index)
+
+
 def model_graph_key(execution, model, x, proposals):
     """Describe the static forward and storage bound for a graph-owned batch."""
     # The checked FX graph and the built-in determinant forward have no Python side effects.
