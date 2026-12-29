@@ -11,6 +11,14 @@ from nqs_torch.distributed import SampleParallel
 type _Wavefunction = Callable[[torch.Tensor], torch.Tensor]
 
 
+def _generator_device(generator: torch.Generator) -> torch.device:
+    """Resolve an unindexed accelerator before comparing with a sample's device."""
+    device = generator.device
+    if device.type != "cpu" and device.index is None:
+        return torch.empty(0, device=device).device
+    return device
+
+
 class Sampler[State](Protocol):
     """Wavefunction sampler with a caller-owned RNG and optional persistent state."""
 

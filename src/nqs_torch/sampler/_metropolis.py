@@ -28,7 +28,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import prepare_metropolis
 
-from ._state import SampleBatch, _Wavefunction
+from ._state import SampleBatch, _generator_device, _Wavefunction
 from .rules import (
     DoubleExcitationRule,
     FermionHopRule,
@@ -354,9 +354,7 @@ class MetropolisSampler:
             sweep = 0
         else:
             x = self.space.check(state.configurations)
-            device = generator.device
-            if device.type != "cpu" and device.index is None:
-                device = torch.empty(0, device=device).device
+            device = _generator_device(generator)
             if len(x) != self.n_chains or x.device != device:
                 raise ValueError("persistent chains do not match the sampler and generator")
             logs = None
@@ -562,7 +560,7 @@ class ParallelTempering(MetropolisSampler):
             sweep = 0
         else:
             x = self.space.check(state.configurations)
-            if len(x) != n * r or x.device != torch.empty(0, device=generator.device).device:
+            if len(x) != n * r or x.device != _generator_device(generator):
                 raise ValueError("persistent replicas do not match sampler and generator")
             logs = wavefunction_values(model, x)
             sweep = state.sweeps

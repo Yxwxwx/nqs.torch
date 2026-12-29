@@ -185,6 +185,15 @@ def test_empty_rank_ar_born_and_direct(distributed_device):
         parallel=parallel,
     )
     assert sample.n_tuples == n
+
+    persistent = AutoregressiveBorn(method="metropolis")
+    rng = torch.Generator(device=distributed_device.type).manual_seed(163 + parallel.rank)
+    chain = None
+    for _ in range(2):
+        draw, chain = persistent.sample_tuples(
+            H.space, f, n_tuples=8, generator=rng, state=chain, parallel=parallel
+        )
+        assert chain is not None and draw.configurations.device == distributed_device
     for sampling, obj, n in [
         (sampler, NES(born_estimator="marginal"), 128),
         (direct(), DirectAR(), 256),

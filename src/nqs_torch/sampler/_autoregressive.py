@@ -21,7 +21,7 @@ from nqs_torch.wavefunction import (
     sample_physical_rows,
 )
 
-from ._state import SampleBatch, Sampler, _Wavefunction
+from ._state import SampleBatch, Sampler, _generator_device, _Wavefunction
 
 
 def _checked_log_normalizer(norm, device):
@@ -166,7 +166,7 @@ class AutoregressiveSampler(Sampler[None]):
                 raise ValueError("invalid normalization or nonzero forbidden probability")
         return values, cache
 
-    def _physical(self, model, sample, n_samples, generator):
+    def _physical(self, model, sample, n_samples, generator, device):
         def draw(decoder):
             sampler = AutoregressiveSampler(
                 decoder.space,
@@ -199,7 +199,7 @@ class AutoregressiveSampler(Sampler[None]):
             memory_budget_bytes=self.memory_budget_bytes,
         )
         batch = SampleBatch(x, counts=counts, log_psi=check_wavefunction_values(logs, x))
-        if x.shape[1] != len(self.space.dims) or x.device != generator.device:
+        if x.shape[1] != len(self.space.dims) or x.device != device:
             raise ValueError("invalid physical sample layout")
         if (counts is None) != (self.method == "iid") or (
             len(x) != n_samples
@@ -232,9 +232,7 @@ class AutoregressiveSampler(Sampler[None]):
             )
         if getattr(model, "space", self.space) is not self.space:
             raise ValueError("model and sampler must have the same space")
-        device = generator.device
-        if device.type != "cpu" and device.index is None:
-            device = torch.empty(0, device=device).device
+        device = _generator_device(generator)
         if isinstance(model, torch.nn.Module) and any(
             t.device != device for t in (*model.parameters(), *model.buffers())
         ):
@@ -255,7 +253,7 @@ class AutoregressiveSampler(Sampler[None]):
             x = torch.empty((0, length), device=device, dtype=torch.int64)
             return SampleBatch(x, counts=x[:, 0] if self.method == "tree" else None), None
         if physical is not None:
-            return self._physical(model, physical, n_samples, generator)
+            return self._physical(model, physical, n_samples, generator, device)
         assert condition is not None
         # A phase hook on the wavefunction must also see the completed samples.
         bypass = not isinstance(model, torch.nn.Module) or has_plain_forward(model)

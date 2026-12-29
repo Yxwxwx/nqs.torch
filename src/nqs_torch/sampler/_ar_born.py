@@ -16,6 +16,7 @@ from nqs_torch.wavefunction import log_born_normalizer, state_columns
 
 from ._autoregressive import AutoregressiveSampler, _Method
 from ._batches import TupleBatch, TupleSamplerState
+from ._state import _generator_device
 
 
 def _volume(x, unit):
@@ -113,7 +114,7 @@ class AutoregressiveBorn:
             raise ValueError("n_tuples must be nonnegative and chunk_size positive")
         if state is not None and self.method == "rejection":
             raise ValueError("rejection sampling has no persistent state")
-        device = rng.device
+        device = _generator_device(rng)
         for column in components:
             norm = log_born_normalizer(column, space=space, device=device)
             if norm is not None and (norm.ndim != 0 or float(norm) != 0):
