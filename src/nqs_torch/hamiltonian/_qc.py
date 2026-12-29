@@ -60,15 +60,16 @@ def _double_templates(pair_ids, antisym):
         buckets[pair_ids[p, q]].append((p, q))
     for pairs in buckets.values():
         a, b = np.array(pairs, dtype=np.int64).T
-        # Work one source pair at a time, with no dense spin-orbital ERI.
-        for i, j in pairs:
-            valid = (a != i) & (a != j) & (b != i) & (b != j)
-            target_a, target_b = a[valid], b[valid]
-            value = antisym(target_a, target_b, i, j).conj()
-            nonzero = value != 0
-            keep_a, keep_b = target_a[nonzero], target_b[nonzero]
-            if len(keep_a):
-                yield i, j, keep_a, keep_b, value[nonzero]
+        # Bound the integral gather to 32K pair products or one source row.
+        step = max(1, (1 << 15) // len(pairs))
+        for start in range(0, len(pairs), step):
+            i, j = a[start : start + step, None], b[start : start + step, None]
+            value = antisym(a, b, i, j).conj()
+            valid = (value != 0) & (a != i) & (a != j) & (b != i) & (b != j)
+            for row, mask in enumerate(valid):
+                keep = np.flatnonzero(mask)
+                if keep.size:
+                    yield *pairs[start + row], a[keep], b[keep], value[row, keep]
 
 
 def _global_doubles(pair_ids, antisym, np_dtype):

@@ -7,6 +7,32 @@ import torch
 from nqs_torch import HamiltonianDriver, local_energy
 
 
+def test_double_templates_preserve_complex_bra_order_across_tiles():
+    from itertools import combinations
+
+    from nqs_torch.hamiltonian._qc import _double_templates
+
+    modes = np.arange(30)
+    ids = (modes[:, None] + modes) % 2
+
+    def integral(a, b, i, j):
+        return ((i + a) % 3) * (b + 1j * j)
+
+    rows = _double_templates(ids, integral)
+    for charge in (1, 0):
+        pairs = [(p, q) for p, q in combinations(range(len(modes)), 2) if ids[p, q] == charge]
+        for i, j in pairs:
+            expected = [
+                (a, b, integral(a, b, i, j).conjugate())
+                for a, b in pairs
+                if i not in (a, b) and j not in (a, b) and (i + a) % 3
+            ]
+            p, q, a, b, h = next(rows)
+            assert (p, q) == (i, j)
+            assert list(zip(a, b, h, strict=True)) == expected
+    assert next(rows, None) is None
+
+
 @pytest.mark.gpu
 def test_segmented_qc_sampling_preserves_integer_draws():
     if not torch.cuda.is_available():
