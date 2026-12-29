@@ -39,14 +39,19 @@ class _ScaleAmplitude(torch.autograd.Function):
     def setup_context(ctx, inputs, output):
         x, log_multiplier = inputs
         ctx.input_shape = x.shape
-        ctx.save_for_backward(log_multiplier, output if ctx.needs_input_grad[1] else None)
+        # The generated vmap rule shares saved batch axes between backward and JVP.
+        # Replacing a mapped output with None would try to batch None on backward.
+        save_output = ctx.needs_input_grad[1] or torch._C._are_functorch_transforms_active()
+        ctx.save_for_backward(log_multiplier, output if save_output else None)
         ctx.save_for_forward(log_multiplier, output)
 
     @staticmethod
     def backward(ctx, grad):  # pyright: ignore[reportIncompatibleMethodOverride]
         log_multiplier, output = ctx.saved_tensors
         grad_x = _ScaleAmplitude.apply(grad, log_multiplier).sum_to_size(ctx.input_shape)
-        grad_scale = None if output is None else (grad * output).sum_to_size(log_multiplier.shape)
+        grad_scale = (
+            (grad * output).sum_to_size(log_multiplier.shape) if ctx.needs_input_grad[1] else None
+        )
         return grad_x, grad_scale
 
     @staticmethod

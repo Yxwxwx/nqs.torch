@@ -391,3 +391,29 @@ def test_cross_state_action_and_nodes():
         u_dir = torch.tensor([0.2 + 0.7j, -0.5 + 0.3j], dtype=torch.complex128)
         jv_sc = torch.func.jvp(lambda z: scale_amplitude(z, sc_t), (x_in.detach(),), (u_dir,))[1]
         torch.testing.assert_close(jv_sc, u_dir * sc_t.exp(), atol=1e-14, rtol=1e-13)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_vmapped_scale_retains_parameter_gradients_at_fixed_and_moving_gauges(device):
+    from nqs_torch._wavefunction import scale_amplitude
+
+    x = torch.tensor([1 + 2j, 0, -1j], dtype=torch.complex128, device=device, requires_grad=True)
+    scales = torch.tensor([0.2, -0.8, 0.1], dtype=torch.float64, device=device)
+    cotangent = torch.tensor([2 - 1j, 3 + 1j, -4j], dtype=x.dtype, device=device)
+    mapped = torch.vmap(scale_amplitude)
+    for trainable in (False, True):
+        shift = scales.requires_grad_(trainable)
+        result = mapped(x, shift)
+        expected = x * scales.exp()
+        torch.testing.assert_close(result, expected, atol=2e-15, rtol=2e-15)
+        args = (x, shift) if trainable else (x,)
+        for derivative, reference in zip(
+            torch.autograd.grad(result, args, cotangent),
+            torch.autograd.grad(expected, args, cotangent),
+            strict=True,
+        ):
+            torch.testing.assert_close(derivative, reference, atol=2e-15, rtol=2e-15)
+    tangent = torch.func.jvp(mapped, (x, scales), (cotangent, -scales))[1]
+    torch.testing.assert_close(
+        tangent, (cotangent - x * scales) * scales.exp(), atol=3e-15, rtol=2e-15
+    )
