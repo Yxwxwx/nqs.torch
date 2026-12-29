@@ -293,6 +293,29 @@ def test_qc_cuda_rows_and_local_energy():
         h.connections(torch.tensor([[3, 0, 0]], device="cuda"))
 
 
+@pytest.mark.gpu
+def test_multiword_diagonal_ignores_padding_at_each_word_boundary():
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.hamiltonian.qc_occupations import occupied_rows
+
+    rng = torch.Generator(device="cuda").manual_seed(311)
+    for modes in (65, 128, 129, 191, 256):
+        # Two adjacent occupied modes per row, including the sign bit of each complete word.
+        mask = torch.eye(modes, dtype=torch.int64, device="cuda")
+        mask = mask + torch.roll(mask, 1, 1)
+        bits = torch.nn.functional.pad(mask, (0, -modes % 64), value=1)
+        words = (bits.view(modes, -1, 64) << torch.arange(64, device="cuda")).sum(2)
+        jk = torch.randn(modes, modes, dtype=torch.float64, device="cuda", generator=rng)
+        h = jk[0].clone()
+        core = h.new_tensor(-0.375)
+        actual, _ = occupied_rows(words.T.contiguous(), h, jk, core, modes, 2, 0, 1)
+        x = mask.double()
+        expected = core + x @ h + 0.5 * ((x @ jk) * x).sum(1)
+        torch.testing.assert_close(actual, expected, rtol=2e-14, atol=2e-14)
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 @pytest.mark.parametrize("sites", [32, 33, 65])
 def test_qc_wide_word(device, sites):

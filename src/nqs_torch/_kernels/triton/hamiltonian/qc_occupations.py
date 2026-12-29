@@ -301,7 +301,9 @@ def occupied_rows(codes, d, jk, ecore, n, na, nb, bits):
     modes = bits * n
     orb = codes.new_empty((batch, modes), dtype=torch.int32)
     if batch:
-        _diagonal[(batch,)](codes, d, jk, diag, modes, triton.next_power_of_2(modes), ecore, batch)
+        _diagonal[(batch,)](
+            codes, d, jk, diag, modes, triton.next_power_of_2(modes), ecore, batch, num_stages=1
+        )
         _occupied[(triton.cdiv(batch, 16),)](
             codes, orb, batch, n, na, nb, bits, 16, triton.next_power_of_2(n)
         )

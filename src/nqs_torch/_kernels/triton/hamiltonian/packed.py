@@ -97,24 +97,36 @@ def unpack_cuda(codes, sites, bits):
 @triton.jit
 def _diagonal(words, h, interaction, out, modes: tl.constexpr, K: tl.constexpr, ecore, batch=0):
     row = tl.program_id(0)
-    word = tl.load(words + row).to(tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64)
     i = tl.arange(0, K)
-    if modes > 128:
+    h1 = tl.load(h + i, i < modes, 0)
+    if modes > 64:
+        # A full K² tile spills hundreds of registers on multiword configurations.
+        B: tl.constexpr = 8 if K == 128 else 4
         word = tl.load(words + (i // 64) * batch + row, i < modes, 0).to(tl.uint64)
         occ = (word >> (i & 63)) & 1
-    elif modes > 64:
-        high = tl.load(words + batch + row).to(tl.uint64)
-        word = tl.where(i < 64, word, high)
-        occ = (word >> (i & 63)) & 1
+        potential = tl.zeros((K,), tl.float64)
+        for start in range(0, modes, B):
+            j = start + tl.arange(0, B)
+            packed = tl.load(words + (start // 64) * batch + row).to(tl.uint64)
+            active = (packed >> (j & 63)) & 1
+            two = tl.load(
+                interaction + j[:, None] * modes + i[None, :],
+                (j[:, None] < modes) & (i[None, :] < modes),
+                0.0,
+            )
+            potential += tl.sum(two * active[:, None], 0)
+        e = tl.sum(h1 * occ, 0) + 0.5 * tl.sum(potential * occ, 0)
     else:
+        word = tl.load(words + row).to(
+            tl.uint32 if words.dtype.element_ty == tl.int32 else tl.uint64
+        )
         occ = (word >> i) & 1
-    h1 = tl.load(h + i, i < modes, 0)
-    two = tl.load(
-        interaction + i[:, None] * modes + i[None, :],
-        (i[:, None] < modes) & (i[None, :] < modes),
-        0,
-    )
-    e = tl.sum(h1 * occ, 0) + 0.5 * tl.sum(tl.sum(two * occ[:, None] * occ[None, :], 1), 0)
+        two = tl.load(
+            interaction + i[:, None] * modes + i[None, :],
+            (i[:, None] < modes) & (i[None, :] < modes),
+            0,
+        )
+        e = tl.sum(h1 * occ, 0) + 0.5 * tl.sum(tl.sum(two * occ[:, None] * occ[None, :], 1), 0)
     tl.store(out + row, e + tl.load(ecore))
 
 
