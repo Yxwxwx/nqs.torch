@@ -52,10 +52,12 @@ class OccupationTemplates:
                 tables.append(np.asarray(list(product(*groups)), dtype=np.int32).reshape(-1, 2))
             return tables
 
-        groups = tuple(zip(pairs(occupied), pairs(vacant), strict=True))
-        doubles = np.empty((sum(len(src) * len(dst) for src, dst in groups), 4), dtype=np.int32)
+        self._groups = tuple(zip(pairs(occupied), pairs(vacant), strict=True))
+        doubles = np.empty(
+            (sum(len(src) * len(dst) for src, dst in self._groups), 4), dtype=np.int32
+        )
         start = 0
-        for src, dst in groups:
+        for src, dst in self._groups:
             end = start + len(src) * len(dst)
             block = doubles[start:end].reshape(len(src), len(dst), 4)
             block[:, :, :2] = src[:, None, :]
@@ -106,10 +108,11 @@ class OccupationTemplates:
 
     @cached_property
     def _cpu_pair_slots(self):
-        # Many slots share a logical donor or acceptor pair. Look up each charge once per row.
-        doubles = self.host[1]
-        pairs, inverse = np.unique(doubles.reshape(-1, 2), axis=0, return_inverse=True)
-        return *pairs.T, *inverse.reshape(-1, 2).T
+        # Intern ordered logical pairs for sparse point-group selection.
+        n = self.n * self.bits
+        i, j = self.host[1].reshape(-1, 2).T
+        ids, inverse = np.unique(n * i + j, return_inverse=True)
+        return np.stack(divmod(ids, n), axis=1), *inverse.reshape(-1, 2).T
 
     def supports(self, device, nvidia):
         return nvidia or (
@@ -179,6 +182,9 @@ class OccupationTemplates:
             if self.slots > TRITON_COMPACT_MAX_SLOTS:
                 return codes, compact_torch(diag, keys, values)
             return codes, PackedConnections(diag, *compact_logical(keys, values))
+        return self._cpu_rows(x)
+
+    def _cpu_rows(self, x):
         # Each group partitions one spin into occupied indices followed by virtual ones.
         onv = x.numpy()
         n, bits = self.n, self.bits
@@ -198,54 +204,82 @@ class OccupationTemplates:
         number = np.stack(occupation, axis=2).reshape(-1, bits * n).astype(np.float64)
         diag = number @ d + 0.5 * ((number @ jk) * number).sum(1) + ecore
         b = len(x)
-        values = (np.zeros if self.filter_charges else np.empty)((b, self.slots), dtype=h1.dtype)
+        values = np.empty((b, self.slots), dtype=h1.dtype)
         word_dtype = code.dtype
         keys = np.empty((b, self.slots), dtype=word_dtype)
 
         def bit(index):
             return word_dtype.type(1) << index.astype(word_dtype)
 
-        def parity(w, *indices):
-            mask = np.bitwise_xor.reduce([bit(i) - 1 for i in indices], axis=0)
-            return np.bitwise_count(w & mask) & 1
-
-        def select(template):
-            if not self.filter_charges:
-                return (
-                    (slice(None), slice(None)),
-                    logical[:, template].transpose(2, 0, 1),
-                    code[:, None],
-                )
-            if template.shape[1] == 2:
-                labels = mode_ids[logical]
-                source, target = template.T
-            else:
-                i, j, source, target = self._cpu_pair_slots
-                labels = pair_ids[logical[:, i], logical[:, j]]
-            bra, slot = np.nonzero(labels[:, source] == labels[:, target])
-            return (bra, slot), logical[bra[:, None], template[slot]].T, code[bra]
-
         k = len(singles)
-        selection, (i, a), word = select(singles)
+        if self.filter_charges:
+            source, target = singles.T
+            labels = mode_ids[logical]
+            bra, slot = np.nonzero(labels[:, source] == labels[:, target])
+            values[:, :k] = 0
+            selection = bra, slot
+            i, a = logical[bra[:, None], singles[slot]].T
+            word = code[bra]
+        else:
+            selection = np.s_[:, :]
+            i, a = logical[:, singles].transpose(2, 0, 1)
+            word = code[:, None]
         # Sum f on occupied modes only, without materializing a per-row rank-three ERI.
         contribution = h1[a, i].copy()
         for mode in np.concatenate((logical[:, : self.na], logical[:, n : n + self.nb]), axis=1).T:
             spectator = mode[selection[0]] if self.filter_charges else mode[:, None]
             contribution += f[a, i, spectator]
-        values[:, :k][selection] = contribution * (
-            1 - 2 * (parity(word, i, a) ^ (i < a)).astype(np.int8)
-        )
-        keys[:, :k][selection] = word ^ bit(i) ^ bit(a)
+        donor, acceptor = bit(i), bit(a)
+        parity = np.bitwise_count(word & ((donor - 1) ^ (acceptor - 1))) & 1
+        values[:, :k][selection] = contribution * (1 - 2 * (parity ^ (i < a)).astype(np.int8))
+        keys[:, :k][selection] = word ^ donor ^ acceptor
 
-        selection, (i, j, a, b_), word = select(doubles)
-        p, q = pair_rank[i, j], pair_rank[a, b_]
-        hi, lo = np.maximum(p, q), np.minimum(p, q)
-        contribution = v[pair_base[pair_ids[i, j]] + hi * (hi + 1) // 2 + lo]
-        if np.iscomplexobj(v):
-            contribution = np.where(q >= p, contribution, contribution.conj())
-        changes = (i < j).astype(np.int8) + (i < a) + (i < b_) + (j < a) + (j < b_) + (b_ < a)
-        phase = parity(word, i, j, a, b_) ^ (changes & 1) ^ (i > j) ^ (a > b_)
-        values[:, k:][selection] = contribution * (1 - 2 * phase.astype(np.int8))
-        keys[:, k:][selection] = word ^ bit(i) ^ bit(j) ^ bit(a) ^ bit(b_)
+        def pair_fields(pairs):
+            i, j = logical[:, pairs].transpose(2, 0, 1)
+            left, right = bit(i), bit(j)
+            return pair_ids[i, j], pair_rank[i, j], left | right, (left - 1) ^ (right - 1)
+
+        def combine(bra, source, target):
+            charge, p, remove, prefix = source
+            _, q, add, suffix = target
+            hi, lo = np.maximum(p, q), np.minimum(p, q)
+            coefficient = v[pair_base[charge] + hi * (hi + 1) // 2 + lo]
+            if np.iscomplexobj(v):
+                coefficient = np.where(q >= p, coefficient, coefficient.conj())
+            # Annihilate the occupied pair, then count crossings on the resulting word.
+            hole = bra ^ remove
+            before = np.bitwise_count(bra & prefix)
+            after = np.bitwise_count(hole & suffix)
+            phase = (before ^ after ^ 1) & 1
+            return coefficient * (1 - 2 * phase.astype(np.int8)), hole ^ add
+
+        if self.filter_charges:
+            pairs, src, dst = self._cpu_pair_slots
+            fields = pair_fields(pairs)
+            labels = fields[0]
+            row, slot = np.nonzero(labels[:, src] == labels[:, dst])
+            take, put = (row, src[slot]), (row, dst[slot])
+            values[:, k:] = 0
+            values[row, k + slot], keys[row, k + slot] = combine(
+                code[row], (field[take] for field in fields), (field[put] for field in fields)
+            )
+        elif b * len(doubles) <= 4096:
+            # A single flat pass avoids the per-spin loop on small batches.
+            values[:, k:], keys[:, k:] = combine(
+                code[:, None], pair_fields(doubles[:, :2]), pair_fields(doubles[:, 2:])
+            )
+        else:
+            # Reuse the occupied and vacant pairs across their Cartesian product in CUDA slot order.
+            for src, dst in self._groups:
+                if not len(src) or not len(dst):
+                    continue
+                source = (field[:, :, None] for field in pair_fields(src))
+                target = (field[:, None, :] for field in pair_fields(dst))
+                contribution, states = combine(code[:, None, None], source, target)
+                stop = k + len(src) * len(dst)
+                values[:, k:stop] = contribution.reshape(b, -1)
+                keys[:, k:stop] = states.reshape(b, -1)
+                del contribution, states
+                k = stop
         signed = np.int32 if word_dtype.itemsize == 4 else np.int64
         return torch.from_numpy(code.view(signed)), compact_cpu(diag, keys, values)

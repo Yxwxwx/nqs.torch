@@ -81,19 +81,43 @@ def dsl_molecule(driver, h1, g2, ecore):
     return driver.get_hamiltonian(builder.finalize())
 
 
-def data():
+def data(irreps=(0, 1, 1)):
     rng = np.random.default_rng(381)
-    labels = np.array([0, 1, 1])
-    h = rng.normal(size=(3, 3))
+    labels = np.asarray(irreps)
+    n = len(labels)
+    h = rng.normal(size=(n, n))
     h = (h + h.T) * (labels[:, None] == labels)
-    p, q = np.tril_indices(3)
+    p, q = np.tril_indices(n)
     gamma = labels[p] ^ labels[q]
     g = rng.normal(size=(len(p), len(p)))
     g = (g + g.T) * (gamma[:, None] == gamma)
-    pair = np.zeros((3, 3), dtype=int)
+    pair = np.zeros((n, n), dtype=int)
     pair[p, q] = pair[q, p] = np.arange(len(p))
     full = g[pair[:, :, None, None], pair[None, None, :, :]]
     return labels, h, full, g, g[np.tril_indices(len(p))]
+
+
+def test_grouped_pair_rows_match_operator_strings_and_flat_slot_order():
+    for irreps in ((0, 0, 0, 0), (0, 1, 0, 1)):
+        labels, h1, full, _, packed = data(irreps)
+        driver = HamiltonianDriver()
+        driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
+        driver.initialize_system(4, sector={0: 4, 1: 0}, orb_sym=labels)
+        h = driver.get_qc_hamiltonian(h1e=h1, g2e=packed, ecore=0.25)
+        oracle = dsl_molecule(driver, h1, full, 0.25).to_scipy_csr().toarray()
+        basis = h.index.unrank(torch.arange(h.index.dimension))
+        flat = h.connections(basis)
+        # Repetition crosses the blocked pair threshold without enlarging the oracle.
+        batch = basis.repeat(8, 1)
+        rows = h.connections(batch)
+        torch.testing.assert_close(rows.states, flat.states.repeat(8, 1), rtol=0, atol=0)
+        torch.testing.assert_close(rows.values, flat.values.repeat(8), rtol=0, atol=0)
+        assert torch.equal(rows.row_offsets.diff(), flat.row_offsets.diff().repeat(8))
+        reconstructed = torch.zeros(len(batch), len(basis), dtype=torch.float64)
+        reconstructed[torch.arange(len(batch)), h.index.rank(batch)] = rows.diagonal
+        bra = torch.repeat_interleave(torch.arange(len(batch)), rows.row_offsets.diff())
+        reconstructed[bra, h.index.rank(rows.states)] = rows.values
+        np.testing.assert_allclose(reconstructed, np.tile(oracle, (8, 1)), rtol=0, atol=2e-13)
 
 
 def test_qc_packing_point_group_and_constant():
