@@ -259,6 +259,10 @@ def test_cross_state_action_and_nodes():
                     np_ref[bi] += np.linalg.det(repl)
             action = det_action(M.detach(), B)
             assert isinstance(action, torch.Tensor)
+            if k == 1 and kind == "rank_k_minus_1":
+                with_stats, stats = det_action(M.detach(), B, return_diagnostics=True)
+                torch.testing.assert_close(with_stats, action, rtol=0, atol=0)
+                assert stats == {"n_singular_fallback": 0, "n_zero_det": 2}
             assert float(np.max(np.abs(action.numpy() - np_ref))) < 1e-10, (
                 f"[U2.2] det_action vs independent np.linalg.det mismatch K={k} {kind}"
             )

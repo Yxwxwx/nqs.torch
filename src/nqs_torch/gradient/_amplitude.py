@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Literal, overload
 
 import torch
 from torch.autograd import forward_ad
@@ -258,7 +258,7 @@ def _regular_cofactors(matrix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
 def node_safe_det_and_cofactors(
     matrix: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Return ``(det, cofactor, singular_mask)`` with exact rank-(K-1) cofactors."""
+    """Return ``(det, cofactor, fallback_mask)`` with exact rank-(K-1) cofactors."""
     if matrix.ndim < 2 or matrix.shape[-1] != matrix.shape[-2]:
         raise ValueError("node_safe_det_and_cofactors expects square matrices [..., K, K]")
     with torch.no_grad():
@@ -379,16 +379,29 @@ def node_safe_det(
     return _NodeSafeDet.apply(matrix, scale)
 
 
+@overload
+def det_action(
+    phi: torch.Tensor, action: torch.Tensor, *, return_diagnostics: Literal[False] = False
+) -> torch.Tensor: ...
+
+
+@overload
+def det_action(
+    phi: torch.Tensor, action: torch.Tensor, *, return_diagnostics: Literal[True]
+) -> tuple[torch.Tensor, dict[str, int]]: ...
+
+
 def det_action(
     phi: torch.Tensor,
     action: torch.Tensor,
     *,
     return_diagnostics: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, dict]:
+) -> torch.Tensor | tuple[torch.Tensor, dict[str, int]]:
     """Compute (H_ext Omega)(X) = sum_{i,a} cof_{ia}(Phi) B_{ia} = sum_i det(Phi_{i <- B_i}).
 
-    Uses fast solve(Phi, B) on well-conditioned matrices and exact cofactor contraction
-    on singular/ill-conditioned matrices without jitter or pseudoinverse.
+    Orders up to three use signed minors directly. Larger matrices use LU
+    with a minor fallback for suspect pivots. Diagnostics count those fallbacks
+    and zero determinants separately, including zeros at small orders.
     """
     _, result, diagnostics = det_and_action(phi, action, return_diagnostics=return_diagnostics)
     return (result, diagnostics) if return_diagnostics else result
