@@ -11,9 +11,13 @@ import torch
 from ._cg_tree import Couple, Spin, tree_from_data, validate_tree
 from ._fourier import fourier
 from ._projected_cp import check_cp_budget, projected_cp, projected_loss
-from ._real_interpolation import real_interpolation, singlet_quadrature
+from ._real_interpolation import real_interpolation, singlet_quadrature, spin_quadrature
 
-_REAL_PLANS = {"real_interpolation": real_interpolation, "singlet_quadrature": singlet_quadrature}
+_REAL_PLANS = {
+    "real_interpolation": real_interpolation,
+    "singlet_quadrature": singlet_quadrature,
+    "spin_quadrature": spin_quadrature,
+}
 
 __all__ = ["Couple", "Spin", "SpinExpansion", "prepare_spin_expansion"]
 
@@ -88,7 +92,12 @@ def prepare_spin_expansion(
     representation="electron",
     memory_budget_bytes=256 << 20,
 ):
-    """Prepare a common CPU plan once for one or many model instances/ranks."""
+    """Prepare a common CPU plan once for one or many model instances/ranks.
+
+    Supply the active slot count and its projection, reversing the electronic
+    projection for holes. ``spin_quadrature`` is exact for the default tree and
+    for any two symmetric blocks at extremal projection.
+    """
     n_active, two_s, two_sz = map(index, (n_active, two_s, two_sz))
     tree = validate_tree(n_active, two_s, two_sz, spin_tree)
     rank_cap, term_cap, budget = map(index, (max_spin_rank, max_spin_terms, memory_budget_bytes))
@@ -131,7 +140,7 @@ def _ranks(cap):
 def _validate_options(decomposition, representation, tol, rank_cap, term_cap, budget):
     if decomposition not in ("fourier", *_REAL_PLANS, "projected_cp"):
         raise ValueError(
-            "decomposition must be 'fourier', 'real_interpolation', 'singlet_quadrature', or 'projected_cp'"
+            f"decomposition must be one of {('fourier', *_REAL_PLANS, 'projected_cp')}"
         )
     if representation not in ("electron", "hole"):
         raise ValueError("the spin expansion representation must be 'electron' or 'hole'")

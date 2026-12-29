@@ -69,7 +69,7 @@ print(audit.values, audit.half_widths, audit.issues)
 
 ### 多空间轨道组自旋适配回流（`n_orbital_sets`）
 
-`SpinAdaptedNNBF` 支持 `n_orbital_sets=D`（默认 `1`），将 $D$ 组空间回流轨道与共享 Clebsch–Gordan 自旋展开相干结合，且与目标激发态根数 $K$ 完全解耦。可选 `decomposition="fourier"`（一般 `Couple(Spin(...), Spin(...), two_s)` 树上精确）、`"singlet_quadrature"`（两个对称 $n$ 自旋块耦合成 $S = 0$ 单重态时仅需 $\lfloor n/2\rfloor + 1$ 项精确 Gauss–Legendre 实积分）、`"real_interpolation"` 或 `"projected_cp"`。
+`SpinAdaptedNNBF` 的空间轨道组数 `n_orbital_sets` 与物理根数 $K$ 独立。各组共享同一自旋展开。[实数自旋求积](models.md#实数自旋求积) 支持默认树的全部投影。运行 `python examples/marginal_nes.py --two-s 2 --steps 3` 可训练三个三重态。加上 `--two-sz 0` 可切换到 $M=0$。
 
 ## 目标泛函与数学合同
 

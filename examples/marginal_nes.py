@@ -1,6 +1,7 @@
-"""Train equal-weight singlets with marginal Born tuples and audit on fresh physical samples.
+"""Train equal-weight states of fixed total spin with marginal Born tuples and audit on fresh physical samples.
 
     python examples/marginal_nes.py --steps 25
+    python examples/marginal_nes.py --two-s 2 --steps 3
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --steps 25
     torchrun --standalone --nproc-per-node=2 examples/marginal_nes.py --input FCIDUMP \
         --steps 4000 --chains 384 --width 512 --sets 4 --threshold 0.004 --draws 1024 \
@@ -33,7 +34,7 @@ from nqs_torch.sampler.rules import CompositeRule, SpinExchangeRule, UniformExci
 from nqs_torch.vqs import MultiState
 
 
-def integrals(path, electrons):
+def integrals(path, electrons, two_sz):
     if path is None:
         h = -np.diag(np.ones(3), 1)
         g = np.zeros((4,) * 4)
@@ -50,8 +51,8 @@ def integrals(path, electrons):
     from pyscf.tools.fcidump import read
 
     data = read(str(path))
-    if data["MS2"] != 0:
-        raise ValueError("choose a zero spin projection FCIDUMP")
+    if data["MS2"] not in (0, two_sz):
+        raise ValueError("choose a spin-free FCIDUMP with MS2=0 or the requested projection")
     g = restore(1, data["H2"], data["NORB"])
     return data["H1"], g, data["NELEC"], data.get("ECORE", 0.0)
 
@@ -126,6 +127,8 @@ def main():
     parser.add_argument("--input", type=Path)
     parser.add_argument("--electrons", type=int)
     parser.add_argument("--states", type=int, default=3)
+    parser.add_argument("--two-s", type=int, default=0, help="target 2S, e.g. 2 for triplets")
+    parser.add_argument("--two-sz", type=int, help="target 2M, defaults to 2S")
     parser.add_argument("--chains", type=int, default=48, help="tuple chains per rank")
     parser.add_argument("--steps", type=int, default=25)
     parser.add_argument(
@@ -188,26 +191,33 @@ def main():
     if "RANK" in os.environ:
         dist.init_process_group("nccl" if cuda else "gloo")
     parallel = SampleParallel(dist.group.WORLD)
-    # A. Load integrals and compile the fixed-(N_e, 2S_z = 0) Hamiltonian.
-    h, g, ne, core = integrals(args.input, args.electrons)
-    if ne % 2 or not 0 < ne < 2 * len(h) or args.steps < 1 or args.states < 1:
-        raise ValueError("use an even, partially filled sector and positive steps and states")
+    # A. Compile the physical sector. Hole projection is handled by the model.
+    two_sz = args.two_s if args.two_sz is None else args.two_sz
+    h, g, ne, core = integrals(args.input, args.electrons, two_sz)
+    if not 0 < ne < 2 * len(h) or args.steps < 1 or args.states < 1:
+        raise ValueError("use a partially filled sector and positive steps and states")
+    if (
+        (ne - two_sz) % 2
+        or (ne - args.two_s) % 2
+        or not abs(two_sz) <= args.two_s <= min(ne, 2 * len(h) - ne)
+    ):
+        parser.error("incompatible particle count, total spin or spin projection")
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
-    driver.initialize_system(len(h), target=driver.Q(ne, 0))
+    driver.initialize_system(len(h), target=driver.Q(ne, two_sz))
     H = driver.get_qc_hamiltonian(h1e=h, g2e=g, ecore=core)
 
-    # B. Initialize singlet SpinAdaptedNNBF heads (singlet_quadrature) and Born tuple chains.
+    # B. Use the original singlet plan at S=0 and real Gauss-Jacobi products at higher spin.
     heads = []
     for i in range(args.states):
         torch.manual_seed(args.seed + i)
         heads.append(
             SpinAdaptedNNBF(
                 H.space,
-                two_s=0,
+                two_s=args.two_s,
                 hidden_sizes=(args.width,),
                 n_orbital_sets=args.sets,
-                decomposition="singlet_quadrature",
+                decomposition="spin_quadrature" if args.two_s else "singlet_quadrature",
                 memory_budget_bytes=4 << 30 if cuda else None,
             )
         )

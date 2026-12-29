@@ -46,6 +46,11 @@ def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
 class SpinAdaptedNNBF(nn.Module):
     """Spatial backflow combined with a fixed, exact or fitted CG spin function.
 
+    ``decomposition="spin_quadrature"`` gives exact real products at M=±S for
+    two symmetric blocks and at every M for their minimum allowed total spin.
+    The default coupling tree supports all projections. Use ``"fourier"`` for
+    arbitrary trees.
+
     A user backbone accepts int64 total occupations [B,K] and returns real or
     complex spatial orbitals [B,K,columns] (when ``n_orbital_sets=1``) or
     [B,D,K,columns] (for arbitrary ``n_orbital_sets=D >= 1``). All D orbital sets

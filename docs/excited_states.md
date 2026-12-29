@@ -69,7 +69,7 @@ Training logs report the joint NES trace. Use the [independent audit](audit.md) 
 
 ### Spin-adapted multi-orbital-set backflow (`n_orbital_sets`)
 
-`SpinAdaptedNNBF` accepts `n_orbital_sets=D` (default `1`), combining $D$ spatial orbital sets with a shared Clebsch–Gordan spin expansion across an independent number of target roots $K$. Choose `decomposition="fourier"` (exact on general `Couple(Spin(...), Spin(...), two_s)` trees), `"singlet_quadrature"` ($\lfloor n/2\rfloor + 1$ exact real Gauss–Legendre terms on two symmetric $n$-spin blocks coupled to $S = 0$), `"real_interpolation"`, or `"projected_cp"`.
+`SpinAdaptedNNBF` shares the spin expansion across `n_orbital_sets` spatial orbital sets, independently of the number of roots $K$. [Real spin quadrature](models.md#real-spin-quadrature) supports every projection of the default tree. Run `python examples/marginal_nes.py --two-s 2 --steps 3` for three triplets. Add `--two-sz 0` for $M=0$.
 
 ## Objectives and mathematical contracts
 

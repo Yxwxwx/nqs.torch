@@ -125,7 +125,7 @@ pip install 'nqs-torch[cu126]' --extra-index-url https://download.pytorch.org/wh
 
 所有波函数接收 `int64[batch, sites]` 组态张量并返回 $\log\psi(x)$（正态返回 `float64`，带符号或复态返回 `complex128` $\log|\psi(x)| + i\phi(x)$）。
 
-- **自旋适配与非限制神经回流（`SpinAdaptedNNBF`、`NNBF`）。** 组态依赖 Slater 行列式，支持多空间轨道组（`n_orbital_sets`）、电子/空穴对偶，以及精确保持总自旋 $S$ 的 Fourier、Gauss–Legendre `singlet_quadrature`、`real_interpolation` 与 `projected_cp` Clebsch–Gordan 自旋展开。（[SA-NNBF 基态](../../examples/spin_adapted_vmc.py)）
+- **自旋适配与非限制神经回流（`SpinAdaptedNNBF`、`NNBF`）。** 组态依赖 Slater 行列式，支持多空间轨道组（`n_orbital_sets`）、电子/空穴对偶，以及精确保持总自旋 $S$ 的 Fourier、Gauss–Jacobi `spin_quadrature`、Gauss–Legendre `singlet_quadrature`、`real_interpolation` 与 `projected_cp` Clebsch–Gordan 自旋展开。（[SA-NNBF 基态](../../examples/spin_adapted_vmc.py)）
 - **有限群一维对称性投影（`SymmetryProjected`）。** 推荐包装器，将单态模型相干投影到格点平移/点群、分子轨道相位（`AbelianPG`）与 $S_z = 0$ 自旋反转宇称的一维酉不可约表示，内置单次前向纯对角快速路径。（[格点投影](../../examples/symmetry_projected.py) · [量子化学投影](../../examples/symmetry_projected_qc.py)）
 - **自回归解码器（`Transformer`、`RNN`、`MPSRNN`、`Autoregressive`、`AutoregressiveMixture`、`MLPPhase`）。** 因果条件概率分解，支持动态规划 Abelian 对称掩码、MPS 初始化矩阵递推、后验密度混合以及无自相关的 IID 或前缀计数树抽样。（[Autoregressive VMC](../../examples/autoregressive_vmc.py)）
 - **张量网络与混合模型（`TensorNetworkWavefunction`、`ProductWavefunction`、`NeuralTensorNetwork`）。** 可微 `quimb` MPS/PEPS、乘积型 TN × NN correlator、注意力修正张量、开边界 PEPS `boundary_chi` 收缩、开边界 MPS 扇区投影精确抽样以及 `symmray` 分块稀疏网络。（[混合 TN × NN VMC](../../examples/tensor_network_vmc.py)）

@@ -25,7 +25,7 @@ class CustomAnsatz(nn.Module):
 
 | 模型 | 用途与核心选项 |
 | --- | --- |
-| `SpinAdaptedNNBF` | 严格保持总自旋 $SU(2)$ 守恒的自旋适配神经回流，将多组空间回流轨道（`n_orbital_sets`）与 Clebsch–Gordan 自旋本征函数（`"fourier"`、`"singlet_quadrature"`、`"real_interpolation"` 或 `"projected_cp"`）相干结合。 |
+| `SpinAdaptedNNBF` | 严格保持总自旋 $SU(2)$ 守恒的自旋适配神经回流，将多组空间回流轨道（`n_orbital_sets`）与 Clebsch–Gordan 自旋本征函数（`"fourier"`、`"spin_quadrature"`、`"singlet_quadrature"`、`"real_interpolation"` 或 `"projected_cp"`）相干结合。 |
 | `NNBF` | 面向固定电子数扇区的自旋轨道神经回流行列式（`complex_phase=True` 启用连续复相位；`spin_restricted=True` 适用于 $N_\alpha = N_\beta$ 自旋交换对称扇区）。 |
 | `SymmetryProjected` | 有限群一维酉表示相干投影包装器，支持格点置换、`AbelianPG` 轨道相位与 $S_z = 0$ 自旋反转宇称（[有限群对称性投影](symmetry_projected.md)）。 |
 | `Transformer`、`RNN`、`MPSRNN`、`Autoregressive`、`AutoregressiveMixture`、`MLPPhase` | 因果 Born 条件概率解码器、后验密度混合与全构型相位网络（[Autoregressive 波函数](autoregressive.md)）。 |
@@ -51,7 +51,7 @@ model = SpinAdaptedNNBF(
     two_s=0,
     hidden_sizes=(128,),
     n_orbital_sets=2,
-    decomposition="fourier",  # 或 "singlet_quadrature", "real_interpolation", "projected_cp"
+    decomposition="fourier",  # 或 "spin_quadrature", "singlet_quadrature", "real_interpolation", "projected_cp"
 )
 ```
 
@@ -60,12 +60,30 @@ model = SpinAdaptedNNBF(
 | 参数 | 行为说明 |
 | --- | --- |
 | `two_s`、`spin_tree` | 目标总自旋 $2S$ 及可选二叉耦合树 `Couple(Spin(left), Spin(right), two_s)`。 |
-| `decomposition` | `"fourier"`（默认，一般耦合树上达机器精度）；`"singlet_quadrature"`（两个对称 $n$ 自旋块耦合成 $S=0$ 单重态时仅用 $\lfloor n/2\rfloor + 1$ 项精确 Gauss–Legendre 实积分项）；`"real_interpolation"`（1–2 个对称叶节点的实乘积因子）；`"projected_cp"`（按 `spin_tol` 拟合紧凑 CP 分解——需独立核查波函数的物理 $\langle S^2\rangle$）。 |
+| `decomposition` | `"fourier"` 默认支持一般树。`"spin_quadrature"` 与 `"singlet_quadrature"` 使用精确实数求积。`"real_interpolation"` 适用于一到两个对称块。`"projected_cp"` 拟合到 `spin_tol`，需独立核查物理 $\langle S^2\rangle$。 |
 | `n_orbital_sets` | 在共享自旋展开上相干求和的空间回流轨道组数。 |
 | `representation` | `"auto"`（默认）、`"electron"` 或 `"hole"`——自动选择活性行列式阶数更小的表象并精确还原电子 Fock 符号。高阶行列式求和存在强相消，建议使用 `float64` 训练。 |
 | `memory_budget_bytes` | 显式限制单次调用工作区（或与 [`MemoryPolicy`](memory.md) 自动共享）。 |
 
 在启用 `MemoryPolicy` 且 `execution="auto"` 时，GPU 上的大批量 `float64` 求值会自动按空间轨道占据分组、利用 $M_S = 0$ 自旋反转奇偶性去重、融合小输入线性层与已占轨道投影、对 8–16 阶自旋矩阵调用索引 LU（节点处使用 Triton 多项式余子式求导），并直接由层激活值与输出敏感度组装单态/多态 `MinSR` 样本空间 Gram 矩阵而无需显式构造逐样本参数 Jacobian（设 `execution="torch"` 可切换至稠密 PyTorch 参考路径）。示例见 [examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 与 [examples/marginal_nes.py](../../examples/marginal_nes.py)。
+
+### 实数自旋求积
+
+`decomposition="spin_quadrature"` 支持默认耦合树的全部合法投影。对于含 $a,b$ 个有效自旋槽的两个完全对称块，可取 $M=\pm S$，或取允许的最小总自旋 $2S=|a-b|$ 并任选合法投影。完全对称单块只需一项。超出范围时显式报错。单重态逐项复用原有 `singlet_quadrature` 的 Gauss–Legendre 分解。
+
+令 $k=(a+b-2S)/2$，固定投影的乘积展开需要 $\lfloor k/2\rfloor+1$ 个实数项。若 β 自旋总数为 $B=(a+b-2M)/2$，则 $[0,1]$ 上的 Jacobi 权函数为 $t^{|b-B|}(1-t)^{|a-B|}$，余下多项式的次数至多为 $k$。预处理会逐项核对归一化的分块系数与 Clebsch–Gordan 系数。Hamiltonian 和抽样空间都无需增加辅助自由度。
+
+```python
+from nqs_torch.models.spin import prepare_spin_expansion
+
+# 电子扇区 S=M=2，采用十个有效空穴。
+plan = prepare_spin_expansion(
+    10, two_s=4, two_sz=-4, decomposition="spin_quadrature", representation="hole"
+)
+assert plan.factors.shape == (2, 10, 2)
+```
+
+向 `SpinAdaptedNNBF` 传入**电子投影**，模型在空穴表示下自动反号。单独准备展开时，按上例传入**有效投影**。十个有效槽在 $M=S$ 下，按 $S=0,1,2,3,4,5$ 排列，默认树和固定两组各五个槽的树都分别需要 3、3、2、2、1、1 项。项数仅指固定投影的自旋展开，训练耗时还取决于抽样、空间回流和求解器。
 
 ## 无侵入注册自定义 ansatz 加速钩子
 

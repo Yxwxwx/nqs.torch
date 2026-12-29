@@ -4,7 +4,7 @@ from math import comb, sqrt
 
 import numpy as np
 
-from ._cg_tree import Couple, Spin, compact, string_coefficient
+from ._cg_tree import Couple, Spin, clebsch, compact, string_coefficient
 
 
 def real_interpolation(tree, two_sz, max_terms, budget):
@@ -54,6 +54,13 @@ def real_interpolation(tree, two_sz, max_terms, budget):
     return factors, weights, float(residual**2)
 
 
+def _opposite_spinors(a, b, c, s):
+    factors = np.empty((len(c), a + b, 2))
+    factors[:, :a] = np.stack((c, -s), axis=-1)[:, None, :]
+    factors[:, a:] = np.stack((s, c), axis=-1)[:, None, :]
+    return factors
+
+
 def singlet_quadrature(tree, two_sz, max_terms, budget):
     """Integrate the rotated product of two opposite symmetric spin blocks."""
     tree = compact(tree)
@@ -78,9 +85,6 @@ def singlet_quadrature(tree, two_sz, max_terms, budget):
     # (-t)^k (1-t)^(n-k). Gauss-Legendre integrates all n+1 strings exactly.
     z, w = np.polynomial.legendre.leggauss(count)
     c, s = np.sqrt((1 - z) / 2), np.sqrt((1 + z) / 2)
-    factors = np.empty((count, tree.slots, 2))
-    factors[:, :n] = np.stack((c, -s), axis=-1)[:, None, :]
-    factors[:, n:] = np.stack((s, c), axis=-1)[:, None, :]
     weights = w * (sqrt(n + 1) / 2)
     # Certify the normalized coefficients, including the string multiplicity.
     masses = np.zeros(n + 1)
@@ -96,4 +100,56 @@ def singlet_quadrature(tree, two_sz, max_terms, budget):
     error = np.linalg.norm(masses - 1 / sqrt(n + 1))
     if not np.isfinite(error) or error > 1e-11:
         raise ValueError("unstable singlet quadrature; use decomposition='fourier'")
-    return factors, weights, float(error**2)
+    return _opposite_spinors(n, n, c, s), weights, float(error**2)
+
+
+def spin_quadrature(tree, two_sz, max_terms, budget):
+    """Exact real Gauss-Jacobi products in a fixed spin-projection sector."""
+    tree = compact(tree)
+    if not tree.two_s:
+        return singlet_quadrature(tree, two_sz, max_terms, budget)
+    if isinstance(tree, Spin):
+        return real_interpolation(tree, two_sz, max_terms, budget)
+    if not isinstance(tree.left, Spin) or not isinstance(tree.right, Spin):
+        raise ValueError("spin_quadrature requires at most two symmetric spin blocks")
+    a, b = tree.left.slots, tree.right.slots
+    if abs(two_sz) != tree.two_s and tree.two_s != abs(a - b):
+        raise ValueError(
+            "spin_quadrature requires |M| = S or minimum total spin for the two blocks; "
+            "use decomposition='fourier' for other projections"
+        )
+    k = (a + b - tree.two_s) // 2
+    count = k // 2 + 1
+    if count > max_terms or count * (32 * tree.slots + 128 + 64 * count) > budget:
+        raise MemoryError(f"spin quadrature needs {count} terms; increase its spin plan budget")
+
+    from scipy.special import eval_jacobi, roots_jacobi
+
+    # The left beta count ranges from lo to lo+k. A string at lo+j contributes
+    # (-1)^(lo+j) s^p c^q t^j (1-t)^(k-j), with t=s². Jacobi uses (1-z)^q (1+z)^p.
+    beta = (a + b - two_sz) // 2
+    lo = max(0, beta - b)
+    p, q = abs(b - beta), abs(a - beta)
+    message = "unstable spin quadrature; use decomposition='fourier'"
+    try:
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            z, _ = roots_jacobi(count, q, p)
+            c, s = np.sqrt((1 - z) / 2), np.sqrt((1 + z) / 2)
+            # Relative Jacobi weights are 1 / ((1-z²) P'(z)²). Normalize in the
+            # spin basis to avoid large beta functions and preserve tiny endpoint weights.
+            derivative = eval_jacobi(count - 1, q + 1, p + 1, z)
+            weights = (-1) ** lo / ((1 - z**2) * derivative**2 * s**p * c**q)
+            actual, target = np.empty(k + 1), np.empty(k + 1)
+            for j in range(k + 1):
+                left, right = lo + j, beta - lo - j
+                term = (-1) ** left * s ** (left + b - right) * c ** (a - left + right)
+                actual[j] = (weights @ term) * sqrt(comb(a, left) * comb(b, right))
+                target[j] = clebsch(a, a - 2 * left, b, b - 2 * right, tree.two_s)
+            norm = np.linalg.norm(actual)
+            weights /= norm
+            error = np.linalg.norm(actual / norm - target)
+    except (FloatingPointError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(error) or error > 1e-11 or not np.isfinite(weights).all():
+        raise ValueError(message)
+    return _opposite_spinors(a, b, c, s), weights, float(error**2)

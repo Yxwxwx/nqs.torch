@@ -25,7 +25,7 @@ This single contract connects [batch local energy](local_energy.md), ground-stat
 
 | Model | Role and key options |
 | --- | --- |
-| `SpinAdaptedNNBF` | Exact $SU(2)$ spin-adapted neural backflow combining spatial orbital sets (`n_orbital_sets`) with Clebsch–Gordan spin eigenfunctions (`"fourier"`, `"singlet_quadrature"`, `"real_interpolation"`, or `"projected_cp"`). |
+| `SpinAdaptedNNBF` | Exact $SU(2)$ spin-adapted neural backflow combining spatial orbital sets (`n_orbital_sets`) with Clebsch–Gordan spin eigenfunctions (`"fourier"`, `"spin_quadrature"`, `"singlet_quadrature"`, `"real_interpolation"`, or `"projected_cp"`). |
 | `NNBF` | Spin-orbital neural backflow determinants for fixed-electron spaces (`complex_phase=True` for continuous phase; `spin_restricted=True` for balanced $N_\alpha = N_\beta$ sectors). |
 | `SymmetryProjected` | Coherent 1D finite-group projection wrapper for lattice permutations, `AbelianPG` orbital phases, and $S_z = 0$ spin-flip parity ([Finite-group symmetry projection](symmetry_projected.md)). |
 | `Transformer`, `RNN`, `MPSRNN`, `Autoregressive`, `AutoregressiveMixture`, `MLPPhase` | Causal Born-probability decoders, posterior density mixtures, and full-configuration phase networks ([Autoregressive wavefunctions](autoregressive.md)). |
@@ -51,7 +51,7 @@ model = SpinAdaptedNNBF(
     two_s=0,
     hidden_sizes=(128,),
     n_orbital_sets=2,
-    decomposition="fourier",  # or "singlet_quadrature", "real_interpolation", "projected_cp"
+    decomposition="fourier",  # or "spin_quadrature", "singlet_quadrature", "real_interpolation", "projected_cp"
 )
 ```
 
@@ -60,12 +60,30 @@ model = SpinAdaptedNNBF(
 | Option | Behavior |
 | --- | --- |
 | `two_s`, `spin_tree` | Target total spin $2S$ and optional binary coupling tree `Couple(Spin(left), Spin(right), two_s)`. |
-| `decomposition` | `"fourier"` (default, machine-exact on general trees); `"singlet_quadrature"` ($\lfloor n/2\rfloor + 1$ exact real Gauss–Legendre terms for two symmetric $n$-spin blocks coupled to $S=0$); `"real_interpolation"` (verified real product factors on 1–2 symmetric leaves); `"projected_cp"` (rank-compressed CP fit to `spin_tol`—always verify physical $\langle S^2\rangle$ separately). |
+| `decomposition` | The default `"fourier"` supports general trees. `"spin_quadrature"` and `"singlet_quadrature"` use exact real quadrature. `"real_interpolation"` accepts one or two symmetric blocks. `"projected_cp"` fits to `spin_tol`. Check physical $\langle S^2\rangle$ independently. |
 | `n_orbital_sets` | Number of spatial backflow orbital sets summed coherently across the shared spin expansion. |
 | `representation` | `"auto"` (default), `"electron"`, or `"hole"`—chooses the smaller active determinant order while restoring exact electronic Fock signs. Train in `float64` to preserve determinant cancellation accuracy. |
 | `memory_budget_bytes` | Explicit per-call workspace cap (or automatic sharing with [`MemoryPolicy`](memory.md)). |
 
 Under `execution="auto"` with an active `MemoryPolicy`, large `float64` GPU batches automatically group configurations by spatial occupation, exploit $M_S = 0$ spin-reversal parity, fuse small-input MLP / occupied-orbital projections, evaluate orders 8–16 spin determinants via indexed LU (with Triton polynomial cofactors at nodes), and assemble single- and multi-state `MinSR` sample Grams directly from layer activations and sensitivities without materializing full per-sample parameter Jacobians (`execution="torch"` selects the portable dense PyTorch reference path). See [examples/spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) and [examples/marginal_nes.py](../examples/marginal_nes.py).
+
+### Real spin quadrature
+
+`decomposition="spin_quadrature"` supports every projection of the default tree. For two symmetric blocks of $a,b$ active slots, use $M=\pm S$ or their minimum allowed spin $2S=|a-b|$. A fully symmetric block takes one term. Unsupported trees or projections raise an error. For a singlet the existing `singlet_quadrature` Gauss–Legendre plan is reused exactly.
+
+For $k=(a+b-2S)/2$, the projected product uses $\lfloor k/2\rfloor+1$ real terms. With $B=(a+b-2M)/2$ beta spins, the Jacobi weight on $[0,1]$ is $t^{|b-B|}(1-t)^{|a-B|}$. The remaining polynomial has degree at most $k$. Preparation checks the normalized block coefficients against Clebsch–Gordan coefficients. No auxiliary sites enter the Hamiltonian or sampler.
+
+```python
+from nqs_torch.models.spin import prepare_spin_expansion
+
+# Ten active holes in the electronic S=M=2 sector.
+plan = prepare_spin_expansion(
+    10, two_s=4, two_sz=-4, decomposition="spin_quadrature", representation="hole"
+)
+assert plan.factors.shape == (2, 10, 2)
+```
+
+Pass the **electronic** projection to `SpinAdaptedNNBF`. The model reverses it internally for holes. A standalone plan takes the **effective** projection as above. With ten slots and $S=0,1,2,3,4,5$ at $M=S$, the default tree and two fixed five-slot blocks both use 3, 3, 2, 2, 1, 1 terms respectively. Term counts refer to the fixed-projection spin expansion. Actual training time also depends on sampling, spatial backflow and the solver.
 
 ## Accelerating a custom ansatz without subclassing
 
