@@ -141,6 +141,25 @@ def test_final_block_keeps_forced_ancestors_and_duplicate_leaves(monkeypatch):
     assert len(set(nodes)) == 1
     assert nodes[0] == counts[0] > counts[1] > counts[2] == 4
 
+    sampler = AutoregressiveSampler(model.space, chunk_size=512)
+    rng = torch.Generator(device="cuda").manual_seed(503)
+    sizes = []
+    decode = model._decode
+
+    def measured(block):
+        sizes.append(len(block))
+        return decode(block)
+
+    monkeypatch.setattr(model, "_decode", measured)
+    baseline = rng.clone_state()
+    grouped, _ = sampler.sample(model, n_samples=537, generator=rng)
+    with model.tail.register_forward_hook(lambda *_: None):
+        reference, _ = sampler.sample(model, n_samples=537, generator=baseline)
+    assert sizes[0] < 512 and sizes[1:] == [25, 512, 25]
+    assert torch.equal(grouped.configurations, reference.configurations)
+    assert torch.equal(rng.get_state(), baseline.get_state())
+    torch.testing.assert_close(grouped.log_psi, reference.log_psi, atol=1e-12, rtol=1e-12)
+
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

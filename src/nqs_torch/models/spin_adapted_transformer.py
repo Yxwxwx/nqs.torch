@@ -9,6 +9,7 @@ from operator import index
 import torch
 from torch import Tensor, nn
 
+from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._wavefunction import _require, frozen_scale, scale_amplitude
 from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
@@ -171,6 +172,10 @@ class SpinAdaptedTransformer(nn.Module):
         row = torch.where(active, self._blocks[n, 0] + rank, 0)
         if self.two_s > 1:
             a = torch.where(active[:, None], a, self._witness)
+        a, inverse = self._group_spatial(a)
+        return a, inverse, row, active
+
+    def _group_spatial(self, a):
         inverse = None
         if (
             self.spatial.execution == "auto"
@@ -181,7 +186,7 @@ class SpinAdaptedTransformer(nn.Module):
             keys = a.flip(1) if a.is_cuda and not torch.is_grad_enabled() else a
             first, inverse = unique_word_indices(pack_ids(keys, 2).T)
             a = a[first]
-        return a, inverse, row, active
+        return a, inverse
 
     def _active_blocks(self, singles):
         for n, (start, size, dim) in enumerate(self._blocks.tolist()):
@@ -365,6 +370,20 @@ class SpinAdaptedTransformer(nn.Module):
         samples, logs, masses = [], [], []
         for start in range(0, len(a), tile):
             block = a[start : start + tile]
+            inverse = None
+            if (
+                counts is None
+                and block.is_cuda
+                and type(self) is SpinAdaptedTransformer
+                and len(block) >= 256
+                and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled()
+                and not torch.compiler.is_compiling()
+                and not torch.cuda.is_current_stream_capturing()
+                and self._coupling.dtype == torch.float64
+                and has_plain_tree(self)
+            ):
+                block, inverse = self._group_spatial(block)
             lp, c = self._decode(block)
             singles = (block == 1).sum(1)
             offset, size, _ = self._blocks[singles].unbind(1)
@@ -377,9 +396,13 @@ class SpinAdaptedTransformer(nn.Module):
                 spin = torch.view_as_complex(torch.bmm(basis, torch.view_as_real(c))).masked_fill(
                     col >= size[:, None], 0
                 )
-            i, j, mass = split(
-                2 * spin.abs().log(), None if counts is None else counts[start : start + tile]
-            )
+            logits = 2 * spin.abs().log()
+            if inverse is not None:
+                # Restore the original IID order before drawing a spin for every physical row.
+                logits = logits[inverse]
+            i, j, mass = split(logits, None if counts is None else counts[start : start + tile])
+            if inverse is not None:
+                i = inverse[i]
             bits = self._spins[offset[i] + j]
             spatial = block[i]
             single = spatial == 1
