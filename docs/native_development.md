@@ -21,6 +21,20 @@ python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtim
 
 Choose `sm70` for V100 or `sm80` / `sm89` for A100 and RTX 4090 D. These extras leave default `float64` / `complex128` reference precision unchanged. On first eligible use, the lazy loader verifies the library checksum, installed core version, Torch/CUDA ABI, embedded SM cubins, and host `glibc` version against the wheel manifest before binding operators to the tensor's device. Both `legacy` and `modern` wheels can coexist in one environment.
 
+## Verify the device and native wheel
+
+Select the worker's CUDA device first and run the check before graph capture. Calling `runtime_info()` checks the CPU without initializing CUDA.
+
+```python
+from nqs_torch.runtime import runtime_info
+
+print(runtime_info("cuda"))
+```
+
+A `native_status` of `loaded` means the wheel passed verification and loaded. The report explains missing wheels, unsupported targets and manifest mismatches. `triton_available` indicates package discovery. Each operation still selects kernels by shape, dtype and precision policy. The wheel status excludes manually loaded shared libraries.
+
+In a local two-GPU Slurm allocation, `bash tools/run.sbatch 2 tools/check_env.py --require-native` checks the wheel on each worker and fails if either cannot load it.
+
 ## Building from source
 
 Complete the [GPU installation](../README.md#installation) first. Source builds require Ninja plus a CUDA Toolkit and host C++ compiler compatible with your installed PyTorch build (set `CUDA_HOME` if `nvcc` is not on `PATH`). Native sources are included in both wheels and source distributions.

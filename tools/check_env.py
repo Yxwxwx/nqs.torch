@@ -114,7 +114,11 @@ def check_visibility(expected: int, *, volta_reference: bool = False) -> None:
     print(json.dumps(settings), flush=True)
 
 
-def exercise(expected: int, run_tests: bool, *, fp64_only: bool = False) -> None:
+def exercise(
+    expected: int, run_tests: bool, *, fp64_only: bool = False, require_native: bool = False
+) -> None:
+    from nqs_torch.runtime import runtime_info
+
     rank = int(os.environ.get("RANK", "0"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     world = int(os.environ.get("WORLD_SIZE", "1"))
@@ -122,6 +126,10 @@ def exercise(expected: int, run_tests: bool, *, fp64_only: bool = False) -> None
         raise RuntimeError(f"Unexpected launcher state: {world=}, {expected=}, {local_rank=}.")
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    report = runtime_info(device)
+    print(json.dumps({"rank": rank, "runtime": report}), flush=True)
+    if require_native and report["native_status"] != "loaded":
+        raise RuntimeError(f"Native wheel required on {device}. {report['native_status']}")
 
     # The tail deliberately straddles a tile. The expected answer comes from the CPU.
     block_size = 128
@@ -184,11 +192,16 @@ def main() -> None:
         "--volta-reference", action="store_true", help="require the locked SM70 stack"
     )
     parser.add_argument(
+        "--require-native", action="store_true", help="verify the optional wheel on each worker"
+    )
+    parser.add_argument(
         "--fp64-only",
         action="store_true",
         help="limit smoke arithmetic to FP64/complex128 and integers",
     )
     args = parser.parse_args()
+    if args.visibility_only and args.require_native:
+        parser.error("--require-native needs a worker on each device")
     if args.fp64_only and args.pytest:
         parser.error("--fp64-only is a smoke option; the GPU test suite includes other dtypes")
     expected = int(os.environ["NQS_EXPECTED_RANKS"])
@@ -197,7 +210,9 @@ def main() -> None:
     else:
         if args.volta_reference and int(os.environ.get("LOCAL_RANK", "0")) == 0:
             check_visibility(expected, volta_reference=True)
-        exercise(expected, args.pytest, fp64_only=args.fp64_only)
+        exercise(
+            expected, args.pytest, fp64_only=args.fp64_only, require_native=args.require_native
+        )
 
 
 if __name__ == "__main__":

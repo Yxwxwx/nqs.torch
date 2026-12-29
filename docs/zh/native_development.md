@@ -21,6 +21,20 @@ python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtim
 
 V100 选用 `sm70`，A100 与 RTX 4090 D 选用 `sm80` / `sm89`。原生算子保持默认的 `float64` / `complex128` 参考精度不变。首次命中加速条件时，惰性加载器会对照 wheel 清单严格校验动态库 SHA-256 校验和、核心包版本、Torch/CUDA ABI、内嵌 SM cubin 与宿主机 `glibc` 版本，随后绑定到张量所在设备。`legacy` 与 `modern` 两个 wheel 可在同一环境中并存。
 
+## 核对实际设备与原生扩展
+
+先在每个进程选好 CUDA 设备，在图捕获之前执行以下检查。只检查 CPU 时使用 `runtime_info()`，不会初始化 CUDA。
+
+```python
+from nqs_torch.runtime import runtime_info
+
+print(runtime_info("cuda"))
+```
+
+`native_status` 为 `loaded` 表示对应的 wheel 已通过校验并加载。缺包、目标架构不支持或清单不兼容时，返回具体原因。`triton_available` 表示可找到 Triton 包。每次计算仍按形状、类型与精度策略选择内核。手工加载的动态库不计入 wheel 状态。
+
+在本地 Slurm 双卡分配内运行 `bash tools/run.sbatch 2 tools/check_env.py --require-native` 可逐进程检查 wheel，任一卡加载失败时以非零状态退出。
+
 ## 从源码编译
 
 请先完成 [GPU 环境安装](README.zh-CN.md#安装)。源码编译需要 Ninja 以及与当前已安装 PyTorch 匹配的 CUDA Toolkit 和宿主机 C++ 编译器（若 `nvcc` 不在 `PATH` 中请设置 `CUDA_HOME`）。
