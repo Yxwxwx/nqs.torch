@@ -41,13 +41,22 @@ From the checkout, prepare the locked development environment and put Pyright on
 Select local Slurm partitions with the scheduler's environment variables.
 Keep the source tree unchanged until the checks finish.
 
+For regular development use `SBATCH_PARTITION=cpu bash tools/check_suite.sh unit`.
+This runs the default `pytest` selection in `tests/unit/`. Keep these small CPU
+checks within 170 collected cases after parameter expansion and 46 test files.
+Place workflow, optional dependency, device and multi-process regressions in
+`tests/regression/`. Both suites use the reference problems in `tests/_fixtures/`.
+
+Before a release run all three commands below. The CPU and GPU launchers select
+from the entire `tests/` tree, including every unit test.
+
 ```bash
 bash tools/check_suite.sh static
 SBATCH_PARTITION=cpu bash tools/check_suite.sh cpu
 SBATCH_PARTITION=gpu bash tools/check_suite.sh gpu-native
 ```
 
-The CPU command runs the ordinary suite and four Gloo workers. The GPU command verifies
+The CPU command runs the serial tests followed by four Gloo workers. The GPU command verifies
 the optional wheel on both devices, splits independent GPU tests and then runs distributed
 tests on two NCCL workers. Use `gpu` to permit a portable installation. The launcher waits
 for each job, returns nonzero on failure and prints job IDs for the reports under `logs/`.

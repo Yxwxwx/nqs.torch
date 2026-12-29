@@ -177,7 +177,7 @@ def exercise(
 
         raise SystemExit(
             pytest.main(
-                ["-q", "-m", "gpu and not distributed", "-p", "no:cacheprovider"],
+                ["-q", "-rs", "tests", "-m", "gpu and not distributed", "-p", "no:cacheprovider"],
                 plugins=[RankShard()],
             )
         )

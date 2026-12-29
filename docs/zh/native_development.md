@@ -40,13 +40,20 @@ print(runtime_info("cuda"))
 在仓库根目录使用锁定的开发环境，并确保 PATH 中包含 Pyright。
 通过 Slurm 环境变量选择本地分区。检查结束前请保持源码不变。
 
+日常开发运行 `SBATCH_PARTITION=cpu bash tools/check_suite.sh unit`。它按 `pytest` 的默认
+范围运行 `tests/unit/` 下的小型 CPU 测试。参数展开后最多收集 170 项，测试文件最多
+46 个。端到端流程、可选依赖、设备和多进程回归放在 `tests/regression/`。两套测试
+共用 `tests/_fixtures/` 中的参照体系。
+
+发布前执行以下三条命令。CPU 和 GPU 启动器从完整的 `tests/` 目录中选取用例，覆盖所有单元测试。
+
 ```bash
 bash tools/check_suite.sh static
 SBATCH_PARTITION=cpu bash tools/check_suite.sh cpu
 SBATCH_PARTITION=gpu bash tools/check_suite.sh gpu-native
 ```
 
-CPU 命令依次执行常规测试和四进程 Gloo 测试。GPU 命令先验证两卡原生扩展并分片执行
+CPU 命令依次执行单进程测试和四进程 Gloo 测试。GPU 命令先验证两卡原生扩展并分片执行
 独立 GPU 测试，再用两个 NCCL 进程运行分布式测试。若允许缺少原生扩展，用 `gpu`。
 启动器会等待每项作业结束，失败时返回非零状态，在终端列出对应 `logs/` 日志的作业号。
 [训练更新吞吐量](logging.md#训练更新吞吐量) 单独比较。

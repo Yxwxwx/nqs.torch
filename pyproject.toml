@@ -76,7 +76,7 @@ url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests/unit"]
 markers = [
     "gpu: requires an allocated CUDA device",
     "distributed: requires multiple workers in a Slurm allocation",
