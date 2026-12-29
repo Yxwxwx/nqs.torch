@@ -164,9 +164,9 @@ def test_nn_derivatives_and_streamed_sr_agree():
     target = QGT(matrix, weights).force(values - mean)
     torch.testing.assert_close(flatten(derivatives.adjoint(values)), (matrix.mH @ values).real)
     gradient = target.split([p.numel() for p in model.parameters()])
-    options = dict(chunk_size=2, parallel=SampleParallel())
+    parallel = SampleParallel()
     results = [
-        solver.direction(model, estimate, gradient, **options)
+        solver.direction(model, estimate, gradient, chunk_size=2, parallel=parallel)
         for solver in (SR(0.1), MinSR(0.1), MatrixFreeSR(0.1, tolerance=1e-9))
     ]
     for result in results:
@@ -174,7 +174,9 @@ def test_nn_derivatives_and_streamed_sr_agree():
         assert result.residual < 1e-9
     torch.testing.assert_close(flatten(gradient), target)
     with pytest.raises(MemoryError, match="budget|limit"):
-        MinSR(memory_budget_bytes=8).direction(model, estimate, gradient, **options)
+        MinSR(memory_budget_bytes=8).direction(
+            model, estimate, gradient, chunk_size=2, parallel=parallel
+        )
 
     # Hooks can change the differentiated function even on a built-in NNBF.
     # This forward returns a Tensor, while the hook overload also allows dictionary outputs.
@@ -184,8 +186,12 @@ def test_nn_derivatives_and_streamed_sr_agree():
         torch.testing.assert_close(hooked.jvp(vector), 0.5 * (matrix @ vector.to(matrix.dtype)))
         metric = QGT(0.5 * matrix, weights)
         expected = MinSR(0.1).solve(metric, values - mean)
-        actual = MinSR(0.1).direction(model, estimate, tuple(g * 0.5 for g in gradient), **options)
-        fused_result = MinSR(0.1)._direction_with_force(model, estimate, **options)
+        actual = MinSR(0.1).direction(
+            model, estimate, tuple(g * 0.5 for g in gradient), chunk_size=2, parallel=parallel
+        )
+        fused_result = MinSR(0.1)._direction_with_force(
+            model, estimate, chunk_size=2, parallel=parallel
+        )
         assert fused_result is not None
         fused, force = fused_result
         torch.testing.assert_close(actual.direction, expected.direction)

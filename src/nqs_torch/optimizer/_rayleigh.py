@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import inf
 from operator import index
+from typing import Self
 
 import torch
 
@@ -21,8 +22,13 @@ class RayleighMatrices:
     @classmethod
     @torch.no_grad()
     def from_actions(
-        cls, basis, applied, *, parallel=SampleParallel(), memory_budget_bytes=1 << 28
-    ):
+        cls,
+        basis: torch.Tensor,
+        applied: torch.Tensor,
+        *,
+        parallel: SampleParallel = SampleParallel(),
+        memory_budget_bytes: int = 1 << 28,
+    ) -> Self:
         """Pass [psi, dpsi] and H applied columnwise, with identical row scaling.
 
         For Born samples use sqrt(weight) times [1,O] and [E_loc, H dpsi / psi].
@@ -59,7 +65,9 @@ class RayleighMatrices:
             mat[1:].addr_(mean, mat[0].clone(), alpha=-1)
         return cls(h, s)
 
-    def rgn(self, *, epsilon=1.0, delta=0.0, damping=1e-4):
+    def rgn(
+        self, *, epsilon: float = 1.0, delta: float = 0.0, damping: float = 1e-4
+    ) -> torch.Tensor:
         """Return a Rayleigh–Gauss–Newton direction for a subtractive update."""
         if epsilon != inf:
             diagonal_shift(epsilon)
@@ -73,7 +81,9 @@ class RayleighMatrices:
             raise ArithmeticError("nonfinite RGN direction")
         return direction
 
-    def linear_method(self, *, delta=0.1, damping=1e-8, xi=0.5, roots=10):
+    def linear_method(
+        self, *, delta: float = 0.1, damping: float = 1e-8, xi: float = 0.5, roots: int = 10
+    ) -> torch.Tensor:
         """Return a subtractive linear-method direction with Toulouse rescaling."""
         diagonal_shift(delta, allow_zero=True)
         diagonal_shift(damping)

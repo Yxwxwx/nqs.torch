@@ -3,12 +3,28 @@
 from dataclasses import dataclass, field
 from math import isfinite
 from operator import index
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
 
 from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives
+
+if TYPE_CHECKING:
+    from nqs_torch.sampler import SampleBatch
+
+
+class _WeightedRows(Protocol):
+    @property
+    def samples(self) -> "SampleBatch": ...
+
+    @property
+    def weights(self) -> torch.Tensor: ...
+
+
+class _EnergyRows(_WeightedRows, Protocol):
+    @property
+    def centered_values(self) -> torch.Tensor: ...
 
 
 def _derivatives(model, estimate, chunk_size):
@@ -38,7 +54,7 @@ class _EnergySR:
 
     damping_mode: Literal["absolute", "relative"] = field(default="absolute", kw_only=True)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not 0 < self.tolerance < 1 or index(self.max_steps) < 1:
             raise ValueError(
                 f"{type(self).__name__} requires 0 < tolerance < 1 and positive max_steps"

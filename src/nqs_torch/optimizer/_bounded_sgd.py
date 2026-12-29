@@ -2,12 +2,15 @@
 
 from collections.abc import Callable
 from math import hypot, isfinite
-from typing import overload
+from typing import TYPE_CHECKING, overload
 
 import torch
 from torch.nn.utils import get_total_norm
 
 from nqs_torch._precision.failure import NumericalSolverError
+
+if TYPE_CHECKING:
+    from torch.optim.optimizer import ParamsT
 
 
 def _group_step_norm(gradients, rate: float) -> float:
@@ -33,7 +36,7 @@ class BoundedSGD(torch.optim.Optimizer):
     untouched. The bound and last step statistics follow optimizer state_dict.
     """
 
-    def __init__(self, params, *, lr: float, max_displacement: float):
+    def __init__(self, params: "ParamsT", *, lr: float, max_displacement: float) -> None:
         if not isfinite(max_displacement) or max_displacement <= 0:
             raise ValueError("max_displacement must be finite and positive")
         super().__init__(params, {"lr": lr})

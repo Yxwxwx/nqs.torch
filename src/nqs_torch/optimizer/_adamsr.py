@@ -1,39 +1,49 @@
 """Real adaptive SR updates with staged moments and checked parameter commits."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from math import isfinite
-from typing import Callable, Never, overload
+from typing import TYPE_CHECKING, Callable, Never, overload
 
 import torch
+from torch import Tensor, nn
 
 from nqs_torch._precision.failure import NumericalSolverError, before_collective
+from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 
 from ._minsr import MinSR
 from ._qgt import QGT
 from ._sr import SR
-from ._sr_common import _derivatives, _require_workspace
+from ._sr_common import _derivatives, _EnergyRows, _require_workspace
 from .solver import SolveResult
+
+if TYPE_CHECKING:
+    from torch.optim.optimizer import ParamsT, StateDict
 
 
 class _AdaptiveSR(torch.optim.Optimizer):
     def __init__(
         self,
-        params,
+        params: ParamsT,
         *,
-        lr=1.0,
-        betas=(0.95, 0.995),
-        eps=1e-8,
-        max_norm=1.0,
-        norm_decay_steps=None,
-        norm_delay=0,
-        vanilla=None,
-        correction=None,
-        rhs_scale=2.0,
-    ):
-        self.vanilla = MinSR(1e-3) if vanilla is None else vanilla
-        self.correction = MinSR(0.1, damping_mode="relative") if correction is None else correction
-        self.rhs_scale = rhs_scale
+        lr: float = 1.0,
+        betas: tuple[float, float] = (0.95, 0.995),
+        eps: float = 1e-8,
+        max_norm: float = 1.0,
+        norm_decay_steps: float | None = None,
+        norm_delay: int = 0,
+        vanilla: SR | MinSR | None = None,
+        correction: SR | MinSR | None = None,
+        rhs_scale: float = 2.0,
+    ) -> None:
+        self.vanilla: SR | MinSR = MinSR(1e-3) if vanilla is None else vanilla
+        self.correction: SR | MinSR = (
+            MinSR(0.1, damping_mode="relative") if correction is None else correction
+        )
+        self.rhs_scale: float = rhs_scale
         for solver in (self.vanilla, self.correction):
             if (
                 not isinstance(solver, (SR, MinSR))
@@ -81,7 +91,7 @@ class _AdaptiveSR(torch.optim.Optimizer):
         self._pending = None
         self._validate()
 
-    def add_param_group(self, param_group):
+    def add_param_group(self, param_group: dict[str, object]) -> None:
         if self.param_groups:
             raise ValueError("adaptive SR requires one parameter group")
         super().add_param_group(param_group)
@@ -101,7 +111,7 @@ class _AdaptiveSR(torch.optim.Optimizer):
             if type(g[key]) is not int or g[key] < 0:
                 raise ValueError(f"invalid adaptive SR {key}")
 
-    def checkpoint_metadata(self):
+    def checkpoint_metadata(self) -> dict[str, object]:
         return dict(
             rhs_scale=self.rhs_scale,
             **{
@@ -110,11 +120,11 @@ class _AdaptiveSR(torch.optim.Optimizer):
             },
         )
 
-    def zero_grad(self, set_to_none=True):
+    def zero_grad(self, set_to_none: bool = True) -> None:
         self._pending = None
         super().zero_grad(set_to_none=set_to_none)
 
-    def load_state_dict(self, state_dict):
+    def load_state_dict(self, state_dict: StateDict) -> None:
         self._pending = None
         super().load_state_dict(state_dict)
         self._validate()
@@ -169,7 +179,15 @@ class _AdaptiveSR(torch.optim.Optimizer):
         raise NotImplementedError
 
     @torch.no_grad()
-    def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+    def direction(
+        self,
+        model: nn.Module,
+        estimate: _EnergyRows,
+        gradient: Sequence[Tensor] | None,
+        *,
+        chunk_size: int,
+        parallel: SampleParallel,
+    ) -> SolveResult:
         self._pending = None
         self._validate()
         if tuple(id(p) for p in model.parameters() if p.requires_grad) != tuple(
@@ -292,18 +310,18 @@ class MARCH(_AdaptiveSR):
 
     def __init__(
         self,
-        params,
+        params: ParamsT,
         *,
-        lr=0.1,
-        betas=(0.95, 0.995),
-        solver=None,
-        clip=1e8,
-        norm_constraint=0.1,
-        rhs_scale=1.0,
-    ):
+        lr: float = 0.1,
+        betas: tuple[float, float] = (0.95, 0.995),
+        solver: SR | MinSR | None = None,
+        clip: float = 1e8,
+        norm_constraint: float = 0.1,
+        rhs_scale: float = 1.0,
+    ) -> None:
         if not isfinite(clip) or clip < 1:
             raise ValueError("MARCH clip must be finite and at least one")
-        self.clip = clip
+        self.clip: float = clip
         solver = MinSR(0.001) if solver is None else solver
         super().__init__(
             params,
@@ -315,7 +333,7 @@ class MARCH(_AdaptiveSR):
             rhs_scale=rhs_scale,
         )
 
-    def checkpoint_metadata(self):
+    def checkpoint_metadata(self) -> dict[str, object]:
         return dict(
             clip=self.clip,
             solver=(type(self.correction).__name__, asdict(self.correction)),

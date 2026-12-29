@@ -565,6 +565,21 @@ class Linear(nn.Module):
         return (self.table[x[:, 0]] * self.theta).sum(1)
 
 
+class _DenseTangent:
+    def __init__(self, design, parallel, sizes=None):
+        self.design = design
+        self.parallel = parallel
+        self.design_rows_local, self.n_parameters = design.shape
+        self.residual_shape = (len(design) // 2,) if sizes is None else (len(design),)
+        self.layout = SimpleNamespace(sizes=sizes)
+
+    def design_matrix(self):
+        return self.design
+
+    def matvec(self, vector):
+        return self.parallel.sum_(self.design.T @ (self.design @ vector))
+
+
 def check_relative(device, parallel):
     gen = torch.Generator().manual_seed(480)
     n, p = 9, 5
@@ -586,13 +601,7 @@ def check_relative(device, parallel):
     x = (w.sqrt()[:, None] * centered)[index]
     y = (2 * w.sqrt() * (energy - mean))[index]
     design = torch.cat((x.real, x.imag))
-    tangent = SimpleNamespace(
-        n_parameters=p,
-        design_rows_local=len(design),
-        residual_shape=(len(x),),
-        design_matrix=lambda: design,
-        matvec=lambda v: parallel.sum_(design.T @ (design @ v)),
-    )
+    tangent = _DenseTangent(design, parallel)
     for solver in (
         SR(0.23, damping_mode="relative"),
         SR(0.23, damping_mode="relative", solver="lsmr", tolerance=1e-11),
@@ -626,12 +635,7 @@ def check_groups(device, parallel):
     x = torch.randn(n, p, generator=gen, dtype=torch.float64).to(device)
     y = torch.randn(n, generator=gen, dtype=torch.float64).to(device)
     local = slice(parallel.rank, None, parallel.size)
-    tangent = SimpleNamespace(
-        n_parameters=p,
-        design_rows_local=len(x[local]),
-        design_matrix=lambda: x[local],
-        layout=SimpleNamespace(sizes=(3, 2, 7)),
-    )
+    tangent = _DenseTangent(x[local], parallel, (3, 2, 7))
 
     def solve(groups):
         return solve_natural_gradient(
@@ -736,7 +740,9 @@ def test_probe_cache(distributed_device):
     table = torch.stack((rows + 1j * rows.square(), rows.square() - 1j * rows), 1).to(
         torch.complex128
     )
-    est = SimpleNamespace(weights=w[local], samples=SampleBatch(local[:, None]))
+    est = MonteCarloEstimate(
+        SampleBatch(local[:, None]), w[local].new_zeros(len(local)), w[local], w.new_zeros(())
+    )
     model = Linear(table)
     solver = MatrixFreeSR(0.03, damping_mode="relative")
     design = w.sqrt()[:, None] * (table - w @ table.real - 1j * (w @ table.imag))

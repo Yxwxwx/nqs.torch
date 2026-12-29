@@ -1,9 +1,13 @@
 """Sample-space stochastic reconfiguration with bounded dense and implicit solves."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
 import torch
+from torch import Tensor, nn
 
 from nqs_torch._precision.failure import (
     NumericalSolverError,
@@ -13,6 +17,7 @@ from nqs_torch._precision.failure import (
     optional_collective,
 )
 from nqs_torch._precision.runtime import compute_operand_bytes
+from nqs_torch.distributed import SampleParallel
 from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
 from ..linalg import _symmetric_gram as symmetric_gram
@@ -23,8 +28,8 @@ from ._gram import (
 )
 from ._gram_solve import solve_shifted
 from ._ntk import factor_metadata, factored_minsr
-from ._qgt import QGT, diagonal_shift
-from ._sr_common import _derivatives, _EnergySR, _require_workspace
+from ._qgt import QGT, _Diagonal, diagonal_shift
+from ._sr_common import _derivatives, _EnergyRows, _EnergySR, _require_workspace, _WeightedRows
 from .solver import (
     SolveResult,
     relative_norm,
@@ -49,7 +54,7 @@ class MinSR(_EnergySR):
         default="auto", kw_only=True
     )
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
         if self.gram_storage not in ("replicated", "sharded", "auto"):
             raise ValueError("gram_storage must be 'replicated', 'sharded', or 'auto'")
@@ -78,7 +83,9 @@ class MinSR(_EnergySR):
             self.gram_storage == "replicated" and self.solver == self.preconditioner == "auto"
         )
 
-    def tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(
+        self, sizes: Sequence[int], rows: int, samples: int, ranks: int
+    ) -> tuple[str, int]:
         """Allow a blocked or implicit solve when the planned design exceeds the budget."""
         if self.gram_storage == "sharded":
             return "bounded", 24 * rows**2 * ranks
@@ -146,20 +153,22 @@ class MinSR(_EnergySR):
                 f"diag_shift={self.diag_shift}, check={reason})"
             )
 
-    def solve(self, qgt, centered_energy, *, counts=None):
+    def solve(
+        self, qgt: QGT, centered_energy: Tensor, *, counts: Sequence[int] | None = None
+    ) -> SolveResult:
         """Solve the realified sample-space system and check the primal residual."""
         return self._solve_target_with_force(qgt, self._energy_target(centered_energy), counts)[0]
 
     def solve_target(
         self,
-        qgt,
-        target,
+        qgt: QGT,
+        target: Tensor,
         *,
-        diag_scale=0.0,
-        diag_regularization=None,
-        counts=None,
-        euclidean=False,
-    ):
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+        counts: Sequence[int] | None = None,
+        euclidean: bool = False,
+    ) -> SolveResult:
         """Solve (G + diag(r)) v = rhs via the exact (whitened) dual system."""
         return self._solve_target_with_force(
             qgt,
@@ -356,16 +365,16 @@ class MinSR(_EnergySR):
 
     def direction_target(
         self,
-        model,
-        estimate,
-        target,
+        model: nn.Module,
+        estimate: _WeightedRows,
+        target: Tensor,
         *,
-        diag_scale=0.0,
-        diag_regularization=None,
-        chunk_size,
-        parallel,
-        euclidean=False,
-    ):
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+        chunk_size: int,
+        parallel: SampleParallel,
+        euclidean: bool = False,
+    ) -> tuple[SolveResult, Tensor]:
         """Solve the sample-space system for an explicit complex or real target."""
         if parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
@@ -423,7 +432,15 @@ class MinSR(_EnergySR):
         qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
         return self._solve_with_force(qgt, estimate.centered_values, counts)
 
-    def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+    def direction(
+        self,
+        model: nn.Module,
+        estimate: _EnergyRows,
+        gradient: Sequence[Tensor],
+        *,
+        chunk_size: int,
+        parallel: SampleParallel,
+    ) -> SolveResult:
         if parallel.group is not None and not coordinated():
             with coordination_scope(parallel, estimate.samples.configurations.device):
                 return self.direction(

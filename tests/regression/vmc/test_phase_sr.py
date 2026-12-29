@@ -43,11 +43,11 @@ def check_sr(device):
             MinSR(0.125, phase_scale=2.5),
             MatrixFreeSR(0.125, phase_scale=2.5, tolerance=1e-10),
         ):
-            opts = dict(chunk_size=3, parallel=SampleParallel())
+            parallel = SampleParallel()
             raw = (2 * ((d.mH * w) @ e).real,)
-            result = solver.direction(model, est, raw, **opts)
+            result = solver.direction(model, est, raw, chunk_size=3, parallel=parallel)
             torch.testing.assert_close(result.direction, expected, atol=1e-9, rtol=1e-9)
-            fused = solver._direction_with_force(model, est, **opts)
+            fused = solver._direction_with_force(model, est, chunk_size=3, parallel=parallel)
             assert fused is not None
             torch.testing.assert_close(fused[0].direction, expected, atol=1e-9, rtol=1e-9)
             torch.testing.assert_close(fused[1], rhs, atol=1e-10, rtol=1e-10)

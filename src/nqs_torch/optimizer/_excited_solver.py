@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from math import isfinite
 from operator import index
+from typing import NotRequired, Protocol, TypedDict, Unpack, overload
 
 import torch
 
@@ -215,6 +216,54 @@ def _bounded_minsr(
     residual = relative_residual(primal, vector, force)
     solver._check_primal(residual)
     return SolveResult(vector, residual, solution.iterations, solution.residual)
+
+
+class _Metric(Protocol):
+    def matvec(self, vector: torch.Tensor, /) -> torch.Tensor: ...
+
+
+class _Design(Protocol):
+    @property
+    def n_parameters(self) -> int: ...
+
+    def design_matrix(self) -> torch.Tensor: ...
+
+
+class _TangentSolver[T](Protocol):
+    def solve_tangent(
+        self,
+        *,
+        force: torch.Tensor,
+        tangent: T,
+        target: torch.Tensor | None,
+        parallel: SampleParallel,
+        memory_budget_bytes: int | None,
+    ) -> SolveResult: ...
+
+
+class _SolveInputs(TypedDict):
+    force: torch.Tensor
+    target: torch.Tensor | None
+    parallel: NotRequired[SampleParallel]
+    memory_budget_bytes: NotRequired[int | None]
+
+
+@overload
+def solve_natural_gradient(
+    preconditioner: MatrixFreeSR, *, tangent: _Metric | None, **options: Unpack[_SolveInputs]
+) -> SolveResult: ...
+
+
+@overload
+def solve_natural_gradient(
+    preconditioner: SR | MinSR, *, tangent: _Design | None, **options: Unpack[_SolveInputs]
+) -> SolveResult: ...
+
+
+@overload
+def solve_natural_gradient[T](
+    preconditioner: _TangentSolver[T], *, tangent: T, **options: Unpack[_SolveInputs]
+) -> SolveResult: ...
 
 
 def solve_natural_gradient(

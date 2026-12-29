@@ -1,22 +1,33 @@
 """Matrix-free stochastic reconfiguration and relative damping."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from struct import pack, unpack
-from typing import Literal
+from typing import Literal, Self, TypedDict
 
 import torch
+from torch import Tensor, nn
 
 from nqs_torch._precision.failure import before_collective, coordination_scope, optional_collective
 from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._log_derivatives import flatten
 
-from ._qgt import diagonal_shift, operator_shift
-from ._sr_common import _derivatives, _EnergySR
+from ._qgt import _Diagonal, diagonal_shift, operator_shift
+from ._sr_common import _derivatives, _EnergyRows, _EnergySR, _WeightedRows
 from .solver import (
     SolveResult,
     conjugate_gradient,
 )
+
+
+class _TraceCache(TypedDict):
+    scale: float
+    signature: tuple[int, int, int, int, int, int]
+    refreshes: int
+    step: int
 
 
 def _trace_cache(state, key):
@@ -75,22 +86,24 @@ class MatrixFreeSR(_EnergySR):
             check_every=4 if rhs.is_cuda and self.max_steps >= 4 else 1,
         )
 
-    def tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(
+        self, sizes: Sequence[int], rows: int, samples: int, ranks: int
+    ) -> tuple[str, int]:
         return "matrix_free", 0
 
     def propose_damping(
         self,
-        model,
-        estimate,
+        model: nn.Module,
+        estimate: _WeightedRows,
         *,
-        step,
-        state=None,
-        chunk_size=128,
-        parallel=None,
-        num_probes=8,
-        update_interval=10,
-        seed=0,
-    ):
+        step: int,
+        state: _TraceCache | None = None,
+        chunk_size: int = 128,
+        parallel: SampleParallel | None = None,
+        num_probes: int = 8,
+        update_interval: int = 10,
+        seed: int = 0,
+    ) -> tuple[Self, _TraceCache]:
         """Return a fixed-shift solver and a proposed Hutchinson cache for one MC update.
 
         Call with the number of committed updates. Save the returned mapping only
@@ -120,20 +133,20 @@ class MatrixFreeSR(_EnergySR):
                 fields[1:] = unpack(
                     "=11q", pack("=9q2d", *controls, self.diag_shift, previous or 0.0)
                 )
-            return derivatives, key, previous, refreshes, saved, cached_count
+            return derivatives, previous, refreshes, saved, cached_count
 
         ready, records = optional_collective(
             prepare, parallel, weights.device, metadata, metadata=metadata
         )
         assert ready is not None
-        derivatives, key, previous, refreshes, saved, cached_count = ready
+        derivatives, previous, refreshes, saved, cached_count = ready
         if any(row[1:] != records[0][1:] for row in records[1:]):
             raise ValueError("all ranks must agree on the trace cache and probe settings")
         counts = tuple(row[0] for row in records)
         count = sum(counts)
         if not count:
             raise ValueError("relative damping requires a nonempty global sample")
-        signature = (*key, count)
+        signature = (num_probes, update_interval, chunk_size, seed, derivatives.n_parameters, count)
         if count != cached_count:
             previous, refreshes = None, 0
         elif not 0 <= saved < step:
@@ -160,7 +173,7 @@ class MatrixFreeSR(_EnergySR):
         else:
             scale = previous
         shift = diagonal_shift(diagonal_shift(self.diag_shift) * scale)
-        return replace(self, damping_mode="absolute", diag_shift=shift), dict(
+        return replace(self, damping_mode="absolute", diag_shift=shift), _TraceCache(
             scale=scale, signature=signature, refreshes=refreshes, step=step
         )
 
@@ -182,15 +195,15 @@ class MatrixFreeSR(_EnergySR):
 
     def direction_target(
         self,
-        model,
-        estimate,
-        target,
+        model: nn.Module,
+        estimate: _WeightedRows,
+        target: Tensor,
         *,
-        diag_regularization=None,
-        chunk_size,
-        parallel,
-        euclidean=False,
-    ):
+        diag_regularization: _Diagonal = None,
+        chunk_size: int,
+        parallel: SampleParallel,
+        euclidean: bool = False,
+    ) -> tuple[SolveResult, Tensor]:
         """Solve (G + diag(r)) v = rhs matrix-free via chunked JVP/VJP."""
         derivatives = self._prepare(model, estimate, chunk_size)
         weights = estimate.weights
@@ -234,7 +247,15 @@ class MatrixFreeSR(_EnergySR):
             parallel=parallel,
         )
 
-    def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+    def direction(
+        self,
+        model: nn.Module,
+        estimate: _EnergyRows,
+        gradient: Sequence[Tensor],
+        *,
+        chunk_size: int,
+        parallel: SampleParallel,
+    ) -> SolveResult:
         if self.phase_scale != 1.0:
             return self.direction_target(
                 model,

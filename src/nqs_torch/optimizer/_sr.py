@@ -1,17 +1,22 @@
 """Parameter-space stochastic reconfiguration, including layer groups."""
 
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import accumulate
 from typing import Literal
 
 import torch
+from torch import Tensor, nn
 
 from nqs_torch._precision.failure import before_collective
+from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._log_derivatives import flatten
 
 from ._minsr import MinSR
 from ._qgt import QGT
-from ._sr_common import _derivatives, _EnergySR, _require_workspace
+from ._sr_common import _derivatives, _EnergyRows, _EnergySR, _require_workspace
 from .solver import (
     SolveResult,
     lsmr,
@@ -30,7 +35,7 @@ class SR(_EnergySR):
     tolerance: float = field(default=1e-8, kw_only=True)
     max_steps: int = field(default=100, kw_only=True)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
         if self.solver not in (None, "lsmr"):
             raise ValueError("SR solver must be None or 'lsmr'")
@@ -46,7 +51,9 @@ class SR(_EnergySR):
                 raise ValueError("layer_groups must partition consecutive trainable tensor indices")
             object.__setattr__(self, "layer_groups", groups)
 
-    def tangent_workspace(self, sizes, rows, samples, ranks):
+    def tangent_workspace(
+        self, sizes: Sequence[int], rows: int, samples: int, ranks: int
+    ) -> tuple[str, int]:
         """Estimate the largest parameter block while the real design is live."""
         width = sum(sizes)
         work = 0
@@ -146,7 +153,15 @@ class SR(_EnergySR):
             del block, columns, result
         return SolveResult(out, worst, iterations)
 
-    def direction(self, model, estimate, gradient, *, chunk_size, parallel):
+    def direction(
+        self,
+        model: nn.Module,
+        estimate: _EnergyRows,
+        gradient: Sequence[Tensor],
+        *,
+        chunk_size: int,
+        parallel: SampleParallel,
+    ) -> SolveResult:
         return self._solve(model, estimate, gradient, chunk_size, parallel)[0]
 
     def _direction_with_force(self, model, estimate, *, chunk_size, parallel):
