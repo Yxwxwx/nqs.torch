@@ -19,7 +19,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram, realify_residual
 
 from ..linalg import _symmetric_gram as symmetric_gram
-from ._gram_solve import pivot_operator, solve_column_gram
+from ._gram_solve import panel_operator, pivot_operator, solve_column_gram
 from ._matrix_free import MatrixFreeSR
 from ._minsr import MinSR
 from ._qgt import QGT, diagonal_shift, operator_shift, relative_shift
@@ -117,7 +117,9 @@ def _bounded_minsr(
                 )
             if solution is None:
                 potri, _ = optional_collective(pivot_operator, parallel, rhs.device, gram.blocks)
-                solution, _ = optional_collective(solve_column_gram, *args, potri)
+                block = gram.blocks[0]
+                diagonal = panel_operator(parallel, block, rhs[: len(block)])
+                solution, _ = optional_collective(solve_column_gram, *args, potri, diagonal)
             if solution is None:
                 gram = before_collective(gram.dense)
         if solution is not None:

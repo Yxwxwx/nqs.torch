@@ -7,6 +7,7 @@ import torch
 from .._backend import nvidia_arch
 from .._dispatch import (
     cholesky_panel_width,
+    native_panel_width,
     use_column_gram,
     use_gram_reductions,
     use_gram_refinement,
@@ -28,34 +29,58 @@ def _factor_workspace(matrix):
     return not (info.any() if info.ndim else info)
 
 
-def _panel_solve(work, rhs, width):
-    """Factor a private column-major matrix, using the third Gram buffer for updates."""
+def panel_operator(parallel, gram, rhs):
+    """Agree on one factorization when workers have different optional wheels."""
+    if not rhs.is_cuda or not native_panel_width(len(gram)):
+        return None
+
+    def resolve():
+        if not use_panel_cholesky(gram, rhs):
+            return None
+        from .._native import native_operator
+
+        return native_operator(gram.device, "cholesky_panel_")
+
+    return optional_collective(resolve, parallel, gram.device)[0]
+
+
+def _factor_private(work, rhs, width, diagonal):
+    """Factor a private column-major Gram, borrowing one square buffer for updates."""
+    n = len(work)
+    if diagonal is not None:
+        if tile := native_panel_width(n):
+            width = tile
+        else:
+            diagonal = None
+    if not width or work.stride(0) != 1 or not use_panel_cholesky(work, rhs):
+        return _factor_workspace(work)
     from .._kernels.triton.linalg.products import lower_product_
 
-    n = len(work)
-    status = rhs.new_empty((n + width - 1) // width, dtype=torch.int32)
+    status = work.new_empty((n + width - 1) // width, dtype=torch.int32)
     # Shorten the first panel so every trailing update has a multiple of 32 rows.
     trim = -n % 32
     lo = 0
     for step in range(len(status)):
         hi = min(n, (step + 1) * width - trim)
         diag = work[lo:hi, lo:hi]
-        torch.linalg.cholesky_ex(diag, out=(diag, status[step]))
+        if diagonal is None:
+            torch.linalg.cholesky_ex(diag, out=(diag, status[step]))
+        else:
+            diagonal(diag, status[step])
         if hi < n:
             panel = work[hi:, lo:hi]
             torch.linalg.solve_triangular(diag, panel.T, upper=False, out=panel.T)
             if not lower_product_(work[hi:, hi:], panel, 8 * n * n, subtract=True):
-                return None
+                return False
         lo = hi
-    return None if status.any() else _solve_factor(work, rhs)
+    return not status.any()
 
 
-def _solve_workspace(matrix, rhs):
-    width = cholesky_panel_width(len(rhs))
-    if width and matrix.stride(0) == 1 and use_panel_cholesky(matrix, rhs):
-        # Both reduced systems are checked against the original equation by the caller.
-        return _panel_solve(matrix, rhs, width)
-    return _solve_factor(matrix, rhs) if _factor_workspace(matrix) else None
+def _solve_workspace(matrix, rhs, width=None, diagonal=None):
+    # Both reduced systems are checked against the original equation by the caller.
+    if width is None:
+        width = cholesky_panel_width(len(rhs))
+    return _solve_factor(matrix, rhs) if _factor_private(matrix, rhs, width, diagonal) else None
 
 
 def _refine(factor, rhs, apply, limit, max_steps):
@@ -91,11 +116,11 @@ def refine_gram(gram, rhs, tolerance, max_steps):
     return _refine(factor, rhs, gram.mv, min(2e-13, tolerance * 0.01), max_steps)
 
 
-def _checked_panel_solve(gram, rhs, width, tolerance):
+def _checked_panel_solve(gram, rhs, width, tolerance, diagonal=None):
     if not use_panel_cholesky(gram, rhs):
         return None
     work = gram.T.clone(memory_format=torch.contiguous_format).T
-    result = _panel_solve(work, rhs, width)
+    result = _solve_workspace(work, rhs, width, diagonal)
     if result is not None and relative_norm(gram @ result - rhs, rhs) <= min(
         1e-11, 0.1 * tolerance
     ):
@@ -111,12 +136,15 @@ def solve_shifted(gram, rhs, parallel, method, tolerance, max_steps):
         )
         if result is not None:
             return result
-    elif rhs.is_cuda and (width := cholesky_panel_width(len(rhs))):
-        result, _ = optional_collective(
-            _checked_panel_solve, parallel, gram.device, gram, rhs, width, tolerance
-        )
-        if result is not None:
-            return result, 1
+    elif rhs.is_cuda:
+        width = cholesky_panel_width(len(rhs))
+        diagonal = panel_operator(parallel, gram, rhs)
+        if width or diagonal is not None:
+            result, _ = optional_collective(
+                _checked_panel_solve, parallel, gram.device, gram, rhs, width, tolerance, diagonal
+            )
+            if result is not None:
+                return result, 1
     return before_collective(positive_definite, gram, rhs), 1
 
 
@@ -242,13 +270,12 @@ def _inverse_pivot(factor, potri):
     return symmetric_gram(inverse.T)
 
 
-def _eliminate_column(blocks, scale, ridge, target, potri):
+def _eliminate_column(blocks, scale, ridge, target, potri, diagonal):
     k, n, _ = blocks.shape
-    first = blocks[0] * scale
-    first.diagonal().add_(ridge[0, 0])
-    factor, info = torch.linalg.cholesky_ex(first)
-    del first
-    if info != 0:
+    factor = blocks.new_empty(n, n).T
+    torch.mul(blocks[0], scale, out=factor)
+    factor.diagonal().add_(ridge[0, 0])
+    if not _factor_private(factor, target[:, 0], 0, diagonal):
         return None
     pivot = _inverse_pivot(factor, potri)
     del factor
@@ -260,7 +287,7 @@ def _eliminate_column(blocks, scale, ridge, target, potri):
     schur.diagonal(dim1=0, dim2=2).add_(blocks[1:].permute(1, 2, 0), alpha=scale)
     schur.diagonal(dim1=1, dim2=3).add_(ridge[1:, 1:, None])
     b = target[:, 1:] - (pivot @ target[:, 0])[:, None] * a
-    solution = _solve_workspace(schur.view((k - 1) * n, -1), b.T.flatten())
+    solution = _solve_workspace(schur.view((k - 1) * n, -1), b.T.flatten(), diagonal=diagonal)
     if solution is None:
         return None
     del schur
@@ -301,7 +328,9 @@ def _correct_columns(blocks, scale, ridge, target, max_steps):
 
 
 @torch.no_grad()
-def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0, refine=False):
+def solve_column_gram(
+    gram, rhs, shift, tolerance, potri=None, diagonal=None, *, max_steps=0, refine=False
+):
     """Solve in independent columns and verify the original regularized system."""
     blocks, w, scale = gram.blocks, gram.mixing, gram.scale
     k, n, _ = blocks.shape
@@ -321,7 +350,7 @@ def solve_column_gram(gram, rhs, shift, tolerance, potri=None, *, max_steps=0, r
     elif max_steps:
         result = _correct_columns(blocks, scale, ridge, target, max_steps)
     else:
-        result = _eliminate_column(blocks, scale, ridge, target, potri)
+        result = _eliminate_column(blocks, scale, ridge, target, potri, diagonal)
     if result is None:
         return None
     z, steps = result

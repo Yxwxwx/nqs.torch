@@ -17,7 +17,8 @@ def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
     from nqs_torch._native.build import _sources
 
     assert {p.name for p in set(_sources("modern")) - set(_sources("legacy"))} == {
-        "cholesky_bindings.cpp"
+        "cholesky_bindings.cpp",
+        "cholesky_panel.cu",
     }
 
     path = tmp_path / "manifest.json"

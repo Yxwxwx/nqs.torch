@@ -516,6 +516,11 @@ def use_triangular_solve(factor, rhs):
     return _large_fp64_system(factor, rhs)
 
 
+def native_panel_width(n):
+    """One FP64 diagonal tile per CUDA block on measured medium-sized systems."""
+    return 64 if 1536 <= n <= 4096 else 0
+
+
 def cholesky_panel_width(n):
     """Panel size for replicated FP64 systems, shared across ranks."""
     if large_factor_rows(n) or (3584 <= n <= 8192 and (n <= 4096 or n % 32 == 0)):

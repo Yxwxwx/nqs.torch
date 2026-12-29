@@ -64,7 +64,9 @@ def _sources(family):
         path for folder, names in _SOURCES.items() for path in _operator_sources(folder, names)
     ]
     if family == "modern":
-        files.extend(_operator_sources("csrc/cuda/linalg", ("cholesky_bindings.cpp",)))
+        files.extend(
+            _operator_sources("csrc/cuda/linalg", ("cholesky_bindings.cpp", "cholesky_panel.cu"))
+        )
     return files
 
 

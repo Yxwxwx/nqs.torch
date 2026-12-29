@@ -168,6 +168,38 @@ def test_weighted_gram_and_single_rhs_solve(distributed_device, monkeypatch):
 
 
 @pytest.mark.gpu
+def test_native_cholesky_uses_only_the_strided_lower_panel(native_namespace):
+    if native_namespace is None or not hasattr(native_namespace, "cholesky_panel_"):
+        pytest.skip("requires the native panel operator")
+    op = native_namespace.cholesky_panel_
+    gen = torch.Generator().manual_seed(118)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for n in (1, 17, 32, 33, 63, 64):
+            rows = torch.randn(n, 11, dtype=torch.float64, generator=gen)
+            matrix = rows @ rows.T + 0.5 * torch.eye(n, dtype=torch.float64)
+            work = torch.full((87, 80), torch.nan, device="cuda", dtype=torch.float64).T
+            part = work[3 : n + 3, 5 : n + 5]
+            part.copy_(matrix.masked_fill(torch.ones_like(matrix).triu(1).bool(), torch.nan))
+            status = torch.full((3,), -1, dtype=torch.int32, device="cuda")
+            op(part, status[1])
+            assert status.tolist() == [-1, 0, -1]
+            assert int(work.isfinite().sum()) == n * (n + 1) // 2
+            torch.testing.assert_close(
+                part.cpu().tril(), torch.linalg.cholesky(matrix), rtol=2e-13, atol=2e-13
+            )
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            part.copy_(torch.eye(64))
+            part[19, 19] = bad
+            op(part, status[0])
+            assert status[0] == 20
+        for invalid in (part.T, part.float(), work[:65, :65], part[:, :-1]):
+            with pytest.raises(RuntimeError, match="panel"):
+                op(invalid, status[0])
+        with pytest.raises(RuntimeError, match="status"):
+            op(part, status)
+
+
+@pytest.mark.gpu
 def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namespace):
     if native_namespace is None or not hasattr(native_namespace, "syrk_lower_"):
         pytest.skip("requires the native triangular Gram operator")
@@ -293,6 +325,18 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     assert _gram_solve.cholesky_panel_width(22529) == _gram_solve.cholesky_panel_width(8191) == 0
     result = _gram_solve._checked_panel_solve(matrix, rhs, width, 1e-8)
     torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
+    diagonal = _gram_solve.panel_operator(parallel, matrix, rhs)
+    if diagonal is not None:
+        native = _gram_solve._checked_panel_solve(matrix, rhs, width, 1e-8, diagonal)
+        torch.testing.assert_close(native, expected, atol=1e-11, rtol=1e-11)
+        assert _gram_solve._checked_panel_solve(matrix.T, rhs, width, 1e-18, diagonal) is None
+    with monkeypatch.context() as patch:
+        from nqs_torch import _native
+
+        patch.setattr(
+            _native, "native_operator", lambda *_: None if not parallel.rank else pytest.fail
+        )
+        assert _gram_solve.panel_operator(parallel, matrix, rhs) is None
     assert _gram_solve._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
     assert torch.equal(matrix, saved) and torch.equal(rhs, positions.sin())
     # Removing repeated centers changes the row count between updates.

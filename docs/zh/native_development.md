@@ -73,7 +73,7 @@ sign_or_phase, logabsdet = slogdet(matrices)
 
 ## 算子派发与数值保证
 
-- **cuBLAS SYRK 与 cuSOLVER Gram 加速。** 在 V100 与 RTX 4090 D 上，大规模对齐实数 `float64` `MinSR` 批次通过 cuBLAS SYRK + Triton 三角累加构造特征 Gram 而无需额外方阵工作区；RTX 4090 D 多态分块 `MinSR` 还可在私有列主序 FP64 Cholesky 因子上调用 `cusolverDnDpotri`（不可用时自动回退三角求解）。
+- **cuBLAS SYRK 与 cuSOLVER Gram 加速。** 在 V100 与 RTX 4090 D 上，大规模对齐实数 `float64` `MinSR` 批次通过 cuBLAS SYRK + Triton 三角累加构造特征 Gram 而无需额外方阵工作区；RTX 4090 D 多态分块 `MinSR` 还可在私有列主序 FP64 Cholesky 因子上调用 `cusolverDnDpotri`（不可用时自动回退三角求解）。 现代版扩展还包含单线程块的 FP64 Cholesky 分解，仅在 RTX 4090 D 的适用形状上自动启用。每个对角块最多 64 行，原地使用私有工作区的下三角。
 - **位压缩构型精确哈希去重。** 符合条件的位压缩占据批次通过全键精确 GPU 哈希表去重，使 `local_energy` 与 `apply_operator` 仅对唯一目标构型解码并调用波函数，再按原样本顺序归约。
 - **分子 `direct` 估计器分块（A100 与 RTX 4090 D）。** 限制稠密候选分块大小并在调用波函数前跨分块合并抽样邻居。
 - **批量 `slogdet`（SM70、SM80、SM89）。** 非求导模式下的 `float64` 与 `complex128` 批次按矩阵阶数和批大小在 PyTorch、warp 并行 / 多 warp 分块主元 LU 以及 cuBLAS 批量 LU + Triton 对数模/相位归约间自动选择。奇异矩阵在私有工作区复核并返回符号/相位 `0` 与 `logabsdet = -inf`；`requires_grad` 与 `torch.compile` 调用始终走 PyTorch 原生路径。
