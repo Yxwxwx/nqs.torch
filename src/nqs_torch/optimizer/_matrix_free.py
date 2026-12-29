@@ -1,12 +1,14 @@
 """Matrix-free stochastic reconfiguration and relative damping."""
 
 from dataclasses import dataclass, replace
+from struct import pack, unpack
 from typing import Literal
 
 import torch
 
-from nqs_torch._precision.failure import before_collective
+from nqs_torch._precision.failure import before_collective, coordination_scope, optional_collective
 from nqs_torch._precision.runtime import compute_operand_bytes
+from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._log_derivatives import flatten
 
 from ._qgt import diagonal_shift, operator_shift
@@ -15,6 +17,25 @@ from .solver import (
     SolveResult,
     conjugate_gradient,
 )
+
+
+def _trace_cache(state, key):
+    if state is None:
+        return None, 0, -1, 0
+    signature = state.get("signature", ())
+    if len(signature) != 6 or signature[:-1] != key:
+        return None, 0, -1, 0
+    count, saved, refreshes = signature[-1], state.get("step"), state.get("refreshes")
+    if (
+        type(refreshes) is not int
+        or refreshes < 1
+        or type(saved) is not int
+        or type(count) is not int
+        or count < 1
+        or "scale" not in state
+    ):
+        raise ValueError("invalid trace cache")
+    return diagonal_shift(state["scale"]), refreshes, saved, count
 
 
 @dataclass(frozen=True)
@@ -74,50 +95,68 @@ class MatrixFreeSR(_EnergySR):
 
         Call with the number of committed updates. Save the returned mapping only
         after a successful update. Rank-local rows concatenate in process order.
+        All ranks must use the same probe settings and active cache.
         """
-        from nqs_torch.distributed import SampleParallel
-
-        if self.damping_mode != "relative":
-            raise ValueError("propose_damping requires relative damping")
-        if any(type(v) is not int or v < 1 for v in (num_probes, update_interval, chunk_size)):
-            raise ValueError(
-                "probe count, update interval and chunk size must be positive integers"
-            )
-        if type(step) is not int or step < 0 or type(seed) is not int:
-            raise ValueError("expected a nonnegative integer step and integer seed")
         parallel = SampleParallel() if parallel is None else parallel
         weights = estimate.weights
-        derivatives = _derivatives(model, estimate, chunk_size)
-        counts = parallel.row_counts(len(weights), weights.device)
+        metadata = [len(weights)] + [0] * 11
+
+        def prepare(fields):
+            if self.damping_mode != "relative":
+                raise ValueError("propose_damping requires relative damping")
+            if any(type(v) is not int or v < 1 for v in (num_probes, update_interval, chunk_size)):
+                raise ValueError(
+                    "probe count, update interval and chunk size must be positive integers"
+                )
+            if type(step) is not int or step < 0 or type(seed) is not int:
+                raise ValueError("expected a nonnegative integer step and integer seed")
+            derivatives = _derivatives(model, estimate, chunk_size)
+            params = derivatives.n_parameters
+            key = (num_probes, update_interval, chunk_size, seed, params)
+            previous, refreshes, saved, cached_count = _trace_cache(state, key)
+            if parallel.group is not None:
+                # Send exact FP64 bits in the same integer all-gather as the row counts.
+                controls = (*key[:3], seed % 2**63, params, step, refreshes, saved, cached_count)
+                fields[1:] = unpack(
+                    "=11q", pack("=9q2d", *controls, self.diag_shift, previous or 0.0)
+                )
+            return derivatives, key, previous, refreshes, saved, cached_count
+
+        ready, records = optional_collective(
+            prepare, parallel, weights.device, metadata, metadata=metadata
+        )
+        assert ready is not None
+        derivatives, key, previous, refreshes, saved, cached_count = ready
+        if any(row[1:] != records[0][1:] for row in records[1:]):
+            raise ValueError("all ranks must agree on the trace cache and probe settings")
+        counts = tuple(row[0] for row in records)
         count = sum(counts)
         if not count:
             raise ValueError("relative damping requires a nonempty global sample")
-        signature = (num_probes, update_interval, chunk_size, seed, derivatives.n_parameters, count)
-        previous = None
-        refreshes = 0
-        if state is not None and state["signature"] == signature:
-            previous = diagonal_shift(state["scale"])
-            refreshes = state["refreshes"]
-            if type(refreshes) is not int or refreshes < 1 or state["step"] >= step:
-                raise ValueError("invalid trace cache or uncommitted step")
+        signature = (*key, count)
+        if count != cached_count:
+            previous, refreshes = None, 0
+        elif not 0 <= saved < step:
+            raise ValueError("invalid trace cache or uncommitted step")
         if previous is None or step % update_interval == 0:
-            generator = torch.Generator(device="cpu").manual_seed((seed + refreshes) % 2**63)
-            start = sum(counts[: parallel.rank])
-            root = weights.sqrt()
-            trace = weights.new_zeros((), dtype=torch.float64)
-            # Probe real and phase blocks separately, with O(N) workspace.
-            for _ in range(num_probes):
-                bits = torch.randint(2, (count,), generator=generator)
-                signs = bits.narrow(0, start, len(weights)).to(root).mul_(2).sub_(1)
-                weighted = root * signs
-                target = weighted - weights * parallel.sum_(weighted.sum())
-                for z in (target, 1j * target):
-                    v = parallel.sum_(flatten(before_collective(derivatives.adjoint, z)))
-                    trace.add_(v.dot(v))
-            scale = max(float(trace) / (num_probes * count), torch.finfo(torch.float64).tiny)
-            if previous is not None:
-                scale = previous**0.5 * scale**0.5
-            refreshes += 1
+            with coordination_scope(parallel, weights.device):
+                generator = torch.Generator(device="cpu").manual_seed((seed + refreshes) % 2**63)
+                start = sum(counts[: parallel.rank])
+                root = weights.sqrt()
+                trace = weights.new_zeros((), dtype=torch.float64)
+                # Probe real and phase blocks separately, with O(N) workspace.
+                for _ in range(num_probes):
+                    bits = torch.randint(2, (count,), generator=generator)
+                    signs = bits.narrow(0, start, len(weights)).to(root).mul_(2).sub_(1)
+                    weighted = root * signs
+                    target = weighted - weights * parallel.sum_(weighted.sum())
+                    for z in (target, 1j * target):
+                        v = parallel.sum_(flatten(before_collective(derivatives.adjoint, z)))
+                        trace.add_(v.dot(v))
+                scale = max(float(trace) / (num_probes * count), torch.finfo(torch.float64).tiny)
+                if previous is not None:
+                    scale = previous**0.5 * scale**0.5
+                refreshes += 1
         else:
             scale = previous
         shift = diagonal_shift(diagonal_shift(self.diag_shift) * scale)

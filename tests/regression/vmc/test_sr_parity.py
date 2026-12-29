@@ -767,3 +767,11 @@ def test_probe_cache(distributed_device):
     assert propose(11, proposal, seed=2)[1]["refreshes"] == 1
     with pytest.raises(ValueError, match="cache"):
         propose(10, proposal)
+    altered = cache.copy()
+    if not parallel.rank:
+        altered["scale"] *= 2
+    with pytest.raises(ValueError, match="all ranks"):
+        propose(1, altered)
+    with pytest.raises(ValueError, match="all ranks"):
+        propose(1, cache, seed=parallel.rank)
+    assert propose(1, cache) == (cached, next_state)
