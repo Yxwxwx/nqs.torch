@@ -559,7 +559,7 @@ class SpinAdaptedNNBF(nn.Module):
         return occupations, rows, basis_phase, inverse
 
     def shared_log_values(
-        self, x: torch.Tensor, *, cache: MutableMapping[object, object]
+        self, x: torch.Tensor, *, cache: MutableMapping[object, object] | None
     ) -> torch.Tensor | None:
         """Reuse only the integer input transform, never a state's orbital values."""
         if type(self) is not SpinAdaptedNNBF or self.execution != "auto":

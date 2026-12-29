@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from nqs_torch._wavefunction import wavefunction_logs
+from nqs_torch._wavefunction import _ar_component, _can_sample_ar, wavefunction_logs
 from nqs_torch.local_energy._action import ActionMethod, apply_operator
 from nqs_torch.models._refinement import (
     RefinedWavefunction,
@@ -259,7 +259,6 @@ def _assemble_exact_moments(
 def _sample_fit_rows(refiner, network, scales, prior, seed, device):
     """Use the normalized physical law for proposals and the raw columns for moments."""
     from nqs_torch.sampler._autoregressive import AutoregressiveSampler, _checked_log_normalizer
-    from nqs_torch.sampler._mixture import _ar_component, _can_sample_ar
 
     gen = _make_gen(device, _derive_seed(seed, "a_sample"))
     count = refiner.n_centers_a

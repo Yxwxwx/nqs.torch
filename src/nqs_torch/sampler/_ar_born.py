@@ -7,7 +7,7 @@ from typing import Literal
 import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective, coordination_scope
-from nqs_torch._wavefunction import amplitude_from_logs
+from nqs_torch._wavefunction import _ar_component, _can_sample_ar, amplitude_from_logs
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
@@ -16,7 +16,6 @@ from nqs_torch.wavefunction import log_born_normalizer, state_columns
 
 from ._autoregressive import AutoregressiveSampler, _Method
 from ._batches import TupleBatch, TupleSamplerState
-from ._mixture import _can_sample_ar
 
 
 def _volume(x, unit):
@@ -119,6 +118,7 @@ class AutoregressiveBorn:
             norm = log_born_normalizer(column, space=space, device=device)
             if norm is not None and (norm.ndim != 0 or float(norm) != 0):
                 raise ValueError("AR Born sampling requires individually normalized heads")
+        components = tuple(_ar_component(c) for c in components)
         k, sites = len(components), len(space.dims)
         self.diagnostics = dict(
             method=self.method,

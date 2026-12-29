@@ -11,12 +11,12 @@ from nqs_torch._precision.failure import (
     NumericalValueError,
     before_collective,
 )
+from nqs_torch._wavefunction import _can_sample_ar
 from nqs_torch.distributed import SampleParallel
 
 from ._batches import MeasureBatch, MeasureSamplerState
 from ._mixture import (
     _ARMixture,
-    _can_sample_ar,
     _eval_log_abs_components,
     _extract_components,
     _guide_identity,

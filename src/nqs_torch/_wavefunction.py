@@ -8,7 +8,22 @@ from ._module_guards import has_plain_tree
 from ._precision.failure import NumericalValueError, before_collective
 from ._precision.runtime import forward, precision_identity
 from .linalg import repeated_rows
-from .wavefunction import reusable_signed_logs
+from .wavefunction import conditional_log_probs, reusable_signed_logs, sample_physical_rows
+
+
+def _ar_component(module: torch.nn.Module) -> torch.nn.Module:
+    model = getattr(module, "model", None)
+    if hasattr(module, "verify_immutable") and isinstance(model, torch.nn.Module):
+        return _ar_component(model)
+    return module
+
+
+def _can_sample_ar(module: torch.nn.Module) -> bool:
+    raw = _ar_component(module)
+    return (
+        conditional_log_probs.resolve(raw) is not None
+        or sample_physical_rows.resolve(raw) is not None
+    )
 
 
 def _require(condition, message):

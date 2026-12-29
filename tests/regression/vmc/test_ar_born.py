@@ -10,7 +10,7 @@ from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
-from nqs_torch.models import SpinAdaptedTransformer, StateCollection
+from nqs_torch.models import SpinAdaptedTransformer, StateCollection, multistate_capabilities
 from nqs_torch.objective import NES, DirectAR
 from nqs_torch.optimizer import MinSR, solve_natural_gradient
 from nqs_torch.sampler import AutoregressiveBorn, GuidedMixture, MeasureBatch
@@ -104,6 +104,22 @@ def test_born_joint_law_and_persistent_refresh():
                 f.amplitude(batch.configurations.flatten(0, 1)).reshape(-1, 2, 2)
             ).logabsdet
             torch.testing.assert_close(batch.log_measure, 2 * truth, atol=1e-11, rtol=1e-11)
+    frozen = StateCollection([f.clone_frozen(i) for i in range(2)])
+    for model in (f, frozen):
+        cap = multistate_capabilities(model)
+        assert cap.all_ar_normalized and cap.ar_component_indices == cap.spin_adapted_indices == (
+            0,
+            1,
+        )
+    sample = AutoregressiveBorn()
+    batch, _ = sample.sample_tuples(H.space, frozen, n_tuples=16, generator=rng)
+    matrix = frozen.amplitude(batch.configurations.flatten(0, 1)).reshape(-1, 2, 2)
+    torch.testing.assert_close(
+        batch.log_measure, 2 * torch.linalg.det(matrix).abs().log(), atol=1e-11, rtol=1e-11
+    )
+    shifted = StateCollection([f.clone_frozen(0, log_scale_offset=0.5), f.states[1]])
+    with pytest.raises(ValueError, match="individually normalized"):
+        sample.sample_tuples(H.space, shifted, n_tuples=1, generator=rng)
     with pytest.raises(NumericalValueError, match="exhausted"):
         AutoregressiveBorn(max_proposals=1, proposal_margin=1e308).sample_tuples(
             H.space, f, n_tuples=2, generator=rng

@@ -122,6 +122,10 @@ def test_automatic_multihead_wrapper_preserves_external_row_operations():
         with pytest.raises(ValueError, match="multi-state"):
             shared_log_values(family, x, cache={External: x.float()})
 
+        rows = x.repeat(205, 1)
+        columns = as_multistate([family.state_view(0), family.state_view(1)])
+        torch.testing.assert_close(shared_log_values(columns, rows, cache=None), model(rows))
+
 
 def test_partial_linearization_with_frozen_parameter():
     class Model(torch.nn.Module):

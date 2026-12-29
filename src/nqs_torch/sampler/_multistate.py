@@ -13,6 +13,7 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
+from nqs_torch._wavefunction import _can_sample_ar
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import bounded_dimension
@@ -20,7 +21,6 @@ from nqs_torch.hilbert._configuration import bounded_dimension
 from ._batches import MeasureBatch, MeasureSamplerState, TupleBatch, TupleSamplerState
 from ._measure_chains import sample_measure
 from ._mixture import (
-    _can_sample_ar,
     _extract_components,
     _mixture_density,
     _resolve_guide,

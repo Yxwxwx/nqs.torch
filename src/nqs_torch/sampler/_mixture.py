@@ -6,8 +6,8 @@ from math import log
 
 import torch
 
-from nqs_torch._wavefunction import wavefunction_values
-from nqs_torch.wavefunction import conditional_log_probs, log_born_normalizer, sample_physical_rows
+from nqs_torch._wavefunction import _ar_component, wavefunction_values
+from nqs_torch.wavefunction import log_born_normalizer
 
 from ._autoregressive import AutoregressiveSampler
 
@@ -38,21 +38,6 @@ def _extract_components(target) -> list[torch.nn.Module]:
     if hasattr(target, "n_states") and hasattr(target, "state_view"):
         return [target.state_view(i) for i in range(int(target.n_states))]
     return [target]
-
-
-def _ar_component(module: torch.nn.Module) -> torch.nn.Module:
-    model = getattr(module, "model", None)
-    if hasattr(module, "verify_immutable") and isinstance(model, torch.nn.Module):
-        return _ar_component(model)
-    return module
-
-
-def _can_sample_ar(module: torch.nn.Module) -> bool:
-    raw = _ar_component(module)
-    return (
-        conditional_log_probs.resolve(raw) is not None
-        or sample_physical_rows.resolve(raw) is not None
-    )
 
 
 def _eval_log_abs_components(

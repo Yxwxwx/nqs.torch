@@ -14,6 +14,7 @@ from nqs_torch._precision.failure import (
     before_collective,
 )
 from nqs_torch._wavefunction import (
+    _can_sample_ar,
     amplitude_from_logs,
     column_log_peaks,
     equilibrate_nes_tuples,
@@ -28,7 +29,6 @@ from nqs_torch.linalg import repeated_rows
 from ._batches import TupleBatch, TupleSamplerState
 from ._mixture import (
     _ARMixture,
-    _can_sample_ar,
     _extract_components,
     _guide_identity,
     _guide_jump,

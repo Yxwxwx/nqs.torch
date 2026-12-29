@@ -27,6 +27,7 @@ class SpinAdaptedTransformer(nn.Module):
     equal probability for each legal next occupation at every prefix.
     """
 
+    spin_adapted: bool = True
     amplitude_supports_row_scale = True
     sample_log_reuse = True
     _coupling: torch.Tensor
