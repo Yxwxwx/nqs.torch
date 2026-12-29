@@ -36,8 +36,17 @@ __device__ __forceinline__ int pivot_lane(unsigned sync, int offset, bool live, 
 
 // Keep one row per lane. Eliminate in place and count pivot inversions without moving rows.
 using Complex = c10::complex<double>;
-template <int N>
-__global__ void small_complex_lu(const Complex* input, Complex* output, int count) {
+struct SpinTile {
+    const double* orbitals;
+    const int64_t* modes;
+    const int64_t* source;
+    double* logs;
+    int64_t rows;
+    int sets, sites, terms;
+};
+
+template <int N, bool Indexed = false>
+__global__ void small_complex_lu(const Complex* input, Complex* output, int count, SpinTile tile) {
     constexpr int width = N <= 4 ? 4 : N <= 8 ? 8 : 16;
     int lane = threadIdx.x % width, offset = threadIdx.x - lane;
     int matrix = blockIdx.x * (32 / width) + threadIdx.x / width;
@@ -46,9 +55,29 @@ __global__ void small_complex_lu(const Complex* input, Complex* output, int coun
     unsigned sync = ((1u << width) - 1u) << offset;
     double2 v[N];
     bool bad = false;
+    int row = 0;
+    int64_t orbital = 0;
+    if constexpr (Indexed) {
+        const int set = matrix / tile.terms;
+        row = set / tile.sets;
+        const int64_t source = tile.source[row];
+        bad = source < 0 || source >= tile.rows;
+        if (!bad)
+            orbital = (source * tile.sets + set % tile.sets) * tile.sites;
+    }
 #pragma unroll
     for (int i = 0; i < N; ++i) {
-        Complex z = lane < N ? input[(int64_t(matrix) * N + i) * N + lane] : Complex{};
+        Complex z{};
+        if constexpr (Indexed) {
+            const int64_t mode = tile.modes[int64_t(row) * N + i];
+            bad |= mode < 0 || mode >= 2 * tile.sites;
+            if (lane < N && !bad) {
+                const double a = tile.orbitals[(orbital + mode / 2) * N + lane];
+                z = input[(int64_t(matrix % tile.terms) * 2 + (mode & 1)) * N + lane] * a;
+            }
+        } else if (lane < N) {
+            z = input[(int64_t(matrix) * N + i) * N + lane];
+        }
         v[i] = {z.real(), z.imag()};
         bad |= !isfinite(v[i].x) || !isfinite(v[i].y);
     }
@@ -113,16 +142,22 @@ __global__ void small_complex_lu(const Complex* input, Complex* output, int coun
     }
     bool invalid = __any_sync(sync, bad);
     if (lane == 0) {
-        output[2 * matrix] = Complex(invalid ? CUDART_NAN : zero ? -CUDART_INF : logs, 0.);
-        output[2 * matrix + 1] =
-            invalid || zero ? Complex{} : Complex(a, b) * (parity & 1 ? -1. : 1.);
+        double logabs = invalid ? CUDART_NAN : zero ? -CUDART_INF : logs;
+        Complex phase = invalid || zero ? Complex{} : Complex(a, b) * (parity & 1 ? -1. : 1.);
+        if constexpr (Indexed) {
+            tile.logs[matrix] = logabs;
+            output[matrix] = phase;
+        } else {
+            output[2 * matrix] = Complex(logabs, 0.);
+            output[2 * matrix + 1] = phase;
+        }
     }
 }
 
 template <int N>
 void launch_complex(const Complex* a, Complex* out, int count, cudaStream_t stream) {
     constexpr int batch = N <= 4 ? 8 : N <= 8 ? 4 : 2;
-    small_complex_lu<N><<<(count + batch - 1) / batch, 32, 0, stream>>>(a, out, count);
+    small_complex_lu<N><<<(count + batch - 1) / batch, 32, 0, stream>>>(a, out, count, SpinTile{});
 }
 
 template <std::size_t... I>

@@ -657,11 +657,13 @@ class SpinAdaptedNNBF(nn.Module):
             else None
         )
         arch = nvidia_arch(x.device) if fast_rows else None
-        index_single = (
-            self._n_orbital_sets == 1
-            and rowwise
+        index_rows = (
+            rowwise
             and not torch.is_grad_enabled()
-            and (group_charges or arch == (8, 9))
+            and (
+                (self._n_orbital_sets == 1 and (group_charges or arch == (8, 9)))
+                or (factors.is_complex() and self.real_amplitudes and arch == (8, 9))
+            )
         )
         fast_rows = deduplicate or arch in {(7, 0), (8, 9)}
         project = not len(self._core_spin) and (
@@ -746,7 +748,7 @@ class SpinAdaptedNNBF(nn.Module):
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
             batch_scale = log_scale if scales is None else scales[ib]
             indexed = (
-                (can_group or index_single)
+                (can_group or index_rows)
                 and not len(self._core_spin)
                 and len(term_factors) <= term_chunk
             )
@@ -768,6 +770,7 @@ class SpinAdaptedNNBF(nn.Module):
                     batch_scale,
                     basis_phase,
                     budget,
+                    real_projection=real_projection,
                 )
                 if direct is not None:
                     result.append(direct)
@@ -788,6 +791,7 @@ class SpinAdaptedNNBF(nn.Module):
                         shift,
                         phase,
                         budget,
+                        real_projection=real_projection,
                     )
                     if direct is not None:
                         result.append(direct)

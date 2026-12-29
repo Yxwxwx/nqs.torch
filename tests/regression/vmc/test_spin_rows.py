@@ -439,15 +439,15 @@ def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monke
         forwards.append(len(x))
         return original(module, x, *args, **kwargs)
 
-    def fallback(spatial, occupied, *args):
+    def fallback(spatial, occupied, *args, **kwargs):
         tiles.append(len(occupied))
         assert args[-1] == budget
         return None
 
-    def probe(spatial, occupied, *args):
+    def probe(spatial, occupied, *args, **kwargs):
         tiles.append(len(occupied))
         assert args[-1] == budget
-        return indexed(spatial, occupied, *args)
+        return indexed(spatial, occupied, *args, **kwargs)
 
     groups = next(order.groups(ordered, len(rows)))
     monkeypatch.setattr(sa, "spatial_forward", record)

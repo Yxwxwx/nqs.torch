@@ -31,4 +31,8 @@ std::tuple<at::Tensor, at::Tensor> indexed_spin_slogdet(const at::Tensor& spatia
                                                         const at::Tensor& modes,
                                                         const at::Tensor& factors,
                                                         const at::Tensor& source);
+std::tuple<at::Tensor, at::Tensor> indexed_complex_slogdet(const at::Tensor& spatial,
+                                                           const at::Tensor& modes,
+                                                           const at::Tensor& factors,
+                                                           const at::Tensor& source);
 } // namespace nqs_torch

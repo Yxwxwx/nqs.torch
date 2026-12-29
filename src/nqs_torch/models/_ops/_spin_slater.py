@@ -240,25 +240,34 @@ def _weighted_sum(signs, logs, weights, phase, scale):
     return weighted_sum(signs, logs, weights, phase, scale)
 
 
-def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, budget):
+def indexed_spin_slater(
+    spatial, modes, source, factors, weights, scale, phase, budget, *, real_projection=False
+):
     """Fuse a complete inference tile with its occupied-row gather."""
     _, sets, _, n = spatial.shape
     matrices = len(modes) * sets * len(factors)
+    complex_plan = factors.dtype == torch.complex128
+    if complex_plan:
+        if not real_projection or nvidia_arch(spatial.device) != (8, 9) or factors.is_conj():
+            return None
+    elif factors.dtype != torch.float64 or (n > 11 and (source is None or sets == 1)):
+        return None
     if source is None:
         # Static sampler tiles have one orbital batch per row, including in CUDA graphs.
-        if not 64 <= len(modes) == len(spatial) or n > 11:
+        if not 64 <= len(modes) == len(spatial):
             return None
         budget -= len(modes) * 8
     if (
         not 8 <= n <= 16
         # On Ada the indexed kernel also avoids a separate LU reduction for short tails.
-        or (sets == 1 and (n > 11 or (matrices < 12288 and nvidia_arch(spatial.device) != (8, 9))))
+        or (sets == 1 and matrices < 12288 and nvidia_arch(spatial.device) != (8, 9))
         or spatial_tile_rows(spatial.device) is None
-        or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
+        or spatial.dtype != torch.float64
+        or factors.dtype != weights.dtype
         or torch.autograd.forward_ad._current_level >= 0
         or matrices > (2**31 - 1) // 16
         # LU lives in registers. Reserve polar intermediates and a contiguous spin plan.
-        or 128 * matrices + factors.nbytes > budget
+        or (256 if complex_plan else 128) * matrices + factors.nbytes > budget
         or not spatial.is_contiguous()
         or (source is not None and (not source.is_contiguous() or source.is_neg()))
         or not modes.is_contiguous()
@@ -269,10 +278,12 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         return None
     from nqs_torch._native import native_operator
 
-    op = native_operator(spatial.device, "indexed_spin_slogdet")
+    name = "indexed_complex_slogdet" if complex_plan else "indexed_spin_slogdet"
+    op = native_operator(spatial.device, name)
     if op is None:
         return None
-    group = sets
+    # Preserve set-by-set cancellation before the real Fourier projection.
+    group = 1 if complex_plan else sets
     if torch.are_deterministic_algorithms_enabled():
         # Ada's gathered LU rounds differently from the indexed warp solver.
         if nvidia_arch(spatial.device) == (8, 9):
@@ -289,13 +300,13 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
     if combined is not None:
         return combined
     width = min(group, sets) * len(factors)
-    total = spatial.new_zeros(len(modes))
+    total = signs.new_zeros(len(modes))
     peak = spatial.new_full((len(modes), 1), -torch.inf)
     for part, logabs in zip(signs.split(width, 1), logs.split(width, 1), strict=True):
         total, peak = accumulate_polar(
             total, peak, part, logabs, weights.repeat(part.size(1) // len(weights))
         )
-    value, peak = finish_sum(total, peak, scale)
+    value, peak = finish_sum(total.real, peak, scale)
     if phase is not None:
         value = value * phase
     return signed_log(value, peak[:, 0]) if scale is None else value

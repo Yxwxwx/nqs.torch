@@ -506,6 +506,51 @@ def test_indexed_spin_tiles(native_namespace):
         if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
             torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
+        if torch.cuda.get_device_capability() == (8, 9) and hasattr(
+            native_namespace, "indexed_complex_slogdet"
+        ):
+            plan = torch.complex(factors, factors.flip(1) - 1)
+            coeff = torch.complex(w, w.flip(0))
+            chosen = plan[torch.arange(len(w), device=a.device)[None, :, None], spin[:, None]]
+            z = (gathered[:, :, None] * chosen[:, None]).cpu()
+            ref = (torch.linalg.det(z) @ coeff.cpu()).sum(1).real * phase.cpu()
+            bound = 256 * sign.numel() + plan.nbytes
+            args = a, modes, src, plan, coeff, 24.0, phase
+            assert indexed_spin_slater(*args, bound) is None
+            assert indexed_spin_slater(*args, bound - 1, real_projection=True) is None
+            actual = indexed_spin_slater(*args, bound, real_projection=True)
+            assert actual is not None
+            torch.testing.assert_close(
+                actual.cpu(), ref * ref.new_tensor(-24.0).exp(), rtol=1e-10, atol=1e-10
+            )
+            if n == 16:
+                single = indexed_spin_slater(
+                    a[:, :1].contiguous(),
+                    modes,
+                    src,
+                    plan,
+                    coeff,
+                    24.0,
+                    phase,
+                    bound,
+                    real_projection=True,
+                )
+                assert single is not None
+                one = (torch.linalg.det(z[:, 0]) @ coeff.cpu()).real * phase.cpu()
+                torch.testing.assert_close(
+                    single.cpu(), one * one.new_tensor(-24.0).exp(), rtol=1e-10, atol=1e-10
+                )
+            complex_lu = native_namespace.indexed_complex_slogdet
+            signs, logs = complex_lu(a, modes, plan.conj(), src)
+            reference = torch.linalg.slogdet(z.conj())
+            torch.testing.assert_close(
+                (signs.cpu(), logs.cpu()),
+                tuple(t.flatten(1) for t in reference),
+                rtol=1e-11,
+                atol=1e-11,
+            )
+            with pytest.raises(RuntimeError):
+                complex_lu(a, modes, factors, src)
         if n <= 11:
             # Cover both block sizes of the indexed row kernel on Ada.
             for trial in (factors, torch.ones_like(factors)):

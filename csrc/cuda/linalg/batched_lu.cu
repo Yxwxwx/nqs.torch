@@ -501,13 +501,14 @@ __global__ void __launch_bounds__(128, (N <= 9 ? 4 : 3)) indexed_row_lu(
     logs[j] = invalid ? CUDART_NAN : diag[0];
 }
 
-template <bool Indexed>
+template <bool Indexed, bool ComplexFactors = false>
 std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at::Tensor& spins,
                                              const at::Tensor& factors, const at::Tensor& source) {
     TORCH_CHECK(spatial.is_cuda() && spatial.device() == spins.device() &&
                     spatial.device() == factors.device() && spatial.scalar_type() == at::kDouble &&
-                    factors.scalar_type() == at::kDouble && spins.scalar_type() == at::kLong,
-                "expected CUDA FP64 spatial rows and factors with int64 spin bits");
+                    factors.scalar_type() == (ComplexFactors ? at::kComplexDouble : at::kDouble) &&
+                    !factors.is_conj() && spins.scalar_type() == at::kLong,
+                "expected CUDA FP64 spatial rows, matching spin factors and int64 spin bits");
     for (auto t : {&spatial, &spins, &factors})
         TORCH_CHECK(t->is_contiguous() && !t->requires_grad() && !t->is_neg(),
                     "spin_slogdet needs contiguous inference storage");
@@ -531,12 +532,22 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
                     sets <= INT_MAX / terms && b <= (INT_MAX / 16) / terms / sets,
                 "invalid spin factors, spatial columns or half-warp grid size");
     c10::cuda::CUDAGuard guard(spatial.device());
-    auto signs = at::empty({b, sets * terms}, spatial.options());
-    auto logs = at::empty_like(signs);
+    auto signs = at::empty({b, sets * terms}, factors.options());
+    auto logs = at::empty({b, sets * terms}, spatial.options());
     if (b) {
         const int matrices = b * sets * terms;
         auto launch = [&](auto order) {
             constexpr int N = decltype(order)::value;
+            if constexpr (ComplexFactors) {
+                constexpr int batch = N <= 8 ? 4 : 2;
+                SpinTile tile{spatial.const_data_ptr<double>(), spins.const_data_ptr<int64_t>(),
+                              indices, logs.data_ptr<double>(), spatial.size(0),
+                              int(sets), int(sites), int(terms)};
+                small_complex_lu<N, true>
+                    <<<(matrices + batch - 1) / batch, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+                        factors.const_data_ptr<Complex>(), signs.data_ptr<Complex>(), matrices, tile);
+                return;
+            }
             if constexpr (Indexed && N <= 11) {
                 int threads = matrices >= 12288 ? 128 : 0;
                 if (matrices >= 3072) {
@@ -609,5 +620,12 @@ std::tuple<at::Tensor, at::Tensor> indexed_spin_slogdet(const at::Tensor& spatia
                                                         const at::Tensor& factors,
                                                         const at::Tensor& source) {
     return spin_impl<true>(spatial, modes, factors, source);
+}
+
+std::tuple<at::Tensor, at::Tensor> indexed_complex_slogdet(const at::Tensor& spatial,
+                                                           const at::Tensor& modes,
+                                                           const at::Tensor& factors,
+                                                           const at::Tensor& source) {
+    return spin_impl<true, true>(spatial, modes, factors, source);
 }
 } // namespace nqs_torch
