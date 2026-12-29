@@ -518,7 +518,7 @@ def use_triangular_solve(factor, rhs):
 
 def cholesky_panel_width(n):
     """Panel size for replicated FP64 systems, shared across ranks."""
-    if large_factor_rows(n) or (3584 <= n <= 8192 and n % 32 == 0):
+    if large_factor_rows(n) or (3584 <= n <= 8192 and (n <= 4096 or n % 32 == 0)):
         return 128 if n < 7168 else 256
     return 0
 
@@ -552,9 +552,9 @@ def large_factor_rows(n):
 
 
 def use_triangular_factors(device, n):
-    """Use cuBLAS SYRK for large, aligned sample Grams with replicated factors."""
+    """Use a single triangle for replicated factors, including variable Ada batch sizes."""
     return (
-        n % 128 == 0
+        (n % 128 == 0 or (3072 <= n <= 4096 and use_gram_reductions(device)))
         and (1792 <= n <= 8192 or (large_factor_rows(n) and use_gram_reductions(device)))
         and use_replicated_factors(device)
         and has_triton()

@@ -107,7 +107,7 @@ def _digits(x, shift=None):
     return digits, powers
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows", "cols", "lda"])
 def _panel(
     out, x, y, a, b, xp, yp, flags, rows, cols, H, lda, LOWER: tl.constexpr, RETRY: tl.constexpr
 ):
@@ -128,6 +128,11 @@ def _panel(
     else:
         destination = out + row[:, None] + col[None, :] * lda
     valid = row[:, None] >= col[None, :] if LOWER else tl.full((32, 16), 1, tl.int1)
+    if LOWER:
+        # Keep speculative tensor-core loads in bounds without padding the Gram.
+        valid &= row[:, None] < rows
+        row = tl.minimum(row, rows - 1)
+        col = tl.minimum(col, cols - 1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
         value = tl.zeros((32, 16), tl.float64)
@@ -165,14 +170,14 @@ def _panels(out, x, y, shift, grid, lda=None):
 def lower_product_(out, rows, workspace, *, subtract=False):
     """Fill a row-major lower triangle or update a column-major Cholesky submatrix."""
     n, width = rows.shape
-    if not n or n % 32 or not 32 <= width <= 1024 or out.shape != (n, n):
+    if not n or not 32 <= width <= 1024 or out.shape != (n, n):
         return False
     if subtract and (out.stride(0) != 1 or not n <= out.stride(1) < 2**31 // n):
         return False
     if not subtract and not out.is_contiguous():
         return False
     h = triton.cdiv(width, 64) * 64
-    grid = n // 32, n // 16
+    grid = triton.cdiv(n, 32), triton.cdiv(n, 16)
     # Charge a contiguous FP64 copy alongside the digits even for an aligned view.
     if n * (18 * h + 4) + grid[0] * grid[1] > workspace:
         return False

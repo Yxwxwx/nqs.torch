@@ -23,7 +23,7 @@ def mirror_lower_(matrix):
         _mirror_lower[(triton.cdiv(len(matrix), 32),) * 2](matrix, len(matrix), 32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _center(g, proj, mean, root_w, n, C: tl.constexpr, B: tl.constexpr):
     i = tl.program_id(1)
     j = tl.program_id(0) * B + tl.arange(0, B)
@@ -77,7 +77,7 @@ def principal_submatrix(gram, rows):
     return out.T
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _add_product(out, aa, dd, diag, n, bias: tl.constexpr, B: tl.constexpr):
     if tl.program_id(1) < tl.program_id(0):
         return
@@ -85,25 +85,30 @@ def _add_product(out, aa, dd, diag, n, bias: tl.constexpr, B: tl.constexpr):
     j = tl.program_id(0) * B + tl.arange(0, B)
     row = tl.maximum(i[:, None], j[None, :])
     col = tl.minimum(i[:, None], j[None, :])
-    d = tl.load(dd + row * n + col)
+    valid = row < n
+    d = tl.load(dd + row * n + col, valid, 0.0)
     a = tl.full((B, B), bias, tl.float64)
     if diag is not None:
         # The second SYRK overwrote only the diagonal of the first triangle.
-        a += tl.where(row == col, tl.load(diag + i)[:, None], tl.load(dd + col * n + row))
+        a += tl.where(
+            row == col,
+            tl.load(diag + i, i < n, 0.0)[:, None],
+            tl.load(dd + col * n + row, valid, 0.0),
+        )
     elif aa is not None:
-        a += tl.load(aa + row * n + col)
+        a += tl.load(aa + row * n + col, valid, 0.0)
     dst = out + i[:, None] * n + j[None, :]
-    tl.store(dst, tl.fma(a, d, tl.load(dst)))
+    tl.store(dst, tl.fma(a, d, tl.load(dst, valid, 0.0)), valid)
     if tl.program_id(1) != tl.program_id(0):
         dst = out + j[None, :] * n + i[:, None]
-        tl.store(dst, tl.fma(a, d, tl.load(dst)))
+        tl.store(dst, tl.fma(a, d, tl.load(dst, valid, 0.0)), valid)
 
 
 def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None, panel_bytes=0):
     """Add (A A^T + bias) * (D D^T) from two lower or two opposite triangles."""
     n = len(gram)
     if (
-        n % 32
+        not n
         or gram.shape != (n, n)
         or not gram.is_contiguous()
         or gram.requires_grad
@@ -146,7 +151,7 @@ def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None, panel_bytes=
             lower(aa, inputs)
     lower(dd, delta)
     with torch.cuda.device(gram.device):
-        _add_product[(n // 32, n // 32)](gram, aa, dd, diag, n, bias, 32)
+        _add_product[(triton.cdiv(n, 32),) * 2](gram, aa, dd, diag, n, bias, 32)
     return True
 
 

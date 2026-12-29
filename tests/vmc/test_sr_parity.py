@@ -212,8 +212,7 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
     from nqs_torch._kernels.triton.linalg.products import lower_product_
 
     generator = torch.Generator(device=device).manual_seed(2992)
-    n = 64
-    for width in (61, 192, 800, 1024):
+    for n, width in ((65, 61), (64, 192), (79, 800), (64, 1024)):
         rows = torch.randn((n, width + 7), dtype=torch.float64, generator=generator, device=device)[
             :, 3 : 3 + width
         ]
@@ -230,7 +229,8 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
         rows[8, 1] = float("nan")
         before = rows.clone()
         out = rows.new_full((n, n), -923.0)
-        budget = n * (18 * ((width + 63) // 64 * 64) + 4) + n * n // 512
+        flags = ((n + 31) // 32) * ((n + 15) // 16)
+        budget = n * (18 * ((width + 63) // 64 * 64) + 4) + flags
         assert not lower_product_(out, rows, budget - 1)
         assert not lower_product_(out, rows[:-1], budget)
         assert not lower_product_(out, rows[:, :31], budget)
@@ -268,7 +268,7 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     from nqs_torch.optimizer import _gram_solve
 
     parallel = SampleParallel(dist.group.WORLD)
-    n = 3616  # A final short panel.
+    n = 3617  # Both the first and last panels are short.
     positions = torch.arange(n, dtype=torch.float64, device=distributed_device)
     rhs = positions.sin()
     if not _gram_solve.use_panel_cholesky(rhs[:, None].expand(n, n), rhs):
@@ -287,6 +287,7 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     normal.diagonal().add_(shift)
     expected = (rhs - design @ torch.linalg.solve(normal, design.T @ rhs)) / shift
     width = _gram_solve.cholesky_panel_width(n)
+    assert width == 128
     assert _gram_solve.cholesky_panel_width(8224) == _gram_solve.cholesky_panel_width(22528) == 256
     assert _gram_solve.cholesky_panel_width(8225) == 256
     assert _gram_solve.cholesky_panel_width(22529) == _gram_solve.cholesky_panel_width(8191) == 0
@@ -409,6 +410,21 @@ def test_replicated_affine_gram_matches_explicit_jacobian(distributed_device, mo
     if torch.cuda.get_device_capability(device) == (8, 9):
         from nqs_torch._dispatch import initial_moment_scope
         from nqs_torch._kernels.triton.linalg import products
+
+        # Compressed chains change the leading dimension at every step.
+        rows = 3599
+        sample = torch.randn(rows, 155, generator=gen, device=device, dtype=torch.float64)
+        left, right = sample[:, 1:61], sample[:, 61:146]
+        reference = ((left @ left.T) + 2) * (right @ right.T) + 0.5
+        with initial_moment_scope(True):
+            assert _factor_gram_kernel(rows, device, parallel) is None
+        for scratch in (0, 8 * rows**2):
+            product = required(_factor_gram_kernel(rows, device, parallel, panel_bytes=scratch))
+            storage = left.new_full((rows**2 + 2,), 0.5)
+            target = storage[1:-1].view(rows, rows)
+            assert product(target, left, right, 2)
+            torch.testing.assert_close(target, reference, atol=2e-12, rtol=1e-12)
+            assert storage[0] == storage[-1] == 0.5
 
         live = n * (18 * 64 + 4) + n * n // 512
         data = torch.randn(n, 153, generator=gen, device=device, dtype=torch.float64)

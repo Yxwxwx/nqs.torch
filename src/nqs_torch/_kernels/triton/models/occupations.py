@@ -6,7 +6,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _spin_keys(codes, keys, phase, n, sites, parity, B: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     code = tl.load(codes + i, i < n, 0).to(tl.int64)
@@ -27,7 +27,7 @@ def _spin_keys(codes, keys, phase, n, sites, parity, B: tl.constexpr):
     tl.store(keys + i, ((a + b) << sites) | beta, i < n)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _decode_keys(keys, codes, n, sites, B: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     key = tl.load(keys + i, i < n, 0)
