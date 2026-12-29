@@ -383,7 +383,7 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    from nqs_torch.estimator import _refinement as msr
+    from nqs_torch.estimator import _refinement_moments as msr
 
     class _Table(torch.nn.Module):
         values: torch.Tensor
@@ -444,7 +444,8 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
         patch.object(msr, "apply_operator", _dense_act),
         patch.object(msr, "_sample_defensive_mh", _quad),
     ):
-        s_mc, k_mc, slices, _ = ref_r._assemble_mc_moments_a(
+        s_mc, k_mc, slices, _ = msr._assemble_mc_moments_a(
+            ref_r,
             ref_sparse=t_r,
             anc_sparse=z_r,
             frozen_net=f_r,
@@ -456,7 +457,8 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
             seed=19,
             device=torch.device("cpu"),
         )
-        s_ex, k_ex, _ = ref_r._assemble_exact_moments(
+        s_ex, k_ex, _ = msr._assemble_exact_moments(
+            ref_r,
             ref_sparse=t_r,
             anc_sparse=z_r,
             frozen_net=f_r,
@@ -491,7 +493,8 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
         patch.object(msr, "apply_operator", _dense_act),
         patch.object(msr, "_sample_defensive_mh", _quad),
     ):
-        sc_mc, kc_mc, _, _ = ref_c._assemble_mc_moments_a(
+        sc_mc, kc_mc, _, _ = msr._assemble_mc_moments_a(
+            ref_c,
             ref_sparse=t_c,
             anc_sparse=z_c,
             frozen_net=f_c,
@@ -503,7 +506,8 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
             seed=23,
             device=torch.device("cpu"),
         )
-        sc_ex, kc_ex, _ = ref_c._assemble_exact_moments(
+        sc_ex, kc_ex, _ = msr._assemble_exact_moments(
+            ref_c,
             ref_sparse=t_c,
             anc_sparse=z_c,
             frozen_net=f_c,
@@ -538,6 +542,48 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
     torch.testing.assert_close(ha, y)
     torch.testing.assert_close(hb, y)
 
+    # A real reference need not have a real action under a Hermitian H.
+    sparse = RefinedWavefunction(
+        H_c.space,
+        n_roots=1,
+        ref_rows=t_r.rows,
+        ref_keys=t_r.keys,
+        ref_values=t_r.values,
+        coef_ref=torch.ones(1, 1, dtype=torch.float64),
+    )
+    _, first, second = msr._evaluate_refined_action_pair(
+        sparse, H_c, x3, method="exact", threshold=0.0, n_draws=0, gen_a=None, gen_b=None
+    )
+    for estimate in (first, second):
+        torch.testing.assert_close(estimate, h_c[:, :1])
+
+    # Replay each weak estimator separately, including its final RNG position.
+    H4 = _build_h4_hamiltonian()
+    rows = H4.space.index.unrank(torch.arange(12))
+    table = _TableState(H4.space, torch.linspace(0.1, 1, H4.space.index.dimension))
+    wf = RefinedWavefunction(
+        H4.space, n_roots=1, network=table, coef_network=torch.ones(1, 1, dtype=torch.float64)
+    )
+    gens = [torch.Generator().manual_seed(i) for i in (18, 35)]
+    _, a, b = msr._evaluate_refined_action_pair(
+        wf,
+        H4,
+        rows,
+        method="semistochastic",
+        threshold=2.0,
+        n_draws=3,
+        gen_a=gens[0],
+        gen_b=gens[1],
+    )
+    assert not torch.equal(a, b)
+    for gen, result in zip(gens, (a, b), strict=True):
+        replay = torch.Generator().manual_seed(gen.initial_seed())
+        _, expected = msr._evaluate_refined_action(
+            wf, H4, rows, method="semistochastic", threshold=2.0, n_draws=3, generator=replay
+        )
+        torch.testing.assert_close(result, expected, atol=0, rtol=0)
+        assert torch.equal(gen.get_state(), replay.get_state())
+
     # Module reference vs module anchor must stay separated in NT vs N+
     ref_mod = _Table(torch.tensor([1.0, 0.0, 0.0], dtype=torch.float64))
     anc_mod = _Table(torch.tensor([0.0, 1.0, 0.0], dtype=torch.float64))
@@ -558,7 +604,7 @@ def test_msr_7_mh_hastings_nonuniform_and_non_eigenstate_mc():
     """Verifies Bug C (non-fermion MH Hastings ratio) and non-eigenstate MC diagnostics."""
     from types import SimpleNamespace
 
-    from nqs_torch.estimator import _refinement as msr
+    from nqs_torch.estimator import _refinement_moments as msr
 
     # 1. Non-fermion 3-state non-uniform prior 1-step stationarity
     space3 = SimpleNamespace(
@@ -632,7 +678,7 @@ def test_msr_8_quality_gates_fault_injection_and_outer_empty():
     """Fault injection proving V/B quality gates change selection and outer-empty returns unresolved."""
     from unittest.mock import patch
 
-    from nqs_torch.estimator import _refinement as msr
+    from nqs_torch.estimator import _refinement_moments as msr
 
     H = _build_h4_hamiltonian(81)
     T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0]], two_s=0)

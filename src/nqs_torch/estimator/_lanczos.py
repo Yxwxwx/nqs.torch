@@ -39,7 +39,7 @@ from nqs_torch.models._refinement import (
     freeze_wavefunction_module,
 )
 
-from ._refinement import (
+from ._defensive import (
     _DefensiveFermionPrior,
     _derive_seed,
     _make_gen,

@@ -34,8 +34,8 @@ from ._pt2 import PT2Estimate, stochastic_pt2
 from ._refinement import (
     ModelSpaceRefinement,
     ModelSpaceRefinementResult,
-    SparseBasis,
 )
+from ._sparse_basis import SparseBasis
 from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 
 __all__ = [
