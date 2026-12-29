@@ -84,7 +84,7 @@ def prefix_masks(x, table, width, last):
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "states"])
 def _condition(
     logits,
     nodes,

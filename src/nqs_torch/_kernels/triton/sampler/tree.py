@@ -6,7 +6,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _ratios(
     logs, counts, prob, complement, trials, n, s0, s1, sc, D: tl.constexpr, B: tl.constexpr
 ):
@@ -26,7 +26,7 @@ def _ratios(
     tl.store(trials + row, tl.load(counts + row * sc, valid, 0).to(tl.float64), valid)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _split(
     rare, complement, trials, out, n, col, D: tl.constexpr, LAST: tl.constexpr, B: tl.constexpr
 ):
@@ -59,7 +59,7 @@ def multinomial_counts(logs, counts, generator):
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["length", "ps"])
 def _children(
     prefix,
     count,
@@ -113,13 +113,13 @@ def children(prefix, counts, logs, logp, parent, token):
         parent.stride(0),
         token.stride(0),
         logp.stride(0),
-        triton.next_power_of_2(length + 1),
+        max(32, triton.next_power_of_2(length + 1)),
         num_warps=1,
     )
     return x, count, total
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["rows"])
 def _chosen(
     count, logs, x, total, rows, sx, ls, lt, D: tl.constexpr, B: tl.constexpr, K: tl.constexpr
 ):
