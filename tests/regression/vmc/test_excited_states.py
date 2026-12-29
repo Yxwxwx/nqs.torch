@@ -91,6 +91,25 @@ def _external_tangent_step(parallel, device):
     assert engine.iteration == 0
     torch.testing.assert_close(nn.utils.parameters_to_vector(model.parameters()), before)
     solver.invalid = False
+
+    def bad_history(optimizer, *_):
+        if parallel.rank == 0:
+            value = torch.ones(257, device=device, dtype=torch.float64)
+            value[97] = float("nan")
+            buffers = optimizer.state[next(model.parameters())]
+            limit = torch.finfo(torch.float64).max
+            buffers["finite"] = torch.tensor(
+                complex(limit, limit), device=device, dtype=torch.complex128
+            )
+            buffers["history"] = [value]
+
+    with (
+        engine.optimizer.register_step_post_hook(bad_history),
+        pytest.raises(NumericalFailure, match="history|another rank"),
+    ):
+        engine.step()
+    assert engine.iteration == 0 and not engine.optimizer.state
+    torch.testing.assert_close(nn.utils.parameters_to_vector(model.parameters()), before)
     report = engine.step()
     assert report.solver_residual is not None
     assert report.solver_residual < 1e-12 and report.solver_iterations == 1

@@ -46,6 +46,36 @@ class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
     pass
 
 
+@torch.no_grad()
+def _finite_flags(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """One flag per updated tensor, in input order on a single device."""
+    if (
+        tensors[0].is_cuda
+        and len(tensors) > 1
+        and all(
+            t.dtype
+            in (
+                torch.float16,
+                torch.bfloat16,
+                torch.float32,
+                torch.float64,
+                torch.complex64,
+                torch.complex128,
+            )
+            and t.is_contiguous()
+            and not t.is_conj()
+            and not t.is_neg()
+            for t in tensors
+        )
+    ):
+        # The modulus of a finite complex value can overflow. Check components separately.
+        values = [torch.view_as_real(t) if t.is_complex() else t for t in tensors]
+        return torch.stack(torch.ops.aten._foreach_norm(values, float("inf"))).isfinite()
+    if all(t.ndim == 0 for t in tensors):
+        return torch.stack(tensors).isfinite()
+    return torch.stack([torch.isfinite(t).all() for t in tensors])
+
+
 def _validate_module_and_optimizer_finite(
     model: torch.nn.Module, optimizer: torch.optim.Optimizer
 ) -> None:
@@ -53,8 +83,8 @@ def _validate_module_and_optimizer_finite(
     groups: dict[torch.device, list[tuple[str, object, torch.Tensor]]] = {}
 
     def check(kind, name, tensor):
-        if tensor.is_floating_point() or tensor.is_complex():
-            groups.setdefault(tensor.device, []).append((kind, name, torch.isfinite(tensor).all()))
+        if tensor.numel() and (tensor.is_floating_point() or tensor.is_complex()):
+            groups.setdefault(tensor.device, []).append((kind, name, tensor))
 
     for name, param in model.named_parameters():
         check("parameter", name, param)
@@ -64,7 +94,7 @@ def _validate_module_and_optimizer_finite(
         check("optimizer state", name, tensor)
 
     for group in groups.values():
-        valid = torch.stack([flag for _, _, flag in group]).tolist()
+        valid = _finite_flags([t for _, _, t in group]).tolist()
         if not all(valid):
             kind, name, _ = group[valid.index(False)]
             raise _InvalidExcitedUpdate(f"post-update nonfinite {kind} {name!r}")
