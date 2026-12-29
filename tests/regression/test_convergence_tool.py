@@ -36,7 +36,7 @@ def test_plateau_requires_a_complete_ordered_window(tmp_path):
 
 def test_plateau_reads_logged_metric_and_includes_last_observation(tmp_path):
     path = tmp_path / "run.jsonl"
-    with JSONLLogger(path, provenance={"seed": 5}) as log:
+    with JSONLLogger(path, provenance={"seed": 5, "type": "step"}) as log:
         for i, norm in [(1, 4.0), (11, 0.5), (12, 0.25)]:
             log(VMCStep(iteration=i, energy=-i, gradient_norm=norm, seconds=1.0))
 
