@@ -329,6 +329,42 @@ def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, 
 
 
 @pytest.mark.gpu
+def test_wide_gram_strided_tail_and_native_fallback(monkeypatch):
+    from nqs_torch import _native
+    from nqs_torch._dispatch import initial_moment_scope, use_wide_syrk
+    from nqs_torch.linalg import _symmetric_gram
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires Ada")
+    pytest.importorskip("triton")
+    device = torch.device("cuda", torch.cuda.current_device())
+    kernel = _native.native_operator(device, "syrk_lower_")
+    if kernel is None:
+        pytest.skip("optional cuBLAS bindings unavailable")
+    rng = torch.Generator(device=device).manual_seed(461)
+    x = torch.randn(1025, 65544, dtype=torch.float64, device=device, generator=rng)[:, :65539]
+    x[-1].zero_()
+    expected = x @ x.T
+    calls = []
+
+    def lower(out, rows):
+        calls.append(rows.shape)
+        out.fill_(float("nan"))
+        kernel(out, rows)
+
+    monkeypatch.setattr(_native, "native_operator", lambda *_: lower)
+    with initial_moment_scope(True):
+        assert not use_wide_syrk(x)
+    assert not use_wide_syrk(x.T)
+    result = _symmetric_gram(x)
+    assert calls == [x.shape]
+    assert torch.equal(result, result.T)
+    torch.testing.assert_close(result, expected, atol=1e-9, rtol=2e-12)
+    monkeypatch.setattr(_native, "native_operator", lambda *_: None)
+    torch.testing.assert_close(_symmetric_gram(x), expected, atol=1e-9, rtol=2e-12)
+
+
+@pytest.mark.gpu
 def test_cuda_minsr_tiles_factor_products_under_a_tight_workspace():
     for complex_phase, budget_mib in ((False, 23), (True, 75)):
         _check_tiled_factor_minsr("cuda", complex_phase, budget_mib)

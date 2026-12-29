@@ -569,6 +569,26 @@ def use_gram_products(device):
     return nvidia_arch(device) == (8, 9) and not _INITIAL_MOMENTS.get()
 
 
+def use_wide_syrk(matrix):
+    """Use one cuBLAS triangle for a wide real Jacobian on Ada."""
+    rows, width = matrix.shape
+    return (
+        matrix.is_cuda
+        and 1024 <= rows <= 2048
+        and 65536 <= width <= matrix.stride(0) < 2**31
+        and matrix.stride(1) == 1
+        and matrix.dtype == torch.float64
+        and not matrix.requires_grad
+        and not matrix.is_neg()
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not torch.are_deterministic_algorithms_enabled()
+        and use_gram_products(matrix.device)
+        and has_triton()
+    )
+
+
 def use_triton_gram_mix(psi, n, k):
     """The fused kernel uses signed int32 offsets into a dense (n*k)^2 matrix."""
     return (

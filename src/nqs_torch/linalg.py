@@ -2,7 +2,7 @@
 
 import torch
 
-from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet
+from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet, use_wide_syrk
 
 
 def _mirror_cpu_diagonal(tile):
@@ -19,6 +19,17 @@ def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
     if accumulate and out is None:
         raise ValueError("accumulating a Gram needs an output tensor")
     if block is None:
+        if out is None and use_wide_syrk(matrix):
+            from ._native import native_operator
+
+            syrk = native_operator(matrix.device, "syrk_lower_")
+            if syrk is not None:
+                from ._kernels.triton.linalg.gram import mirror_lower_
+
+                gram = matrix.new_empty((m, m))
+                syrk(gram, matrix)
+                mirror_lower_(gram)
+                return gram
         if m < 1024 or p < 512:
             if accumulate:
                 assert out is not None

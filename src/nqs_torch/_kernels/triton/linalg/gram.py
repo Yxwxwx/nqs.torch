@@ -6,6 +6,24 @@ import triton.language as tl
 
 
 @triton.jit
+def _mirror_lower(a, n, B: tl.constexpr):
+    row, col = tl.program_id(0), tl.program_id(1)
+    if row < col:
+        return
+    i = row * B + tl.arange(0, B)
+    j = col * B + tl.arange(0, B)
+    valid = (i[:, None] < n) & (j[None, :] < i[:, None])
+    tile = tl.load(a + i[:, None] * n + j[None, :], valid, 0.0)
+    tl.store(a + j[:, None] * n + i[None, :], tl.trans(tile), tl.trans(valid))
+
+
+def mirror_lower_(matrix):
+    """Fill the strict upper triangle in place without a second square buffer."""
+    with torch.cuda.device(matrix.device):
+        _mirror_lower[(triton.cdiv(len(matrix), 32),) * 2](matrix, len(matrix), 32)
+
+
+@triton.jit
 def _center(g, proj, mean, root_w, n, C: tl.constexpr, B: tl.constexpr):
     i = tl.program_id(1)
     j = tl.program_id(0) * B + tl.arange(0, B)
