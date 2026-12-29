@@ -1,5 +1,7 @@
 """Linear algebra for user-defined PyTorch wavefunctions."""
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from ._backend import has_triton
@@ -10,6 +12,12 @@ from ._dispatch import (
     use_wide_gram,
     wide_syrk_rows,
 )
+
+# PyTorch stubs name the two-field result after the alias torch.slogdet.
+if TYPE_CHECKING:
+    from torch.return_types import slogdet as _Slogdet
+else:
+    from torch.return_types import linalg_slogdet as _Slogdet
 
 
 def _mirror_cpu_diagonal(tile):
@@ -96,7 +104,7 @@ def repeated_rows(matrix: torch.Tensor, *, signed: bool = False) -> torch.Tensor
     return same.any(dim=-1)
 
 
-def slogdet(matrix):
+def slogdet(matrix: torch.Tensor) -> _Slogdet:
     """Return (sign or unit phase, logabsdet) for batches of square matrices.
 
     A loaded native extension can accelerate supported inference batches.
@@ -130,8 +138,7 @@ def slogdet(matrix):
             # For contiguous row-major input, factor its transpose without a copy.
             column_major = matrix if matrix.mT.is_contiguous() else matrix.contiguous().mT
             logabsdet, sign = determinant(column_major).unbind(-1)
-            # PyTorch generates this named return type at runtime.
-            return torch.return_types.linalg_slogdet((sign, logabsdet.real))  # pyright: ignore[reportAttributeAccessIssue]
+            return _Slogdet((sign, logabsdet.real))
     return torch.linalg.slogdet(matrix)
 
 
