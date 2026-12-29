@@ -1,12 +1,15 @@
 """Differentiable quimb tensor-network amplitudes with trainable real PyTorch coordinates."""
 
+from __future__ import annotations
+
 import json
 import math
 from collections import Counter
+from collections.abc import Hashable, Iterable, Sequence
 from copy import deepcopy
 from importlib.metadata import version
 from operator import index
-from typing import cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 import torch
@@ -16,6 +19,30 @@ from nqs_torch._module_guards import has_plain_forward, has_plain_tree
 from nqs_torch._quimb._boundary import BoundaryMPS
 from nqs_torch._quimb._contraction import DenseContraction, polar
 from nqs_torch._wavefunction import _require, scale_amplitude
+from nqs_torch.hilbert import Space
+from nqs_torch.wavefunction import PreparedNeighbors, _DecodeSession
+
+if TYPE_CHECKING:
+    from nqs_torch._quimb import TensorNetwork
+
+    type _SiteBasis = Sequence[Sequence[tuple[int, int]]]
+
+    class _MPSSession(_DecodeSession, Protocol):
+        log_normalizer: torch.Tensor
+
+    class _Conditional(Protocol):
+        def __call__(self, prefix: torch.Tensor, *, site: int) -> torch.Tensor: ...
+
+    class _Prepare(Protocol):
+        def __call__(
+            self, *, space: Space, device: str | torch.device, cache: str, memory_budget_bytes: int
+        ) -> _MPSSession: ...
+
+    class _Normalizer(Protocol):
+        def __call__(self, *, space: Space, device: str | torch.device) -> torch.Tensor: ...
+
+    class _Neighbors(Protocol):
+        def __call__(self, x: torch.Tensor, *, n_neighbors: int) -> PreparedNeighbors | None: ...
 
 
 def _scaled_output(value, scale, shift):
@@ -35,18 +62,18 @@ class TensorNetworkWavefunction(nn.Module):
 
     def __init__(
         self,
-        space,
-        tn,
+        space: Space,
+        tn: TensorNetwork,
         *,
-        site_inds,
-        site_basis=None,
-        trainable=True,
-        dtype=torch.float64,
-        device=None,
-        optimize="auto",
-        boundary_chi=None,
-        memory_budget_bytes=2 << 30,
-    ):
+        site_inds: Iterable[Hashable],
+        site_basis: _SiteBasis | None = None,
+        trainable: bool = True,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+        optimize: str = "auto",
+        boundary_chi: int | None = None,
+        memory_budget_bytes: int = 2 << 30,
+    ) -> None:
         super().__init__()
         import quimb.tensor as qtn  # pyright: ignore[reportMissingImports]
 
@@ -58,7 +85,7 @@ class TensorNetworkWavefunction(nn.Module):
             if isinstance(boundary_chi, bool) or index(boundary_chi) < 1:
                 raise ValueError("boundary_chi must be a positive integer")
             boundary_chi = index(boundary_chi)
-        self.space = space
+        self.space: Space = space
         self._budget = index(memory_budget_bytes)
         if self._budget <= 0:
             raise ValueError("memory budget must be positive")
@@ -168,7 +195,7 @@ class TensorNetworkWavefunction(nn.Module):
         self._exponent = float(tn.exponent) * math.log(10)
         if not math.isfinite(self._exponent):
             raise ValueError("the quimb network exponent must be finite")
-        self.boundary_chi = boundary_chi
+        self.boundary_chi: int | None = boundary_chi
         if boundary_chi is not None:
             self._plan = BoundaryMPS(
                 tn,
@@ -193,10 +220,10 @@ class TensorNetworkWavefunction(nn.Module):
                     if i == len(inds) - 1:
                         dims.append(1)
                     self._mps_shapes.append(tuple(dims))
-                self.conditional_log_probs = self._conditional
-                self.prepare_autoregressive = self._prepare
-                self.log_born_normalizer = self._normalizer
-                self.prepare_neighbors = self._neighbors
+                self.conditional_log_probs: _Conditional = self._conditional
+                self.prepare_autoregressive: _Prepare = self._prepare
+                self.log_born_normalizer: _Normalizer = self._normalizer
+                self.prepare_neighbors: _Neighbors = self._neighbors
             # Tiny chains spend more time in GEMM setup and differentiation than
             # moving physical slices. Keep cotengra's tensor plan in that regime.
             if (
@@ -240,13 +267,13 @@ class TensorNetworkWavefunction(nn.Module):
         self._description = json.dumps(description, sort_keys=True, allow_nan=False)
 
     @property
-    def memory_budget_bytes(self):
+    def memory_budget_bytes(self) -> int:
         return self._budget
 
-    def get_extra_state(self):
+    def get_extra_state(self) -> dict[str, object]:
         return json.loads(self._description)
 
-    def set_extra_state(self, state):
+    def set_extra_state(self, state: object) -> None:
         if state != self.get_extra_state():
             raise ValueError(
                 "checkpoint tensor-network topology, basis or parameter layout differs"
@@ -280,7 +307,7 @@ class TensorNetworkWavefunction(nn.Module):
         return self._plan(arrays, states, self._exponent)
 
     @torch.no_grad()
-    def boundary_error(self, x):
+    def boundary_error(self, x: torch.Tensor) -> torch.Tensor:
         """Largest relative discarded squared norm per row absorption, one value per sample."""
         if self.boundary_chi is None:
             raise ValueError("boundary_error requires boundary_chi")
@@ -365,12 +392,12 @@ class TensorNetworkWavefunction(nn.Module):
         scale = scales[0] if len(scales) == 1 else torch.cat(scales)
         return _scaled_output(raw, scale.index_select(0, selection), log_scale)
 
-    def real_log_derivatives(self):
+    def real_log_derivatives(self) -> bool:
         return (
             type(self) is TensorNetworkWavefunction and not self._complex and has_plain_tree(self)
         )
 
-    def _neighbors(self, x, *, n_neighbors):
+    def _neighbors(self, x: torch.Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
         from nqs_torch._quimb._neighbors import prepare
 
         if type(self) is not TensorNetworkWavefunction or not has_plain_forward(self):
@@ -382,7 +409,9 @@ class TensorNetworkWavefunction(nn.Module):
         return prepare(self, x, n_neighbors=n_neighbors)
 
     @torch.no_grad()
-    def _prepare(self, *, space, device, cache, memory_budget_bytes):
+    def _prepare(
+        self, *, space: Space, device: str | torch.device, cache: str, memory_budget_bytes: int
+    ) -> _MPSSession:
         from nqs_torch._quimb._sampling import MPSSession
 
         device = torch.device(device)
@@ -395,7 +424,7 @@ class TensorNetworkWavefunction(nn.Module):
             raise ValueError("MPS sampling must use the model's Space and device")
         return MPSSession(self, device, cache, memory_budget_bytes)
 
-    def _normalizer(self, *, space, device):
+    def _normalizer(self, *, space: Space, device: str | torch.device) -> torch.Tensor:
         session = self._prepare(
             space=space, device=device, cache="none", memory_budget_bytes=self._budget
         )
@@ -405,7 +434,7 @@ class TensorNetworkWavefunction(nn.Module):
             session.close()
 
     @torch.no_grad()
-    def _conditional(self, prefix, *, site):
+    def _conditional(self, prefix: torch.Tensor, *, site: int) -> torch.Tensor:
         session = self._prepare(
             space=self.space, device=prefix.device, cache="none", memory_budget_bytes=self._budget
         )
@@ -414,9 +443,9 @@ class TensorNetworkWavefunction(nn.Module):
         finally:
             session.close()
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self._evaluate(x, None)
 
-    def amplitude(self, x, *, log_scale):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor) -> torch.Tensor:
         """Return exp(-log_scale) times the actual amplitude, including its node derivative."""
         return self._evaluate(x, log_scale)

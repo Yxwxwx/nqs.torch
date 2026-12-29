@@ -50,7 +50,9 @@ def main():
     # B. Multiply a trainable quimb MPS by a zero-initialized neural correlator.
     mps = qtn.MPS_rand_state(length, 4, dtype="float64", seed=7)
     mps.apply_to_arrays(abs)  # Start with positive amplitudes for this sign-free Hamiltonian.
-    tn = TensorNetworkWavefunction(H.space, mps, site_inds=mps.site_inds, trainable=True)
+    sites = mps.site_inds
+    assert sites is not None
+    tn = TensorNetworkWavefunction(H.space, mps, site_inds=sites, trainable=True)
     model = ProductWavefunction(tn, Correlator(length))
     sampler = MetropolisSampler(H.space, n_chains=32, n_discard=4)
     state = MCState(sampler, model, n_samples=256, seed=42)

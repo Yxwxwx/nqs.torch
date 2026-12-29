@@ -187,9 +187,9 @@ def test_real_min_sr_matches_full_complex_design():
     weights = torch.arange(1, 8, dtype=torch.float64) / 28
     energy = torch.randn(7, dtype=torch.complex128)
     derivatives = LogDerivatives(model, x, chunk_size=3)
-    model.correction.compress_tokens = False
-    ref = QGT(derivatives.jacobian(), weights)
-    model.correction.compress_tokens = True
+    with patch.object(model.correction, "compress_tokens", False):
+        ref = QGT(derivatives.jacobian(), weights)
+    assert model.correction.compress_tokens
     assert real_log_derivatives(model)
     solver = MinSR(0.01)
     actual, counts = solver._dense_qgt(derivatives, SimpleNamespace(weights=weights), ref.parallel)

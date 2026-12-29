@@ -1,7 +1,10 @@
 """Configuration-dependent tensor backflow, following Du, Chen and Chan."""
 
+from __future__ import annotations
+
 from collections import defaultdict
-from typing import Any
+from collections.abc import Hashable, Iterable, Sequence
+from typing import TYPE_CHECKING, TypedDict, Unpack
 
 import torch
 from torch import nn
@@ -9,8 +12,24 @@ from torch.nn import functional as F
 
 from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._quimb._mps import MPSContraction
+from nqs_torch.hilbert import Space
 
+from ._ops import _Factory
 from .tensor_network import TensorNetworkWavefunction
+
+if TYPE_CHECKING:
+    from nqs_torch._quimb import TensorNetwork
+
+    from .tensor_network import _SiteBasis
+
+    class _NetworkOptions(TypedDict, total=False):
+        site_basis: _SiteBasis | None
+        trainable: bool
+        dtype: torch.dtype
+        device: torch.device | str | None
+        optimize: str
+        boundary_chi: int | None
+        memory_budget_bytes: int
 
 
 class _Heads(nn.Module):
@@ -27,29 +46,31 @@ class _Heads(nn.Module):
 
 
 class _TensorBackflow(nn.Module):
-    def __init__(self, dims, sizes, width, device):
+    def __init__(
+        self, dims: Sequence[int], sizes: Sequence[int], width: int, device: torch.device
+    ) -> None:
         super().__init__()
         if width < 1:
             raise ValueError("hidden_size must be positive")
-        factory: dict[str, Any] = dict(device=device, dtype=torch.float64)
-        self.embed = nn.Embedding(max(dims), 16, **factory)
-        self.qkv = nn.Linear(16, 48, bias=False, **factory)
-        self.output = nn.Linear(16, 16, bias=False, **factory)
-        self.norm = nn.LayerNorm(16, **factory)
+        factory: _Factory = {"device": device, "dtype": torch.float64}
+        self.embed: nn.Embedding = nn.Embedding(max(dims), 16, **factory)
+        self.qkv: nn.Linear = nn.Linear(16, 48, bias=False, **factory)
+        self.output: nn.Linear = nn.Linear(16, 16, bias=False, **factory)
+        self.norm: nn.LayerNorm = nn.LayerNorm(16, **factory)
         groups = defaultdict(list)
         for i, size in enumerate(sizes):
             groups[size].append(i)
-        self.width = width
-        self.sites = tuple(tuple(g) for g in groups.values())
-        self.input = nn.Linear(16 * len(dims), width * len(sizes), **factory)
+        self.width: int = width
+        self.sites: tuple[tuple[int, ...], ...] = tuple(tuple(g) for g in groups.values())
+        self.input: nn.Linear = nn.Linear(16 * len(dims), width * len(sizes), **factory)
         nn.init.normal_(self.input.weight, std=0.005)
         nn.init.zeros_(self.input.bias)
-        self.heads = nn.ModuleList(
+        self.heads: nn.ModuleList = nn.ModuleList(
             _Heads(len(g), width, size, factory) for size, g in groups.items()
         )
-        self.compress_tokens = 2 * max(dims) <= len(dims)
+        self.compress_tokens: bool = 2 * max(dims) <= len(dims)
         tokens = max(dims) if self.compress_tokens else len(dims)
-        self.row_bytes = 8 * (16 * tokens**2 + 256 * len(dims) + 6 * width * len(sizes))
+        self.row_bytes: int = 8 * (16 * tokens**2 + 256 * len(dims) + 6 * width * len(sizes))
 
     def forward(self, x):
         # Without positional embeddings, equal IDs have identical Q, K, V.
@@ -89,14 +110,23 @@ class NeuralTensorNetwork(TensorNetworkWavefunction):
 
     _conditioned = True
 
-    def __init__(self, space, tn, *, site_inds, hidden_size=16, correction=None, **kwargs):
+    def __init__(
+        self,
+        space: Space,
+        tn: TensorNetwork,
+        *,
+        site_inds: Iterable[Hashable],
+        hidden_size: int = 16,
+        correction: nn.Module | None = None,
+        **kwargs: Unpack[_NetworkOptions],
+    ) -> None:
         super().__init__(space, tn, site_inds=site_inds, **kwargs)
         arrays = self._arrays()
-        self.tensor_sizes = tuple(
+        self.tensor_sizes: tuple[int, ...] = tuple(
             sum(v.numel() for v in a.values()) if isinstance(a, dict) else a.numel() for a in arrays
         )
         device = getattr(self, self._leaves[0][0]).device
-        self.correction = (
+        self.correction: nn.Module = (
             correction
             if correction is not None
             else _TensorBackflow(space.dims, self.tensor_sizes, hidden_size, device)
@@ -106,7 +136,7 @@ class NeuralTensorNetwork(TensorNetworkWavefunction):
             raise ValueError("correction row_bytes must be a nonnegative integer")
         self._extra_row_bytes = 64 * sum(self.tensor_sizes) + workspace
 
-    def real_log_derivatives(self):
+    def real_log_derivatives(self) -> bool:
         return (
             type(self) is NeuralTensorNetwork
             and not self._complex
