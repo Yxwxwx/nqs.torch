@@ -24,6 +24,7 @@ from ._transformer_decode import (
     _DecodeSession,
     _mixed_decode_projection,
     _mixed_projection,
+    _reference_normalization,
     _reference_projection,
 )
 from .autoregressive import Autoregressive, _normalized
@@ -278,7 +279,7 @@ class _Decoder(nn.Module):
                 query_rows=queries if final else None,
                 project=_reference_projection,
             )
-        hidden = self.head[0](x[:, 0])
+        hidden = _reference_normalization(x[:, 0], self.head[0])
         partial_logits = self.head[1](hidden)
         logits = partial_logits.new_zeros((len(positions), partial_logits.shape[1]))
         logits.index_copy_(0, queries, partial_logits)

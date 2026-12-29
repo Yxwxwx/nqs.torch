@@ -42,7 +42,7 @@ def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
     return dense(linear, normalized, activation=nn.functional.gelu if gelu else None)
 
 
-def _reference_projection(x, norm, linear, *, gelu=False):
+def _reference_normalization(x, norm):
     weight, bias = norm.weight, norm.bias
     if weight.shape == bias.shape == (x.shape[-1],) and all(
         tensor.device == x.device
@@ -53,10 +53,12 @@ def _reference_projection(x, norm, linear, *, gelu=False):
     ):
         from nqs_torch._kernels.triton.models.normalization import normalize
 
-        x = normalize(x, weight, bias, norm.eps, torch.float64)
-    else:
-        x = norm(x)
-    x = linear(x)
+        return normalize(x, weight, bias, norm.eps, torch.float64)
+    return norm(x)
+
+
+def _reference_projection(x, norm, linear, *, gelu=False):
+    x = linear(_reference_normalization(x, norm))
     return nn.functional.gelu(x) if gelu else x
 
 

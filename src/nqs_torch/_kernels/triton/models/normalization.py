@@ -7,8 +7,10 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from nqs_torch._backend import nvidia_arch
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["rows"])
 def _normalize(
     inputs,
     weight,
@@ -45,8 +47,10 @@ def normalize(inputs, weight, bias, eps, output_dtype):
     if rows:
         # Carry the original FP64 epsilon through Triton's scalar launch ABI.
         eps_bits = unpack("<q", pack("<d", eps))[0]
+        # A single warp keeps a 128-wide Ada reduction in registers.
+        tile = 1 if width == 128 and nvidia_arch(inputs.device) == (8, 9) else 4
         with torch.cuda.device(inputs.device):
-            _normalize[(triton.cdiv(rows, 4),)](
+            _normalize[(triton.cdiv(rows, tile),)](
                 inputs,
                 weight,
                 bias,
@@ -55,8 +59,8 @@ def normalize(inputs, weight, bias, eps, output_dtype):
                 eps_bits,
                 width,
                 triton.next_power_of_2(width),
-                4,
-                num_warps=4,
+                tile,
+                num_warps=tile,
                 enable_fp_fusion=False,
             )
     return out
