@@ -13,7 +13,7 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
-from nqs_torch._wavefunction import model_device, scale_amplitude
+from nqs_torch._wavefunction import global_column_scales, model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy._action import (
@@ -24,7 +24,7 @@ from nqs_torch.local_energy._action import (
 )
 from nqs_torch.sampler import TupleBatch
 
-from ._cross_state import _column_log_scales, _eval_family_amplitudes_frozen, _wrap_states
+from ._cross_state import _eval_family_amplitudes_frozen, _wrap_states
 
 
 @dataclass(frozen=True)
@@ -154,7 +154,7 @@ def estimate_nes_matrix(
     with scope:
         for block_id in range(1 if fixed else n_blocks):
             if isinstance(sampling, TupleBatch):
-                batch = sampling
+                batch = before_collective(sampling.to, device)
                 rate = None
             else:
                 target = n_tuples // n_blocks + int(block_id < n_tuples % n_blocks)
@@ -197,7 +197,9 @@ def estimate_nes_matrix(
             configs, active_weights, n_local = before_collective(prepare_batch)
             block_sizes.append(int(parallel.sum_(n_local).item()))
             rates.append(rate)
-            scales = _column_log_scales(family, configs.flatten(0, 1), chunk_size, parallel)
+            scales, _ = global_column_scales(
+                family, configs.flatten(0, 1), chunk_size, parallel, reuse=False
+            )
             block_scales.append(scales)
             block_means.append(
                 parallel.sum_(before_collective(local_mean, configs, scales, active_weights))

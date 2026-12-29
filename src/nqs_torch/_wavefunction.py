@@ -118,17 +118,19 @@ def scaled_family(family, x, scales):
     return amplitude_from_logs(family(x), scale)
 
 
-def column_log_peaks(family, x, chunk_size, label, *, reuse=False):
+def column_log_peaks(family, x, chunk_size, label, *, reuse=False, row_shift=None):
     """Return column peaks and, only for one complete frozen tile, reusable signed logs."""
     if not len(x):
         k = int(getattr(family, "n_states", 1))
         return torch.full((k,), -torch.inf, dtype=torch.float64, device=x.device), None
     cache = None
     peaks = []
-    for batch in x.split(len(x) if chunk_size is None else chunk_size):
+    tile = len(x) if chunk_size is None else chunk_size
+    for i, batch in enumerate(x.split(tile)):
         logs = family(batch)
         lr = logs.real.to(torch.float64)
-        invalid = torch.isnan(lr) | torch.isposinf(lr)
+        if row_shift is not None:
+            lr = lr - row_shift[i * tile : (i + 1) * tile, None]
         if (
             reuse
             and len(batch) == len(x)
@@ -143,22 +145,48 @@ def column_log_peaks(family, x, chunk_size, label, *, reuse=False):
             and not any("amplitude" in vars(m) for m in family.modules())
             and logs.untyped_storage().nbytes() == logs.nbytes
         ):
-            invalid |= (logs.imag != 0) & (logs.imag.abs() != torch.pi)
             cache = logs.detach()
-        if bool(invalid.any()):
-            raise NumericalValueError(
-                f"nonfinite (NaN or +inf) log-amplitude or invalid signed phase encountered {label}"
-            )
         peaks.append(lr.amax(dim=0))
-    return (peaks[0] if len(peaks) == 1 else torch.stack(peaks).amax(0)), cache
+    # amax propagates NaN and +inf, so all tiles need only one host check.
+    peak = peaks[0] if len(peaks) == 1 else torch.stack(peaks).amax(0)
+    invalid = (torch.isnan(peak) | torch.isposinf(peak)).any()
+    if cache is not None:
+        invalid |= ((cache.imag != 0) & (cache.imag.abs() != torch.pi)).any()
+    if bool(invalid):
+        raise NumericalValueError(
+            f"nonfinite (NaN or +inf) log-amplitude or invalid signed phase encountered {label}"
+        )
+    return peak, cache
 
 
-def global_column_scales(family, x, chunk_size, parallel):
+def global_amplitude_dtype(
+    parallel, first: torch.Tensor, *others: torch.Tensor | None
+) -> torch.dtype:
+    """Agree on the FP64 work type without letting placeholders on empty ranks decide."""
+    complex_values = any(v is not None and v.numel() and v.is_complex() for v in (first, *others))
+    if parallel.group is not None:
+        flag = torch.tensor(int(complex_values), device=first.device, dtype=torch.int64)
+        complex_values = bool(parallel.max_(flag))
+    return torch.complex128 if complex_values else torch.float64
+
+
+def global_column_scales(family, x, chunk_size, parallel, *, reuse=True, row_shift=None):
     """Choose a common finite gauge after all local probes have succeeded."""
-    local, logs = before_collective(
-        lambda: column_log_peaks(family, x, chunk_size, "during column peak scaling", reuse=True)
-    )
+
+    def probe():
+        peak, logs = column_log_peaks(
+            family, x, chunk_size, "during column peak scaling", reuse=reuse, row_shift=row_shift
+        )
+        if row_shift is not None:
+            # A column can vanish throughout the sample and still have a finite H action.
+            baseline = -row_shift.amin().view(1) if len(x) else peak.new_full((1,), -torch.inf)
+            peak = torch.cat((peak, baseline))
+        return peak, logs
+
+    local, logs = before_collective(probe)
     peak = parallel.max_(local)
+    if row_shift is not None:
+        return torch.where(peak[:-1].isfinite(), peak[:-1], peak[-1]), logs
     return torch.where(peak.isfinite(), peak, torch.zeros_like(peak)), logs
 
 

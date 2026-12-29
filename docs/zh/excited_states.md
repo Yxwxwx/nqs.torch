@@ -153,6 +153,7 @@ objective = JointPenalty(
 ## 独立子空间认证与 HDF5 续算
 
 - **Ritz 本征谱与跃迁认证（`estimate_subspace`、`estimate_nes_matrix`）。** 在隔离 RNG 流上求解白化厄米广义本征问题（$C^\dagger\widetilde{S}C = I$）、$\langle S^2\rangle$（`measure_spin=True`）、跃迁矩阵元（`observables={...}`）以及严格满秩核验的分块留一 jackknife 误差棒（`energy_errors`、`gap_errors`、`energy_sum_error` 与 `sampling_diagnostics["statistical_status"]`）。
+- **物理行与弱边噪声。** 分布式归一化前，估计器将存档的 `MeasureBatch` 或 `TupleBatch` 移到模型设备。积分权重的有效样本数与最大权重按单次抽样计算，合并行按计数还原。若 `ExactSum` 同时启用随机弱边，`statistical_status="stochastic_action"` 表示只枚举了物理行。残差使用两次独立作用的交叉乘积。评估不确定度时需另做独立弱边重抽。
 - **版本化 HDF5 续算（`nqs-torch-excited` v2）。** `save_checkpoint` 与 `load_checkpoint` 原子保存模型权重、冻结态摘要、优化器状态、抽样/阶段配置、链与各 rank RNG 流（分阶段续算前可用 `load_checkpoint_metadata` 读取已存 `n_samples` 与 `diag_shift`）。
 
 ---

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, Self
 
 import torch
@@ -98,6 +98,17 @@ class _MeasuredBatch:
             guide_identity=guide_identity,
             n_draws_local=size,
         )
+
+    def to(self, device: torch.device | str) -> Self:
+        """Move all observation tensors together, retaining chain and measure metadata."""
+        if self.configurations.device == torch.device(device):
+            return self
+        tensors = {
+            field.name: value.to(device)
+            for field in fields(self)
+            if isinstance(value := getattr(self, field.name), torch.Tensor)
+        }
+        return replace(self, **tensors)
 
     def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
         """Return local FP64 weights whose global sum over ``parallel`` equals 1."""

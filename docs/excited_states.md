@@ -153,6 +153,7 @@ objective = JointPenalty(
 ## Independent subspace evaluation and HDF5 checkpoints
 
 - **Ritz & transition certification (`estimate_subspace`, `estimate_nes_matrix`).** Evaluates whitened Hermitian generalized eigenvalues ($C^\dagger\widetilde{S}C = I$), $\langle S^2\rangle$ (`measure_spin=True`), transition elements (`observables={...}`), and rank-checked leave-one-block-out jackknife uncertainties (`energy_errors`, `gap_errors`, `energy_sum_error`, `sampling_diagnostics["statistical_status"]`) on an isolated RNG stream.
+- **Physical rows and edge noise.** A saved `MeasureBatch` or `TupleBatch` moves to the model device before distributed normalization. The quadrature ESS and largest weight refer to individual draws, including coalesced counts. With `ExactSum` and stochastic weak edges, `statistical_status="stochastic_action"` indicates that only the physical rows were enumerated. Residuals use two independent actions. Repeat the edge draws to assess uncertainty.
 - **Versioned HDF5 restart (`nqs-torch-excited` v2).** `save_checkpoint` and `load_checkpoint` persist weights, frozen reference digests, optimizer state, sampler/stage settings, chains, and per-rank RNG streams (`load_checkpoint_metadata` inspects saved `n_samples` and `diag_shift` prior to staged resume).
 
 ---
