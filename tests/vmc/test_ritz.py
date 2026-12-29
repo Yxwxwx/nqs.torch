@@ -187,3 +187,14 @@ def test_jackknife_errors_survive_rescaling_and_ritz_rejects_bad_tolerances():
             solve_generalized_ritz(torch.eye(2), torch.eye(2), hermitian_tol=value)
     with pytest.raises(ValueError, match="square"):
         solve_generalized_ritz(torch.empty(0, 0), torch.empty(0, 0))
+
+
+def test_exact_rows_share_cache_only_for_the_same_space():
+    sampler = ExactSum()
+    a = Space([[Q(groups=())] * 4])
+    b = Space([[Q(groups=())] * 2] * 2)
+    first = sampler.configurations(a, device=torch.device("cpu"))
+    assert sampler.configurations(a, device=torch.device("cpu")) is first
+    rows = sampler.configurations(b, device=torch.device("cpu"))
+    assert first.tolist() == [[0], [1], [2], [3]]
+    assert rows.tolist() == [[0, 0], [0, 1], [1, 0], [1, 1]]

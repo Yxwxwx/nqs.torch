@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from nqs_torch._precision.failure import before_collective
 from nqs_torch.distributed import SampleParallel
 
 from ._ritz import _equilibrate_ritz, _gram_column_norms, _hermitian_part, solve_generalized_ritz
@@ -269,6 +270,8 @@ def _jackknife_ritz(
 
     any_chain = any(m["has_chain"] for m in all_meta)
     all_nonempty_have_chain = all(m["has_chain"] for m in all_meta if m["n"] > 0)
+    if not any_chain and any(m["has_time"] for m in all_meta):
+        return _invalid("unavailable_metadata", ("time_ids_without_chain_ids",))
     if any_chain and not all_nonempty_have_chain:
         return _invalid("unavailable_metadata", ("inconsistent_chain_ids_across_ranks",))
 
@@ -333,24 +336,24 @@ def _jackknife_ritz(
             scheme = "single_chain_time_blocks"
             m_blocks = m_eff
             blk_len = b_global // m_blocks
-            if b_local > 0:
-                assert time_ids is not None
-                local_block_idx = ((time_ids.to(torch.int64) - t_min) // blk_len).clamp(
-                    0, m_blocks - 1
-                )
-                local_blk_counts = torch.bincount(local_block_idx, minlength=m_blocks).to(
-                    dtype=torch.int64, device=device
-                )
-            else:
-                local_block_idx = torch.empty(0, dtype=torch.int64, device=device)
-                local_blk_counts = torch.zeros(m_blocks, dtype=torch.int64, device=device)
-            global_blk_counts = parallel.sum_(local_blk_counts)
-            if not bool((global_blk_counts == blk_len).all()):
-                return _invalid(
-                    "invalid_blocks",
-                    ("single_chain_cross_rank_duplicate_or_unequal_time_blocks",),
-                    scheme="single_chain_time_blocks",
-                )
+            offsets = (
+                time_ids.to(torch.int64) - t_min
+                if time_ids is not None
+                else torch.empty(0, dtype=torch.int64, device=device)
+            )
+            if len(nonempty_t) > 1:
+                # A missing time and a duplicate in the same block cancel in block counts.
+                def occupancy():
+                    flags = torch.zeros(b_global, dtype=torch.int32, device=device)
+                    return flags.index_fill_(0, offsets, 1)
+
+                if not bool((parallel.sum_(before_collective(occupancy)) == 1).all()):
+                    return _invalid(
+                        "invalid_blocks",
+                        ("single_chain_cross_rank_duplicate_or_unequal_time_blocks",),
+                        scheme=scheme,
+                    )
+            local_block_idx = offsets // blk_len
     else:
         # i.i.d. / exchangeable draws without chain structure: equal contiguous global slices
         m_eff = _largest_equal_blocks(b_global, n_blocks)

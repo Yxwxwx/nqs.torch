@@ -53,7 +53,7 @@ class ExactSum:
         self.memory_budget_bytes = index(memory_budget_bytes)
         if self.max_states < 1 or self.memory_budget_bytes < 1:
             raise ValueError("max_states and memory_budget_bytes must be positive")
-        self._cache: tuple[int, torch.device, int, int, torch.Tensor] | None = None
+        self._cache: tuple[object, torch.device, int, int, torch.Tensor] | None = None
 
     def configurations(
         self, space, *, device: torch.device, parallel: SampleParallel = SampleParallel()
@@ -68,14 +68,14 @@ class ExactSum:
         offset, count = parallel.partition(dim)
         if (
             self._cache is not None
-            and self._cache[0] == id(space)
+            and self._cache[0] is space
             and self._cache[1] == device
             and self._cache[2] == offset
             and self._cache[3] == count
         ):
             return self._cache[4]
         x = space.index.unrank(torch.arange(offset, offset + count, device=device))
-        self._cache = (id(space), device, offset, count, x)
+        self._cache = (space, device, offset, count, x)
         return x
 
 

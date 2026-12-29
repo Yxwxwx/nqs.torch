@@ -73,6 +73,10 @@ class _MeasuredBatch:
                 or val.device != x.device
             ):
                 raise ValueError(f"{name}.{field} must have shape [B] on the configuration device")
+        for field in ("chain_ids", "time_ids"):
+            ids = getattr(self, field)
+            if ids is not None and ids.dtype not in (torch.int32, torch.int64):
+                raise TypeError(f"{name}.{field} must be int32 or int64")
         if self.counts is not None and (self.chain_ids is not None or self.time_ids is not None):
             raise ValueError("counts cannot replace ordered chain observations")
 
