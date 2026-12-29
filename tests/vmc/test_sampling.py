@@ -766,3 +766,35 @@ def test_parallel_tempering_marginals(distributed_device):
     for betas in ((1,), (0, 1), (1, 0.5, 0.5), (1, -1)):
         with pytest.raises(ValueError, match="betas"):
             ParallelTempering(space, betas=betas)
+
+
+@pytest.mark.parametrize("bad", ["cpu_rng", "model", "optimizer"])
+def test_checkpoint_preflight_preserves_live_state(tmp_path, bad):
+    model = nn.Linear(2, 1, dtype=torch.float64)
+    state = SimpleNamespace(model=model, reset=lambda: None)
+    vmc = SimpleNamespace(
+        state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.03), iteration=1
+    )
+    path = tmp_path / "step.h5"
+    save_checkpoint(vmc, path, fingerprint="preflight")
+    with h5py.File(path, "r+") as file:
+        if bad == "cpu_rng":
+            del file["ranks/0/cpu_rng"]
+            file["ranks/0/cpu_rng"] = torch.zeros(3, dtype=torch.uint8).numpy()
+        elif bad == "model":
+            del file["model/bias"]
+            file["model/bias"] = torch.ones(3, dtype=torch.float64).numpy()
+        else:
+            vmc.optimizer = torch.optim.Adam([{"params": [model.weight]}, {"params": [model.bias]}])
+    with torch.no_grad():
+        model.weight.add_(0.1)
+    vmc.iteration = 2
+    vmc.optimizer.param_groups[0]["lr"] = 0.0001
+    rng = torch.get_rng_state()
+    params = [p.detach().clone() for p in model.parameters()]
+    with pytest.raises(ValueError, match="checkpoint"):
+        load_checkpoint(vmc, path, fingerprint="preflight")
+    assert vmc.iteration == 2 and vmc.optimizer.param_groups[0]["lr"] == 0.0001
+    assert torch.equal(torch.get_rng_state(), rng)
+    for old, current in zip(params, model.parameters(), strict=True):
+        assert torch.equal(current, old)
