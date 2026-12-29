@@ -7,14 +7,12 @@ from math import isfinite
 from typing import Any, Callable, Sequence, TypeGuard, cast
 from weakref import ref
 
-from nqs_torch.hamiltonian._providers import _ActionOperator
-
 
 def _observable_callback(op: object) -> TypeGuard[Callable[..., object]]:
     return callable(op) and not hasattr(op, "connections")
 
 
-def _operator_ref(op) -> Callable[[], Any]:
+def _operator_ref[T](op: T) -> Callable[[], T | None]:
     # A released operator's address may already belong to a different Hamiltonian.
     try:
         return ref(op)
@@ -23,12 +21,12 @@ def _operator_ref(op) -> Callable[[], Any]:
 
 
 @dataclass(frozen=True)
-class QuenchSegment:
+class QuenchSegment[T]:
     """One smooth Hamiltonian segment on [t_start, t_end] with explicit endpoints."""
 
     t_start: float
     t_end: float
-    operator: Any
+    operator: T | Callable[[float], T] | _Schedule[T]
     label: str | None = None
 
     def __post_init__(self) -> None:
@@ -38,11 +36,11 @@ class QuenchSegment:
             raise ValueError("segment must satisfy t_end > t_start")
 
 
-class StaticOperator:
+class StaticOperator[T]:
     """Constant Hamiltonian schedule with fixed cache identity."""
 
-    def __init__(self, operator: _ActionOperator, *, manifest: dict[str, Any] | None = None):
-        self.operator: _ActionOperator = operator
+    def __init__(self, operator: T, *, manifest: dict[str, Any] | None = None):
+        self.operator: T = operator
         self._manifest = manifest
 
     @property
@@ -56,7 +54,7 @@ class StaticOperator:
     def segment_for_time(self, t: float, *, side: str = "right") -> int:
         return 0
 
-    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> T:
         return self.operator
 
     def _operator_snapshot(self, segment_index):
@@ -70,15 +68,15 @@ class StaticOperator:
         }
 
 
-class TimeDependentOperator:
+class TimeDependentOperator[T]:
     """Pure callable H(t) schedule that rejects unversioned in-place mutation."""
 
     def __init__(
         self,
-        fn: Callable[[float], Any],
+        fn: Callable[[float], T],
         *,
         manifest: dict[str, Any] | None = None,
-        revision_fn: Callable[[Any], Any] | None = None,
+        revision_fn: Callable[[T], object] | None = None,
     ):
         if not callable(fn):
             raise TypeError("TimeDependentOperator requires a callable H(t)")
@@ -86,8 +84,8 @@ class TimeDependentOperator:
         self._manifest = manifest
         self._revision_fn = revision_fn
         self._last_t: float | None = None
-        self._last_ref: Callable[[], Any] | None = None
-        self._last_rev: Any = None
+        self._last_ref: Callable[[], T | None] | None = None
+        self._last_rev: object = None
 
     @property
     def breakpoints(self) -> tuple[float, ...]:
@@ -100,7 +98,7 @@ class TimeDependentOperator:
     def segment_for_time(self, t: float, *, side: str = "right") -> int:
         return 0
 
-    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> T:
         t = float(t)
         op = self.fn(t)
         rev = (
@@ -137,12 +135,12 @@ class TimeDependentOperator:
         }
 
 
-class PiecewiseOperator:
+class PiecewiseOperator[T]:
     """Contiguous quench schedule with explicit breakpoints and left/right limits."""
 
     def __init__(
         self,
-        segments: Sequence[QuenchSegment],
+        segments: Sequence[QuenchSegment[T]],
         *,
         manifest: dict[str, Any] | None = None,
     ):
@@ -190,7 +188,7 @@ class PiecewiseOperator:
             raise ValueError("side must be 'left' or 'right'")
         return len(self.segments) - 1
 
-    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> T:
         idx = self.segment_for_time(t, side="right") if segment_index is None else segment_index
         if not 0 <= idx < len(self.segments):
             raise IndexError(f"invalid segment_index {idx}")
@@ -216,26 +214,22 @@ class PiecewiseOperator:
         }
 
 
-type _Schedule = StaticOperator | TimeDependentOperator | PiecewiseOperator
-type _Operator = (
-    _Schedule
-    | _ActionOperator
-    | Callable[[float], _ActionOperator]
-    | list[QuenchSegment]
-    | tuple[QuenchSegment, ...]
+type _Schedule[T] = StaticOperator[T] | TimeDependentOperator[T] | PiecewiseOperator[T]
+type _Operator[T] = (
+    _Schedule[T] | T | Callable[[float], T] | list[QuenchSegment[T]] | tuple[QuenchSegment[T], ...]
 )
 
 
-def as_operator_schedule(operator: _Operator) -> _Schedule:
+def as_operator_schedule[T](operator: _Operator[T]) -> _Schedule[T]:
     """Normalize a static Hamiltonian, callable H(t), segment list, or schedule."""
     if isinstance(operator, (StaticOperator, TimeDependentOperator, PiecewiseOperator)):
         return operator
     if isinstance(operator, (list, tuple)) and operator and isinstance(operator[0], QuenchSegment):
         return PiecewiseOperator(operator)
     if callable(operator):
-        return TimeDependentOperator(operator)
+        return TimeDependentOperator(cast(Callable[[float], T], operator))
     # Named tuples can also supply Hamiltonian rows.
-    return StaticOperator(cast(_ActionOperator, operator))
+    return StaticOperator(cast(T, operator))
 
 
 __all__ = [

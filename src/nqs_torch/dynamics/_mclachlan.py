@@ -23,13 +23,13 @@ from .operators import _observable_callback, _Schedule
 from .sampling import ResampleEachStage, ReweightWithinStep
 
 
-class McLachlanRHS[S: FullSumState | MCState]:
+class McLachlanRHS[S: FullSumState | MCState, H]:
     """Standard projective McLachlan TDVP RHS for FullSumState and MCState."""
 
     def __init__(
         self,
         state: S,
-        operator_schedule: _Schedule,
+        operator_schedule: _Schedule[H],
         *,
         propagation: Literal["real", "imag"] = "real",
         solver: TangentSolver,
@@ -41,7 +41,7 @@ class McLachlanRHS[S: FullSumState | MCState]:
         if propagation not in ("real", "imag"):
             raise ValueError("propagation must be 'real' or 'imag'")
         self.state: S = state
-        self.operator_schedule: _Schedule = operator_schedule
+        self.operator_schedule: _Schedule[H] = operator_schedule
         self.propagation: Literal["real", "imag"] = propagation
         self.solver: TangentSolver = solver
         self.estimator: _Estimator | None = estimator

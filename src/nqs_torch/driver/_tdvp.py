@@ -43,6 +43,7 @@ from nqs_torch.dynamics.operators import (
 from nqs_torch.dynamics.sampling import ResampleEachStage, ReweightWithinStep
 from nqs_torch.dynamics.solvers import MatrixFree, MinSR, Spectral
 from nqs_torch.estimator import LocalEnergyEstimator
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs._full_sum_state import FullSumState
 from nqs_torch.vqs._mc_state import MCState, _Estimator
@@ -91,14 +92,14 @@ class TDVPStep:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-class TDVP[S: FullSumState | MCState]:
+class TDVP[S: FullSumState | MCState, H: _ActionOperator]:
     """Unified FullSum TDVP and Monte Carlo tVMC driver with transactional lifecycle."""
 
     def __init__(
         self,
         *,
         state: S,
-        operator: _Operator,
+        operator: _Operator[H],
         propagation: Literal["real", "imag"] = "real",
         solver: TangentSolver | None = None,
         integrator: ExplicitRK | None = None,
@@ -121,7 +122,7 @@ class TDVP[S: FullSumState | MCState]:
             raise ValueError("t0 must be finite")
 
         self.state: S = state
-        self.operator_schedule: _Schedule = as_operator_schedule(operator)
+        self.operator_schedule: _Schedule[H] = as_operator_schedule(operator)
         self.propagation: Literal["real", "imag"] = propagation
         self.is_full_sum: bool = isinstance(state, FullSumState)
         self.parallel: SampleParallel = getattr(state, "parallel", SampleParallel())
