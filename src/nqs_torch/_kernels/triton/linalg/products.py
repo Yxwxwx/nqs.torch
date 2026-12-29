@@ -69,7 +69,7 @@ def _product(
     WIDE: tl.constexpr,
 ):
     # Each radix diagonal contains at most 10 * H products of magnitude <= 128**2.
-    diagonals: tl.constexpr = 11 if bias is None else 10
+    diagonals: tl.constexpr = 11 if bias is None or WIDE else 10
     sums = ()
     for i in tl.static_range(diagonals):
         sums += (tl.zeros((M, N), tl.int32),)
@@ -96,33 +96,34 @@ def _product(
     ok = tl.abs(power) <= 900
     # Add bias before the low word to preserve cancellation against the leading part.
     scale = ((tl.where(ok, power, 0).to(tl.int64) + 1023 - 40) << 52).to(tl.float64, bitcast=True)
-    if bias is None:
+    if diagonals == 11:
         lo = (lo << 8) + sums[10]
         tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 24), mid.to(tl.float64))
         threshold = tl.where(H <= 512, 262144.0, tl.where(H <= 1024, 524288.0, 1048576.0))
         if WIDE:
             # Rounding two inputs costs < H*2^-81 in scaled units. Require |dot| >= H*2^-28.
             threshold = 4096.0 * H
-        top = hi.to(tl.float64) * scale
     else:
         # The ten-diagonal projection bounds the omitted tail by 9*H*128²*2^-96*256/255.
         tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 16), mid.to(tl.float64))
         threshold = 12288.0 * H
+    if bias is None:
+        top = hi.to(tl.float64) * scale
+    else:
         top = tl.fma(hi.to(tl.float64), scale, tl.load(bias + col)[None, :])
     y = tl.fma(tail, scale / (1 << 32), top)
     ok &= (tl.abs(y) >= scale * threshold) & (tl.abs(y) < float("inf"))
-    if WIDE:
+    if WIDE and bias is None:
         ok |= ((sx == -8192) | (sy == -8192)) & (sx != 4096) & (sy != 4096)
     return y, ok
 
 
-def _digits(x, shift=None):
+def _digits(x, shift=None, *, rounded=False):
     rows, width = x.shape
     digits = x.new_empty((10, rows, width), dtype=torch.int8)
     powers = x.new_empty((rows,), dtype=torch.int32)
-    _split[(rows,)](
-        x, digits, powers, rows, width, shift, triton.next_power_of_2(width), None, None, None
-    )
+    layout = (rows, width, width) if rounded else (None, None, None)
+    _split[(rows,)](x, digits, powers, rows, width, shift, triton.next_power_of_2(width), *layout)
     return digits, powers
 
 
@@ -144,6 +145,7 @@ def _panel(
     cols,
     H,
     lda,
+    bias,
     width,
     stride,
     LOWER: tl.constexpr,
@@ -175,6 +177,9 @@ def _panel(
         valid &= row[:, None] < rows
         row = tl.minimum(row, rows - 1)
         col = tl.minimum(col, cols - 1)
+    elif bias is not None:
+        valid &= row[:, None] < rows
+        row = tl.minimum(row, rows - 1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
         value = tl.zeros((32, 16), tl.float64)
@@ -188,6 +193,8 @@ def _panel(
                 left = tl.load(x + row[:, None] * stride + k[None, :], k[None, :] < width, 0.0)
                 right = tl.load(y + col[None, :] * stride + k[:, None], k[:, None] < width, 0.0)
             value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
+        if bias is not None:
+            value += tl.load(bias + col)[None, :]
         if lda == 0:
             tl.store(destination, value, old != old)
         else:
@@ -198,9 +205,8 @@ def _panel(
             col += panel * cols
             rows *= tl.num_programs(2)
             cols *= tl.num_programs(2)
-        result, ok = _product(
-            a, b, xp, yp, None, row, col, rows, cols, H, 32, 16, width is not None
-        )
+        rounded: tl.constexpr = width is not None or bias is not None
+        result, ok = _product(a, b, xp, yp, bias, row, col, rows, cols, H, 32, 16, rounded)
         failed = tl.sum((valid & ~ok).to(tl.int32)) != 0
         tl.store(flags + slot, failed)
         if lda == 0:
@@ -211,14 +217,50 @@ def _panel(
             tl.store(destination, old - result, valid)
 
 
-def _panels(out, x, y, shift, grid, lda=0):
+def _panels(out, x, y, shift, grid, lda=0, *, bias=None):
     m, h = x.shape
-    a, xp = _digits(x, shift)
-    b, yp = (a, xp) if shift is None else _digits(y, -shift)
+    a, xp = _digits(x, shift, rounded=bias is not None)
+    lower = shift is None and bias is None
+    if lower:
+        b, yp = a, xp
+    elif shift is not None:
+        b, yp = _digits(y, -shift)
+    else:
+        b, yp = _digits(y, rounded=True)
     flags = out.new_empty(grid, dtype=torch.bool)
-    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, None, None, shift is None)
+    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, bias, None, None, lower)
     for retry in (False, True):
         _panel[grid](*args, retry, num_warps=2, num_stages=1)
+
+
+def affine_projection(x, weight, bias, workspace):
+    """Apply an aligned dense projection, reserving both digit arrays and retry flags."""
+    if x.ndim != 2 or weight.ndim != 2 or not x.is_cuda:
+        return None
+    m, h = x.shape
+    n = len(weight)
+    if (
+        m < 1024
+        or not 128 <= h <= 512
+        or not 128 <= n <= 512
+        or h % 64
+        or n % 16
+        or m * max(n, 10 * h) >= 2**31
+        or weight.shape[1] != h
+        or bias.shape != (n,)
+        or any(
+            t.device != x.device or t.dtype != torch.float64 or not t.is_contiguous() or t.is_neg()
+            for t in (x, weight, bias)
+        )
+    ):
+        return None
+    grid = triton.cdiv(m, 32), n // 16
+    if (m + n) * (10 * h + 4) + grid[0] * grid[1] > workspace:
+        return None
+    with torch.cuda.device(x.device):
+        out = x.new_empty((m, n))
+        _panels(out, x, weight, None, grid, bias=bias)
+        return out
 
 
 def wide_gram(matrix, workspace):
@@ -244,9 +286,11 @@ def wide_gram(matrix, workspace):
             panels = triton.cdiv(cols, h)
             rows = n * panels
             _split[(rows,)](x, digits, powers, rows, h, None, h, n, cols, stride)
-            args = parts, x, x, digits, digits, powers, powers, flags, n, n, h, 0, cols, stride
+            args = parts, x, x, digits, digits, powers, powers, flags, n, n, h, 0
             for retry in (False, True):
-                _panel[(*tiles, panels)](*args, True, retry, num_warps=2, num_stages=2)
+                _panel[(*tiles, panels)](
+                    *args, None, cols, stride, True, retry, num_warps=2, num_stages=2
+                )
             gram.add_(parts[:panels].sum(0))
         mirror_lower_(gram)
         return gram

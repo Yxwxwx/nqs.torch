@@ -1,5 +1,6 @@
 """Batch-local KV storage, precision-aware projections and prefix decoding."""
 
+from contextlib import nullcontext
 from functools import partial
 from typing import NamedTuple
 
@@ -8,6 +9,7 @@ from torch import nn
 
 from nqs_torch._dispatch import (
     prefix_projection_rows,
+    use_gram_products,
     use_triton_prefix_attention,
     use_triton_transformer_norm,
 )
@@ -19,6 +21,7 @@ from nqs_torch._precision.runtime import (
     precision_identity,
     uses_precision,
 )
+from nqs_torch.memory import _inference_budget
 
 from .autoregressive import _normalized
 
@@ -60,6 +63,49 @@ def _reference_normalization(x, norm):
 def _reference_projection(x, norm, linear, *, gelu=False):
     x = linear(_reference_normalization(x, norm))
     return nn.functional.gelu(x) if gelu else x
+
+
+class _TreeAffines(torch.overrides.TorchFunctionMode):
+    """Keep custom Linear forwards intact, replacing only their dense FP64 operation."""
+
+    def __init__(self, decoder, workspace):
+        self.parameters = {id(p) for p in decoder.parameters()}
+        self.workspace = workspace
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is nn.functional.linear and len(args) == 3 and not kwargs:
+            x, weight, bias = args
+            if (
+                id(weight) in self.parameters
+                and id(bias) in self.parameters
+                and type(x) is torch.Tensor
+                and type(weight) is type(bias) is nn.Parameter
+                and x.ndim == 3
+                and x.shape[1] == 1
+                and not torch.is_grad_enabled()
+                and not torch.is_autocast_enabled()
+                and torch.autograd.forward_ad._current_level < 0
+                and not torch._C._are_functorch_transforms_active()
+            ):
+                from nqs_torch._kernels.triton.linalg.products import affine_projection
+
+                out = affine_projection(x[:, 0], weight, bias, self.workspace)
+                if out is not None:
+                    return out[:, None, :]
+        return func(*args, **(kwargs or {}))
+
+
+def _tree_affines(decoder, tokens, nodes):
+    budget = _inference_budget.get()
+    if (
+        not budget
+        or not use_gram_products(tokens.device)
+        or torch.overrides.has_torch_function_unary(tokens)
+    ):
+        return nullcontext()
+    length = tokens.shape[1]
+    live = nodes * (decoder.full_sequence_workspace(length) // length) + 64 * tokens.numel()
+    return _TreeAffines(decoder, budget - live) if live < budget else nullcontext()
 
 
 def _mixed_decode_projection(x, norm, linear, *, gelu=False, residual=None):

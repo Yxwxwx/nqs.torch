@@ -337,6 +337,7 @@ def test_final_block_keeps_forced_ancestors_and_duplicate_leaves(monkeypatch):
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_full_sequence_tree_readout(monkeypatch):
+    from nqs_torch.memory import _inference_workspace
     from nqs_torch.models.transformer import _Decoder
 
     class ScaledLinear(torch.nn.Linear):
@@ -364,6 +365,27 @@ def test_full_sequence_tree_readout(monkeypatch):
         if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
             pytest.importorskip("triton")
             assert len(calls) == 1
+        if torch.cuda.get_device_capability() == (8, 9):
+            from nqs_torch._kernels.triton.linalg import products
+
+            project = products.affine_projection
+            accelerated = []
+
+            def trace(x, weight, bias, workspace):
+                out = project(x, weight, bias, workspace)
+                if out is not None:
+                    accelerated.append(id(weight))
+                return out
+
+            monkeypatch.setattr(products, "affine_projection", trace)
+            with _inference_workspace(1024):
+                limited = model.amplitude(x)
+            assert not accelerated
+            with _inference_workspace(2 << 30):
+                projected = model.amplitude(x)
+            assert id(decoder.blocks[0].qkv.weight) in accelerated
+            torch.testing.assert_close(limited, fast, rtol=0, atol=0)
+            torch.testing.assert_close(projected, fast, rtol=2e-11, atol=1e-13)
         calls.clear()
         hook = model.spatial.amplitude_model.head[0].register_forward_hook(lambda *_: None)
         try:
@@ -375,6 +397,34 @@ def test_full_sequence_tree_readout(monkeypatch):
         assert not calls
         for result in (fast, guarded):
             torch.testing.assert_close(result, reference, rtol=2e-11, atol=1e-13)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_tree_projection_handles_cancellation_and_tail():
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("Ada projection")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.linalg.products import affine_projection
+
+    torch.manual_seed(239)
+    x = torch.randn(1027, 128, dtype=torch.float64, device="cuda")
+    weight = torch.randn_like(x[:128])
+    bias = torch.randn_like(x[0])
+    x[0].zero_()
+    x[0, 0], x[0, 1] = 1.0, 2.0**-230
+    weight[0, 0], weight[0, 1], bias[0] = 0.0, 1.0, 0.0
+    bias[1] = -weight[1, 0]
+    x[1] *= 2.0**450
+    x[2] *= 2.0**-460
+    x[-1, 0] = torch.nan
+    assert affine_projection(x, weight, bias, 1) is None
+    assert affine_projection(x, weight.T, bias, 1 << 26) is None
+    actual = affine_projection(x, weight, bias, 1 << 26)
+    assert actual is not None
+    assert actual[0, 0].item() == 2.0**-230
+    reference = torch.nn.functional.linear(x, weight, bias)
+    torch.testing.assert_close(actual, reference, rtol=2e-12, atol=1e-13, equal_nan=True)
 
 
 def test_spin_basis_recovers_scaled_complex_gram():

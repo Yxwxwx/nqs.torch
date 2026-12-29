@@ -67,6 +67,8 @@ When many rows share an occupation, complex MinSR can differentiate its spin coe
 
 For eligible FP64 inference batches, the Transformer shares prefixes across spatial occupations. A prefix with one legal successor contributes zero log probability. The last block skips that query but retains the key and value for later tokens. Every complete string still produces its own spin coefficients.
 
+On Ada GPUs (SM 8.9), the prefix tree can use spare inference workspace for dense FP64 projections. It splits inputs into signed bytes for integer matrix products and recomputes ill-scaled or cancellation-sensitive outputs in FP64. Custom linear layers still run their own forward methods. Ineligible shapes and tight budgets use PyTorch.
+
 ## Stabilizing early sign and amplitude training
 
 When a configuration carries an inaccurate sign, driving its amplitude toward zero can temporarily lower the variational energy; once prefix conditionals collapse, Born sampling rarely revisits that configuration ([Ou et al.](https://arxiv.org/abs/2510.02051); [Jreissaty et al.](https://arxiv.org/abs/2509.12365)). Three built-in tools prevent sign-collapse bottlenecks:

@@ -26,6 +26,7 @@ from ._transformer_decode import (
     _mixed_projection,
     _reference_normalization,
     _reference_projection,
+    _tree_affines,
 )
 from .autoregressive import Autoregressive, _normalized
 
@@ -270,15 +271,18 @@ class _Decoder(nn.Module):
         emit = nn.functional.pad(legal.sum(-1) != 1, (0, 1), value=True)
         queries = emit.flatten()[positions].nonzero().flatten()
         pos = positions.int()
-        for i, block in enumerate(self.blocks):
-            final = i == len(self.blocks) - 1
-            attend = partial(tree_attention, links=links, positions=pos[queries] if final else pos)
-            x, _ = block(
-                x,
-                prefix_attention=attend,
-                query_rows=queries if final else None,
-                project=_reference_projection,
-            )
+        with _tree_affines(self, tokens, len(positions)):
+            for i, block in enumerate(self.blocks):
+                final = i == len(self.blocks) - 1
+                attend = partial(
+                    tree_attention, links=links, positions=pos[queries] if final else pos
+                )
+                x, _ = block(
+                    x,
+                    prefix_attention=attend,
+                    query_rows=queries if final else None,
+                    project=_reference_projection,
+                )
         hidden = _reference_normalization(x[:, 0], self.head[0])
         partial_logits = self.head[1](hidden)
         logits = partial_logits.new_zeros((len(positions), partial_logits.shape[1]))
