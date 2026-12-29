@@ -10,10 +10,10 @@ import torch
 from pyscf import gto, scf
 
 from nqs_torch import HamiltonianDriver
-from nqs_torch._pyscf.ao2mo import integrals
 from nqs_torch.driver import VMC
 from nqs_torch.logging import ConsoleLogger
 from nqs_torch.models import SpinAdaptedNNBF
+from nqs_torch.pyscf import get_rhf_integrals
 from nqs_torch.vqs import FullSumState
 
 # A. Use the same spatial orbitals for both spin channels.
@@ -21,7 +21,7 @@ mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="6-31g", verbose=0)
 mf = scf.RHF(mol).run()
 if not mf.converged:
     raise RuntimeError("RHF failed to converge")
-n, ne, ms2, ecore, h1e, g2e, _ = integrals.get_rhf_integrals(mf, g2e_symm=8)
+n, ne, ms2, ecore, h1e, g2e, _ = get_rhf_integrals(mf, g2e_symm=8)
 driver = HamiltonianDriver()
 driver.set_symmetry_groups("U1Fermi", "U1")
 driver.initialize_system(n, target=driver.Q(ne, ms2))

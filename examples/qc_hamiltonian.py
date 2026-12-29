@@ -10,8 +10,8 @@ import numpy as np
 import torch
 from pyscf import gto, scf
 
+import nqs_torch.pyscf as integrals
 from nqs_torch import HamiltonianDriver
-from nqs_torch._pyscf.ao2mo import integrals
 
 mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="sto-3g", symmetry="D2h", verbose=0)
 methods = [

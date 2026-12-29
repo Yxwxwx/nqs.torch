@@ -518,7 +518,7 @@ def test_directed_conservation_and_validation(capsys):
 
 def test_complex_spatial_extraction_against_ao_contractions():
     pyscf = pytest.importorskip("pyscf")
-    from nqs_torch._pyscf.ao2mo import integrals as itg
+    import nqs_torch.pyscf as itg
 
     mol = pyscf.gto.M(atom="Li 0 0 0; H 0 0 1.6", basis="sto-3g", verbose=0)
     eri = mol.intor("int2e", aosym="s1")

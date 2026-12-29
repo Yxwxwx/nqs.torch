@@ -11,7 +11,7 @@
 
 ## 可运行示例
 
-`examples/` 下的 21 个独立脚本均可直接在 CPU 上开箱运行（并在可用时自动支持 CUDA 或 `torchrun` 多进程并行）。可在仓库根目录执行 `python examples/hubbard_2d.py`；涉及 PySCF 或 `quimb` 的脚本可通过 `pip install '.[pyscf,tensor-network]'` 启用。
+`examples/` 下的独立脚本均可直接在 CPU 上开箱运行（并在可用时自动支持 CUDA 或 `torchrun` 多进程并行）。可在仓库根目录执行 `python examples/hubbard_2d.py`；涉及 PySCF 或 `quimb` 的脚本可通过 `pip install '.[pyscf,tensor-network]'` 启用。
 
 | 计算任务 | 独立脚本 | 可选依赖 |
 | --- | --- | --- |
@@ -22,6 +22,7 @@
 | 有限群对称性投影（格点动量、`AbelianPG` 与自旋反转） | [symmetry_projected.py](../../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../../examples/symmetry_projected_qc.py) | — |
 | 按需开启的后处理精化（`OneStepLanczos`、`ModelSpaceRefinement`） | [one_step_lanczos.py](../../examples/one_step_lanczos.py) · [model_space_refinement.py](../../examples/model_space_refinement.py) | — |
 | 自回归基态 VMC（`Transformer`、`RNN`、`MPSRNN`） | [autoregressive_vmc.py](../../examples/autoregressive_vmc.py) | 仅 `--model mps-rnn` 需要 `tensor-network` |
+| 四值分子 Transformer、自旋适配 Transformer 及其边际 NES 与 Direct AR | [molecular_transformer.py](../../examples/molecular_transformer.py) · [spin_adapted_transformer.py](../../examples/spin_adapted_transformer.py) · [ar_marginal_nes.py](../../examples/ar_marginal_nes.py) | — |
 | 混合 `quimb` MPS × 神经关联因子 VMC | [tensor_network_vmc.py](../../examples/tensor_network_vmc.py) | `tensor-network` |
 | 实时淬火动力学（全求和 `TDVP` 与抽样 `tVMC`） | [tdvp.py](../../examples/tdvp.py) · [tvmc.py](../../examples/tvmc.py) | — |
 | 自定义 PyTorch 波函数、自定义 Metropolis 提案与位压缩 `@prepare_rows` | [custom_vmc.py](../../examples/custom_vmc.py) · [custom_sampler.py](../../examples/custom_sampler.py) · [custom_rows.py](../../examples/custom_rows.py) | — |

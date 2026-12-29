@@ -50,12 +50,12 @@ Spatial-orbital calculations use the four-state site basis `[0, α, β, αβ]` (
 
 ## Integral conventions and PySCF extraction
 
-With `nqs-torch[pyscf]` installed, extract active-space integrals from any converged PySCF mean-field object `mf` using `nqs_torch._pyscf.ao2mo.integrals` (mirroring `pyblock2._pyscf.ao2mo.integrals`):
+With `nqs-torch[pyscf]` installed, extract active-space integrals from any converged PySCF mean-field object `mf` using `nqs_torch.pyscf` (mirroring `pyblock2._pyscf.ao2mo.integrals`):
 
 ```python
-from nqs_torch._pyscf.ao2mo import integrals as itg
+from nqs_torch.pyscf import get_rhf_integrals
 
-ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = itg.get_rhf_integrals(
+ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = get_rhf_integrals(
     mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=8
 )
 ```

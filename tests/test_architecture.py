@@ -40,7 +40,9 @@ class ImportEdges(ast.NodeVisitor):
     """Read normal and relative imports, including ones deferred until execution."""
 
     def __init__(self, path):
-        self.package = ".".join(path.relative_to(SOURCE).parent.parts)
+        self.package = (
+            ".".join(path.parent.relative_to(SOURCE).parts) if path.is_relative_to(SOURCE) else ""
+        )
         self.deferred = False
         self.edges = []
         self.visit(ast.parse(path.read_text(), filename=str(path)))
@@ -73,7 +75,7 @@ def test_import_boundaries():
             target = inner.partition(".")[0] if library == "nqs_torch" else None
             if library == "pyscf" and layer != "_pyscf" or library in {"block2", "pyblock2"}:
                 reason = "reference engines belong in the optional integration or reference process"
-            elif target == "_pyscf" and layer != "_pyscf":
+            elif target in {"pyscf", "_pyscf"} and layer not in {"pyscf.py", "_pyscf"}:
                 reason = "core cannot depend on its PySCF integration"
             elif library in {"quimb", "symmray", "cotengra", "autoray"} and (
                 not deferred
@@ -269,3 +271,13 @@ def test_public_documentation_targets():
                 ):
                     failures.append(f"{doc.relative_to(ROOT)}: missing heading in {destination}")
     assert not failures, "\n".join(failures)
+
+
+def test_example_index_and_public_imports():
+    examples = {path.name: path for path in (ROOT / "examples").glob("*.py")}
+    for index in ("docs/README.md", "docs/zh/README.md"):
+        links = re.findall(r"\]\((?:\.\./)+examples/([\w-]+\.py)\)", (ROOT / index).read_text())
+        assert set(links) == examples.keys(), index
+    for path in examples.values():
+        for lineno, name, _ in ImportEdges(path).edges:
+            assert not name.startswith("nqs_torch._"), f"{path.name}:{lineno} imports {name}"

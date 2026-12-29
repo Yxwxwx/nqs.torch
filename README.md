@@ -21,16 +21,16 @@ import torch
 from pyscf import gto, scf
 
 from nqs_torch import HamiltonianDriver
-from nqs_torch._pyscf.ao2mo import integrals as itg
 from nqs_torch.driver import VMC
 from nqs_torch.models import SpinAdaptedNNBF
 from nqs_torch.optimizer import MinSR
+from nqs_torch.pyscf import get_rhf_integrals
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs import MCState
 
 mol = gto.M(atom="H 0 0 0; H 0 0 0.74", basis="6-31g", verbose=0)
 mf = scf.RHF(mol).run()
-ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = itg.get_rhf_integrals(mf, g2e_symm=8)
+ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = get_rhf_integrals(mf, g2e_symm=8)
 
 driver = HamiltonianDriver()
 driver.set_symmetry_groups("U1Fermi", "U1")
@@ -87,7 +87,7 @@ vmc.run(10)
 print(state.expect(H).real.item())
 ```
 
-See 21 complete runnable scripts in [`examples/`](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md#runnable-examples).
+See the complete runnable scripts in [`examples/`](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md#runnable-examples).
 
 ## Requirements
 

@@ -50,12 +50,12 @@ eloc = local_energy(H, model, x)
 
 ## 积分格式约定与 PySCF 提取
 
-安装 `nqs-torch[pyscf]` 后，可使用 `nqs_torch._pyscf.ao2mo.integrals`（与 `pyblock2._pyscf.ao2mo.integrals` 接口对齐）从任意收敛的 PySCF 平均场对象 `mf` 提取活性空间积分：
+安装 `nqs-torch[pyscf]` 后，可使用 `nqs_torch.pyscf`（与 `pyblock2._pyscf.ao2mo.integrals` 接口对齐）从任意收敛的 PySCF 平均场对象 `mf` 提取活性空间积分：
 
 ```python
-from nqs_torch._pyscf.ao2mo import integrals as itg
+from nqs_torch.pyscf import get_rhf_integrals
 
-ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = itg.get_rhf_integrals(
+ncas, n_elec, ms2, ecore, h1e, g2e, orb_sym = get_rhf_integrals(
     mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=8
 )
 ```

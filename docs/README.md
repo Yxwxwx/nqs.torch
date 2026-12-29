@@ -11,7 +11,7 @@
 
 ## Runnable examples
 
-All 21 standalone scripts in `examples/` run out of the box on CPU (and automatically use CUDA or `torchrun` multi-worker execution where supported). Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` for PySCF and `quimb` integrations.
+The standalone scripts in `examples/` run out of the box on CPU (and automatically use CUDA or `torchrun` multi-worker execution where supported). Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` for PySCF and `quimb` integrations.
 
 | Scientific task | Standalone scripts | Optional extra |
 | --- | --- | --- |
@@ -22,6 +22,7 @@ All 21 standalone scripts in `examples/` run out of the box on CPU (and automati
 | Finite-group symmetry projection (lattice momentum, `AbelianPG` & spin-flip) | [symmetry_projected.py](../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../examples/symmetry_projected_qc.py) | — |
 | Opt-in post-VMC refinement (`OneStepLanczos`, `ModelSpaceRefinement`) | [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
 | Autoregressive ground-state VMC (`Transformer`, `RNN`, `MPSRNN`) | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` (`--model mps-rnn` only) |
+| Four-state and spin-adapted Transformers, marginal NES and Direct AR | [molecular_transformer.py](../examples/molecular_transformer.py) · [spin_adapted_transformer.py](../examples/spin_adapted_transformer.py) · [ar_marginal_nes.py](../examples/ar_marginal_nes.py) | — |
 | Hybrid `quimb` MPS × neural correlator VMC | [tensor_network_vmc.py](../examples/tensor_network_vmc.py) | `tensor-network` |
 | Real-time quench dynamics (FullSum `TDVP` & Monte Carlo `tVMC`) | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
 | Custom PyTorch ansatz, custom Metropolis rule, & packed `@prepare_rows` | [custom_vmc.py](../examples/custom_vmc.py) · [custom_sampler.py](../examples/custom_sampler.py) · [custom_rows.py](../examples/custom_rows.py) | — |

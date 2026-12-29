@@ -66,8 +66,13 @@ def test_package_import_without_gpu():
     code = """
 from importlib.metadata import version
 import nqs_torch
+import nqs_torch.pyscf as integrals
 import sys
+from pathlib import Path
+from nqs_torch._pyscf.ao2mo import integrals as original
 from nqs_torch.local_energy import local_energy
+assert Path(nqs_torch.__file__).with_name("py.typed").is_file()
+assert all(getattr(integrals, name) is getattr(original, name) for name in integrals.__all__)
 assert nqs_torch.local_energy is local_energy
 assert version("nqs-torch")
 assert not any(

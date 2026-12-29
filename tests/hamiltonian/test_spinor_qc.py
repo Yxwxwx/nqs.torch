@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 import torch
 
+import nqs_torch.pyscf as itg
 from nqs_torch import HamiltonianDriver, local_energy
-from nqs_torch._pyscf.ao2mo import integrals as itg
 
 
 def sgf_driver(n, ne, labels=None, target=0):

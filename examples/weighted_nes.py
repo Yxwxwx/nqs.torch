@@ -16,13 +16,13 @@ import torch.distributed as dist
 from pyscf import fci, gto, scf
 
 from nqs_torch import HamiltonianDriver
-from nqs_torch._pyscf.ao2mo import integrals
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.estimator import estimate_subspace
 from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
+from nqs_torch.pyscf import get_rhf_integrals
 from nqs_torch.sampler import ExactSum
 from nqs_torch.vqs import MultiState
 
@@ -37,7 +37,7 @@ def active_space(system):
     mf.run(conv_tol=1e-12)
     if not mf.converged:
         raise RuntimeError("SCF failed to converge")
-    return integrals.get_rhf_integrals(mf, ncore=core, ncas=ncas, pg_symm=False, g2e_symm=8)[:6]
+    return get_rhf_integrals(mf, ncore=core, ncas=ncas, pg_symm=False, g2e_symm=8)[:6]
 
 
 def main():
