@@ -8,6 +8,7 @@ from typing import Protocol
 import torch
 
 from nqs_torch._dispatch import use_triton_fermion_moves
+from nqs_torch.hilbert import Space
 
 from ._bonds import active_hop
 from ._hamiltonian import HamiltonianRule
@@ -39,7 +40,9 @@ class MetropolisRule(Protocol):
     with the reverse probability evaluated on the proposed tuples.
     """
 
-    def __call__(self, space, x, *, generator) -> tuple[torch.Tensor, torch.Tensor | None]: ...
+    def __call__(
+        self, space: Space, x: torch.Tensor, /, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor | None]: ...
 
 
 def _check_move(x, proposed, correction):

@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from math import isfinite
 from operator import index
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import torch
 
@@ -14,6 +14,7 @@ from nqs_torch._precision.failure import (
     coordination_scope,
 )
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import bounded_dimension
 
 from ._batches import MeasureBatch, MeasureSamplerState, TupleBatch, TupleSamplerState
@@ -29,10 +30,24 @@ from .rules import (
     CompositeRule,
     ConstrainedRule,
     FermionHopRule,
+    MetropolisRule,
     UniformExcitationRule,
     _has_fermion_layout,
     _sweep_size,
 )
+
+
+class _Guide(Protocol):
+    def sample(
+        self, n: int, /, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+    def log_probability(self, x: torch.Tensor, /) -> torch.Tensor: ...
+
+
+type _Components = torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...]
+type _Rule = MetropolisRule | tuple[MetropolisRule, ...]
+type _MixtureMode = Literal["auto", "metropolis", "ar_mixture", "importance"]
+type _TupleMode = Literal["guided", "born", "ar_mh", "importance"]
 
 
 def _scope(parallel, device):
@@ -49,15 +64,16 @@ class ExactSum:
     is_exact_sum = True
 
     def __init__(self, *, max_states: int = 100_000, memory_budget_bytes: int = 1 << 30):
-        self.max_states = index(max_states)
-        self.memory_budget_bytes = index(memory_budget_bytes)
+        self.max_states: int = index(max_states)
+        self.memory_budget_bytes: int = index(memory_budget_bytes)
         if self.max_states < 1 or self.memory_budget_bytes < 1:
             raise ValueError("max_states and memory_budget_bytes must be positive")
         self._cache: tuple[object, torch.device, int, int, torch.Tensor] | None = None
 
     def configurations(
-        self, space, *, device: torch.device, parallel: SampleParallel = SampleParallel()
+        self, space: Space, *, device: torch.device, parallel: SampleParallel = SampleParallel()
     ) -> torch.Tensor:
+        """Enumerate this rank’s contiguous slice of the sector in index order."""
         bytes_per_state = 8 * len(space.dims) + 128
         dim = bounded_dimension(
             space,
@@ -94,12 +110,12 @@ class GuidedMixture:
     def __init__(
         self,
         *,
-        guide=None,
+        guide: _Guide | None = None,
         guide_strength: float = 1e-3,
         component_weights: tuple[float, ...] | list[float] | None = None,
         fixed_component_log_scales: tuple[float, ...] | list[float] | None = None,
-        mode: Literal["auto", "metropolis", "ar_mixture", "importance"] = "auto",
-        rule=None,
+        mode: _MixtureMode = "auto",
+        rule: MetropolisRule | None = None,
         guide_jump_prob: float = 0.25,
         n_chains: int = 64,
         sweep_size: int = 1,
@@ -111,18 +127,18 @@ class GuidedMixture:
             raise ValueError(
                 "GuidedMixture mode must be 'auto', 'metropolis', 'ar_mixture', or 'importance'"
             )
-        self.guide = guide
-        self.guide_strength = float(guide_strength)
+        self.guide: _Guide | None = guide
+        self.guide_strength: float = float(guide_strength)
         if not isfinite(self.guide_strength) or self.guide_strength < 0:
             raise ValueError("guide_strength must be finite and nonnegative")
-        self.component_weights = (
+        self.component_weights: tuple[float, ...] | None = (
             None if component_weights is None else tuple(float(w) for w in component_weights)
         )
         if self.component_weights is not None and any(
             not isfinite(w) or w <= 0 for w in self.component_weights
         ):
             raise ValueError("component_weights must be finite and strictly positive")
-        self.fixed_component_log_scales = (
+        self.fixed_component_log_scales: tuple[float, ...] | None = (
             None
             if fixed_component_log_scales is None
             else tuple(float(s) for s in fixed_component_log_scales)
@@ -135,16 +151,18 @@ class GuidedMixture:
             raise ValueError("fixed component log scales must be finite and used with Metropolis")
         self._fixed_measure_revision = None
         self._fixed_measure_guide = None
-        self.mode = mode
-        self.rule = ConstrainedRule() if rule is None else rule
-        self.guide_jump_prob = float(guide_jump_prob)
+        self.mode: _MixtureMode = mode
+        self.rule: MetropolisRule = ConstrainedRule() if rule is None else rule
+        self.guide_jump_prob: float = float(guide_jump_prob)
         if not 0.0 <= self.guide_jump_prob <= 1.0:
             raise ValueError("guide_jump_prob must lie in [0, 1]")
-        self.n_chains = index(n_chains)
-        self.sweep_size = index(sweep_size)
-        self.n_discard = index(n_discard)
-        self.anchor_probe_batches = index(anchor_probe_batches)
-        self.anchor_probe_size = None if anchor_probe_size is None else index(anchor_probe_size)
+        self.n_chains: int = index(n_chains)
+        self.sweep_size: int = index(sweep_size)
+        self.n_discard: int = index(n_discard)
+        self.anchor_probe_batches: int = index(anchor_probe_batches)
+        self.anchor_probe_size: int | None = (
+            None if anchor_probe_size is None else index(anchor_probe_size)
+        )
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
         if self.anchor_probe_batches < 0:
@@ -189,7 +207,7 @@ class GuidedMixture:
 
     @torch.no_grad()
     def fixed_log_measure(
-        self, space, target, x: torch.Tensor, *, chunk_size: int = 4096
+        self, space: Space, target: _Components, x: torch.Tensor, *, chunk_size: int = 4096
     ) -> torch.Tensor:
         """Evaluate the fixed Metropolis log u(x) on local rows without drawing samples.
 
@@ -217,8 +235,8 @@ class GuidedMixture:
     @torch.no_grad()
     def sample_measure(
         self,
-        space,
-        target,
+        space: Space,
+        target: _Components,
         *,
         n_samples: int,
         generator: torch.Generator,
@@ -245,8 +263,8 @@ class GuidedMixture:
     @torch.no_grad()
     def warmup_measure(
         self,
-        space,
-        target,
+        space: Space,
+        target: _Components,
         *,
         n_sweeps: int,
         generator: torch.Generator,
@@ -334,10 +352,10 @@ class NESMetropolis:
     def __init__(
         self,
         *,
-        guide=None,
+        guide: _Guide | None = None,
         guide_strength: float = 1e-3,
-        mode: Literal["guided", "born", "ar_mh", "importance"] = "guided",
-        rule=None,
+        mode: _TupleMode = "guided",
+        rule: _Rule | None = None,
         guide_jump_prob: float = 0.25,
         n_chains: int = 64,
         sweep_size: int | None = None,
@@ -351,36 +369,38 @@ class NESMetropolis:
             raise ValueError(
                 "NESMetropolis mode must be 'guided', 'born', 'ar_mh', or 'importance'"
             )
-        self.guide = guide
-        self.guide_strength = float(guide_strength)
+        self.guide: _Guide | None = guide
+        self.guide_strength: float = float(guide_strength)
         if not isfinite(self.guide_strength) or self.guide_strength < 0:
             raise ValueError("guide_strength must be finite and nonnegative")
         if mode in ("guided", "ar_mh") and self.guide_strength <= 0:
             raise ValueError(
                 f"NESMetropolis(mode={mode!r}) requires guide_strength > 0 for full support"
             )
-        self.mode = mode
+        self.mode: _TupleMode = mode
         if replica_order not in ("cyclic", "random"):
             raise ValueError("replica_order must be 'cyclic' or 'random'")
-        self.replica_order = replica_order
+        self.replica_order: Literal["cyclic", "random"] = replica_order
         if rule is None:
             rule = _BornRule() if mode == "born" else ConstrainedRule()
-        self.rule = rule
-        self.guide_jump_prob = float(guide_jump_prob)
+        self.rule: _Rule = rule
+        self.guide_jump_prob: float = float(guide_jump_prob)
         if not 0.0 <= self.guide_jump_prob <= 1.0:
             raise ValueError("guide_jump_prob must lie in [0, 1]")
-        self.n_chains = index(n_chains)
-        self.sweep_size = _sweep_size(self.rule, sweep_size)
+        self.n_chains: int = index(n_chains)
+        self.sweep_size: int = _sweep_size(self.rule, sweep_size)
         if (
             isinstance(self.rule, tuple)
             and not callable(self.rule)
             and mode in ("ar_mh", "importance")
         ):
             raise ValueError("ordered proposal rules require born or guided mode")
-        self.n_discard = index(n_discard)
-        self.n_rethermalize = index(n_rethermalize)
-        self.anchor_probe_batches = index(anchor_probe_batches)
-        self.anchor_probe_size = None if anchor_probe_size is None else index(anchor_probe_size)
+        self.n_discard: int = index(n_discard)
+        self.n_rethermalize: int = index(n_rethermalize)
+        self.anchor_probe_batches: int = index(anchor_probe_batches)
+        self.anchor_probe_size: int | None = (
+            None if anchor_probe_size is None else index(anchor_probe_size)
+        )
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError("n_chains and sweep_size must be positive and n_discard nonnegative")
         if self.n_rethermalize < 0:
@@ -392,7 +412,9 @@ class NESMetropolis:
         self.diagnostics: dict[str, Any] = {}
 
     @torch.no_grad()
-    def initial_state(self, configurations, *, device) -> TupleSamplerState:
+    def initial_state(
+        self, configurations: torch.Tensor, *, device: torch.device | str
+    ) -> TupleSamplerState:
         """Copy a validated bank of complete tuples for cold MCMC initialization."""
         if self.mode == "importance":
             raise TypeError("independent importance sampling has no initial chains")
@@ -408,8 +430,8 @@ class NESMetropolis:
     @torch.no_grad()
     def sample_tuples(
         self,
-        space,
-        family,
+        space: Space,
+        family: torch.nn.Module,
         *,
         n_tuples: int,
         generator: torch.Generator,
@@ -417,7 +439,7 @@ class NESMetropolis:
         parallel: SampleParallel = SampleParallel(),
         chunk_size: int = 4096,
         _warmup_only_sweeps: int | None = None,
-        _row_graph=None,
+        _row_graph: object | None = None,
     ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Draw ``n_tuples`` rank-local tuples [B, K, L] with frozen log_measure."""
 
@@ -438,8 +460,8 @@ class NESMetropolis:
     @torch.no_grad()
     def warmup_tuples(
         self,
-        space,
-        family,
+        space: Space,
+        family: torch.nn.Module,
         *,
         n_sweeps: int,
         generator: torch.Generator,

@@ -38,6 +38,8 @@ def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class _MeasuredBatch:
+    """Physical rows or complete tuples, with the frozen log density for each draw."""
+
     _ndim: ClassVar[int]
     configurations: torch.Tensor
     log_measure: torch.Tensor
@@ -47,11 +49,11 @@ class _MeasuredBatch:
     time_ids: torch.Tensor | None = None
     proposal_log_prob: torch.Tensor | None = None
     guide_identity: str | None = None
-    model_revision: tuple | None = None
+    model_revision: tuple[tuple[int, int], ...] | None = None
     n_draws_local: int | None = None
     n_draws_global: int | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         name = type(self).__name__
         x = self.configurations
         if not isinstance(x, torch.Tensor) or x.dtype != torch.int64 or x.ndim != self._ndim:

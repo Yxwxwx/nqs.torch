@@ -69,6 +69,7 @@ def test_born_tuple_initialization_preserves_grouping_and_cold_discard(tmp_path)
         assert sampler.diagnostics["sweeps_discarded"] == discarded
     h = _make_hubbard_3orb()
     x = torch.tensor([[3, 0, 0]] * 128)
+    assert callable(sampler.rule)
     y, _ = sampler.rule(h.space, x, generator=state.sampler_rng)
     assert h.space.contains(y).all() and (y != x).any()
 

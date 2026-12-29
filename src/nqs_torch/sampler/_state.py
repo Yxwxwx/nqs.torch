@@ -32,7 +32,7 @@ class SampleBatch:
     time_ids: torch.Tensor | None = None
     log_psi: torch.Tensor | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         x = self.configurations
         if not isinstance(x, torch.Tensor) or x.dtype != torch.int64 or x.ndim != 2:
             raise TypeError("configurations must be an int64 tensor [B,L]")
@@ -53,7 +53,7 @@ class SampleBatch:
             if values is not None and values.dtype != torch.int64:
                 raise TypeError(f"{name} must be int64")
 
-    def normalized_weights(self, parallel=SampleParallel()):
+    def normalized_weights(self, parallel: SampleParallel = SampleParallel()) -> torch.Tensor:
         """Return local FP64 weights whose sum over the supplied group is one."""
         x = self.configurations
         weights = torch.ones(len(x), dtype=torch.float64, device=x.device)
