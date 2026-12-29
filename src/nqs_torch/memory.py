@@ -140,14 +140,18 @@ def _resource_limit(value, default, *, name, memory, allow_zero=False):
     return bound
 
 
-def _storage_bytes(device, tensors):
+def _storages(device, tensors) -> dict[int, int]:
     """Count backing storages once, including memory retained by a view."""
     storages = {}
     for tensor in tensors:
         if tensor is not None and tensor.device == device:
             storage = tensor.untyped_storage()
             storages[storage.data_ptr()] = storage.nbytes()
-    return sum(storages.values())
+    return storages
+
+
+def _storage_bytes(device, tensors):
+    return sum(_storages(device, tensors).values())
 
 
 def _proposal_tensors(sampler):
@@ -161,18 +165,51 @@ def _model_tensors(model):
     return (*model.parameters(), *model.buffers()) if isinstance(model, torch.nn.Module) else ()
 
 
-def _optimizer_storage(optimizer, parameters, device):
-    """Separate live optimizer buffers from state created by the next update."""
-    if optimizer is None:
-        return 0, 0, False
-    tensor_states = (
-        t
-        for state in optimizer.state.values()
-        if isinstance(state, dict)
-        for t in state.values()
-        if isinstance(t, torch.Tensor)
+@dataclass(frozen=True)
+class _TrainingStorage:
+    resident: int
+    allocated: int
+    parameters: int
+    gradients: int
+    optimizer_live: int
+    optimizer_lazy: int
+    optimizer_unknown: bool
+
+
+def _training_storage(device, tensors, parameters, gradients, optimizer) -> _TrainingStorage:
+    """Separate existing allocations from work still to allocate in the next step."""
+    stores = _storages(device, tensors)
+    resident = sum(stores.values())
+    buffers = _storages(
+        device,
+        (
+            value
+            for state in (() if optimizer is None else optimizer.state.values())
+            if isinstance(state, dict)
+            for value in state.values()
+            if isinstance(value, torch.Tensor)
+        ),
     )
-    resident = _storage_bytes(device, tensor_states)
+    stores.update(buffers)
+    before_grad = sum(stores.values())
+    stores.update(_storages(device, gradients))
+    allocated = sum(stores.values())
+    param_bytes = _storage_bytes(device, parameters)
+    lazy, unknown = _lazy_optimizer_bytes(optimizer, param_bytes, device)
+    return _TrainingStorage(
+        resident,
+        allocated,
+        param_bytes,
+        allocated - before_grad,
+        sum(buffers.values()),
+        lazy,
+        unknown,
+    )
+
+
+def _lazy_optimizer_bytes(optimizer, param_bytes, device):
+    if optimizer is None:
+        return 0, False
     lazy = 0
     kind = type(optimizer)
     known = kind in (torch.optim.SGD, torch.optim.Adam, torch.optim.AdamW)
@@ -189,8 +226,8 @@ def _optimizer_storage(optimizer, parameters, device):
                 if p.requires_grad and p.device == device and not optimizer.state.get(p)
             )
     else:
-        lazy = 3 * _storage_bytes(device, parameters)
-    return resident, lazy, not known
+        lazy = 3 * param_bytes
+    return lazy, not known
 
 
 def _forward_row_bytes(model, sites):

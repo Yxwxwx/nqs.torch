@@ -23,11 +23,11 @@ from nqs_torch.memory import (
     _device_policy,
     _forward_row_bytes,
     _model_tensors,
-    _optimizer_storage,
     _ordered_row_bytes,
     _proposal_tensors,
     _resource_limit,
     _storage_bytes,
+    _training_storage,
 )
 from nqs_torch.models.multistate import (
     FrozenState,
@@ -329,23 +329,20 @@ class MultiState:
         if self.sampler_state is not None:
             live_tensors.append(self.sampler_state.configurations)
             sampler_bytes = _storage_bytes(device, [self.sampler_state.configurations])
-        resident = _storage_bytes(device, live_tensors)
+        params = [p for p in model_tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
+        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
+        storage = _training_storage(device, live_tensors, params, grads, optimizer)
+        resident = storage.resident
         if self._values is not None:
             resident += self._values.compute_bytes
 
-        # Include TN plan fixed bytes if present on any submodule
-        tn_fixed = 0
-        for mod in self.model.modules():
-            tn_fixed += int(getattr(mod, "_fixed_bytes", 0))
-        for ref in references:
-            for mod in ref.modules():
-                tn_fixed += int(getattr(mod, "_fixed_bytes", 0))
-
-        params = [p for p in model_tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
-        opt_live, opt_lazy, opt_unknown = _optimizer_storage(optimizer, params, device)
-        param_bytes = _storage_bytes(device, params)
-        grads = [p.grad for p in self.model.parameters() if p.grad is not None]
-        update_bytes = max(param_bytes, _storage_bytes(device, grads)) + opt_live + opt_lazy
+        tn_fixed = sum(
+            int(getattr(mod, "_fixed_bytes", 0))
+            for root in (self.model, *references)
+            for mod in root.modules()
+        )
+        opt_live, opt_lazy = storage.optimizer_live, storage.optimizer_lazy
+        update_bytes = max(storage.parameters, storage.gradients) + opt_live + opt_lazy
 
         # The transaction clones each tensor before zero_grad, including separate views
         # of one backing store. Lazy optimizer buffers do not exist at snapshot time.
@@ -455,7 +452,7 @@ class MultiState:
         h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
 
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes
-        limit = self.memory._limit(device, resident, reuse_segments=True)
+        limit = self.memory._limit(device, storage.allocated, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
 
         # The module walk already accounts for every head's forward layers.
@@ -649,7 +646,7 @@ class MultiState:
             "snapshot_bytes": snapshot_bytes,
             "optimizer_bytes": opt_live + opt_lazy,
             "optimizer_initial_state_bytes": opt_lazy,
-            "optimizer_workspace_unknown": opt_unknown,
+            "optimizer_workspace_unknown": storage.optimizer_unknown,
             "sample_and_matrix_bytes": sample_bytes,
             "hamiltonian_row_bytes": h_conn_row_bytes,
             "physical_eval_rows_local": physical_eval_rows_local,

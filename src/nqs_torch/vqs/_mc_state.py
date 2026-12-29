@@ -34,10 +34,9 @@ from nqs_torch.memory import (
     _device_policy,
     _forward_chunk,
     _model_tensors,
-    _optimizer_storage,
     _proposal_tensors,
     _resource_limit,
-    _storage_bytes,
+    _training_storage,
     _ValueTuning,
 )
 from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch
@@ -219,11 +218,17 @@ class MCState:
         tensors = _model_tensors(self.model)
         parameters = [p for p in tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
         prior = getattr(self.sampler_state, "configurations", None)
-        resident = _storage_bytes(device, (*tensors, prior, *_proposal_tensors(self.sampler)))
-        live, lazy, unknown = _optimizer_storage(optimizer, parameters, device)
-        optimizer_bytes = live + lazy
-        # The update direction and lazy optimizer state can overlap derivatives.
-        update = 2 * _storage_bytes(device, parameters) + optimizer_bytes
+        storage = _training_storage(
+            device,
+            (*tensors, prior, *_proposal_tensors(self.sampler)),
+            parameters,
+            (p.grad for p in parameters),
+            optimizer,
+        )
+        resident = storage.resident
+        optimizer_bytes = storage.optimizer_live + storage.optimizer_lazy
+        # Both the direction and gradient can overlap the optimizer's first allocation.
+        update = storage.parameters + max(storage.parameters, storage.gradients) + optimizer_bytes
         rows = self.n_samples_per_rank
         storage_rows = getattr(self.sampler, "storage_rows", None)
         if storage_rows is not None:
@@ -237,7 +242,7 @@ class MCState:
             self._precision_execution.compute_bytes if self._precision_execution is not None else 0
         )
         persistent = resident + update + precision_bytes + extra_resident_bytes
-        limit = self.memory._limit(device, resident, reuse_segments=True)
+        limit = self.memory._limit(device, storage.allocated, reuse_segments=True)
         workspace = limit - persistent - sample_bytes
         graph = None
         if self.memory.tune and is_nvidia(device) and not precision_bytes:
@@ -284,7 +289,7 @@ class MCState:
             derivative_chunk=chunk,
             sample_bytes=sample_bytes,
             optimizer_bytes=optimizer_bytes,
-            optimizer_workspace_unknown=unknown,
+            optimizer_workspace_unknown=storage.optimizer_unknown,
             estimator_budget_bytes=limit
             - (persistent - resident)
             - sample_bytes
