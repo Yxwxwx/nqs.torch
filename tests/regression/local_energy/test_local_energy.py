@@ -156,6 +156,8 @@ def test_padded_cuda_exchange_and_signed_model():
     )
     state = MCState(model, None, device=x.device, memory=MemoryPolicy(64 << 20))
     estimator = LocalEnergyEstimator(chunk_size=8, amplitude_cache_bytes="auto")
+    with pytest.raises(TypeError, match="needs a sampler"):
+        state.sample()
     got = state.estimate(h, samples=SampleBatch(x.repeat((27, 1))), estimator=estimator)
     torch.testing.assert_close(got.values, expected.repeat(27), rtol=1e-12, atol=1e-12)
 

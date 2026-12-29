@@ -1,13 +1,17 @@
 """Monte Carlo state with rank-local chains and globally weighted observables."""
 
+from __future__ import annotations
+
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial, wraps
 from operator import index
-from typing import Any, Callable, Concatenate, Literal
+from typing import Any, Callable, Concatenate, Literal, Protocol, TypedDict, Unpack, overload
 
 import torch
+from numpy.typing import ArrayLike
+from torch import Tensor
 
 from nqs_torch._backend import is_nvidia
 from nqs_torch._precision.failure import (
@@ -30,6 +34,7 @@ from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.estimator._balance import evaluate_shared_logs
 from nqs_torch.estimator._observations import center_observations, observe
 from nqs_torch.gradient import energy_gradient
+from nqs_torch.hamiltonian._providers import _ActionOperator, _RowOperator
 from nqs_torch.memory import (
     MemoryPolicy,
     _device_policy,
@@ -40,8 +45,9 @@ from nqs_torch.memory import (
     _training_storage,
     _ValueTuning,
 )
-from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch
-from nqs_torch.stats import sampling_statistics
+from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch, Sampler
+from nqs_torch.sampler._state import _Wavefunction
+from nqs_torch.stats import SamplingStats, sampling_statistics
 from nqs_torch.wavefunction import _sampling_signature
 
 from ._chains import initialize_chains
@@ -53,11 +59,11 @@ def _sampler_first(first, second) -> bool:
 
 
 def _precision_role(role):
-    def decorate[**P, T](
-        operation: Callable[Concatenate["MCState", P], T],
-    ) -> Callable[Concatenate["MCState", P], T]:
+    def decorate[State: MCState, **P, T](
+        operation: Callable[Concatenate[State, P], T],
+    ) -> Callable[Concatenate[State, P], T]:
         @wraps(operation)
-        def call(self: "MCState", /, *args: P.args, **kwargs: P.kwargs) -> T:
+        def call(self: State, /, *args: P.args, **kwargs: P.kwargs) -> T:
             return self._precision_call(role, operation, self, *args, **kwargs)
 
         return call
@@ -80,12 +86,12 @@ class MonteCarloEstimate:
     _center_index: tuple | None = None
 
     @property
-    def centered_values(self):
+    def centered_values(self) -> Tensor:
         """Energy deviations evaluated before restoring the absolute energy offset."""
         return self.values - self.mean if self._centered is None else self._centered
 
     @cached_property
-    def for_derivatives(self):
+    def for_derivatives(self) -> MonteCarloEstimate:
         """Combine equal center derivatives after independent row estimates are formed."""
         states = self.samples.configurations
         if len(states) <= 1:
@@ -108,7 +114,27 @@ class MonteCarloEstimate:
         return MonteCarloEstimate(SampleBatch(x), self.mean + centered, mass, self.mean, centered)
 
 
-class MCState:
+type _Precision = PrecisionPolicy | Literal["reference", "mixed"] | None
+
+
+class _Estimator(Protocol):
+    def __call__(
+        self, H: _RowOperator, model: _Wavefunction, x: Tensor, /, *, generator: torch.Generator
+    ) -> Tensor: ...
+
+
+class _StateOptions(TypedDict, total=False):
+    n_samples: int
+    n_discard_per_chain: int | None
+    chunk_size: int | Literal["auto"] | None
+    seed: int
+    parallel: SampleParallel
+    device: torch.device | str | None
+    precision: _Precision
+    memory: MemoryPolicy | Literal["auto"] | None
+
+
+class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
     """Sample a model against any compatible operator.
 
     n_samples is global and divided across the explicit process group.
@@ -116,24 +142,35 @@ class MCState:
     current draw. sample() advances the stream, reset() forgets the draw.
     These reads are collective when a process group is configured.
 
+    Pass sampler=None for estimates from externally supplied SampleBatch objects.
+    Only gradient operations require a trainable module.
+
     For Metropolis, n_discard_per_chain sets the number of sweeps discarded
     on every draw. Omit it to keep the sampler's separate warmup settings.
     """
+
+    @overload
+    def __init__(self, model: M, sampler: S, **options: Unpack[_StateOptions]) -> None: ...
+
+    @overload
+    def __init__[F: _Wavefunction, R: Sampler[Any]](
+        self: MCState[F, R], model: R, sampler: F, **options: Unpack[_StateOptions]
+    ) -> None: ...
 
     def __init__(
         self,
         model,
         sampler,
         *,
-        n_samples=8192,
+        n_samples: int = 8192,
         n_discard_per_chain: int | None = None,
         chunk_size: int | Literal["auto"] | None = None,
-        seed=0,
-        parallel=SampleParallel(),
-        device=None,
-        precision=None,
+        seed: int = 0,
+        parallel: SampleParallel = SampleParallel(),
+        device: torch.device | str | None = None,
+        precision: _Precision = None,
         memory: MemoryPolicy | Literal["auto"] | None = "auto",
-    ):
+    ) -> None:
         if _sampler_first(model, sampler):
             model, sampler = sampler, model
         if n_discard_per_chain is not None:
@@ -141,15 +178,17 @@ class MCState:
             if configure is None:
                 raise TypeError("n_discard_per_chain requires a Metropolis or compatible sampler")
             sampler = configure(n_discard_per_chain)
-        self.model = model
-        self.sampler = sampler
-        self.parallel = parallel
+        self.model: M = model
+        self.sampler: S = sampler
+        self.parallel: SampleParallel = parallel
         device = model_device(model, device)
-        self.memory = _device_policy(memory, device)
+        self.memory: MemoryPolicy | None = _device_policy(memory, device)
         if chunk_size is None:
             chunk_size = "auto" if self.memory is not None and device.type == "cuda" else 4096
         self.requested_chunk_size = chunk_size
-        self.chunk_size = _resource_limit(chunk_size, 4096, name="chunk_size", memory=self.memory)
+        self.chunk_size: int = _resource_limit(
+            chunk_size, 4096, name="chunk_size", memory=self.memory
+        )
         self._cached_draw: tuple[SampleBatch, tuple] | None = None
         self._memory_plan: dict[str, Any] | None = None
         self._fresh: tuple | None = None
@@ -158,10 +197,12 @@ class MCState:
         self._neighbor_graph = None
         self._sampler_graph = None
         self._value_tuning = None
-        self.seed = index(seed)
+        self.seed: int = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
-        self.sampler_rng = torch.Generator(device=device).manual_seed(seed_rank)
-        self.estimator_rng = torch.Generator(device=device).manual_seed((seed_rank + 1) % (1 << 64))
+        self.sampler_rng: torch.Generator = torch.Generator(device=device).manual_seed(seed_rank)
+        self.estimator_rng: torch.Generator = torch.Generator(device=device).manual_seed(
+            (seed_rank + 1) % (1 << 64)
+        )
         self.sampler_state: object = None
         self._precision_explicit = precision is not None
         self._precision_resume = None
@@ -173,7 +214,7 @@ class MCState:
         return self._n_samples
 
     @n_samples.setter
-    def n_samples(self, value: int):
+    def n_samples(self, value: int) -> None:
         n = index(value)
         if n < 1:
             raise ValueError("sample count must be positive")
@@ -438,7 +479,7 @@ class MCState:
             if self.parallel.max_(different).item():
                 raise ValueError("ranks must have the same requested and effective precision")
 
-    def set_precision(self, precision):
+    def set_precision(self, precision: _Precision) -> None:
         """Resolve a new policy and restart the chains for its target distribution."""
         self._set_precision(precision)
         self._precision_explicit = True
@@ -446,7 +487,7 @@ class MCState:
         self.reset(chains=True)
 
     @property
-    def precision(self):
+    def precision(self) -> PrecisionPolicy:
         """The requested policy. Call set_precision to change numerical execution."""
         return self._precision_policy
 
@@ -488,7 +529,7 @@ class MCState:
         self._precision_resume = {"changed_policy": changed, "rng_reinitialized": changed_device}
         self.reset(chains=changed)
 
-    def invalidate_precision(self):
+    def invalidate_precision(self) -> None:
         """Invalidate compute copies and chains after out-of-band model changes."""
         self.set_precision(self.precision)
 
@@ -548,6 +589,8 @@ class MCState:
         if self.memory is not None and self._memory_plan is None:
             before_collective(self._plan_memory, None)
         sampler = self._sampler_with_memory()
+        if sampler is None:
+            raise TypeError("MCState needs a sampler to draw new samples")
         samples, new_state = self._local_call(
             sampler.sample,
             self.model,
@@ -559,6 +602,7 @@ class MCState:
             update_diagnostics
             and sampler is not self.sampler
             and isinstance(sampler, AutoregressiveSampler)
+            and isinstance(self.sampler, AutoregressiveSampler)
         ):
             self.sampler.diagnostics = sampler.diagnostics
         return samples, new_state
@@ -642,7 +686,9 @@ class MCState:
         return view(batch) if view is not None else batch.configurations
 
     @torch.no_grad()
-    def sampling_statistics(self, observable=None, *, max_lag=32):
+    def sampling_statistics(
+        self, observable: Callable[[Tensor], Tensor] | None = None, *, max_lag: int = 32
+    ) -> SamplingStats:
         """Diagnose the current draw with an optional real scalar function of each row."""
         batch = self.sample_batch
         values = None
@@ -685,7 +731,13 @@ class MCState:
 
     @torch.no_grad()
     @_precision_role("value")
-    def estimate(self, H, *, estimator=None, samples=None) -> MonteCarloEstimate:
+    def estimate(
+        self,
+        H: _ActionOperator | None,
+        *,
+        estimator: _Estimator | None = None,
+        samples: SampleBatch | None = None,
+    ) -> MonteCarloEstimate:
         """Evaluate the current draw or an explicitly supplied batch with global weights."""
         if estimator is None:
             estimator = LocalEnergyEstimator(
@@ -718,7 +770,7 @@ class MCState:
             known = logs
             sampler = self.sampler
             # The built-in tree visits each leaf once. Reuse this for the derivative pass.
-            unique = (
+            if (
                 self.memory is not None
                 and type(estimator) is LocalEnergyEstimator
                 and type(sampler) is AutoregressiveSampler
@@ -726,8 +778,8 @@ class MCState:
                 and getattr(sampler.sample, "__func__", None) is AutoregressiveSampler.sample
                 and getattr(sampler._tree, "__func__", None) is AutoregressiveSampler._tree
                 and getattr(self.sample, "__func__", None) is MCState.sample
-            )
-            if unique:
+            ):
+                unique = True
                 estimator = replace(estimator, _centers_unique=True)
         weights = samples.normalized_weights(self.parallel)
         if samples.counts is not None:
@@ -744,13 +796,15 @@ class MCState:
 
         call = before_collective if coordinated() else self._local_call
 
+        shared = estimator if type(estimator) is LocalEnergyEstimator else None
+
         def evaluate(share=None):
-            local = estimator if share is None else replace(estimator, _share=share)
+            local = estimator if share is None or shared is None else replace(shared, _share=share)
             return observe(
                 local, H, self.model, samples, self.estimator_rng, self.chunk_size, known
             )
 
-        if type(estimator) is LocalEnergyEstimator and estimator.method != "exact":
+        if shared is not None and shared.method != "exact":
             obs = call(evaluate_shared_logs, evaluate, self.parallel, self.sampler_rng.device)
         else:
             obs = call(evaluate)
@@ -768,17 +822,19 @@ class MCState:
             _center_index=index,
         )
 
-    def expect(self, H, *, estimator=None):
+    def expect(self, H: _ActionOperator, *, estimator: _Estimator | None = None) -> Tensor:
         """Return the sample-weighted global expectation."""
         return self.estimate(H, estimator=estimator).mean
 
-    def expect_and_grad(self, H, *, estimator=None):
+    def expect_and_grad[T: torch.nn.Module](
+        self: MCState[T, S], H: _ActionOperator, *, estimator: _Estimator | None = None
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Return the global mean and energy gradient estimated from the same samples."""
         return self.expectation_gradient(self.estimate(H, estimator=estimator))
 
     @_precision_role("derivative")
-    def expectation_gradient(
-        self, estimate: MonteCarloEstimate
+    def expectation_gradient[T: torch.nn.Module](
+        self: MCState[T, S], estimate: MonteCarloEstimate
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
         """Transform a frozen local-energy estimate into the global covariance gradient."""
         estimate = self._gradient_rows(estimate)
@@ -825,7 +881,9 @@ class MCState:
 
     @torch.inference_mode(False)
     @torch.no_grad()
-    def initialize_chains(self, configurations, *, weights=None) -> None:
+    def initialize_chains(
+        self, configurations: Tensor | ArrayLike, *, weights: Tensor | ArrayLike | None = None
+    ) -> None:
         """Start with a reference [L], local walkers [C,L], or a weighted bank [N,L].
 
         Pass probabilities (e.g. squared CI coefficients) for sampling the
@@ -834,7 +892,7 @@ class MCState:
         """
         initialize_chains(self, self.sampler, configurations, weights)
 
-    def reset(self, *, chains=False):
+    def reset(self, *, chains: bool = False) -> None:
         """Discard model-dependent data. Optionally discard persistent chains as well."""
         self._fresh = None
         self._cached_draw = None

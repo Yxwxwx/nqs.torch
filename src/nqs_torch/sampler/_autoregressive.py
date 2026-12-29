@@ -21,7 +21,7 @@ from nqs_torch.wavefunction import (
     sample_physical_rows,
 )
 
-from ._state import SampleBatch, _Wavefunction
+from ._state import SampleBatch, Sampler, _Wavefunction
 
 
 def _checked_log_normalizer(norm, device):
@@ -90,7 +90,7 @@ type _Traversal = Literal["auto", "bfs", "dfs"]
 type _Cache = Literal["auto", "none", "contiguous", "shared_prefix"]
 
 
-class AutoregressiveSampler:
+class AutoregressiveSampler(Sampler[None]):
     """Rank-local IID draws or unique leaves with positive occurrence counts."""
 
     provides_sample_logs = True
