@@ -324,7 +324,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     from nqs_torch._backend import nvidia_arch
     from nqs_torch.memory import MemoryPolicy
     from nqs_torch.sampler import NESMetropolis
-    from nqs_torch.vqs import MultiState, _multistate
+    from nqs_torch.vqs import MultiState, _multistate_memory
 
     arch = nvidia_arch(distributed_device)
     if arch not in {(7, 0), (8, 9)}:
@@ -360,7 +360,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
     large = (4 if arch == (7, 0) else 6) << 30
     for budget in (512 << 20, large):
         with monkeypatch.context() as patch:
-            patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
+            patch.setattr(_multistate_memory, "packed_spatial_order", lambda _: None)
             base = plan(budget)
         tuned = plan(budget)
         assert base["neighbor_workspace_bytes"] == tuned["neighbor_workspace_bytes"]
@@ -381,7 +381,7 @@ def test_spatial_tile_preserves_event_budget(distributed_device, monkeypatch):
                     required(model.state_columns())[0], "_memory_ordered_workspace", lambda _: 0
                 )
                 fallback = plan(gib << 30)
-                patch.setattr(_multistate, "packed_spatial_order", lambda _: None)
+                patch.setattr(_multistate_memory, "packed_spatial_order", lambda _: None)
                 baseline = plan(gib << 30)
             assert tuned["neighbor_workspace_bytes"] == baseline["neighbor_workspace_bytes"]
             assert tuned["neighbor_extra_bytes"] > baseline["neighbor_extra_bytes"] == 0

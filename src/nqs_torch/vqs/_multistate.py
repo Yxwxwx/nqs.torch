@@ -9,21 +9,16 @@ from typing import Any, Literal
 
 import torch
 
-from nqs_torch._backend import is_nvidia, nvidia_arch
-from nqs_torch._dispatch import spatial_tile_rows
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
 from nqs_torch._precision.runtime import PrecisionExecution
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.hamiltonian._providers import _row_capacity
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.memory import (
     MemoryPolicy,
     _device_policy,
-    _forward_row_bytes,
     _model_tensors,
-    _ordered_row_bytes,
     _proposal_tensors,
     _resource_limit,
     _storage_bytes,
@@ -42,9 +37,9 @@ from nqs_torch.sampler import (
     TupleBatch,
     TupleSamplerState,
 )
-from nqs_torch.wavefunction import packed_spatial_order
 
 from ._chains import initialize_chains
+from ._multistate_memory import action_layout, batch_layout, tangent_workspace
 
 
 class MultiState:
@@ -352,329 +347,83 @@ class MultiState:
             clones += sum(g.nbytes for g in grads if g.device == device)
             snapshot_bytes = clones + opt_live + sampler_bytes
 
-        k = self.n_states
-        n_sites = len(self.space.dims)
-        is_exact = getattr(self.sampling, "is_exact_sum", False)
-        columns = getattr(objective, "physical_columns", False)
-        tuples = not is_exact and (
-            self._fixed_tuple_batch is not None
-            or callable(getattr(self.sampling, "sample_tuples", None))
-        )
-        if columns and (
-            self._fixed_measure_batch is not None
-            or callable(getattr(self.sampling, "sample_measure", None))
-        ):
-            tuples = False
-        sizes = tuple(p.numel() * (2 if p.is_complex() else 1) for p in params)
-        n_params_scalar = sum(sizes)
-
-        # Like the polar action, reserve complex rows unless the family promises real amplitudes.
-        h_dtype = getattr(H, "dtype", torch.float64)
-        is_complex_design = bool(
-            getattr(h_dtype, "is_complex", False)
-            or any(p.is_complex() for p in params)
-            or getattr(self.model, "real_amplitudes", False) is not True
-        )
-        ri_factor = 2 if is_complex_design else 1
-        marginal = getattr(objective, "born_estimator", None) == "marginal"
-        effective_n_samples = self.n_samples if n_samples is None else index(n_samples)
-        if effective_n_samples < 1:
-            raise ValueError("n_samples must be positive")
-        batch = self._fixed_tuple_batch if tuples else self._fixed_measure_batch
-        if batch is None:
-            total = self.space.index.dimension if is_exact else effective_n_samples
-            _, local_rows = self.parallel.partition(total)
-        else:
-            local_rows = len(batch.configurations)
-        if is_exact:
-            physical_eval_rows_local = local_rows
-            # Keep the per-step workspace limit local to this state. Never
-            # ratchet down a shared ExactSum sampler's own enumeration cap.
-            sample_bytes = local_rows * (8 * n_sites + max(128, 32 * k)) + 64 * k * k
-            design_rows_local = ri_factor * local_rows * k
-            design_unit_rows = local_rows
-            design_cols_per_unit = k
-        elif tuples:
-            local_tuples = local_rows
-            physical_eval_rows_local = local_tuples * k
-            sample_bytes = local_tuples * (8 * k * n_sites + 64 * k * k + 64)
-            if getattr(objective, "root_weights", None) is not None:
-                sample_bytes += 96 * local_tuples * k * k
-            # MC NES scalar determinant derivative produces B (real) or 2B (complex) residual rows,
-            # whereas physical forward evaluation visits B * K configurations.
-            design_rows_local = ri_factor * local_tuples
-            design_unit_rows = local_tuples
-            design_cols_per_unit = 1
-            if marginal:
-                design_unit_rows = physical_eval_rows_local
-                design_cols_per_unit = k
-                design_rows_local = ri_factor * physical_eval_rows_local * k
-                sample_bytes += 256 * (1 + local_tuples) * k * k
-                if getattr(objective, "adaptive_draws", False):
-                    # Reordered configurations, permutation, sort scratch and restored action.
-                    sample_bytes += physical_eval_rows_local * (8 * n_sites + 16 * k + 96)
-                if k**4 <= (1 << 16):
-                    sample_bytes += 256 * k**4 + 96 * local_tuples * k**3
-        else:
-            physical_eval_rows_local = local_rows
-            n_ref = len(references)
-            sample_bytes = local_rows * (8 * n_sites + 16 * (2 + n_ref) + 64)
-            design_rows_local = ri_factor * local_rows
-            design_unit_rows = local_rows
-            design_cols_per_unit = 1
-
-        if columns and objective is not None:
-            if tuples:
-                raise TypeError("a physical-column objective cannot use tuple sampling")
-            if not is_exact and objective.sampling == "independent":
-                physical_eval_rows_local *= k
-            design_cols_per_unit = k
-            design_unit_rows = physical_eval_rows_local
-            spin_dtype = getattr(getattr(objective, "spin_operator", None), "dtype", torch.float64)
-            is_complex_design = is_complex_design or getattr(spin_dtype, "is_complex", False)
-            ri_factor = 2 if is_complex_design else 1
-            design_rows_local = ri_factor * design_unit_rows * k
-            sample_bytes = design_unit_rows * (8 * n_sites + 256 * k + 96) + 256 * k * k
-            if not is_exact:
-                chains = getattr(self.sampling, "n_chains", 0)
-                sample_bytes += (
-                    (1 + (k if objective.sampling == "independent" else 0))
-                    * chains
-                    * (16 * n_sites + 64)
-                )
-
-        # Hamiltonian connection buffers & neighbor amplitudes per chunk row
-        raw_cap = _row_capacity(H)
-        try:
-            row_cap = int(raw_cap) if raw_cap is not None else max(1, n_sites)
-        except (TypeError, ValueError):
-            row_cap = max(1, n_sites)
-        h_conn_row_bytes = max(1, row_cap) * (8 * n_sites + 16 + 16 * k)
-
+        layout = batch_layout(self, H, objective, params, n_samples, len(references))
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes
         limit = self.memory._limit(device, storage.allocated, reuse_segments=True)
-        workspace = limit - persistent - sample_bytes
+        action = action_layout(self, H, layout, limit, persistent)
+        persistent += action.graph_bytes
+        workspace = limit - persistent - layout.sample_bytes
+        sizes = tuple(p.numel() * (2 if p.is_complex() else 1) for p in params)
+        mode, design, construction, solver_extra = tangent_workspace(
+            layout,
+            sizes,
+            action.chunk,
+            self.parallel.size,
+            preconditioner,
+            need_tangent,
+            workspace,
+            limit,
+        )
 
-        # The module walk already accounts for every head's forward layers.
-        forward_row_bytes = 4 * _forward_row_bytes(self.model, n_sites) + 64 * k
-        row_bytes = k * forward_row_bytes + h_conn_row_bytes
-        tuned_inference = self.memory.tune and self.execution == "auto" and device.type == "cuda"
-        cap = _resource_limit(
-            self.requested_chunk_size, 1024, name="chunk_size", memory=self.memory
-        )
-        graph_bytes = 0
-        if (
-            tuned_inference
-            and self._values is None
-            and is_nvidia(device)
-            and type(self.sampling) is NESMetropolis
-            and self.sampling.mode == "born"
-            and getattr(self.model, "cuda_graph_safe", False) is True
-            and self.sampling.n_chains <= min(cap, 1024)
-        ):
-            # Account for the retained pool alongside all later training phases.
-            # Hold tuple, trial, LU and duplicate-row buffers during graph replay.
-            proposal_bytes = 8 * (6 * k * n_sites + 6 * k * k + 3 * k**3 + 32)
-            requested = (32 << 20) + self.sampling.n_chains * (forward_row_bytes + proposal_bytes)
-            if (
-                requested <= workspace // 16
-                and workspace - requested >= row_bytes * self.sampling.n_chains
-            ):
-                graph_bytes = requested
-                workspace -= requested
-                persistent += requested
-        if workspace < row_bytes:
-            raise MemoryError(
-                f"MultiState memory budget {limit} bytes cannot hold resident models, "
-                f"references, snapshot, optimizer, and sample buffers "
-                f"({persistent + sample_bytes} bytes) plus one work row ({row_bytes} bytes)"
-            )
-        chunk = min(cap, workspace // row_bytes)
-        neighbor_chunk = chunk
-        spatial_rows = 0
-        action_row_bytes = min(chunk, physical_eval_rows_local) * h_conn_row_bytes
-        if self.requested_chunk_size == "auto" and tuned_inference and raw_cap is not None:
-            # Connections scale with bra rows, while forward scratch scales with
-            # unique kets. Keep their overlapping workspaces separate.
-            capacity = (workspace - action_row_bytes) // forward_row_bytes
-            max_kets = min(chunk, physical_eval_rows_local) * (1 + row_cap)
-            # Size the packed event window before tuning the forward tile.
-            bound = 8192
-            if (
-                k > 1
-                and is_nvidia(device)
-                and self.action_method in ("semistochastic", "systematic")
-            ):
-                bound = max(bound, min(32768, capacity // 2))
-                # Avoid splitting a shared encoding again inside each column.
-                if (
-                    spatial_tile_rows(device)
-                    and not torch.are_deterministic_algorithms_enabled()
-                    and packed_spatial_order(self.model) is not None
-                ):
-                    spatial_rows = max_kets
-            neighbor_chunk = max(chunk, min(bound, max_kets, capacity))
-
-        action_bytes = action_row_bytes + neighbor_chunk * forward_row_bytes
-        neighbor_workspace = None
-        neighbor_extra = 0
-        if tuned_inference:
-            exact = self.action_method == "exact" or self.action_threshold <= 0
-            neighbor_workspace = max(0, workspace - action_bytes) // (3 if exact else 2)
-            # Keep the packed event budget (and therefore RNG blocks) unchanged.
-            if not exact and spatial_rows > neighbor_chunk:
-                # StateCollection evaluates heads in sequence. Only the shared inputs,
-                # completed log columns and the largest head's activations overlap.
-                row = forward_row_bytes
-                available = workspace - action_row_bytes - neighbor_workspace
-                lend = tuples and nvidia_arch(device) == (8, 9)
-                ordered_row = 0
-                if type(self.model) is StateCollection and (heads := self.model.state_columns()):
-                    ordered_row = _ordered_row_bytes(heads, n_sites) if lend else 0
-                    if ordered_row:
-                        # Preserve room for retention, cross-rank sorting and indexed LU.
-                        available = min(available, (workspace - action_row_bytes) // 3)
-                        row = ordered_row + 64 * k
-                    else:
-                        row = 4 * max(_forward_row_bytes(h, n_sites) for h in heads) + 64 * k
-                capacity = min(spatial_rows, available // row)
-                target = spatial_tile_rows(
-                    device, min(capacity, spatial_rows // 4), ordered=ordered_row > 0
-                )
-                if target and min(target, spatial_rows) <= capacity:
-                    neighbor_chunk = max(neighbor_chunk, min(target, spatial_rows))
-                    action_bytes = max(action_bytes, action_row_bytes + neighbor_chunk * row)
-                if lend and neighbor_chunk <= capacity:
-                    # The sequential value pass can reuse space after fixing the draw partition.
-                    action_bytes = action_row_bytes + neighbor_chunk * row
-                    neighbor_extra = workspace - action_bytes - neighbor_workspace
-
-        # 3) Design-matrix & solver stage peak (pre-allocated X + vmap(jacrev) chunk buffers + solver)
-        prec_name = None if preconditioner is None else type(preconditioner).__name__
-        estimate = getattr(preconditioner, "tangent_workspace", None)
-        mode, solver_extra_bytes = None, 0
-        if need_tangent and estimate is not None:
-            mode, extra = estimate(sizes, design_rows_local, design_unit_rows, self.parallel.size)
-            solver_extra_bytes = index(extra)
-            if mode not in ("dense", "bounded", "matrix_free") or solver_extra_bytes < 0:
-                raise ValueError("invalid tangent_workspace mode or byte count")
-        materializes_design = need_tangent and mode != "matrix_free"
-        estimated_design_bytes = (
-            design_rows_local * n_params_scalar * 8 if materializes_design else 0
-        )
-        chunk_units = min(max(1, chunk), max(1, design_unit_rows)) if materializes_design else 0
-        # Account for vmap(jacrev) comps + j_raw + scaled chunk temporary (~3x single chunk)
-        chunk_temp_bytes = (
-            3
-            * chunk_units
-            * design_cols_per_unit
-            * n_params_scalar
-            * (16 if is_complex_design else 8)
-            if materializes_design
-            else 0
-        )
-        proj_temp_bytes = (
-            (k * k * n_params_scalar * (16 if is_complex_design else 8))
-            if (
-                materializes_design
-                and (marginal or is_exact or getattr(objective, "physical_columns", False))
-            )
-            else (n_params_scalar * (16 if is_complex_design else 8) if materializes_design else 0)
-        )
-        design_construction_peak_bytes = (
-            estimated_design_bytes + chunk_temp_bytes + proj_temp_bytes
-            if materializes_design
-            else 0
-        )
-        # Once the action has completed, a replicated solve can reuse its
-        # event workspace for local factors until the Gram exchange.
+        # Replicated factors can reuse the event window once the row action has completed.
         factor_workspace = 0
         if (
-            marginal
-            and neighbor_workspace
+            layout.marginal
+            and action.events
             and preconditioner is not None
             and getattr(preconditioner, "_replicated_tangent", False)
         ):
             cap = preconditioner.memory_budget_bytes
             available = workspace if cap in (None, "auto") else min(workspace, cap)
-            factor_workspace = min(neighbor_workspace, max(0, available - solver_extra_bytes))
+            factor_workspace = min(action.events, max(0, available - solver_extra))
 
-        stage_objective_bytes = (
+        common = (
             resident
             + opt_live
-            + graph_bytes
+            + action.graph_bytes
             + tn_fixed
             + snapshot_bytes
-            + sample_bytes
-            + action_bytes
-            + (neighbor_workspace or 0)
-            + neighbor_extra
+            + layout.sample_bytes
         )
-        stage_solver_bytes = (
-            resident
-            + opt_live
-            + graph_bytes
-            + tn_fixed
-            + snapshot_bytes
-            + sample_bytes
-            + design_construction_peak_bytes
-            + solver_extra_bytes
-        )
-        minsr_bounded = mode == "bounded" and stage_solver_bytes > limit
-        if minsr_bounded:
-            # The tangent solver selects a rank-consistent block or implicit solve
-            # using the actual realified rows and its live budget.
-            stage_solver_bytes = limit
-        stage_update_bytes = persistent
-        planned_peak_bytes = max(stage_objective_bytes, stage_solver_bytes, stage_update_bytes)
-
-        if mode in ("dense", "matrix_free"):
-            min_solver_req = design_construction_peak_bytes + solver_extra_bytes
-            if min_solver_req > workspace:
-                raise MemoryError(
-                    f"{prec_name} design construction and solver workspace requires about "
-                    f"{min_solver_req} bytes (X={estimated_design_bytes}, chunk_tmp={chunk_temp_bytes}, "
-                    f"proj_tmp={proj_temp_bytes}, solver={solver_extra_bytes}); "
-                    f"available workspace {workspace} bytes under budget {limit}"
-                )
-
+        solver_peak = common + construction + solver_extra
+        peaks = {
+            "objective": common + action.peak,
+            "design_and_solver": min(limit, solver_peak) if mode == "bounded" else solver_peak,
+            "update": persistent,
+        }
         return {
             "effective_budget_bytes": limit,
-            "sampler_graph_bytes": graph_bytes,
+            "sampler_graph_bytes": action.graph_bytes,
             "resident_bytes": resident,
             "tn_fixed_bytes": tn_fixed,
             "snapshot_bytes": snapshot_bytes,
             "optimizer_bytes": opt_live + opt_lazy,
             "optimizer_initial_state_bytes": opt_lazy,
             "optimizer_workspace_unknown": storage.optimizer_unknown,
-            "sample_and_matrix_bytes": sample_bytes,
-            "hamiltonian_row_bytes": h_conn_row_bytes,
-            "physical_eval_rows_local": physical_eval_rows_local,
-            "design_rows_local": design_rows_local,
-            "is_complex_design": is_complex_design,
-            "estimated_design_bytes": estimated_design_bytes,
-            "design_construction_peak_bytes": design_construction_peak_bytes,
-            "solver_extra_bytes": solver_extra_bytes,
-            "minsr_bounded_planning": minsr_bounded,
-            "stage_peaks_bytes": {
-                "objective": stage_objective_bytes,
-                "design_and_solver": stage_solver_bytes,
-                "update": stage_update_bytes,
-            },
-            "planned_peak_bytes": planned_peak_bytes,
+            "sample_and_matrix_bytes": layout.sample_bytes,
+            "hamiltonian_row_bytes": action.connection_bytes,
+            "physical_eval_rows_local": layout.physical_rows,
+            "design_rows_local": layout.design_rows,
+            "is_complex_design": layout.complex_design,
+            "estimated_design_bytes": design,
+            "design_construction_peak_bytes": construction,
+            "solver_extra_bytes": solver_extra,
+            "minsr_bounded_planning": mode == "bounded" and solver_peak > limit,
+            "stage_peaks_bytes": peaks,
+            "planned_peak_bytes": max(peaks.values()),
             "workspace_bytes": workspace,
-            "local_solver_budget_bytes": max(0, workspace),
-            "solver_budget_bytes": max(0, workspace),
-            "chunk_size": chunk,
-            "neighbor_chunk_size": neighbor_chunk,
-            "neighbor_workspace_bytes": neighbor_workspace,
-            "neighbor_extra_bytes": neighbor_extra,
+            "local_solver_budget_bytes": workspace,
+            "solver_budget_bytes": workspace,
+            "chunk_size": action.chunk,
+            "neighbor_chunk_size": action.neighbor_chunk,
+            "neighbor_workspace_bytes": action.events,
+            "neighbor_extra_bytes": action.extra,
             "factor_workspace_bytes": factor_workspace,
-            "n_states": k,
+            "n_states": self.n_states,
             "n_references": len(references),
             "need_tangent": need_tangent,
             "atomic_step": atomic_step,
-            "preconditioner": prec_name,
+            "preconditioner": None if preconditioner is None else type(preconditioner).__name__,
         }
 
     def finalize_memory_plan(self, local_plan: dict[str, Any] | None) -> dict[str, Any] | None:
