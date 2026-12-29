@@ -105,6 +105,12 @@ def test_empty_columns_and_mismatched_auxiliary_spaces():
         )
         result = ModelSpaceRefinement(h, reference=zero).solve(state, exact=True)
         assert result.status == "no_gain" and result.selected == "bare"
+    invalid = ModelSpaceRefinement(h, reference=state).solve(
+        _TableState(h.space, torch.zeros(2)), exact=True
+    )
+    assert invalid.status == "invalid" and invalid.selected == "bare"
+    assert invalid.original_state.label == "bare_identity"
+    assert invalid.original_state.amplitude(torch.arange(2)[:, None]).count_nonzero() == 0
     wrong = _TableState(Space([(Q(), Q(), Q())]), torch.ones(3))
     with pytest.raises(ValueError, match="Space"):
         ModelSpaceRefinement(h, reference=[wrong]).solve(state, exact=True)
