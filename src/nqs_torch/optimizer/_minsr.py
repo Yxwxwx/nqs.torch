@@ -442,7 +442,7 @@ class MinSR(_EnergySR):
         if standard:
             result = self._factored(derivatives, estimate, gradient, parallel)
             if result is not None:
-                return result
+                return result[0]
         qgt, counts = self._dense_qgt(derivatives, estimate, parallel)
         return self.solve(qgt, estimate.centered_values, counts=counts)
 

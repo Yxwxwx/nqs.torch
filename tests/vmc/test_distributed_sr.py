@@ -10,7 +10,7 @@ from nqs_torch.gradient import energy_gradient
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import NNBF
-from nqs_torch.optimizer import QGT, MinSR, _ntk
+from nqs_torch.optimizer import QGT, MinSR, _factor_gram, _ntk
 from nqs_torch.sampler import MetropolisSampler, SampleBatch
 from nqs_torch.sampler.rules import LocalRule
 from nqs_torch.vqs import MCState
@@ -53,7 +53,7 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
     activation = raw[off:end, None]
     row = torch.arange(2 * off, 2 * end, device=device, dtype=torch.float64)
     delta = row[:, None] + torch.arange(parallel.size, device=device)
-    data, ((across, column),) = _ntk._packed_factor_views(
+    data, ((across, column),) = _factor_gram._packed_factor_views(
         ((activation, delta, 0),), weights[:, None], counts, tuple(2 * n for n in counts), parallel
     )
     torch.testing.assert_close(data[:, 0], expected_weights)
@@ -170,8 +170,8 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
         checked_grams.append(reference_gram)
         with monkeypatch.context() as patch:
             patch.setattr(GramLayout, "solve", verify_gram)
-            patch.setattr(_ntk, "_factor_bundle_limit", lambda _, limit=bundle: limit)
-            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _, enabled=overlap: enabled)
+            patch.setattr(_factor_gram, "_BUNDLE_LIMIT", bundle)
+            patch.setattr(_factor_gram, "use_gram_overlap", lambda _, enabled=overlap: enabled)
             tiles = GramLayout.tiles
             if overlap:
                 # Exercise slot reuse even when there are only two owners.
@@ -187,7 +187,7 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
         assert result.dual_residual is not None
         assert result.residual <= 1e-12 and result.dual_residual <= 1e-12
     if device.type == "cuda":
-        accumulate = _ntk._accumulate_factor_tile
+        accumulate = _factor_gram._accumulate_factor_tile
         produced = 0
 
         def fail_with_payload_in_flight(*args):
@@ -198,9 +198,9 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
             return accumulate(*args)
 
         with monkeypatch.context() as patch:
-            patch.setattr(_ntk, "_factor_bundle_limit", lambda _: 8)
-            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
-            patch.setattr(_ntk, "_accumulate_factor_tile", fail_with_payload_in_flight)
+            patch.setattr(_factor_gram, "_BUNDLE_LIMIT", 8)
+            patch.setattr(_factor_gram, "use_gram_overlap", lambda _: True)
+            patch.setattr(_factor_gram, "_accumulate_factor_tile", fail_with_payload_in_flight)
             with pytest.raises(MemoryError):
                 sharded._direction_with_force(model, estimate, chunk_size=2, parallel=parallel)
         assert produced == 2
@@ -212,8 +212,8 @@ def test_nonuniform_weights_global_gradient_and_minsr(distributed_device, monkey
             store(*args)
 
         with monkeypatch.context() as patch:
-            patch.setattr(_ntk, "_factor_bundle_limit", lambda _: 8)
-            patch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
+            patch.setattr(_factor_gram, "_BUNDLE_LIMIT", 8)
+            patch.setattr(_factor_gram, "use_gram_overlap", lambda _: True)
             patch.setattr(_gram, "_add_owner_rows", fail_on_final_owner)
             with pytest.raises(MemoryError):
                 sharded._direction_with_force(model, estimate, chunk_size=2, parallel=parallel)
@@ -265,7 +265,9 @@ def test_packed_factor_exchange_recovers_after_one_rank_fails(distributed_device
     factors = [(x, x + 1, 0), (x + 2, x + 3, 0)]
 
     def exchange():
-        return _ntk._packed_factor_views(factors, x, counts, counts, parallel, replicate=True)
+        return _factor_gram._packed_factor_views(
+            factors, x, counts, counts, parallel, replicate=True
+        )
 
     def fail(*args, **kwargs):
         raise MemoryError("no packing buffer")
@@ -326,7 +328,7 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
 
             with monkeypatch.context() as patch, pytest.raises(MemoryError):
                 if parallel.rank == 0:
-                    patch.setattr(_ntk, "_add_replicated_products", fail)
+                    patch.setattr(_factor_gram, "_add_replicated_products", fail)
                 MinSR(0.2, memory_budget_bytes=1 << 29).direction_target(
                     model, est, 2 * y[local], chunk_size=128, parallel=parallel
                 )
@@ -343,7 +345,7 @@ def test_replicated_narrow_factors_preserve_global_metric(distributed_device, mo
         if not phase:
             # Fit four but not six matrices. Only change the shape gate for this fixture.
             with monkeypatch.context() as patch:
-                patch.setattr(_ntk, "large_factor_rows", lambda n: n == len(ids))
+                patch.setattr(_factor_gram, "large_factor_rows", lambda n: n == len(ids))
                 patch.setattr(_ntk, "use_gram_reductions", lambda _: True)
                 for limited in (False, True):
                     mib = 32 if limited and not parallel.rank else 40
@@ -428,7 +430,7 @@ def test_factored_gram_honors_packet_and_packing_budgets(distributed_device, mon
     metric.diagonal().add_(0.1)
     direction = torch.linalg.solve(metric, force)
     packed, payloads = [], []
-    build_packed, build_bundle = _ntk._packed_factor_views, _ntk._bundled_gram
+    build_packed, build_bundle = _factor_gram._packed_factor_views, _factor_gram._bundled_gram
     new_empty = torch.Tensor.new_empty
 
     def record_packed(*args):
@@ -466,10 +468,10 @@ def test_factored_gram_honors_packet_and_packing_budgets(distributed_device, mon
     if not _ntk.use_sharded_ntk(device):
         # Exercise the candidate on Ada alongside the native Volta path.
         monkeypatch.setattr(_ntk, "use_sharded_ntk", lambda _: True)
-    monkeypatch.setattr(_ntk, "_factor_bundle_limit", lambda _: 2)
-    monkeypatch.setattr(_ntk, "_factor_overlap_enabled", lambda _: True)
-    monkeypatch.setattr(_ntk, "_packed_factor_views", record_packed)
-    monkeypatch.setattr(_ntk, "_bundled_gram", record_bundle)
+    monkeypatch.setattr(_factor_gram, "_BUNDLE_LIMIT", 2)
+    monkeypatch.setattr(_factor_gram, "use_gram_overlap", lambda _: True)
+    monkeypatch.setattr(_factor_gram, "_packed_factor_views", record_packed)
+    monkeypatch.setattr(_factor_gram, "_bundled_gram", record_bundle)
     for budget, expect_packed, bundles, buffers in budgets:
         policy = MinSR(
             0.1, memory_budget_bytes=budget, gram_storage="sharded", solver="cg", tolerance=1e-12
@@ -544,7 +546,7 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
         delta = columns[: 2 * n, 3:8].contiguous()
         gram_factored = columns.new_zeros((2 * sample_counts[rank], 2 * n))
         waves.clear()
-        _ntk._bundled_gram_scatter(
+        _factor_gram._bundled_gram_scatter(
             gram_factored,
             sample_layout,
             [(activation[local], delta[delta_rows], 1)],
@@ -673,3 +675,41 @@ def test_p3_async_scatter_symmetric_and_implicit_dual_distributed(distributed_de
     got_nnbf, _ = nnbf_solve
     assert got_nnbf.residual <= 1e-11
     torch.testing.assert_close(got_nnbf.direction, ref_nnbf.direction, atol=1e-10, rtol=1e-9)
+
+
+def test_factored_targets_with_empty_rank_and_zero_mass(distributed_device, monkeypatch):
+    """A zero-weight row and a completely empty shard contribute no Jacobian columns."""
+    parallel, device = SampleParallel(dist.group.WORLD), distributed_device
+    if parallel.size < 2:
+        pytest.skip("requires an empty rank and at least one rank with samples")
+    vacuum, occupied = Q(0, groups=("U1Fermi",)), Q(1, groups=("U1Fermi",))
+    space = Space([(vacuum, occupied)] * 5, sector={0: 2})
+    with torch.random.fork_rng(devices=[]):
+        torch.random.set_rng_state(torch.Generator().manual_seed(33).get_state())
+        model = NNBF(space, hidden_sizes=(4,), complex_phase=True).to(device)
+    ids = torch.arange(10, device=device)
+    x = space.index.unrank(ids)
+    w = ids.to(torch.float64)
+    w = w / w.sum()
+    target = torch.complex(w.sin(), w.cos())
+    target[0] = target.new_tensor(11.0 - 7.0j)
+    take = ids % (parallel.size - 1) == parallel.rank - 1
+    estimate = MonteCarloEstimate(SampleBatch(x[take]), target[take], w[take], w.new_zeros(()))
+    jac = LogDerivatives(model, x, chunk_size=4).jacobian()
+    design = w.sqrt()[:, None] * (jac - w.to(jac.dtype) @ jac)
+    metric = (design.mH @ design).real
+    metric.diagonal().add_(0.15)
+
+    def no_dense(*args):
+        raise AssertionError("expected factored derivatives")
+
+    monkeypatch.setattr(MinSR, "_dense_qgt", no_dense)
+    for euclidean in (True, False):
+        actual, force = MinSR(0.15).direction_target(
+            model, estimate, target[take], chunk_size=3, parallel=parallel, euclidean=euclidean
+        )
+        rhs = target if euclidean else w.sqrt() * target
+        expected_force = (design.mH @ rhs).real
+        expected = torch.linalg.solve(metric, expected_force)
+        torch.testing.assert_close(force, expected_force, atol=1e-11, rtol=1e-10)
+        torch.testing.assert_close(actual.direction, expected, atol=1e-10, rtol=2e-9)
