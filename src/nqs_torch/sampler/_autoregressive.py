@@ -22,6 +22,20 @@ from nqs_torch.wavefunction import (
 from ._state import SampleBatch
 
 
+def _checked_log_normalizer(norm, device):
+    if norm is None:
+        return 0.0
+    if (
+        not isinstance(norm, torch.Tensor)
+        or norm.shape != ()
+        or norm.dtype != torch.float64
+        or norm.device != device
+        or not norm.isfinite()
+    ):
+        raise ValueError("log_born_normalizer must be a finite same-device FP64 scalar")
+    return norm
+
+
 def _check_condition(values, prefix, dim):
     if (
         not isinstance(values, torch.Tensor)
@@ -279,18 +293,7 @@ class AutoregressiveSampler:
                 norm = getattr(session, "log_normalizer", None)
                 if norm is None:
                     norm = log_born_normalizer(model, space=self.space, device=device)
-                if norm is not None:
-                    if (
-                        not isinstance(norm, torch.Tensor)
-                        or norm.shape != ()
-                        or norm.dtype != torch.float64
-                        or norm.device != device
-                        or not norm.isfinite()
-                    ):
-                        raise ValueError(
-                            "log_born_normalizer must be a finite same-device FP64 scalar"
-                        )
-                    log_z = norm
+                log_z = _checked_log_normalizer(norm, device)
             with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
                 args = (condition, finish, n_samples, generator, session, budget)
                 result = (

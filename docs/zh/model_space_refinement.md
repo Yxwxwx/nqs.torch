@@ -19,6 +19,8 @@ python examples/model_space_refinement.py
 
 蒙特卡洛求解要求 `0 <= alpha < 1`、`0 < family_alpha < 1`，V、B 各至少分两组。完整的固定粒子数和自旋投影扇区使用自旋激发先验。附加点群约束或使用其他局域空间时，先验在合法扇区内均匀抽样，并保留可选的核心行分量。
 
+单态自回归模型的 A 板从物理 Born 分布与先验的混合分布直接抽样，支持逐站条件概率和 `SpinAdaptedTransformer` 等模型的物理行采样。未归一化模型需提供 `log_born_normalizer`。提议概率会除去平方范数，Ritz 矩阵保留原始振幅。V、B 两板仍各自独立运行采样链。
+
 系数拟合、候选择优与最终报告严格拆分在三张独立样本板上：
 
 1. **A 板（仅拟合）**：在中心化、按列平衡的基上组装 $S = B^\dagger B$ 与 $K_c = B^\dagger(H - cI)B$（核心 `T` 上精确计算 `DD`，跨边界采用源端无偏半随机 `DO`，外部空间采用非枚举 MC `OO`），并冻结各候选 `RefinedWavefunction`。

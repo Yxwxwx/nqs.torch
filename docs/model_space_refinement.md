@@ -19,6 +19,8 @@ Both single- and multi-state solves accept `anchors=Z0` alone. Without `referenc
 
 For Monte Carlo, use `0 <= alpha < 1`, `0 < family_alpha < 1` and at least two groups on each of V and B. The defensive sampler uses spin excitations on a complete fixed particle-number and spin-projection sector. For additional point-group constraints or other local spaces it samples uniformly inside the allowed sector, retaining the core component when supplied.
 
+For a single autoregressive state, panel A draws directly from the physical Born distribution mixed with the prior. This works with site conditionals or an exact physical-row sampler such as `SpinAdaptedTransformer`. A non-unit norm requires the `log_born_normalizer` operation. The proposal divides out that norm while the Ritz matrices retain the original amplitudes. Panels V and B still have their own independent chains.
+
 Selection is strictly separated across three independent panels:
 
 1. **Panel A (fit only)**: Assembles centered, column-balanced $S = B^\dagger B$ and $K_c = B^\dagger(H - cI)B$ (using exact `DD` on `T`, unbiased source-side semistochastic `DO` across the core boundary, and outer MC `OO` without enumerating the Hilbert space) and freezes candidate `RefinedWavefunction` objects.

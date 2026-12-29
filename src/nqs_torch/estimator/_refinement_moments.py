@@ -8,12 +8,14 @@ import numpy as np
 import torch
 from torch import nn
 
+from nqs_torch._wavefunction import wavefunction_logs
 from nqs_torch.local_energy._action import ActionMethod, apply_operator
 from nqs_torch.models._refinement import (
     RefinedWavefunction,
     _lookup_sorted_keys,
     evaluate_raw_columns,
 )
+from nqs_torch.wavefunction import log_born_normalizer
 
 from ._defensive import (
     _DefensiveFermionPrior,
@@ -254,6 +256,57 @@ def _assemble_exact_moments(
     return S, K_c, slices
 
 
+def _sample_fit_rows(refiner, network, scales, prior, seed, device):
+    """Use the normalized physical law for proposals and the raw columns for moments."""
+    from nqs_torch.sampler._autoregressive import AutoregressiveSampler, _checked_log_normalizer
+    from nqs_torch.sampler._mixture import _ar_component, _can_sample_ar
+
+    gen = _make_gen(device, _derive_seed(seed, "a_sample"))
+    count = refiner.n_centers_a
+    alpha = refiner.alpha
+    if not hasattr(network, "n_states") and _can_sample_ar(network):
+        raw = _ar_component(network)
+        space = getattr(raw, "space", refiner.space)
+        log_z = _checked_log_normalizer(
+            log_born_normalizer(raw, space=space, device=device), device
+        )
+        n_model = int((torch.rand(count, device=device, generator=gen) < alpha).sum().item())
+        parts = []
+        if n_model:
+            batch, _ = AutoregressiveSampler(space, method="iid").sample(
+                raw, n_samples=n_model, generator=gen
+            )
+            parts.append(batch.configurations)
+        if count > n_model:
+            parts.append(prior.sample(count - n_model, gen))
+        x, counts = torch.unique(torch.cat(parts), dim=0, return_counts=True)
+        log_abs = wavefunction_logs(raw, x, refiner.chunk_size).real
+        density = alpha * (2.0 * log_abs - log_z).exp() + (1.0 - alpha) * prior.prob(x)
+        return x, counts, density, 1.0, 1.0, True
+
+    def squared(rows):
+        values = evaluate_raw_columns(network, rows, scales, chunk_size=refiner.chunk_size)
+        return values.abs().square().mean(dim=1).to(torch.float64)
+
+    # Estimate the column norm on an independent pilot only for unnormalized MH.
+    pilot = prior.sample(
+        min(512, max(128, count // 2)), _make_gen(device, _derive_seed(seed, "a_pilot"))
+    )
+    tau = float((squared(pilot) / prior.prob(pilot).clamp_min(1e-300)).mean().item())
+    tau = tau if tau > 0 and np.isfinite(tau) else 1.0
+    x, counts, density, _, rho = _sample_defensive_mh(
+        prior,
+        lambda rows: squared(rows) / tau,
+        n_samples=count,
+        n_chains=refiner.n_chains,
+        n_discard=refiner.n_discard,
+        thin=refiner.thin,
+        alpha=alpha,
+        gen=gen,
+    )
+    return x, counts, density, rho, tau, False
+
+
 @torch.no_grad()
 def _assemble_mc_moments_a(
     refiner: ModelSpaceRefinement,
@@ -273,72 +326,9 @@ def _assemble_mc_moments_a(
     device: torch.device,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, slice], dict[str, Any]]:
     """Assemble joint MC moments ``(S, K_c)`` on panel A using exact DD + source-side DO + outer OO."""
-    # Calibrate proposal scale tau = E_pi[|f|^2 / pi] ~ Z_f on an independent pilot
-    # so that alpha * (|f|^2 / tau) and (1 - alpha) * pi remain balanced.
-    gen_p = _make_gen(device, _derive_seed(seed, "a_pilot"))
-    x_pil = prior.sample(min(512, max(128, refiner.n_centers_a // 2)), gen_p)
-    pi_pil = prior.prob(x_pil).clamp_min(1e-300)
-    f_pil = evaluate_raw_columns(frozen_net, x_pil, net_log_scales, chunk_size=refiner.chunk_size)
-    sq_pil = (f_pil.abs().square().mean(dim=1)).to(torch.float64)
-    tau = float((sq_pil / pi_pil).mean().item())
-    tau = tau if (tau > 0.0 and np.isfinite(tau)) else 1.0
-
-    # Check if normalized single-state autoregressive model -> direct exact mixture (rho = 1)
-    is_ar = (
-        not hasattr(frozen_net, "n_states")
-        and callable(getattr(frozen_net, "conditional_log_probs", None))
-        and bool((net_log_scales == 0).all().item())
+    uniq_x, counts, s_val, rho_hat, tau, is_ar = _sample_fit_rows(
+        refiner, frozen_net, net_log_scales, prior, seed, device
     )
-    gen_s = _make_gen(device, _derive_seed(seed, "a_sample"))
-    if is_ar:
-        from nqs_torch.sampler import AutoregressiveSampler
-
-        n_mod = int(
-            (torch.rand(refiner.n_centers_a, device=device, generator=gen_s) < refiner.alpha)
-            .sum()
-            .item()
-        )
-        parts = []
-        if n_mod > 0:
-            ar_b, _ = AutoregressiveSampler(refiner.space).sample(
-                frozen_net, n_samples=n_mod, generator=gen_s
-            )
-            ax = (
-                ar_b.configurations.repeat_interleave(ar_b.counts, dim=0)
-                if ar_b.counts is not None
-                else ar_b.configurations
-            )
-            parts.append(ax.to(device=device, dtype=torch.int64))
-        if refiner.n_centers_a - n_mod > 0:
-            parts.append(prior.sample(refiner.n_centers_a - n_mod, gen_s))
-        raw = torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
-        uniq_x, counts = torch.unique(raw, dim=0, return_counts=True)
-        pi_val = prior.prob(uniq_x)
-        f_u = evaluate_raw_columns(
-            frozen_net, uniq_x, net_log_scales, chunk_size=refiner.chunk_size
-        )
-        s_val = (
-            refiner.alpha * f_u.abs().square()[:, 0].to(torch.float64)
-            + (1.0 - refiner.alpha) * pi_val
-        )
-        rho_hat = 1.0
-    else:
-
-        def _net_density(xq: torch.Tensor) -> torch.Tensor:
-            fv = evaluate_raw_columns(frozen_net, xq, net_log_scales, chunk_size=refiner.chunk_size)
-            return fv.abs().square().mean(dim=1).to(torch.float64) / tau
-
-        uniq_x, counts, s_val, pi_val, rho_hat = _sample_defensive_mh(
-            prior,
-            _net_density,
-            n_samples=refiner.n_centers_a,
-            n_chains=refiner.n_chains,
-            n_discard=refiner.n_discard,
-            thin=refiner.thin,
-            alpha=refiner.alpha,
-            gen=gen_s,
-        )
-
     n_tot = float(counts.sum().item())
     w_all = counts.to(torch.float64) / (n_tot * s_val.clamp_min(1e-300))
 
