@@ -62,14 +62,17 @@ def _factor_private(work, rhs, width, diagonal):
     lo = 0
     for step in range(len(status)):
         hi = min(n, (step + 1) * width - trim)
-        diag = work[lo:hi, lo:hi]
+        block = work[lo:, lo:hi]
+        diag = block[: hi - lo]
+        full = diagonal is not None and hi - lo == width
         if diagonal is None:
             torch.linalg.cholesky_ex(diag, out=(diag, status[step]))
         else:
-            diagonal(diag, status[step])
+            diagonal(block if full else diag, status[step])
         if hi < n:
-            panel = work[hi:, lo:hi]
-            torch.linalg.solve_triangular(diag, panel.T, upper=False, out=panel.T)
+            panel = block[hi - lo :]
+            if not full:
+                torch.linalg.solve_triangular(diag, panel.T, upper=False, out=panel.T)
             if not lower_product_(work[hi:, hi:], panel, 8 * n * n, subtract=True):
                 return False
         lo = hi

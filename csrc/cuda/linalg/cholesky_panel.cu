@@ -1,4 +1,4 @@
-// One block factors the lower triangle of a strided, column-major diagonal panel.
+// In-place factorization of a strided, column-major Cholesky panel.
 #include <ATen/core/Tensor.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -63,14 +63,47 @@ __global__ void __launch_bounds__(rows * groups)
     }
 }
 
+constexpr int lanes = 16;
+constexpr int solves = rows / lanes;
+
+// Each half warp solves one trailing row. Keep four columns per lane in registers.
+__global__ void solve_panel(double* __restrict__ a, int ld, int trailing) {
+    constexpr int columns = rows / lanes;
+    const int row = blockIdx.x * solves + threadIdx.x / lanes;
+    const int lane = threadIdx.x % lanes;
+    __shared__ double inverse[rows];
+    inverse[threadIdx.x] = __drcp_rn(a[threadIdx.x * (ld + 1)]);
+    double x[columns];
+#pragma unroll
+    for (int j = 0; j < columns; ++j)
+        x[j] = row < trailing ? a[rows + row + (j * lanes + lane) * ld] : 0.;
+    __syncthreads();
+#pragma unroll
+    for (int q = 0; q < columns; ++q) {
+#pragma unroll
+        for (int p = 0; p < lanes; ++p) {
+            const int k = q * lanes + p;
+            const double v = __shfl_sync(0xffffffffu, x[q], p, lanes) * inverse[k];
+#pragma unroll
+            for (int j = q; j < columns; ++j) {
+                const int col = j * lanes + lane;
+                if (col > k)
+                    x[j] = fma(-v, a[col + k * ld], x[j]);
+            }
+            if (lane == p && row < trailing)
+                a[rows + row + k * ld] = v;
+        }
+    }
+}
+
 void cholesky_panel_(at::Tensor a, at::Tensor info) {
     TORCH_CHECK(a.is_cuda() && a.dim() == 2 && a.scalar_type() == at::kDouble &&
                     !a.requires_grad() && !a.is_neg(),
                 "expected a materialized FP64 CUDA inference panel");
-    const auto n = a.size(0), ld = a.stride(1);
-    TORCH_CHECK(n > 0 && n <= rows && a.size(1) == n && a.stride(0) == 1 && ld >= n &&
-                    ld <= INT_MAX / n,
-                "expected a square column-major panel of order 1 through 64");
+    const auto height = a.size(0), n = a.size(1), ld = a.stride(1);
+    TORCH_CHECK(n > 0 && n <= rows && (height == n || (n == rows && height > n)) &&
+                    a.stride(0) == 1 && ld >= height && ld <= INT_MAX / n,
+                "expected a square panel of order 1 through 64 or a tall 64-column panel");
     TORCH_CHECK(info.device() == a.device() && info.scalar_type() == at::kInt && info.dim() == 0 &&
                     !info.is_neg() && !info.is_alias_of(a),
                 "expected separate scalar int32 status on the panel device");
@@ -78,6 +111,13 @@ void cholesky_panel_(at::Tensor a, at::Tensor info) {
     factor_panel<<<1, dim3(rows, groups), 0, c10::cuda::getCurrentCUDAStream()>>>(
         a.data_ptr<double>(), ld, n, info.data_ptr<int>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (height > n) {
+        const int trailing = height - n;
+        const int blocks = (trailing + solves - 1) / solves;
+        solve_panel<<<blocks, rows, 0, c10::cuda::getCurrentCUDAStream()>>>(a.data_ptr<double>(), ld,
+                                                                         trailing);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 } // namespace
 

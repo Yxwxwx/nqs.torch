@@ -198,6 +198,20 @@ def test_native_cholesky_uses_only_the_strided_lower_panel(native_namespace):
         with pytest.raises(RuntimeError, match="status"):
             op(part, status)
 
+        # Known lower factor, including a partial last group of right-hand sides.
+        for extra in (1, 4, 35, 3073):
+            expected = torch.randn(64 + extra, 64, dtype=torch.float64, generator=gen) / 8
+            top = expected[:64].tril_()
+            top.diagonal().add_(2.0)
+            storage = torch.full((71, 72 + extra), torch.nan, device="cuda", dtype=top.dtype)
+            block = storage.T[3 : 67 + extra, 5:69]
+            block.copy_(expected @ top.T)
+            block[:64].masked_fill_(torch.ones_like(top, device="cuda").triu(1).bool(), torch.nan)
+            op(block, status[1])
+            assert status[1] == 0
+            assert int(storage.isfinite().sum()) == 64 * extra + 64 * 65 // 2
+            torch.testing.assert_close(block.cpu().tril(), expected, rtol=2e-13, atol=2e-13)
+
 
 @pytest.mark.gpu
 def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namespace):
