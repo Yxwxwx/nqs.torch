@@ -30,7 +30,7 @@ from nqs_torch.dynamics._tangent import (
     projection_residual,
 )
 from nqs_torch.dynamics.integrators import RK4, ExplicitRK
-from nqs_torch.dynamics.operators import as_operator_schedule
+from nqs_torch.dynamics.operators import _observable_callback, as_operator_schedule
 from nqs_torch.dynamics.sampling import ResampleEachStage, ReweightWithinStep
 from nqs_torch.dynamics.solvers import MatrixFree, MinSR, Spectral
 from nqs_torch.estimator import LocalEnergyEstimator
@@ -299,7 +299,7 @@ class TDVP:
         results: dict[str, Any] = {}
         if isinstance(self.state, FullSumState):
             for name, op in observe.items():
-                if callable(op) and not hasattr(op, "connections"):
+                if _observable_callback(op):
                     results[name] = before_collective(op, self.state)
                 else:
                     results[name] = self.state.expect(op).item()
@@ -322,7 +322,7 @@ class TDVP:
         self.state.estimator_rng = self.measurement_estimator_rng
         try:
             for name, op in observe.items():
-                if callable(op) and not hasattr(op, "connections"):
+                if _observable_callback(op):
                     results[name] = before_collective(op, self.state, samples)
                 else:
                     est = self.state.estimate(op, estimator=est_obj, samples=samples)

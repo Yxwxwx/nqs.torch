@@ -71,6 +71,14 @@ def test_selected_projection(distributed_device):
         build(keep, 1).expect(h)
     with pytest.raises(ValueError, match="differ"):
         build(keep if parallel.rank else keep.flip(0))
+    with pytest.raises(RuntimeError if parallel.rank else ValueError, match="empty|another rank"):
+        build(keep if parallel.rank else keep[:0])
+    with pytest.raises(ValueError, match="differ"):
+        if parallel.rank:
+            build(keep)
+        else:
+            FullSumState(h.space, model, parallel=parallel)
+    torch.testing.assert_close(build(keep).expect(h), state.expect(h))
 
 
 @pytest.mark.distributed

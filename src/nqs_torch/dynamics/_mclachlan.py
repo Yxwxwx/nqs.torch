@@ -17,6 +17,7 @@ from ._tangent import (
     projection_residual,
     projection_residual_tensor,
 )
+from .operators import _observable_callback
 
 
 class McLachlanRHS:
@@ -216,7 +217,7 @@ class McLachlanRHS:
         stage_obs = {}
         if self.stage_observables:
             for name, op in self.stage_observables.items():
-                if callable(op) and not hasattr(op, "connections"):
+                if _observable_callback(op):
                     stage_obs[name] = op(state)
                 else:
                     stage_obs[name] = state.expect(op).item()
@@ -316,7 +317,7 @@ class McLachlanRHS:
         stage_obs = {}
         if self.stage_observables:
             for name, op in self.stage_observables.items():
-                if callable(op) and not hasattr(op, "connections"):
+                if _observable_callback(op):
                     stage_obs[name] = op(state, samples)
                 else:
                     est = state.estimate(op, estimator=self.estimator, samples=samples)

@@ -1,12 +1,17 @@
 """Deterministic Rayleigh quotient with a bounded sector enumeration."""
 
+from __future__ import annotations
+
 from collections import OrderedDict
+from collections.abc import Callable, Sized
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from operator import index
 
 import torch
+from numpy.typing import ArrayLike
+from torch import Tensor
 
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
 from nqs_torch._precision.failure import (
@@ -19,8 +24,14 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
-from nqs_torch.hamiltonian._providers import _uses_compiled_rows, bind_rows, prepare_rows
+from nqs_torch.hamiltonian._providers import (
+    _RowOperator,
+    _uses_compiled_rows,
+    bind_rows,
+    prepare_rows,
+)
 from nqs_torch.hamiltonian._sector_rows import SectorRows
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import bounded_dimension, lookup_packed, pack_ids
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import prepare_log_adjoint
@@ -44,7 +55,7 @@ class FullSumEvaluation:
     amplitude_fallback: bool = False
 
 
-class FullSumState:
+class FullSumState[Model: Callable[[Tensor], Tensor]]:
     """Evaluate a bounded Rayleigh quotient using independent matrix rows.
 
     Optional distinct configurations in caller order define a projected
@@ -54,62 +65,63 @@ class FullSumState:
 
     def __init__(
         self,
-        space,
-        model,
+        space: Space,
+        model: Model,
         *,
-        chunk_size=None,
-        max_states=100_000,
-        configurations=None,
-        max_row_entries=None,
-        memory_budget_bytes=1 << 30,
-        execution="auto",
-        parallel=SampleParallel(),
-    ):
+        chunk_size: int | None = None,
+        max_states: int = 100_000,
+        configurations: Tensor | ArrayLike | None = None,
+        max_row_entries: int | None = None,
+        memory_budget_bytes: int = 1 << 30,
+        execution: str = "auto",
+        parallel: SampleParallel = SampleParallel(),
+    ) -> None:
         validate_execution(execution)
         self.space = space
         self.model = model
         self.execution = execution
         self.parallel = parallel
         self._automatic_chunk = chunk_size is None
-        self.chunk_size = 256 if chunk_size is None else index(chunk_size)
-        self.memory_budget_bytes = index(memory_budget_bytes)
+        self.chunk_size: int = 256 if chunk_size is None else index(chunk_size)
+        self.memory_budget_bytes: int = index(memory_budget_bytes)
         if self.chunk_size < 1:
             raise ValueError("chunk_size must be positive")
         self._state_bytes = 8 * len(space.dims) + 128
         self._selected = None
-        if configurations is None:
-            if max_row_entries is not None:
-                raise ValueError("max_row_entries requires selected configurations")
-            self._dimension = bounded_dimension(
-                space,
-                max_states=max_states,
-                memory_budget_bytes=memory_budget_bytes,
-                bytes_per_state=self._state_bytes,
-            )
-            self._row_bound = self._dimension
-        else:
+        device = model_device(model)
+
+        def support():
+            if configurations is None:
+                if max_row_entries is not None:
+                    raise ValueError("max_row_entries requires selected configurations")
+                dimension = bounded_dimension(
+                    space,
+                    max_states=max_states,
+                    memory_budget_bytes=memory_budget_bytes,
+                    bytes_per_state=self._state_bytes,
+                )
+                return None, dimension, dimension
             if max_row_entries is None or index(max_row_entries) < 1:
                 raise ValueError("supply max_row_entries bounding each unprojected row")
-            self._row_bound = index(max_row_entries)
-            self._dimension = len(configurations)
-            if not self._dimension:
+            if not isinstance(configurations, Sized) or not len(configurations):
                 raise ValueError("selected configurations cannot be empty")
             # Include retained rows, key table, permutation and sorting scratch.
             self._state_bytes += 32 * len(space.dims) + 96
-            if (
-                self._dimension > index(max_states)
-                or self._dimension * self._state_bytes > self.memory_budget_bytes
-            ):
+            count = len(configurations)
+            if count > index(max_states) or count * self._state_bytes > self.memory_budget_bytes:
                 raise MemoryError("selected configurations exceed the enumeration budget")
-            device = model_device(model)
-            with coordination_scope(parallel, device):
-                rows = before_collective(
-                    space.check, torch.as_tensor(configurations, device=device)
-                ).clone()
+            rows = space.check(torch.as_tensor(configurations, device=device)).clone()
+            return rows, count, index(max_row_entries)
+
+        with coordination_scope(parallel, device):
+            rows, self._dimension, self._row_bound = before_collective(support)
+        if parallel.group is not None:
+            # A full basis and an equally long user ordering need different collectives.
+            counts = parallel.row_counts(-self._dimension if rows is None else len(rows), device)
+            if min(counts) != max(counts):
+                raise ValueError("selected configurations differ across ranks")
+        if rows is not None:
             if parallel.group is not None:
-                counts = parallel.row_counts(len(rows), device)
-                if min(counts) != max(counts):
-                    raise ValueError("selected configurations differ across ranks")
                 maximum = parallel.max_(rows.clone())
                 if parallel.max_((rows != maximum).any().int()):
                     raise ValueError("selected configurations differ across ranks")
@@ -137,7 +149,7 @@ class FullSumState:
             self.chunk_size = max(1, min(self._count, 1024, budget_cap))
 
     @torch.no_grad()
-    def sample(self):
+    def sample(self) -> SampleBatch:
         """Recompute the local enumeration slice with a common Born weight scale."""
         samples = self._samples()[0]
         return SampleBatch(
@@ -306,7 +318,7 @@ class FullSumState:
         return samples, amplitude, scale, applied, total_norm.real, total_energy / total_norm.real
 
     @torch.no_grad()
-    def normalized_state(self):
+    def normalized_state(self) -> tuple[Tensor, Tensor, Tensor, bool]:
         """Return (configurations, normalized amplitude z, detached log_scale, has_node)."""
         samples, amplitude, scale, has_node, _ = self._samples()
         norm_sq = amplitude.abs().square().sum()
@@ -317,7 +329,7 @@ class FullSumState:
         return samples.configurations, z, scale.detach(), has_node
 
     @torch.no_grad()
-    def rayleigh_data(self, H) -> FullSumEvaluation:
+    def rayleigh_data(self, H: _RowOperator) -> FullSumEvaluation:
         """Return normalized state, H|z>, energy <z|H|z>, Var(H), log_scale and node flag."""
         samples, amplitude, scale, applied, norm, energy, has_node, fallback = self._evaluate(H)
         inv_sqrt_norm = norm.rsqrt()
@@ -337,12 +349,12 @@ class FullSumState:
             amplitude_fallback=fallback,
         )
 
-    def expect(self, H):
+    def expect(self, H: _RowOperator) -> Tensor:
         """Return the exact normalized expectation, including its complex component."""
         return self._evaluate(H)[5]
 
     @torch.no_grad()
-    def _joint_grad(self, H):
+    def _joint_grad[M: torch.nn.Module](self: FullSumState[M], H):
         if self.execution == "torch" or type(self) is not FullSumState:
             return None
         prepare = prepare_log_adjoint.resolve(self.model)
@@ -384,7 +396,9 @@ class FullSumState:
         gradient = self.parallel.sum_(adjoint(cotangent))
         return energy, unflatten(gradient, trainable_parameters(self.model))
 
-    def expect_and_grad(self, H):
+    def expect_and_grad[M: torch.nn.Module](
+        self: FullSumState[M], H: _RowOperator
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Differentiate a Hermitian expectation in real parameter coordinates.
 
         A model with nodes can provide amplitude(x, log_scale=...) returning
@@ -397,7 +411,9 @@ class FullSumState:
         force = 2 * (applied - energy.real * amplitude) / norm
         return energy, self._pullback(samples, amplitude, scale, has_node or fallback, force)
 
-    def infidelity_and_grad(self, target):
+    def infidelity_and_grad[M: torch.nn.Module](
+        self: FullSumState[M], target: Tensor | ArrayLike
+    ) -> tuple[Tensor, tuple[Tensor, ...]]:
         """Return one minus squared normalized CI overlap and its real-parameter gradient.
 
         Supply one finite, nonzero vector in global enumeration order on every rank.
@@ -428,7 +444,9 @@ class FullSumState:
             force = (2 / norm) * (fidelity * amplitude - ref * overlap / ref_norm)
         return 1 - fidelity, self._pullback(samples, amplitude, scale, has_node or fallback, force)
 
-    def _pullback(self, samples, amplitude, scale, use_amplitude, force):
+    def _pullback[M: torch.nn.Module](
+        self: FullSumState[M], samples, amplitude, scale, use_amplitude, force
+    ):
         if not use_amplitude:
             call = self.model
             force = force * amplitude.conj()
@@ -443,7 +461,7 @@ class FullSumState:
             gradient = unflatten(self.parallel.sum_(flatten(gradient)), parameters)
         return gradient
 
-    def reset(self, *, operator=False):
+    def reset(self, *, operator: bool = False) -> None:
         """Refresh parameter-dependent values per call; optionally drop cached CSR rows."""
         self._gradient_states = None
         if operator:

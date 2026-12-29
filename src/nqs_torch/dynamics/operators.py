@@ -2,8 +2,12 @@
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Sequence, TypeGuard
 from weakref import ref
+
+
+def _observable_callback(op: object) -> TypeGuard[Callable[..., object]]:
+    return callable(op) and not hasattr(op, "connections")
 
 
 def _operator_ref(op) -> Callable[[], Any]:
