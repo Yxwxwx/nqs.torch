@@ -8,6 +8,7 @@ import torch
 
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.sampler import SampleBatch
 
 from ._autocorrelation import _autocorrelation
 
@@ -95,7 +96,14 @@ def _split(values, order, lengths, half, parallel):
 
 
 @torch.no_grad()
-def sampling_statistics(samples, values=None, *, state=None, parallel=SampleParallel(), max_lag=32):
+def sampling_statistics(
+    samples: SampleBatch,
+    values: torch.Tensor | None = None,
+    *,
+    state: object | None = None,
+    parallel: SampleParallel = SampleParallel(),
+    max_lag: int = 32,
+) -> SamplingStats:
     """Diagnose one batch at fixed parameters. All ranks participate.
 
     Supply a real observable (for example local energy.real) for time ESS and

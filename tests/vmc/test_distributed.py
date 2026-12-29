@@ -365,6 +365,15 @@ def test_exact_cost_routing_preserves_statistical_owners(distributed_device, tmp
         for run in (routed, replay)
     )
     np.testing.assert_allclose(astuple(routed_stats), astuple(replay_stats), rtol=1e-11, atol=1e-11)
+    with pytest.raises(ValueError, match="centered moments"):
+        energy_statistics(
+            routed.samples,
+            routed.values,
+            routed.weights,
+            routed.mean,
+            parallel=parallel,
+            m2_real=routed.values.real if parallel.rank == 0 else None,
+        )
 
 
 def test_root_gram_subgroup_failure(workers, monkeypatch):

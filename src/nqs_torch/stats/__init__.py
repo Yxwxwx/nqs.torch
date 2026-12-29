@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import torch
 
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.sampler import SampleBatch
 
 from ._autocorrelation import _autocorrelation
 from ._sampling import SamplingStats, sampling_statistics
@@ -25,39 +26,44 @@ class EnergyStats:
 
 
 def energy_statistics(
-    samples,
-    values,
-    weights,
-    mean,
+    samples: SampleBatch,
+    values: torch.Tensor,
+    weights: torch.Tensor,
+    mean: torch.Tensor,
     *,
-    parallel=SampleParallel(),
-    max_lag=32,
-    m2_real=None,
-    m2_abs=None,
-):
+    parallel: SampleParallel = SampleParallel(),
+    max_lag: int = 32,
+    m2_real: torch.Tensor | None = None,
+    m2_abs: torch.Tensor | None = None,
+) -> EnergyStats:
     """Estimate real-energy SE using Geyer's initial positive autocorrelation sequence.
 
     Chain IDs and time IDs describe uncompressed observations. Floor the
     correlation time at one to cap ESS at the independent-draw estimate.
     """
-    residual = values - mean
+    residual = torch.where(weights == 0, 0.0, values - mean)
     score = weights * residual.real
+    # Scale before squaring so rare rows can contribute even when |E|² overflows.
     count = samples.counts
     if count is None:
         per_draw = weights
         squared_score = score.square().sum()
     else:
         per_draw = weights / count.clamp_min(1)
-        squared_score = (per_draw * weights * residual.real.square()).sum()
-    variance = (weights * residual.abs().square()).sum()
-    if m2_real is not None:
-        squared_score += (per_draw.square() * m2_real).sum()
+        squared_score = (score * (per_draw * residual.real)).sum()
+    magnitude = residual.abs()
+    variance = (weights * magnitude * magnitude).sum()
+    if m2_real is not None and m2_abs is not None:
+        squared_score += (per_draw * m2_real * per_draw).sum()
         variance += (per_draw * m2_abs).sum()
-    mass_sq, variance, zero_lag = (
-        parallel.sum_(torch.stack(((weights * per_draw).sum(), variance, squared_score)))
-        .cpu()
-        .tolist()
+    # Report missing moments on every rank before the lag reduction.
+    incomplete = (m2_real is None) != (m2_abs is None)
+    totals = torch.stack(
+        ((weights * per_draw).sum(), variance, squared_score, variance.new_full((), incomplete))
     )
+    mass_sq, variance, zero_lag, invalid = parallel.sum_(totals).cpu().tolist()
+    if invalid:
+        raise ValueError("provide both real and absolute centered moments")
     if max_lag < 1:
         raise ValueError("max_lag must be positive")
     tau = _autocorrelation(score, samples, zero_lag, parallel, max_lag)

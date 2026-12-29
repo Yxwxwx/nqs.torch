@@ -131,6 +131,25 @@ def test_cpu_direct_estimator_tiles_nnbf(monkeypatch, sites, restricted, cap):
         estimator(chunk_size=2048.0)(H, model, x)  # pyright: ignore[reportArgumentType]
 
 
+def test_energy_statistics_scale_before_squaring_sparse_scores():
+    rows = torch.arange(4)[:, None]
+    samples = SampleBatch(rows, counts=torch.tensor([1, 1, 2, 0]))
+    weights = torch.tensor([0.5, 0.5, 1e-200, 0.0], dtype=torch.float64)
+    values = torch.tensor([0, 0, 1e200 + 1e200j, 1e200], dtype=torch.complex128)
+    stats = energy_statistics(samples, values, weights, values.new_tensor(1 + 1j))
+    # Per-draw scores are -1/2, -1/2, +1/2, +1/2 up to FP64 precision.
+    assert stats.observation_variance == pytest.approx(2e200, rel=1e-14)
+    assert stats.effective_samples == pytest.approx(2.0)
+    assert stats.standard_error == pytest.approx(2**0.5)
+    # The square of the rare per-draw weight underflows before multiplying the moment.
+    m2 = weights.new_tensor([0, 0, 4e300, 0])
+    noise = energy_statistics(
+        samples, values.zero_(), weights, values.new_zeros(()), m2_real=m2, m2_abs=m2
+    )
+    assert noise.observation_variance == pytest.approx(2e100, rel=1e-14)
+    assert noise.standard_error == pytest.approx(2**0.5 * 1e-50, rel=1e-14, abs=0)
+
+
 def test_energy_statistics_pairs_autocovariances_from_lag_zero():
     values = torch.tensor([3, 3, -2, -2, 3, 3, -4, -4], dtype=torch.float64)
     weights = torch.full_like(values, 1 / len(values))
