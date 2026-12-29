@@ -87,7 +87,7 @@ class MultiState:
             raise ValueError(
                 "action_method must be 'exact', 'semistochastic', 'systematic' or 'direct'"
             )
-        self.action_method = action_method
+        self.action_method: ActionMethod = action_method
         self.action_threshold = float(action_threshold)
         self.action_draws = index(action_draws)
         self.execution = execution

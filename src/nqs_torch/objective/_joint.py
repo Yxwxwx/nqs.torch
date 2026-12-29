@@ -1,11 +1,14 @@
 """Jointly optimize all columns with normalized pair-overlap penalties."""
 
+from __future__ import annotations
+
 import warnings
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import asdict, replace
 from math import isfinite, log
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import torch
 
@@ -23,14 +26,18 @@ from nqs_torch._wavefunction import (
 )
 from nqs_torch.estimator import solve_generalized_ritz
 from nqs_torch.gradient._amplitude import RealParameterLayout, realify_residual
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import GuidedMixture
 
-from ._joint_controls import AdaptiveAlpha
+from ._joint_controls import AdaptiveAlpha, _Moments
 from ._normalized_tangent import model_derivatives, normalized_tangent
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
+
+if TYPE_CHECKING:
+    from nqs_torch.vqs import MultiState
 
 
 class _Envelope(torch.nn.Module):
@@ -276,7 +283,13 @@ def _compose_basis(basis, scales, mix, dtype, policy):
     return candidate.cpu(), info
 
 
-_Penalty = float | torch.Tensor | Sequence[Sequence[float]]
+type _Penalty = float | torch.Tensor | Sequence[Sequence[float]]
+
+
+class _JointState(TypedDict):
+    step: int
+    ema: _Moments | None
+    mix: torch.Tensor | None
 
 
 class JointPenalty:
@@ -289,21 +302,26 @@ class JointPenalty:
     """
 
     physical_columns = True
+    energy_weights: tuple[float, ...] | None
+    subspace_hermitian: bool
+    rank_tol: float
+    _state: _JointState
+    _pending: _JointState | None
 
     def __init__(
         self,
         *,
-        energy_weights=None,
+        energy_weights: Sequence[float] | torch.Tensor | None = None,
         alpha: _Penalty | AdaptiveAlpha | Callable[[int], _Penalty] = 1.0,
         beta: float | Callable[[int], float] = 0.0,
-        spin_operator=None,
-        sides="both",
-        sampling="common",
-        energy_mode="diagonal",
-        mixing=None,
-        subspace_hermitian=False,
-        complex_mixing="raise",
-        rank_tol=1e-12,
+        spin_operator: _ActionOperator | None = None,
+        sides: Literal["one", "both"] = "both",
+        sampling: Literal["common", "independent"] = "common",
+        energy_mode: Literal["diagonal", "subspace"] = "diagonal",
+        mixing: Literal["ritz", "projected"] | None = None,
+        subspace_hermitian: bool = False,
+        complex_mixing: Literal["raise", "keep"] = "raise",
+        rank_tol: float = 1e-12,
     ):
         if sides not in ("one", "both") or sampling not in ("common", "independent"):
             raise ValueError(
@@ -340,7 +358,7 @@ class JointPenalty:
         self._state = {"step": 0, "ema": None, "mix": None}
         self._pending = None
 
-    def checkpoint_config(self):
+    def checkpoint_config(self) -> dict[str, object]:
         return dict(
             energy_weights=None if self.energy_weights is None else list(self.energy_weights),
             alpha=_control_config(self.alpha),
@@ -355,10 +373,12 @@ class JointPenalty:
             **({"subspace_hermitian": True} if self.subspace_hermitian else {}),
         )
 
-    def state_dict(self):
-        return dict(self._state)
+    def state_dict(self) -> _JointState:
+        return self._state.copy()
 
-    def validate_state_dict(self, state, *, n_states=None, iteration=None):
+    def validate_state_dict(
+        self, state: object, *, n_states: int | None = None, iteration: int | None = None
+    ) -> None:
         if (
             not isinstance(state, dict)
             or set(state) != {"step", "ema", "mix"}
@@ -421,12 +441,12 @@ class JointPenalty:
             ):
                 raise ValueError("invalid AdaptiveAlpha state")
 
-    def load_state_dict(self, state):
+    def load_state_dict(self, state: _JointState) -> None:
         self.validate_state_dict(state)
-        self._state = dict(state)
+        self._state = state.copy()
         self._pending = None
 
-    def commit(self):
+    def commit(self) -> None:
         """Adopt this evaluation's detached controllers and basis after direction validation."""
         if self._pending is None:
             raise RuntimeError("no pending JointPenalty evaluation")
@@ -434,10 +454,17 @@ class JointPenalty:
         self._pending = None
 
     @property
-    def mixing_matrix(self):
+    def mixing_matrix(self) -> torch.Tensor | None:
         return self._state["mix"]
 
-    def evaluate(self, H, state, *, need_tangent=False, diagnostics=True):
+    def evaluate(
+        self,
+        H: _ActionOperator,
+        state: MultiState,
+        *,
+        need_tangent: bool = False,
+        diagnostics: bool = True,
+    ) -> ObjectiveEvaluation:
         self._pending = None
         scope = (
             coordination_scope(state.parallel, state.device)

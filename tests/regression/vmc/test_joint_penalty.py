@@ -1,5 +1,7 @@
 """Joint overlap penalties compared to normalized vectors in the physical Hilbert space."""
 
+from typing import Literal
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -73,7 +75,7 @@ class SpinRamp:
 def test_joint_checkpoint_and_rollback(tmp_path, monkeypatch):
     space, h, f = fixture("cpu")
 
-    def create(sides="both"):
+    def create(sides: Literal["one", "both"] = "both"):
         obj = JointPenalty(
             alpha=AdaptiveAlpha(alpha_init=1.5),
             beta=SpinRamp(),
@@ -232,6 +234,7 @@ def test_real_joint_shared_updates(distributed_device):
                         )
                         ev = obj.evaluate(op, state, need_tangent=True)
                         torch.testing.assert_close(ev.force, ref, atol=1e-10, rtol=1e-10)
+                        assert ev.tangent is not None
                         x = ev.tangent.design_matrix()
                         torch.testing.assert_close(
                             ev.tangent.matvec(ref),

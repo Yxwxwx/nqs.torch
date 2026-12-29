@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 
 from nqs_torch.gradient._amplitude import AmplitudeTangentOperator, RealParameterLayout
+from nqs_torch.hamiltonian._providers import _ActionOperator
+from nqs_torch.sampler import MeasureBatch, TupleBatch
+
+if TYPE_CHECKING:
+    from nqs_torch.vqs import MultiState
 
 
-def _rank_tolerance(value):
+def _rank_tolerance(value: float) -> float:
     tolerance = float(value)
     if not 0 <= tolerance < 1:
         raise ValueError("rank_tol must be finite and in [0, 1)")
@@ -32,12 +37,14 @@ class ObjectiveEvaluation:
     layout: RealParameterLayout
     tangent: AmplitudeTangentOperator | None = None
     target: torch.Tensor | None = None
-    measure: Any = None
+    measure: MeasureBatch | TupleBatch | list[MeasureBatch] | None = None
     diagnostics: dict[str, Any] = field(default_factory=dict)
-    revision: tuple = ()
+    revision: tuple[tuple[int, int], ...] = ()
 
 
 class ExcitedObjective(Protocol):
     """Objective interface shared by overlap penalties and NES."""
 
-    def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation: ...
+    def evaluate(
+        self, H: _ActionOperator, state: MultiState, *, need_tangent: bool = False
+    ) -> ObjectiveEvaluation: ...

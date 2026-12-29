@@ -324,6 +324,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
                 parallel=parallel,
                 chunk_size=512,
             )
+            assert isinstance(ev.measure, TupleBatch)
             single.set_fixed_batch(ev.measure)
             limited = MinSR(diag_shift=0.02, memory_budget_bytes=2 << 20)
             tight = required(

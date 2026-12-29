@@ -1,5 +1,7 @@
 """Ordered Ritz weights and joint penalties against dense complex vectors."""
 
+from typing import Literal
+
 import numpy as np
 import pytest
 import torch
@@ -79,6 +81,7 @@ def test_joint_penalty():
     obj.commit()
     obj.validate_state_dict(obj.state_dict(), n_states=2, iteration=1)
     c = obj.mixing_matrix
+    assert c is not None
     roots = f.real.new_tensor(ev.diagnostics["ritz_energies"]) + 1j * f.real.new_tensor(
         ev.diagnostics["projected_energies_imag"]
     )
@@ -93,12 +96,13 @@ def test_joint_penalty():
         space, model=family, sampling=BornQuadrature(guide_strength=0.0), n_samples=4
     )
     exact = MultiState(space, model=family, sampling=ExactSum())
-    for mode, mix in (
+    modes: list[tuple[Literal["subspace", "diagonal"], Literal["ritz", "projected"] | None]] = [
         ("subspace", None),
         ("subspace", "ritz"),
         ("diagonal", "ritz"),
         ("diagonal", "projected"),
-    ):
+    ]
+    for mode, mix in modes:
         ref = JointPenalty(energy_mode=mode, mixing=mix).evaluate(Dense(space, h), exact)
         obj = JointPenalty(energy_mode=mode, mixing=mix, sampling="independent")
         ev = obj.evaluate(Dense(space, h), separate)
@@ -106,6 +110,7 @@ def test_joint_penalty():
         torch.testing.assert_close(ev.force, ref.force, atol=1e-10, rtol=1e-10)
         obj.commit()
         if mix:
+            assert obj.mixing_matrix is not None
             columns = f @ obj.mixing_matrix
             roots = f.real.new_tensor(ev.diagnostics["ritz_energies"])
             torch.testing.assert_close(

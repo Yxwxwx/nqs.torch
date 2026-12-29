@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Literal, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Sequence
 
 import torch
 
@@ -17,11 +17,15 @@ from nqs_torch._wavefunction import (
 )
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import RealParameterLayout
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 
 from ._normalized_tangent import model_derivatives, scalar_response
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
+
+if TYPE_CHECKING:
+    from nqs_torch.vqs import MultiState
 
 
 def _eval_single_amp_grad(model, x: torch.Tensor, log_scale: torch.Tensor) -> torch.Tensor:
@@ -74,7 +78,7 @@ class AdaptiveBetaSchedule:
     _history: list[float] | None = None
     _updates: int = 0
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isfinite(self.initial_beta) or self.initial_beta <= 0:
             raise ValueError("initial_beta must be finite and positive")
         if not isfinite(self.max_beta) or self.max_beta < self.initial_beta:
@@ -154,10 +158,10 @@ class OverlapPenalty:
     ):
         if mode not in ("state_sum", "subspace_projector"):
             raise ValueError("OverlapPenalty mode must be 'state_sum' or 'subspace_projector'")
-        self.references = tuple(references)
+        self.references: tuple[torch.nn.Module, ...] = tuple(references)
         self.mode = mode
         self.beta_schedule = beta_schedule
-        self.rank_tol = _rank_tolerance(rank_tol)
+        self.rank_tol: float = _rank_tolerance(rank_tol)
         self._beta_raw = beta
         self._validate_beta()
 
@@ -221,7 +225,9 @@ class OverlapPenalty:
                     "freeze references with state.freeze(...) or model.clone_frozen(...)"
                 )
 
-    def evaluate(self, H, state, *, need_tangent: bool = False) -> ObjectiveEvaluation:
+    def evaluate(
+        self, H: _ActionOperator, state: MultiState, *, need_tangent: bool = False
+    ) -> ObjectiveEvaluation:
         """Evaluate the overlap penalty, exact complex amplitude force, and optional metric tangent."""
         model = state.model
         if int(getattr(model, "n_states", 1)) != 1:

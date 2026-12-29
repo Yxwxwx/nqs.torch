@@ -1,11 +1,17 @@
 """Sparse supervised initialization for normalized wavefunctions."""
 
+from collections.abc import Callable
+
 import torch
 
 from nqs_torch._wavefunction import _require, wavefunction_values
 
 
-def autoregressive_loss(model, configurations, amplitudes):
+def autoregressive_loss(
+    model: Callable[[torch.Tensor], torch.Tensor],
+    configurations: torch.Tensor,
+    amplitudes: torch.Tensor,
+) -> torch.Tensor:
     """Match distinct reference rows by Born KL and relative phase error in radians².
 
     Supply unnormalized real or complex coefficients in the model's basis. The

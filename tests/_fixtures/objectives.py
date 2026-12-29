@@ -1,5 +1,7 @@
 """Dense differentiable reference objectives for single and sharded samples."""
 
+from typing import Literal
+
 import torch
 
 from nqs_torch.models import StateCollection
@@ -81,7 +83,12 @@ def _oracle(device, parallel):
     f[1, 0] = 0
     spin = h @ h
     ids = torch.arange(4, device=device)
-    for sides, subspace in (("one", False), ("both", False), ("both", True)):
+    modes: list[tuple[Literal["one", "both"], bool]] = [
+        ("one", False),
+        ("both", False),
+        ("both", True),
+    ]
+    for sides, subspace in modes:
         family = StateCollection([Head(v) for v in f.T])
         table = family.amplitude(ids[:, None])
         frozen = f[:, 0] / f[:, 0].norm()
@@ -128,6 +135,7 @@ def _oracle(device, parallel):
             ev = obj.evaluate(Dense(space, h), state, need_tangent=True)
             torch.testing.assert_close(ev.loss, value, atol=1e-11, rtol=1e-11)
             torch.testing.assert_close(ev.force, force, atol=1e-10, rtol=1e-10)
+            assert ev.tangent is not None and ev.target is not None
             x = ev.tangent.design_matrix()
             torch.testing.assert_close(
                 parallel.sum_(x.T @ ev.target), force, atol=1e-10, rtol=1e-10

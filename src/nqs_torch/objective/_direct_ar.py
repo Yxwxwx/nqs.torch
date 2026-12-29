@@ -1,11 +1,14 @@
 """Direct physical-row subspace integration with a known normalized proposal."""
 
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective, coordination_scope
 from nqs_torch.gradient._amplitude import RealParameterLayout
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.local_energy._polar import _eval_family_scaled_grad
 from nqs_torch.memory import _inference_workspace
@@ -13,6 +16,9 @@ from nqs_torch.memory import _inference_workspace
 from ._nes import NES
 from ._nes_subspace import evaluate_subspace
 from ._protocols import ObjectiveEvaluation
+
+if TYPE_CHECKING:
+    from nqs_torch.vqs import MultiState
 
 
 class DirectAR(NES):
@@ -30,14 +36,22 @@ class DirectAR(NES):
         self,
         *,
         energy_reduction: Literal["sum", "mean"] = "sum",
-        rank_tol=1e-12,
+        rank_tol: float = 1e-12,
         coalesce_rows: bool = False,
     ):
         super().__init__(
             energy_reduction=energy_reduction, rank_tol=rank_tol, coalesce_rows=coalesce_rows
         )
 
-    def evaluate(self, H, state, *, need_tangent=False, diagnostics=True) -> ObjectiveEvaluation:
+    def evaluate(
+        self,
+        H: _ActionOperator,
+        state: MultiState,
+        *,
+        need_tangent: bool = False,
+        diagnostics: bool = True,
+    ) -> ObjectiveEvaluation:
+        """Integrate the subspace on physical rows drawn from the AR mixture."""
         sampler = state.sampling
         if (
             getattr(sampler, "mode", None) != "ar_mixture"

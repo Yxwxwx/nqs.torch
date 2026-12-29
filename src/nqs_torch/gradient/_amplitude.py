@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Callable
 
@@ -56,7 +57,9 @@ def _is_ad_capability_error(exc: Exception) -> bool:
 class RealParameterLayout:
     """Deduplicated real floating-point parameter layout in deterministic module order."""
 
-    def __init__(self, model: torch.nn.Module, *, parameter_names=None):
+    def __init__(
+        self, model: torch.nn.Module, *, parameter_names: Iterable[str] | None = None
+    ) -> None:
         self.model = model
         self._selected_names = None if parameter_names is None else frozenset(parameter_names)
         params: list[torch.nn.Parameter] = []
@@ -83,7 +86,8 @@ class RealParameterLayout:
         self.n_parameters: int = sum(self.sizes)
         self._ids: tuple[int, ...] = tuple(id(p) for p in params)
 
-    def flatten(self, tensors) -> torch.Tensor:
+    def flatten(self, tensors: Iterable[torch.Tensor]) -> torch.Tensor:
+        """Concatenate parameter derivatives in the caller's layout order."""
         if not self.parameters:
             return torch.empty(0, dtype=torch.float64)
         return flatten(t.reshape(-1).to(torch.float64) for t in tensors)

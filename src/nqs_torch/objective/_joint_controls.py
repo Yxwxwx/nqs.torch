@@ -1,9 +1,13 @@
 """Energy-gap penalties and the two-sided Wheeler stability threshold."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from math import isfinite
+from typing import SupportsFloat
 
 import torch
+
+type _Moments = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _energies(energies):
@@ -13,7 +17,7 @@ def _energies(energies):
     return e
 
 
-def wheeler_lambda_c(energies, weights):
+def wheeler_lambda_c(energies: Iterable[SupportsFloat], weights: Iterable[SupportsFloat]) -> float:
     """Critical uniform two-sided penalty in the units of the input energies."""
     e = _energies(energies)
     w = tuple(map(float, weights))
@@ -25,7 +29,9 @@ def wheeler_lambda_c(energies, weights):
     return max((e[j] - e[i]) * w[i] * w[j] / (w[i] - w[j]) for i, j in pairs)
 
 
-def wheeler_weights_from_lambda_c(energies, lambda_c):
+def wheeler_weights_from_lambda_c(
+    energies: Iterable[SupportsFloat], lambda_c: float
+) -> tuple[float, ...]:
     """Normalized positive weights attaining a prescribed two-sided threshold."""
     e = _energies(energies)
     if not isfinite(lambda_c) or lambda_c <= 0:
@@ -52,7 +58,7 @@ class AdaptiveAlpha:
     floor: float = 1e-3
     alpha_init: float | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         values = (self.rate, self.factor, self.floor)
         if self.alpha_init is not None:
             values += (self.alpha_init,)
@@ -61,7 +67,9 @@ class AdaptiveAlpha:
                 "AdaptiveAlpha needs positive finite controls, factor > 1 and rate <= 1"
             )
 
-    def update(self, energy, std, previous=None):
+    def update(
+        self, energy: torch.Tensor, std: torch.Tensor, previous: _Moments | None = None
+    ) -> _Moments:
         """Return the new mean energy, mean deviation and symmetric pair coefficients."""
         if not bool((energy.isfinite() & std.isfinite() & (std >= 0)).all()):
             raise ValueError("invalid energy statistics for AdaptiveAlpha")

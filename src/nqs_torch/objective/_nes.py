@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import nullcontext
 from math import isfinite
 from numbers import Real
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import torch
 
@@ -21,6 +22,7 @@ from nqs_torch._wavefunction import (
 )
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import RealParameterLayout
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.local_energy._action import (
     apply_operator,
     nes_operator_rows,
@@ -34,6 +36,9 @@ from ._nes_common import TupleAction
 from ._nes_guided import evaluate_guided
 from ._nes_subspace import evaluate_subspace
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
+
+if TYPE_CHECKING:
+    from nqs_torch.vqs import MultiState
 
 
 class NES:
@@ -60,6 +65,9 @@ class NES:
       preserving independent weak draws and the SR normal equations.
     """
 
+    root_weights: tuple[float, ...] | None
+    rank_tol: float
+
     def __init__(
         self,
         *,
@@ -68,7 +76,7 @@ class NES:
         coalesce_tuples: bool = False,
         coalesce_rows: bool = False,
         born_estimator: Literal["tuple", "marginal"] = "tuple",
-        root_weights=None,
+        root_weights: Iterable[float] | torch.Tensor | None = None,
         adaptive_draws: bool = False,
     ):
         if energy_reduction not in ("sum", "mean"):
@@ -105,7 +113,8 @@ class NES:
             if any(v != 1 for v in w):
                 self.root_weights = tuple(map(float, w))
 
-    def checkpoint_config(self):
+    def checkpoint_config(self) -> dict[str, object]:
+        """Return non-default estimator options needed to restore the objective."""
         config: dict[str, object] = {}
         if self.born_estimator == "marginal":
             config["born_estimator"] = self.born_estimator
@@ -123,7 +132,12 @@ class NES:
         return 1.0 if self.energy_reduction == "sum" else 1.0 / float(k)
 
     def evaluate(
-        self, H, state, *, need_tangent: bool = False, diagnostics: bool = True
+        self,
+        H: _ActionOperator,
+        state: MultiState,
+        *,
+        need_tangent: bool = False,
+        diagnostics: bool = True,
     ) -> ObjectiveEvaluation:
         """Evaluate NES objective, joint force, and optional joint Grassmann/wedge metric."""
         if self.coalesce_rows and self.born_estimator != "marginal":
@@ -138,7 +152,9 @@ class NES:
                 return self._evaluate_fullsum(H, state, need_tangent=need_tangent)
             return self._evaluate_mc(H, state, need_tangent=need_tangent, diagnostics=diagnostics)
 
-    def _evaluate_fullsum(self, H, state, *, need_tangent: bool) -> ObjectiveEvaluation:
+    def _evaluate_fullsum(
+        self, H: _ActionOperator, state: MultiState, *, need_tangent: bool
+    ) -> ObjectiveEvaluation:
         family = state.model
         k = int(getattr(family, "n_states", 1))
         parallel: SampleParallel = state.parallel
@@ -186,7 +202,7 @@ class NES:
         )
 
     def _evaluate_mc(
-        self, H, state, *, need_tangent: bool, diagnostics: bool
+        self, H: _ActionOperator, state: MultiState, *, need_tangent: bool, diagnostics: bool
     ) -> ObjectiveEvaluation:
         family = state.model
         k = int(getattr(family, "n_states", 1))
