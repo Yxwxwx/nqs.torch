@@ -418,7 +418,8 @@ def test_indexed_spin_pivot_quotients(native_namespace):
     a = torch.eye(8, device="cuda", dtype=torch.float64).repeat(len(blocks), 1, 1, 1)
     a[:, 0, :2, :2] = a.new_tensor(blocks)
     factors = a.new_ones(1, 2, 8)
-    for count in (len(a) + 1, 3071, 3072, 3073, 12287, 12288, 12289):
+    wave = 3 * 128 * torch.cuda.get_device_properties(a.device).multi_processor_count
+    for count in (len(a) + 1, 3071, 3072, 3073, 12287, 12288, 12289, wave - 1, wave, wave + 1):
         src = torch.arange(count, device=a.device) % len(a)
         modes = (2 * torch.arange(8, device=a.device)).repeat(count, 1)
         signs, logs = native_namespace.indexed_spin_slogdet(a, modes, factors, src)

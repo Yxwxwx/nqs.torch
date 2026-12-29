@@ -549,10 +549,11 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
             constexpr int N = decltype(order)::value;
             if constexpr (Indexed && N <= 11) {
                 int threads = matrices >= 12288 ? 128 : 0;
-                if (!threads && matrices >= 3072) {
-                    // A single warp per block spreads intermediate batches across Ada SMs.
+                if (matrices >= 3072) {
+                    // Distribute partial waves until each Ada SM has three full blocks.
                     const auto* props = at::cuda::getCurrentDeviceProperties();
-                    if (props->major == 8 && props->minor == 9)
+                    if (props->major == 8 && props->minor == 9 &&
+                        (!threads || matrices <= 3 * 128 * props->multiProcessorCount))
                         threads = 32;
                 }
                 if (threads) {
