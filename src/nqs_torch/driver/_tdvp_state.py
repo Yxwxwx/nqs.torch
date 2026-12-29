@@ -69,7 +69,7 @@ class _FSALRecord:
 
     time: float
     segment_index: int
-    operator_sig: tuple[int, Any]
+    operator_sig: tuple[Callable[[], Any], Any]
     active_versions: tuple[int, ...]
     nonactive_sig: tuple[tuple[int, int], ...]
     buffer_sig: tuple[tuple[int, int], ...]

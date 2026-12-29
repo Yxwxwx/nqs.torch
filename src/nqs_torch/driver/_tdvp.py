@@ -13,6 +13,7 @@ from nqs_torch._precision.failure import (
     NumericalFailure,
     before_collective,
     coordination_scope,
+    optional_collective,
 )
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
@@ -191,6 +192,7 @@ class TDVP:
         return (
             self.is_full_sum
             and type(self.rhs) is McLachlanRHS
+            and self.rhs.operator_schedule is self.operator_schedule
             and self.integrator.fsal
             and self.integrator.tableau.is_fsal
         )
@@ -219,9 +221,13 @@ class TDVP:
         ):
             self._fsal_cache = None
             return None
-        H_now = self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
-        op_sig = (id(H_now), getattr(H_now, "revision", None))
-        if op_sig != cache.operator_sig:
+        reference, revision = cache.operator_sig
+        previous = reference()
+        if (
+            previous is None
+            or previous is not self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
+            or self.operator_schedule._operator_snapshot(seg_idx)[1] != revision
+        ):
             self._fsal_cache = None
             return None
         return cache.payload
@@ -481,7 +487,12 @@ class TDVP:
         attempt = None
         clipped = False
         can_fsal = self._fsal_eligible()
-        stage0_reuse = self._valid_fsal_stage0(seg_idx) if can_fsal else None
+        stage0_reuse = None
+        if can_fsal:
+            # Every rank must enter the same number of derivative collectives.
+            stage0_reuse, _ = optional_collective(
+                self._valid_fsal_stage0, self.parallel, self.device, seg_idx
+            )
 
         while True:
             step_dt = trial_dt
@@ -728,14 +739,11 @@ class TDVP:
             )
             self._prev_velocity = None if vel_hint is None else vel_hint.detach().clone()
             if can_fsal and attempt.fsal_next is not None:
-                H_end = self.operator_schedule.operator_at(
-                    record.time, segment_index=record.segment_index
-                )
                 active_v, nonactive_sig, buffer_sig = self._model_version_sigs()
                 self._fsal_cache = _FSALRecord(
                     time=record.time,
                     segment_index=record.segment_index,
-                    operator_sig=(id(H_end), getattr(H_end, "revision", None)),
+                    operator_sig=self.operator_schedule._operator_snapshot(record.segment_index),
                     active_versions=active_v,
                     nonactive_sig=nonactive_sig,
                     buffer_sig=buffer_sig,

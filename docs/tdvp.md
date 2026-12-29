@@ -82,6 +82,7 @@ Unsupported combinations raise `TDVPContractError` upfront rather than silently 
 ## Time-dependent Hamiltonians, quenches, and frozen subspaces
 
 - **Smooth $H(t)$ and piecewise quenches.** Pass a pure callable `operator(t) -> Hamiltonian` (or `operators.TimeDependentOperator`). For instantaneous quenches, use `operators.PiecewiseOperator([QuenchSegment(t0, tq, H_pre), QuenchSegment(tq, t1, H_post)])`—steps clip automatically to $t_q$, closing with $H(t_q^-)$ and opening the next segment with $H(t_q^+)$.
+- **Operator identity.** Return a fresh Hamiltonian at each time, or update a mutable operator’s `.revision` when time changes. A custom operator can supply its version via `TimeDependentOperator(fn, revision_fn=...)`. RK23 and RK45 reuse the last derivative only when every rank still has a valid cache for the same live operator and revision.
 - **Frozen parameter subspaces.** Set `p.requires_grad_(False)` on any parameter subset before instantiating `TDVP`; frozen parameters remain bit-for-bit invariant and are recorded in the dynamics checkpoint layout.
 
 ## Transactional execution, RNG stream isolation, and checkpoints

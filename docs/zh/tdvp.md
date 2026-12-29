@@ -80,6 +80,7 @@ mc_history = mc_driver.run(t_end=1.0, observe={"Mx": Mx})
 ## 含时 Hamiltonian、量子淬火与冻结参数子空间
 
 - **平滑含时 $H(t)$ 与分段淬火。** 传入纯函数 `operator(t) -> Hamiltonian`（或 `operators.TimeDependentOperator`）；瞬时淬火使用 `operators.PiecewiseOperator([QuenchSegment(t0, tq, H_pre), QuenchSegment(tq, t1, H_post)])`——积分步自动精确截断至 $t_q$，以 $H(t_q^-)$ 闭合前段并以 $H(t_q^+)$ 开启后段。
+- **算符版本。** 含时函数可以在每个时刻返回新的 Hamiltonian。复用可变算符时，时间变化后要更新其 `.revision`，自定义算符也可通过 `TimeDependentOperator(fn, revision_fn=...)` 提供版本。只有各进程的缓存都有效，且算符仍为同一对象、版本也未变时，RK23 和 RK45 才会复用上一步的末端导数。
 - **冻结参数子空间。** 在实例化 `TDVP` 前对任意参数子集设置 `p.requires_grad_(False)`，冻结参数在演化全程保持逐位不变并记入 checkpoint 布局。
 
 ## 事务级执行、RNG 流隔离与原子续算

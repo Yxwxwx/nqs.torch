@@ -3,6 +3,15 @@
 from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Callable, Sequence
+from weakref import ref
+
+
+def _operator_ref(op) -> Callable[[], Any]:
+    # A released operator's address may already belong to a different Hamiltonian.
+    try:
+        return ref(op)
+    except TypeError:
+        return lambda: op
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,9 @@ class StaticOperator:
     def operator_at(self, t: float, *, segment_index: int | None = None):
         return self.operator
 
+    def _operator_snapshot(self, segment_index):
+        return _operator_ref(self.operator), getattr(self.operator, "revision", None)
+
     def manifest(self) -> dict[str, Any]:
         return {
             "kind": "static",
@@ -66,7 +78,7 @@ class TimeDependentOperator:
         self._manifest = manifest
         self._revision_fn = revision_fn
         self._last_t: float | None = None
-        self._last_id: int | None = None
+        self._last_ref: Callable[[], Any] | None = None
         self._last_rev: Any = None
 
     @property
@@ -88,7 +100,7 @@ class TimeDependentOperator:
             if self._revision_fn is not None
             else getattr(op, "revision", None)
         )
-        if self._last_t is not None and t != self._last_t and id(op) == self._last_id:
+        if self._last_ref is not None and t != self._last_t and op is self._last_ref():
             if rev is None or rev == self._last_rev:
                 raise ValueError(
                     "time-dependent operator returned the same object at a different time "
@@ -96,13 +108,17 @@ class TimeDependentOperator:
                     "or expose a monotonic .revision token"
                 )
         self._last_t = t
-        self._last_id = id(op)
+        self._last_ref = _operator_ref(op)
         self._last_rev = rev
         return op
 
+    def _operator_snapshot(self, segment_index):
+        assert self._last_ref is not None
+        return self._last_ref, self._last_rev
+
     def reset_tracking(self) -> None:
         self._last_t = None
-        self._last_id = None
+        self._last_ref = None
         self._last_rev = None
 
     def manifest(self) -> dict[str, Any]:
@@ -171,6 +187,9 @@ class PiecewiseOperator:
         if not 0 <= idx < len(self.segments):
             raise IndexError(f"invalid segment_index {idx}")
         return self._schedules[idx].operator_at(t, segment_index=0)
+
+    def _operator_snapshot(self, segment_index):
+        return self._schedules[segment_index]._operator_snapshot(0)
 
     def manifest(self) -> dict[str, Any]:
         return {

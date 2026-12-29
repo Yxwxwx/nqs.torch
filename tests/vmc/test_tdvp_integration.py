@@ -609,3 +609,64 @@ def test_u9_manual_hamiltonians_initial_states_and_manifests():
     assert endpoint["backend"] == "full_sum" and endpoint["propagation"] == "real"
     assert endpoint["step_index"] == len(hist_nonint)
     assert endpoint["time"] == pytest.approx(hist_nonint[-1].time, abs=1e-14)
+
+
+def test_time_dependent_operator_distinguishes_reused_addresses(monkeypatch):
+    from weakref import ref
+
+    # Emulate immediate allocator reuse without depending on the interpreter's free lists.
+    monkeypatch.setattr(operators, "id", lambda op: 5, raising=False)
+    schedule = operators.TimeDependentOperator(lambda t: _build_single_spin_op(1.0, 0, t))
+    previous = ref(schedule.operator_at(0))
+    assert previous() is None
+    schedule.operator_at(1)
+
+    fixed = object()  # Non-weak-referenceable operators still need mutation checks.
+    constant = operators.TimeDependentOperator(lambda t: fixed)
+    assert constant.operator_at(0) is fixed
+    with pytest.raises(ValueError, match="revision"):
+        constant.operator_at(1)
+    constant.reset_tracking()
+    assert constant.operator_at(1) is fixed
+
+
+def test_fsal_uses_endpoint_revision_from_schedule():
+    h = _build_single_spin_op(1, 0, 0.1)
+    state = FullSumState(h.space, LogStateVector(h.space, torch.tensor([0.6, 0.8])))
+    calls = []
+    epoch = 0
+
+    def at(t):
+        calls.append(t)
+        return h
+
+    schedule = operators.TimeDependentOperator(at, revision_fn=lambda op: (epoch, calls[-1]))
+    driver = TDVP(
+        state=state,
+        operator=[operators.QuenchSegment(0.0, 0.1, schedule)],
+        integrator=integrators.RK23(dt=0.01, adaptive=False),
+        solver=solvers.Spectral(hard_cutoff=1e-12),
+    )
+    assert driver.step().rhs_evals == 4
+    assert len(calls) == 4
+    assert driver.step().rhs_evals == 3
+    epoch += 1
+    assert driver.step().rhs_evals == 4
+
+
+@pytest.mark.distributed
+def test_fsal_recomputes_collectively_after_one_rank_drops_cache(distributed_device):
+    parallel = SampleParallel(torch.distributed.group.WORLD)
+    h = _build_ising(2, [(0, 1)], j_zz=-0.75, h_x=0.4)
+    model = LogStateVector(h.space, torch.arange(1, 5, device=distributed_device))
+    driver = TDVP(
+        state=FullSumState(h.space, model, parallel=parallel),
+        operator=h,
+        integrator=integrators.RK23(dt=0.01, adaptive=False),
+        solver=solvers.Spectral(hard_cutoff=1e-12),
+    )
+    assert driver.step().rhs_evals == 4
+    if not parallel.rank:
+        driver._invalidate_runtime_caches()
+    assert driver.step().rhs_evals == 4
+    assert driver.step().rhs_evals == 3
