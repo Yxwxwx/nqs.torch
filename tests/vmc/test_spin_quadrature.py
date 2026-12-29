@@ -88,6 +88,29 @@ def test_quadrature_keeps_singlet_plan_and_rejects_invalid_spin_or_budget():
         _plan(7, 3, 4, -2, memory_budget_bytes=1)
 
 
+def test_prefixed_spin_expansion_rejects_incomplete_state():
+    model = SpinAdaptedNNBF(_sz(5, 6, 2), two_s=2, decomposition="spin_quadrature")
+    state: dict[str, object] = dict(model.state_dict(prefix="head."))
+    plan = SpinExpansion.from_state_dict(state, prefix="head.")
+    assert plan.representation == "hole" and plan.two_sz == -2
+    with pytest.raises(ValueError, match="metadata"):
+        SpinExpansion.from_state_dict({**state, "head._extra_state": {}}, prefix="head.")
+    with pytest.raises(ValueError, match="tensor"):
+        SpinExpansion.from_state_dict({**state, "head._spin_weights": None}, prefix="head.")
+    with pytest.raises(ValueError, match="incomplete imaginary"):
+        SpinExpansion.from_state_dict(
+            {**state, "head._spin_weights_imag": torch.zeros_like(plan.coefficients)},
+            prefix="head.",
+        )
+    corrupt = model.state_dict()
+    corrupt["_extra_state"]["spin_loss"] = float("nan")
+    with pytest.raises(ValueError, match="spin_loss"):
+        model.load_state_dict(corrupt)
+    del state["head._spin_factors"]
+    with pytest.raises(KeyError, match="_spin_factors"):
+        SpinExpansion.from_state_dict(state, prefix="head.")
+
+
 @pytest.mark.distributed
 def test_spin_quadrature_fock_phase_gradient_and_checkpoint(distributed_device):
     torch.manual_seed(392)

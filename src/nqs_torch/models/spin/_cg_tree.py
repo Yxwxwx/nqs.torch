@@ -15,14 +15,14 @@ class Spin:
 
     two_s: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         spin = index(self.two_s)
         if spin < 0:
             raise ValueError("two_s must be nonnegative")
         object.__setattr__(self, "two_s", spin)
 
     @property
-    def slots(self):
+    def slots(self) -> int:
         return self.two_s
 
 
@@ -34,7 +34,7 @@ class Couple:
     right: Spin | Couple
     two_s: int
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.left, (Spin, Couple)) or not isinstance(self.right, (Spin, Couple)):
             raise TypeError("a coupling requires Spin or Couple children")
         spin = index(self.two_s)
@@ -44,11 +44,11 @@ class Couple:
         object.__setattr__(self, "two_s", spin)
 
     @property
-    def slots(self):
+    def slots(self) -> int:
         return self.left.slots + self.right.slots
 
 
-def validate_tree(slots, two_s, two_sz, tree):
+def validate_tree(slots: int, two_s: int, two_sz: int, tree: Spin | Couple | None) -> Spin | Couple:
     if not abs(two_sz) <= two_s <= slots or (slots - two_s) % 2 or (slots - two_sz) % 2:
         raise ValueError("total spin or its projection is incompatible with the active slots")
     if tree is None:
@@ -72,7 +72,10 @@ def blocks(tree: Spin | Couple) -> tuple[int, ...]:
     return (*blocks(tree.left), *blocks(tree.right))
 
 
-def tree_data(tree):
+type _TreeData = int | tuple[_TreeData, _TreeData, int]
+
+
+def tree_data(tree: Spin | Couple) -> _TreeData:
     if isinstance(tree, Spin):
         return tree.two_s
     return (tree_data(tree.left), tree_data(tree.right), tree.two_s)

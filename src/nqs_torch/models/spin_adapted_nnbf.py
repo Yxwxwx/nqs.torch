@@ -1,6 +1,9 @@
 """Second-quantized spin-adapted backflow in the common spatial-orbital SZ basis."""
 
+from collections.abc import Iterable, MutableMapping
+from math import isfinite
 from operator import index
+from typing import NotRequired, SupportsIndex, TypedDict
 
 import torch
 from torch import nn
@@ -8,9 +11,10 @@ from torch import nn
 from nqs_torch._backend import nvidia_arch
 from nqs_torch._dispatch import use_nvidia_triton, use_warp_slogdet_shape, validate_execution
 from nqs_torch._wavefunction import frozen_scale
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
 from nqs_torch.memory import _inference_budget
-from nqs_torch.wavefunction import SpatialOrder
+from nqs_torch.wavefunction import FactorLayout, SpatialOrder
 
 from ._ops._determinant import tile_capacity
 from ._ops._occupation import check_shape, hole_phase, occupied_rows
@@ -22,8 +26,15 @@ from ._ops._spin_slater import (
     indexed_spin_slater,
     spin_slater,
 )
-from .spin import SpinExpansion, prepare_spin_expansion, projected_loss, verify_expansion
-from .spin._cg_tree import tree_data, validate_tree
+from .spin import (
+    Couple,
+    Spin,
+    SpinExpansion,
+    prepare_spin_expansion,
+    projected_loss,
+    verify_expansion,
+)
+from .spin._cg_tree import _TreeData, tree_data, validate_tree
 
 
 def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
@@ -41,6 +52,27 @@ def _backbone(sites, columns, hidden_sizes, dtype, device, n_orbital_sets=1):
     object.__setattr__(module, "real_orbitals", True)
     object.__setattr__(module, "rowwise_occupations", True)
     return module
+
+
+class _SpinIdentity(TypedDict):
+    version: int
+    order: str
+    tree: _TreeData
+    decomposition: str
+    representation: str
+    two_s: int
+    two_sz: int
+    two_sz_effective: int
+    effective_particles: int
+    sites: int
+    core_pairs: int
+    n_orbital_sets: NotRequired[int]
+
+
+class _SpinState(TypedDict):
+    identity: _SpinIdentity
+    spin_loss: float
+    fingerprint: str
 
 
 class SpinAdaptedNNBF(nn.Module):
@@ -76,29 +108,29 @@ class SpinAdaptedNNBF(nn.Module):
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        two_s,
-        two_sz=None,
-        hidden_sizes=(128,),
-        n_orbital_sets=1,
-        backbone=None,
-        spin_tree=None,
-        decomposition="fourier",
-        spin_tol=1e-7,
-        spin_rank=None,
-        max_spin_rank=128,
-        max_spin_terms=4096,
-        spin_seed=0,
-        representation="auto",
-        n_core_pairs=0,
-        spin_expansion=None,
-        determinant_chunk_size=None,
-        memory_budget_bytes=None,
-        execution="auto",
-        dtype=torch.float64,
-        device=None,
-    ):
+        two_s: SupportsIndex,
+        two_sz: SupportsIndex | None = None,
+        hidden_sizes: Iterable[int] = (128,),
+        n_orbital_sets: SupportsIndex = 1,
+        backbone: nn.Module | None = None,
+        spin_tree: Spin | Couple | None = None,
+        decomposition: str = "fourier",
+        spin_tol: float = 1e-7,
+        spin_rank: SupportsIndex | None = None,
+        max_spin_rank: SupportsIndex = 128,
+        max_spin_terms: SupportsIndex = 4096,
+        spin_seed: SupportsIndex = 0,
+        representation: str = "auto",
+        n_core_pairs: SupportsIndex = 0,
+        spin_expansion: SpinExpansion | None = None,
+        determinant_chunk_size: SupportsIndex | None = None,
+        memory_budget_bytes: SupportsIndex | None = None,
+        execution: str = "auto",
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         validate_execution(execution)
@@ -185,7 +217,7 @@ class SpinAdaptedNNBF(nn.Module):
                     f"projected CP loss {loss:.6g} at model precision exceeds spin_tol"
                 )
         self._n_orbital_sets = n_sets
-        self._identity = {
+        self._identity: _SpinIdentity = {
             "version": spin_expansion.version,
             "order": spin_expansion.order,
             "tree": tree_data(tree),
@@ -207,8 +239,8 @@ class SpinAdaptedNNBF(nn.Module):
         self._term_cap = (
             len(weights) if determinant_chunk_size is None else index(determinant_chunk_size)
         )
-        self.execution = execution
-        self.backbone = (
+        self.execution: str = execution
+        self.backbone: nn.Module | None = (
             _backbone(sites, effective - pairs, hidden_sizes, dtype, device, n_orbital_sets=n_sets)
             if backbone is None
             else backbone
@@ -268,7 +300,7 @@ class SpinAdaptedNNBF(nn.Module):
             self._identity["decomposition"] == "fourier" or self._spin_weights_imag is None
         )
 
-    def packed_spatial_order(self):
+    def packed_spatial_order(self) -> SpatialOrder | None:
         """Group identical spatial charges of a row-independent backbone."""
         if (
             type(self) is not SpinAdaptedNNBF
@@ -304,7 +336,7 @@ class SpinAdaptedNNBF(nn.Module):
                 return 0
         return 8 * width
 
-    def reusable_signed_logs(self):
+    def reusable_signed_logs(self) -> bool:
         """The real determinant sum and forward use the same signed log magnitude."""
         return (
             type(self) is SpinAdaptedNNBF
@@ -319,44 +351,51 @@ class SpinAdaptedNNBF(nn.Module):
         return self.two_sz == 0 and self._identity["decomposition"] != "projected_cp"
 
     @property
-    def representation(self):
+    def representation(self) -> str:
+        """Electron or hole representation selected after resolving auto."""
         return self._identity["representation"]
 
     @property
-    def two_s(self):
+    def two_s(self) -> int:
+        """Twice the total spin of the physical state."""
         return self._identity["two_s"]
 
     @property
-    def two_sz(self):
+    def two_sz(self) -> int:
+        """Twice the physical electron spin projection."""
         return self._identity["two_sz"]
 
     @property
-    def two_sz_effective(self):
+    def two_sz_effective(self) -> int:
+        """Projection in the expansion, equal to -two_sz for holes."""
         return self._identity["two_sz_effective"]
 
     @property
-    def n_effective_electrons(self):
+    def n_effective_electrons(self) -> int:
+        """Number of electrons or holes, including both members of each core pair."""
         return self._identity["effective_particles"]
 
     @property
-    def n_spatial_columns(self):
+    def n_spatial_columns(self) -> int:
+        """Number of distinct spatial columns after pairing the core."""
         return self.n_effective_electrons - self._identity["core_pairs"]
 
     @property
-    def n_orbital_sets(self):
+    def n_orbital_sets(self) -> int:
         """Number of independent spatial orbital sets D_orb summed per state."""
         return self._n_orbital_sets
 
     @property
-    def n_spin_terms(self):
+    def n_spin_terms(self) -> int:
+        """Number of product terms per orbital set."""
         return self._spin_weights.numel()
 
     @property
-    def spin_loss(self):
+    def spin_loss(self) -> float:
         """Squared loss of the prepared spin expansion, separate from wavefunction S²."""
         return self._spin_loss
 
-    def get_extra_state(self):
+    def get_extra_state(self) -> _SpinState:
         factors, weights = self._expansion_tensors()
         plan = SpinExpansion(self._spin_tree, self.two_sz_effective, factors, weights)
         return {
@@ -365,18 +404,21 @@ class SpinAdaptedNNBF(nn.Module):
             "fingerprint": plan.fingerprint,
         }
 
-    def set_extra_state(self, state):
-        if state["identity"] != self._identity:
+    def _checked_loss(self, state: _SpinState) -> float:
+        if not isinstance(state, dict) or state.get("identity") != self._identity:
             raise ValueError("checkpoint spin model metadata does not match the requested model")
-        self._spin_loss = state["spin_loss"]
+        loss = state.get("spin_loss")
+        if not isinstance(loss, (int, float)) or not isfinite(loss) or loss < 0:
+            raise ValueError("checkpoint spin_loss must be finite and nonnegative")
+        return loss
+
+    def set_extra_state(self, state: _SpinState) -> None:
+        self._spin_loss = self._checked_loss(state)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         extra = state_dict.get(prefix + "_extra_state")
         if extra is not None:
-            if extra["identity"] != self._identity:
-                raise ValueError(
-                    "checkpoint spin model metadata does not match the requested model"
-                )
+            self._checked_loss(extra)
             SpinExpansion.from_state_dict(state_dict, prefix=prefix)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
@@ -516,7 +558,9 @@ class SpinAdaptedNNBF(nn.Module):
         occupations = unpack_cuda(codes, batch.shape[1], 2)
         return occupations, rows, basis_phase, inverse
 
-    def shared_log_values(self, x, *, cache):
+    def shared_log_values(
+        self, x: torch.Tensor, *, cache: MutableMapping[object, object]
+    ) -> torch.Tensor | None:
         """Reuse only the integer input transform, never a state's orbital values."""
         if type(self) is not SpinAdaptedNNBF or self.execution != "auto":
             return None
@@ -790,27 +834,27 @@ class SpinAdaptedNNBF(nn.Module):
                 del gathered
         return result[0] if len(result) == 1 else torch.cat(result)
 
-    def log_derivative_factors(self):
+    def log_derivative_factors(self) -> FactorLayout | None:
         """Expose exact row factors for a real sequential spatial backbone."""
         if type(self) is not SpinAdaptedNNBF or self.execution != "auto":
             return None
         return spatial_layout(self)
 
-    def amplitude_derivative_factors(self):
+    def amplitude_derivative_factors(self) -> FactorLayout | None:
         """Use the polynomial amplitude VJP at frozen row scales, including nodes."""
         return self.log_derivative_factors() if type(self) is SpinAdaptedNNBF else None
 
-    def precision_components(self):
+    def precision_components(self) -> dict[str, torch.dtype]:
         """Keep the spin representation and Slater assembly in their original dtype."""
         if type(self) is SpinAdaptedNNBF and self.backbone is not None:
             return {"backbone": torch.float32}
         return {}
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return [B] log amplitudes in the original electron Fock basis."""
         return self._evaluate(x, None)
 
-    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Evaluate scaled amplitudes with the determinant polynomial derivative at nodes."""
         scale = frozen_scale(log_scale, x.device, self._spin_weights.dtype)
         if scale.ndim and scale.shape != (len(x),):

@@ -1,9 +1,11 @@
 """Prepare, verify and transfer fixed spin expansions for spin-adapted models."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
 from math import isfinite
 from operator import index
+from typing import Self, SupportsIndex
 
 import numpy as np
 import torch
@@ -44,7 +46,7 @@ class SpinExpansion:
     order: str = _ORDER
 
     @property
-    def fingerprint(self):
+    def fingerprint(self) -> str:
         """Hash the factor and weight values in their declared layout."""
         digest = sha256()
         for tensor in (self.factors, self.coefficients):
@@ -54,14 +56,26 @@ class SpinExpansion:
         return digest.hexdigest()
 
     @classmethod
-    def from_state_dict(cls, state, *, prefix=""):
+    def from_state_dict(cls, state: Mapping[str, object], *, prefix: str = "") -> Self:
         """Recover a standalone expansion from a SpinAdaptedNNBF state_dict."""
+
+        def tensor(name: str) -> torch.Tensor:
+            value = state[prefix + name]
+            if not isinstance(value, torch.Tensor):
+                raise ValueError(f"expected a tensor for {prefix + name}")
+            return value
+
         metadata = state[prefix + "_extra_state"]
+        if not isinstance(metadata, Mapping) or not isinstance(metadata.get("identity"), Mapping):
+            raise ValueError("invalid checkpoint spin model metadata")
         meta = metadata["identity"]
-        factors, coefficients = state[prefix + "_spin_factors"], state[prefix + "_spin_weights"]
-        if prefix + "_spin_factors_imag" in state:
-            factors = torch.complex(factors, state[prefix + "_spin_factors_imag"])
-            coefficients = torch.complex(coefficients, state[prefix + "_spin_weights_imag"])
+        factors, coefficients = tensor("_spin_factors"), tensor("_spin_weights")
+        has_imag = prefix + "_spin_factors_imag" in state
+        if has_imag != (prefix + "_spin_weights_imag" in state):
+            raise ValueError("incomplete imaginary spin expansion buffers")
+        if has_imag:
+            factors = torch.complex(factors, tensor("_spin_factors_imag"))
+            coefficients = torch.complex(coefficients, tensor("_spin_weights_imag"))
         expansion = cls(
             tree_from_data(meta["tree"]),
             meta["two_sz_effective"],
@@ -78,20 +92,20 @@ class SpinExpansion:
 
 
 def prepare_spin_expansion(
-    n_active,
+    n_active: SupportsIndex,
     *,
-    two_s,
-    two_sz,
-    spin_tree=None,
-    decomposition="fourier",
-    spin_tol=1e-7,
-    spin_rank=None,
-    max_spin_rank=128,
-    max_spin_terms=4096,
-    spin_seed=0,
-    representation="electron",
-    memory_budget_bytes=256 << 20,
-):
+    two_s: SupportsIndex,
+    two_sz: SupportsIndex,
+    spin_tree: Spin | Couple | None = None,
+    decomposition: str = "fourier",
+    spin_tol: float = 1e-7,
+    spin_rank: SupportsIndex | None = None,
+    max_spin_rank: SupportsIndex = 128,
+    max_spin_terms: SupportsIndex = 4096,
+    spin_seed: SupportsIndex = 0,
+    representation: str = "electron",
+    memory_budget_bytes: SupportsIndex = 256 << 20,
+) -> SpinExpansion:
     """Prepare a common CPU plan once for one or many model instances/ranks.
 
     Supply the active slot count and its projection, reversing the electronic

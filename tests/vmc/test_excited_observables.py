@@ -150,7 +150,7 @@ def test_spin_and_orbital_sets(monkeypatch):
 
     bb = _ComplexMultiSetBackbone(3, 2, 3)
     sa_d3 = SpinAdaptedNNBF(space, two_s=0, n_orbital_sets=3, backbone=bb, dtype=torch.float64)
-    assert sa_d3.n_orbital_sets == 3 and sa_d3._identity["n_orbital_sets"] == 3
+    assert sa_d3.n_orbital_sets == 3 and sa_d3._identity.get("n_orbital_sets") == 3
 
     sa_real_spin = SpinAdaptedNNBF(
         space,
