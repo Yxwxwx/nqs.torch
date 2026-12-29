@@ -53,7 +53,7 @@ def _tensor_fingerprint(tensors: Sequence[torch.Tensor]) -> str:
         arr = t.detach().cpu().resolve_conj().resolve_neg().contiguous()
         digest.update(str(tuple(arr.shape)).encode())
         digest.update(str(arr.dtype).encode())
-        digest.update(arr.view(torch.uint8).numpy().tobytes())
+        digest.update(arr.reshape(-1).view(torch.uint8).numpy().tobytes())
     return digest.hexdigest()
 
 
@@ -100,32 +100,18 @@ class FrozenState(nn.Module):
         super().__init__()
         if not isinstance(model, nn.Module):
             raise TypeError("FrozenState requires an nn.Module")
-        # Preserve immutable Hilbert Space / prefix-constraint descriptors by identity so
-        # autoregressive samplers recognize the frozen model's space without duplicating tables.
-        memo: dict[int, Any] = {}
-        for mod in model.modules():
-            sp = getattr(mod, "space", None)
-            if sp is not None:
-                memo[id(sp)] = sp
-                pc = getattr(sp, "prefix_constraint", None)
-                if pc is not None:
-                    memo[id(pc)] = pc
-            con = getattr(mod, "constraint", None)
-            if con is not None:
-                memo[id(con)] = con
-        snapshot = deepcopy(model, memo)
-        snapshot.eval()
-        for param in snapshot.parameters():
-            param.requires_grad_(False)
-        self.model = snapshot
-        if getattr(snapshot, "space", None) is not None:
-            self.space = snapshot.space
+        self.model = _copy_module(model).eval().requires_grad_(False)
+        if getattr(self.model, "space", None) is not None:
+            self.space = self.model.space
         self.log_scale_offset = float(log_scale_offset)
         self.source_metadata = dict(source_metadata or {})
+        self._seal()
+        self.eval()
+
+    def _seal(self) -> None:
         tensors = (*self.model.parameters(), *self.model.buffers())
         self._versions = tuple((id(t), t._version) for t in tensors)
         self.fingerprint = _tensor_fingerprint(tensors)
-        self.eval()
 
     def verify_immutable(self) -> None:
         """Confirm that no parameter or buffer in the frozen snapshot has been mutated."""
@@ -172,6 +158,40 @@ class FrozenState(nn.Module):
                 log_scale + self.log_scale_offset if self.log_scale_offset != 0.0 else log_scale
             )
             return scaled_wavefunction(self.model, x, log_scale=total_scale)
+
+
+def _copy_module(model: nn.Module, *, weights=None, device=None) -> nn.Module:
+    """Own all tensors but retain immutable Hilbert and prefix descriptors."""
+    memo: dict[int, Any] = {}
+    for mod in model.modules():
+        if isinstance(mod, FrozenState):
+            mod.verify_immutable()
+        space = getattr(mod, "space", None)
+        for item in (
+            space,
+            getattr(space, "prefix_constraint", None),
+            getattr(mod, "constraint", None),
+        ):
+            if item is not None:
+                memo[id(item)] = item
+    snapshot = deepcopy(model, memo)
+    if weights is not None:
+        snapshot.load_state_dict(weights, strict=True)
+    if device is not None:
+        snapshot.to(device)
+    # Copies, device transfers and state loads all change tensor identities or versions.
+    for mod in snapshot.modules():
+        if isinstance(mod, FrozenState):
+            mod._seal()
+    return snapshot
+
+
+def freeze_wavefunction_module(model: nn.Module) -> nn.Module:
+    """Take one storage-isolated copy, preserving shared backbones."""
+    if isinstance(model, FrozenState):
+        model.verify_immutable()
+        return model
+    return _copy_module(model).eval().requires_grad_(False)
 
 
 class _ColumnStateView(nn.Module):

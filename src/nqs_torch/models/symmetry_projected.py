@@ -26,7 +26,6 @@ mutate the wrapped model, and intentionally does not expose autoregressive
 
 from __future__ import annotations
 
-import copy
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Literal, Sequence
@@ -37,7 +36,7 @@ from torch import nn
 
 from nqs_torch._wavefunction import amplitude_from_logs, frozen_scale
 
-from ._refinement import _module_digest, _tensor_digest
+from . import _deployment
 from .multistate import _same_space
 
 SymmetryLayout = Literal["unsigned", "sgf", "sz"]
@@ -794,17 +793,20 @@ class SymmetryProjected(nn.Module):
         return torch.cat(parts, dim=0) if len(parts) > 1 else parts[0]
 
     def deploy_digest(self) -> str:
+        return _deployment.deployment_digest(self, self._weights_digest())
+
+    def _weights_digest(self) -> str:
         h = sha256()
         h.update(f"layout:{self.layout}|n_sites:{self.n_sites}|G:{self.group_size}".encode("utf-8"))
-        h.update(_tensor_digest(self.permutations).encode("utf-8"))
-        h.update(_tensor_digest(self.characters).encode("utf-8"))
+        h.update(_deployment._tensor_digest(self.permutations).encode("utf-8"))
+        h.update(_deployment._tensor_digest(self.characters).encode("utf-8"))
         if self.orbital_phases is not None:
             h.update(b"orbital_phases:")
-            h.update(_tensor_digest(self.orbital_phases).encode("utf-8"))
+            h.update(_deployment._tensor_digest(self.orbital_phases).encode("utf-8"))
         if self.spin_flips is not None:
             h.update(b"spin_flips:")
-            h.update(_tensor_digest(self.spin_flips).encode("utf-8"))
-        h.update(_module_digest(self.model).encode("utf-8"))
+            h.update(_deployment._tensor_digest(self.spin_flips).encode("utf-8"))
+        h.update(_deployment._module_digest(self.model).encode("utf-8"))
         return h.hexdigest()
 
     def to_state_dict_payload(self) -> dict[str, Any]:
@@ -817,20 +819,22 @@ class SymmetryProjected(nn.Module):
             "n_sites": self.n_sites,
             "group_chunk_size": self.group_chunk_size,
             "batch_chunk_size": self.batch_chunk_size,
-            "permutations": self.permutations.detach().cpu(),
-            "characters": self.characters.detach().cpu(),
-            "model_state_dict": {
-                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
-                for k, v in self.model.state_dict().items()
-            },
+            "permutations": self.permutations.detach().to("cpu", copy=True),
+            "characters": self.characters.detach().to("cpu", copy=True),
+            "model_state_dict": _deployment.cpu_state_dict(self.model),
+            "frozen_offsets": _deployment.frozen_offsets(self),
             "deploy_digest": self.deploy_digest(),
         }
         if has_ext:
             payload["orbital_phases"] = (
-                self.orbital_phases.detach().cpu() if self.orbital_phases is not None else None
+                self.orbital_phases.detach().to("cpu", copy=True)
+                if self.orbital_phases is not None
+                else None
             )
             payload["spin_flips"] = (
-                self.spin_flips.detach().cpu() if self.spin_flips is not None else None
+                self.spin_flips.detach().to("cpu", copy=True)
+                if self.spin_flips is not None
+                else None
             )
         return payload
 
@@ -855,14 +859,7 @@ class SymmetryProjected(nn.Module):
         if fmt not in ("nqs_torch.SymmetryProjected.v1", "nqs_torch.SymmetryProjected.v2"):
             raise ValueError(f"unsupported SymmetryProjected format: {fmt!r}")
         dev = torch.device(device)
-        mod = (
-            model()
-            if callable(model) and not isinstance(model, nn.Module)
-            else copy.deepcopy(model)
-        )
-        assert isinstance(mod, nn.Module)
-        mod.load_state_dict(payload["model_state_dict"], strict=True)
-        mod = mod.to(dev)
+        mod = _deployment.load_module(model, payload["model_state_dict"], dev)
         if space is not None and getattr(mod, "space", None) is not None:
             if not _same_space(space, mod.space):
                 raise ValueError("loaded model Space does not match supplied Space")
@@ -881,8 +878,7 @@ class SymmetryProjected(nn.Module):
             group_chunk_size=payload.get("group_chunk_size") or None,
             batch_chunk_size=payload.get("batch_chunk_size") or None,
         ).to(dev)
-        if verify and obj.deploy_digest() != payload.get("deploy_digest"):
-            raise ValueError("SymmetryProjected deploy_digest mismatch on reload")
+        _deployment.restore_offsets(obj, payload, verify=verify)
         return obj
 
 

@@ -33,6 +33,8 @@ class CustomAnsatz(nn.Module):
 | `Slater`、`MultiSlater`、`RBM`、`Jastrow` | 参考行列式与正振幅关联因子，支持连通邻居增量更新（四态 $S_z$ 站点传 `encoding="occupation"`）。 |
 | `StateCollection`、`SharedBackboneStates`、`FrozenState`、`LinearCombinationWavefunction` | 多态容器、存储隔离冻结态与线性叠加态，服务 [激发态 VMC](excited_states.md)、[`OneStepLanczos`](one_step_lanczos.md) 与 [`ModelSpaceRefinement`](model_space_refinement.md)。 |
 
+加载 `RefinedWavefunction`、`LanczosWavefunction` 或 `SymmetryProjected` 时，传入结构相同的模型或工厂函数。加载会保留模板原有的参数和缓冲区。新存档保存每个嵌套 `FrozenState` 的 `log_scale_offset`，并将它纳入摘要校验。读取旧存档时，请在模板上设置原始偏移量。
+
 ### 节点安全振幅与行列式派发
 
 - **节点安全导数（`amplitude`）。** 在波函数节点（$\psi(x) = 0$）处仍保持正则的全空间求和、多态、后处理与 TDVP 梯度通过 `model.amplitude(x, log_scale=s)` 直接对缩放振幅 $e^{-s}\psi(x)$ 求值与求导。

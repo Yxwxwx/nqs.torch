@@ -12,10 +12,8 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-from nqs_torch.models._refinement import (
-    _lookup_sorted_keys,
-    _tensor_digest,
-)
+from nqs_torch.models._deployment import _tensor_digest
+from nqs_torch.models._refinement import _lookup_sorted_keys
 
 from ._spin import SpinSquaredOperator
 

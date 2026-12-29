@@ -7,7 +7,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-import numpy as np
 import torch
 from torch import nn
 
@@ -18,7 +17,8 @@ from nqs_torch._wavefunction import (
     scaled_wavefunction,
 )
 
-from .multistate import FrozenState, _same_space
+from . import _deployment
+from .multistate import _same_space, freeze_wavefunction_module
 
 
 def _lookup_sorted_keys(
@@ -34,54 +34,6 @@ def _lookup_sorted_keys(
     clamped = pos.clamp(max=n - 1)
     found = (pos < n) & (sorted_keys[clamped] == query_keys)
     return found, clamped
-
-
-def _tensor_digest(t: torch.Tensor) -> str:
-    arr = np.ascontiguousarray(t.detach().cpu().resolve_conj().resolve_neg().numpy())
-    h = sha256()
-    h.update(str(arr.shape).encode("utf-8"))
-    h.update(str(arr.dtype).encode("utf-8"))
-    h.update(arr.tobytes())
-    return h.hexdigest()
-
-
-def _module_digest(mod: nn.Module | None) -> str:
-    if mod is None:
-        return "none"
-    h = sha256()
-    for name, item in mod.state_dict().items():
-        h.update(name.encode("utf-8"))
-        if isinstance(item, torch.Tensor):
-            h.update(_tensor_digest(item).encode("utf-8"))
-        else:
-            h.update(repr(item).encode("utf-8"))
-    return h.hexdigest()
-
-
-def freeze_wavefunction_module(model: nn.Module) -> nn.Module:
-    """Create a single deep-copied, mutation-isolated frozen snapshot of any wavefunction module.
-
-    Preserves shared backbones (single deepcopy memo, never duplicating shared trunks per head)
-    and immutable Space / prefix-constraint descriptors by identity.
-    """
-    if isinstance(model, FrozenState):
-        return model
-    memo: dict[int, Any] = {}
-    for mod in model.modules():
-        sp = getattr(mod, "space", None)
-        if sp is not None:
-            memo[id(sp)] = sp
-            pc = getattr(sp, "prefix_constraint", None)
-            if pc is not None:
-                memo[id(pc)] = pc
-        con = getattr(mod, "constraint", None)
-        if con is not None:
-            memo[id(con)] = con
-    snap = copy.deepcopy(model, memo)
-    snap.eval()
-    for p in snap.parameters():
-        p.requires_grad_(False)
-    return snap
 
 
 def evaluate_raw_columns(
@@ -410,6 +362,9 @@ class RefinedWavefunction(nn.Module):
         return mat[:, 0] if self._n_roots == 1 else mat
 
     def deploy_digest(self) -> str:
+        return _deployment.deployment_digest(self, self._weights_digest())
+
+    def _weights_digest(self) -> str:
         h = sha256()
         h.update(f"n_roots:{self._n_roots}|label:{self.label}".encode("utf-8"))
         for name in (
@@ -428,11 +383,13 @@ class RefinedWavefunction(nn.Module):
         ):
             buf = getattr(self, name)
             h.update(name.encode("utf-8"))
-            h.update((_tensor_digest(buf) if buf is not None else "none").encode("utf-8"))
-        h.update(f"network:{_module_digest(self.network)}".encode("utf-8"))
+            h.update(
+                (_deployment._tensor_digest(buf) if buf is not None else "none").encode("utf-8")
+            )
+        h.update(f"network:{_deployment._module_digest(self.network)}".encode("utf-8"))
         if self.extra_modules is not None:
             for idx, mod in enumerate(self.extra_modules):
-                h.update(f"extra_{idx}:{_module_digest(mod)}".encode("utf-8"))
+                h.update(f"extra_{idx}:{_deployment._module_digest(mod)}".encode("utf-8"))
         return h.hexdigest()
 
     def state_dict_payload(self) -> dict[str, Any]:
@@ -459,20 +416,17 @@ class RefinedWavefunction(nn.Module):
             else:
                 bc = buf.detach().cpu().clone()
                 buffers[name] = bc
-                buf_digests[name] = _tensor_digest(bc)
+                buf_digests[name] = _deployment._tensor_digest(bc)
 
         def _dump_mod(mod: nn.Module | None) -> tuple[dict[str, Any] | None, dict[str, str]]:
             if mod is None:
                 return None, {}
-            sd: dict[str, Any] = {}
-            digs: dict[str, str] = {}
-            for k, v in mod.state_dict().items():
-                if isinstance(v, torch.Tensor):
-                    vc = v.detach().cpu().clone()
-                    sd[k] = vc
-                    digs[k] = _tensor_digest(vc)
-                else:
-                    sd[k] = copy.deepcopy(v)
+            sd = _deployment.cpu_state_dict(mod)
+            digs = {
+                k: _deployment._tensor_digest(v)
+                for k, v in sd.items()
+                if isinstance(v, torch.Tensor)
+            }
             return sd, digs
 
         net_sd, net_digs = _dump_mod(self.network)
@@ -497,6 +451,7 @@ class RefinedWavefunction(nn.Module):
             "network_digests": net_digs,
             "extra_state_dicts": extra_sds,
             "extra_digests": extra_digs,
+            "frozen_offsets": _deployment.frozen_offsets(self),
             "deploy_digest": self.deploy_digest(),
         }
 
@@ -524,7 +479,7 @@ class RefinedWavefunction(nn.Module):
         buffers = payload["buffers"]
         if verify:
             for k, expected in payload.get("buffer_digests", {}).items():
-                actual = _tensor_digest(buffers[k])
+                actual = _deployment._tensor_digest(buffers[k])
                 if actual != expected:
                     raise ValueError(f"RefinedWavefunction buffer digest mismatch for {k}")
 
@@ -540,21 +495,12 @@ class RefinedWavefunction(nn.Module):
                 raise ValueError(f"payload contains {label} weights; provide a module or factory")
             if verify:
                 for k, expected in digs.items():
-                    actual = _tensor_digest(sd[k])
+                    actual = _deployment._tensor_digest(sd[k])
                     if actual != expected:
                         raise ValueError(
                             f"RefinedWavefunction {label} tensor digest mismatch for {k}"
                         )
-            mod = (
-                spec()
-                if (callable(spec) and not isinstance(spec, nn.Module))
-                else freeze_wavefunction_module(spec)
-            )
-            mod.load_state_dict(sd, strict=True)
-            mod.eval()
-            for p in mod.parameters():
-                p.requires_grad_(False)
-            return mod
+            return _deployment.load_module(spec, sd, device)
 
         loaded_net = _load_mod(
             network,
@@ -597,12 +543,7 @@ class RefinedWavefunction(nn.Module):
             metadata=copy.deepcopy(payload.get("metadata", {})),
             already_frozen=True,
         )
-        if verify and "deploy_digest" in payload:
-            actual_d = wf.deploy_digest()
-            if actual_d != payload["deploy_digest"]:
-                raise ValueError(
-                    f"RefinedWavefunction deploy_digest mismatch: {actual_d} != {payload['deploy_digest']}"
-                )
+        _deployment.restore_offsets(wf, payload, verify=verify and "deploy_digest" in payload)
         return wf if device is None else wf.to(device)
 
     @classmethod

@@ -13,15 +13,10 @@ from torch import nn
 
 from nqs_torch._wavefunction import scaled_wavefunction
 from nqs_torch.local_energy import apply_operator
-from nqs_torch.models._refinement import (
-    _module_digest,
-    _tensor_digest,
-    freeze_wavefunction_module,
-)
+from nqs_torch.models import _deployment
+from nqs_torch.models.multistate import freeze_wavefunction_module
 
-from ._defensive import (
-    _DefensiveFermionPrior,
-)
+from ._defensive import _DefensiveFermionPrior
 
 
 def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | None = None) -> str:
@@ -43,9 +38,9 @@ def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | N
     assert probe_rows is not None
     rows_cpu = probe_rows.detach().to(device="cpu", dtype=torch.int64)
     conn = H.connections(rows_cpu)
-    h.update(_tensor_digest(rows_cpu).encode("utf-8"))
-    h.update(_tensor_digest(conn.diagonal).encode("utf-8"))
-    h.update(_tensor_digest(conn.row_offsets).encode("utf-8"))
+    h.update(_deployment._tensor_digest(rows_cpu).encode("utf-8"))
+    h.update(_deployment._tensor_digest(conn.diagonal).encode("utf-8"))
+    h.update(_deployment._tensor_digest(conn.row_offsets).encode("utf-8"))
     if len(conn.values) > 0:
         # Sort within each row by destination rank for permutation-invariant digest
         rk = space.index.rank(conn.states)
@@ -54,8 +49,8 @@ def _hamiltonian_fingerprint(H: Any, space: Any, *, probe_rows: torch.Tensor | N
             s0, s1 = int(offs[r_i]), int(offs[r_i + 1])
             if s1 > s0:
                 ord_i = torch.argsort(rk[s0:s1])
-                h.update(_tensor_digest(rk[s0:s1][ord_i]).encode("utf-8"))
-                h.update(_tensor_digest(conn.values[s0:s1][ord_i]).encode("utf-8"))
+                h.update(_deployment._tensor_digest(rk[s0:s1][ord_i]).encode("utf-8"))
+                h.update(_deployment._tensor_digest(conn.values[s0:s1][ord_i]).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -190,12 +185,15 @@ class LanczosWavefunction(nn.Module):
         return torch.complex(log_abs, phase)
 
     def deploy_digest(self) -> str:
+        return _deployment.deployment_digest(self, self._weights_digest())
+
+    def _weights_digest(self) -> str:
         h = sha256()
         h.update(
             f"label:{self.label}|c:{self.center_c:.17g}|H:{self._h_fingerprint}".encode("utf-8")
         )
-        h.update(_tensor_digest(self.coeffs).encode("utf-8"))
-        h.update(_module_digest(self.base_model).encode("utf-8"))
+        h.update(_deployment._tensor_digest(self.coeffs).encode("utf-8"))
+        h.update(_deployment._module_digest(self.base_model).encode("utf-8"))
         return h.hexdigest()
 
     def to_state_dict_payload(self) -> dict[str, Any]:
@@ -204,15 +202,13 @@ class LanczosWavefunction(nn.Module):
             "label": self.label,
             "center_c": self.center_c,
             "chunk_size": self.chunk_size,
-            "coeffs": self.coeffs.detach().cpu(),
+            "coeffs": self.coeffs.detach().to("cpu", copy=True),
             "space_dims": tuple(int(d) for d in self.space.dims),
             "space_dim": int(self.space.index.dimension),
             "h_fingerprint": self._h_fingerprint,
-            "base_model_state_dict": {
-                k: (v.detach().cpu() if isinstance(v, torch.Tensor) else copy.deepcopy(v))
-                for k, v in self.base_model.state_dict().items()
-            },
+            "base_model_state_dict": _deployment.cpu_state_dict(self.base_model),
             "metadata": copy.deepcopy(self.metadata),
+            "frozen_offsets": _deployment.frozen_offsets(self),
             "deploy_digest": self.deploy_digest(),
         }
 
@@ -246,14 +242,7 @@ class LanczosWavefunction(nn.Module):
                 "Hamiltonian fingerprint mismatch on LanczosWavefunction.load "
                 "(mismatched integrals, ecore, or orbital order)"
             )
-        mod = (
-            model()
-            if callable(model) and not isinstance(model, nn.Module)
-            else copy.deepcopy(model)
-        )
-        assert isinstance(mod, nn.Module)
-        mod.load_state_dict(payload["base_model_state_dict"], strict=True)
-        mod = freeze_wavefunction_module(mod.to(dev))
+        mod = _deployment.load_module(model, payload["base_model_state_dict"], dev)
         obj = cls(
             H,
             mod,
@@ -265,6 +254,5 @@ class LanczosWavefunction(nn.Module):
             already_frozen=True,
             h_fingerprint=h_fp,
         )
-        if verify and obj.deploy_digest() != payload.get("deploy_digest"):
-            raise ValueError("LanczosWavefunction deploy_digest mismatch on reload")
+        _deployment.restore_offsets(obj, payload, verify=verify)
         return obj

@@ -13,10 +13,8 @@ from scipy.stats import t as student_t
 from torch import nn
 
 from nqs_torch.local_energy import apply_operator, apply_operator_pair
-from nqs_torch.models._refinement import (
-    _module_digest,
-    freeze_wavefunction_module,
-)
+from nqs_torch.models._deployment import _module_digest
+from nqs_torch.models.multistate import freeze_wavefunction_module
 
 from ._defensive import (
     _DefensiveFermionPrior,

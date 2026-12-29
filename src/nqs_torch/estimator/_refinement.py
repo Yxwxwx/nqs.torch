@@ -22,13 +22,9 @@ import torch
 from torch import nn
 
 from nqs_torch.local_energy._action import ActionMethod
-from nqs_torch.models._refinement import (
-    RefinedWavefunction,
-    _module_digest,
-    evaluate_raw_columns,
-    freeze_wavefunction_module,
-)
-from nqs_torch.models.multistate import _same_space
+from nqs_torch.models._deployment import _module_digest
+from nqs_torch.models._refinement import RefinedWavefunction, evaluate_raw_columns
+from nqs_torch.models.multistate import _same_space, freeze_wavefunction_module
 
 from ._defensive import (
     _DefensiveFermionPrior,

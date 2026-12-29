@@ -33,6 +33,8 @@ This single contract connects [batch local energy](local_energy.md), ground-stat
 | `Slater`, `MultiSlater`, `RBM`, `Jastrow` | Reference determinants and positive correlators with neighbor-update reuse (`encoding="occupation"` on 4-state $S_z$ sites). |
 | `StateCollection`, `SharedBackboneStates`, `FrozenState`, `LinearCombinationWavefunction` | Multi-state containers, storage-isolated frozen references, and linear superpositions for [excited states](excited_states.md), [`OneStepLanczos`](one_step_lanczos.md), and [`ModelSpaceRefinement`](model_space_refinement.md). |
 
+When loading a saved `RefinedWavefunction`, `LanczosWavefunction` or `SymmetryProjected`, pass a matching module or factory. Loading leaves the supplied template untouched. New archives record the `log_scale_offset` of each nested `FrozenState` in the deployment digest. For older archives, set the original offsets on the template.
+
 ### Node-safe amplitudes and determinant dispatch
 
 - **Node-safe derivatives (`amplitude`).** Full-sum, multi-state, post-VMC, and TDVP gradients that remain regular across wavefunction nodes ($\psi(x) = 0$) evaluate $e^{-s}\psi(x)$ directly through `model.amplitude(x, log_scale=s)`.
