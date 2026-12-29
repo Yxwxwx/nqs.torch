@@ -1,15 +1,18 @@
 """Symbolic ordered products and the Abelian block2 coefficient input conventions."""
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from numbers import Integral
+from typing import Self
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 _TOKEN = re.compile(r"[A-Za-z](?:_(?:[A-Za-z0-9]|\{[A-Za-z0-9]+\}))?")
 
 
-def tokens(expr):
+def tokens(expr: str) -> tuple[str, ...]:
     if not isinstance(expr, str):
         raise TypeError("operator expression must be a string")
     names = tuple(_TOKEN.findall(expr))
@@ -48,10 +51,15 @@ def _site_ids(idx, limit):
     return array.astype(np.int64)
 
 
+type _Term = tuple[tuple[tuple[int, str], ...], complex | float]
+
+
 @dataclass(frozen=True)
 class Expression:
-    terms: tuple
-    original: tuple
+    """Immutable operator products before and after ordering and merging."""
+
+    terms: tuple[_Term, ...]
+    original: tuple[_Term, ...]
     constant: complex | float
     odd: frozenset[str]
 
@@ -59,26 +67,28 @@ class Expression:
 class ExprBuilder:
     """Build sums of scalar coefficients times left-to-right operator products."""
 
-    def __init__(self, n_sites):
+    def __init__(self, n_sites: int) -> None:
         self._n_sites = n_sites
-        self._terms = []
+        self._terms: list[_Term] = []
         self._constant = 0.0
 
-    def _extend(self, names, rows, coefficients):
+    def _extend(self, names, rows, coefficients) -> Self:
         self._terms.extend(
             (tuple(zip(map(int, row), names)), value.item())
             for row, value in zip(rows, coefficients)
         )
         return self
 
-    def add_const(self, value):
+    def add_const(self, value: ArrayLike) -> Self:
+        """Add a scalar offset to the diagonal."""
         c = numeric(value)
         if c.ndim:
             raise ValueError("energy offset must be scalar")
         self._constant = numeric(self._constant + c.item()).item()
         return self
 
-    def add_term(self, expr, idx, val):
+    def add_term(self, expr: str, idx: ArrayLike, val: ArrayLike) -> Self:
+        """Add one coefficient or one per product of the named site operators."""
         names = tokens(expr)
         ids, vals = _site_ids(idx, self._n_sites), numeric(val)
         if ids.ndim == 2 and names and ids.shape[1] == len(names):
@@ -98,7 +108,8 @@ class ExprBuilder:
             raise ValueError("coefficients must align one-to-one with operator products")
         return self._extend(names, rows, vals)
 
-    def add_terms(self, expr, arr, idx, cutoff=1e-12):
+    def add_terms(self, expr: str, arr: ArrayLike, idx: ArrayLike, cutoff: float = 1e-12) -> Self:
+        """Add indexed products with coefficient magnitude above the cutoff."""
         names = tokens(expr)
         vals, ids = numeric(arr), _site_ids(idx, self._n_sites)
         if vals.ndim != 1 or ids.shape != (len(vals), len(names)):
@@ -108,7 +119,16 @@ class ExprBuilder:
             return self.add_const(vals[mask].sum())
         return self._extend(names, ids[mask], vals[mask])
 
-    def add_sum_term(self, expr, arr, cutoff=1e-12, fast=True, factor=1.0, perm=None):
+    def add_sum_term(
+        self,
+        expr: str,
+        arr: ArrayLike,
+        cutoff: float = 1e-12,
+        fast: bool = True,
+        factor: ArrayLike = 1.0,
+        perm: Iterable[int] | None = None,
+    ) -> Self:
+        """Sum a coefficient tensor with one axis per operator token."""
         names = tokens(expr)
         vals, scale = numeric(arr), numeric(factor)
         if vals.ndim != len(names) or scale.ndim:
@@ -127,7 +147,15 @@ class ExprBuilder:
             return self.add_const(vals.item() * scale.item() if mask else 0.0)
         return self._extend(names, np.argwhere(mask), numeric(vals[mask] * scale))
 
-    def finalize(self, adjust_order=True, merge=True, fermionic_ops=None, *, is_drt=False):
+    def finalize(
+        self,
+        adjust_order: bool = True,
+        merge: bool = True,
+        fermionic_ops: Iterable[str] | None = None,
+        *,
+        is_drt: bool = False,
+    ) -> Expression:
+        """Freeze products and optionally order sites with fermionic signs."""
         if is_drt:
             raise ValueError("DRT ordering is unsupported in the Abelian expression builder")
         if fermionic_ops is None:

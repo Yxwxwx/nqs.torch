@@ -76,8 +76,10 @@ def test_segmented_qc_sampling_preserves_integer_draws():
 def molecular_driver(n, irrep=None, *, labels=None):
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1", "AbelianPG")
-    options = {"sector": {0: 2, 1: 0}} if irrep is None else {"target": driver.Q(2, 0, irrep)}
-    driver.initialize_system(n, orb_sym=labels, **options)
+    if irrep is None:
+        driver.initialize_system(n, orb_sym=labels, sector={0: 2, 1: 0})
+    else:
+        driver.initialize_system(n, orb_sym=labels, target=driver.Q(2, 0, irrep))
     return driver
 
 

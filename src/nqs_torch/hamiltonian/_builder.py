@@ -1,46 +1,65 @@
 """Build charge sectors, integral operators and local expressions independently of evaluation."""
 
+from collections.abc import Iterable, Mapping, Sequence
 from numbers import Integral
-from typing import cast
+from typing import SupportsIndex, cast
 
 import numpy as np
+from numpy.typing import ArrayLike
 
-from nqs_torch.hilbert import Q, Space
+from nqs_torch.hilbert import Q as _Charge
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._symmetry import _LEGACY_AXES, _LEGACY_CHARGES, _charge_axes
 
 from ._expression import ExprBuilder, Expression, numeric, tokens
 from ._operator import Hamiltonian
 from ._rows import LocalDefinition
 
+type _Sector = (
+    Mapping[int, SupportsIndex]
+    | Mapping[str, SupportsIndex]
+    | Mapping[int | str, SupportsIndex]
+    | Iterable[tuple[int | str, SupportsIndex]]
+)
+type _Irreps = Iterable[SupportsIndex]
+type _Operator = ArrayLike | tuple[_Charge, ArrayLike]
+
 
 class HamiltonianDriver:
     """Define an ordered local basis, then compile independently reusable expressions."""
 
-    def __init__(self):
-        self.n_sites = None
+    def __init__(self) -> None:
+        self.n_sites: int | None = None
         self.ghamil: LocalDefinition | None = None
         self._charge_axes = _LEGACY_AXES
         self._orb_sym = None
 
-    def set_symmetry_groups(self, *groups):
+    def set_symmetry_groups(self, *groups: str) -> None:
         """Set the ordered Abelian groups using Block2's SAny group names."""
         self._charge_axes = _charge_axes(groups)
         self.n_sites = None
         self.ghamil = None
         self._orb_sym = None
 
-    def Q(self, *values):
+    def Q(self, *values: SupportsIndex) -> _Charge:
         """Build a charge label for this driver's groups, defaulting to their identity."""
-        return Q._from_axes(self._charge_axes, values)
+        return _Charge._from_axes(self._charge_axes, values)
 
-    def initialize_system(self, n_sites, target=None, *, sector=None, orb_sym=None):
+    def initialize_system(
+        self,
+        n_sites: SupportsIndex,
+        target: _Charge | None = None,
+        *,
+        sector: _Sector | None = None,
+        orb_sym: _Irreps | Iterable[_Irreps] | None = None,
+    ) -> None:
         """Select a full Q target, a subset by zero-based position, or the full space."""
         if not isinstance(n_sites, Integral) or isinstance(n_sites, bool) or n_sites < 1:
             raise ValueError("n_sites must be a positive integer")
         if target is not None and sector is not None:
             raise ValueError("specify target or sector, not both")
         if target is not None:
-            if not isinstance(target, Q):
+            if not isinstance(target, _Charge):
                 raise TypeError("target must be Q or None")
             if target._axes != self._charge_axes:
                 raise ValueError("target must match the driver's symmetry groups")
@@ -65,11 +84,13 @@ class HamiltonianDriver:
                 except TypeError as error:
                     raise ValueError(f"invalid target {value!r} for charge {key!r}") from error
         if orb_sym is not None:
-            orb_sym = tuple(orb_sym)
-            split = len(orb_sym) == 2 and all(
-                isinstance(g, (tuple, list, np.ndarray)) for g in orb_sym
+            raw = tuple(orb_sym)
+            split = len(raw) == 2 and all(isinstance(g, (tuple, list, np.ndarray)) for g in raw)
+            labels = (
+                tuple(map(tuple, cast(tuple[_Irreps, _Irreps], raw)))
+                if split
+                else (cast(tuple[SupportsIndex, ...], raw),)
             )
-            labels = tuple(map(tuple, orb_sym)) if split else (orb_sym,)
             if any(
                 len(row) != n_sites
                 or any(
@@ -93,14 +114,14 @@ class HamiltonianDriver:
     def get_qc_hamiltonian(
         self,
         *,
-        h1e,
-        g2e,
-        ecore=0.0,
-        iprint=0,
-        orbital_layout=None,
-        orbital_charges=None,
-        integral_layout=None,
-    ):
+        h1e: ArrayLike,
+        g2e: ArrayLike,
+        ecore: ArrayLike = 0.0,
+        iprint: int = 0,
+        orbital_layout: str | None = None,
+        orbital_charges: Iterable[_Charge] | None = None,
+        integral_layout: str | None = None,
+    ) -> Hamiltonian:
         """Build Slater–Condon bra rows from spatial or spinor chemist integrals.
 
         Supply a layout and one complete Q per interleaved fermion mode for
@@ -133,7 +154,7 @@ class HamiltonianDriver:
                 raise ValueError("orbital_charges must contain one complete Q per fermion mode")
             angular = [i for i, axis in enumerate(self._charge_axes) if axis.group == "JZ"]
             for i, q in enumerate(modes):
-                if not isinstance(q, Q) or q._axes != self._charge_axes:
+                if not isinstance(q, _Charge) or q._axes != self._charge_axes:
                     raise ValueError(f"mode {i}: orbital Q must match the driver's ordered groups")
                 if q.values[fermi[0]] != 1 or any(q.values[j] % 2 == 0 for j in angular):
                     raise ValueError(
@@ -206,12 +227,18 @@ class HamiltonianDriver:
             charges = tuple((q(0), q(1, irrep=g)) for g in cast(tuple[int, ...], orbital_labels))
         return charges, irreps, ne, ms2
 
-    def _initialized(self):
+    def _initialized(self) -> int:
         if self.n_sites is None:
             raise RuntimeError("call initialize_system first")
         return self.n_sites
 
-    def get_custom_hamiltonian(self, site_basis, site_ops, *, site_parity=None):
+    def get_custom_hamiltonian(
+        self,
+        site_basis: Sequence[Iterable[tuple[_Charge, SupportsIndex]]],
+        site_ops: Sequence[Mapping[str, _Operator]],
+        *,
+        site_parity: Sequence[Iterable[SupportsIndex] | None] | None = None,
+    ) -> LocalDefinition:
         """Copy bra-ket matrices in declared order and validate optional Abelian delta labels.
 
         Explicit symmetry groups derive site parity from all Fermi-labelled
@@ -230,7 +257,7 @@ class HamiltonianDriver:
             local = []
             for q, count in blocks:
                 if (
-                    not isinstance(q, Q)
+                    not isinstance(q, _Charge)
                     or not isinstance(count, Integral)
                     or isinstance(count, bool)
                     or count < 1
@@ -259,9 +286,9 @@ class HamiltonianDriver:
                     if (
                         isinstance(supplied, tuple)
                         and len(supplied) == 2
-                        and isinstance(supplied[0], Q)
+                        and isinstance(supplied[0], _Charge)
                     ):
-                        delta, supplied = supplied
+                        delta, supplied = supplied[0], supplied[1]
                         if delta._axes != self._charge_axes:
                             raise ValueError(
                                 f"site {site}, operator {name!r}: incompatible charge delta schema"
@@ -286,14 +313,16 @@ class HamiltonianDriver:
             parities.append(parity)
         return LocalDefinition(tuple(charges), tuple(operators), tuple(parities))
 
-    def expr_builder(self):
+    def expr_builder(self) -> ExprBuilder:
+        """Start a fresh expression for the initialized site count."""
         return ExprBuilder(self._initialized())
 
-    def get_hamiltonian(self, expression):
+    def get_hamiltonian(self, expression: Expression) -> Hamiltonian:
         """Compile a finalized expression independently of later driver/builder mutations."""
         if not isinstance(self.ghamil, LocalDefinition):
             raise RuntimeError("assign get_custom_hamiltonian(...) to driver.ghamil first")
-        if len(self.ghamil.charges) != self.n_sites:
+        n_sites = len(self.ghamil.charges)
+        if n_sites != self.n_sites:
             raise ValueError("local definition and initialized site count differ")
         if not isinstance(expression, Expression):
             raise TypeError("get_hamiltonian expects a finalized expression")
@@ -304,7 +333,7 @@ class HamiltonianDriver:
         )
         for term, _ in expression.original:
             for site, name in term:
-                if site >= self.n_sites or name not in definition.operators[site]:
+                if site >= n_sites or name not in definition.operators[site]:
                     raise ValueError(f"unknown operator {name!r} at site {site}")
         return Hamiltonian(
             definition, expression, Space(definition.charges, self._sector, self._charge_axes)

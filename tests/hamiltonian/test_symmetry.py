@@ -37,8 +37,10 @@ def test_eight_charges_match_brute_force_sectors():
         expected = [
             x for x in all_states if all(totals(x)[i] == target.values[i] for i in selected)
         ]
-        selection = {"target": target} if full else {"sector": {1: -1, 6: -3}}
-        driver.initialize_system(4, **selection)
+        if full:
+            driver.initialize_system(4, target=target)
+        else:
+            driver.initialize_system(4, sector={1: -1, 6: -3})
         driver.ghamil = driver.get_custom_hamiltonian([basis] * 4, [ops] * 4)
         b = driver.expr_builder().add_term("D", range(4), [1, 2, 4, 8])
         h = driver.get_hamiltonian(b.finalize(fermionic_ops=""))
@@ -112,6 +114,21 @@ def test_zero_charge_product_space():
     ]
 
 
+@pytest.mark.parametrize(
+    ("groups", "values"),
+    [
+        (("JZ", "U1Fermi", "JZ"), (True, 1, 1)),
+        (("JZ", "U1Fermi", "JZ"), (0.5, 1, 1)),
+        (("U1", "U1", "AbelianPG"), (1.5, 2, 1)),
+    ],
+)
+def test_charge_rejects_nonintegers(groups, values):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups(*groups)
+    with pytest.raises(TypeError, match="integer"):
+        driver.Q(*values)
+
+
 def test_charge_schema_validation():
     assert Q(2, two_sz=0, pg=0) == Q(2, 0, 0)
     driver = HamiltonianDriver()
@@ -126,8 +143,6 @@ def test_charge_schema_validation():
     assert q(3, 2, 1).types == ("U1", "U1", "AbelianPG")
     with pytest.raises(ValueError, match="expected 3 charges"):
         q(1, 2)
-    with pytest.raises(TypeError, match="integer"):
-        q(1.5, 2, 1)
     with pytest.raises(ValueError, match="nonnegative"):
         q(1, 2, -1)
     with pytest.raises(ValueError, match="unknown conserved charge position"):

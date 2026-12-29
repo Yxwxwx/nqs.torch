@@ -416,9 +416,6 @@ def test_electron_layout_and_sector_sampling():
     d = HamiltonianDriver()
     d.set_symmetry_groups("JZ", "U1Fermi", "JZ")
     assert (d.Q(-3, 1, 1) + d.Q(1, 1, 1)).values == (-2, 2, 2)
-    for invalid in (True, 0.5):
-        with pytest.raises(TypeError, match="integer"):
-            d.Q(invalid, 1, 1)
 
     labels = [(m, 1) for m in (-3, -1, 1, 3)]
     H = build(("JZ", "U1Fermi"), labels, {0: 0, 1: 2}, 1, np.eye(4), np.zeros((4,) * 4))
@@ -481,21 +478,17 @@ def test_directed_conservation_and_validation(capsys):
     assert "symmetrized 1 allowed integral entries" in capsys.readouterr().out
     assert perturbed[0, 0].imag == 2e-13
     np.testing.assert_array_equal(cleaned.to_scipy_csr().toarray(), 2 * np.eye(6))
-    for altered in (
-        {"orbital_layout": "auto"},
-        {"orbital_charges": charges[:-1]},
-        {"orbital_charges": [d.Q(2, 1)] * 4},
-        {"orbital_charges": [d.Q(1, 0)] * 4},
-        {"integral_layout": "s4"},
-        {"orbital_charges": None},
+    for layout, modes, integral in (
+        ("auto", charges, None),
+        ("spinor", charges[:-1], None),
+        ("spinor", [d.Q(2, 1)] * 4, None),
+        ("spinor", [d.Q(1, 0)] * 4, None),
+        ("spinor", charges, "s4"),
+        ("spinor", None, None),
     ):
         with pytest.raises(ValueError):
             build_qc(
-                h1e=h,
-                g2e=g,
-                orbital_layout=altered.get("orbital_layout", "spinor"),
-                orbital_charges=altered.get("orbital_charges", charges),
-                integral_layout=altered.get("integral_layout"),
+                h1e=h, g2e=g, orbital_layout=layout, orbital_charges=modes, integral_layout=integral
             )
     wrong = g.copy()
     wrong[1, 0, 2, 3] = 0.5
