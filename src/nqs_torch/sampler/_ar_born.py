@@ -2,12 +2,14 @@
 
 from math import exp, isfinite, lgamma, log, sqrt
 from operator import index
+from typing import Literal
 
 import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective, coordination_scope
 from nqs_torch._wavefunction import amplitude_from_logs
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
 from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import log_born_normalizer, state_columns
@@ -48,31 +50,32 @@ class AutoregressiveBorn:
     standard deviation of the accepted count. The first successes are retained.
     """
 
-    mode = "born"
+    mode: Literal["born"] = "born"
 
     def __init__(
         self,
         *,
-        method="rejection",
-        row_updates=1,
-        draw_method="iid",
-        max_proposals=None,
+        method: Literal["rejection", "metropolis"] = "rejection",
+        row_updates: int = 1,
+        draw_method: Literal["iid", "tree"] = "iid",
+        max_proposals: int | None = None,
         proposal_margin: float = 0.0,
     ):
         if method not in ("rejection", "metropolis") or draw_method not in ("iid", "tree"):
             raise ValueError("expected rejection/metropolis and iid/tree row sampling")
-        self.method = method
-        self.draw_method = draw_method
-        self.row_updates = index(row_updates)
-        self.max_proposals = None if max_proposals is None else index(max_proposals)
-        self.proposal_margin = float(proposal_margin)
+        self.method: str = method
+        self.draw_method: str = draw_method
+        self.row_updates: int = index(row_updates)
+        self.max_proposals: int | None = None if max_proposals is None else index(max_proposals)
+        self.proposal_margin: float = float(proposal_margin)
         if not isfinite(self.proposal_margin) or self.proposal_margin < 0:
             raise ValueError("proposal_margin must be finite and nonnegative")
         if self.row_updates < 1 or (self.max_proposals is not None and self.max_proposals < 1):
             raise ValueError("row_updates and max_proposals must be positive")
-        self.diagnostics = {}
+        self.diagnostics: dict[str, str | int | float] = {}
 
-    def checkpoint_config(self):
+    def checkpoint_config(self) -> dict[str, str | int | float | None]:
+        """Return the proposal settings that must match when resuming a chain."""
         return dict(
             method=self.method,
             row_updates=self.row_updates,
@@ -84,15 +87,15 @@ class AutoregressiveBorn:
     @torch.no_grad()
     def sample_tuples(
         self,
-        space,
-        family,
+        space: Space,
+        family: torch.nn.Module,
         *,
-        n_tuples,
-        generator,
-        state=None,
-        parallel=SampleParallel(),
-        chunk_size=4096,
-    ):
+        n_tuples: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Return intact tuples and their unnormalized log determinant densities."""
         with coordination_scope(parallel, generator.device):
             return before_collective(

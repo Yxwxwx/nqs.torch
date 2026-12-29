@@ -15,13 +15,14 @@ from torch import nn
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.models.multistate import _same_space, freeze_wavefunction_module
 from nqs_torch.sampler import ExactSum, GuidedMixture, MeasureBatch
 from nqs_torch.stats import SamplingStats
 from nqs_torch.stats._sampling import _sampling_panel
 
-from ._cross_state import SubspaceEstimate, _wrap_states, estimate_subspace
+from ._cross_state import SubspaceEstimate, _PhysicalSampler, _wrap_states, estimate_subspace
 from ._jackknife import DEFAULT_DEGENERACY_GAP_TOL, _all_gather_small
 from ._spectrum import RootTracking, _spectrum, _track_roots, _uncertainty
 
@@ -106,10 +107,10 @@ def _reference(values, k, device):
 
 @torch.no_grad()
 def audit_subspace(
-    H,
+    H: _ActionOperator,
     *,
     states: nn.Module | Sequence[nn.Module],
-    sampling: ExactSum | GuidedMixture | MeasureBatch | None = None,
+    sampling: ExactSum | _PhysicalSampler | MeasureBatch | None = None,
     n_samples: int | None = None,
     seed: int | None = None,
     parallel: SampleParallel = SampleParallel(),
@@ -118,9 +119,9 @@ def audit_subspace(
     tolerance: float | None = None,
     confidence: float = 0.95,
     max_r_hat: float = 1.05,
-    observables: Mapping[str, object] | None = None,
+    observables: Mapping[str, _ActionOperator] | None = None,
     measure_spin: bool = False,
-    spin_operator=None,
+    spin_operator: _ActionOperator | None = None,
     chunk_size: int = 4096,
     action_method: ActionMethod = "exact",
     action_threshold: float = 0.0,

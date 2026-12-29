@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from operator import index
+from typing import SupportsIndex
+
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 
 from nqs_torch.hamiltonian import Connections
+from nqs_torch.hilbert import Space
 
 
 class SpinSquaredOperator:
@@ -18,15 +24,15 @@ class SpinSquaredOperator:
         S^2 |x> = (M_S^2 + 0.5 * N_unpaired) |x> + sum_{p in alpha_only, q in beta_only} |swap(p,q) x>.
     """
 
-    hermitian = True
+    hermitian: bool = True
 
-    def __init__(self, space):
+    def __init__(self, space: Space) -> None:
         bits, _, ms2 = space.fermion_layout
         if bits != 2:
             raise ValueError("SpinSquaredOperator requires a canonical spatial-orbital SZ Space")
-        self.space = space
-        self.ms2 = ms2
-        self.dtype = torch.float64
+        self.space: Space = space
+        self.ms2: int | None = ms2
+        self.dtype: torch.dtype = torch.float64
 
     def connections(self, x: torch.Tensor, *, execution: str = "auto") -> Connections:
         x = self.space.check(x, execution=execution)
@@ -44,16 +50,17 @@ class SpinSquaredOperator:
 class SpinCorrelationOperator:
     """S_A dot S_B for two disjoint groups of spatial orbital indices."""
 
-    hermitian = True
-    dtype = torch.float64
+    hermitian: bool = True
+    dtype: torch.dtype = torch.float64
 
-    def __init__(self, space, left, right):
-        from operator import index
-
-        self.space = space
+    def __init__(
+        self, space: Space, left: Iterable[SupportsIndex], right: Iterable[SupportsIndex]
+    ) -> None:
+        self.space: Space = space
         if space.fermion_layout[0] != 2:
             raise ValueError("spin correlations require a spatial-orbital SZ space")
-        self.left, self.right = tuple(map(index, left)), tuple(map(index, right))
+        self.left: tuple[int, ...] = tuple(map(index, left))
+        self.right: tuple[int, ...] = tuple(map(index, right))
         ids = self.left + self.right
         if (
             not self.left
@@ -64,7 +71,7 @@ class SpinCorrelationOperator:
         ):
             raise ValueError("expected disjoint nonempty orbital groups in range")
 
-    def connections(self, x, *, execution="auto"):
+    def connections(self, x: torch.Tensor, *, execution: str = "auto") -> Connections:
         x = self.space.check(x, execution=execution)
         spin = (x & 1) - (x >> 1)
         diagonal = 0.25 * spin[:, self.left].sum(1).double() * spin[:, self.right].sum(1)
@@ -115,7 +122,7 @@ class OneBodyOperator:
     with exact fermionic parity signs in the interleaved (alpha=2p, beta=2p+1) basis.
     """
 
-    def __init__(self, space, matrix):
+    def __init__(self, space: Space, matrix: ArrayLike | torch.Tensor) -> None:
         bits, _, _ = space.fermion_layout
         if bits != 2:
             raise ValueError("OneBodyOperator requires a canonical spatial-orbital SZ Space")
@@ -123,12 +130,14 @@ class OneBodyOperator:
         n_sites = len(space.dims)
         if arr.shape != (n_sites, n_sites):
             raise ValueError(f"OneBodyOperator matrix must have shape ({n_sites}, {n_sites})")
-        self.space = space
-        self.dtype = torch.complex128 if np.iscomplexobj(arr) else torch.float64
+        self.space: Space = space
+        self.dtype: torch.dtype = torch.complex128 if np.iscomplexobj(arr) else torch.float64
         self._matrix_np = np.ascontiguousarray(
             arr.astype(np.complex128 if self.dtype == torch.complex128 else np.float64)
         )
-        self.hermitian = bool(np.allclose(self._matrix_np, self._matrix_np.conj().T, atol=1e-12))
+        self.hermitian: bool = bool(
+            np.allclose(self._matrix_np, self._matrix_np.conj().T, atol=1e-12)
+        )
         diag = np.diagonal(self._matrix_np).copy()
         off = self._matrix_np.copy()
         np.fill_diagonal(off, 0)

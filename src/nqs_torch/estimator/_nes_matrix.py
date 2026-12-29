@@ -1,9 +1,11 @@
 """Frozen Born NES matrix local energy with bounded block accumulation."""
 
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from math import frexp, ldexp
 from operator import index
+from typing import Protocol
 
 import torch
 
@@ -15,6 +17,8 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import global_column_scales, model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hamiltonian._providers import _ActionOperator
+from nqs_torch.hilbert import Space
 from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy._action import (
     ActionMethod,
@@ -22,9 +26,29 @@ from nqs_torch.local_energy._action import (
     nes_operator_rows,
     weight_nes_matrix,
 )
-from nqs_torch.sampler import TupleBatch
+from nqs_torch.sampler import TupleBatch, TupleSamplerState
 
 from ._cross_state import _eval_family_amplitudes_frozen, _wrap_states
+
+
+class _BornSampler(Protocol):
+    """Each block may carry a complete tuple chain forward to the next block."""
+
+    @property
+    def mode(self) -> str: ...
+
+    def sample_tuples(
+        self,
+        space: Space,
+        family: torch.nn.Module,
+        /,
+        *,
+        n_tuples: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None,
+        parallel: SampleParallel,
+        chunk_size: int,
+    ) -> tuple[TupleBatch, TupleSamplerState | None]: ...
 
 
 @dataclass(frozen=True)
@@ -86,10 +110,10 @@ def _matrix_statistics(means, masses):
 
 @torch.no_grad()
 def estimate_nes_matrix(
-    H,
+    H: _ActionOperator,
     *,
-    states,
-    sampling,
+    states: torch.nn.Module | Sequence[torch.nn.Module],
+    sampling: _BornSampler | TupleBatch,
     n_tuples: int = 2048,
     n_blocks: int = 16,
     seed: int = 0,

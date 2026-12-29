@@ -81,15 +81,12 @@ def test_grouped_ar_draws_preserve_label_order_and_stream(distributed_device):
 def test_born_joint_law_and_persistent_refresh():
     H, f, x = system()
     rng = torch.Generator().manual_seed(118)
-    for method, draw, margin in [
-        ("rejection", "iid", 0.0),
-        ("rejection", "iid", 3.0),
-        ("rejection", "tree", 0.0),
-        ("metropolis", "tree", 0.0),
-    ]:
-        sampler = AutoregressiveBorn(
-            method=method, draw_method=draw, row_updates=3, proposal_margin=margin
-        )
+    for sampler, margin in (
+        (AutoregressiveBorn(row_updates=3), 0.0),
+        (AutoregressiveBorn(row_updates=3, proposal_margin=3.0), 3.0),
+        (AutoregressiveBorn(row_updates=3, draw_method="tree"), 0.0),
+        (AutoregressiveBorn(row_updates=3, method="metropolis", draw_method="tree"), 0.0),
+    ):
         batch, chain = sampler.sample_tuples(H.space, f, n_tuples=4096, generator=rng)
         assert int(sampler.diagnostics["proposal_rounds"]) >= 1
         assert sampler.checkpoint_config().get("proposal_margin", 0.0) == margin

@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from operator import index
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
 import torch
 
@@ -23,9 +23,11 @@ from nqs_torch._wavefunction import (
     rescale_signed_logs,
 )
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hamiltonian._providers import _ActionOperator
+from nqs_torch.hilbert import Space
 from nqs_torch.local_energy._action import ActionMethod, apply_operator, apply_operator_pair
 from nqs_torch.local_energy._values import _unique_state_rows
-from nqs_torch.sampler import MeasureBatch
+from nqs_torch.sampler import ExactSum, MeasureBatch
 
 from ._jackknife import (
     DEFAULT_DEGENERACY_GAP_TOL,
@@ -35,6 +37,23 @@ from ._ritz import GeneralizedRitzResult as GeneralizedRitzResult
 from ._ritz import _equilibrate_ritz, _gram_column_norms, solve_generalized_ritz
 from ._spin import SpinSquaredOperator
 from ._subspace_statistics import subspace_statistics
+
+
+class _PhysicalSampler(Protocol):
+    """A frozen subspace estimate starts a fresh physical chain."""
+
+    def sample_measure(
+        self,
+        space: Space,
+        target: torch.nn.Module,
+        /,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: None,
+        parallel: SampleParallel,
+        chunk_size: int,
+    ) -> tuple[MeasureBatch, object]: ...
 
 
 @dataclass(frozen=True)
@@ -213,12 +232,12 @@ def _residual_variances(psi, actions, coeff, energies, weights, parallel, other=
 
 @torch.no_grad()
 def estimate_subspace(
-    H,
+    H: _ActionOperator,
     *,
-    states,
-    sampling,
-    observables: Mapping[str, Any] | None = None,
-    spin_operator: Any | None = None,
+    states: torch.nn.Module | Sequence[torch.nn.Module],
+    sampling: ExactSum | _PhysicalSampler | MeasureBatch,
+    observables: Mapping[str, _ActionOperator] | None = None,
+    spin_operator: _ActionOperator | None = None,
     measure_spin: bool = False,
     n_samples: int | None = None,
     seed: int = 0,
