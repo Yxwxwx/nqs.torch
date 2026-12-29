@@ -525,6 +525,16 @@ def test_complex_spatial_extraction_against_ao_contractions():
                 H.to_scipy_csr().toarray(), full[np.ix_(keep, keep)], atol=2e-12
             )
             np.testing.assert_array_equal(mf.mo_coeff, orig)
+        occupations = mf.mo_occ
+        mf.mo_occ = np.asarray(mf.mo_occ)[..., :0]
+        with pytest.raises(ValueError, match="orbital occupations"):
+            get(mf, ncore=1, ncas=3, pg_symm=False)
+        mf.mo_occ = occupations
+        get_jk = mf.get_jk
+        mf.get_jk = lambda *args: (None, None)
+        with pytest.raises(ValueError, match="Coulomb and exchange"):
+            get(mf, ncore=1, ncas=3, pg_symm=False)
+        mf.get_jk = get_jk
         mf.get_hcore = lambda: hc + 0.002j * np.eye(mol.nao)
         with pytest.raises(ValueError, match="frozen-core energy"):
             get(mf, ncore=1, ncas=3, pg_symm=False)

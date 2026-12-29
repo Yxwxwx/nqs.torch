@@ -1,9 +1,31 @@
 """Extract PySCF active-space MO integrals in the chemist convention."""
 
+from __future__ import annotations
+
 from itertools import product
 from numbers import Integral
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
+    from pyscf.scf.dhf import DHF
+    from pyscf.scf.ghf import GHF
+    from pyscf.scf.hf import RHF
+    from pyscf.scf.uhf import UHF
+
+    type _Spatial = NDArray[np.float64 | np.complex128]
+    type _Integrals[T] = tuple[int, int, int, float, T, T, list[int]]
+    type _Unrestricted = tuple[
+        int,
+        int,
+        int,
+        float,
+        tuple[_Spatial, _Spatial],
+        tuple[_Spatial, _Spatial, _Spatial],
+        list[int] | tuple[list[int], list[int]],
+    ]
 
 _FINITE_GROUPS = frozenset(("C1", "Ci", "Cs", "C2", "C2v", "C2h", "D2", "D2h"))
 
@@ -81,6 +103,20 @@ def _eri_source(mf):
     return mf.mol if eri is None else eri
 
 
+def _occupations(mf, mo, stop):
+    occ = np.asarray(mf.mo_occ)
+    if occ.ndim != mo.ndim - 1 or occ.shape[:-1] != mo.shape[:-2] or occ.shape[-1] < stop:
+        raise ValueError("missing orbital occupations in the requested SCF representation")
+    return occ
+
+
+def _core_jk(mf, density):
+    j, k = mf.get_jk(mf.mol, density)
+    if j is None or k is None:
+        raise ValueError("frozen core requires both Coulomb and exchange matrices")
+    return j, k
+
+
 def _trace_energy(density, hcore, potential):
     energy = (density * (hcore + 0.5 * potential).swapaxes(-1, -2)).sum()
     if not np.isfinite(energy) or abs(energy.imag) > 1e-12:
@@ -124,7 +160,13 @@ def _spatial_eri(mf, a, b, layout):
     return result
 
 
-def get_rhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
+def get_rhf_integrals(
+    mf: RHF,
+    ncore: int = 0,
+    ncas: int | None = None,
+    pg_symm: bool = True,
+    g2e_symm: Literal[1, 4, 8] = 1,
+) -> _Integrals[_Spatial]:
     """Return (ncas, n_elec, spin, ecore, h1e, g2e, orb_sym) for restricted MOs."""
     _, _, symm = _pyscf()
     mol = mf.mol
@@ -140,11 +182,11 @@ def get_rhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
     ecore = float(mol.energy_nuc())
     hcore = mf.get_hcore()
     if ncore:
-        if not np.equal(mf.mo_occ[:ncore], 2).all():
+        if not np.equal(_occupations(mf, mo, ncore)[:ncore], 2).all():
             raise ValueError("frozen core orbitals must all be doubly occupied")
         core = mo[:, :ncore]
         density = 2 * (core @ core.T.conj())
-        j, k = mf.get_jk(mol, density)
+        j, k = _core_jk(mf, density)
         potential = j - 0.5 * k
         ecore += _trace_energy(density, hcore, potential)
         hcore = hcore + potential
@@ -153,7 +195,13 @@ def get_rhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
     return ncas, ne, spin, ecore, h1e, g2e, labels
 
 
-def get_uhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
+def get_uhf_integrals(
+    mf: UHF,
+    ncore: int = 0,
+    ncas: int | None = None,
+    pg_symm: bool = True,
+    g2e_symm: Literal[1, 4, 8] = 1,
+) -> _Unrestricted:
     """Return spatial SZ integrals as (hα, hβ) and (gαα, gαβ, gββ)."""
     _, _, symm = _pyscf()
     mol = mf.mol
@@ -172,11 +220,11 @@ def get_uhf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
     ecore = float(mol.energy_nuc())
     hcore = np.broadcast_to(mf.get_hcore(), (2, mol.nao, mol.nao))
     if ncore:
-        if not np.equal(np.asarray(mf.mo_occ)[:, :ncore], 1).all():
+        if not np.equal(_occupations(mf, mo, ncore)[:, :ncore], 1).all():
             raise ValueError("frozen UHF orbitals must be occupied in both spin channels")
         core = mo[:, :, :ncore]
         density = core @ core.transpose(0, 2, 1).conj()
-        j, k = mf.get_jk(mol, density)
+        j, k = _core_jk(mf, density)
         potential = j.sum(axis=0) - k
         ecore += _trace_energy(density, hcore, potential)
         hcore = hcore + potential
@@ -199,7 +247,7 @@ def _spinor_space(mf, mo, start, ncore, ncas):
     first = start + 2 * ncore
     stop = first + 2 * ncas
     core, active = mo[:, start:first], mo[:, first:stop]
-    occupation = np.asarray(mf.mo_occ)
+    occupation = _occupations(mf, mo, stop)
     if not np.equal(occupation[start:first], 1).all():
         raise ValueError("frozen spin orbitals must all be occupied")
     if np.count_nonzero(occupation[first:stop]) != ne:
@@ -209,14 +257,20 @@ def _spinor_space(mf, mo, start, ncore, ncas):
     ecore = float(mf.mol.energy_nuc())
     if first != start:
         density = core @ core.T.conj()
-        j, k = mf.get_jk(mf.mol, density)
+        j, k = _core_jk(mf, density)
         potential = j - k
         ecore += _trace_energy(density, hcore, potential)
         hcore = hcore + potential
     return 2 * ncas, ne, spin, ecore, active.T.conj() @ hcore @ active, active
 
 
-def get_ghf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
+def get_ghf_integrals(
+    mf: GHF,
+    ncore: int = 0,
+    ncas: int | None = None,
+    pg_symm: bool = True,
+    g2e_symm: Literal[1, 4, 8] = 1,
+) -> _Integrals[NDArray[np.float64]]:
     """Return real SGF integrals in the original GHF MO order.
 
     The ncore/ncas inputs count pairs, while the first return value counts spin orbitals.
@@ -237,7 +291,9 @@ def get_ghf_integrals(mf, ncore=0, ncas=None, pg_symm=True, g2e_symm=1):
     return n, ne, spin, ecore, h1e, ao2mo.restore(layout, total, n), labels
 
 
-def get_dhf_integrals(mf, ncore=0, ncas=None, pg_symm=False):
+def get_dhf_integrals(
+    mf: DHF, ncore: int = 0, ncas: int | None = None, pg_symm: bool = False
+) -> _Integrals[NDArray[np.complex128]]:
     """Return no-pair complex128 SGF integrals for a four-component PySCF DHF reference.
 
     ncore/ncas count pairs in the positive-energy branch; the result counts spinors.
