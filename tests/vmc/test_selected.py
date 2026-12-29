@@ -59,7 +59,10 @@ def test_selected_projection(distributed_device):
     assert build(keep[:1]).expect(h).real.item() == pytest.approx(9)
     with pytest.raises(ValueError, match="distinct"):
         build(keep.repeat(2))
-    with pytest.raises(MemoryError, match="max_row_entries"):
+    _, count = parallel.partition(len(keep))
+    # Empty shards receive the collective failure without visiting a local row.
+    error = "max_row_entries" if count else "exceeded memory on another rank"
+    with pytest.raises(MemoryError, match=error):
         build(keep, 1).expect(h)
     with pytest.raises(ValueError, match="differ"):
         build(keep if parallel.rank else keep.flip(0))

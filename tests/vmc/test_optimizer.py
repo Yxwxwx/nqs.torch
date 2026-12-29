@@ -19,7 +19,7 @@ from nqs_torch.vqs._mc_state import MonteCarloEstimate
 from . import required
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_bounded_sgd_preserves_direction_and_restores_cap(device):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA device is unavailable")

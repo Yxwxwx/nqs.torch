@@ -6,17 +6,7 @@ import torch
 
 from nqs_torch import HamiltonianDriver, local_energy
 
-
-def one_site(matrix):
-    # Repeated cyclic factors do not identify a spin, molecule, or electron number.
-    driver = HamiltonianDriver()
-    driver.set_symmetry_groups("Z3", "Z3", "U1")
-    q = driver.Q(1, 2, 1)
-    driver.initialize_system(1, target=q)
-    driver.ghamil = driver.get_custom_hamiltonian(
-        [[(q, len(matrix))]], [{"": np.eye(len(matrix)), "A": matrix}]
-    )
-    return driver.get_hamiltonian(driver.expr_builder().add_term("A", [0], 1).finalize())
+from ._fixtures import one_site
 
 
 def test_complex_rows_repeats_chunks_and_updated_model():

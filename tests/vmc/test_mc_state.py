@@ -212,7 +212,7 @@ def test_automatic_moves_and_weighted_chain_starts():
 
 
 def test_reference_sweep_respects_capacity_and_born_distribution():
-    from .test_excited_states import _make_hubbard_3orb
+    from ._excited import _make_hubbard_3orb
 
     h = _make_hubbard_3orb()
     space = h.space

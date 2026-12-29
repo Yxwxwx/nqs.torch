@@ -105,3 +105,16 @@ def _independent_spin_square(x, n_sites):
                 for dst, c2 in ladder(mid, not up).items():
                     mat[pos[dst], i] += 0.5 * c1 * c2
     return mat
+
+
+class TinyModel(nn.Module):
+    def __init__(self, device, complex_phase):
+        super().__init__()
+        self.theta = nn.Parameter(torch.linspace(0.1, 0.4, 6, device=device, dtype=torch.float64))
+        self.complex_phase = complex_phase
+
+    def forward(self, x):
+        s = x[:, 0]
+        magnitude = self.theta[0] * s + self.theta[1] * s.square() + self.theta[2] * (s == 1)
+        phase = self.theta[3] * s + self.theta[4] * s.square() + self.theta[5] * (s == 2)
+        return torch.complex(magnitude, phase) if self.complex_phase else magnitude
