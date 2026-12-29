@@ -1,9 +1,12 @@
 """Variational energy minimization using a user-selected state and optimizer."""
 
+from __future__ import annotations
+
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from time import perf_counter
+from typing import TYPE_CHECKING, Protocol, TypeGuard, Unpack
 
 import torch
 
@@ -16,18 +19,57 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import SpectrumAudit
+from nqs_torch.estimator._audit import _AuditOptions, _AuditSampling
 from nqs_torch.gradient import trainable_parameters
 from nqs_torch.gradient._log_derivatives import unflatten
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.stats import EnergyStats, energy_statistics
 
 from ._loop import (
     StepMonitor,
+    _Callback,
+    _Log,
     apply_direction,
     audit_state,
     chain_acceptance,
     finite_direction,
     run_steps,
 )
+
+if TYPE_CHECKING:
+    from nqs_torch.hamiltonian._providers import _RowOperator
+    from nqs_torch.optimizer.solver import SolveResult
+    from nqs_torch.sampler import Sampler
+    from nqs_torch.vqs import MCState
+    from nqs_torch.vqs._mc_state import MonteCarloEstimate, _Estimator
+
+
+class _State(Protocol):
+    @property
+    def model(self) -> torch.nn.Module: ...
+
+    def reset(self) -> None: ...
+
+    def expect_and_grad(
+        self, H: _RowOperator, /
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]: ...
+
+
+def _sampled(state: _State) -> TypeGuard[MCState[torch.nn.Module, Sampler[object] | None]]:
+    return hasattr(state, "estimate")
+
+
+class _Direction(Protocol):
+    def direction(
+        self,
+        model: torch.nn.Module,
+        estimate: MonteCarloEstimate,
+        gradient: tuple[torch.Tensor, ...],
+        /,
+        *,
+        chunk_size: int,
+        parallel: SampleParallel,
+    ) -> SolveResult: ...
 
 
 class _InvalidUpdate(FloatingPointError, NumericalFailure):
@@ -49,26 +91,34 @@ class VMCStep:
     peak_gpu_bytes: int | None = None
     solver_residual: float | None = None
     solver_iterations: int | None = None
-    sampling: dict | None = None
+    sampling: dict[str, object] | None = None
     peak_gpu_reserved_bytes: int | None = None
-    precision_fallback: dict | None = None
+    precision_fallback: dict[str, object] | None = None
     solver_dual_residual: float | None = None
 
 
-class VMC:
+class VMC[S: _State]:
     """Compose independent variational state, estimator and PyTorch optimizer."""
 
-    def __init__(self, H, *, state, optimizer, estimator=None, preconditioner=None):
-        self.H = H
+    def __init__(
+        self,
+        H: _ActionOperator | None,
+        *,
+        state: S,
+        optimizer: torch.optim.Optimizer,
+        estimator: _Estimator | None = None,
+        preconditioner: _Direction | None = None,
+    ) -> None:
+        self.H: _ActionOperator | None = H
         self.state = state
         self.optimizer: torch.optim.Optimizer = optimizer
-        self.estimator = estimator
-        self.preconditioner = preconditioner
-        self.iteration = 0
-        if (estimator is not None or preconditioner is not None) and not hasattr(state, "estimate"):
+        self.estimator: _Estimator | None = estimator
+        self.preconditioner: _Direction | None = preconditioner
+        self.iteration: int = 0
+        if (estimator is not None or preconditioner is not None) and not _sampled(state):
             raise ValueError("row estimators and natural gradients require a sampled state")
 
-    def step(self, *, diagnostics=True):
+    def step(self, *, diagnostics: bool = True) -> VMCStep:
         """Compute and apply one variational gradient update."""
         device = model_device(self.state.model)
         parallel = getattr(self.state, "parallel", SampleParallel())
@@ -120,8 +170,8 @@ class VMC:
 
     def _prepare_step(self, stage, parameters, parallel, device, diagnostics):
         statistics, acceptance_rate, solver = None, None, None
-        sampling = None
-        if hasattr(self.state, "estimate"):
+        sampling: dict[str, object] | None = None
+        if _sampled(self.state):
             preconditioner = self.preconditioner
             if getattr(self.state, "memory", None) is not None:
                 before_collective(self.state._plan_memory, self.H, optimizer=self.optimizer)
@@ -228,13 +278,25 @@ class VMC:
         return mean, size, direction, solver, statistics, acceptance_rate, sampling
 
     def audit(
-        self, *, sampling=None, n_samples: int | None = None, seed: int | None = None, **options
+        self,
+        *,
+        sampling: _AuditSampling = None,
+        n_samples: int | None = None,
+        seed: int | None = None,
+        **options: Unpack[_AuditOptions],
     ) -> SpectrumAudit:
         """Measure frozen physical roots with a separate RNG. See ``audit_subspace``."""
         return audit_state(
             self.H, self.state, sampling=sampling, n_samples=n_samples, seed=seed, **options
         )
 
-    def run(self, n_steps, *, callback=None, log=None, log_every=1):
+    def run(
+        self,
+        n_steps: int,
+        *,
+        callback: _Callback[VMCStep] | None = None,
+        log: _Log[VMCStep] | None = None,
+        log_every: int = 1,
+    ) -> VMCStep | None:
         """Run a fixed number of steps and observe the selected pre-update results."""
         return run_steps(self, n_steps, callback, log_every, log)

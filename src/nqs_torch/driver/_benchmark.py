@@ -1,7 +1,7 @@
 """Opt-in timing of committed updates without stage-level synchronization."""
 
 from operator import index
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import torch
 
@@ -13,6 +13,11 @@ from nqs_torch.runtime import RuntimeInfo, runtime_info
 from ._excited_vmc import ExcitedVMC
 from ._loop import StepMonitor
 from ._vmc import VMC
+
+if TYPE_CHECKING:
+    from nqs_torch.objective import ExcitedObjective
+
+    from ._vmc import _State
 
 
 class UpdateBenchmark(TypedDict):
@@ -41,8 +46,8 @@ class UpdateBenchmark(TypedDict):
     peak_gpu_reserved_bytes: int | None
 
 
-def benchmark_updates(
-    driver: VMC | ExcitedVMC,
+def benchmark_updates[S: _State, O: ExcitedObjective](
+    driver: VMC[S] | ExcitedVMC[O],
     *,
     workload: str,
     warmup: int = 3,

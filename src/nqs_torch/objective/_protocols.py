@@ -46,5 +46,5 @@ class ExcitedObjective(Protocol):
     """Objective interface shared by overlap penalties and NES."""
 
     def evaluate(
-        self, H: _ActionOperator, state: MultiState, *, need_tangent: bool = False
+        self, H: _ActionOperator, state: MultiState, /, *, need_tangent: bool = False
     ) -> ObjectiveEvaluation: ...

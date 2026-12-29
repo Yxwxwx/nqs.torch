@@ -8,7 +8,7 @@ from contextlib import nullcontext
 from copy import copy
 from dataclasses import asdict, replace
 from math import isfinite, log
-from typing import TYPE_CHECKING, Literal, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import torch
 
@@ -441,9 +441,9 @@ class JointPenalty:
             ):
                 raise ValueError("invalid AdaptiveAlpha state")
 
-    def load_state_dict(self, state: _JointState) -> None:
+    def load_state_dict(self, state: object) -> None:
         self.validate_state_dict(state)
-        self._state = state.copy()
+        self._state = cast(_JointState, state).copy()
         self._pending = None
 
     def commit(self) -> None:

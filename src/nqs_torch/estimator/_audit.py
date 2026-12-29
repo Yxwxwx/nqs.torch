@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from math import isfinite
 from operator import index
 from secrets import randbits
+from typing import TypedDict
 
 import torch
 from torch import nn
@@ -25,6 +26,29 @@ from nqs_torch.stats._sampling import _sampling_panel
 from ._cross_state import SubspaceEstimate, _PhysicalSampler, _wrap_states, estimate_subspace
 from ._jackknife import DEFAULT_DEGENERACY_GAP_TOL, _all_gather_small
 from ._spectrum import RootTracking, _spectrum, _track_roots, _uncertainty
+
+type _AuditSampling = ExactSum | _PhysicalSampler | MeasureBatch | None
+
+
+class _AuditOptions(TypedDict, total=False):
+    reference_states: nn.Module | Sequence[nn.Module] | None
+    reference_energies: Sequence[float] | torch.Tensor | None
+    tolerance: float | None
+    confidence: float
+    max_r_hat: float
+    observables: Mapping[str, _ActionOperator] | None
+    measure_spin: bool
+    spin_operator: _ActionOperator | None
+    chunk_size: int
+    action_method: ActionMethod
+    action_threshold: float
+    action_draws: int
+    rank_tol: float
+    require_full_rank: bool
+    n_jackknife_blocks: int
+    degeneracy_gap_tol: float
+    execution: str
+    retain_observations: bool
 
 
 @dataclass(frozen=True)
@@ -110,7 +134,7 @@ def audit_subspace(
     H: _ActionOperator,
     *,
     states: nn.Module | Sequence[nn.Module],
-    sampling: ExactSum | _PhysicalSampler | MeasureBatch | None = None,
+    sampling: _AuditSampling = None,
     n_samples: int | None = None,
     seed: int | None = None,
     parallel: SampleParallel = SampleParallel(),

@@ -59,6 +59,7 @@ def test_joint_updates():
                     assert all(not torch.equal(a, b) for a, b in zip(old, params, strict=True))
                     assert engine.step().diagnostics["alpha"][0][1] == 2
                     if not exact:
+                        assert engine.state.sampler_state is not None
                         assert len(engine.state.sampler_state.configurations) == (
                             4 if sampling == "common" else 8
                         )
@@ -88,6 +89,7 @@ def test_joint_checkpoint_and_rollback(tmp_path, monkeypatch):
     engine = create()
     first = engine.step()
     assert first.diagnostics["alpha"][0][1] == 1.5
+    assert engine.objective.mixing_matrix is not None
     basis = f @ engine.objective.mixing_matrix
     q = basis / basis.norm(dim=0)
     torch.testing.assert_close(q.mH @ q, torch.eye(2, dtype=f.dtype))
@@ -95,6 +97,7 @@ def test_joint_checkpoint_and_rollback(tmp_path, monkeypatch):
         (q.mH @ h @ q).real, torch.diag(h.real.new_tensor(first.diagnostics["ritz_energies"]))
     )
     saved = engine.objective.state_dict()
+    assert saved["ema"] is not None
     energy, std, alpha = saved["ema"]
     for invalid in (
         {"ema": (energy, None, alpha)},
@@ -152,6 +155,7 @@ def test_joint_adaptation_and_restart(tmp_path):
     assert replay.iteration == engine.iteration == 20
     torch.testing.assert_close(replay.objective.state_dict(), engine.objective.state_dict())
     torch.testing.assert_close(replay.state.model.state_dict(), engine.state.model.state_dict())
+    assert replay.state.sampler_state is not None and engine.state.sampler_state is not None
     torch.testing.assert_close(
         replay.state.sampler_state.configurations, engine.state.sampler_state.configurations
     )
@@ -164,9 +168,12 @@ def test_joint_node_fallback():
     obj = JointPenalty(sampling="independent")
     policy = GuidedMixture(mode="metropolis", guide_strength=0.0, n_chains=16, n_discard=1)
     engine = _engine(obj, policy)
+    assert isinstance(engine.state.model, StateCollection)
+    left, right = engine.state.model.states
+    assert isinstance(left, Head) and isinstance(right, Head)
     with torch.no_grad():
-        engine.state.model.states[0].table[:2].zero_()
-        engine.state.model.states[1].table[2:].zero_()
+        left.table[:2].zero_()
+        right.table[2:].zero_()
     with pytest.warns(RuntimeWarning, match="resampling"):
         record = engine.step()
     assert record.diagnostics["node_fallback"]

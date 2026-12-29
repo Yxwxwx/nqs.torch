@@ -344,7 +344,7 @@ def test_memory_policy_preserves_the_vmc_update_and_sampler_rng():
     assert torch.equal(
         original.state.estimator_rng.get_state(), managed.state.estimator_rng.get_state()
     )
-    assert managed.estimator is not None
+    assert isinstance(managed.estimator, LocalEnergyEstimator)
     assert managed.estimator.chunk_size == "auto"
     report = managed.state.memory_report()
     assert report is not None

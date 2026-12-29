@@ -1,5 +1,6 @@
 """Observation schedule shared by the variational drivers."""
 
+from collections.abc import Callable
 from operator import index
 from os import PathLike
 from resource import RUSAGE_SELF, getrusage
@@ -12,6 +13,10 @@ from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import SpectrumAudit, audit_subspace
 from nqs_torch.logging import JSONLLogger
+
+type _Callback[T] = Callable[[T], object]
+type _Sink[T] = _Callback[T] | str | PathLike[str]
+type _Log[T] = _Sink[T] | list[_Sink[T]] | tuple[_Sink[T], ...]
 
 
 def audit_state(H, state, **options) -> SpectrumAudit:

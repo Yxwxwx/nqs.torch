@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from inspect import signature
 from math import isfinite
 from operator import index
-from typing import Any
+from typing import TYPE_CHECKING, Any, Unpack
 
 import torch
 
@@ -15,17 +15,30 @@ from nqs_torch._dispatch import initial_moment_scope
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import SpectrumAudit
+from nqs_torch.estimator._audit import _AuditOptions, _AuditSampling
 from nqs_torch.gradient._amplitude import FrozenSnapshot
+from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.optimizer import solve_natural_gradient
 
 from ._loop import (
     StepMonitor,
+    _Callback,
+    _Log,
     apply_direction,
     audit_state,
     chain_acceptance,
     finite_direction,
     run_steps,
 )
+
+if TYPE_CHECKING:
+    from nqs_torch.gradient._amplitude import AmplitudeTangentOperator
+    from nqs_torch.objective import ExcitedObjective
+    from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
+    from nqs_torch.optimizer._excited_solver import _TangentSolver
+    from nqs_torch.vqs import MultiState
+
+    type _Preconditioner = MatrixFreeSR | MinSR | SR | _TangentSolver[AmplitudeTangentOperator]
 
 
 class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
@@ -84,7 +97,7 @@ class ExcitedVMCStep:
     atomic_step: bool = True
 
 
-class ExcitedVMC:
+class ExcitedVMC[O: ExcitedObjective]:
     """Single optimization loop composing MultiState, OverlapPenalty or NES, and any optimizer/SR.
 
     - Preserves explicit force/metric conventions: gradient descent applies
@@ -99,27 +112,27 @@ class ExcitedVMC:
 
     def __init__(
         self,
-        H,
+        H: _ActionOperator | None,
         *,
-        state,
-        objective,
+        state: MultiState,
+        objective: O,
         optimizer: torch.optim.Optimizer,
-        preconditioner=None,
+        preconditioner: _Preconditioner | None = None,
         max_retries: int = 0,
         atomic_step: bool = True,
-    ):
-        self.H = H
-        self.state = state
-        self.objective = objective
+    ) -> None:
+        self.H: _ActionOperator | None = H
+        self.state: MultiState = state
+        self.objective: O = objective
         self.optimizer = optimizer
-        self.preconditioner = preconditioner
-        self.max_retries = index(max_retries)
+        self.preconditioner: _Preconditioner | None = preconditioner
+        self.max_retries: int = index(max_retries)
         if self.max_retries < 0:
             raise ValueError("max_retries must be nonnegative")
-        self.atomic_step = bool(atomic_step)
+        self.atomic_step: bool = bool(atomic_step)
         if self.max_retries > 0 and not self.atomic_step:
             raise ValueError("max_retries > 0 requires atomic_step=True for safe rollback")
-        self.iteration = 0
+        self.iteration: int = 0
         self.root_history: list[dict[str, Any]] = []
         self._uncontinuable = False
         self._uncontinuable_reason: str | None = None
@@ -170,7 +183,7 @@ class ExcitedVMC:
         if sched is not None:
             snap["beta_schedule"] = deepcopy(sched.state_dict())
         if hasattr(self.objective, "commit"):
-            snap["objective_state"] = deepcopy(self.objective.state_dict())
+            snap["objective_state"] = deepcopy(getattr(self.objective, "state_dict")())
         return snap
 
     def _restore_transaction(self, snap: dict[str, Any]) -> None:
@@ -202,7 +215,7 @@ class ExcitedVMC:
             if sched is not None and "beta_schedule" in snap:
                 sched.load_state_dict(deepcopy(snap["beta_schedule"]))
             if "objective_state" in snap:
-                self.objective.load_state_dict(snap["objective_state"])
+                getattr(self.objective, "load_state_dict")(snap["objective_state"])
             self.state._invalidate_values()
             self.iteration = int(snap["iteration"])
             self.root_history = deepcopy(snap["root_history"])
@@ -386,8 +399,8 @@ class ExcitedVMC:
                             if monitor_update
                             else None
                         )
-                        if hasattr(self.objective, "commit"):
-                            self.objective.commit()
+                        if (commit := getattr(self.objective, "commit", None)) is not None:
+                            commit()
                         apply_direction(self.optimizer, parameters, direction_tensors)
                         self.state._invalidate_values()
                         _validate_module_and_optimizer_finite(self.state.model, self.optimizer)
@@ -478,7 +491,12 @@ class ExcitedVMC:
         )
 
     def audit(
-        self, *, sampling=None, n_samples: int | None = None, seed: int | None = None, **options
+        self,
+        *,
+        sampling: _AuditSampling = None,
+        n_samples: int | None = None,
+        seed: int | None = None,
+        **options: Unpack[_AuditOptions],
     ) -> SpectrumAudit:
         """Measure frozen physical roots with a separate RNG. See ``audit_subspace``."""
         return audit_state(
@@ -486,7 +504,12 @@ class ExcitedVMC:
         )
 
     def run(
-        self, n_steps: int, *, callback=None, log=None, log_every: int = 1
+        self,
+        n_steps: int,
+        *,
+        callback: _Callback[ExcitedVMCStep] | None = None,
+        log: _Log[ExcitedVMCStep] | None = None,
+        log_every: int = 1,
     ) -> ExcitedVMCStep | None:
         """Run ``n_steps`` updates and return the final step record.
 

@@ -1,7 +1,5 @@
 """Precision policies and rejection of invalid updates before commit."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -73,17 +71,17 @@ def test_fp64_vmc_rejects_invalid_direction_before_step():
 
     model = LogValues()
     state = MCState(model, ExactSampler(space), n_samples=16, seed=58)
-    bad = SimpleNamespace(
-        direction=lambda *args, **kwargs: SolveResult(
-            torch.tensor([torch.nan], dtype=torch.float64), 0.0, 1
-        )
-    )
+
+    class BadDirection:
+        def direction(self, *args, **kwargs):
+            return SolveResult(torch.tensor([torch.nan], dtype=torch.float64), 0.0, 1)
+
     engine = VMC(
         None,
         state=state,
         optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
         estimator=lambda h, m, x, *, generator: x[:, 0].double(),
-        preconditioner=bad,
+        preconditioner=BadDirection(),
     )
     with pytest.raises(FloatingPointError, match="direction"):
         engine.step(diagnostics=False)
@@ -111,14 +109,13 @@ def test_excited_update_checks_cast_and_optimizer_before_commit():
     saved = param.detach().clone()
     gradient = torch.full_like(param, 1e80, dtype=torch.float64)
 
-    def evaluate(h, state, *, need_tangent):
-        zero = gradient.new_zeros(())
-        return ObjectiveEvaluation(zero, zero, zero, gradient, layout)
+    class Overflow:
+        def evaluate(self, h, state, *, need_tangent=False):
+            zero = gradient.new_zeros(())
+            return ObjectiveEvaluation(zero, zero, zero, gradient, layout)
 
     opt = torch.optim.Adam(model.parameters())
-    engine = ExcitedVMC(
-        None, state=state, objective=SimpleNamespace(evaluate=evaluate), optimizer=opt
-    )
+    engine = ExcitedVMC(None, state=state, objective=Overflow(), optimizer=opt)
     calls = []
 
     def poison(optimizer, args, kwargs):

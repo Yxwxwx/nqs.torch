@@ -38,7 +38,7 @@ from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs._full_sum_state import FullSumState
 from nqs_torch.vqs._mc_state import MCState
 
-from ._loop import reporter
+from ._loop import _Log, reporter
 from ._tdvp_state import _DriverSnapshot, _FSALRecord, _SampleStream
 
 
@@ -768,7 +768,7 @@ class TDVP:
         times: Iterable[float] | None = None,
         observe: dict[str, Any] | None = None,
         callback: Callable[[TDVPStep], None] | None = None,
-        log=None,
+        log: _Log[TDVPStep] | None = None,
         log_every: int = 1,
     ) -> list[TDVPStep]:
         """Integrate to t_end (or for n_steps), recording accepted-state endpoints."""

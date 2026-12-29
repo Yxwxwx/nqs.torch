@@ -23,7 +23,7 @@ from nqs_torch.driver import ExcitedVMC
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.memory import MemoryPolicy
 from nqs_torch.models import NNBF, FrozenState, SharedBackboneStates, StateCollection
-from nqs_torch.objective import NES, AdaptiveBetaSchedule, OverlapPenalty
+from nqs_torch.objective import NES, AdaptiveBetaSchedule, ExcitedObjective, OverlapPenalty
 from nqs_torch.optimizer import BoundedSGD, MinSR
 from nqs_torch.sampler import ExactSum, GuidedMixture, NESMetropolis
 from nqs_torch.vqs import MultiState
@@ -241,10 +241,12 @@ def test_frozen_states_and_restart(tmp_path: Path):
     with pytest.raises(ValueError, match="fingerprint"):
         load_checkpoint(drv_resumed, chk_path, fingerprint="wrong-fp")
     load_checkpoint(drv_resumed, chk_path, fingerprint="hubbard3-nes-v1")
+    assert drv_resumed.state.sampler_state is not None
     state_before_failure = drv_resumed.state.sampler_state.clone()
     rng_before_failure = drv_resumed.state.sampler_rng.get_state()
 
     def fail_after_rethermalization(*_args):
+        assert isinstance(drv_resumed.state.sampling, NESMetropolis)
         assert drv_resumed.state.sampling.diagnostics["sweeps_discarded"] == 2
         raise RuntimeError("injected failure after NES rethermalization")
 
@@ -508,7 +510,7 @@ def test_frozen_states_and_restart(tmp_path: Path):
         n_samples: int = 16,
         diag_shift: float = 1e-2,
         budget_bytes: int = 2 << 30,
-    ):
+    ) -> ExcitedVMC[ExcitedObjective]:
         torch.manual_seed(init_seed)
         fam = StateCollection(
             [
