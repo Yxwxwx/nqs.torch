@@ -255,6 +255,11 @@ def test_sparse_charge_blocks_and_graded_exchange():
     with pytest.raises(ValueError, match="charge"):
         TensorNetworkWavefunction(wrong, graph, site_inds=("a", "b"), site_basis=basis)
 
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+def test_sparse_mapped_rows_and_parameter_derivatives(device, monkeypatch):
+    qtn = pytest.importorskip("quimb.tensor")
+    sr = pytest.importorskip("symmray")
     groups = ("U1", "U1")
     charges = [(0, 0), (1, 0), (0, 1)]
     site = [Q(*v, groups=groups) for v in charges]
@@ -272,12 +277,30 @@ def test_sparse_charge_blocks_and_graded_exchange():
         },
     )
     graph = qtn.TensorNetwork([qtn.Tensor(a, inds=("l", "r"))])
-    m = TensorNetworkWavefunction(space, graph, site_inds=("l", "r"))
-    x = torch.tensor([[2, 1], [1, 2], [2, 1]])
-    expected = torch.tensor([-0.75 + 0.2j, 0.25 + 0.5j, -0.75 + 0.2j], dtype=torch.complex128)
+    m = TensorNetworkWavefunction(space, graph, site_inds=("l", "r"), device=device)
+    x = torch.tensor([[2, 1], [1, 2], [2, 1]], device=device)
+    expected = torch.tensor(
+        [-0.75 + 0.2j, 0.25 + 0.5j, -0.75 + 0.2j], dtype=torch.complex128, device=device
+    )
     torch.testing.assert_close(m(x).exp(), expected)
-    with pytest.raises(NotImplementedError, match="configuration vmap"):
-        torch.vmap(lambda row: m(row[None])[0])(x)
+    mapped = torch.vmap(lambda row: m(row[None])[0])
+    torch.testing.assert_close(mapped(x).exp(), expected)
+    with pytest.raises(ValueError, match="charge sector"):
+        mapped(torch.zeros_like(x))
+    pairs = torch.stack([x, x.roll(1, 0)], dim=1)
+    torch.testing.assert_close(
+        torch.vmap(mapped, in_dims=1)(pairs).exp(), torch.stack([expected, expected.roll(1, 0)])
+    )
+    shifts = torch.tensor([0.2, -0.8, 0.1], dtype=torch.float64, device=device)
+    direct = torch.vmap(lambda row, s: m.amplitude(row[None], log_scale=s)[0])(x, shifts)
+    torch.testing.assert_close(direct, expected * (-shifts).exp())
+    direct.real.sum().backward()
+    gradients = [p.grad for name, p in m.named_parameters() if name.endswith("real")]
+    assert all(grad is not None for grad in gradients)
+    assert sorted(grad.item() for grad in gradients if grad is not None) == pytest.approx(
+        sorted([float((-shifts[1]).exp()), float((-shifts[::2]).exp().sum())])
+    )
+    m.zero_grad(set_to_none=True)
     m.amplitude(x, log_scale=0).real.sum().backward()
     gradients = [p.grad for name, p in m.named_parameters() if name.endswith("real")]
     assert all(grad is not None for grad in gradients)
@@ -290,6 +313,33 @@ def test_sparse_charge_blocks_and_graded_exchange():
         torch.func.functional_call(m, {k: 2 * v for k, v in params.items()}, (x,)).exp(),
         2 * expected,
     )
+
+    def amplitude_at(weights, row):
+        log = torch.func.functional_call(m, weights, (row[None],))[0]
+        return torch.view_as_real(log.exp())
+
+    batched = torch.vmap(amplitude_at, in_dims=(None, 0))
+    values, tangent = torch.func.jvp(lambda weights: batched(weights, x), (params,), (params,))[:2]
+    torch.testing.assert_close(values, torch.view_as_real(expected))
+    torch.testing.assert_close(tangent, values)
+    jac = torch.vmap(torch.func.jacrev(amplitude_at), in_dims=(None, 0))(params, x)
+    # Each active coefficient differentiates to one in its own charge block.
+    for name, grad in jac.items():
+        index = int(name.endswith("imag"))
+        component = torch.view_as_real(expected)[:, index]
+        active = component == params[name].detach().reshape(())
+        reference = torch.zeros_like(grad)
+        reference[active, index] = 1
+        torch.testing.assert_close(grad, reference, rtol=1e-13, atol=1e-14)
+
+    # A mapped leading dimension counts toward the contraction budget.
+    budget = m._fixed_bytes + 2 * m._memory_forward_workspace(x.shape[1])
+    with monkeypatch.context() as patch:
+        patch.setattr(m, "_budget", budget)
+        with pytest.raises(MemoryError, match="budget"):
+            mapped(x)
+        with torch.no_grad():
+            torch.testing.assert_close(mapped(x).exp(), expected)
 
 
 def projected_mps(scale: int | complex = 1):

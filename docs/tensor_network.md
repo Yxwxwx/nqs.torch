@@ -68,6 +68,8 @@ The same approximate amplitude governs sampling ratios, local energies, and firs
 | Dense trees, small PEPS, and periodic MPS | Exact contraction bounded by `memory_budget_bytes` via `cotengra`; sample with `MetropolisSampler`. |
 | `symmray` block-sparse `Z2`, `U1`, or `U1 × U1` | Exact symmetry-block contraction in explicit target sectors; sample with `MetropolisSampler`. For fermionic blocks, pass `site_basis[site][local_id] = (external_id, sign)`. |
 
+For irregular `symmray` blocks, `model(x)` accepts a batch of physical configurations. You can also map over configurations, for example `torch.vmap(lambda row: model(row[None])[0])(x)`, and compose this with `torch.func.jacrev` over real parameters. The adapter exposes all mapped rows to the sparse contraction and gathers the result in the original order. Repeated rows keep their own scale and gradient. The memory budget includes the mapped dimensions. Use `vmap(..., chunk_size=...)` to bound the rows in one call. Block selection still runs in Python and can synchronize a CUDA device.
+
 When importing a `C1` $S_z$ MPS from `block2`, align orbital ordering and fermionic phase conventions and verify amplitudes and energies against the source MPS before training.
 
 ## Sampling an open-boundary MPS

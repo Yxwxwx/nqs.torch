@@ -68,6 +68,8 @@ discarded = model.boundary_error(x)  # [B]，每行最大相对平方边界范�
 | 稠密树网络、小规模 PEPS 与周期 MPS | 在 `memory_budget_bytes` 预算内由 `cotengra` 精确收缩；配合 `MetropolisSampler` 抽样。 |
 | `symmray` 分块稀疏 `Z2`、`U1` 或 `U1 × U1` | 显式目标扇区下的精确对称块收缩；配合 `MetropolisSampler` 抽样（费米块需传 `site_basis[site][local_id] = (external_id, sign)`）。 |
 
+对于布局不规则的 `symmray` 分块，`model(x)` 可直接接收一批物理配置。也可以用 `torch.vmap(lambda row: model(row[None])[0])(x)` 逐行求值，再与对实参数求导的 `torch.func.jacrev` 组合。适配器把映射维度展开成物理行，稀疏收缩后按原顺序取回结果。重复行各自保留缩放量和梯度。显存预算包含映射维度，可用 `vmap(..., chunk_size=...)` 限制每次处理的行数。分块选择仍在 Python 中完成，在 CUDA 上可能触发同步。
+
 从 `block2` 导入 `C1` $S_z$ MPS 时，请先对齐轨道顺序与费米相位约定，并在训练前核对振幅与期望能量。
 
 ## 开边界 MPS 精确抽样

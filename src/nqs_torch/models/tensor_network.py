@@ -18,6 +18,12 @@ from nqs_torch._quimb._contraction import DenseContraction, polar
 from nqs_torch._wavefunction import _require, scale_amplitude
 
 
+def _scaled_output(value, scale, shift):
+    if shift is None:
+        return polar(value, scale)
+    return scale_amplitude(value, scale - shift).to(torch.complex128)
+
+
 class TensorNetworkWavefunction(nn.Module):
     """Map x[:, i] to site_inds[i]. Forward returns raw complex128 log amplitudes."""
 
@@ -290,17 +296,23 @@ class TensorNetworkWavefunction(nn.Module):
             or x.device != anchor.device
         ):
             raise ValueError("expected same-device int64 configurations [batch, sites]")
-        if (
-            self._dynamic_blocks
-            and not torch.compiler.is_compiling()
-            and torch._C._functorch.is_batchedtensor(x)  # pyright: ignore[reportAttributeAccessIssue]
-        ):
-            raise NotImplementedError(
-                "configuration vmap cannot batch symmray block selections; pass [B,L] directly"
-            )
+        if isinstance(log_scale, torch.Tensor) and log_scale.ndim and log_scale.shape != (len(x),):
+            raise ValueError("log_scale must be a real scalar or one value per configuration")
+
+        logical_rows = len(x)
+        selection = None
+        result_bytes = 32
+        if self._dynamic_blocks and torch._C._are_functorch_transforms_active():
+            from nqs_torch._quimb._symmetry import ConfigurationRows
+
+            x, selection = ConfigurationRows.apply(x)
+            # Moved integer rows, indices, complex values and scales coexist with the output.
+            result_bytes = 96 + 8 * x.shape[1]
         if not len(x):
-            return anchor.new_empty(0, dtype=torch.float64 if diagnostics else torch.complex128)
-        available = self._budget - self._fixed_bytes - 32 * len(x)
+            return anchor.new_empty(
+                logical_rows, dtype=torch.float64 if diagnostics else torch.complex128
+            )
+        available = self._budget - self._fixed_bytes - result_bytes * len(x)
         row_bytes = self._memory_forward_workspace(x.shape[1])
         if not torch.is_grad_enabled():
             row_bytes = (
@@ -317,20 +329,16 @@ class TensorNetworkWavefunction(nn.Module):
                 "tensor-network contraction, saved intermediates or output exceed budget"
             )
         arrays = self._arrays()
-        output = []
-        if isinstance(log_scale, torch.Tensor) and log_scale.ndim and log_scale.shape != (len(x),):
-            raise ValueError("log_scale must be a real scalar or one value per configuration")
+        output, scales = [], []
         for start in range(0, len(x), chunk):
             states = x[start : start + chunk]
-            shift = (
-                log_scale[start : start + chunk]
-                if isinstance(log_scale, torch.Tensor) and log_scale.ndim
-                else log_scale
-            )
-            _require(
-                self.space.contains(states, execution="torch").all(),
-                "illegal local ID or configuration outside the selected sector",
-            )
+            if selection is not None:
+                self.space.check(states)
+            else:
+                _require(
+                    self.space.contains(states, execution="torch").all(),
+                    "illegal local ID or configuration outside the selected sector",
+                )
             if diagnostics:
                 assert isinstance(self._plan, BoundaryMPS)
                 corrections = self._deltas(states)
@@ -339,12 +347,23 @@ class TensorNetworkWavefunction(nn.Module):
                 )
                 continue
             value, scale = self._contract(arrays, states)
-            output.append(
-                polar(value, scale)
-                if shift is None
-                else scale_amplitude(value, scale - shift).to(torch.complex128)
+            if selection is not None:
+                output.append(value)
+                assert isinstance(scale, torch.Tensor)
+                scales.append(scale.expand(len(states)))
+                continue
+            shift = (
+                log_scale[start : start + chunk]
+                if isinstance(log_scale, torch.Tensor) and log_scale.ndim
+                else log_scale
             )
-        return output[0] if len(output) == 1 else torch.cat(output)
+            output.append(_scaled_output(value, scale, shift))
+        result = output[0] if len(output) == 1 else torch.cat(output)
+        if selection is None:
+            return result
+        raw = result.index_select(0, selection)
+        scale = scales[0] if len(scales) == 1 else torch.cat(scales)
+        return _scaled_output(raw, scale.index_select(0, selection), log_scale)
 
     def real_log_derivatives(self):
         return (

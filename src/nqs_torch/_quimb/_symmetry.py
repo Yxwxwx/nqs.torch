@@ -8,6 +8,28 @@ from typing import Any, cast
 import torch
 
 
+class ConfigurationRows(torch.autograd.Function):
+    """Expose integer rows to symmray, keeping only their output indices mapped."""
+
+    @staticmethod
+    def forward(x):
+        return x.view_as(x), torch.arange(len(x), device=x.device)
+
+    @staticmethod
+    def setup_context(ctx, inputs, output):
+        pass
+
+    @staticmethod
+    def vmap(info, in_dims, *args):
+        (x,), (dim,) = args, in_dims
+        if dim is None:
+            return ConfigurationRows.apply(x), (None, None)
+        batch = x.movedim(dim, 0)
+        # Recurse through outer maps. Integer selection never wraps the trainable leaves.
+        rows, ids = ConfigurationRows.apply(batch.flatten(0, 1))
+        return (rows, ids.view(batch.shape[:2])), (None, 0)
+
+
 def _charge(values, groups, symmetry):
     if symmetry == "Z2" and any(group.endswith("Fermi") for group in groups):
         return sum(v for v, g in zip(values, groups, strict=True) if g.endswith("Fermi")) % 2
