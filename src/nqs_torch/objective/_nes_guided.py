@@ -17,14 +17,12 @@ from nqs_torch._wavefunction import (
 )
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import (
-    AmplitudeTangentOperator,
     RealParameterLayout,
     det_and_action,
     node_safe_det,
     parameter_jacobian_rows,
     parameter_jvp_functional,
     parameter_vjp_from_output,
-    realify_residual,
     scaled_det_and_action,
 )
 from nqs_torch.linalg import repeated_rows
@@ -36,6 +34,7 @@ from ._nes_common import (
     _tuple_scale_slice,
     finish_evaluation,
 )
+from ._normalized_tangent import RowDerivatives, scalar_response
 from ._protocols import ObjectiveEvaluation
 
 if TYPE_CHECKING:
@@ -77,18 +76,32 @@ def evaluate_guided(
     col_scale_sum: torch.Tensor,
     log_u: torch.Tensor,
 ) -> ObjectiveEvaluation:
-    family = layout.model
     x_tuples, Phi_det, B_det, tuple_scales, col_offsets, weights = action
     work_dtype = Phi_det.dtype
-    b, k, n_sites = x_tuples.shape
+    b, k, _ = x_tuples.shape
     device = x_tuples.device
     with torch.no_grad():
+        # A frozen proposal is only defined up to a common multiplicative constant.
+        raw = col_scale_sum - 0.5 * log_u
+        bound = 0.5 * log(torch.finfo(torch.float64).max)
+        if bool(parallel.max_((raw.abs() > bound).any().int())):
+
+            def log_peak():
+                if not b:
+                    return raw.new_tensor(-torch.inf)
+                logs = torch.linalg.slogdet(Phi_det).logabsdet + raw
+                return logs.masked_fill(repeated_rows(x_tuples), -torch.inf).amax()
+
+            peak = parallel.max_(before_collective(log_peak))
+            if not peak.isfinite():
+                raise NumericalValueError("NES guided amplitude path encountered invalid norm")
+            raw = raw - peak
 
         def _local_guided_det():
-            original = col_scale_sum - 0.5 * log_u
+            original = raw
             multiplier, entry_boost = original, None
             range_scale = None
-            if bool((multiplier > 0.5 * log(torch.finfo(torch.float64).max)).any()):
+            if bool((multiplier > bound).any()):
                 entry_boost = _safe_tuple_boost(Phi_det, B_det, multiplier)
                 multiplier = multiplier - k * entry_boost
             if b > 0:
@@ -198,11 +211,73 @@ def evaluate_guided(
             mean = (projector * mean_matrix.mT).sum()
             source = (weighted_action - mean * z_det) / N
             loss = mean.real * scale_factor
-        # Project out floating-point drift along z_det
-        z_dot_v = parallel.sum_((weights * z_det.conj() * source).sum())
-        source = source - (z_dot_v / N) * z_det
 
     tup_chunk = max(1, chunk_size // max(1, k))
+
+    derivatives = _determinant_derivatives(
+        layout,
+        x_tuples,
+        tuple_scales,
+        log_multiplier,
+        original_multiplier,
+        boost,
+        range_scale,
+        tup_chunk,
+    )
+    force, tangent, target_vec = scalar_response(
+        layout,
+        parallel,
+        z_det,
+        N,
+        weights,
+        source,
+        tup_chunk,
+        derivatives,
+        need_tangent=need_tangent,
+        metric_scale=scale_factor,
+    )
+
+    diag = {
+        "route": "B_nes",
+        "mode": sampling_mode,
+        "energy_reduction": objective.energy_reduction,
+        "n_states": k,
+        "n_tuples_local": b,
+        "state_norm": float(N.item()),
+        "energy_sum_real": float(energy_real.item()),
+        "energy_sum_imag": float(energy_imag.item()),
+        **act_diag,
+    }
+
+    return finish_evaluation(
+        layout,
+        batch,
+        diag,
+        roots,
+        scale_factor,
+        loss=loss,
+        energy_real=energy_real,
+        energy_imag=energy_imag,
+        force=force,
+        tangent=tangent,
+        target_vec=target_vec,
+    )
+
+
+def _determinant_derivatives(
+    layout,
+    x_tuples,
+    tuple_scales,
+    log_multiplier,
+    original_multiplier,
+    boost,
+    range_scale,
+    tup_chunk,
+):
+    """Differentiate the guided determinant while retaining range and node safeguards."""
+    family = layout.model
+    b, k, n_sites = x_tuples.shape
+    device = x_tuples.device
 
     def _range_slice(key):
         return None if range_scale is None else range_scale[key]
@@ -285,192 +360,63 @@ def evaluate_guided(
             acc.add_(vjp)
         return acc
 
-    force = parallel.sum_(before_collective(_local_vjp_z, (2.0 * scale_factor) * weights * source))
-
-    tangent = None
-    target_vec = None
-    if need_tangent:
-        inv_sqrt_N = N.rsqrt()
-        sqrt_w = weights.sqrt()
-        rt_scale = scale_factor**0.5
-        euclid_res = (2.0 * rt_scale) * (sqrt_w * N.sqrt()) * source
-        target_vec = realify_residual(euclid_res)
-
-        def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-            def _local_jvp_g():
-                if b == 0:
-                    return (
-                        torch.empty(0, dtype=work_dtype, device=device),
-                        torch.zeros((), dtype=work_dtype, device=device),
-                    )
-                dz_out = torch.empty(b, dtype=work_dtype, device=device)
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    sub_t = x_tuples[start:stop]
-                    sub_scale = log_multiplier[start:stop]
-                    sub_boost = None if boost is None else boost[start:stop]
-                    gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
-                    guarded = _range_slice(slice(start, stop))
-                    dz_c = parameter_jvp_functional(
-                        lambda m: _eval_z_chunk(m, sub_t, sub_scale, sub_boost, gauges, guarded),
-                        layout,
-                        vec,
-                    )
-                    if sub_boost is not None and not bool(dz_c.isfinite().all()):
-                        unboosted = parameter_jvp_functional(
-                            lambda m: _eval_z_chunk(
-                                m, sub_t, original_multiplier[start:stop], None, gauges, guarded
-                            ),
-                            layout,
-                            vec,
-                        )
-                        dz_c = torch.where(dz_c.isfinite(), dz_c, unboosted)
-                        if not bool(dz_c.isfinite().all()):
-                            raise NumericalValueError(
-                                "NES guided directional derivative exceeds FP64 range"
-                            )
-                    dz_out[start:stop] = dz_c.to(work_dtype)
-                return dz_out, (weights * z_det.conj() * dz_out).sum()
-
-            dz, local_a = before_collective(_local_jvp_g)
-            alpha = parallel.sum_(local_a) / N
-            if b == 0:
-                return dz
-            return sqrt_w * (dz - z_det * alpha) * inv_sqrt_N
-
-        def _adjoint_fn(res: torch.Tensor) -> torch.Tensor:
-            res_c = res.to(work_dtype)
-            local_p = (
-                (sqrt_w * z_det.conj() * res_c).sum()
-                if b > 0
-                else torch.zeros((), dtype=work_dtype, device=device)
+    def jvp(key, vec):
+        start, stop = key.start, key.stop
+        sub_t = x_tuples[start:stop]
+        sub_scale = log_multiplier[start:stop]
+        sub_boost = None if boost is None else boost[start:stop]
+        gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
+        guarded = _range_slice(slice(start, stop))
+        dz_c = parameter_jvp_functional(
+            lambda m: _eval_z_chunk(m, sub_t, sub_scale, sub_boost, gauges, guarded),
+            layout,
+            vec,
+        )
+        if sub_boost is not None and not bool(dz_c.isfinite().all()):
+            unboosted = parameter_jvp_functional(
+                lambda m: _eval_z_chunk(
+                    m, sub_t, original_multiplier[start:stop], None, gauges, guarded
+                ),
+                layout,
+                vec,
             )
-            proj = parallel.sum_(local_p) / N
-            cot_all = (sqrt_w * res_c - weights * z_det * proj) * inv_sqrt_N
-            return parallel.sum_(before_collective(_local_vjp_z, cot_all))
+            dz_c = torch.where(dz_c.isfinite(), dz_c, unboosted)
+            if not bool(dz_c.isfinite().all()):
+                raise NumericalValueError("NES guided directional derivative exceeds FP64 range")
+        return dz_c
 
-        is_c_g = work_dtype.is_complex
-        design_rows_g = (2 * b) if is_c_g else b
-        chunk_g = min(max(1, tup_chunk), max(1, b)) if b > 0 else 0
-        design_peak_g = (
-            design_rows_g * layout.n_parameters * 8
-            + chunk_g * layout.n_parameters * (16 if is_c_g else 8)
-            + layout.n_parameters * (16 if is_c_g else 8)
-        )
+    def jacobian(key):
+        start, stop = key.start, key.stop
+        sub_t = x_tuples[start:stop]
+        gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
+        guarded = _range_slice(slice(start, stop))
+        if boost is None and guarded is None and gauges.ndim == 1:
+            j_raw = parameter_jacobian_rows(
+                lambda bt: _tuple_det(family, bt, gauges),
+                sub_t,
+                layout,
+                chunk_size=len(sub_t),
+                functional_eval=lambda m, st: _tuple_det(m, st[None], gauges),
+            )
+        else:
+            sub_boost = None if boost is None else boost[start:stop]
 
-        def _design_fn() -> torch.Tensor:
-            def _local_fill_g():
-                if b == 0:
-                    return (
-                        torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device),
-                        torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
-                    )
-                out = torch.empty(
-                    (design_rows_g, layout.n_parameters), dtype=torch.float64, device=device
+            def eval_indices(model, indices):
+                return _tuple_det(
+                    model,
+                    sub_t.index_select(0, indices),
+                    _tuple_scale_slice(gauges, indices),
+                    None if sub_boost is None else sub_boost.index_select(0, indices),
+                    None if guarded is None else guarded.index_select(0, indices),
                 )
-                local_ov = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    sub_t = x_tuples[start:stop]
-                    gauges = _tuple_scale_slice(tuple_scales, slice(start, stop))
-                    guarded = _range_slice(slice(start, stop))
-                    if boost is None and guarded is None and gauges.ndim == 1:
-                        j_raw = parameter_jacobian_rows(
-                            lambda bt: _tuple_det(family, bt, gauges),
-                            sub_t,
-                            layout,
-                            chunk_size=len(sub_t),
-                            functional_eval=lambda m, st: _tuple_det(m, st[None], gauges),
-                        )
-                    else:
-                        sub_boost = None if boost is None else boost[start:stop]
 
-                        def eval_indices(model, indices):
-                            return _tuple_det(
-                                model,
-                                sub_t.index_select(0, indices),
-                                _tuple_scale_slice(gauges, indices),
-                                None if sub_boost is None else sub_boost.index_select(0, indices),
-                                None if guarded is None else guarded.index_select(0, indices),
-                            )
+            j_raw = parameter_jacobian_rows(
+                lambda idx: eval_indices(family, idx),
+                torch.arange(len(sub_t), device=device),
+                layout,
+                chunk_size=len(sub_t),
+                functional_eval=eval_indices,
+            )
+        return scale_amplitude(j_raw, log_multiplier[key, None])
 
-                        j_raw = parameter_jacobian_rows(
-                            lambda idx: eval_indices(family, idx),
-                            torch.arange(len(sub_t), device=device),
-                            layout,
-                            chunk_size=len(sub_t),
-                            functional_eval=eval_indices,
-                        )
-                    j_c = scale_amplitude(j_raw.to(work_dtype), log_multiplier[start:stop, None])
-                    if is_c_g:
-                        out[start:stop] = j_c.real.to(torch.float64)
-                        out[b + start : b + stop] = j_c.imag.to(torch.float64)
-                    else:
-                        out[start:stop] = j_c.to(torch.float64)
-                    wz_sub = (weights[start:stop] * z_det[start:stop].conj())[:, None]
-                    local_ov.add_((wz_sub * j_c).sum(dim=0))
-                return out, local_ov
-
-            out, local_ov = before_collective(_local_fill_g)
-            ov = parallel.sum_(local_ov) / N
-            if b == 0:
-                return out
-            scale_row = (sqrt_w * inv_sqrt_N).to(torch.float64)
-            if is_c_g:
-                ov_r = ov.real.to(torch.float64)
-                ov_i = ov.imag.to(torch.float64)
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    zr = z_det[start:stop].real.to(torch.float64)[:, None]
-                    zi = z_det[start:stop].imag.to(torch.float64)[:, None]
-                    sc = scale_row[start:stop, None]
-                    out[start:stop].sub_(zr * ov_r[None, :] - zi * ov_i[None, :]).mul_(sc)
-                    out[b + start : b + stop].sub_(zr * ov_i[None, :] + zi * ov_r[None, :]).mul_(sc)
-            else:
-                ov_r = ov.to(torch.float64)
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    zr = z_det[start:stop].to(torch.float64)[:, None]
-                    sc = scale_row[start:stop, None]
-                    out[start:stop].sub_(zr * ov_r[None, :]).mul_(sc)
-            return out
-
-        tangent = AmplitudeTangentOperator(
-            layout=layout,
-            parallel=parallel,
-            device=device,
-            jvp_fn=_jvp_fn,
-            adjoint_fn=_adjoint_fn,
-            design_fn=_design_fn,
-            metric_scale=scale_factor,
-            design_rows_local=design_rows_g,
-            design_construction_peak_bytes=design_peak_g,
-            residual_shape=(b,),
-            complex_residual=is_c_g,
-        )
-
-    diag = {
-        "route": "B_nes",
-        "mode": sampling_mode,
-        "energy_reduction": objective.energy_reduction,
-        "n_states": k,
-        "n_tuples_local": b,
-        "state_norm": float(N.item()),
-        "energy_sum_real": float(energy_real.item()),
-        "energy_sum_imag": float(energy_imag.item()),
-        **act_diag,
-    }
-
-    return finish_evaluation(
-        layout,
-        batch,
-        diag,
-        roots,
-        scale_factor,
-        loss=loss,
-        energy_real=energy_real,
-        energy_imag=energy_imag,
-        force=force,
-        tangent=tangent,
-        target_vec=target_vec,
-    )
+    return RowDerivatives(_local_vjp_z, jvp, jacobian)

@@ -16,12 +16,11 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import (
     frozen_family,
+    global_amplitude_dtype,
     global_column_scales,
 )
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.gradient._amplitude import (
-    RealParameterLayout,
-)
+from nqs_torch.gradient._amplitude import RealParameterLayout
 from nqs_torch.local_energy._action import (
     apply_operator,
     nes_operator_rows,
@@ -149,7 +148,6 @@ class NES:
 
         batch, _ = state.draw_physical_batch(family)
         x = batch.configurations
-        device = x.device
 
         with torch.no_grad(), state.value_scope():
             col_scales, probe_logs = global_column_scales(family, x, chunk_size, parallel)
@@ -169,20 +167,7 @@ class NES:
                 return psi_loc, h_loc
 
             psi_det, h_psi = before_collective(_local_fullsum_fwd)
-            work_dtype = (
-                torch.complex128 if (psi_det.is_complex() or h_psi.is_complex()) else torch.float64
-            )
-            if parallel.group is not None:
-                is_c = bool(
-                    parallel.max_(
-                        torch.tensor(
-                            int(len(x) > 0 and work_dtype.is_complex),
-                            device=device,
-                            dtype=torch.int64,
-                        )
-                    ).item()
-                )
-                work_dtype = torch.complex128 if is_c else torch.float64
+            work_dtype = global_amplitude_dtype(parallel, psi_det, h_psi)
             psi_det = psi_det.to(work_dtype)
             h_psi = h_psi.to(work_dtype)
 
@@ -280,20 +265,7 @@ class NES:
             phi_flat, act_flat, tuple_scales, col_scale_sum, col_offsets = before_collective(
                 shared_polar_rows, _local_mc_fwd_action, parallel, device
             )
-            work_dtype = (
-                torch.complex128
-                if (phi_flat.is_complex() or act_flat.is_complex())
-                else torch.float64
-            )
-            if parallel.group is not None:
-                is_c = bool(
-                    parallel.max_(
-                        torch.tensor(
-                            int(b > 0 and work_dtype.is_complex), device=device, dtype=torch.int64
-                        )
-                    ).item()
-                )
-                work_dtype = torch.complex128 if is_c else torch.float64
+            work_dtype = global_amplitude_dtype(parallel, phi_flat, act_flat)
             Phi_det = phi_flat.to(work_dtype).reshape(b, k, k)
             B_det = act_flat.to(work_dtype).reshape(b, k, k)
 

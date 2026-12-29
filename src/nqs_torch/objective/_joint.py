@@ -15,16 +15,21 @@ from nqs_torch._precision.failure import (
     coordinated,
     coordination_scope,
 )
-from nqs_torch._wavefunction import global_column_scales, rescale_signed_logs, scaled_family
+from nqs_torch._wavefunction import (
+    global_amplitude_dtype,
+    global_column_scales,
+    rescale_signed_logs,
+    scaled_family,
+)
 from nqs_torch.estimator import solve_generalized_ritz
-from nqs_torch.gradient._amplitude import realify_residual
+from nqs_torch.gradient._amplitude import RealParameterLayout, realify_residual
 from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import GuidedMixture
 
 from ._joint_controls import AdaptiveAlpha
-from ._joint_tangent import joint_tangent
+from ._normalized_tangent import model_derivatives, normalized_tangent
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -490,10 +495,8 @@ class JointPenalty:
                 return f, h, spin
 
             raw = before_collective(local)
-            complex_output = bool(
-                parallel.max_(x.new_tensor(int(len(x) > 0 and any(t.is_complex() for t in raw))))
-            )
-            dtype = torch.complex128 if complex_output else torch.float64
+            dtype = global_amplitude_dtype(parallel, *raw)
+            complex_output = dtype.is_complex
             f, h, spin = [t.to(dtype) if len(x) else t.new_empty((0, k), dtype=dtype) for t in raw]
             active = weights > 0
             log_mass = weights.log() - log_u[:, None]
@@ -601,7 +604,10 @@ class JointPenalty:
                 raise NumericalValueError("nonfinite joint objective or residual")
             drift = parallel.sum_((unit.conj() * source).sum(0))
             target = 2 * (source - unit * drift)
-            tangent = joint_tangent(state, x, amplitude, unit, scale)
+            layout = RealParameterLayout(state.model)
+            tangent = normalized_tangent(
+                layout, parallel, unit, scale, chunk, model_derivatives(layout, x, chunk, amplitude)
+            )
             info = dict(ritz_info) if self.mixing else {}
             if diagnostics:
                 probs = unit.abs().square()

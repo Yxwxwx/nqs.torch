@@ -11,21 +11,16 @@ import torch
 from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import (
     amplitude_from_logs,
-    scale_amplitude,
+    global_amplitude_dtype,
+    global_column_scales,
     scaled_wavefunction,
 )
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.gradient._amplitude import (
-    AmplitudeTangentOperator,
-    RealParameterLayout,
-    parameter_jacobian_rows,
-    parameter_jvp_functional,
-    parameter_vjp_from_output,
-    realify_residual,
-)
+from nqs_torch.gradient._amplitude import RealParameterLayout
 from nqs_torch.local_energy import apply_operator
 from nqs_torch.memory import _inference_workspace
 
+from ._normalized_tangent import model_derivatives, scalar_response
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 
@@ -59,31 +54,6 @@ def _eval_ref_amp_frozen(
     for p in parts[1:]:
         dt = torch.promote_types(dt, p.dtype)
     return torch.cat([p.to(dt) for p in parts], dim=0)
-
-
-def _global_peak_log_abs(
-    module, x: torch.Tensor, chunk_size: int, parallel: SampleParallel, *, col0: bool = False
-) -> torch.Tensor:
-    device = x.device
-
-    def _local_peak_log_abs() -> torch.Tensor:
-        if len(x) == 0:
-            return torch.tensor(-torch.inf, dtype=torch.float64, device=device)
-        peaks = []
-        for batch in x.split(chunk_size):
-            raw = module(batch)
-            vals = raw[:, 0] if (col0 and raw.ndim == 2) else raw
-            lr = vals.real.to(torch.float64)
-            if bool(torch.isnan(lr).any()) or bool(torch.isposinf(lr).any()):
-                raise NumericalValueError(
-                    "nonfinite (NaN or +inf) log-amplitude encountered during peak scaling"
-                )
-            peaks.append(lr.max())
-        return torch.stack(peaks).max().clone()
-
-    local = before_collective(_local_peak_log_abs)
-    global_p = parallel.max_(local)
-    return global_p if torch.isfinite(global_p) else torch.zeros_like(global_p)
 
 
 @dataclass
@@ -273,11 +243,25 @@ class OverlapPenalty:
         weights = batch.normalized_weights(parallel)
         log_u = batch.log_measure.to(dtype=torch.float64, device=x.device)
         device = x.device
+        if batch.weights is not None or batch.counts is not None:
+            active = weights > 0
+            x, weights, log_u = x[active], weights[active], log_u[active]
+        row_shift = 0.5 * log_u
+
+        def peak(module):
+            scales, _ = global_column_scales(
+                module,
+                x,
+                chunk_size,
+                parallel,
+                reuse=False,
+                row_shift=None if is_exact else row_shift,
+            )
+            return scales[0]
 
         # Frozen per-state balance scales (detached; cancels identically in all physical ratios)
         with torch.no_grad(), state.value_scope():
-            s_psi = _global_peak_log_abs(model, x, chunk_size, parallel, col0=True)
-            total_scale_psi = 0.5 * log_u + s_psi
+            total_scale_psi = row_shift + peak(model)
 
             # Evaluate f_detached [B] and h = exp(-s_psi) (H psi) / sqrt(u) [B] inside before_collective
             def _local_forward_and_action():
@@ -309,55 +293,18 @@ class OverlapPenalty:
                 return f_loc, h_loc
 
             f_det, h_raw = before_collective(_local_forward_and_action)
-            work_dtype = (
-                torch.complex128 if (f_det.is_complex() or h_raw.is_complex()) else torch.float64
+            ref_cols = []
+            for ref in self.references:
+                scale = row_shift + peak(ref)
+                ref_cols.append(before_collective(_eval_ref_amp_frozen, ref, x, scale, chunk_size))
+            n_ref = len(ref_cols)
+            work_dtype = global_amplitude_dtype(parallel, f_det, h_raw, *ref_cols)
+            f_det, h_det = f_det.to(work_dtype), h_raw.to(work_dtype)
+            f_ref = (
+                torch.stack([col.to(work_dtype) for col in ref_cols], dim=1)
+                if n_ref
+                else f_det.new_empty((len(x), 0))
             )
-            if parallel.group is not None:
-                is_c = bool(
-                    parallel.max_(
-                        torch.tensor(
-                            int(len(x) > 0 and work_dtype.is_complex),
-                            device=device,
-                            dtype=torch.int64,
-                        )
-                    ).item()
-                )
-                work_dtype = torch.complex128 if is_c else torch.float64
-            f_det = f_det.to(work_dtype)
-            h_det = h_raw.to(work_dtype)
-
-            # Evaluate frozen reference states f_ref [B, J] under the EXACT SAME frozen u(x)
-            n_ref = len(self.references)
-            if n_ref > 0:
-                ref_cols = []
-                for ref in self.references:
-                    s_j = _global_peak_log_abs(ref, x, chunk_size, parallel, col0=False)
-                    ref_col = before_collective(
-                        lambda _ref=ref, _s=s_j: _eval_ref_amp_frozen(
-                            _ref, x, 0.5 * log_u + _s, chunk_size
-                        )
-                    )
-                    ref_cols.append(ref_col)
-                ref_dtype = work_dtype
-                for col in ref_cols:
-                    if len(x) > 0:
-                        ref_dtype = torch.promote_types(ref_dtype, col.dtype)
-                if parallel.group is not None:
-                    is_c = bool(
-                        parallel.max_(
-                            torch.tensor(
-                                int(ref_dtype.is_complex), device=device, dtype=torch.int64
-                            )
-                        ).item()
-                    )
-                    work_dtype = torch.complex128 if is_c else torch.float64
-                else:
-                    work_dtype = torch.complex128 if ref_dtype.is_complex else torch.float64
-                f_det = f_det.to(work_dtype)
-                h_det = h_det.to(work_dtype)
-                f_ref = torch.stack([col.to(work_dtype) for col in ref_cols], dim=1)
-            else:
-                f_ref = torch.empty((len(x), 0), dtype=work_dtype, device=device)
 
             # Global common-measure statistics
             N = parallel.sum_((weights * f_det.abs().square()).sum()).real
@@ -430,172 +377,26 @@ class OverlapPenalty:
                     proj_f = f_ref @ c_vec
                     source = source + beta_scalar * (proj_f / N - (p_sub / N) * f_det)
 
-            # Project out any tiny floating-point component parallel to f so <f* v>_q == 0
-            f_dot_v = parallel.sum_((weights * f_det.conj() * source).sum())
-            source = source - (f_dot_v / N) * f_det
             loss = energy_real + penalty_total
 
-        # Compute exact real-coordinate gradient g = 2 Re <(df)* v>_q via chunked VJP through f ONLY
-        def _local_force() -> torch.Tensor:
-            if layout.n_parameters == 0 or len(x) == 0:
-                return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-            accum = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-            for start in range(0, len(x), chunk_size):
-                sub_x = x[start : start + chunk_size]
-                sub_s = total_scale_psi[start : start + len(sub_x)]
-                sub_w = weights[start : start + len(sub_x)]
-                sub_v = source[start : start + len(sub_x)]
-                f_chunk = _eval_single_amp_grad(model, sub_x, sub_s)
-                # PyTorch autograd cotangent c gives Re(c^* df) = Re((df)^* c).
-                # We want 2 Re(w (df)^* v), so cotangent = 2 * w * v.
-                cot = 2.0 * sub_w * sub_v
-                accum.add_(parameter_vjp_from_output(f_chunk, layout, cot))
-            return accum
-
-        force = parallel.sum_(before_collective(_local_force))
-
-        tangent = None
-        target_vec = None
-        if need_tangent:
-            inv_sqrt_N = N.rsqrt()
-            sqrt_w = weights.sqrt()
-            # Euclidean target r_i = 2 * sqrt(w_i * N) * v_i so Re(A_tilde^H r) == g
-            euclid_res = 2.0 * (sqrt_w * N.sqrt()) * source
-            target_vec = realify_residual(euclid_res)
-
-            def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
-                def _local_jvp():
-                    if len(x) == 0:
-                        return (
-                            torch.empty(0, dtype=work_dtype, device=device),
-                            torch.zeros((), dtype=work_dtype, device=device),
-                        )
-                    df_out = torch.empty(len(x), dtype=work_dtype, device=device)
-                    for start in range(0, len(x), chunk_size):
-                        stop = min(len(x), start + chunk_size)
-                        sub_x = x[start:stop]
-                        sub_s = total_scale_psi[start:stop]
-                        df_c = parameter_jvp_functional(
-                            lambda m, sx=sub_x, ss=sub_s: _eval_single_amp_grad(m, sx, ss),
-                            layout,
-                            vec,
-                        )
-                        df_out[start:stop] = df_c.to(work_dtype)
-                    return df_out, (weights * f_det.conj() * df_out).sum()
-
-                df, local_dot = before_collective(_local_jvp)
-                alpha = parallel.sum_(local_dot) / N
-                if len(x) == 0:
-                    return df
-                return sqrt_w * (df - f_det * alpha) * inv_sqrt_N
-
-            def _adjoint_fn(res: torch.Tensor) -> torch.Tensor:
-                res_c = res.to(work_dtype)
-                local_proj = (
-                    (sqrt_w * f_det.conj() * res_c).sum()
-                    if len(x) > 0
-                    else torch.zeros((), dtype=work_dtype, device=device)
-                )
-                proj = parallel.sum_(local_proj) / N
-                cot_all = (sqrt_w * res_c - weights * f_det * proj) * inv_sqrt_N
-
-                def _local_adj():
-                    if layout.n_parameters == 0 or len(x) == 0:
-                        return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-                    acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-                    for start in range(0, len(x), chunk_size):
-                        sub_x = x[start : start + chunk_size]
-                        sub_s = total_scale_psi[start : start + len(sub_x)]
-                        sub_c = cot_all[start : start + len(sub_x)]
-                        f_chunk = _eval_single_amp_grad(model, sub_x, sub_s)
-                        acc.add_(parameter_vjp_from_output(f_chunk, layout, sub_c))
-                    return acc
-
-                return parallel.sum_(before_collective(_local_adj))
-
-            n_b = len(x)
-            is_c_work = work_dtype.is_complex
-            design_rows = (2 * n_b) if is_c_work else n_b
-            chunk_eff = min(max(1, chunk_size), max(1, n_b)) if n_b > 0 else 0
-            design_peak = (
-                design_rows * layout.n_parameters * 8
-                + chunk_eff * layout.n_parameters * (16 if is_c_work else 8)
-                + layout.n_parameters * (16 if is_c_work else 8)
+        # Select both the row and its scale inside vmap, including at movable nodes.
+        def amplitude(module, indices):
+            return _eval_single_amp_grad(
+                module, x.index_select(0, indices), total_scale_psi.index_select(0, indices)
             )
 
-            def _design_fn() -> torch.Tensor:
-                def _local_fill():
-                    if n_b == 0:
-                        return (
-                            torch.empty(
-                                (0, layout.n_parameters), dtype=torch.float64, device=device
-                            ),
-                            torch.zeros(layout.n_parameters, dtype=work_dtype, device=device),
-                        )
-                    out = torch.empty(
-                        (design_rows, layout.n_parameters), dtype=torch.float64, device=device
-                    )
-                    local_ov = torch.zeros(layout.n_parameters, dtype=work_dtype, device=device)
-                    for start in range(0, n_b, chunk_size):
-                        stop = min(n_b, start + chunk_size)
-                        sub_x = x[start:stop]
-                        sub_lu = log_u[start:stop]
-                        j_raw = parameter_jacobian_rows(
-                            lambda bx: _eval_single_amp_grad(model, bx, s_psi),
-                            sub_x,
-                            layout,
-                            chunk_size=len(sub_x),
-                            functional_eval=lambda m, sx: _eval_single_amp_grad(m, sx, s_psi),
-                        )
-                        j_c = scale_amplitude(j_raw.to(work_dtype), -0.5 * sub_lu[:, None])
-                        if is_c_work:
-                            out[start:stop] = j_c.real.to(torch.float64)
-                            out[n_b + start : n_b + stop] = j_c.imag.to(torch.float64)
-                        else:
-                            out[start:stop] = j_c.to(torch.float64)
-                        wf_sub = (weights[start:stop] * f_det[start:stop].conj())[:, None]
-                        local_ov.add_((wf_sub * j_c).sum(dim=0))
-                    return out, local_ov
-
-                out, local_ov = before_collective(_local_fill)
-                overlap_j = parallel.sum_(local_ov) / N
-                if n_b == 0:
-                    return out
-                scale_row = (sqrt_w * inv_sqrt_N).to(torch.float64)
-                if is_c_work:
-                    ov_r = overlap_j.real.to(torch.float64)
-                    ov_i = overlap_j.imag.to(torch.float64)
-                    for start in range(0, n_b, chunk_size):
-                        stop = min(n_b, start + chunk_size)
-                        fr = f_det[start:stop].real.to(torch.float64)[:, None]
-                        fi = f_det[start:stop].imag.to(torch.float64)[:, None]
-                        sc = scale_row[start:stop, None]
-                        out[start:stop].sub_(fr * ov_r[None, :] - fi * ov_i[None, :]).mul_(sc)
-                        out[n_b + start : n_b + stop].sub_(
-                            fr * ov_i[None, :] + fi * ov_r[None, :]
-                        ).mul_(sc)
-                else:
-                    ov_r = overlap_j.to(torch.float64)
-                    for start in range(0, n_b, chunk_size):
-                        stop = min(n_b, start + chunk_size)
-                        fr = f_det[start:stop].to(torch.float64)[:, None]
-                        sc = scale_row[start:stop, None]
-                        out[start:stop].sub_(fr * ov_r[None, :]).mul_(sc)
-                return out
-
-            tangent = AmplitudeTangentOperator(
-                layout=layout,
-                parallel=parallel,
-                device=device,
-                jvp_fn=_jvp_fn,
-                adjoint_fn=_adjoint_fn,
-                design_fn=_design_fn,
-                metric_scale=1.0,
-                design_rows_local=design_rows,
-                design_construction_peak_bytes=design_peak,
-                residual_shape=(n_b,),
-                complex_residual=is_c_work,
-            )
+        rows = torch.arange(len(x), device=device)
+        force, tangent, target_vec = scalar_response(
+            layout,
+            parallel,
+            f_det,
+            N,
+            weights,
+            source,
+            chunk_size,
+            model_derivatives(layout, rows, chunk_size, amplitude),
+            need_tangent=need_tangent,
+        )
 
         if self.beta_schedule is not None and n_ref > 0:
             self.beta_schedule.observe(float(overlaps_sq.max().item()))

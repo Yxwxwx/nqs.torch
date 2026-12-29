@@ -128,7 +128,7 @@ def column_log_peaks(family, x, chunk_size, label, *, reuse=False, row_shift=Non
     tile = len(x) if chunk_size is None else chunk_size
     for i, batch in enumerate(x.split(tile)):
         logs = family(batch)
-        lr = logs.real.to(torch.float64)
+        lr = logs.real.to(torch.float64).reshape(len(batch), -1)
         if row_shift is not None:
             lr = lr - row_shift[i * tile : (i + 1) * tile, None]
         if (

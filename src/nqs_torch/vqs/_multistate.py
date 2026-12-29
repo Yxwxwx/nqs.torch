@@ -269,10 +269,10 @@ class MultiState:
     def set_fixed_batch(self, batch: MeasureBatch | TupleBatch | None) -> None:
         """Bind a frozen batch for deterministic oracle or multi-rank math comparisons."""
         if isinstance(batch, MeasureBatch):
-            self._fixed_measure_batch = batch
+            self._fixed_measure_batch = batch.to(self.device)
             self._fixed_tuple_batch = None
         elif isinstance(batch, TupleBatch):
-            self._fixed_tuple_batch = batch
+            self._fixed_tuple_batch = batch.to(self.device)
             self._fixed_measure_batch = None
         elif batch is None:
             self._fixed_measure_batch = None
