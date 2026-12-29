@@ -92,6 +92,17 @@ def test_joint_checkpoint_and_rollback(tmp_path, monkeypatch):
     torch.testing.assert_close(
         (q.mH @ h @ q).real, torch.diag(h.real.new_tensor(first.diagnostics["ritz_energies"]))
     )
+    saved = engine.objective.state_dict()
+    energy, std, alpha = saved["ema"]
+    for invalid in (
+        {"ema": (energy, None, alpha)},
+        {"ema": (energy * 1j, std, alpha)},
+        {"mix": torch.eye(3)},
+        {"mix": torch.eye(2, dtype=torch.int64)},
+    ):
+        with pytest.raises(ValueError):
+            engine.objective.load_state_dict({**saved, **invalid})
+        assert engine.objective.mixing_matrix is saved["mix"]
     path = tmp_path / "joint.chk"
     save_checkpoint(engine, path, fingerprint="joint")
     replay = create()

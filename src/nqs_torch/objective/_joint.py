@@ -373,27 +373,51 @@ class JointPenalty:
             state["step"] > 0 and isinstance(self.alpha, AdaptiveAlpha)
         ):
             raise ValueError("inconsistent AdaptiveAlpha state")
+        if self.energy_weights is not None:
+            if n_states is not None and len(self.energy_weights) != n_states:
+                raise ValueError("invalid JointPenalty weight count")
+            n_states = len(self.energy_weights)
         mix = state["mix"]
-        if mix is not None and (
-            not isinstance(mix, torch.Tensor)
-            or mix.ndim != 2
-            or mix.shape[0] != mix.shape[1]
-            or (n_states is not None and len(mix) != n_states)
-            or not mix.isfinite().all()
-        ):
-            raise ValueError("invalid Ritz mixing matrix")
-        if state["ema"] is not None:
-            energy, std, alpha = state["ema"]
+        if mix is not None:
+            if (
+                not isinstance(mix, torch.Tensor)
+                or mix.layout != torch.strided
+                or mix.is_meta
+                or not (mix.is_floating_point() or mix.is_complex())
+                or mix.ndim != 2
+                or len(mix) < 2
+                or mix.shape[0] != mix.shape[1]
+                or (n_states is not None and len(mix) != n_states)
+                or not mix.isfinite().all()
+            ):
+                raise ValueError("invalid Ritz mixing matrix")
+            n_states = len(mix)
+        ema = state["ema"]
+        if ema is not None:
+            if (
+                not isinstance(ema, (tuple, list))
+                or len(ema) != 3
+                or not all(
+                    isinstance(t, torch.Tensor)
+                    and t.layout == torch.strided
+                    and not t.is_meta
+                    and t.is_floating_point()
+                    for t in ema
+                )
+            ):
+                raise ValueError("invalid AdaptiveAlpha state")
+            energy, std, alpha = ema
             if (
                 energy.ndim != 1
+                or len(energy) < 2
                 or (n_states is not None and len(energy) != n_states)
                 or std.shape != energy.shape
+                or alpha.shape != (len(std), len(std))
                 or (std < 0).any()
                 or not torch.equal(alpha, alpha.T)
                 or alpha.diagonal().any()
                 or (alpha < 0).any()
-                or alpha.shape != (len(std), len(std))
-                or not all(t.isfinite().all() for t in state["ema"])
+                or not all(t.isfinite().all() for t in ema)
             ):
                 raise ValueError("invalid AdaptiveAlpha state")
 
