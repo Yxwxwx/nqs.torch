@@ -1,15 +1,17 @@
 """Batch-scoped optional operations on ordinary PyTorch wavefunctions."""
 
+from collections.abc import Iterator, MutableMapping, Sequence
 from dataclasses import dataclass
 from inspect import getattr_static
 from operator import index
-from typing import Callable, NamedTuple
+from typing import Callable, NamedTuple, Protocol
 
 import torch
 from torch import Tensor
 
 from ._dispatch import use_balanced_spatial_split, use_compact_spin_keys
 from ._extensions import _operation
+from .hilbert import Space
 
 
 @dataclass(frozen=True)
@@ -19,7 +21,7 @@ class SpatialOrder:
     flip_parity: int | None = None
     prefix_first: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.prefix_first, bool):
             raise TypeError("prefix_first must be a bool")
         if self.flip_parity is not None:
@@ -28,13 +30,13 @@ class SpatialOrder:
             object.__setattr__(self, "flip_parity", index(self.flip_parity))
 
     @staticmethod
-    def _charges(codes):
+    def _charges(codes: Tensor) -> Tensor:
         # Each sum fits in a two-bit field, even at the sign bit.
         mask = ((1 << (8 * codes.element_size())) - 1) // 3
         return (codes & mask) + ((codes >> 1) & mask)
 
     @staticmethod
-    def groups(codes, chunk_size):
+    def groups(codes: Tensor, chunk_size: int) -> Iterator[tuple[Tensor, Tensor]]:
         """Yield packed spatial occupations and a local inverse for each ordered tile."""
         if not len(codes):
             return
@@ -46,7 +48,9 @@ class SpatialOrder:
         for (first, last), tile in zip(bounds, inverse.split(chunk_size), strict=True):
             yield keys[first : last + 1], tile - first
 
-    def __call__(self, codes, *, partitions=1, sites=None):
+    def __call__(
+        self, codes: Tensor, *, partitions: int = 1, sites: int | None = None
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
         """Return ordered codes, inverse and phase. Padded bits above sites must be zero."""
         if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of int32 or int64 spatial codes")
@@ -93,7 +97,7 @@ class SpatialOrder:
         restore[order] = torch.arange(len(order), device=order.device)
         return codes[order], restore if inverse is None else restore[inverse], phase
 
-    def _representatives(self, codes):
+    def _representatives(self, codes: Tensor) -> tuple[Tensor, Tensor | None, Tensor | None]:
         # Alternating (alpha, beta) bits, with site zero in the low pair.
         width = 8 * codes.element_size()
         mask = ((1 << width) - 1) // 3
@@ -116,7 +120,7 @@ class SpatialOrder:
 
 
 @_operation
-def packed_spatial_order(model):
+def packed_spatial_order(model) -> SpatialOrder | None:
     """Declare two-bit spatial grouping and optional signed spin reversal."""
     plan = model()
     if plan is not None and type(plan) is not SpatialOrder:
@@ -125,7 +129,9 @@ def packed_spatial_order(model):
 
 
 @_operation
-def shared_log_values(model, x, *, cache):
+def shared_log_values(
+    model, x: Tensor, *, cache: MutableMapping[object, object] | None
+) -> Tensor | None:
     """Return ordinary logs, optionally sharing read-only, parameter-free inputs.
 
     The dict lives for one forward on x. Ordered inference may supply
@@ -136,7 +142,7 @@ def shared_log_values(model, x, *, cache):
 
 
 @_operation
-def reusable_signed_logs(model):
+def reusable_signed_logs(model) -> bool:
     """Whether signed FP64 logs exactly determine frozen scaled real amplitudes."""
     return model() is True
 
@@ -145,35 +151,35 @@ class PreparedNeighbors(NamedTuple):
     """Center logs and evaluate(parent, states) returning absolute neighbor logs."""
 
     logpsi: Tensor
-    evaluate: Callable
+    evaluate: Callable[[Tensor, Tensor], Tensor]
 
 
 class PreparedLogAdjoint(NamedTuple):
     """Center logs, flat real-parameter VJP and device-scalar failure flag."""
 
     logpsi: Tensor
-    vjp: Callable
+    vjp: Callable[[Tensor], Tensor]
     invalid: Tensor
 
 
 class LogLinearization(NamedTuple):
     """Products in flat trainable-parameter order for one frozen batch."""
 
-    jvp: Callable | None = None
-    vjp: Callable | None = None
+    jvp: Callable[[Tensor], Tensor] | None = None
+    vjp: Callable[[Tensor], Tensor] | None = None
 
 
 class FactorLayout(NamedTuple):
     """Affine weight/bias blocks, row components and a bounded batch evaluator."""
 
-    widths: tuple
-    parameters: tuple
+    widths: tuple[tuple[int, int, int], ...]
+    parameters: tuple[tuple[Tensor | None, tuple[Tensor, ...]], ...]
     components: int
-    evaluate: Callable
+    evaluate: Callable[..., tuple[Sequence[tuple[Tensor, Tensor]], LogLinearization | None] | None]
 
 
 @_operation
-def prepare_metropolis(model, x):
+def prepare_metropolis(model, x: Tensor) -> Callable[[Tensor, Tensor, Tensor], Tensor] | None:
     """Optionally prepare evaluate(current, log_psi, proposed) for one trajectory.
 
     Return absolute proposed logs in chain order or None for ordinary forward.
@@ -183,27 +189,31 @@ def prepare_metropolis(model, x):
 
 
 @_operation
-def prepare_neighbors(model, x, *, n_neighbors):
+def prepare_neighbors(model, x: Tensor, *, n_neighbors: int) -> PreparedNeighbors | None:
     """Prepare one compact batch. Accept legacy pairs at the operation boundary."""
     value = model(x, n_neighbors=n_neighbors)
     return None if value is None else PreparedNeighbors(*value)
 
 
 @_operation
-def prepare_log_adjoint(model, x, *, chunk_size, memory_budget_bytes):
+def prepare_log_adjoint(
+    model, x: Tensor, *, chunk_size: int | None, memory_budget_bytes: int
+) -> PreparedLogAdjoint | None:
     """Prepare logs and their adjoint within the supplied workspace."""
     value = model(x, chunk_size=chunk_size, memory_budget_bytes=memory_budget_bytes)
     return None if value is None else PreparedLogAdjoint(*value)
 
 
 @_operation
-def inference_chunk_size(model, *, device, chunk_size):
+def inference_chunk_size(model, *, device: torch.device, chunk_size: int) -> int | None:
     """Suggest an inference batch cap on this device."""
     return model(device=device, chunk_size=chunk_size)
 
 
 @_operation
-def linearize_log_wavefunction(model, x, *, memory_budget_bytes):
+def linearize_log_wavefunction(
+    model, x: Tensor, *, memory_budget_bytes: int
+) -> tuple[LogLinearization, int] | None:
     """Prepare reusable directional products within the retained workspace budget.
 
     Return (LogLinearization, retained_bytes), or None to use ordinary autograd.
@@ -212,19 +222,19 @@ def linearize_log_wavefunction(model, x, *, memory_budget_bytes):
 
 
 @_operation
-def real_log_derivatives(model):
+def real_log_derivatives(model) -> bool | None:
     """True only when all parameter derivatives of the phase vanish off nodes."""
     return model()
 
 
 @_operation
-def log_derivative_factors(model):
+def log_derivative_factors(model) -> FactorLayout | None:
     """Describe factor dimensions before allocating the sample-space workspace."""
     return model()
 
 
 @_operation
-def state_columns(model):
+def state_columns(model) -> tuple[torch.nn.Module, ...] | None:
     """Scalar modules reproducing the family's raw columns, in order, or None."""
     states = model()
     if states is not None:
@@ -235,13 +245,15 @@ def state_columns(model):
 
 
 @_operation
-def amplitude_derivative_factors(model):
+def amplitude_derivative_factors(model) -> FactorLayout | None:
     """Optional real affine row factors evaluated with frozen log_scale."""
     return model()
 
 
 @_operation
-def scaled_amplitude_basis(model, x, *, log_scale):
+def scaled_amplitude_basis(
+    model, x: Tensor, *, log_scale: Tensor
+) -> tuple[Tensor, Callable[[torch.nn.Module, Tensor], Tensor]] | None:
     """Factor scaled raw amplitudes as a frozen real matrix times differentiable values.
 
     Return (matrix, values) or None. For any nearby parameters, matrix @ values(model, ids)
@@ -257,7 +269,14 @@ def conditional_log_probs(model, prefix: torch.Tensor, *, site: int) -> torch.Te
 
 
 @_operation
-def sample_physical_rows(model, *, draw, split, chunk_size, memory_budget_bytes):
+def sample_physical_rows(
+    model,
+    *,
+    draw: Callable[[torch.nn.Module], tuple[Tensor, Tensor | None]],
+    split: Callable[[Tensor, Tensor | None], tuple[Tensor, Tensor, Tensor | None]],
+    chunk_size: int,
+    memory_budget_bytes: int,
+) -> tuple[Tensor, Tensor, Tensor | None] | None:
     """Return normalized physical rows, complex log amplitudes and optional counts.
 
     draw(decoder) samples a latent autoregressive sequence. split(log_p, counts)
@@ -269,6 +288,12 @@ def sample_physical_rows(model, *, draw, split, chunk_size, memory_budget_bytes)
     )
 
 
+class _RecurrentStep(Protocol):
+    def __call__(
+        self, token: Tensor, state: tuple[Tensor, ...], /, *, site: int
+    ) -> tuple[Tensor, tuple[Tensor, ...]]: ...
+
+
 class RecurrentKernel(NamedTuple):
     """One causal logits step and upper bounds in bytes per prefix.
 
@@ -277,13 +302,13 @@ class RecurrentKernel(NamedTuple):
     new tensor tuple. Include all live hidden states in state_bytes.
     """
 
-    step: Callable
+    step: _RecurrentStep
     state_bytes: int
     workspace_bytes: int
 
 
 @_operation
-def prepare_recurrent(model):
+def prepare_recurrent(model) -> RecurrentKernel | None:
     """Optional incremental kernel on a wrapped causal amplitude module."""
     kernel = model()
     if kernel is None:
@@ -296,20 +321,37 @@ def prepare_recurrent(model):
     return RecurrentKernel(kernel.step, state, workspace)
 
 
+class _DecodeSession(Protocol):
+    """A single sampling call owns the cache and accounting for its incremental decoder."""
+
+    peak_bytes: int
+    materialized_bytes: int
+
+    def initial(self, batch_size: int, /) -> object: ...
+    def row_bytes(self, site: int, /) -> int: ...
+    def workspace(self, site: int, /) -> int: ...
+    def step(self, prefix: Tensor, /, *, site: int, cache: object) -> tuple[Tensor, object]: ...
+    def branch(self, cache: object, parent: Tensor | slice, /) -> object: ...
+    def retained(self, cache: object, /) -> int: ...
+    def close(self) -> None: ...
+
+
 @_operation
-def prepare_autoregressive(model, *, space, device, cache, memory_budget_bytes):
+def prepare_autoregressive(
+    model, *, space: Space, device: torch.device, cache: str, memory_budget_bytes: int
+) -> _DecodeSession | None:
     """Create an incremental decode session owned by one sample call."""
     return model(space=space, device=device, cache=cache, memory_budget_bytes=memory_budget_bytes)
 
 
 @_operation
-def log_born_normalizer(model, *, space, device):
+def log_born_normalizer(model, *, space: Space, device: torch.device) -> Tensor | None:
     """Exact log sum of |ψ|² in this Space for a raw autoregressive wavefunction."""
     return model(space=space, device=device)
 
 
 @_operation
-def finalize_autoregressive(model, x, *, log_probability):
+def finalize_autoregressive(model, x: Tensor, *, log_probability: Tensor) -> Tensor | None:
     """Combine accumulated log Born probability with the absolute wavefunction phase."""
     return model(x, log_probability=log_probability)
 

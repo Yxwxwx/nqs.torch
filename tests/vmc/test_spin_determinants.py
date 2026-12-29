@@ -615,13 +615,14 @@ def test_factor_scratch_groups_orbitals_without_overriding_the_model_cap(
         layout = model.log_derivative_factors()
         calls.clear()
         assert layout is not None
-        narrow, _ = layout.evaluate(x)
+        narrow = layout.evaluate(x)
         assert calls == [(16, 1)] * 4
         calls.clear()
         with _inference_workspace(4 << 20):
-            wide, _ = layout.evaluate(x)
+            wide = layout.evaluate(x)
         assert calls == ([(16, 4, 1)] if cap is None else [(16, 1)] * 4)
-        torch.testing.assert_close(wide, narrow, rtol=0, atol=0)
+        assert wide is not None and narrow is not None
+        torch.testing.assert_close(wide[0], narrow[0], rtol=0, atol=0)
         calls.clear()
         result = MinSR(0.1, memory_budget_bytes=4 << 20)._direction_with_force(
             model, estimate, chunk_size=len(x), parallel=SampleParallel()

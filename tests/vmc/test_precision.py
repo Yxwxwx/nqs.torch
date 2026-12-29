@@ -196,7 +196,10 @@ def test_complex_nnbf_replay_keeps_slater_precision_and_factored_adjoint():
         )
         layout = log_derivative_factors(model)
         assert layout is not None
-        factors, products = layout.evaluate(x, retain_products=True)
+        result = layout.evaluate(x, retain_products=True)
+        assert result is not None
+        factors, products = result
+        assert products is not None and products.vjp is not None
         offsets = _parameter_layout(model.parameters(), layout.parameters, layout.widths)
         assert offsets is not None
         assert offsets[-1][0] is None

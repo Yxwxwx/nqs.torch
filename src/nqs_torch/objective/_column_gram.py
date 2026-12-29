@@ -96,7 +96,7 @@ def _mix(grams, whitening, counts, reduction, panel):
 
 
 def _one_panel(gram, head, params, rows, scales, basis, chunk, *, compress=False):
-    def values(module, ids):
+    def full_values(module, ids):
         return scaled_wavefunction(module, rows.index_select(0, ids), scales.index_select(0, ids))
 
     factors = scaled_amplitude_basis(head, rows, log_scale=scales) if compress else None
@@ -104,6 +104,8 @@ def _one_panel(gram, head, params, rows, scales, basis, chunk, *, compress=False
     if factors is not None:
         matrix, values = factors
         n = matrix.shape[1]
+    else:
+        values = full_values
     jac = gram.new_empty((2 * n, params.n_parameters))
     ids = torch.arange(n, device=rows.device)
     for lo in range(0, n, chunk):

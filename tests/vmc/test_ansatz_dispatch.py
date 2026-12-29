@@ -165,7 +165,7 @@ def test_automatic_multihead_wrapper_preserves_external_row_operations():
     model = External()
     family = as_multistate(model)
     x = torch.arange(15).reshape(5, 3) % 3
-    cache = {External: family(x)}
+    cache: dict[object, object] = {External: family(x)}
     assert shared_log_values(family, x, cache=cache) is None
     with torch.no_grad():
         assert packed_spatial_order(family) == SpatialOrder()
@@ -221,7 +221,9 @@ def test_nnbf_batch_products_and_factors_against_autograd():
     direction = torch.randn_like(flatten(params))
     layout = log_derivative_factors(model)
     assert layout is not None
-    factors, _ = layout.evaluate(x, retain_products=False)
+    result = layout.evaluate(x, retain_products=False)
+    assert result is not None
+    factors, _ = result
     gradients = {}
     for (weight, biases), (activation, delta) in zip(layout.parameters, factors, strict=True):
         weighted = (torch.view_as_real(u)[:, :, None] * delta).sum(1)
@@ -241,6 +243,7 @@ def test_nnbf_batch_products_and_factors_against_autograd():
     assert products_result is not None
     products, size = products_result
     assert 0 < size <= 1 << 20
+    assert products.jvp is not None and products.vjp is not None
     torch.testing.assert_close(products.jvp(direction), jac @ direction.to(jac.dtype))
     torch.testing.assert_close(products.vjp(u), (jac.mH @ u).real)
     model.requires_grad_(False)
@@ -249,6 +252,7 @@ def test_nnbf_batch_products_and_factors_against_autograd():
     products_result = linearize_log_wavefunction(model, x, memory_budget_bytes=1 << 20)
     assert products_result is not None
     products, _ = products_result
+    assert products.vjp is not None
     torch.testing.assert_close(products.vjp(u), torch.zeros_like(model.extra))
 
 

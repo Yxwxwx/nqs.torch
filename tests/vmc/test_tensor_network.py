@@ -439,8 +439,10 @@ def test_mps_session_lifetime_and_workspace():
         sample(50000, memory_budget_bytes=32000)
     with pytest.raises(ValueError, match="cache"):
         sample(2, cache="contiguous")
-    config = dict(space=model.space, device=torch.device("cpu"))
-    session = prepare_autoregressive(model, **config, cache="auto", memory_budget_bytes=1 << 20)
+    device = torch.device("cpu")
+    session = prepare_autoregressive(
+        model, space=model.space, device=device, cache="auto", memory_budget_bytes=1 << 20
+    )
     root = torch.empty((1, 0), dtype=torch.long)
     assert session is not None
     _, anchor = session.step(root, site=0, cache=session.initial(1))
@@ -456,7 +458,7 @@ def test_mps_session_lifetime_and_workspace():
         next(model.parameters())[0].zero_()
     with pytest.raises(ValueError, match="zero Born"):
         conditional_log_probs(model, child[:1], site=1)
-    normalizer = log_born_normalizer(model, **config)
+    normalizer = log_born_normalizer(model, space=model.space, device=device)
     assert normalizer is not None
     assert normalizer.exp().item() == pytest.approx(0.40)
     only = sample(2**36, method="tree")
