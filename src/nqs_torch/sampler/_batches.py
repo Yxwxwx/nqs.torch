@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Protocol, Self
 
 import torch
 
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert import Space
 
 
 def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
@@ -279,3 +280,45 @@ class TupleSamplerState(_ChainState):
     """Persistent [n_chains, K, L] chain state for NESMetropolis."""
 
     _kind = "TupleSamplerState"
+
+
+type _Components = torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...]
+
+
+class _Enumeration(Protocol):
+    @property
+    def is_exact_sum(self) -> bool: ...
+
+    def configurations(
+        self, space: Space, /, *, device: torch.device, parallel: SampleParallel
+    ) -> torch.Tensor: ...
+
+
+class _MeasureSampler(Protocol):
+    def sample_measure(
+        self,
+        space: Space,
+        target: _Components,
+        /,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: MeasureSamplerState | None,
+        parallel: SampleParallel,
+        chunk_size: int,
+    ) -> tuple[MeasureBatch, MeasureSamplerState | None]: ...
+
+
+class _TupleSampler(Protocol):
+    def sample_tuples(
+        self,
+        space: Space,
+        family: torch.nn.Module,
+        /,
+        *,
+        n_tuples: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None,
+        parallel: SampleParallel,
+        chunk_size: int,
+    ) -> tuple[TupleBatch, TupleSamplerState | None]: ...

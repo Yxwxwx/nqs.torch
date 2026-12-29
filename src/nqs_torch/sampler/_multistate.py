@@ -18,7 +18,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import bounded_dimension
 
-from ._batches import MeasureBatch, MeasureSamplerState, TupleBatch, TupleSamplerState
+from ._batches import MeasureBatch, MeasureSamplerState, TupleBatch, TupleSamplerState, _Components
 from ._measure_chains import sample_measure
 from ._mixture import (
     _extract_components,
@@ -44,7 +44,6 @@ class _Guide(Protocol):
     def log_probability(self, x: torch.Tensor, /) -> torch.Tensor: ...
 
 
-type _Components = torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...]
 type _Rule = MetropolisRule | tuple[MetropolisRule, ...]
 type _MixtureMode = Literal["auto", "metropolis", "ar_mixture", "importance"]
 type _TupleMode = Literal["guided", "born", "ar_mh", "importance"]

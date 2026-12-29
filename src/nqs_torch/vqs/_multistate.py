@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from operator import index
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
+from numpy.typing import ArrayLike
+from torch import Tensor, nn
 
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
 from nqs_torch._precision.runtime import PrecisionExecution, PrecisionReport
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert import Space
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.memory import (
     MemoryPolicy,
@@ -37,9 +41,15 @@ from nqs_torch.sampler import (
     TupleBatch,
     TupleSamplerState,
 )
+from nqs_torch.sampler._batches import _Components, _Enumeration, _MeasureSampler, _TupleSampler
 
 from ._chains import initialize_chains
 from ._multistate_memory import action_layout, batch_layout, tangent_workspace
+
+if TYPE_CHECKING:
+    from nqs_torch.objective import ExcitedObjective
+
+type _Sampling = _Enumeration | _MeasureSampler | _TupleSampler
 
 
 class MultiState:
@@ -51,36 +61,36 @@ class MultiState:
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        model,
-        sampling,
+        model: nn.Module | Sequence[nn.Module],
+        sampling: _Sampling,
         n_samples: int = 1024,
         chunk_size: int | Literal["auto"] = "auto",
         seed: int = 0,
         parallel: SampleParallel = SampleParallel(),
-        device=None,
+        device: torch.device | str | None = None,
         memory: MemoryPolicy | Literal["auto"] | None = "auto",
         value_dtype: torch.dtype | None = None,
         action_method: ActionMethod = "exact",
         action_threshold: float = 0.0,
         action_draws: int = 100,
         execution: str = "auto",
-    ):
-        self.space = space
+    ) -> None:
+        self.space: Space = space
         self.model: StateCollection | SharedBackboneStates = as_multistate(model)
-        self.sampling = sampling
+        self.sampling: _Sampling = sampling
         self.parallel = parallel
         resolved_device = model_device(self.model, device)
-        self.memory = _device_policy(memory, resolved_device)
+        self.memory: MemoryPolicy | None = _device_policy(memory, resolved_device)
         self.requested_chunk_size = chunk_size
-        self.chunk_size = _resource_limit(
+        self.chunk_size: int = _resource_limit(
             chunk_size,
             1024,
             name="chunk_size",
             memory=self.memory or MemoryPolicy(2 << 30),
         )
-        self.n_samples = index(n_samples)
+        self.n_samples: int = index(n_samples)
         if self.n_samples < 1:
             raise ValueError("n_samples must be positive")
         if action_method not in ("exact", "semistochastic", "systematic", "direct"):
@@ -88,11 +98,11 @@ class MultiState:
                 "action_method must be 'exact', 'semistochastic', 'systematic' or 'direct'"
             )
         self.action_method: ActionMethod = action_method
-        self.action_threshold = float(action_threshold)
-        self.action_draws = index(action_draws)
+        self.action_threshold: float = float(action_threshold)
+        self.action_draws: int = index(action_draws)
         self.execution = execution
 
-        self.device = resolved_device
+        self.device: torch.device = resolved_device
         if value_dtype not in (None, torch.float32):
             raise ValueError("value_dtype must be None or torch.float32")
         self._values = (
@@ -111,10 +121,12 @@ class MultiState:
             different = regions != parallel.broadcast_object(regions)
             if parallel.max_(torch.tensor(int(different), device=self.device)):
                 raise ValueError("all ranks must agree on value precision")
-        self.seed = index(seed)
+        self.seed: int = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
-        self.sampler_rng = torch.Generator(device=resolved_device).manual_seed(seed_rank)
-        self.estimator_rng = torch.Generator(device=resolved_device).manual_seed(
+        self.sampler_rng: torch.Generator = torch.Generator(device=resolved_device).manual_seed(
+            seed_rank
+        )
+        self.estimator_rng: torch.Generator = torch.Generator(device=resolved_device).manual_seed(
             (seed_rank + 1) % (1 << 64)
         )
         self.sampler_state: MeasureSamplerState | TupleSamplerState | None = None
@@ -157,7 +169,7 @@ class MultiState:
         self,
         index: int = 0,
         *,
-        source_metadata: dict[str, Any] | None = None,
+        source_metadata: Mapping[str, object] | None = None,
         log_scale_offset: float = 0.0,
     ) -> FrozenState:
         """Return an immutable, storage-disjoint deep snapshot of candidate state ``index``."""
@@ -170,7 +182,9 @@ class MultiState:
 
     @torch.inference_mode(False)
     @torch.no_grad()
-    def initialize_chains(self, configurations, *, weights=None) -> None:
+    def initialize_chains(
+        self, configurations: Tensor | ArrayLike, *, weights: Tensor | ArrayLike | None = None
+    ) -> None:
         """Start NES chains from complete tuples [K,L] or [N,K,L].
 
         Without weights provide one tuple or one per local chain. Optional
@@ -178,7 +192,7 @@ class MultiState:
         """
         initialize_chains(self, self.sampling, configurations, weights, states=self.n_states)
 
-    def value_scope(self):
+    def value_scope(self) -> AbstractContextManager[None]:
         """Apply the same dense precision to sampling and operator values."""
         return nullcontext() if self._values is None else self._values.scope("value")
 
@@ -200,7 +214,7 @@ class MultiState:
         self._memory_plan = None
 
     def warmup_chains(
-        self, n_sweeps: int, *, target=None, seed: int | None = None
+        self, n_sweeps: int, *, target: _Components | None = None, seed: int | None = None
     ) -> dict[str, Any]:
         """Explicitly warm up persistent MCMC chains by ``n_sweeps`` discarded sweeps.
 
@@ -229,13 +243,16 @@ class MultiState:
                         (index(seed) + 2 * self.parallel.rank) % (1 << 64)
                     )
                 )
-            if callable(getattr(self.sampling, "warmup_tuples", None)):
+            warmup_tuples: Callable[..., tuple[TupleSamplerState | None, dict[str, Any]]] | None = (
+                getattr(self.sampling, "warmup_tuples", None)
+            )
+            if callable(warmup_tuples):
                 st = (
                     self.sampler_state
                     if isinstance(self.sampler_state, TupleSamplerState)
                     else None
                 )
-                new_st, info = self.sampling.warmup_tuples(
+                new_st, info = warmup_tuples(
                     self.space,
                     self.model,
                     n_sweeps=n_sweeps,
@@ -246,14 +263,17 @@ class MultiState:
                 )
                 self.sampler_state = new_st
                 return info
-            if callable(getattr(self.sampling, "warmup_measure", None)):
+            warmup_measure: (
+                Callable[..., tuple[MeasureSamplerState | None, dict[str, Any]]] | None
+            ) = getattr(self.sampling, "warmup_measure", None)
+            if callable(warmup_measure):
                 st = (
                     self.sampler_state
                     if isinstance(self.sampler_state, MeasureSamplerState)
                     else None
                 )
                 comps = self.model if target is None else target
-                new_st, info = self.sampling.warmup_measure(
+                new_st, info = warmup_measure(
                     self.space,
                     comps,
                     n_sweeps=n_sweeps,
@@ -292,19 +312,20 @@ class MultiState:
 
     def prepare_memory_plan(
         self,
-        H,
+        H: object,
         *,
-        references=(),
-        optimizer=None,
+        references: Sequence[nn.Module] = (),
+        optimizer: torch.optim.Optimizer | None = None,
         need_tangent: bool = False,
         atomic_step: bool = True,
-        preconditioner=None,
-        objective=None,
+        preconditioner: object | None = None,
+        objective: ExcitedObjective | None = None,
         n_samples: int | None = None,
     ) -> dict[str, Any] | None:
         """Estimate memory on this rank without invoking collectives.
 
-        Computes stage-wise unique live storage peaks without mutating ``self`` or
+        Only optional row capacity, dtype and solver workspace metadata are used
+        from the operator and preconditioner. Computes peak storage without mutating ``self`` or
         invoking any distributed collective so callers can coordinate failures via
         ``before_collective`` prior to ``finalize_memory_plan``.
         """
@@ -373,7 +394,7 @@ class MultiState:
             and preconditioner is not None
             and getattr(preconditioner, "_replicated_tangent", False)
         ):
-            cap = preconditioner.memory_budget_bytes
+            cap = getattr(preconditioner, "memory_budget_bytes")
             available = workspace if cap in (None, "auto") else min(workspace, cap)
             factor_workspace = min(action.events, max(0, available - solver_extra))
 
@@ -448,14 +469,14 @@ class MultiState:
 
     def plan_memory(
         self,
-        H,
+        H: object,
         *,
-        references=(),
-        optimizer=None,
+        references: Sequence[nn.Module] = (),
+        optimizer: torch.optim.Optimizer | None = None,
         need_tangent: bool = False,
         atomic_step: bool = True,
-        preconditioner=None,
-        objective=None,
+        preconditioner: object | None = None,
+        objective: ExcitedObjective | None = None,
     ) -> dict[str, Any] | None:
         """Coordinated memory planning: rank-local check -> collective status -> unified install."""
         local_plan = before_collective(
@@ -470,7 +491,7 @@ class MultiState:
         )
         return self.finalize_memory_plan(local_plan)
 
-    def draw_physical_batch(self, target_components) -> tuple[MeasureBatch, bool]:
+    def draw_physical_batch(self, target_components: _Components) -> tuple[MeasureBatch, bool]:
         """Draw a physical [B, L] MeasureBatch from ExactSum, GuidedMixture, or fixed batch."""
         if self._fixed_measure_batch is not None:
             return self._fixed_measure_batch, False
@@ -478,7 +499,8 @@ class MultiState:
 
         rev = RealParameterLayout(self.model).version_signature()
         if getattr(self.sampling, "is_exact_sum", False):
-            x = self.sampling.configurations(self.space, device=self.device, parallel=self.parallel)
+            enumerate_rows = getattr(self.sampling, "configurations")
+            x = enumerate_rows(self.space, device=self.device, parallel=self.parallel)
             batch = MeasureBatch(
                 configurations=x,
                 log_measure=torch.zeros(len(x), dtype=torch.float64, device=self.device),
@@ -488,11 +510,14 @@ class MultiState:
                 n_draws_global=self.space.index.dimension,
             )
             return batch, True
-        if callable(getattr(self.sampling, "sample_measure", None)):
+        sample_measure: Callable[..., tuple[MeasureBatch, MeasureSamplerState | None]] | None = (
+            getattr(self.sampling, "sample_measure", None)
+        )
+        if callable(sample_measure):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, MeasureSamplerState) else None
             with self.value_scope():
-                batch, new_st = self.sampling.sample_measure(
+                batch, new_st = sample_measure(
                     self.space,
                     target_components,
                     n_samples=local_n,
@@ -509,20 +534,23 @@ class MultiState:
         )
 
     def draw_tuple_batch(self) -> TupleBatch:
-        """Draw an NES [B, K, L] TupleBatch from NESMetropolis or fixed tuple batch."""
+        """Draw an NES [B, K, L] TupleBatch from a tuple sampler or a fixed batch."""
         if self._fixed_tuple_batch is not None:
             return self._fixed_tuple_batch
         from nqs_torch.gradient._amplitude import RealParameterLayout
 
         rev = RealParameterLayout(self.model).version_signature()
-        if callable(getattr(self.sampling, "sample_tuples", None)):
+        sample_tuples: Callable[..., tuple[TupleBatch, TupleSamplerState | None]] | None = getattr(
+            self.sampling, "sample_tuples", None
+        )
+        if callable(sample_tuples):
             _, local_n = self.parallel.partition(self.n_samples)
             st = self.sampler_state if isinstance(self.sampler_state, TupleSamplerState) else None
             options: dict[str, Any] = {}
             if self._row_graph is not None and type(self.sampling) is NESMetropolis:
                 options["_row_graph"] = self._row_graph
             with self.value_scope():
-                batch, new_st = self.sampling.sample_tuples(
+                batch, new_st = sample_tuples(
                     self.space,
                     self.model,
                     n_tuples=local_n,
@@ -537,5 +565,5 @@ class MultiState:
             return batch
         raise TypeError(
             f"sampling policy {type(self.sampling).__name__} does not provide NES TupleBatch sampling; "
-            "use ExactSum or NESMetropolis"
+            "use a physical estimator with ExactSum or supply a tuple sampler"
         )

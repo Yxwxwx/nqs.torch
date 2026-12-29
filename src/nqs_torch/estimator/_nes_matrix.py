@@ -18,7 +18,6 @@ from nqs_torch._precision.failure import (
 from nqs_torch._wavefunction import global_column_scales, model_device, scale_amplitude
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hamiltonian._providers import _ActionOperator
-from nqs_torch.hilbert import Space
 from nqs_torch.linalg import _ordered_eigensystem
 from nqs_torch.local_energy._action import (
     ActionMethod,
@@ -26,29 +25,17 @@ from nqs_torch.local_energy._action import (
     nes_operator_rows,
     weight_nes_matrix,
 )
-from nqs_torch.sampler import TupleBatch, TupleSamplerState
+from nqs_torch.sampler import TupleBatch
+from nqs_torch.sampler._batches import _TupleSampler
 
 from ._cross_state import _eval_family_amplitudes_frozen, _wrap_states
 
 
-class _BornSampler(Protocol):
+class _BornSampler(_TupleSampler, Protocol):
     """Each block may carry a complete tuple chain forward to the next block."""
 
     @property
     def mode(self) -> str: ...
-
-    def sample_tuples(
-        self,
-        space: Space,
-        family: torch.nn.Module,
-        /,
-        *,
-        n_tuples: int,
-        generator: torch.Generator,
-        state: TupleSamplerState | None,
-        parallel: SampleParallel,
-        chunk_size: int,
-    ) -> tuple[TupleBatch, TupleSamplerState | None]: ...
 
 
 @dataclass(frozen=True)
