@@ -331,7 +331,7 @@ def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, 
 @pytest.mark.gpu
 def test_wide_gram_strided_tail_and_native_fallback(monkeypatch):
     from nqs_torch import _native
-    from nqs_torch._dispatch import initial_moment_scope, use_wide_syrk
+    from nqs_torch._dispatch import initial_moment_scope, use_wide_gram
     from nqs_torch.linalg import _symmetric_gram
 
     if torch.cuda.get_device_capability() != (8, 9):
@@ -354,12 +354,20 @@ def test_wide_gram_strided_tail_and_native_fallback(monkeypatch):
 
     monkeypatch.setattr(_native, "native_operator", lambda *_: lower)
     with initial_moment_scope(True):
-        assert not use_wide_syrk(x)
-    assert not use_wide_syrk(x.T)
+        assert not use_wide_gram(x)
+    assert not use_wide_gram(x.T)
     result = _symmetric_gram(x)
     assert calls == [x.shape]
     assert torch.equal(result, result.T)
     torch.testing.assert_close(result, expected, atol=1e-9, rtol=2e-12)
+    # Small wide designs use triangular tiles, without a second square allocation.
+    rows = x[:703]
+    ref = expected[:703, :703]
+    torch.testing.assert_close(_symmetric_gram(rows), ref, atol=1e-9, rtol=2e-12)
+    out = torch.full_like(ref, 0.5)
+    assert _symmetric_gram(rows, out=out, accumulate=True) is out
+    torch.testing.assert_close(out, ref + 0.5, atol=1e-9, rtol=2e-12)
+    assert calls == [x.shape]
     monkeypatch.setattr(_native, "native_operator", lambda *_: None)
     torch.testing.assert_close(_symmetric_gram(x), expected, atol=1e-9, rtol=2e-12)
 

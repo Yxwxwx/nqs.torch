@@ -2,7 +2,8 @@
 
 import torch
 
-from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet, use_wide_syrk
+from ._backend import has_triton
+from ._dispatch import use_cublas_slogdet, use_panel_slogdet, use_warp_slogdet, use_wide_gram
 
 
 def _mirror_cpu_diagonal(tile):
@@ -19,7 +20,8 @@ def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
     if accumulate and out is None:
         raise ValueError("accumulating a Gram needs an output tensor")
     if block is None:
-        if out is None and use_wide_syrk(matrix):
+        wide = use_wide_gram(matrix)
+        if wide and out is None and m >= 1024 and has_triton():
             from ._native import native_operator
 
             syrk = native_operator(matrix.device, "syrk_lower_")
@@ -30,13 +32,18 @@ def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
                 syrk(gram, matrix)
                 mirror_lower_(gram)
                 return gram
-        if m < 1024 or p < 512:
+        # Short, wide products underfill one SYRK grid. Use smaller diagonal
+        # tiles, also for accumulation into an existing per-head Gram.
+        if wide and m < 1024:
+            block = 256
+        elif m < 1024 or p < 512:
             if accumulate:
                 assert out is not None
                 return _mirror_cpu_diagonal(out.addmm_(matrix, matrix.T))
             return _mirror_cpu_diagonal(torch.mm(matrix, matrix.T, out=out))
-        # Target 6-8 blocks along each axis (~56-58% of full GEMM FLOPs) with >=512 block size.
-        block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
+        else:
+            # Keep about eight tiles per side for large dense products.
+            block = max(512, min(2048, ((m + 7) // 8 + 63) & ~63))
     if out is None:
         out = matrix.new_empty((m, m))
     for i in range(0, m, block):

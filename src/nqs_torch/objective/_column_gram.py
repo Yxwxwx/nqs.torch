@@ -6,6 +6,7 @@ from itertools import accumulate
 import torch
 
 from nqs_torch._backend import is_volta
+from nqs_torch._dispatch import use_wide_gram
 from nqs_torch._precision.failure import before_collective, optional_collective
 from nqs_torch._wavefunction import scaled_wavefunction
 from nqs_torch.gradient._amplitude import (
@@ -125,7 +126,7 @@ def _one_panel(gram, head, params, rows, scales, basis, chunk, *, compress=False
         gram.addmm_(lift @ small, lift.T)
         return
     jac.addmm_(basis, basis.T @ jac, alpha=-1)
-    if jac.is_cuda and is_volta(jac.device):
+    if jac.is_cuda and (is_volta(jac.device) or use_wide_gram(jac)):
         _symmetric_gram(jac, out=gram, accumulate=True)
     else:
         gram.addmm_(jac, jac.T)
