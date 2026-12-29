@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property, partial, wraps
 from operator import index
@@ -38,19 +37,17 @@ from nqs_torch.hamiltonian._providers import _ActionOperator, _RowOperator
 from nqs_torch.memory import (
     MemoryPolicy,
     _device_policy,
-    _forward_chunk,
     _model_tensors,
-    _proposal_tensors,
     _resource_limit,
-    _training_storage,
     _ValueTuning,
 )
-from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SampleBatch, Sampler
+from nqs_torch.sampler import AutoregressiveSampler, SampleBatch, Sampler
 from nqs_torch.sampler._state import _Wavefunction
 from nqs_torch.stats import SamplingStats, sampling_statistics
 from nqs_torch.wavefunction import _sampling_signature
 
 from ._chains import initialize_chains
+from ._mc_memory import prepare_memory, resolve_sampler
 
 
 def _sampler_first(first, second) -> bool:
@@ -257,90 +254,17 @@ class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
     def _plan_memory(self, H, *, optimizer=None, extra_resident_bytes=0):
         if self.memory is None:
             return
-        device = self.sampler_rng.device
-        tensors = _model_tensors(self.model)
-        parameters = [p for p in tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
-        prior = getattr(self.sampler_state, "configurations", None)
-        storage = _training_storage(
-            device,
-            (*tensors, prior, *_proposal_tensors(self.sampler)),
-            parameters,
-            (p.grad for p in parameters),
-            optimizer,
-        )
-        resident = storage.resident
-        optimizer_bytes = storage.optimizer_live + storage.optimizer_lazy
-        # Both the direction and gradient can overlap the optimizer's first allocation.
-        update = storage.parameters + max(storage.parameters, storage.gradients) + optimizer_bytes
-        rows = self.n_samples_per_rank
-        storage_rows = getattr(self.sampler, "storage_rows", None)
-        if storage_rows is not None:
-            rows = storage_rows(rows)
-        space = getattr(H, "space", None) or getattr(self.sampler, "space", None)
-        sites = (
-            len(space.dims) if space is not None else (prior.shape[1] if prior is not None else 1)
-        )
-        sample_bytes = 2 * rows * (8 * sites + 56)
-        precision_bytes = (
-            self._precision_execution.compute_bytes if self._precision_execution is not None else 0
-        )
-        persistent = resident + update + precision_bytes + extra_resident_bytes
-        limit = self.memory._limit(device, storage.allocated, reuse_segments=True)
-        workspace = limit - persistent - sample_bytes
-        graph = None
-        if self.memory.tune and is_nvidia(device) and not precision_bytes:
-            from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import (
-                neighbor_graph_workspace,
+        try:
+            plan, graph, sampler_graph = before_collective(
+                prepare_memory, self, H, optimizer, extra_resident_bytes
             )
-
-            reserve = min(512 << 20, max(128 << 20, workspace // 16), workspace // 4)
-            graph = neighbor_graph_workspace(self._neighbor_graph, self.model, device, reserve)
-        self._neighbor_graph = graph
-        graph_bytes = graph.budget if graph is not None else 0
-        workspace -= graph_bytes
-        sampler_graph = None
-        if is_nvidia(device) and not precision_bytes and type(self.sampler) is MetropolisSampler:
-            from nqs_torch._kernels.native.cuda.sampler_graph import sampler_graph_workspace
-
-            sampler_graph = sampler_graph_workspace(
-                self._sampler_graph,
-                device,
-                workspace // 8,
-                self.model if self.memory.tune else None,
-                self.sampler.n_chains,
-                sites,
-            )
-        self._sampler_graph = sampler_graph
-        sampler_graph_bytes = sampler_graph.budget if sampler_graph is not None else 0
-        workspace -= sampler_graph_bytes
-        cap = _resource_limit(
-            self.requested_chunk_size, 4096, name="chunk_size", memory=self.memory
-        )
-        chunk = _forward_chunk(self.model, device, sites, workspace, cap, tune=False)
-        if chunk < 1:
-            raise MemoryError(
-                f"VMC budget {limit} bytes cannot hold model, optimizer and "
-                f"sample storage ({persistent + sample_bytes} bytes) plus one work row"
-            )
-        self.chunk_size = chunk
+        except Exception:
+            # Planning can resize a retained graph pool. Retry from the same state on every rank.
+            self._memory_plan = self._neighbor_graph = self._sampler_graph = None
+            raise
+        self.chunk_size = plan["derivative_chunk"]
         self._memory_h_id = id(H)
-        self._memory_plan = dict(
-            effective_budget_bytes=limit,
-            accounted_resident_bytes=persistent,
-            extra_resident_bytes=extra_resident_bytes,
-            derivative_chunk=chunk,
-            sample_bytes=sample_bytes,
-            optimizer_bytes=optimizer_bytes,
-            optimizer_workspace_unknown=storage.optimizer_unknown,
-            estimator_budget_bytes=limit
-            - (persistent - resident)
-            - sample_bytes
-            - graph_bytes
-            - sampler_graph_bytes,
-            derivative_budget_bytes=workspace,
-            graph_budget_bytes=graph_bytes,
-            sampler_graph_budget_bytes=sampler_graph_bytes,
-        )
+        self._memory_plan, self._neighbor_graph, self._sampler_graph = plan, graph, sampler_graph
 
     def _estimator_with_memory(self, estimator, center_index):
         if self.memory is None or type(estimator) is not LocalEnergyEstimator:
@@ -395,16 +319,13 @@ class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
         if solver_type not in (SR, MatrixFreeSR, MinSR):
             return solver
         budget = self._memory_plan["derivative_budget_bytes"]
-        graph = self._neighbor_graph
-        if graph is not None:
-            # Keep the live graph pool charged and release the unused part of
-            # its preflight reserve once the value phase completes.
-            live = max(graph.charged_bytes, graph.reserved_growth)
-            budget += self._memory_plan["graph_budget_bytes"] - live
-        s_graph = self._sampler_graph
-        if s_graph is not None:
-            live_s = max(s_graph.charged_bytes, s_graph.reserved_growth)
-            budget += self._memory_plan["sampler_graph_budget_bytes"] - live_s
+        # Return unused graph reserves to derivatives, retaining live pool charges.
+        for graph, key in (
+            (self._neighbor_graph, "graph_budget_bytes"),
+            (self._sampler_graph, "sampler_graph_budget_bytes"),
+        ):
+            if graph is not None:
+                budget += self._memory_plan[key] - max(graph.charged_bytes, graph.reserved_growth)
         name = (
             "linearization_budget_bytes" if solver_type is MatrixFreeSR else "memory_budget_bytes"
         )
@@ -414,43 +335,6 @@ class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
             local = -self.parallel.max_(value).item()
         self._memory_plan["solver_budget_bytes"] = local
         return replace(solver, **{name: local})
-
-    def _sampler_with_memory(self):
-        sampler = self.sampler
-        if type(sampler) is MetropolisSampler and sampler.sampling_power != 2:
-            # The importance weight shift must be common to all ranks. Never
-            # mutate a sampler that may be shared with another state.
-            if sampler.parallel.group is not self.parallel.group:
-                if sampler.parallel.group is not None:
-                    raise ValueError("tempered sampler and MCState require the same process group")
-                sampler = copy(sampler)
-                sampler.parallel = self.parallel
-        if self.memory is None:
-            return sampler
-        if (
-            type(sampler) is MetropolisSampler
-            and getattr(sampler.sample, "__func__", None) is MetropolisSampler.sample
-        ):
-            resolved = copy(sampler)
-            resolved._graph_cache = self._sampler_graph
-            resolved._fp64_graph_enabled = self._sampler_graph is not None
-            return resolved
-        if type(sampler) is not AutoregressiveSampler:
-            return sampler
-        if getattr(sampler.sample, "__func__", None) is not AutoregressiveSampler.sample:
-            return sampler
-        assert self._memory_plan is not None
-        # Keep the user's sampler and its explicit limits intact. The normal
-        # decode session owns and releases KV storage within the sample call.
-        resolved = copy(sampler)
-        resolved.memory_budget_bytes = min(
-            sampler.memory_budget_bytes, self._memory_plan["derivative_budget_bytes"]
-        )
-        resolved.chunk_size = min(sampler.chunk_size, self.chunk_size)
-        self._memory_plan.update(
-            sampler_budget_bytes=resolved.memory_budget_bytes, sampler_chunk=resolved.chunk_size
-        )
-        return resolved
 
     def _set_precision(self, precision):
         with coordination_scope(self.parallel, self.sampler_rng.device):
@@ -587,8 +471,8 @@ class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
         """Draw samples on an explicit RNG/chain stream with shared memory & rank coordination."""
         n_local = self.n_samples_per_rank if n_samples is None else index(n_samples)
         if self.memory is not None and self._memory_plan is None:
-            before_collective(self._plan_memory, None)
-        sampler = self._sampler_with_memory()
+            self._plan_memory(None)
+        sampler = resolve_sampler(self)
         if sampler is None:
             raise TypeError("MCState needs a sampler to draw new samples")
         samples, new_state = self._local_call(
@@ -748,7 +632,7 @@ class MCState[M: _Wavefunction, S: Sampler[Any] | None]:
         center_index = []
         if self.memory is not None:
             if self._memory_plan is None or self._memory_h_id != id(H):
-                before_collective(self._plan_memory, H)
+                self._plan_memory(H)
             estimator = before_collective(self._estimator_with_memory, estimator, center_index)
         if samples is None:
             samples = self._current_draw()

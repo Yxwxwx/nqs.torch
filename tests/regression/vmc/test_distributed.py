@@ -721,10 +721,20 @@ def test_sampler_global_coverage_and_tempered_shift(distributed_device):
 
 
 def test_mcstate_shared_draw_with_empty_rank(distributed_device):
+    from nqs_torch.memory import MemoryPolicy
+
     parallel = SampleParallel(dist.group.WORLD)
     space = Space([[Q(), Q()]])
     sampler = MetropolisSampler(space, rule=LocalRule(), n_chains=2, n_discard=1)
     state = MCState(sampler, TinyModel(distributed_device, True), parallel=parallel, n_samples=1)
+    state.memory = MemoryPolicy(1 if parallel.rank == 0 else 8 << 20)
+    initial_rng = state.sampler_rng.get_state()
+    with pytest.raises(MemoryError):
+        state.sample()
+    installed = torch.tensor(int(state._memory_plan is not None), device=distributed_device)
+    assert not parallel.max_(installed).item()
+    assert torch.equal(initial_rng, state.sampler_rng.get_state())
+    state.memory = MemoryPolicy(8 << 20)
     batch = state.sample_batch
     assert len(batch.configurations) == state.n_samples_per_rank
     assert state.samples.numel() == state.n_samples_per_rank

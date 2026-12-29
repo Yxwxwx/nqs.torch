@@ -174,7 +174,7 @@ class VMC[S: _State]:
         if _sampled(self.state):
             preconditioner = self.preconditioner
             if getattr(self.state, "memory", None) is not None:
-                before_collective(self.state._plan_memory, self.H, optimizer=self.optimizer)
+                self.state._plan_memory(self.H, optimizer=self.optimizer)
             draw = getattr(self.state, "_sample_for_estimate", None)
             samples = (
                 stage("sample", self.state.sample)

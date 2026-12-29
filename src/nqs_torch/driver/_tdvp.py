@@ -490,7 +490,7 @@ class TDVP[S: FullSumState | MCState, H: _ActionOperator]:
             H_plan = self.operator_schedule.operator_at(self.time, segment_index=seg_idx)
             extra_bytes = self._extra_memory_bytes(H_plan)
             with coordination_scope(self.parallel, self.device):
-                before_collective(self.state._plan_memory, H_plan, extra_resident_bytes=extra_bytes)
+                self.state._plan_memory(H_plan, extra_resident_bytes=extra_bytes)
 
         with coordination_scope(self.parallel, self.device):
             snap = before_collective(_DriverSnapshot.capture, self)
