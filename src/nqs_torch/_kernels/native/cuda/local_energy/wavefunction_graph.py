@@ -2,19 +2,22 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from inspect import unwrap
 from typing import cast
 
 import torch
 
-from nqs_torch._backend import is_volta
+from nqs_torch._backend import is_volta, nvidia_arch
 from nqs_torch._dispatch import graph_kernels, supports_graph_replay, use_modern_inference_graph
+from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._native import native_operator
 from nqs_torch._precision.runtime import precision_identity, uses_precision
 from nqs_torch._wavefunction import wavefunction_values
-from nqs_torch.memory import _forward_row_bytes
-from nqs_torch.models import NNBF
+from nqs_torch.memory import _forward_row_bytes, _inference_budget, _inference_workspace
+from nqs_torch.models import NNBF, SpinAdaptedNNBF
+from nqs_torch.wavefunction import SpatialOrder, shared_log_values
 
-from .._graph import model_graph_key
+from .._graph import model_graph_key, module_bindings
 
 
 @dataclass
@@ -30,41 +33,135 @@ class NeighborGraph:
         self.capture = None
         self.charged_bytes = self.reserved_growth = 0
 
+    def bind(self, model, batch, stream, key, requested, groups=None):
+        self.clear()
+        before = torch.cuda.memory_reserved(batch.device)
+        self.capture = _capture(None, model, batch, stream, key, groups)
+        self.charged_bytes = requested
+        self.reserved_growth = max(0, torch.cuda.memory_reserved(batch.device) - before)
+        return self.capture
+
+
+def _ordered_row_bytes(model, device):
+    if (
+        type(model) is not SpinAdaptedNNBF
+        or model.n_orbital_sets != 1
+        or not 8 <= model.n_effective_electrons <= 11
+        or model._spin_factors_imag is not None
+        or nvidia_arch(device) != (8, 9)
+        or not supports_graph_replay()
+        or native_operator(device, "indexed_spin_slogdet") is None
+    ):
+        return 0
+    sites = model._identity["sites"]
+    return model._memory_ordered_workspace(sites) if sites <= 32 else 0
+
 
 def neighbor_graph_workspace(current, model, device, budget):
-    if (
-        budget <= 32 << 20
-        or type(model) is not NNBF
-        or model.phase is not None
-        or model.spin_restricted
-        or not 1 <= model.order <= 32
-        or not (is_volta(device) or use_modern_inference_graph(device))
-    ):
+    if budget <= 32 << 20:
+        return None
+    if type(model) is NNBF:
+        if (
+            model.phase is not None
+            or model.spin_restricted
+            or not 1 <= model.order <= 32
+            or not (is_volta(device) or use_modern_inference_graph(device))
+        ):
+            return None
+    elif not _ordered_row_bytes(model, device):
         return None
     if current is None:
         return NeighborGraph(budget)
     current.budget = budget
-    if current.charged_bytes > budget:
+    if max(current.charged_bytes, current.reserved_growth) > budget:
         current.clear()
     return current
 
 
-def _capture(execution, model, batch, stream, key):
+def _capture(execution, model, batch, stream, key, groups=None):
     graph = torch.cuda.CUDAGraph()
     fixed = batch.clone()
+
+    def evaluate():
+        if groups is not None:
+            return model.shared_log_values(fixed, cache={SpatialOrder: groups})
+        return wavefunction_values(model, fixed)
+
     side = torch.cuda.Stream(device=batch.device)
     side.wait_stream(stream)
     operand_scope = nullcontext({}) if execution is None else execution.capture_operands()
     with graph_kernels(), operand_scope as operands, torch.cuda.stream(side):
         # Warm the launchers and fill persistent cast buffers before capture.
-        wavefunction_values(model, fixed)
+        evaluate()
         with torch.cuda.graph(graph, stream=side, capture_error_mode="thread_local"):
-            logs = wavefunction_values(model, fixed)
+            logs = evaluate()
     stream.wait_stream(side)
     copies = tuple((master, view) for master, _, view in operands.values())
     for tensor in (fixed, logs, *(view for _, view in copies)):
         tensor.record_stream(stream)
-    return key, graph, fixed, logs, copies
+    return key, graph, fixed, logs, copies, groups
+
+
+def ordered_spin_reader(workspace, model, codes, chunk):
+    """Prepare one bounded replay for tiles with repeated spatial occupations."""
+    if (
+        not isinstance(workspace, NeighborGraph)
+        or not 2048 <= chunk <= 8192
+        or not (row_bytes := _ordered_row_bytes(model, codes.device))
+        or not has_plain_tree(model)
+        or model.backbone[0].max_norm is not None
+        or "shared_log_values" in vars(model)
+        or shared_log_values.implementation(type(model)) is not unwrap(shared_log_values)
+        or torch.is_inference_mode_enabled()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    rows, terms = model._tile_sizes(chunk)
+    if rows < chunk or terms != model.n_spin_terms or chunk * terms < 12288:
+        return None
+    tensors = (*model.parameters(), *model.buffers())
+    if any(t.device != codes.device or torch.is_inference(t) for t in tensors):
+        return None
+    # Half a tile bounds padding. Less repetitive tiles use the original variable-size path.
+    capacity = chunk // 2
+    per_row = 128 * terms + 8 * (model._identity["sites"] + model.n_effective_electrons + 8)
+    requested = (32 << 20) + 2 * capacity * row_bytes + chunk * per_row
+    if requested > workspace.budget:
+        return None
+    stream = torch.cuda.current_stream(codes.device)
+    key = (
+        stream,
+        chunk,
+        codes.dtype,
+        model.representation,
+        model.two_s,
+        model._spin_reversal,
+        module_bindings(model, tensors),
+    )
+
+    def replay(batch, groups):
+        keys, inverse = groups
+        if len(batch) != chunk or len(keys) > capacity:
+            return None
+        capture = workspace.capture
+        if capture is None or capture[0] != key:
+            if requested > (_inference_budget.get() or 0):
+                return None
+            del capture
+            packed = keys[:1].expand(capacity).clone()
+            packed[: len(keys)].copy_(keys)
+            with _inference_workspace(requested):
+                capture = workspace.bind(
+                    model, batch, stream, key, requested, (packed, inverse.clone())
+                )
+        _, graph, fixed, logs, _, (packed, ids) = capture
+        fixed.copy_(batch)
+        packed[: len(keys)].copy_(keys)
+        ids.copy_(inverse)
+        graph.replay()
+        return logs.clone()
+
+    return replay
 
 
 def replay_neighbors(model, states, chunk_size, *, external=False, workspace=None):
@@ -120,13 +217,10 @@ def replay_neighbors(model, states, chunk_size, *, external=False, workspace=Non
             requested = (32 << 20) + 4 * len(batch) * _forward_row_bytes(model, states.shape[1])
             if requested + workspace.charged_bytes > workspace.budget:
                 return None
-            before = torch.cuda.memory_reserved(states.device)
-            workspace.capture = capture = _capture(None, model, batch, stream, key)
-            workspace.charged_bytes = requested
-            workspace.reserved_growth = max(0, torch.cuda.memory_reserved(states.device) - before)
+            capture = workspace.bind(model, batch, stream, key, requested)
         else:
             capture = execution.neighbor_graph = _capture(execution, model, batch, stream, key)
-    _, graph, fixed, logs, copies = capture
+    _, graph, fixed, logs, copies, _ = capture
     # Refresh once for this block. Each full chunk reuses the same storage and dtype.
     for master, view in copies:
         view.copy_(master, non_blocking=True)

@@ -2410,3 +2410,71 @@ def test_charge_window_spans_bounded_determinant_tiles(distributed_device, monke
     assert tiles[0] == len(rows)
     assert len(tiles) > 2 and sum(tiles[1:]) == len(rows)
     torch.testing.assert_close(actual, expected, rtol=2e-11, atol=1e-13)
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_ordered_spin_graph_updates_rows_and_parameters():
+    from nqs_torch._dispatch import initial_moment_scope
+    from nqs_torch._kernels.native.cuda.local_energy.wavefunction_graph import (
+        neighbor_graph_workspace,
+    )
+    from nqs_torch.local_energy._values import _ordered_reader
+    from nqs_torch.memory import _inference_workspace
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(925)
+    space = _sz(16, 8, 0)
+    model = SpinAdaptedNNBF(
+        space,
+        two_s=0,
+        hidden_sizes=(128,),
+        spin_tree=Couple(Spin(4), Spin(4), 0),
+        decomposition="real_interpolation",
+        memory_budget_bytes=512 << 20,
+    ).to(device)
+    graph = neighbor_graph_workspace(None, model, device, 128 << 20)
+    if graph is None:
+        pytest.skip("ordered CUDA graph backend unavailable")
+
+    chunk = 4096
+    shift = 2 * torch.arange(16, device=device)
+    ids = torch.randint(space.index.dimension, (2 * chunk + 17,), device=device)
+    words = (space.index.unrank(ids) << shift).sum(1)
+    plan = required(model.packed_spatial_order())
+    ordered, _, _ = plan(words)
+    # A dense tile, several tiles with repeats, and a short unaligned tail.
+    codes = torch.cat((ordered[:chunk], ordered[chunk:].repeat_interleave(5))).int()
+    x = (codes.long()[:, None] >> shift) & 3
+
+    def evaluate():
+        with _inference_workspace(256 << 20):
+            reader = required(_ordered_reader(model, codes, chunk, graph=graph))
+            outputs = [reader(tile) for tile in x.split(chunk)]
+            return torch.cat(outputs).exp()
+
+    with initial_moment_scope(True):
+        assert _ordered_reader(model, codes, chunk, graph=graph) is None
+    with _inference_workspace(1024):
+        read = required(_ordered_reader(model, codes, chunk, graph=graph))
+        for tile in x.split(chunk)[:2]:
+            read(tile)
+        assert graph.capture is None
+    for _ in range(2):
+        result = evaluate()
+        capture = graph.capture
+        assert capture is not None and 0 < graph.charged_bytes <= graph.budget
+        model.execution = "torch"
+        expected = torch.cat([model.amplitude(rows) for rows in x.split(256)])
+        model.execution = "auto"
+        torch.testing.assert_close(result, expected.to(result.dtype), rtol=2e-10, atol=2e-13)
+        linear = model.get_submodule("backbone.2")
+        assert isinstance(linear, nn.Linear)
+        linear.weight.add_(0.01)
+        changed = evaluate()
+        assert graph.capture is capture and not torch.equal(changed, result)
+        linear.weight = nn.Parameter(linear.weight.clone())
+        torch.testing.assert_close(evaluate(), changed, rtol=1e-12, atol=1e-14)
+        assert graph.capture is not capture
+    assert neighbor_graph_workspace(graph, model, device, (32 << 20) + 1) is graph
+    assert graph.capture is None

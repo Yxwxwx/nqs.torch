@@ -589,7 +589,12 @@ class SpinAdaptedNNBF(nn.Module):
         deduplicate = False
         if group_charges:
             with torch.cuda.device(x.device):
-                deduplicate = not torch.cuda.is_current_stream_capturing()
+                deduplicate = (
+                    groups is not None
+                    and inference_chunk >= len(x)
+                    and x.shape[1] <= 32
+                    and nvidia_arch(x.device) in {(7, 0), (8, 9)}
+                ) or not torch.cuda.is_current_stream_capturing()
         if core_row_cap is not None:
             inference_chunk = min(inference_chunk, core_row_cap)
         # A prepared charge window can span several independently bounded LU tiles.

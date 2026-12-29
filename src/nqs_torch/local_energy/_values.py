@@ -229,7 +229,7 @@ def _packed_order(model, codes, bits, chunk_size, budget, *, sites=None):
     return order(codes, sites=sites), scratch
 
 
-def _ordered_reader(model, codes, chunk_size):
+def _ordered_reader(model, codes, chunk_size, *, graph=None):
     """Consume the ordered inference tiles once, in order, without per-tile counts."""
     if (
         (
@@ -242,9 +242,17 @@ def _ordered_reader(model, codes, chunk_size):
     ):
         return None
     groups = SpatialOrder.groups(codes, chunk_size)
+    replay = None
+    if graph is not None:
+        from .._kernels.native.cuda.local_energy.wavefunction_graph import ordered_spin_reader
+
+        replay = ordered_spin_reader(graph, model, codes, chunk_size)
 
     def evaluate(batch):
-        values = read(batch, cache={SpatialOrder: next(groups)})
+        group = next(groups)
+        if replay is not None and (logs := replay(batch, group)) is not None:
+            return logs
+        values = read(batch, cache={SpatialOrder: group})
         return model(batch) if values is None else values
 
     return evaluate
@@ -318,7 +326,7 @@ def _evaluate_packed(
         if (graph is None and decode_limit is None) or (
             decode_limit is not None and decode_limit >= chunk_size and available is not None
         ):
-            reader = _ordered_reader(model, ordered, chunk_size)
+            reader = _ordered_reader(model, ordered, chunk_size, graph=graph)
         with _inference_workspace(None if available is None else max(0, available - scratch)):
             logs = evaluate(ordered, chunk_size, capture=reader is None, reader=reader)[restore]
         if phase is not None:
