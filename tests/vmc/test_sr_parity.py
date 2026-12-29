@@ -338,7 +338,10 @@ def test_balanced_affine_adjoint_preserves_samples_and_retry_inputs(distributed_
         activations = right.clone()
         right.copy_(torch.ldexp(activations, -powers))
         expected = left.T @ activations
-        out = delta.new_full((m, n), -913)
+        # Flattened parameter views can begin at an odd FP64 offset.
+        pad = 1 if h in (960, 2048) else 2
+        storage = delta.new_full((m * n + 2 * pad,), -913)
+        out = storage[pad:-pad].view(m, n)
         budget = (m + n) * (18 * h + 4) + 16 * h + m * n // 512
         assert not adjoint_product_(out, delta, right, budget - 1)
         assert not adjoint_product_(out, delta[:-1], right[:-1], budget)
@@ -347,6 +350,7 @@ def test_balanced_affine_adjoint_preserves_samples_and_retry_inputs(distributed_
         assert (out == -913).all()
         assert adjoint_product_(out, delta, right, budget)
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert (storage[:pad] == -913).all() and (storage[-pad:] == -913).all()
 
     # One nonzero vanishes under equilibration. Retry using the original inputs.
     delta[:, 0] = 0

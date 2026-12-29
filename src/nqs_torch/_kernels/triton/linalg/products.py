@@ -107,7 +107,8 @@ def _digits(x, shift=None):
     return digits, powers
 
 
-@triton.jit(do_not_specialize=["rows", "cols", "lda"])
+# Share the compiled tile across fresh Grams, Cholesky updates and shifted output views.
+@triton.jit(do_not_specialize=["rows", "cols", "lda"], do_not_specialize_on_alignment=["out"])
 def _panel(
     out, x, y, a, b, xp, yp, flags, rows, cols, H, lda, LOWER: tl.constexpr, RETRY: tl.constexpr
 ):
@@ -123,7 +124,7 @@ def _panel(
             return
     row = i + tl.arange(0, 32)
     col = j + tl.arange(0, 16)
-    if lda is None:
+    if lda == 0:
         destination = out + row[:, None] * cols + col[None, :]
     else:
         destination = out + row[:, None] + col[None, :] * lda
@@ -141,7 +142,7 @@ def _panel(
             left = tl.load(x + row[:, None] * H + k[None, :])
             right = tl.load(y + col[None, :] * H + k[:, None])
             value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
-        if lda is None:
+        if lda == 0:
             tl.store(destination, value, old != old)
         else:
             tl.store(destination, old - value, valid)
@@ -149,7 +150,7 @@ def _panel(
         result, ok = _product(a, b, xp, yp, None, row, col, rows, cols, H, 32, 16)
         failed = tl.sum((valid & ~ok).to(tl.int32)) != 0
         tl.store(flags + slot, failed)
-        if lda is None:
+        if lda == 0:
             tl.store(destination, tl.where(ok, result, float("nan")), valid)
         elif not failed:
             # Leave a failed tile intact for one FP64 subtraction on retry.
@@ -157,7 +158,7 @@ def _panel(
             tl.store(destination, old - result, valid)
 
 
-def _panels(out, x, y, shift, grid, lda=None):
+def _panels(out, x, y, shift, grid, lda=0):
     m, h = x.shape
     a, xp = _digits(x, shift)
     b, yp = (a, xp) if shift is None else _digits(y, -shift)
@@ -183,7 +184,7 @@ def lower_product_(out, rows, workspace, *, subtract=False):
         return False
     with torch.cuda.device(rows.device):
         x = torch.nn.functional.pad(rows, (0, h - width)) if h != width else rows.contiguous()
-        _panels(out, x, x, None, grid, out.stride(1) if subtract else None)
+        _panels(out, x, x, None, grid, out.stride(1) if subtract else 0)
     return True
 
 
