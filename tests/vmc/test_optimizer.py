@@ -666,7 +666,7 @@ def test_vmc_reuses_dense_log_derivatives_without_bypassing_custom_force(monkeyp
 def test_p3_symmetric_gram_cg_blocks_nystrom_pipecgrr_and_implicit_dual():
     from nqs_torch._precision.failure import NumericalSolverError
     from nqs_torch.dynamics.solvers import recommend_solver
-    from nqs_torch.optimizer._gram import symmetric_gram
+    from nqs_torch.linalg import _symmetric_gram as symmetric_gram
     from nqs_torch.optimizer.solver import conjugate_gradient, pipelined_conjugate_gradient
 
     # 1. Symmetric Gram exact symmetry & FP64 oracle (also exercise tiled path)

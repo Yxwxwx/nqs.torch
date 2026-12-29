@@ -19,15 +19,15 @@ from nqs_torch._precision.runtime import compute_operand_bytes
 from nqs_torch.gradient._log_derivatives import LogDerivatives, flatten
 from nqs_torch.wavefunction import log_derivative_factors, real_log_derivatives
 
+from ..linalg import _symmetric_gram as symmetric_gram
 from ._bounded_sgd import BoundedSGD
 from ._diis import DIIS
 from ._gram import (
     GramLayout,
     implicit_dual_solve,
     sharded_dense_gram,
-    solve_shifted,
-    symmetric_gram,
 )
+from ._gram_solve import solve_shifted
 from ._ntk import factor_metadata, factored_minsr
 from ._qgt import QGT, diagonal_shift, operator_shift
 from ._rayleigh import RayleighMatrices

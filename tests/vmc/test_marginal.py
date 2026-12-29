@@ -41,7 +41,7 @@ def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
 @pytest.mark.gpu
 def test_column_pivot_inverse_on_current_stream(monkeypatch):
     from nqs_torch import _native
-    from nqs_torch.optimizer._gram import _inverse_pivot, pivot_operator
+    from nqs_torch.optimizer._gram_solve import _inverse_pivot, pivot_operator
 
     device = torch.device("cuda", torch.cuda.current_device())
     if torch.cuda.get_device_capability(device) != (8, 9):
@@ -81,7 +81,7 @@ def test_column_pivot_inverse_on_current_stream(monkeypatch):
 @pytest.mark.gpu
 def test_blocked_pivot_against_low_rank_inverse():
     from nqs_torch._dispatch import initial_moment_scope, use_column_gram
-    from nqs_torch.optimizer._gram import _blocked_potri, _inverse_pivot, pivot_operator
+    from nqs_torch.optimizer._gram_solve import _blocked_potri, _inverse_pivot, pivot_operator
 
     device = torch.device("cuda", torch.cuda.current_device())
     g = torch.Generator(device=device).manual_seed(618)
@@ -111,7 +111,7 @@ def test_blocked_pivot_against_low_rank_inverse():
 @pytest.mark.distributed
 def test_column_elimination_matches_explicit_design(distributed_device):
     from nqs_torch.gradient._amplitude import ColumnGram
-    from nqs_torch.optimizer._gram import solve_column_gram
+    from nqs_torch.optimizer._gram_solve import solve_column_gram
 
     torch.manual_seed(894)
     n, shift = 19, 0.04
@@ -144,7 +144,7 @@ def test_column_elimination_matches_explicit_design(distributed_device):
 @pytest.mark.distributed
 def test_column_correction_keeps_small_rhs_and_iteration_cap(distributed_device):
     from nqs_torch.gradient._amplitude import ColumnGram
-    from nqs_torch.optimizer._gram import solve_column_gram
+    from nqs_torch.optimizer._gram_solve import solve_column_gram
 
     g = torch.Generator(device=distributed_device).manual_seed(8901)
     n, k, shift = 17, 4, 0.002
@@ -173,7 +173,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
     from types import SimpleNamespace
 
     from nqs_torch.gradient._amplitude import ColumnGram
-    from nqs_torch.optimizer import MinSR, _excited_solver, _gram
+    from nqs_torch.optimizer import MinSR, _excited_solver, _gram_solve
 
     parallel = SampleParallel(dist.group.WORLD)
     torch.manual_seed(15)
@@ -192,7 +192,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         return matrix.clone()
 
     gram = ColumnGram(d @ d.mT, w, 1.0, materialize)
-    monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
+    monkeypatch.setattr(_gram_solve, "use_gram_refinement", lambda _: True)
     if parallel.rank:
         monkeypatch.setattr(_excited_solver, "pivot_operator", lambda _: pytest.fail)
     tangent = SimpleNamespace(
@@ -212,7 +212,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
             matrix + shift * torch.eye(21, device=d.device, dtype=d.dtype), rhs
         )
         if reject and parallel.rank:
-            from nqs_torch.optimizer._gram import solve_column_gram
+            from nqs_torch.optimizer._gram_solve import solve_column_gram
 
             def decline(*args, max_steps=0, refine=False):
                 return None if max_steps or solver == "cholesky" else solve_column_gram(*args)

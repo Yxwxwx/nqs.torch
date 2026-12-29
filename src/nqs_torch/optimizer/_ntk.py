@@ -23,7 +23,8 @@ from nqs_torch._wavefunction_factors import _factor_adjoint, _factor_gram_kernel
 from nqs_torch.gradient._log_derivatives import flatten
 from nqs_torch.memory import _inference_workspace
 
-from ._gram import GramLayout, _GramOverlap, select_gram_tile, solve_repeated_gram
+from ._gram import GramLayout, _GramOverlap, select_gram_tile
+from ._gram_solve import solve_repeated_gram
 from ._qgt import diagonal_shift, relative_shift
 from .solver import SolveResult, positive_definite, relative_residual
 

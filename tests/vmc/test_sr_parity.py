@@ -75,7 +75,7 @@ def test_repeated_gram_keeps_independent_rhs_and_retries(distributed_device, mon
 @torch.no_grad()
 def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_device, monkeypatch):
     from nqs_torch._dispatch import initial_moment_scope
-    from nqs_torch.optimizer import _gram, _ntk
+    from nqs_torch.optimizer import _gram_solve, _ntk
 
     for build in (
         lambda: MinSR(solver="refine32", preconditioner="jacobi"),
@@ -95,19 +95,19 @@ def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_devi
     )
     ref = torch.linalg.solve(matrix, rhs)
     saved = matrix.clone()
-    assert _gram.refine_gram(matrix, rhs, 1e-8, 8) is None
+    assert _gram_solve.refine_gram(matrix, rhs, 1e-8, 8) is None
     wide = rhs.new_empty(22528)
-    assert _gram.use_gram_refinement(wide) == _gram.use_gram_refinement(wide[:8192])
-    assert not _gram.use_gram_refinement(rhs.new_empty(22529))
+    assert _gram_solve.use_gram_refinement(wide) == _gram_solve.use_gram_refinement(wide[:8192])
+    assert not _gram_solve.use_gram_refinement(rhs.new_empty(22529))
     with initial_moment_scope(True):
-        assert not _gram.use_gram_refinement(wide)
-    monkeypatch.setattr(_gram, "use_gram_refinement", lambda _: True)
-    assert _gram.refine_gram(matrix, rhs, 1e-8, 1) is None
+        assert not _gram_solve.use_gram_refinement(wide)
+    monkeypatch.setattr(_gram_solve, "use_gram_refinement", lambda _: True)
+    assert _gram_solve.refine_gram(matrix, rhs, 1e-8, 1) is None
     singular = torch.ones((2, 2), dtype=torch.float64, device=distributed_device)
     singular.diagonal().add_(1e-12)
-    assert _gram.refine_gram(singular, rhs[:2], 1e-8, 8) is None
+    assert _gram_solve.refine_gram(singular, rhs[:2], 1e-8, 8) is None
     for scale in (1.0, 1e-200, 0.0):
-        direction, iterations = required(_gram.refine_gram(matrix, rhs * scale, 1e-8, 8))
+        direction, iterations = required(_gram_solve.refine_gram(matrix, rhs * scale, 1e-8, 8))
         assert 1 <= iterations <= 8
         torch.testing.assert_close(
             direction / (scale or 1), ref if scale else ref * 0, rtol=2e-12, atol=2e-12
@@ -115,7 +115,7 @@ def test_refine_gram_preserves_fp64_system_and_retries_together(distributed_devi
     assert torch.equal(matrix, saved)
     for reject in (False, True):
         if reject and parallel.rank:
-            monkeypatch.setattr(_gram, "refine_gram", lambda *_: None)
+            monkeypatch.setattr(_gram_solve, "refine_gram", lambda *_: None)
         actual, steps = _ntk._sample_coefficients(
             x @ x.T, weights, rhs, 0.17, 1, parallel, replica=MinSR(solver="refine32"), compact=True
         )
@@ -265,13 +265,13 @@ def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_d
 def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     distributed_device, monkeypatch
 ):
-    from nqs_torch.optimizer import _gram
+    from nqs_torch.optimizer import _gram_solve
 
     parallel = SampleParallel(dist.group.WORLD)
     n = 3616  # A final short panel.
     positions = torch.arange(n, dtype=torch.float64, device=distributed_device)
     rhs = positions.sin()
-    if not _gram.use_panel_cholesky(rhs[:, None].expand(n, n), rhs):
+    if not _gram_solve.use_panel_cholesky(rhs[:, None].expand(n, n), rhs):
         pytest.skip("Ada panel Cholesky")
     generator = torch.Generator(device=distributed_device).manual_seed(179)
     design = (
@@ -286,13 +286,13 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     normal = design.T @ design
     normal.diagonal().add_(shift)
     expected = (rhs - design @ torch.linalg.solve(normal, design.T @ rhs)) / shift
-    width = _gram.cholesky_panel_width(n)
-    assert _gram.cholesky_panel_width(8224) == _gram.cholesky_panel_width(22528) == 256
-    assert _gram.cholesky_panel_width(8225) == 256
-    assert _gram.cholesky_panel_width(22529) == _gram.cholesky_panel_width(8191) == 0
-    result = _gram._checked_panel_solve(matrix, rhs, width, 1e-8)
+    width = _gram_solve.cholesky_panel_width(n)
+    assert _gram_solve.cholesky_panel_width(8224) == _gram_solve.cholesky_panel_width(22528) == 256
+    assert _gram_solve.cholesky_panel_width(8225) == 256
+    assert _gram_solve.cholesky_panel_width(22529) == _gram_solve.cholesky_panel_width(8191) == 0
+    result = _gram_solve._checked_panel_solve(matrix, rhs, width, 1e-8)
     torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
-    assert _gram._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
+    assert _gram_solve._checked_panel_solve(matrix.T, rhs, width, 1e-18) is None
     assert torch.equal(matrix, saved) and torch.equal(rhs, positions.sin())
     # Removing repeated centers changes the row count between updates.
     shorter = design[:-31]
@@ -300,17 +300,17 @@ def test_replicated_cholesky_panels_verify_original_shift_and_retry(
     normal = shorter.T @ shorter
     normal.diagonal().add_(shift)
     expected_short = (target - shorter @ torch.linalg.solve(normal, shorter.T @ target)) / shift
-    actual = _gram._checked_panel_solve(matrix[:-31, :-31], target, 256, 1e-8)
+    actual = _gram_solve._checked_panel_solve(matrix[:-31, :-31], target, 256, 1e-8)
     torch.testing.assert_close(actual, expected_short, atol=1e-11, rtol=1e-11)
     private = matrix.T.clone()
     private[0, 0] = -1
-    assert _gram._solve_workspace(private, rhs) is None
+    assert _gram_solve._solve_workspace(private, rhs) is None
 
     def decline(*args):
         return None if parallel.rank == 0 else torch.zeros_like(rhs)
 
-    monkeypatch.setattr(_gram, "_checked_panel_solve", decline)
-    result, steps = _gram.solve_shifted(matrix, rhs, parallel, "cholesky", 1e-8, 1)
+    monkeypatch.setattr(_gram_solve, "_checked_panel_solve", decline)
+    result, steps = _gram_solve.solve_shifted(matrix, rhs, parallel, "cholesky", 1e-8, 1)
     assert steps == 1 and torch.equal(matrix, saved)
     torch.testing.assert_close(result, expected, atol=1e-11, rtol=1e-11)
 
