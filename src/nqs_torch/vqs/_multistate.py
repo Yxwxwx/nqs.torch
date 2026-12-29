@@ -366,7 +366,7 @@ class MultiState:
         if atomic_step:
             clones = sum(t.nbytes for t in model_tensors if t.device == device)
             clones += sum(g.nbytes for g in grads if g.device == device)
-            snapshot_bytes = clones + opt_live + sampler_bytes
+            snapshot_bytes = clones + storage.optimizer_snapshot + sampler_bytes
 
         layout = batch_layout(self, H, objective, params, n_samples, len(references))
         persistent = resident + tn_fixed + snapshot_bytes + update_bytes

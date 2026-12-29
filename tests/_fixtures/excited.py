@@ -95,6 +95,8 @@ class _FaultOptimizer(torch.optim.Optimizer):
                 raise RuntimeError("injected failure after partial update")
             if self.fail and self.mode == "nonfinite":
                 p.fill_(float("inf"))
+            if self.fail and self.mode == "history":
+                self.state[p]["history"] = [(torch.ones_like(p), p.new_tensor(float("nan")))]
         return loss
 
 

@@ -18,6 +18,7 @@ from nqs_torch.estimator import SpectrumAudit
 from nqs_torch.estimator._audit import _AuditOptions, _AuditSampling
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.hamiltonian._providers import _ActionOperator
+from nqs_torch.memory import _optimizer_tensors
 from nqs_torch.optimizer import solve_natural_gradient
 
 from ._loop import (
@@ -59,12 +60,8 @@ def _validate_module_and_optimizer_finite(
         check("parameter", name, param)
     for name, buf in model.named_buffers():
         check("buffer", name, buf)
-    state = getattr(optimizer, "state", None)
-    for entry in state.values() if isinstance(state, dict) else ():
-        if isinstance(entry, dict):
-            for key, value in entry.items():
-                if isinstance(value, torch.Tensor):
-                    check("optimizer state", key, value)
+    for name, tensor in _optimizer_tensors(optimizer):
+        check("optimizer state", name, tensor)
 
     for group in groups.values():
         valid = torch.stack([flag for _, _, flag in group]).tolist()

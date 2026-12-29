@@ -42,6 +42,11 @@ def test_live_optimizer_and_gradient_storage(monkeypatch, multi):
         live += head.re.nbytes
     for state in opt.state.values():
         live += sum(t.nbytes for t in state.values() if isinstance(t, torch.Tensor))
+    # Histories may share existing storage and retain a larger buffer via small views.
+    history = torch.zeros(256, dtype=pool.dtype)
+    opt.state[head.re]["history"] = [(history[:4], {"previous": history[4:8]})]
+    opt.state[head.re]["alias"] = pool[:1]
+    live += history.nbytes
     free = 8 << 20
     monkeypatch.setattr(memory, "available_memory", lambda *_: free)
     for cap in (free * 2, free // 2):
@@ -56,6 +61,12 @@ def test_live_optimizer_and_gradient_storage(monkeypatch, multi):
             plan = state._memory_plan
         assert plan is not None
         assert plan["effective_budget_bytes"] == min(cap, free + live)
+        model_bytes = sum(p.nbytes for p in net.parameters()) + pool.nbytes
+        extra = live - model_bytes - (head.re.nbytes if multi else 0)
+        assert plan["optimizer_bytes"] == extra
+        if multi:
+            # The independent rollback copy must still own the aliased optimizer buffer.
+            assert plan["snapshot_bytes"] == model_bytes + 2 * head.re.nbytes + extra + pool.nbytes
 
 
 def test_external_sampler_and_fixed_batch_workspace():

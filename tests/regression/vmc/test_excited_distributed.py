@@ -317,7 +317,11 @@ def _dist_worker(rank, world_size, store_path, out_queue):
 
         # R2 regression: single-rank partial update raise & nonfinite roll back ALL ranks atomically
         r2_rollbacks = {}
-        for mode_name, exp_exc in (("raise", RuntimeError), ("nonfinite", NumericalFailure)):
+        for mode_name, exp_exc in (
+            ("raise", RuntimeError),
+            ("nonfinite", NumericalFailure),
+            ("history", NumericalFailure),
+        ):
             torch.manual_seed(623)
             m_f = NNBF(space, hidden_sizes=(6,), n_determinants=1, dtype=torch.float64)
             p_orig = next(m_f.parameters()).detach().clone()
@@ -907,7 +911,7 @@ def test_distributed_multistate(tmp_path: Path):
         assert records[r]["nan_action_caught"], (
             f"[U6/P1-2] rank {r} missed single-rank apply_operator NaN coordination"
         )
-        for mode_name in ("raise", "nonfinite"):
+        for mode_name in ("raise", "nonfinite", "history"):
             rb = records[r]["r2_rollbacks"][mode_name]
             assert (
                 rb["caught"] and rb["drift"] == 0.0 and rb["iter"] == 0 and rb["opt_state_empty"]

@@ -1,5 +1,6 @@
 """Device-aware limits for memory used by VMC and independent estimators."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from time import perf_counter
 from typing import Literal
 
 import torch
+from torch.utils._pytree import tree_iter
 
 from ._backend import available_memory, is_nvidia
 
@@ -165,6 +167,21 @@ def _model_tensors(model):
     return (*model.parameters(), *model.buffers()) if isinstance(model, torch.nn.Module) else ()
 
 
+def _optimizer_tensors(optimizer) -> Iterator[tuple[object, torch.Tensor]]:
+    """Yield state tensors, including history buffers nested under one optimizer key."""
+    state = getattr(optimizer, "state", None)
+    if not isinstance(state, dict):
+        return
+    for entry in state.values():
+        for key, value in entry.items() if isinstance(entry, dict) else (("state", entry),):
+            if isinstance(value, torch.Tensor):
+                yield key, value
+            elif isinstance(value, (dict, list, tuple)):
+                for leaf in tree_iter(value):
+                    if isinstance(leaf, torch.Tensor):
+                        yield key, leaf
+
+
 @dataclass(frozen=True)
 class _TrainingStorage:
     resident: int
@@ -172,6 +189,7 @@ class _TrainingStorage:
     parameters: int
     gradients: int
     optimizer_live: int
+    optimizer_snapshot: int
     optimizer_lazy: int
     optimizer_unknown: bool
 
@@ -180,16 +198,7 @@ def _training_storage(device, tensors, parameters, gradients, optimizer) -> _Tra
     """Separate existing allocations from work still to allocate in the next step."""
     stores = _storages(device, tensors)
     resident = sum(stores.values())
-    buffers = _storages(
-        device,
-        (
-            value
-            for state in (() if optimizer is None else optimizer.state.values())
-            if isinstance(state, dict)
-            for value in state.values()
-            if isinstance(value, torch.Tensor)
-        ),
-    )
+    buffers = _storages(device, (t for _, t in _optimizer_tensors(optimizer)))
     stores.update(buffers)
     before_grad = sum(stores.values())
     stores.update(_storages(device, gradients))
@@ -201,6 +210,7 @@ def _training_storage(device, tensors, parameters, gradients, optimizer) -> _Tra
         allocated,
         param_bytes,
         allocated - before_grad,
+        before_grad - resident,
         sum(buffers.values()),
         lazy,
         unknown,
