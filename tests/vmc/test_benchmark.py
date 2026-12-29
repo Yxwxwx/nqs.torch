@@ -45,16 +45,26 @@ def test_benchmark_counts_cold_and_warm_steps_and_checks_regressions(tmp_path):
     old, new = tmp_path / "old.json", tmp_path / "new.json"
     old.write_text(json.dumps(dict(report, window_seconds=[1.0, 50.0, 1.0])))
 
-    def compare(**kwargs):
+    def compare(*options, **kwargs):
         new.write_text(json.dumps(dict(report, **kwargs)))
         return subprocess.run(
-            [sys.executable, tool, old, new, "--min-speedup", "1.2"],
+            [sys.executable, tool, old, new, "--min-speedup", "1.2", *options],
             capture_output=True,
             text=True,
         )
 
     good = compare(window_seconds=[0.5, 0.5, 20.0])
     assert good.returncode == 0 and "speedup=2" in good.stdout
+    slow_cold = dict(window_seconds=[0.5] * 3, warmup_seconds=report["warmup_seconds"] + 100)
+    assert compare(**slow_cold).returncode == 0
+    assert compare("--min-total-speedup", "1", **slow_cold).returncode == 1
+    assert compare("--min-total-speedup", "inf").returncode == 2
+    repeat = tmp_path / "repeat.json"
+    repeat.write_text(json.dumps(dict(report, window_seconds=[4.0] * 3)))
+    result = compare("--repeat", old, repeat, window_seconds=[0.5] * 3)
+    assert result.returncode == 1 and "speedup=1.125" in result.stdout
+    assert compare(runtime=dict(report["runtime"], triton="other")).returncode == 2
+    assert compare(peak_gpu_bytes=3).returncode == 2
     assert compare(window_seconds=[1, 1, 1]).returncode == 1
     assert compare(window_seconds=[1, 2, float("nan")]).returncode == 2
     assert compare(window_seconds=[1, 2]).returncode == 2

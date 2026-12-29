@@ -19,8 +19,16 @@ class RuntimeInfo(TypedDict):
     cuda: str | None
     capability: tuple[int, int] | None
     triton_available: bool
+    triton: str | None
     native_family: str | None
     native_status: str
+
+
+def _version(package: str) -> str | None:
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return None
 
 
 def runtime_info(device: torch.device | str = "cpu") -> RuntimeInfo:
@@ -39,17 +47,14 @@ def runtime_info(device: torch.device | str = "cpu") -> RuntimeInfo:
         from ._native import _FAMILY_BY_ARCH, native_status
 
         family, status = _FAMILY_BY_ARCH.get(arch), native_status(target)
-    try:
-        core = version("nqs-torch")
-    except PackageNotFoundError:
-        core = None
     return RuntimeInfo(
         device=str(target),
-        nqs_torch=core,
+        nqs_torch=_version("nqs-torch"),
         torch=str(torch.__version__),
         cuda=torch.version.cuda,
         capability=arch,
         triton_available=has_triton(),
+        triton=_version("triton"),
         native_family=family,
         native_status=status,
     )

@@ -79,3 +79,13 @@ The ratio is baseline divided by candidate median window time. Exit codes 0, 1 a
 a pass, a missed threshold and invalid or mismatched records, respectively. The tool checks
 the workload identifier, reported hardware and stack, counters, retries and updates affected by
 precision fallback. Choose the threshold from repeated runs on the target devices.
+
+For repeated comparisons, alternate launch order and supply each pair in baseline, candidate order.
+Use the same workload and settings throughout. The command below checks the median of paired hot
+ratios and the median of paired total ratios independently. Total time includes warmup exactly once.
+The thresholds are examples. Triton package versions must match when recorded.
+
+```bash
+python tools/check_performance.py base1.json new1.json --repeat base2.json new2.json \
+    --repeat base3.json new3.json --min-speedup 0.98 --min-total-speedup 0.98
+```

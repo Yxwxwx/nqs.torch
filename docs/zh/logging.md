@@ -75,3 +75,12 @@ python tools/check_performance.py baseline.json candidate.json --min-speedup 0.9
 速比为基线窗口耗时中位数除以候选窗口耗时中位数。退出码 0、1、2 分别表示通过、低于阈值、
 记录有误或不可比。工具核对任务标识、记录中的硬件与软件栈、计数、重试和受精度回退影响的步数。
 请在目标设备上重复实测后再确定阈值。
+
+重复测量时保持同一任务和配置，轮换实际运行顺序。命令中的每一对文件都按基线、候选的顺序传入。
+以下示例分别检查各对热运行速比的中位数与总时间速比的中位数。总时间包含一次预热，首步计入预热。
+阈值仅作演示。记录了 Triton 包版本时，比较双方的版本应一致。
+
+```bash
+python tools/check_performance.py base1.json new1.json --repeat base2.json new2.json \
+    --repeat base3.json new3.json --min-speedup 0.98 --min-total-speedup 0.98
+```
