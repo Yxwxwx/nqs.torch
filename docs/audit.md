@@ -19,6 +19,8 @@ print(report.estimate.spin_squared, report.mixing)
 
 Use `measure_spin` on a compatible spin space. Without a driver, call `nqs_torch.estimator.audit_subspace(H, states=model, ...)` with a single module, a sequence or a state collection. Supply the same `parallel` group on all workers. The default sampler is a fresh `GuidedMixture` with 2048 global draws. Pick a global count divisible by the total number of chains. Choose a seed disjoint from training or omit it to generate and record one. Replay requires the same input, parameters, partition and options.
 
+In distributed measurements, use the same sampling method, global sample count, seed, action and statistical settings, references and named observables on every rank. The count and seed can also be omitted on every rank. Observable insertion order may differ. Each name must still refer to the same physical operator. The check compares names and settings without copying the models or operators between ranks.
+
 ## Reading the result
 
 - `estimate` holds the physical Ritz solve, variances and requested observables. For three states, `values` contains $E_0,E_1,E_2, E_1-E_0, E_2-E_0, E_2-E_1$ in Hamiltonian units. `gaps` gives the final three entries. Roots are ordered by energy.

@@ -31,6 +31,7 @@ from nqs_torch.sampler import ExactSum, MeasureBatch
 
 from ._jackknife import (
     DEFAULT_DEGENERACY_GAP_TOL,
+    _all_gather_small,
     _jackknife_error,
 )
 from ._ritz import GeneralizedRitzResult as GeneralizedRitzResult
@@ -107,6 +108,15 @@ class SubspaceEstimate:
         if self.jackknife_energies is None:
             return None
         return _jackknife_error(self.jackknife_energies.sum(dim=-1))
+
+
+def _check_measurement(parallel: SampleParallel, **settings) -> None:
+    """Compare small global options before any rank chooses a reduction or a sampler."""
+    if parallel.group is not None:
+        for other in _all_gather_small(settings, parallel):
+            for key, value in settings.items():
+                if other[key] != value:
+                    raise ValueError(f"measurement option {key} must match on all ranks")
 
 
 def _wrap_states(states) -> tuple[Any, int]:
@@ -269,24 +279,44 @@ def estimate_subspace(
     """
     family, k = _wrap_states(states)
     device = model_device(family)
-    space = getattr(H, "space", getattr(family, "space", None))
-    if space is None:
-        raise ValueError("Hamiltonian or states must expose a Hilbert Space")
 
-    chunk_size = index(chunk_size)
-    if chunk_size < 1:
-        raise ValueError("chunk_size must be positive")
+    def prepare():
+        space = getattr(H, "space", getattr(family, "space", None))
+        if space is None:
+            raise ValueError("Hamiltonian or states must expose a Hilbert Space")
+        size = index(chunk_size)
+        if size < 1:
+            raise ValueError("chunk_size must be positive")
+        names = tuple(observables or ())
+        if not all(isinstance(name, str) for name in names):
+            raise TypeError("observable names must be strings")
+        return space, size, names if parallel.group is None else tuple(sorted(names))
+
     is_exact = getattr(sampling, "is_exact_sum", False)
-    stochastic = action_method != "exact" and action_threshold > 0
-    est_gen = torch.Generator(device=device).manual_seed(
-        (seed + 1000003 + 2 * parallel.rank) % (1 << 64)
-    )
     scope = (
         nullcontext()
         if coordinated() or parallel.group is None
         else coordination_scope(parallel, device)
     )
     with scope:
+        space, chunk_size, names = before_collective(prepare)
+        _check_measurement(
+            parallel,
+            heads=k,
+            sampling=type(sampling).__qualname__,
+            exact=is_exact,
+            samples=n_samples,
+            seed=seed,
+            action=(action_method, action_threshold, action_draws),
+            ritz=(rank_tol, require_full_rank),
+            statistics=(n_jackknife_blocks, degeneracy_gap_tol),
+            spin=(measure_spin, spin_operator is not None),
+            observables=names,
+        )
+        stochastic = action_method != "exact" and action_threshold > 0
+        est_gen = torch.Generator(device=device).manual_seed(
+            (seed + 1000003 + 2 * parallel.rank) % (1 << 64)
+        )
         batch, sampling_diag = _sample_rows(
             sampling, space, device, family, n_samples, seed, parallel, chunk_size
         )
@@ -424,8 +454,8 @@ def estimate_subspace(
         ritz_obs = {}
         raw_obs = {}
         if observables:
-            for name, op in observables.items():
-                raw_obs[name], ritz_obs[name], _ = observable(op)
+            for name in names:
+                raw_obs[name], ritz_obs[name], _ = observable(observables[name])
 
         jk = subspace_statistics(
             sampling_diag,

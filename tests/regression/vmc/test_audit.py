@@ -75,9 +75,29 @@ def test_distributed_audit_with_empty_rank_and_chain_partition(distributed_devic
         chain_ids=ids[mask],
         time_ids=t[mask],
     )
+    # Reordering two mappings must not sum unrelated operators into a single matrix.
+    identity = _DenseOp(h.space, np.eye(3))
+    ops = {"H": h, "I": identity} if p.rank % 2 else {"I": identity, "H": h}
     result = audit_subspace(
-        h, states=state, sampling=batch, parallel=p, reference_states=state, seed=333
+        h,
+        states=state,
+        sampling=batch,
+        parallel=p,
+        reference_states=state,
+        seed=333,
+        observables=ops,
     )
+    assert result.estimate.observables["I"].real.item() == pytest.approx(1)
+    assert result.estimate.observables["H"].real.item() == pytest.approx(result.values.item())
+    with pytest.raises(ValueError, match="observables"):
+        estimate_subspace(
+            h, states=state, sampling=batch, parallel=p, observables=ops if p.rank else None
+        )
+    with pytest.raises(ValueError, match="reference_states"):
+        audit_subspace(
+            h, states=state, sampling=batch, parallel=p, reference_states=state if p.rank else None
+        )
+
     means = np.array([np.mean((j + np.arange(4)) % 3) + 1 for j in range(8)])
     assert result.values.item() == pytest.approx(means.mean())
     assert result.root_covariance is not None and result.root_covariance.item() == pytest.approx(

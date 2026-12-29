@@ -23,7 +23,13 @@ from nqs_torch.sampler import ExactSum, GuidedMixture, MeasureBatch
 from nqs_torch.stats import SamplingStats
 from nqs_torch.stats._sampling import _sampling_panel
 
-from ._cross_state import SubspaceEstimate, _PhysicalSampler, _wrap_states, estimate_subspace
+from ._cross_state import (
+    SubspaceEstimate,
+    _check_measurement,
+    _PhysicalSampler,
+    _wrap_states,
+    estimate_subspace,
+)
 from ._jackknife import DEFAULT_DEGENERACY_GAP_TOL, _all_gather_small
 from ._spectrum import RootTracking, _spectrum, _track_roots, _uncertainty
 
@@ -166,24 +172,25 @@ def audit_subspace(
     critical values. They quantify measurement uncertainty at frozen parameters.
     Reference energies are used only after the physical Ritz solve.
     """
-    if not 0 < confidence < 1 or not isfinite(max_r_hat) or max_r_hat < 1:
-        raise ValueError("require 0 < confidence < 1 and finite max_r_hat >= 1")
-    if tolerance is not None and (
-        reference_energies is None or not isfinite(tolerance) or tolerance < 0
-    ):
-        raise ValueError("a finite nonnegative tolerance requires reference energies")
     exact = isinstance(sampling, ExactSum)
     supplied = isinstance(sampling, MeasureBatch)
-    if n_samples is not None and (
-        exact or supplied or isinstance(n_samples, bool) or index(n_samples) < 1
-    ):
-        raise ValueError("n_samples is a positive global count for a physical sampler only")
+
+    def validate(value):
+        if not 0 < confidence < 1 or not isfinite(max_r_hat) or max_r_hat < 1:
+            raise ValueError("require 0 < confidence < 1 and finite max_r_hat >= 1")
+        if tolerance is not None and (
+            reference_energies is None or not isfinite(tolerance) or tolerance < 0
+        ):
+            raise ValueError("a finite nonnegative tolerance requires reference energies")
+        if n_samples is not None and (
+            exact or supplied or isinstance(n_samples, bool) or index(n_samples) < 1
+        ):
+            raise ValueError("n_samples is a positive global count for a physical sampler only")
+        return None if value is None else index(value) % (1 << 64)
+
     source = "exact" if exact else "provided" if supplied else "fresh"
     family, k = _wrap_states(states)
     device = model_device(family)
-    if seed is None:
-        seed = parallel.broadcast_object(randbits(63) if parallel.rank == 0 else 0)
-    seed = index(seed) % (1 << 64)
     devices = [device] if device.type == "cuda" else []
 
     def freeze(model):
@@ -200,6 +207,21 @@ def audit_subspace(
         return freeze_wavefunction_module(module)
 
     with coordination_scope(parallel, device), torch.random.fork_rng(devices=devices):
+        seed = before_collective(validate, seed)
+        ref = before_collective(_reference, reference_energies, k, device)
+        _check_measurement(
+            parallel,
+            seed=seed,
+            confidence=confidence,
+            max_r_hat=max_r_hat,
+            tolerance=tolerance,
+            reference_energies=ref[:k].tolist()
+            if ref is not None and parallel.group is not None
+            else None,
+            reference_states=reference_states is not None,
+        )
+        if seed is None:
+            seed = parallel.broadcast_object(randbits(63) if parallel.rank == 0 else 0)
         frozen = before_collective(freeze, family)
         if sampling is None:
             sampler = GuidedMixture()
@@ -211,7 +233,6 @@ def audit_subspace(
             )
         else:
             sampler = before_collective(deepcopy, sampling)
-        ref = before_collective(_reference, reference_energies, k, device)
 
         def measure(model, policy, *, reference=False):
             return estimate_subspace(
