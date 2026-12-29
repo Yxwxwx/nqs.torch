@@ -111,6 +111,26 @@ def test_ci_fit_and_moving_node(distributed_device):
         with pytest.raises(ValueError, match="CI"):
             state.infidelity_and_grad(target * 0)
 
+    class RealLog(Signed):
+        def forward(self, x):
+            values = self.theta[x[:, 0]]
+            if (values < 0).any():
+                raise ValueError("cannot take the real log on this shard")
+            return values.log()
+
+    # Only the shard owning configuration 1 needs a complex log.
+    signed = RealLog(device)
+    state = FullSumState(
+        h.space, signed, parallel=parallel, configurations=support, max_row_entries=1
+    )
+    loss, (grad,) = state.infidelity_and_grad(target)
+    values = signed.theta[support[:, 0]].to(target)
+    ref = 1 - torch.vdot(values / values.norm(), target / target.norm()).abs().square()
+    torch.testing.assert_close(loss, ref, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(
+        grad, torch.autograd.grad(ref, signed.theta)[0], rtol=1e-11, atol=1e-12
+    )
+
 
 @pytest.mark.distributed
 def test_train_ci_column(distributed_device):

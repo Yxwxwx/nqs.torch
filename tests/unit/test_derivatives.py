@@ -161,11 +161,25 @@ def test_full_sum_amplitude_vjp_includes_moving_nodes():
 
         def forward(self, x):
             x = self.amplitude(x, log_scale=x.new_zeros((), dtype=torch.float64))
-            return x.abs().log()
+            if (x < 0).any():
+                raise ValueError("negative amplitude has no real logarithm")
+            return x.log()
 
-    state = FullSumState(H.space, Wavefunction())
+    model = Wavefunction()
+    state = FullSumState(H.space, model)
     energy, (derivative,) = state.expect_and_grad(H)
     assert energy.item() == 0 and derivative.item() == -4
+    with torch.no_grad():
+        model.theta.fill_(-0.5)
+    samples = state.sample()
+    assert samples.log_psi is not None
+    torch.testing.assert_close(
+        samples.log_psi.exp(), torch.tensor([1, -0.5], dtype=torch.complex128)
+    )
+    energy, (derivative,) = state.expect_and_grad(H)
+    ref = -4 * model.theta / (1 + model.theta.square())
+    torch.testing.assert_close(energy.real, ref)
+    torch.testing.assert_close(derivative, torch.autograd.grad(ref, model.theta)[0])
 
 
 def test_sample_counts_and_weights_represent_occurrences():

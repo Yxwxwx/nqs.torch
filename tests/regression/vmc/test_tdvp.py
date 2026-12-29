@@ -479,7 +479,7 @@ def test_u1_weighted_target_and_solvers():
     assert sol_bad.residual <= 1e-10
 
 
-def test_u2_amplitude_node_and_nonkahler_counterexample():
+def test_u2_amplitude_node_and_nonkahler_counterexample(monkeypatch):
     # Part 1: Moving-node oracle psi = (1, x + i y), H = sigma_x at x = y = 0 -> (xdot, ydot) = (0, -1)
     H_x = _build_single_spin_op(1.0, 0.0, 0.0)
 
@@ -558,6 +558,18 @@ def test_u2_amplitude_node_and_nonkahler_counterexample():
     np.testing.assert_allclose(
         t_amp.adjoint(target).numpy(), t_log.adjoint(target).numpy(), atol=1e-12
     )
+
+    def unavailable_log(x):
+        raise ValueError("outside the domain of the log representation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node_model, "forward", unavailable_log)
+        recovered = state.rayleigh_data(H_x)
+        assert not recovered.has_node
+        tangent = FullSumTangentMap(state, recovered)
+        torch.testing.assert_close(
+            tangent.adjoint(target), t_amp.adjoint(target), rtol=0, atol=1e-12
+        )
 
     # Part 2: Non-Kähler restricted-manifold counterexample
     # z(theta) = (cos theta, exp(i theta) sin theta), H = sigma_z, theta = pi/4

@@ -1,6 +1,7 @@
 """Deterministic Rayleigh quotient with a bounded sector enumeration."""
 
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from operator import index
@@ -8,8 +9,12 @@ from operator import index
 import torch
 
 from nqs_torch._dispatch import use_nvidia_csr, validate_execution
-from nqs_torch._precision.failure import before_collective, coordination_scope
-from nqs_torch._wavefunction import check_wavefunction_values, model_device, wavefunction_logs
+from nqs_torch._precision.failure import (
+    before_collective,
+    coordinated,
+    coordination_scope,
+)
+from nqs_torch._wavefunction import check_wavefunction_values, model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
@@ -20,6 +25,7 @@ from nqs_torch.hilbert._configuration import bounded_dimension, lookup_packed, p
 from nqs_torch.sampler import SampleBatch
 from nqs_torch.wavefunction import prepare_log_adjoint
 
+from ._full_sum_amplitudes import evaluate, from_logs
 from ._full_sum_operator import apply_csr, build_csr
 
 
@@ -35,6 +41,7 @@ class FullSumEvaluation:
     energy: torch.Tensor
     variance: torch.Tensor
     has_node: bool
+    amplitude_fallback: bool = False
 
 
 class FullSumState:
@@ -154,140 +161,16 @@ class FullSumState:
         self._cached_configs = (device, x)
         return x
 
-    def _amplitude_eval(self, amplitude_fn, x, log_scale):
-        if not len(x):
-            return x.new_empty(0, dtype=torch.complex128)
-        parts = [
-            check_wavefunction_values(amplitude_fn(batch, log_scale=log_scale), batch)
-            for batch in x.split(self.chunk_size)
-        ]
-        values = torch.cat(parts)
-        return values.to(torch.complex128 if values.is_complex() else torch.float64)
-
     def _samples(self):
-        samples, amplitude, scale, has_node = self._local_samples()
-        # Empty ranks use complex128 without calling the model. Match their
-        # collective width even when a nonempty rank returns real amplitudes.
-        if self._counts[-1] == 0:
-            amplitude = amplitude.to(torch.complex128)
-        return samples, amplitude, scale, has_node
-
-    def _local_samples(self):
-        # Keep one configuration allocation in the budget and leave public samples mutable.
         self._gradient_states = None
-        x = self._configurations(model_device(self.model))
-        amplitude_fn = getattr(self.model, "amplitude", None)
-        logs = None
-        use_amplitude_direct = False
-        if amplitude_fn is not None:
-            try:
-                logs = before_collective(wavefunction_logs, self.model, x, self.chunk_size)
-            except (ValueError, RuntimeError):
-                use_amplitude_direct = True
-        else:
-            logs = before_collective(wavefunction_logs, self.model, x, self.chunk_size)
-
-        if not use_amplitude_direct and logs is not None:
-            nonzero = logs.real != -torch.inf
-            bad_real = logs.real.isnan() | logs.real.isposinf()
-            bad_imag = (
-                (~logs.imag.isfinite() & nonzero)
-                if logs.is_complex()
-                else torch.zeros_like(bad_real)
-            )
-            local_invalid = (bad_real | bad_imag).any()
-            local_has_node = (~nonzero).any()
-            peak = logs.real.max() if len(x) else logs.real.new_full((), -torch.inf)
-            if self.parallel.group is None:
-                scale = peak
-                invalid_f, has_node_f, peak_bad_f = torch.stack(
-                    (local_invalid, local_has_node, ~peak.isfinite())
-                ).tolist()
-                invalid = bool(invalid_f) or bool(peak_bad_f)
-                has_node = bool(has_node_f)
-            else:
-                stats = self.parallel.max_(
-                    torch.stack(
-                        (
-                            peak.to(torch.float64),
-                            local_invalid.to(torch.float64),
-                            local_has_node.to(torch.float64),
-                        )
-                    )
-                )
-                scale = stats[0]
-                peak_val, invalid_val, has_node_val = stats.tolist()
-                invalid = bool(invalid_val) or not (
-                    peak_val == peak_val and abs(peak_val) < float("inf")
-                )
-                has_node = bool(has_node_val)
-            if invalid:
-                if amplitude_fn is not None:
-                    use_amplitude_direct = True
-                else:
-                    raise ValueError("enumeration needs a finite, nonzero wavefunction")
-            elif has_node and amplitude_fn is not None:
-                amplitude = self._amplitude_eval(amplitude_fn, x, scale.detach())
-                amp_bad = ~torch.isfinite(amplitude).all()
-                if self.parallel.group is not None:
-                    amp_bad = bool(self.parallel.max_(amp_bad.to(torch.int64)).item())
-                else:
-                    amp_bad = bool(amp_bad.item())
-                if amp_bad:
-                    raise ValueError("model.amplitude returned nonfinite values")
-                samples = SampleBatch(x, weights=amplitude.abs().square(), log_psi=logs)
-                return samples, amplitude, scale, True
-            else:
-                samples, amplitude, scale = self._amplitudes(x, logs, scale)
-                return samples, amplitude, scale, has_node
-
-        # Fallback when model.forward cannot represent a node cleanly but model.amplitude can.
-        assert amplitude_fn is not None
-        raw = self._amplitude_eval(amplitude_fn, x, 0.0)
-        abs_raw = raw.abs()
-        local_bad = ~torch.isfinite(raw).all()
-        local_max = abs_raw.max() if len(x) else abs_raw.new_zeros(())
-        if self.parallel.group is None:
-            peak_amp = local_max
-            invalid = bool(local_bad.item())
-        else:
-            stats = self.parallel.max_(
-                torch.stack((local_max.to(torch.float64), local_bad.to(torch.float64)))
-            )
-            peak_amp = stats[0]
-            invalid = bool(stats[1].item())
-        if invalid or not torch.isfinite(peak_amp) or peak_amp <= 0:
-            raise ValueError("enumeration needs a finite, nonzero wavefunction")
-        scale = peak_amp.log()
-        amplitude = self._amplitude_eval(amplitude_fn, x, scale.detach())
-        has_node = bool(
-            self.parallel.max_((amplitude.abs() == 0).any().to(torch.int64)).item()
-            if self.parallel.group is not None
-            else (amplitude.abs() == 0).any().item()
-        )
-        safe_logs = torch.where(
-            amplitude.abs() > 0,
-            amplitude.to(torch.complex128).log() + scale
-            if amplitude.is_complex()
-            else amplitude.abs().log() + scale,
-            torch.full_like(
-                amplitude,
-                complex(-torch.inf, 0.0) if amplitude.is_complex() else -torch.inf,
-            ),
-        )
-        samples = SampleBatch(x, weights=amplitude.abs().square(), log_psi=safe_logs)
-        return samples, amplitude, scale, has_node
-
-    def _amplitudes(self, x, logs, scale):
-        if logs.is_complex():
-            zero = logs.real == -torch.inf
-            safe_imag = torch.where(zero, torch.zeros_like(logs.imag), logs.imag)
-            safe_logs = torch.complex(logs.real, safe_imag)
-            amplitude = (safe_logs - scale).exp()
-        else:
-            amplitude = (logs - scale).exp()
-        samples = SampleBatch(x, weights=amplitude.abs().square(), log_psi=logs)
-        return samples, amplitude, scale
+        device = model_device(self.model)
+        with (
+            nullcontext()
+            if self.parallel.group is None or coordinated()
+            else coordination_scope(self.parallel, device)
+        ):
+            x = before_collective(self._configurations, device)
+            return evaluate(self.model, x, self.chunk_size, self.parallel)
 
     def _available(self):
         # Padded complex all-gather needs one entry even for an empty rank.
@@ -403,11 +286,11 @@ class FullSumState:
 
     @torch.no_grad()
     def _evaluate(self, H):
-        samples, amplitude, scale, has_node = self._samples()
+        samples, amplitude, scale, has_node, fallback = self._samples()
         samples, amplitude, scale, applied, norm, energy = self._rayleigh(
             H, samples, amplitude, scale
         )
-        return samples, amplitude, scale, applied, norm, energy, has_node
+        return samples, amplitude, scale, applied, norm, energy, has_node, fallback
 
     def _rayleigh(self, H, samples, amplitude, scale):
         across = self.parallel.gather_vector(amplitude, self._counts)
@@ -425,7 +308,7 @@ class FullSumState:
     @torch.no_grad()
     def normalized_state(self):
         """Return (configurations, normalized amplitude z, detached log_scale, has_node)."""
-        samples, amplitude, scale, has_node = self._samples()
+        samples, amplitude, scale, has_node, _ = self._samples()
         norm_sq = amplitude.abs().square().sum()
         total_norm = self.parallel.sum_(norm_sq).real
         if not torch.isfinite(total_norm) or total_norm <= 0:
@@ -436,7 +319,7 @@ class FullSumState:
     @torch.no_grad()
     def rayleigh_data(self, H) -> FullSumEvaluation:
         """Return normalized state, H|z>, energy <z|H|z>, Var(H), log_scale and node flag."""
-        samples, amplitude, scale, applied, norm, energy, has_node = self._evaluate(H)
+        samples, amplitude, scale, applied, norm, energy, has_node, fallback = self._evaluate(H)
         inv_sqrt_norm = norm.rsqrt()
         z = amplitude * inv_sqrt_norm
         hz = applied * inv_sqrt_norm
@@ -451,6 +334,7 @@ class FullSumState:
             energy=energy,
             variance=variance,
             has_node=has_node,
+            amplitude_fallback=fallback,
         )
 
     def expect(self, H):
@@ -494,9 +378,7 @@ class FullSumState:
         if isinstance(matrix, torch.Tensor):
             self._gradient_states = x
         scale = self.parallel.max_(logs.real.max().clone())
-        _, amplitude, _, applied, norm, energy = self._rayleigh(
-            H, *self._amplitudes(x, logs, scale)
-        )
+        _, amplitude, _, applied, norm, energy = self._rayleigh(H, *from_logs(x, logs, scale))
         cotangent = (2 / norm) * (applied - energy.real * amplitude) * amplitude.conj()
         assert adjoint is not None
         gradient = self.parallel.sum_(adjoint(cotangent))
@@ -511,9 +393,9 @@ class FullSumState:
         joint = self._joint_grad(H)
         if joint is not None:
             return joint
-        samples, amplitude, scale, applied, norm, energy, has_node = self._evaluate(H)
+        samples, amplitude, scale, applied, norm, energy, has_node, fallback = self._evaluate(H)
         force = 2 * (applied - energy.real * amplitude) / norm
-        return energy, self._pullback(samples, amplitude, scale, has_node, force)
+        return energy, self._pullback(samples, amplitude, scale, has_node or fallback, force)
 
     def infidelity_and_grad(self, target):
         """Return one minus squared normalized CI overlap and its real-parameter gradient.
@@ -522,7 +404,7 @@ class FullSumState:
         The training loss is invariant to a global complex phase.
         """
         with torch.no_grad():
-            samples, amplitude, scale, has_node = self._samples()
+            samples, amplitude, scale, has_node, fallback = self._samples()
             target = torch.as_tensor(target, dtype=torch.complex128, device=amplitude.device)
             invalid = target.shape != (self._dimension,)
             if self.parallel.max_(target.real.new_tensor(int(invalid))):
@@ -544,10 +426,10 @@ class FullSumState:
             ref_norm, norm = stats[1:].real
             fidelity = overlap.abs().square() / ref_norm / norm
             force = (2 / norm) * (fidelity * amplitude - ref * overlap / ref_norm)
-        return 1 - fidelity, self._pullback(samples, amplitude, scale, has_node, force)
+        return 1 - fidelity, self._pullback(samples, amplitude, scale, has_node or fallback, force)
 
-    def _pullback(self, samples, amplitude, scale, has_node, force):
-        if not has_node:
+    def _pullback(self, samples, amplitude, scale, use_amplitude, force):
+        if not use_amplitude:
             call = self.model
             force = force * amplitude.conj()
         else:

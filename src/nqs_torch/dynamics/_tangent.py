@@ -62,7 +62,7 @@ class FullSumTangentMap:
         self.n_parameters = sum(p.numel() for p in self._live_parameters)
 
         amplitude_fn = getattr(self.model, "amplitude", None)
-        if evaluation.has_node:
+        if evaluation.has_node or evaluation.amplitude_fallback:
             if amplitude_fn is None:
                 raise ValueError("differentiation at a node requires model.amplitude")
             self.mode = "amplitude"
