@@ -245,8 +245,8 @@ def test_spin_amplitude_derivatives_and_nodes():
         spin_model(space, 1)
 
 
-def test_adjacent_prefixes_and_full_sequence_readout(monkeypatch):
-    from nqs_torch.models.transformer import _Decoder, _prefix_tree
+def test_adjacent_prefixes():
+    from nqs_torch.models.transformer import _prefix_tree
 
     tokens = torch.tensor([[3, 1, 2, 0], [3, 1, 2, 0], [3, 1, 0, 0], [3, 2, 0, 0], [3, 1, 2, 0]])
     positions, depth, links = _prefix_tree(tokens)
@@ -258,12 +258,23 @@ def test_adjacent_prefixes_and_full_sequence_readout(monkeypatch):
             representative = int(positions[links[i, j]]) // 4
             assert torch.equal(tokens[i, : j + 1], tokens[representative, : j + 1])
 
-    if not torch.cuda.is_available():
-        return
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_full_sequence_tree_readout(monkeypatch):
+    from nqs_torch.models.transformer import _Decoder
+
+    class ScaledLinear(torch.nn.Linear):
+        def forward(self, input):
+            return super().forward(input) * 0.375
+
     torch.manual_seed(1247)
     model = SpinAdaptedTransformer(
         orbitals(14, 22, 0), two_s=0, d_model=128, n_heads=4, n_layers=2, tail_hidden=32
     ).cuda()
+    decoder = model.spatial.amplitude_model
+    decoder.blocks[0].qkv = ScaledLinear(128, 384, device="cuda", dtype=torch.float64)
+    assert not decoder.can_fuse_projections()
     x = torch.tensor([3] * 8 + [1, 2] * 3)[torch.rand(3600, 14).argsort(1)].cuda()
     calls = []
     readout = _Decoder.tree_readout
@@ -275,7 +286,7 @@ def test_adjacent_prefixes_and_full_sequence_readout(monkeypatch):
     monkeypatch.setattr(_Decoder, "tree_readout", record)
     with torch.no_grad():
         fast = model.amplitude(x)
-        if torch.cuda.get_device_capability() == (7, 0):
+        if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
             pytest.importorskip("triton")
             assert len(calls) == 1
         calls.clear()

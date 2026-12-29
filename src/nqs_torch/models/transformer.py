@@ -149,18 +149,25 @@ class _Decoder(nn.Module):
         self.blocks = nn.ModuleList(_Block(width, heads, hidden, factory) for _ in range(layers))
         self.head = nn.Sequential(nn.LayerNorm(width, **factory), nn.Linear(width, dim, **factory))
 
-    def can_fuse_projections(self):
+    def can_fuse_projections(self, *, call_linear=False):
         if not has_plain_tree(self):
             return False
         if type(self.head) is not nn.Sequential or len(self.head) != 2:
             return False
+
+        def supports(linear):
+            # Only the path that calls each layer may retain a custom forward.
+            return isinstance(linear, nn.Linear) if call_linear else type(linear) is nn.Linear
+
         pairs = [tuple(self.head)]
         for block in self.blocks:
-            block = cast(_Block, block)
+            if type(block) is not _Block or not supports(block.output):
+                return False
             mlp = block.mlp
             if (
                 type(mlp) is not nn.Sequential
                 or len(mlp) != 4
+                or not supports(mlp[3])
                 or type(mlp[2]) is not nn.GELU
                 or mlp[2].approximate != "none"
             ):
@@ -171,7 +178,7 @@ class _Decoder(nn.Module):
             and norm.normalized_shape == (self.width,)
             and norm.weight is not None
             and norm.bias is not None
-            and type(linear) is nn.Linear
+            and supports(linear)
             and linear.bias is not None
             for norm, linear in pairs
         )
@@ -255,7 +262,7 @@ class _Decoder(nn.Module):
         x = (self.tokens(ids) + self.position(depth))[:, None]
         attend = partial(tree_attention, links=links, positions=positions.int())
         for block in self.blocks:
-            x, _ = block(x, prefix_attention=attend)
+            x, _ = block(x, prefix_attention=attend, project=_reference_projection)
         hidden = self.head[0](x[:, 0])
         return self.head[1](hidden)[links[:, :-1]], hidden[links[:, -1]]
 
@@ -660,8 +667,11 @@ class Transformer(Autoregressive):
             and not torch.is_autocast_enabled()
             and not torch.cuda.is_current_stream_capturing()
             and precision_identity() is None
-            and self._can_reuse_decoder()
-            and all(type(block) is _Block for block in decoder.blocks)
+            and type(self) is Transformer
+            and type(decoder.tokens) is _TokenEmbedding
+            and type(decoder.position) is nn.Embedding
+            and has_plain_forward(self)
+            and decoder.can_fuse_projections(call_linear=True)
         ):
             return decoder.tree_readout(tokens)
         hidden, _ = decoder.decode(tokens, hidden=True)

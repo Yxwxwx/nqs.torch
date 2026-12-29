@@ -705,14 +705,19 @@ def use_triton_prefix_attention(device, execution, head_width, length):
 
 
 def use_triton_tree_attention(tokens, execution, width, heads):
-    """Use the Volta FP64 prefix tree for large batches with short sequences."""
+    """Materialize shared ancestors for large FP64 inference batches."""
     rows, length = tokens.shape
     return (
         rows >= 1024
         and 9 <= length <= 33
         and 32 <= width <= 128
         and rows * length * (3 * width) < 2**31
-        and use_triton_prefix_attention(tokens.device, execution, width // heads, length)
+        and width // heads <= 32
+        and use_nvidia_triton(tokens.device, execution)
+        and (
+            is_volta(tokens.device)
+            or (nvidia_arch(tokens.device) == (8, 9) and not _INITIAL_MOMENTS.get())
+        )
     )
 
 
