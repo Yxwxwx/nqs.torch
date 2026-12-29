@@ -1,12 +1,15 @@
 """The weighted real-parameter quantum geometric tensor."""
 
 from math import isfinite
+from typing import Self
 
 import torch
+from numpy.typing import ArrayLike
+from torch import Tensor
 
 from nqs_torch.distributed import SampleParallel
 
-from .solver import SolveResult, positive_definite, relative_residual, spectral_solve
+from .solver import SolveResult, _SNRFilter, positive_definite, relative_residual, spectral_solve
 
 
 def diagonal_shift(value, *, allow_zero=False):
@@ -44,10 +47,21 @@ def diagonal_scale(value):
     return float(value)
 
 
+type _Diagonal = Tensor | ArrayLike | None
+
+
 class QGT:
     """Factored QGT from local log derivatives [B,P] and globally normalized weights."""
 
-    def __init__(self, jacobian, weights, *, parallel=SampleParallel()):
+    parallel: SampleParallel
+    design: Tensor
+    weights: Tensor | None
+    n_parameters: int
+    complex: bool
+
+    def __init__(
+        self, jacobian: Tensor, weights: Tensor, *, parallel: SampleParallel = SampleParallel()
+    ) -> None:
         if (
             jacobian.ndim != 2
             or weights.shape != (len(jacobian),)
@@ -70,7 +84,13 @@ class QGT:
             self.complex = False
 
     @classmethod
-    def from_design(cls, design, *, parallel=SampleParallel(), complex_rows=True):
+    def from_design(
+        cls,
+        design: Tensor,
+        *,
+        parallel: SampleParallel = SampleParallel(),
+        complex_rows: bool = True,
+    ) -> Self:
         """Wrap an already-centered realified design matrix [R, P] for shared dual/dense solves."""
         if design.ndim != 2 or design.dtype != torch.float64:
             raise ValueError("QGT.from_design expects a 2D FP64 realified design matrix [R, P]")
@@ -82,7 +102,8 @@ class QGT:
         obj.complex = bool(complex_rows)
         return obj
 
-    def relative_shift(self, coefficient, local_samples=None):
+    def relative_shift(self, coefficient: float, local_samples: int | None = None) -> float:
+        """Scale damping by the global trace per sample before complex row splitting."""
         if local_samples is None:
             local_samples = len(self.design) // (2 if self.complex else 1)
         trace = torch.linalg.vector_norm(self.design).square()
@@ -91,11 +112,17 @@ class QGT:
         ).tolist()
         return relative_shift(coefficient, total, count)
 
-    def diagonal(self):
+    def diagonal(self) -> Tensor:
         """Return the global diagonal diag(G) without materializing P-by-P."""
         return self.parallel.sum_(self.design.square().sum(0))
 
-    def regularization_diagonal(self, *, diag_shift=0.0, diag_scale=0.0, diag_regularization=None):
+    def regularization_diagonal(
+        self,
+        *,
+        diag_shift: float = 0.0,
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+    ) -> Tensor:
         """Build the real diagonal regularization vector r = λ + ρ diag(G) + r_extra."""
         shift = diagonal_shift(diag_shift, allow_zero=True)
         scale = diagonal_scale(diag_scale)
@@ -117,7 +144,14 @@ class QGT:
             reg.add_(extra)
         return reg
 
-    def matvec(self, vector, *, diag_shift=0.0, diag_scale=0.0, diag_regularization=None):
+    def matvec(
+        self,
+        vector: Tensor,
+        *,
+        diag_shift: float = 0.0,
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+    ) -> Tensor:
         """Apply the global real covariance matrix and optional diagonal regularization."""
         X = self.design
         result = self.parallel.sum_(X.T @ (X @ vector))
@@ -128,25 +162,27 @@ class QGT:
         )
         return result + reg * vector
 
-    def dense(self, *, memory_budget_bytes=1 << 28):
+    def dense(self, *, memory_budget_bytes: int = 1 << 28) -> Tensor:
         """Materialize the symmetric P-by-P matrix within the requested budget."""
         if self.n_parameters**2 * 8 > memory_budget_bytes:
             raise MemoryError("dense QGT exceeds the parameter-space memory budget")
         return self.parallel.sum_(self.design.T @ self.design)
 
-    def solve(self, gradient, *, diag_shift=1e-3, memory_budget_bytes=1 << 28):
+    def solve(
+        self, gradient: Tensor, *, diag_shift: float = 1e-3, memory_budget_bytes: int = 1 << 28
+    ) -> SolveResult:
         """Solve (S + λ I)d = gradient with a checked Cholesky factorization."""
         return self._solve_regularized(gradient, diagonal_shift(diag_shift), memory_budget_bytes)
 
     def solve_rhs(
         self,
-        rhs,
+        rhs: Tensor,
         *,
-        diag_shift=1e-3,
-        diag_scale=0.0,
-        diag_regularization=None,
-        memory_budget_bytes=1 << 28,
-    ):
+        diag_shift: float = 1e-3,
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+        memory_budget_bytes: int = 1 << 28,
+    ) -> SolveResult:
         """Solve (G + diag(r)) v = rhs with Cholesky, requiring strictly positive r."""
         reg = self.regularization_diagonal(
             diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
@@ -168,17 +204,17 @@ class QGT:
 
     def solve_spectral(
         self,
-        rhs,
+        rhs: Tensor,
         *,
-        diag_shift=0.0,
-        diag_scale=0.0,
-        diag_regularization=None,
-        hard_cutoff=0.0,
-        smooth_cutoff=0.0,
-        snr_filter=None,
-        memory_budget_bytes=1 << 28,
-        return_spectrum=False,
-    ):
+        diag_shift: float = 0.0,
+        diag_scale: float = 0.0,
+        diag_regularization: _Diagonal = None,
+        hard_cutoff: float = 0.0,
+        smooth_cutoff: float = 0.0,
+        snr_filter: _SNRFilter | None = None,
+        memory_budget_bytes: int = 1 << 28,
+        return_spectrum: bool = False,
+    ) -> SolveResult:
         """Solve (G + diag(r)) v = rhs using rank-aware symmetric eigendecomposition."""
         reg = self.regularization_diagonal(
             diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
@@ -194,14 +230,14 @@ class QGT:
             return_spectrum=return_spectrum,
         )
 
-    def realify_euclidean(self, residual):
+    def realify_euclidean(self, residual: Tensor) -> Tensor:
         """Realify a target already in the Euclidean residual space (no extra sqrt(W))."""
         if self.complex:
             imaginary = residual.imag if residual.is_complex() else torch.zeros_like(residual)
             return torch.cat((residual.real, imaginary))
         return residual.real
 
-    def realify(self, target):
+    def realify(self, target: Tensor) -> Tensor:
         """Realify a complex or real sample target weighted by sqrt(W), with no factor of 2."""
         if self.weights is None:
             raise ValueError(
@@ -210,19 +246,16 @@ class QGT:
         residual = self.weights.sqrt() * target
         return self.realify_euclidean(residual)
 
-    def rhs_euclidean(self, residual):
+    def rhs_euclidean(self, residual: Tensor) -> Tensor:
         """Return Xᵀ q for a target already in the Euclidean residual space."""
         epsilon = self.realify_euclidean(residual)
         return self.parallel.sum_(self.design.T @ epsilon)
 
-    def rhs(self, target):
+    def rhs(self, target: Tensor) -> Tensor:
         """Return Re(Dᴴ W target) for a frozen sample target, with no factor of 2."""
         epsilon = self.realify(target)
         return self.parallel.sum_(self.design.T @ epsilon)
 
-    def force(self, centered_energy):
+    def force(self, centered_energy: Tensor) -> Tensor:
         """Return the real parameter-space energy gradient for frozen local energies."""
         return self.rhs(2 * centered_energy)
-
-    def _epsilon(self, centered_energy):
-        return self.realify(2 * centered_energy)

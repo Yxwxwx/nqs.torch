@@ -1,12 +1,17 @@
 """Linear solvers with explicit true residual checks."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 
 import torch
+from torch import Tensor
 
 from nqs_torch._dispatch import use_triangular_solve
 from nqs_torch._precision.failure import NumericalSolverError
+
+type _Matvec = Callable[[Tensor], Tensor]
+type _SNRFilter = Callable[[Tensor, Tensor, Tensor], Tensor]
 
 
 @dataclass(frozen=True)
@@ -27,12 +32,12 @@ class SolveResult:
     residual_check_reason: str | None = None
 
 
-def relative_residual_tensor(apply, x, rhs):
+def relative_residual_tensor(apply: _Matvec, x: Tensor, rhs: Tensor) -> Tensor:
     """Compute relative linear residual as a 0-D tensor without host synchronization."""
     return relative_norm(apply(x) - rhs, rhs)
 
 
-def relative_norm(error, rhs):
+def relative_norm(error: Tensor, rhs: Tensor) -> Tensor:
     """Divide before squaring to preserve tiny nonzero forces."""
     if not rhs.numel():
         return error.norm()
@@ -42,11 +47,12 @@ def relative_norm(error, rhs):
     return (error / scale).norm() / torch.where(peak == 0, 1, norm)
 
 
-def relative_residual(apply, x, rhs):
+def relative_residual(apply: _Matvec, x: Tensor, rhs: Tensor) -> float:
+    """Return the measured relative residual as a host scalar."""
     return float(relative_residual_tensor(apply, x, rhs).item())
 
 
-def positive_definite(matrix, rhs):
+def positive_definite(matrix: Tensor, rhs: Tensor) -> Tensor:
     """Solve a regularized FP64 real system using PyTorch Cholesky."""
     factor, info = torch.linalg.cholesky_ex(matrix)
     if info != 0:
@@ -67,15 +73,15 @@ def _solve_factor(factor, rhs):
 
 
 def spectral_solve(
-    matrix,
-    rhs,
+    matrix: Tensor,
+    rhs: Tensor,
     *,
-    hard_cutoff=0.0,
-    smooth_cutoff=0.0,
-    snr_filter=None,
-    psd_tolerance=1e-8,
-    return_spectrum=False,
-):
+    hard_cutoff: float = 0.0,
+    smooth_cutoff: float = 0.0,
+    snr_filter: _SNRFilter | None = None,
+    psd_tolerance: float = 1e-8,
+    return_spectrum: bool = False,
+) -> SolveResult:
     """Rank-aware symmetric eigensolve with hard/smooth 6th-order and optional SNR filtering.
 
     ``hard_cutoff`` and ``smooth_cutoff`` act relative to the largest eigenvalue
@@ -194,18 +200,18 @@ def _rescaled_cg(
 
 
 def conjugate_gradient(
-    apply,
-    rhs,
+    apply: _Matvec,
+    rhs: Tensor,
     *,
-    tolerance=1e-6,
-    max_steps=100,
-    precondition=None,
-    precondition_out=None,
-    accept_residual=None,
-    reuse_workspace=False,
-    check_every=1,
-    initial_guess=None,
-):
+    tolerance: float = 1e-6,
+    max_steps: int = 100,
+    precondition: _Matvec | None = None,
+    precondition_out: Callable[[Tensor, Tensor], Tensor] | None = None,
+    accept_residual: Callable[[Tensor], bool | Tensor] | None = None,
+    reuse_workspace: bool = False,
+    check_every: int = 1,
+    initial_guess: Tensor | None = None,
+) -> SolveResult:
     """Solve a real SPD operator using linear storage in the parameter count."""
     if not 0 < tolerance < 1 or max_steps < 1:
         raise ValueError("CG tolerance must be in (0,1) and max_steps positive")
