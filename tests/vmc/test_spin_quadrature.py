@@ -50,12 +50,22 @@ def test_real_quadrature_reconstructs_extremal_and_minimum_spin_multiplets():
         assert len(p.coefficients) == (a + b - s) // 4 + 1
         op, expected, sectors = _spin_basis(a, b, s, m)
         values = []
+        embedded = []
         for i, j in sectors:
             string = [1] * i + [0] * (a - i) + [1] * j + [0] * (b - j)
             value = p.coefficients @ p.factors[:, range(a + b), string].prod(1)
-            values.append(float(value) * sqrt(comb(a, i) * comb(b, j)))
+            mass = sqrt(comb(a, i) * comb(b, j))
+            values.append(float(value) * mass)
+            if abs(m) == s:
+                # Project the two equal singlet blocks onto all-beta or all-alpha auxiliaries.
+                width = (a + b + s) // 2
+                r = i + (width - a if m >= 0 else 0)
+                embedded.append((-1) ** r * mass / comb(width, r))
         actual = np.asarray(values)
         np.testing.assert_allclose(actual, expected, rtol=0, atol=5e-14)
+        if embedded:
+            projected = np.asarray(embedded) * np.sign(embedded[0]) / np.linalg.norm(embedded)
+            np.testing.assert_allclose(actual, projected, rtol=0, atol=5e-14)
         np.testing.assert_allclose(op @ actual, s * (s + 2) / 4 * actual, rtol=0, atol=3e-12)
 
 

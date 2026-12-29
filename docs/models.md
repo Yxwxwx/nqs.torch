@@ -71,6 +71,8 @@ Under `execution="auto"` with an active `MemoryPolicy`, large `float64` GPU batc
 
 `decomposition="spin_quadrature"` supports every projection of the default tree. For two symmetric blocks of $a,b$ active slots, use $M=\pm S$ or their minimum allowed spin $2S=|a-b|$. A fully symmetric block takes one term. Unsupported trees or projections raise an error. For a singlet the existing `singlet_quadrature` Gauss–Legendre plan is reused exactly.
 
+For $M=\pm S$, the quadrature implements singlet embedding analytically. Extend each block to $(a+b+2S)/2$ slots and couple the two blocks to a singlet. Project all $2S$ auxiliary spins onto $\beta$ for $M=S$ or $\alpha$ for $M=-S$, then normalize. The implementation integrates the resulting physical coefficients directly.
+
 For $k=(a+b-2S)/2$, the projected product uses $\lfloor k/2\rfloor+1$ real terms. With $B=(a+b-2M)/2$ beta spins, the Jacobi weight on $[0,1]$ is $t^{|b-B|}(1-t)^{|a-B|}$. The remaining polynomial has degree at most $k$. Preparation checks the normalized block coefficients against Clebsch–Gordan coefficients. No auxiliary sites enter the Hamiltonian or sampler.
 
 ```python

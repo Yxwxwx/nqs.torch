@@ -71,6 +71,8 @@ model = SpinAdaptedNNBF(
 
 `decomposition="spin_quadrature"` 支持默认耦合树的全部合法投影。对于含 $a,b$ 个有效自旋槽的两个完全对称块，可取 $M=\pm S$，或取允许的最小总自旋 $2S=|a-b|$ 并任选合法投影。完全对称单块只需一项。超出范围时显式报错。单重态逐项复用原有 `singlet_quadrature` 的 Gauss–Legendre 分解。
 
+在 $M=\pm S$ 时，求积法解析实现了单重态嵌入（Singlet Embedding）。将两块分别扩展到 $(a+b+2S)/2$ 个槽，耦合成单重态。若 $M=S$，将全部 $2S$ 个辅助自旋投影到 $\beta$，若 $M=-S$ 则投影到 $\alpha$，最后归一化。实现中直接对收缩后的物理系数求积。
+
 令 $k=(a+b-2S)/2$，固定投影的乘积展开需要 $\lfloor k/2\rfloor+1$ 个实数项。若 β 自旋总数为 $B=(a+b-2M)/2$，则 $[0,1]$ 上的 Jacobi 权函数为 $t^{|b-B|}(1-t)^{|a-B|}$，余下多项式的次数至多为 $k$。预处理会逐项核对归一化的分块系数与 Clebsch–Gordan 系数。Hamiltonian 和抽样空间都无需增加辅助自由度。
 
 ```python
