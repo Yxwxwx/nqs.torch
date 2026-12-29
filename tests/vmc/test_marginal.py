@@ -39,12 +39,12 @@ def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
 
 
 @pytest.mark.gpu
-def test_column_pivot_inverse_on_current_stream(distributed_device, monkeypatch):
+def test_column_pivot_inverse_on_current_stream(monkeypatch):
     from nqs_torch import _native
     from nqs_torch.optimizer._gram import _inverse_pivot, pivot_operator
 
-    device = distributed_device
-    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+    device = torch.device("cuda", torch.cuda.current_device())
+    if torch.cuda.get_device_capability(device) != (8, 9):
         pytest.skip("requires Ada")
     op = _native.native_operator(device, "potri_lower_")
     if op is None:
@@ -79,11 +79,11 @@ def test_column_pivot_inverse_on_current_stream(distributed_device, monkeypatch)
 
 
 @pytest.mark.gpu
-def test_blocked_pivot_against_low_rank_inverse(distributed_device):
+def test_blocked_pivot_against_low_rank_inverse():
     from nqs_torch._dispatch import initial_moment_scope, use_column_gram
     from nqs_torch.optimizer._gram import _blocked_potri, _inverse_pivot, pivot_operator
 
-    device = distributed_device
+    device = torch.device("cuda", torch.cuda.current_device())
     g = torch.Generator(device=device).manual_seed(618)
     with torch.no_grad():
         for n in (1024, 1056, 1920):

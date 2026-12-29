@@ -1914,6 +1914,8 @@ def test_native_spatial_layers_match_dense_inference(distributed_device, monkeyp
 @pytest.mark.gpu
 @torch.no_grad()
 def test_occupied_projection_matches_fp64_dense_for_partial_tiles(native_namespace):
+    if native_namespace is None:
+        pytest.skip("requires the native occupied projection operator")
     device = torch.device("cuda", torch.cuda.current_device())
     gen = torch.Generator(device=device).manual_seed(218)
     op = native_namespace.occupied_projection
