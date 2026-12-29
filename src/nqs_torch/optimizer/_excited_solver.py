@@ -19,9 +19,11 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram, realify_residual
 
 from ..linalg import _symmetric_gram as symmetric_gram
-from . import SR, MatrixFreeSR, MinSR
 from ._gram_solve import pivot_operator, solve_column_gram
+from ._matrix_free import MatrixFreeSR
+from ._minsr import MinSR
 from ._qgt import QGT, diagonal_shift, operator_shift, relative_shift
+from ._sr import SR
 from .solver import (
     SolveResult,
     conjugate_gradient,
@@ -286,19 +288,7 @@ def solve_natural_gradient(
         before_collective(_check_tangent, tangent)
         shift = _tangent_shift(preconditioner, tangent, force, parallel)
 
-        def matvec(v: torch.Tensor) -> torch.Tensor:
-            return tangent.matvec(v) + shift * v
-
-        device = force.device
-        check = 4 if device.type == "cuda" and preconditioner.max_steps >= 4 else 1
-        return conjugate_gradient(
-            matvec,
-            force.to(torch.float64),
-            tolerance=preconditioner.tolerance,
-            max_steps=preconditioner.max_steps,
-            reuse_workspace=device.type == "cuda",
-            check_every=check,
-        )
+        return preconditioner._solve(tangent.matvec, force.to(torch.float64), shift)
 
     if isinstance(preconditioner, SR):
 

@@ -9,7 +9,10 @@ import torch
 from nqs_torch._precision.failure import NumericalSolverError, before_collective
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
 
-from . import QGT, SR, MinSR, _derivatives, _require_workspace
+from ._minsr import MinSR
+from ._qgt import QGT
+from ._sr import SR
+from ._sr_common import _derivatives, _require_workspace
 from .solver import SolveResult
 
 

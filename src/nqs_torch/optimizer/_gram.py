@@ -7,9 +7,7 @@ import torch
 import torch.distributed as dist
 
 from .._backend import nvidia_arch
-from .._dispatch import (
-    use_gram_overlap,
-)
+from .._dispatch import use_gram_overlap
 from .._precision.failure import NumericalSolverError, before_collective
 from ..distributed import SampleParallel
 from ..linalg import _symmetric_gram as symmetric_gram

@@ -30,6 +30,7 @@ print(state.memory_report())
 | `MemoryPolicy(budget_bytes="auto", tune=True)` | Derives per-rank cap from live CUDA availability + idle ordinary-pool segments (or 2 GiB off CUDA). | Pass an integer byte cap (e.g. `4 << 30`) or `tune=False` to disable tile auto-tuning and proposal CUDA Graphs. |
 | `LocalEnergyEstimator(chunk_size="auto")` | Uses the `MCState` planned forward tile on tuned GPU runs (4,096 rows when unmanaged). | Pass integer `chunk_size` and `amplitude_cache_bytes` as hard upper bounds. |
 | `SR` / `MinSR(memory_budget_bytes=None)` | Inherits the smallest available solver workspace across ranks from a memory-managed `VMC` / `ExcitedVMC` step (256 MiB when standalone or inside `AdamSR` / `MARCH`). | Pass an integer byte cap (e.g. `256 << 20`) to enforce a fixed ceiling, or `"auto"` when paired with a managed state. |
+| `MatrixFreeSR(linearization_budget_bytes=128 << 20)` | Reserves up to 128 MiB for reusable derivative products. | With a managed `MCState`, `"auto"` uses the smallest available workspace across ranks. A zero cap disables retention. |
 
 ## Reading `state.memory_report()` and stage planning
 

@@ -30,6 +30,7 @@ print(state.memory_report())
 | `MemoryPolicy(budget_bytes="auto", tune=True)` | 由当前 CUDA 可用显存 + 普通池空闲段推导单卡上限（非 CUDA 设备取 2 GiB）。 | 传入整数字节上限（如 `4 << 30`），或设 `tune=False` 关闭自动分块调优与提案 CUDA Graph。 |
 | `LocalEnergyEstimator(chunk_size="auto")` | 在已调优的 GPU `MCState` 上复用其规划的前向分块（未托管时保持 4,096 行默认上限）。 | 传入整数 `chunk_size` 与 `amplitude_cache_bytes` 作为硬上限。 |
 | `SR` / `MinSR(memory_budget_bytes=None)` | 从托管的 `VMC` / `ExcitedVMC` 步骤自动继承跨 rank 最小可用求解器工作区（独立调用或 `AdamSR` / `MARCH` 内部默认 256 MiB）。 | 传入整数字节数（如 `256 << 20`）设定固定上限，或在托管态下显式传 `"auto"`。 |
+| `MatrixFreeSR(linearization_budget_bytes=128 << 20)` | 默认最多保留 128 MiB 的导数中间结果。 | 在开启显存规划的 `MCState` 中，`"auto"` 使用各 rank 可用工作区的最小值。设为 0 可关闭保留。 |
 
 ## 解读 `state.memory_report()` 与分阶段规划
 

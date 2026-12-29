@@ -100,6 +100,8 @@ def _tdvp_identity(tdvp, fingerprint, *, version=_DYNAMICS_VERSION):
 
 
 def _excited_identity(driver, fingerprint):
+    from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
+
     if not fingerprint:
         raise ValueError("supply a stable fingerprint for the operator and excited-state inputs")
     model = driver.state.model
@@ -115,7 +117,10 @@ def _excited_identity(driver, fingerprint):
         None
         if prec is None
         else {
-            "type": _type_name(prec),
+            # Checkpoints use the public optimizer namespace across implementation moves.
+            "type": f"nqs_torch.optimizer.{type(prec).__name__}"
+            if type(prec) in (SR, MinSR, MatrixFreeSR)
+            else _type_name(prec),
             "diag_shift": getattr(prec, "diag_shift", None),
             "solver": getattr(prec, "solver", None),
             "gram_storage": getattr(prec, "gram_storage", None),

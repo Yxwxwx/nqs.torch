@@ -361,11 +361,7 @@ class MCState:
         name = (
             "linearization_budget_bytes" if solver_type is MatrixFreeSR else "memory_budget_bytes"
         )
-        if solver_type is MatrixFreeSR:
-            cap = solver.linearization_budget_bytes
-            local = min(cap, budget) if cap != "auto" else budget
-        else:
-            local = solver._budget(budget)
+        local = solver._budget(budget)
         if self.parallel.group is not None:
             value = torch.tensor(-local, dtype=torch.int64, device=self.sampler_rng.device)
             local = -self.parallel.max_(value).item()
