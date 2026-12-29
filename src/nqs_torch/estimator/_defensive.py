@@ -10,9 +10,7 @@ import torch
 from torch import nn
 
 from nqs_torch._wavefunction import model_device
-from nqs_torch.models._refinement import (
-    _lookup_sorted_keys,
-)
+from nqs_torch.models._refinement import _lookup_sorted_keys
 from nqs_torch.models.multistate import _same_space
 
 
@@ -77,14 +75,21 @@ class _DefensiveFermionPrior:
             if (core_keys is not None and len(core_keys) > 0)
             else None
         )
-        bits, ne, two_sz = getattr(space, "fermion_layout", (0, None, None))
-        self.is_fermion = bool(bits == 2 and ne is not None and two_sz is not None)
         self.n_sites = len(space.dims)
-        if self.is_fermion:
-            assert ne is not None and two_sz is not None
+        self.sector_dim = int(space.index.dimension)
+        try:
+            bits, ne, two_sz = space.fermion_layout
+        except (AttributeError, ValueError):
+            bits, ne, two_sz = 0, None, None
+        self.is_fermion = False
+        if bits == 2 and ne is not None and two_sz is not None:
             self.n_alpha = int((ne + two_sz) // 2)
             self.n_beta = int((ne - two_sz) // 2)
-            self.sector_dim = comb(self.n_sites, self.n_alpha) * comb(self.n_sites, self.n_beta)
+            # Independent spin excitations are normalized only on the complete N, Sz sector.
+            self.is_fermion = self.sector_dim == comb(self.n_sites, self.n_alpha) * comb(
+                self.n_sites, self.n_beta
+            )
+        if self.is_fermion:
             if ref_row is None:
                 if self.core_rows is not None:
                     ref_row = self.core_rows[0]
@@ -137,7 +142,6 @@ class _DefensiveFermionPrior:
             tot = w_c + w_g + w_u
             self.w_core, self.w_geom, self.w_unif = w_c / tot, w_g / tot, w_u / tot
         else:
-            self.sector_dim = int(space.index.dimension)
             w_c = 0.25 if self.core_rows is not None else 0.0
             w_u = 1.0 - w_c
             self.w_core, self.w_geom, self.w_unif = w_c, 0.0, w_u

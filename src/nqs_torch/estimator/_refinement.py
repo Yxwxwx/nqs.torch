@@ -15,11 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Literal, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 import torch
-from scipy.stats import t as student_t
 from torch import nn
 
 from nqs_torch.local_energy._action import ActionMethod
@@ -39,9 +38,8 @@ from ._defensive import (
 )
 from ._refinement_moments import _assemble_exact_moments, _assemble_mc_moments_a
 from ._refinement_panel import _evaluate_candidates_on_panel
+from ._refinement_selection import RefinementStatus, select_exact, select_paired
 from ._sparse_basis import SparseBasis
-
-RefinementStatus = Literal["accepted", "no_gain", "unresolved", "invalid"]
 
 
 def _solve_balanced_subspace_ritz(
@@ -488,6 +486,22 @@ class ModelSpaceRefinement:
                 f"exact mode forbidden on large Hilbert space dim={int(self.space.index.dimension)}"
             )
 
+        if not use_exact:
+            if not 0 <= self.alpha < 1:
+                raise ValueError("alpha must be in [0, 1) for a full-support proposal")
+            if not 0 < self.family_alpha < 1:
+                raise ValueError("family_alpha must be in (0, 1)")
+            if min(self.v_groups, self.b_groups) < 2:
+                raise ValueError("validation and audit require at least two jackknife groups")
+            if (
+                min(self.n_centers_a, self.n_centers_v, self.n_centers_b, self.n_chains, self.thin)
+                < 1
+                or self.n_discard < 0
+            ):
+                raise ValueError(
+                    "positive center counts, chains and thinning, and nonnegative discard are required"
+                )
+
         # 2. Panel A: assemble joint moments ONCE and extract nested subblocks
         t_a0 = perf_counter()
         prior_ref_row: torch.Tensor | None = None
@@ -656,53 +670,17 @@ class ModelSpaceRefinement:
             )
             candidates["bare"] = orig_wf
 
-        # 3. Panel V (selection) & Panel B (independent final report)
-        selected = "bare"
-        status: RefinementStatus = "no_gain"
-        reason = (
-            "no_refinement_basis_provided"
-            if len(subspaces) == 1
-            else "no_statistically_resolvable_gain"
-        )
-        v_sel: dict[str, Any] = {}
-        b_aud: dict[str, Any] = {}
-
         if use_exact:
-            # Exact deterministic selection by numerical tolerance (no fake MC SE)
-            v_sel = {"mode": "exact", "candidates": {k: a_fits[k] for k in a_fits}}
-            b_aud = {"mode": "exact", "candidates": {k: a_fits[k] for k in a_fits}}
-            e_bare = (
-                np.asarray(a_fits["bare"]["energies_Eh"])
-                if a_fits["bare"]["status"] == "ok"
-                else None
+            v_sel = {"mode": "exact", "candidates": a_fits.copy()}
+            b_aud = {"mode": "exact", "candidates": a_fits.copy()}
+            selected, status, reason = select_exact(
+                a_fits, energy_tol=self.exact_tol_Eh, drift_tol=self.gs_drift_tol_mEh
             )
-            if e_bare is None:
-                status, reason = "invalid", "bare_subspace_invalid"
-            elif "reference" in candidates:
-                e_ref = np.asarray(a_fits["reference"]["energies_Eh"])
-                j_bare = float(e_bare[0]) if m == 1 else float(e_bare[1:].mean())
-                j_ref = float(e_ref[0]) if m == 1 else float(e_ref[1:].mean())
-                gs_drift_ref = 1000.0 * float(e_ref[0] - e_bare[0])
-                if (
-                    j_bare - j_ref
-                ) > self.exact_tol_Eh and gs_drift_ref <= self.gs_drift_tol_mEh + 1e-9:
-                    selected = "reference"
-                    status = "accepted"
-                    reason = "exact_variational_improvement"
-                if "reference_anchor" in candidates:
-                    e_anc = np.asarray(a_fits["reference_anchor"]["energies_Eh"])
-                    j_anc = float(e_anc[0]) if m == 1 else float(e_anc[1:].mean())
-                    j_cur = j_ref if selected == "reference" else j_bare
-                    gs_drift_anc = 1000.0 * float(e_anc[0] - e_bare[0])
-                    if (
-                        j_cur - j_anc
-                    ) > self.exact_tol_Eh and gs_drift_anc <= self.gs_drift_tol_mEh + 1e-9:
-                        selected = "reference_anchor"
-                        status = "accepted"
-                        reason = "exact_variational_improvement_with_anchor"
         else:
             assert prior is not None
             if len(candidates) == 1:
+                v_sel = {}
+                selected = "bare"
                 status = "unresolved" if len(subspaces) > 1 else "no_gain"
                 reason = (
                     "all_refinement_candidates_unresolved_on_A"
@@ -723,62 +701,16 @@ class ModelSpaceRefinement:
                     compute_residual=False,
                     compute_spin=self.compute_spin,
                 )
-                # Family-wise one-sided Bonferroni critical value across all planned tests on V
-                n_tests = 1 + (2 if "reference_anchor" in candidates else 0)
-                t_crit = float(
-                    student_t.ppf(
-                        1.0 - self.family_alpha / float(n_tests), max(self.v_groups - 1, 1)
-                    )
+                selected, status, reason = select_paired(
+                    a_fits,
+                    v_sel,
+                    n_roots=m,
+                    groups=self.v_groups,
+                    family_alpha=self.family_alpha,
+                    drift_tol=self.gs_drift_tol_mEh,
                 )
-                v_sel["bonferroni_tests"] = n_tests
-                v_sel["t_crit"] = t_crit
 
-                def _passes_pair(a: str, b: str) -> tuple[bool, str]:
-                    p = v_sel["paired"].get(f"{a}_minus_{b}", {})
-                    if p.get("status") != "ok":
-                        return False, "unresolved"
-                    lcb = p["gain_mEh"] - t_crit * p["se_gain_mEh"]
-                    gs_ub = p["gs_drift_mEh"] + t_crit * p["gs_drift_se_mEh"]
-                    if not (np.isfinite(lcb) and np.isfinite(gs_ub)):
-                        return False, "nonfinite"
-                    if lcb <= 0.0:
-                        return False, f"no_gain(lcb={lcb:+.3f})"
-                    if m > 1 and gs_ub > self.gs_drift_tol_mEh:
-                        return False, f"gs_drift_exceeded(ub={gs_ub:+.3f}>{self.gs_drift_tol_mEh})"
-                    return True, f"accepted(lcb={lcb:+.3f})"
-
-                if "reference" in candidates:
-                    ok_r, msg_r = _passes_pair("bare", "reference")
-                    if ok_r:
-                        selected = "reference"
-                        status = "accepted"
-                        reason = f"reference_{msg_r}"
-                    else:
-                        status = "unresolved" if msg_r == "unresolved" else "no_gain"
-                        reason = f"reference_{msg_r}"
-
-                if "reference_anchor" in candidates:
-                    ok_ab, msg_ab = _passes_pair("bare", "reference_anchor")
-                    if "reference" in candidates:
-                        ok_ar, msg_ar = _passes_pair("reference", "reference_anchor")
-                        if ok_ab and ok_ar:
-                            selected = "reference_anchor"
-                            status = "accepted"
-                            reason = f"reference_anchor_beats_both({msg_ab};{msg_ar})"
-                        elif (
-                            selected == "bare"
-                            and ok_ab
-                            and v_sel["candidates"].get("reference", {}).get("status") != "ok"
-                        ):
-                            # Per Section 6.4: if NT itself is unresolved, anchor increment is unresolved
-                            status = "unresolved"
-                            reason = "reference_unresolved_anchor_increment_unresolved"
-                    elif ok_ab:
-                        selected = "reference_anchor"
-                        status = "accepted"
-                        reason = f"reference_anchor_{msg_ab}"
-
-            # 4. Panel B: fresh independent final report (never re-selects or re-fits!)
+            # Panel B is independent of both the fit and selection.
             b_aud = _evaluate_candidates_on_panel(
                 self,
                 candidates,

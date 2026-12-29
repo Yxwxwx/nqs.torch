@@ -1,0 +1,81 @@
+"""Check proposal support and frozen post-processing without a reference space."""
+
+import pytest
+import torch
+
+from nqs_torch.estimator import ModelSpaceRefinement, SparseBasis
+from nqs_torch.estimator._defensive import _DefensiveFermionPrior
+from nqs_torch.hilbert import Q, Space
+
+from .test_core import single_site
+from .test_model_space_refinement import _TableState
+
+devices = pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
+
+
+@devices
+def test_anchors_alone_can_lower_the_exact_energy(device):
+    h = single_site(torch.tensor([[0.0, -1.0], [-1.0, 0.0]], dtype=torch.float64))
+    rows = torch.arange(2, device=device)[:, None]
+    excited = _TableState(h.space, torch.tensor([1.0, -1.0], device=device))
+    ground = torch.ones(2, device=device, dtype=torch.float64)
+    refiner = ModelSpaceRefinement(h)
+    for anchor in (
+        SparseBasis.from_arrays(h.space, rows, ground[:, None], device=device),
+        _TableState(h.space, ground),
+    ):
+        result = refiner.solve(excited, anchors=anchor, exact=True)
+        assert result.status == "accepted" and result.selected == "reference_anchor"
+        psi = result.state.amplitude(rows)
+        energy = -torch.vdot(psi, psi.flip(0)) / torch.vdot(psi, psi)
+        assert energy.item() == pytest.approx(-1, abs=1e-13)
+
+
+@devices
+def test_defensive_proposals_obey_every_charge(device):
+    sites = [(Q(), Q(1, 1, i % 2), Q(1, -1, i % 2), Q(2, 0, 0)) for i in range(4)]
+    for space in (Space(sites, {0: 4, 1: 0, 2: 1}), Space([(Q(), Q())] * 3)):
+        prior = _DefensiveFermionPrior(
+            space, core_rows=None, core_keys=None, ref_row=None, device=torch.device(device)
+        )
+        states = space.index.unrank(torch.arange(space.index.dimension, device=device))
+        prob = prior.prob(states)
+        assert prob.sum().item() == pytest.approx(1, abs=1e-14)
+        draws = prior.sample(8192, torch.Generator(device=device).manual_seed(786))
+        assert space.contains(draws).all()
+        freq = space.index.rank(draws).bincount(minlength=len(states)) / len(draws)
+        torch.testing.assert_close(freq.double(), prob, atol=0.014, rtol=0)
+
+
+def test_anchor_only_mc_uses_one_paired_comparison():
+    h = single_site(torch.tensor([[0.0, -1.0], [-1.0, 0.0]], dtype=torch.float64))
+    initial = _TableState(h.space, torch.tensor([1.0, -1.0]))
+    for invalid, message in (
+        (ModelSpaceRefinement(h, alpha=1), "alpha"),
+        (ModelSpaceRefinement(h, family_alpha=0), "family_alpha"),
+        (ModelSpaceRefinement(h, v_groups=1), "jackknife"),
+        (ModelSpaceRefinement(h, thin=0), "thinning"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            invalid.solve(initial, exact=False)
+    refiner = ModelSpaceRefinement(
+        h,
+        method="exact",
+        n_centers_a=512,
+        n_centers_v=512,
+        n_centers_b=512,
+        v_groups=4,
+        b_groups=4,
+        n_chains=8,
+        n_discard=8,
+    )
+    result = refiner.solve(
+        initial,
+        anchors=_TableState(h.space, torch.ones(2)),
+        exact=False,
+        seed=460,
+    )
+    assert result.v_selection["bonferroni_tests"] == 1
+    assert result.selected == "reference_anchor"
+    assert result.v_selection["panel_id"] != result.b_audit["panel_id"]
+    assert result.b_audit["paired"]["bare_minus_reference_anchor"]["gain_mEh"] > 1500

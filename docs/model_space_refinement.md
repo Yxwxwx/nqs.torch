@@ -15,6 +15,10 @@ Given a frozen wavefunction (single-state `MCState` / `FullSumState` / `nn.Modul
 - **Single-state**: bare `[f]` vs `[T, f]`
 - **Multi-state**: bare `[F]` vs `[T, F]`, and optionally `[T, Z0, F]` when explicit `anchors=Z0` are passed
 
+Both single- and multi-state solves accept `anchors=Z0` alone. Without `reference`, exact and Monte Carlo solves compare the bare state to the augmented space `[Z0, F]` (label `reference_anchor`). This gives one paired comparison on panel V. With both inputs the three spaces give three planned comparisons.
+
+For Monte Carlo, use `0 <= alpha < 1`, `0 < family_alpha < 1` and at least two groups on each of V and B. The defensive sampler uses spin excitations on a complete fixed particle-number and spin-projection sector. For additional point-group constraints or other local spaces it samples uniformly inside the allowed sector, retaining the core component when supplied.
+
 Selection is strictly separated across three independent panels:
 
 1. **Panel A (fit only)**: Assembles centered, column-balanced $S = B^\dagger B$ and $K_c = B^\dagger(H - cI)B$ (using exact `DD` on `T`, unbiased source-side semistochastic `DO` across the core boundary, and outer MC `OO` without enumerating the Hilbert space) and freezes candidate `RefinedWavefunction` objects.
