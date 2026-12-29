@@ -152,7 +152,7 @@ class QGT:
         diag_scale: float = 0.0,
         diag_regularization: _Diagonal = None,
     ) -> Tensor:
-        """Apply the global real covariance matrix and optional diagonal regularization."""
+        """Apply the regularized real covariance to a vector [P] or columns [P, K]."""
         X = self.design
         result = self.parallel.sum_(X.T @ (X @ vector))
         if diag_scale == 0.0 and diag_regularization is None:
@@ -160,7 +160,7 @@ class QGT:
         reg = self.regularization_diagonal(
             diag_shift=diag_shift, diag_scale=diag_scale, diag_regularization=diag_regularization
         )
-        return result + reg * vector
+        return result + (reg[:, None] if vector.ndim == 2 else reg) * vector
 
     def dense(self, *, memory_budget_bytes: int = 1 << 28) -> Tensor:
         """Materialize the symmetric P-by-P matrix within the requested budget."""
@@ -238,13 +238,15 @@ class QGT:
         return residual.real
 
     def realify(self, target: Tensor) -> Tensor:
-        """Realify a complex or real sample target weighted by sqrt(W), with no factor of 2."""
+        """Weight [B] or [B, K] targets by sqrt(W) along samples and realify each column."""
         if self.weights is None:
             raise ValueError(
                 "realify(sample_target) requires sample weights; use realify_euclidean"
             )
-        residual = self.weights.sqrt() * target
-        return self.realify_euclidean(residual)
+        if target.ndim not in (1, 2) or len(target) != len(self.weights):
+            raise ValueError("expected a target with one row per sample")
+        scale = self.weights.sqrt()
+        return self.realify_euclidean((scale[:, None] if target.ndim == 2 else scale) * target)
 
     def rhs_euclidean(self, residual: Tensor) -> Tensor:
         """Return Xᵀ q for a target already in the Euclidean residual space."""

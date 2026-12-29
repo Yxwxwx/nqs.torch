@@ -55,6 +55,16 @@ def test_dense_solvers_against_complex_numpy_covariance():
     target = torch.from_numpy(residual)
     torch.testing.assert_close(qgt.dense(), torch.from_numpy(expected_metric.real))
     torch.testing.assert_close(qgt.force(target), torch.from_numpy(force))
+    # A singleton column must stay a column under sample and parameter weighting.
+    torch.testing.assert_close(qgt.force(target[:, None]), torch.from_numpy(force[:, None]))
+    with pytest.raises(ValueError, match="one row per sample"):
+        qgt.realify(target[None, :])
+    vectors = derivatives.real.T[:, :2]
+    regularized = expected_metric.real + 0.3 * np.diag(expected_metric.real.diagonal())
+    torch.testing.assert_close(
+        qgt.matvec(torch.from_numpy(vectors), diag_scale=0.3),
+        torch.from_numpy(regularized @ vectors),
+    )
     for result in (
         qgt.solve(qgt.force(target), diag_shift=diagonal_shift),
         MinSR(diag_shift=diagonal_shift).solve(qgt, target),
