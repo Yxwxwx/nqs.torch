@@ -9,7 +9,9 @@ if [[ $1 == static ]]; then
     uv lock --check
     "${python%/*}/ruff" check
     "${python%/*}/ruff" format --check
-    exec pyright --pythonpath "$python"
+    pyright --pythonpath "$python"
+    export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+    exec pyright --pythonpath "$python" --verifytypes nqs_torch --ignoreexternal
 fi
 
 submit() {

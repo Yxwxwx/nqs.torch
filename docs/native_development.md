@@ -47,8 +47,10 @@ checks within 170 collected cases after parameter expansion and 46 test files.
 Place workflow, optional dependency, device and multi-process regressions in
 `tests/regression/`. Both suites use the reference problems in `tests/_fixtures/`.
 
-Before a release run all three commands below. The CPU and GPU launchers select
-from the entire `tests/` tree, including every unit test.
+Before a release run all three commands below. The static check covers the lockfile,
+Ruff, project-wide Pyright and the type completeness of the public package in `src/`.
+It excludes third-party internals from the completeness score. The CPU and GPU
+launchers select from the entire `tests/` tree, including every unit test.
 
 ```bash
 bash tools/check_suite.sh static

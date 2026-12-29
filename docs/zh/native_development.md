@@ -45,7 +45,9 @@ print(runtime_info("cuda"))
 46 个。端到端流程、可选依赖、设备和多进程回归放在 `tests/regression/`。两套测试
 共用 `tests/_fixtures/` 中的参照体系。
 
-发布前执行以下三条命令。CPU 和 GPU 启动器从完整的 `tests/` 目录中选取用例，覆盖所有单元测试。
+发布前执行以下三条命令。静态检查包含锁文件、Ruff、全仓 Pyright 和 `src/` 下公共
+接口的类型完整性。完整性评分排除第三方库的内部类型。CPU 和 GPU 启动器从完整的
+`tests/` 目录中选取用例，覆盖所有单元测试。
 
 ```bash
 bash tools/check_suite.sh static
