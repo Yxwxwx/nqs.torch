@@ -1,5 +1,6 @@
 """Metropolis transition rules for ordinary int64 configuration tensors."""
 
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import combinations, combinations_with_replacement, product, repeat
 from operator import index
@@ -90,7 +91,9 @@ def _propose_row(rule, space, x, tuples, *, generator):
 class LocalRule:
     """Choose a random site and a uniform local state ID, possibly the current one."""
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         sites = torch.randint(x.shape[1], (len(x), 1), device=x.device, generator=generator)
         dims = x.new_tensor(space.dims)
         u = torch.rand(sites.shape, dtype=torch.float64, device=x.device, generator=generator)
@@ -100,7 +103,9 @@ class LocalRule:
 class ExchangeRule:
     """Exchange local state IDs at two independently chosen sites."""
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         sites = torch.randint(x.shape[1], (len(x), 2), device=x.device, generator=generator)
         return x.scatter(1, sites, x.gather(1, sites.flip(1))), None
 
@@ -169,7 +174,9 @@ class FermionHopRule:
     the different forward and reverse neighborhood sizes.
     """
 
-    def __init__(self, pairs=None, *, active=False):
+    def __init__(
+        self, pairs: Iterable[Iterable[int]] | None = None, *, active: bool = False
+    ) -> None:
         self.active = active
         if active and pairs is None:
             raise ValueError("active hops require site pairs")
@@ -181,13 +188,15 @@ class FermionHopRule:
                 if any(i == j for i, j in pairs):
                     raise ValueError("bonds must have distinct endpoints")
                 pairs = tuple(sorted({(min(i, j), max(i, j)) for i, j in pairs}))
-        self.pairs = pairs
+        self.pairs: tuple[tuple[int, ...], ...] | None = pairs
         self._pairs_on = {}
 
-    def storage_tensors(self):
+    def storage_tensors(self) -> Iterator[torch.Tensor]:
         yield from self._pairs_on.values()
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.pairs is None:
             return _fermion_moves(space, x, generator, degree=1)
         bits, _, _ = space.fermion_layout
@@ -219,7 +228,9 @@ class FermionExchangeRule:
     i: int
     j: int
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         if space.fermion_layout[0] != 2:
             raise ValueError("FermionExchangeRule requires spatial orbital occupations")
         if not (0 <= self.i < x.shape[1] and 0 <= self.j < x.shape[1] and self.i != self.j):
@@ -243,7 +254,9 @@ class SpinExchangeRule:
     spatial occupations.
     """
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         bits, _, ms2 = space.fermion_layout
         if bits != 2:
             raise ValueError("SpinExchangeRule requires spatial orbital occupations")
@@ -264,7 +277,9 @@ class SpinExchangeRule:
 class DoubleExcitationRule:
     """Two distinct occupied-to-empty hops, with overlap attempts kept as nulls."""
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         return _fermion_moves(space, x, generator, degree=2)
 
 
@@ -281,7 +296,7 @@ class UniformExcitationRule:
         self.include_doubles = include_doubles
         self._layouts = {}
 
-    def storage_tensors(self):
+    def storage_tensors(self) -> Iterator[torch.Tensor]:
         for _, *tables in self._layouts.values():
             yield from tables
 
@@ -316,7 +331,9 @@ class UniformExcitationRule:
         self._layouts[key] = (limits[-1], *tables)
         return self._layouts[key]
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, None]:
         bits, ms2, populations, width = _fermion_layout(space, x)
         total, limits, offsets, donors, acceptors = self._layout(x.device, width, populations)
         draw = torch.randint(total, (len(x),), device=x.device, generator=generator)
@@ -344,7 +361,9 @@ class UniformExcitationRule:
 class ConstrainedRule:
     """Independent, full-support constrained proposal with a Hastings correction."""
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         proposal = space.constrained_proposal
         states, log_q_forward = proposal.sample(len(x), generator=generator)
         return states, proposal.log_probability(x) - log_q_forward
@@ -358,7 +377,7 @@ class CompositeRule:
     probabilities: tuple[float, ...] | None = None
     _weights: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         object.__setattr__(self, "rules", tuple(self.rules))
         if not self.rules or not all(map(callable, self.rules)):
             raise ValueError("provide at least one Metropolis rule")
@@ -374,15 +393,19 @@ class CompositeRule:
                 raise ValueError("sum of component weights must be finite")
             object.__setattr__(self, "probabilities", probabilities)
 
-    def storage_tensors(self):
+    def storage_tensors(self) -> Iterator[torch.Tensor]:
         yield from self._weights.values()
         for rule in self.rules:
             yield from getattr(rule, "storage_tensors", tuple)()
 
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._propose(space, x, None, generator=generator)
 
-    def propose_born(self, space, x, tuples, *, generator):
+    def propose_born(
+        self, space: Space, x: torch.Tensor, tuples: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return self._propose(space, x, tuples, generator=generator)
 
     def _propose(self, space, x, tuples, *, generator):

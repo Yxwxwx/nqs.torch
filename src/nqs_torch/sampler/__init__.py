@@ -1,11 +1,22 @@
 """Rank-local sampling and persistent chains."""
 
+from collections.abc import Iterable
+from typing import Unpack
+
+from nqs_torch.hilbert import Space
+
 from ._ar_born import AutoregressiveBorn
 from ._autoregressive import AutoregressiveSampler
 from ._born import born_log_marginal_bound
 from ._exact import ExactSampler
 from ._gfmc import fixed_node_step
-from ._metropolis import MetropolisSampler, ParallelTempering, SamplerState
+from ._metropolis import (
+    MetropolisSampler,
+    ParallelTempering,
+    SamplerState,
+    _ChainOptions,
+    _HasSpace,
+)
 from ._multistate import (
     ExactSum,
     GuidedMixture,
@@ -18,7 +29,9 @@ from ._multistate import (
 from ._state import SampleBatch, Sampler
 
 
-def MetropolisFermionHop(space, *, bonds=None, **kwargs) -> MetropolisSampler:
+def MetropolisFermionHop(
+    space: Space, *, bonds: Iterable[Iterable[int]] | None = None, **kwargs: Unpack[_ChainOptions]
+) -> MetropolisSampler:
     """Propose single excitations, optionally restricted to undirected site pairs."""
     from .rules import FermionHopRule, UniformExcitationRule
 
@@ -30,7 +43,9 @@ def MetropolisFermionHop(space, *, bonds=None, **kwargs) -> MetropolisSampler:
     return MetropolisSampler(space, rule=rule, **kwargs)
 
 
-def MetropolisHamiltonian(hamiltonian, **kwargs) -> MetropolisSampler:
+def MetropolisHamiltonian(
+    hamiltonian: _HasSpace, **kwargs: Unpack[_ChainOptions]
+) -> MetropolisSampler:
     """Draw off-diagonal neighbors of a Hamiltonian with a declared space."""
     from .rules import HamiltonianRule
 

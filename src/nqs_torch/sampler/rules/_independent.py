@@ -3,13 +3,17 @@
 from hashlib import sha256
 from math import log, log1p
 from operator import index
+from typing import Self
 
 import torch
+from numpy.typing import ArrayLike
 
 from nqs_torch.hamiltonian._proposal import RNG_STEPS
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import lookup_packed, pack_ids
 
 from .._born import _born_svd, _scaled_born_logs
+from .._state import _Wavefunction
 
 
 class IndependentRule:
@@ -25,8 +29,15 @@ class IndependentRule:
     @classmethod
     @torch.no_grad()
     def from_reference(
-        cls, space, reference, model, *, chunk_size=4096, table_probability=0.5, max_rows=65536
-    ):
+        cls,
+        space: Space,
+        reference: torch.Tensor | ArrayLike,
+        model: _Wavefunction,
+        *,
+        chunk_size: int = 4096,
+        table_probability: float = 0.5,
+        max_rows: int = 65536,
+    ) -> Self:
         """Freeze a proposal on a determinant and its in-sector single excitations.
 
         The reference is a local occupation vector [L] on the model device.
@@ -73,14 +84,14 @@ class IndependentRule:
     @torch.no_grad()
     def from_model(
         cls,
-        space,
-        configurations,
-        model,
+        space: Space,
+        configurations: torch.Tensor,
+        model: _Wavefunction,
         *,
-        chunk_size=4096,
-        table_probability=0.5,
-        retry_occupied=False,
-    ):
+        chunk_size: int = 4096,
+        table_probability: float = 0.5,
+        retry_occupied: bool = False,
+    ) -> Self:
         """Freeze a Born row proposal on a caller-supplied finite set.
 
         A callable returning log amplitudes [B] gives weights proportional to
@@ -105,8 +116,14 @@ class IndependentRule:
 
     @torch.no_grad()
     def __init__(
-        self, space, configurations, weights, *, table_probability=0.5, retry_occupied=False
-    ):
+        self,
+        space: Space,
+        configurations: torch.Tensor,
+        weights: torch.Tensor | ArrayLike,
+        *,
+        table_probability: float = 0.5,
+        retry_occupied: bool = False,
+    ) -> None:
         p = float(table_probability)
         if not 0 < p < 1:
             raise ValueError("table_probability must lie strictly between zero and one")
@@ -155,7 +172,7 @@ class IndependentRule:
         self._log_table = self._prob.log() + log(p)
         self._log_sector = log1p(-p)
 
-    def storage_tensors(self):
+    def storage_tensors(self) -> tuple[torch.Tensor, ...]:
         """Expose the frozen table to the state memory planner."""
         tensors = self._rows, self._keys, self._prob, self._log_table, self._cdf
         return tensors if self._born_inclusion is None else (*tensors, self._born_inclusion)
@@ -199,7 +216,9 @@ class IndependentRule:
         return torch.logaddexp(table, log_sector + self._log_sector)
 
     @torch.no_grad()
-    def propose_born(self, space, x, tuples, *, generator):
+    def propose_born(
+        self, space: Space, x: torch.Tensor, tuples: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Retry occupied table entries before evaluating one Born replacement."""
         if not self._retry_occupied or not len(x):
             return self(space, x, generator=generator)
@@ -238,7 +257,9 @@ class IndependentRule:
         return y, self._mixture(old, log_x, boost(reverse)) - self._mixture(new, log_y, boost(c))
 
     @torch.no_grad()
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if space is not self._space or x.device != self._rows.device:
             raise ValueError("the table and chains must use the same space and device")
         if not len(x):

@@ -376,14 +376,20 @@ def test_projected_born_law_and_raw_sample_logs():
         )
         expected = torch.tensor([np.sqrt(0.05), -np.sqrt(0.40)], dtype=torch.complex128) * scale
         torch.testing.assert_close(model(x).exp(), expected)
-        for method, cache in (("iid", "none"), ("tree", "auto"), ("tree", "none")):
-            sampler = AutoregressiveSampler(
-                model.space, method=method, cache=cache, validate=True, chunk_size=64
-            )
+        for sampler in (
+            AutoregressiveSampler(model.space, cache="none", validate=True, chunk_size=64),
+            AutoregressiveSampler(model.space, method="tree", validate=True, chunk_size=64),
+            AutoregressiveSampler(
+                model.space, method="tree", cache="none", validate=True, chunk_size=64
+            ),
+        ):
             batch, _ = sampler.sample(
                 model, n_samples=1024, generator=torch.Generator().manual_seed(271)
             )
-            counts = batch.counts if method == "tree" else torch.ones(len(batch.configurations))
+            counts = (
+                batch.counts if sampler.method == "tree" else torch.ones(len(batch.configurations))
+            )
+            assert counts is not None and batch.log_psi is not None
             assert (
                 int(counts.sum()) == 1024
                 and abs(counts[batch.configurations[:, 0] == 0].sum().item() / 1024 - 1 / 9) < 0.04
@@ -414,6 +420,7 @@ def test_projected_born_law_and_raw_sample_logs():
     state = MCState(m, None, seed=21, chunk_size=256)
     rng = torch.Generator().set_state(state.estimator_rng.get_state())
     obs = state.estimate(h, samples=counted, estimator=est)
+    assert counted.counts is not None
     expanded = est(h, m, counted.configurations.repeat_interleave(counted.counts, 0), generator=rng)
     assert obs.m2_abs is not None
     for i, draws in enumerate(expanded.split(counted.counts.tolist())):
@@ -462,6 +469,7 @@ def test_mps_session_lifetime_and_workspace():
     assert normalizer is not None
     assert normalizer.exp().item() == pytest.approx(0.40)
     only = sample(2**36, method="tree")
+    assert only.counts is not None
     assert only.configurations.tolist() == [[1, 0]] and only.counts.tolist() == [2**36]
     with torch.no_grad():
         next(model.parameters()).zero_()

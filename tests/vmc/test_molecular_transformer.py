@@ -53,8 +53,12 @@ def test_four_state_decoder():
         )
         joint += probs.gather(1, x[:, site : site + 1]).flatten().log()
     torch.testing.assert_close(joint, 2 * logs.real)
-    for method, traversal in (("iid", "auto"), ("tree", "bfs"), ("tree", "dfs"), ("tree", "auto")):
-        sampler = AutoregressiveSampler(space, method=method, traversal=traversal, validate=True)
+    for sampler in (
+        AutoregressiveSampler(space, validate=True),
+        AutoregressiveSampler(space, method="tree", traversal="bfs", validate=True),
+        AutoregressiveSampler(space, method="tree", traversal="dfs", validate=True),
+        AutoregressiveSampler(space, method="tree", validate=True),
+    ):
         batch, _ = sampler.sample(
             model, generator=torch.Generator().manual_seed(893), n_samples=256
         )
@@ -159,6 +163,7 @@ def test_wide_cpu_spin_blocks_preserve_physical_rows_and_conditionals():
         batch, _ = sampler.sample(
             model, n_samples=128, generator=torch.Generator().manual_seed(301)
         )
+        assert batch.log_psi is not None
         torch.testing.assert_close(
             batch.log_psi.exp(), model.amplitude(batch.configurations), atol=2e-14, rtol=1e-12
         )

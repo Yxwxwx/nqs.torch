@@ -14,7 +14,7 @@ from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
 from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import log_born_normalizer, state_columns
 
-from ._autoregressive import AutoregressiveSampler
+from ._autoregressive import AutoregressiveSampler, _Method
 from ._batches import TupleBatch, TupleSamplerState
 from ._mixture import _can_sample_ar
 
@@ -57,14 +57,14 @@ class AutoregressiveBorn:
         *,
         method: Literal["rejection", "metropolis"] = "rejection",
         row_updates: int = 1,
-        draw_method: Literal["iid", "tree"] = "iid",
+        draw_method: _Method = "iid",
         max_proposals: int | None = None,
         proposal_margin: float = 0.0,
     ):
         if method not in ("rejection", "metropolis") or draw_method not in ("iid", "tree"):
             raise ValueError("expected rejection/metropolis and iid/tree row sampling")
         self.method: str = method
-        self.draw_method: str = draw_method
+        self.draw_method: _Method = draw_method
         self.row_updates: int = index(row_updates)
         self.max_proposals: int | None = None if max_proposals is None else index(max_proposals)
         self.proposal_margin: float = float(proposal_margin)

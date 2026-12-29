@@ -1,5 +1,6 @@
 """Rank-local samples and their unnormalized measure."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -7,13 +8,20 @@ import torch
 
 from nqs_torch.distributed import SampleParallel
 
+type _Wavefunction = Callable[[torch.Tensor], torch.Tensor]
 
-class Sampler(Protocol):
+
+class Sampler[State](Protocol):
     """Wavefunction sampler with a caller-owned RNG and optional persistent state."""
 
     def sample(
-        self, model, *, n_samples: int, generator: torch.Generator, state=None
-    ) -> tuple["SampleBatch", object]: ...
+        self,
+        model: _Wavefunction,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: State | None = None,
+    ) -> tuple["SampleBatch", State | None]: ...
 
 
 @dataclass(frozen=True)

@@ -33,6 +33,14 @@ vmc.run(10)
 
 ## 内置 Sampler 一览
 
+对单个波函数，`Sampler[State]` 中的类型参数表示两次抽样之间保留的状态。
+`sample(model, n_samples=n, generator=rng, state=previous)` 返回 `SampleBatch` 和下一次抽样需要的状态。
+恢复轨迹时要同时恢复随机数生成器与采样状态。
+`ExactSampler` 和 `AutoregressiveSampler` 对应 `Sampler[None]`，
+`MetropolisSampler` 和 `ParallelTempering` 对应 `Sampler[SamplerState]`。
+请求零次抽样时，传入的状态保持不变。在压缩的前缀树批次中，`counts.sum()` 表示抽样次数，
+`len(configurations)` 表示不同叶节点的数量。
+
 | Sampler | 目标分布与转移规则 |
 | --- | --- |
 | `MetropolisSampler(space, rule=UniformExcitationRule())` | 在单激发、双激发（`include_doubles=True`）与一次空移动上均匀提案，严格保持 $(N_\alpha, N_\beta)$ 及附加扇区量子数（`sampling_power=2.0` 抽 $|\psi|^2$，`< 2.0` 温化抽样并自动附带 Born 重要性权重）。 |

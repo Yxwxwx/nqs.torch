@@ -3,6 +3,7 @@
 from collections import deque
 from contextlib import nullcontext
 from operator import index
+from typing import Literal, Self
 
 import torch
 
@@ -11,6 +12,7 @@ from nqs_torch._module_guards import has_plain_forward
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch._precision.runtime import uses_precision
 from nqs_torch._wavefunction import check_wavefunction_values, wavefunction_values
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import (
     conditional_log_probs,
     finalize_autoregressive,
@@ -19,7 +21,7 @@ from nqs_torch.wavefunction import (
     sample_physical_rows,
 )
 
-from ._state import SampleBatch
+from ._state import SampleBatch, _Wavefunction
 
 
 def _checked_log_normalizer(norm, device):
@@ -82,6 +84,12 @@ def _multinomial_counts(logs, counts, generator):
     return result
 
 
+type _Execution = Literal["auto", "torch"]
+type _Method = Literal["iid", "tree"]
+type _Traversal = Literal["auto", "bfs", "dfs"]
+type _Cache = Literal["auto", "none", "contiguous", "shared_prefix"]
+
+
 class AutoregressiveSampler:
     """Rank-local IID draws or unique leaves with positive occurrence counts."""
 
@@ -90,16 +98,16 @@ class AutoregressiveSampler:
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        method="iid",
-        traversal="auto",
-        cache="auto",
-        chunk_size=2048,
-        memory_budget_bytes=2 << 30,
-        execution="auto",
-        validate=False,
-    ):
+        method: _Method = "iid",
+        traversal: _Traversal = "auto",
+        cache: _Cache = "auto",
+        chunk_size: int = 2048,
+        memory_budget_bytes: int = 2 << 30,
+        execution: _Execution = "auto",
+        validate: bool = False,
+    ) -> None:
         validate_execution(execution)
         if method not in ("iid", "tree") or traversal not in ("bfs", "dfs", "auto"):
             raise ValueError("expected iid/tree sampling and auto/bfs/dfs traversal")
@@ -107,21 +115,25 @@ class AutoregressiveSampler:
             raise ValueError("traversal applies only to tree sampling")
         if cache not in ("auto", "none", "contiguous", "shared_prefix"):
             raise ValueError("unknown decode cache policy")
-        self.cache = cache
-        self.space, self.method, self.traversal = space, method, traversal
-        self.chunk_size, self.memory_budget_bytes = map(index, (chunk_size, memory_budget_bytes))
+        self.cache: _Cache = cache
+        self.space = space
+        self.method: _Method = method
+        self.traversal: _Traversal = traversal
+        self.chunk_size: int = index(chunk_size)
+        self.memory_budget_bytes: int = index(memory_budget_bytes)
         if min(self.chunk_size, self.memory_budget_bytes) < 1:
             raise ValueError("chunk size and workspace budget must be positive")
-        self.execution, self.validate = execution, validate
-        self.diagnostics = {}
+        self.execution: _Execution = execution
+        self.validate = validate
+        self.diagnostics: dict[str, int] = {}
         self._compiled = None
 
     @property
-    def sampling_key(self):
+    def sampling_key(self) -> tuple[int, str]:
         """Identify the sample representation used by a variational state."""
         return id(self.space), self.method
 
-    def compile(self):
+    def compile(self) -> Self:
         """Explicitly compile the fixed-shape binary IID loop for tensor-only conditionals."""
         if (
             self.method != "iid"
@@ -204,7 +216,15 @@ class AutoregressiveSampler:
         return batch, None
 
     @torch.no_grad()
-    def sample(self, model, *, n_samples, generator, state=None):
+    def sample(
+        self,
+        model: _Wavefunction,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: None = None,
+    ) -> tuple[SampleBatch, None]:
+        """Draw independent physical rows without persistent sampler state."""
         n_samples = index(n_samples)
         if state is not None or not 0 <= n_samples <= torch.iinfo(torch.int64).max:
             raise ValueError(

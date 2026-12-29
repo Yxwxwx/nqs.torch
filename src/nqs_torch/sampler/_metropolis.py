@@ -1,12 +1,14 @@
 """Batched Metropolis-Hastings with user-supplied transition rules."""
 
+from collections.abc import Iterable, Mapping
 from copy import copy
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
-from typing import cast
+from typing import Protocol, Self, TypedDict, Unpack, cast
 
 import torch
+from numpy.typing import ArrayLike
 
 from nqs_torch._dispatch import (
     use_fp64_sampler_graph,
@@ -23,9 +25,10 @@ from nqs_torch._precision.failure import (
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import check_wavefunction_values, wavefunction_values
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.hilbert import Space
 from nqs_torch.wavefunction import prepare_metropolis
 
-from ._state import SampleBatch
+from ._state import SampleBatch, _Wavefunction
 from .rules import (
     DoubleExcitationRule,
     FermionHopRule,
@@ -38,6 +41,23 @@ from .rules import (
     _sweep_size,
 )
 
+type _Configurations = torch.Tensor | ArrayLike
+type _Sweep = MetropolisRule | tuple[MetropolisRule, ...]
+
+
+class _HasSpace(Protocol):
+    @property
+    def space(self) -> Space: ...
+
+
+class _ChainOptions(TypedDict, total=False):
+    n_chains: int
+    sweep_size: int | None
+    n_discard: int | None
+    n_rethermalize: int
+    sampling_power: float
+    parallel: SampleParallel
+
 
 @dataclass(frozen=True)
 class SamplerState:
@@ -49,7 +69,7 @@ class SamplerState:
     attempts: int = 0
 
     @property
-    def acceptance_rate(self):
+    def acceptance_rate(self) -> float | None:
         return self.accepted / self.attempts if self.attempts else None
 
 
@@ -73,30 +93,30 @@ class MetropolisSampler:
 
     def __init__(
         self,
-        space,
+        space: Space,
         *,
-        rule=None,
-        n_chains=128,
-        sweep_size=None,
-        n_discard=None,
-        n_rethermalize=0,
-        sampling_power=2.0,
-        parallel=SampleParallel(),
-    ):
+        rule: _Sweep | None = None,
+        n_chains: int = 128,
+        sweep_size: int | None = None,
+        n_discard: int | None = None,
+        n_rethermalize: int = 0,
+        sampling_power: float = 2.0,
+        parallel: SampleParallel = SampleParallel(),
+    ) -> None:
         self.space = space
-        self.rule = _default_sweep(space, sweep_size) if rule is None else rule
-        self.sampling_power = float(sampling_power)
+        self.rule: _Sweep = _default_sweep(space, sweep_size) if rule is None else rule
+        self.sampling_power: float = float(sampling_power)
         self.parallel = parallel
         if not isfinite(self.sampling_power) or not 0 < self.sampling_power <= 2:
             raise ValueError("sampling_power must be finite and in (0, 2]")
-        self.n_chains = index(n_chains)
-        self.sweep_size = _sweep_size(self.rule, sweep_size)
+        self.n_chains: int = index(n_chains)
+        self.sweep_size: int = _sweep_size(self.rule, sweep_size)
         if n_discard is None:
             n_discard = 16
             if rule is None and self.sweep_size > 0 and _has_fermion_layout(space):
                 n_discard = max(n_discard, -(-20 * len(space.dims) // self.sweep_size))
-        self.n_discard = index(n_discard)
-        self.n_rethermalize = index(n_rethermalize)
+        self.n_discard: int = index(n_discard)
+        self.n_rethermalize: int = index(n_rethermalize)
         if min(self.n_chains, self.sweep_size) < 1 or self.n_discard < 0:
             raise ValueError(
                 "positive chain and sweep sizes and nonnegative n_discard are required"
@@ -108,7 +128,16 @@ class MetropolisSampler:
 
     @classmethod
     @torch.no_grad()
-    def from_reference(cls, H, model, reference, *, max_rows=65536, chunk_size=4096, **kwargs):
+    def from_reference(
+        cls,
+        H: _HasSpace,
+        model: _Wavefunction,
+        reference: _Configurations,
+        *,
+        max_rows: int = 65536,
+        chunk_size: int = 4096,
+        **kwargs: Unpack[_ChainOptions],
+    ) -> Self:
         """Freeze a jump on a determinant bank and its Hamiltonian neighbors.
 
         Use [L] or [N,L] on the model device. The fixed four-attempt
@@ -145,10 +174,10 @@ class MetropolisSampler:
         return cls(space, rule=moves, **kwargs)
 
     @property
-    def rank_local(self):
+    def rank_local(self) -> bool:
         return self.sampling_power == 2
 
-    def with_discard(self, sweeps: int):
+    def with_discard(self, sweeps: int) -> Self:
         """Return a sampler discarding the given sweeps on every draw."""
         sweeps = index(sweeps)
         if sweeps < 0:
@@ -171,7 +200,9 @@ class MetropolisSampler:
             self.n_rethermalize,
         )
 
-    def initial_state(self, configurations, *, device) -> SamplerState:
+    def initial_state(
+        self, configurations: _Configurations, *, device: torch.device | str
+    ) -> SamplerState:
         """Copy one reference or one configuration per local chain into this sector."""
         x = torch.as_tensor(configurations, device=device)
         if x.ndim == 1:
@@ -194,7 +225,7 @@ class MetropolisSampler:
             return x
         return x.unflatten(0, (len(x) // self.n_chains, self.n_chains)).transpose(0, 1)
 
-    def graph_report(self):
+    def graph_report(self) -> Mapping[str, object] | None:
         """Return bounded CUDA Graph cache statistics if initialized, else None."""
         cache = self._graph_cache
         return None if not cache else cache.report()
@@ -280,7 +311,14 @@ class MetropolisSampler:
         )
 
     @torch.no_grad()
-    def sample(self, model, *, n_samples, generator, state=None):
+    def sample(
+        self,
+        model: _Wavefunction,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: SamplerState | None = None,
+    ) -> tuple[SampleBatch, SamplerState | None]:
         """Return time-major SampleBatch and the updated persistent SamplerState."""
         n_samples = index(n_samples)
         if n_samples < 0:
@@ -473,9 +511,16 @@ class ParallelTempering(MetropolisSampler):
     measure local proposals across all replicas, excluding exchanges.
     """
 
-    def __init__(self, space, *, betas, **kwargs):
-        super().__init__(space, **kwargs)
-        self.betas = tuple(map(float, betas))
+    def __init__(
+        self,
+        space: Space,
+        *,
+        betas: Iterable[float],
+        rule: _Sweep | None = None,
+        **kwargs: Unpack[_ChainOptions],
+    ) -> None:
+        super().__init__(space, rule=rule, **kwargs)
+        self.betas: tuple[float, ...] = tuple(map(float, betas))
         if (
             len(self.betas) < 2
             or self.betas[0] != 1
@@ -484,10 +529,10 @@ class ParallelTempering(MetropolisSampler):
             raise ValueError("betas must decrease strictly from 1 to a nonnegative value")
 
     @property
-    def sampling_key(self):
+    def sampling_key(self) -> tuple[object, ...]:
         return (*super().sampling_key, self.betas)
 
-    def checkpoint_metadata(self):
+    def checkpoint_metadata(self) -> dict[str, float | tuple[float, ...]]:
         return dict(
             betas=self.betas,
             chains=self.n_chains,
@@ -497,10 +542,12 @@ class ParallelTempering(MetropolisSampler):
             refresh=self.n_rethermalize,
         )
 
-    def storage_rows(self, draws):
+    def storage_rows(self, draws: int) -> int:
         return super().storage_rows(draws) + 3 * self.n_chains * len(self.betas)
 
-    def initial_state(self, configurations, *, device):
+    def initial_state(
+        self, configurations: _Configurations, *, device: torch.device | str
+    ) -> SamplerState:
         base = super().initial_state(configurations, device=device)
         return SamplerState(base.configurations.repeat(len(self.betas), 1))
 

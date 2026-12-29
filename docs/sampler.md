@@ -33,6 +33,14 @@ vmc.run(10)
 
 ## Built-in samplers
 
+For a single wavefunction, `Sampler[State]` describes the state passed between calls.
+`sample(model, n_samples=n, generator=rng, state=previous)` returns a `SampleBatch` and
+the next state. Keep the generator and state together when resuming a trajectory.
+`ExactSampler` and `AutoregressiveSampler` use `Sampler[None]`.
+`MetropolisSampler` and `ParallelTempering` use `Sampler[SamplerState]`. A request for
+zero draws leaves the supplied state unchanged. In a compressed tree batch,
+`counts.sum()` gives the number of draws and `len(configurations)` counts distinct leaves.
+
 | Sampler | Target distribution and transition law |
 | --- | --- |
 | `MetropolisSampler(space, rule=UniformExcitationRule())` | Uniform over single excitations, double excitations (`include_doubles=True`), and one null move; preserves $(N_\alpha, N_\beta)$ and declared sector charges (`sampling_power=2.0` for $|\psi|^2$, or `< 2.0` tempered with automatic Born importance weights). |

@@ -7,6 +7,7 @@ from nqs_torch.hamiltonian import PackedConnections, PackedRows
 from nqs_torch.hamiltonian._local_rows import semistochastic_rows
 from nqs_torch.hamiltonian._packed import unpack
 from nqs_torch.hamiltonian._proposal import log_magnitude
+from nqs_torch.hilbert import Space
 
 
 def _row_probabilities(evaluate, x):
@@ -80,11 +81,13 @@ class HamiltonianRule:
     when the Hamiltonian graph has disconnected components in the sampling sector.
     """
 
-    def __init__(self, hamiltonian):
+    def __init__(self, hamiltonian: object) -> None:
         self.hamiltonian = hamiltonian
 
     @torch.no_grad()
-    def __call__(self, space, x, *, generator):
+    def __call__(
+        self, space: Space, x: torch.Tensor, *, generator: torch.Generator
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if not len(x):
             return x, torch.empty(0, device=x.device, dtype=torch.float64)
         evaluate, capacity, source = semistochastic_rows(

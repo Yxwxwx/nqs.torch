@@ -5,6 +5,8 @@ from operator import index
 
 import torch
 
+from ._state import _Wavefunction
+
 
 def _scaled_born_logs(model, rows, chunk_size):
     size = index(chunk_size)
@@ -48,7 +50,7 @@ def _born_svd(scaled):
 
 @torch.no_grad()
 def born_log_marginal_bound(
-    model, configurations: torch.Tensor, *, chunk_size: int = 4096
+    model: _Wavefunction, configurations: torch.Tensor, *, chunk_size: int = 4096
 ) -> torch.Tensor:
     """Bound the log Born probability of each observed physical row from above.
 

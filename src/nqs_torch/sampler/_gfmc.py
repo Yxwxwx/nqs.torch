@@ -5,14 +5,24 @@ from math import isfinite
 import torch
 
 from nqs_torch._wavefunction import wavefunction_logs
+from nqs_torch.hamiltonian._providers import _ConnectionSource
 
+from ._state import _Wavefunction
 from .rules._hamiltonian import _draw_index
 
 
 @torch.no_grad()
 def fixed_node_step(
-    hamiltonian, guide, x, weights, *, shift, generator, branch=False, chunk_size=256
-):
+    hamiltonian: _ConnectionSource,
+    guide: _Wavefunction,
+    x: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    shift: float,
+    generator: torch.Generator,
+    branch: bool = False,
+    chunk_size: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return new walkers, unnormalized weights and pre-move local energies.
 
     Supply real Hamiltonian rows and a signed real guide in log convention.

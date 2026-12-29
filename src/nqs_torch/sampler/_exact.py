@@ -5,9 +5,10 @@ from operator import index
 import torch
 
 from nqs_torch._wavefunction import wavefunction_logs
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import bounded_dimension
 
-from ._state import SampleBatch
+from ._state import SampleBatch, _Wavefunction
 
 
 class ExactSampler:
@@ -16,22 +17,37 @@ class ExactSampler:
     provides_sample_logs = True
     rank_local = True
 
-    def __init__(self, space, *, chunk_size=256, max_states=100_000, memory_budget_bytes=1 << 28):
+    def __init__(
+        self,
+        space: Space,
+        *,
+        chunk_size: int = 256,
+        max_states: int = 100_000,
+        memory_budget_bytes: int = 1 << 28,
+    ) -> None:
         self.space = space
-        self.memory_budget_bytes = index(memory_budget_bytes)
+        self.memory_budget_bytes: int = index(memory_budget_bytes)
         self._bytes_per_state = 8 * len(space.dims) + 96
-        self.dimension = bounded_dimension(
+        self.dimension: int = bounded_dimension(
             space,
             max_states=max_states,
             memory_budget_bytes=memory_budget_bytes,
             bytes_per_state=self._bytes_per_state,
         )
-        self.chunk_size = index(chunk_size)
+        self.chunk_size: int = index(chunk_size)
         if self.chunk_size < 1:
             raise ValueError("chunk_size must be positive")
 
     @torch.no_grad()
-    def sample(self, model, *, n_samples, generator, state=None):
+    def sample(
+        self,
+        model: _Wavefunction,
+        *,
+        n_samples: int,
+        generator: torch.Generator,
+        state: None = None,
+    ) -> tuple[SampleBatch, None]:
+        """Draw independent physical rows without persistent sampler state."""
         if state is not None:
             raise ValueError("exact sampling does not carry persistent chains")
         n_samples = index(n_samples)

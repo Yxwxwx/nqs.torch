@@ -206,6 +206,7 @@ def test_tree_multinomial_law_budget_and_replay():
             model.space, method="tree", traversal=("dfs" if seed % 2 else "bfs")
         )
         batch, _ = sampler.sample(model, n_samples=n, generator=torch.Generator().manual_seed(seed))
+        assert batch.counts is not None
         assert int(batch.counts.sum()) == n and (batch.counts > 0).all()
         ranks = model.space.index.rank(batch.configurations)
         assert ranks.unique().numel() == len(ranks)
@@ -224,7 +225,7 @@ def test_tree_multinomial_law_budget_and_replay():
     rng = torch.Generator().manual_seed(99)
     got, _ = sampler.sample(model, n_samples=2**40, generator=rng)
     assert got.configurations.shape == (1, 131) and not got.configurations.any()
-    assert got.counts.tolist() == [2**40]
+    assert got.counts is not None and got.counts.tolist() == [2**40]
     with pytest.raises(ValueError, match="binomial"):
         sampler.sample(model, n_samples=2**53 + 1, generator=rng)
     with pytest.raises(MemoryError):
@@ -345,7 +346,8 @@ def transformer_oracle(device):
         session.close()
         with pytest.raises(RuntimeError, match="closed"):
             session.step(prefix[:, :3], site=3, cache=cache)
-        for method, traversal in (("iid", "auto"), ("tree", "dfs"), ("tree", "bfs")):
+        for traversal in ("auto", "dfs", "bfs"):
+            method = "iid" if traversal == "auto" else "tree"
             s = AutoregressiveSampler(
                 h.space, method=method, traversal=traversal, cache=mode, chunk_size=7, validate=True
             )
@@ -653,6 +655,7 @@ def test_shared_kv_branches_and_singleton_suffix_on_a_cuda_stream():
             space, method="tree", chunk_size=73, execution="torch"
         ).sample(model, n_samples=145, generator=generator)
         assert torch.equal(candidate.configurations, reference.configurations)
+        assert candidate.counts is not None and reference.counts is not None
         assert torch.equal(candidate.counts, reference.counts) and torch.equal(
             end, generator.get_state()
         )
@@ -732,6 +735,7 @@ def test_mixture_normalization_and_conditionals(distributed_device):
     batch, _ = sampler.sample(
         model, n_samples=40000, generator=torch.Generator(device=device).manual_seed(345)
     )
+    assert batch.counts is not None
     freq = ref.new_zeros(len(x)).index_add_(
         0, space.index.rank(batch.configurations), batch.counts.double() / 40000
     )

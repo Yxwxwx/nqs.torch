@@ -241,4 +241,5 @@ def test_bond_hops_replay_preserves_rng():
         torch.testing.assert_close(batches[0].log_psi, batches[1].log_psi)
         assert torch.equal(gens[0].get_state(), gens[1].get_state())
     report = samplers[0].graph_report()
-    assert report is not None and report["replays"] > 0
+    assert report is not None and isinstance(report["replays"], int)
+    assert report["replays"] > 0
