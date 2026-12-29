@@ -749,12 +749,13 @@ def test_indexed_spin_dispatch(distributed_device, monkeypatch):
         expected = model.amplitude(x[:311], log_scale=shift[:311])
         enabled = True
         result = model.amplitude(x[:311], log_scale=shift[:311])
-        assert calls == ([] if sets == 1 else [311])
         ada = torch.cuda.get_device_capability(device) == (8, 9)
+        assert calls == ([311] if ada or sets > 1 else [])
         torch.testing.assert_close(result, expected, atol=2e-15 if ada and calls else 0, rtol=0)
         if sets == 1:
             # Graph capture cannot collapse repeated keys. Compare to the ordinary
             # indexed LU on the same rows and the independent gathered reference.
+            calls.clear()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 result = model.amplitude(x, log_scale=shift)

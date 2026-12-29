@@ -251,8 +251,8 @@ def indexed_spin_slater(spatial, modes, source, factors, weights, scale, phase, 
         budget -= len(modes) * 8
     if (
         not 8 <= n <= 16
-        # A single set only amortizes indexing on the streaming LU path.
-        or (sets == 1 and (n > 11 or matrices < 12288))
+        # On Ada the indexed kernel also avoids a separate LU reduction for short tails.
+        or (sets == 1 and (n > 11 or (matrices < 12288 and nvidia_arch(spatial.device) != (8, 9))))
         or spatial_tile_rows(spatial.device) is None
         or not spatial.dtype == factors.dtype == weights.dtype == torch.float64
         or torch.autograd.forward_ad._current_level >= 0
