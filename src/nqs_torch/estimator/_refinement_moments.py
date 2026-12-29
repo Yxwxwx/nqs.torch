@@ -21,7 +21,7 @@ from ._defensive import (
     _make_gen,
     _sample_defensive_mh,
 )
-from ._sparse_basis import SparseBasis, _evaluate_sparse_action
+from ._sparse_basis import SparseBasis, _evaluate_sparse_action, _reference_block
 
 if TYPE_CHECKING:
     from ._refinement import ModelSpaceRefinement
@@ -267,6 +267,7 @@ def _assemble_mc_moments_a(
     extra_anc_mods: Sequence[nn.Module] = (),
     extra_anc_log_scales: torch.Tensor | None = None,
     prior: _DefensiveFermionPrior,
+    h_dd: torch.Tensor | None = None,
     c_shift: float,
     seed: int,
     device: torch.device,
@@ -399,12 +400,13 @@ def _assemble_mc_moments_a(
     # 1. Exact DD block on core support of T (scaled by rho_hat)
     Y_D: torch.Tensor | None = None
     if rb is not None:
-        H_DD, _ = refiner._build_ref_hdd(rb, device)
-        if H_DD.is_complex() and not work_dtype.is_complex:
+        if h_dd is None:
+            h_dd, _ = _reference_block(refiner.H, rb)
+        if h_dd.is_complex() and not work_dtype.is_complex:
             work_dtype = torch.complex128
             S = S.to(work_dtype)
             K_c = K_c.to(work_dtype)
-        C_DD = H_DD.to(work_dtype) - c_shift * torch.eye(rb.n_rows, dtype=work_dtype, device=device)
+        C_DD = h_dd.to(work_dtype) - c_shift * torch.eye(rb.n_rows, dtype=work_dtype, device=device)
         y_d_cols: list[torch.Tensor] = [rb.values.to(work_dtype)]
         if anc_sparse is not None and n_anc > 0:
             ab = anc_sparse.to(device)

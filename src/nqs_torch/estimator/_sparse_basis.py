@@ -282,3 +282,32 @@ def _evaluate_sparse_action(
                 chunk.index_add_(0, bra[f_o], contrib)
         out[start : start + nb] = chunk
     return out
+
+
+@torch.no_grad()
+def _reference_block(H, basis: SparseBasis) -> tuple[torch.Tensor, float]:
+    """Exact Hamiltonian block and lowest reference Ritz value on this solve's support."""
+    device = basis.device
+    count = basis.n_rows
+    conn = H.connections(basis.rows)
+    dtype = torch.promote_types(
+        basis.dtype, torch.promote_types(conn.diagonal.dtype, conn.values.dtype)
+    )
+    block = torch.diag(conn.diagonal.to(dtype))
+    if len(conn.values):
+        found, pos = _lookup_sorted_keys(basis.keys, H.space.index.rank(conn.states))
+        bra = torch.arange(count, device=device).repeat_interleave(
+            conn.row_offsets.diff(), output_size=len(conn.values)
+        )
+        block.index_put_((bra[found], pos[found]), conn.values[found].to(dtype), accumulate=True)
+    block = 0.5 * (block + block.mH)
+    values = basis.values.to(dtype)
+    overlap = values.mH @ values
+    eig, vec = torch.linalg.eigh(0.5 * (overlap + overlap.mH))
+    keep = eig > 1e-12 * eig[-1].clamp_min(1e-300)
+    transform = vec[:, keep] / eig[keep].sqrt()[None, :]
+    if not transform.shape[1]:
+        return block, 0.0
+    projected = values.mH @ block @ values
+    reduced = transform.mH @ (0.5 * (projected + projected.mH)) @ transform
+    return block, float(torch.linalg.eigvalsh(0.5 * (reduced + reduced.mH))[0].item())

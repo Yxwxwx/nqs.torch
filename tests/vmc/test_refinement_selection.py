@@ -79,3 +79,34 @@ def test_anchor_only_mc_uses_one_paired_comparison():
     assert result.selected == "reference_anchor"
     assert result.v_selection["panel_id"] != result.b_audit["panel_id"]
     assert result.b_audit["paired"]["bare_minus_reference_anchor"]["gain_mEh"] > 1500
+
+
+@devices
+def test_sparse_core_is_local_to_each_solve(device):
+    h = single_site(torch.diag(torch.tensor([-2.0, 1.0], dtype=torch.float64)))
+    state = _TableState(h.space, torch.tensor([0.0, 1.0], device=device))
+    ref = SparseBasis.from_arrays(h.space, [[0]], torch.ones(1))
+    refiner = ModelSpaceRefinement(h, reference=ref)
+    first = refiner.solve(state, exact=True)
+    assert first.metadata["c_shift_Eh"] == pytest.approx(-2)
+    refiner.H = single_site(torch.diag(torch.tensor([-4.0, 1.0], dtype=torch.float64)))
+    next_fit = refiner.solve(state, exact=True)
+    assert next_fit.metadata["c_shift_Eh"] == pytest.approx(-4)
+    assert next_fit.a_fits["subspaces"]["reference"]["energies_Eh"] == pytest.approx([-4])
+    assert first.metadata["c_shift_Eh"] == pytest.approx(-2)
+
+
+def test_empty_columns_and_mismatched_auxiliary_spaces():
+    h = single_site(torch.eye(2, dtype=torch.float64))
+    state = _TableState(h.space, torch.ones(2))
+    for orthonormalize in (True, False):
+        zero = SparseBasis.from_arrays(
+            h.space, [[0]], torch.zeros(1), orthonormalize=orthonormalize
+        )
+        result = ModelSpaceRefinement(h, reference=zero).solve(state, exact=True)
+        assert result.status == "no_gain" and result.selected == "bare"
+    wrong = _TableState(Space([(Q(), Q(), Q())]), torch.ones(3))
+    with pytest.raises(ValueError, match="Space"):
+        ModelSpaceRefinement(h, reference=[wrong]).solve(state, exact=True)
+    with pytest.raises(ValueError, match="Space"):
+        ModelSpaceRefinement(h).solve(state, anchors=wrong, exact=True)

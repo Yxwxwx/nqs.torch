@@ -24,7 +24,6 @@ from torch import nn
 from nqs_torch.local_energy._action import ActionMethod
 from nqs_torch.models._refinement import (
     RefinedWavefunction,
-    _lookup_sorted_keys,
     _module_digest,
     evaluate_raw_columns,
     freeze_wavefunction_module,
@@ -39,7 +38,7 @@ from ._defensive import (
 from ._refinement_moments import _assemble_exact_moments, _assemble_mc_moments_a
 from ._refinement_panel import _evaluate_candidates_on_panel
 from ._refinement_selection import RefinementStatus, select_exact, select_paired
-from ._sparse_basis import SparseBasis
+from ._sparse_basis import SparseBasis, _reference_block
 
 
 def _solve_balanced_subspace_ritz(
@@ -240,6 +239,31 @@ class ModelSpaceRefinementResult:
         return self.state.save(path)
 
 
+def _freeze_basis(
+    source: SparseBasis | nn.Module | Sequence[nn.Module] | None,
+    name: str,
+    space,
+    device: torch.device,
+) -> tuple[SparseBasis | None, list[nn.Module], torch.Tensor | None]:
+    if isinstance(source, SparseBasis):
+        if not _same_space(space, source.space):
+            raise ValueError(f"{name} SparseBasis Space does not match Hamiltonian Space")
+        sparse = source.to(device) if source.n_rows and source.n_cols else None
+        return sparse, [], None
+
+    if source is None:
+        return None, [], None
+    modules = []
+    for item in (source,) if isinstance(source, nn.Module) else source:
+        if not isinstance(item, nn.Module):
+            raise TypeError(f"{name} sequence must contain nn.Module instances")
+        _refinement_input(item, space)
+        modules.append(freeze_wavefunction_module(item))
+    count = sum(int(getattr(m, "n_states", 1)) for m in modules)
+    scales = torch.zeros(count, dtype=torch.float64, device=device) if count else None
+    return None, modules, scales
+
+
 class ModelSpaceRefinement:
     """Unified optional post-processing model-space refinement for single- and multi-state NQS."""
 
@@ -296,54 +320,6 @@ class ModelSpaceRefinement:
         self.max_group_mass = float(max_group_mass)
         self.max_rhat = float(max_rhat)
         self.min_ess = float(min_ess)
-
-        # Lazily cached exact H_DD block for SparseBasis reference (never builds global HT)
-        self._ref_hdd_cache: tuple[str, torch.Tensor, float] | None = None
-
-    @torch.no_grad()
-    def _build_ref_hdd(self, ref: SparseBasis, device: torch.device) -> tuple[torch.Tensor, float]:
-        """Build exact ``H_DD`` on the small support of ``ref`` and compute ``e_B = min eig(T^H H T)``."""
-        dig = f"{ref.digest()}|{device}"
-        if self._ref_hdd_cache is not None and self._ref_hdd_cache[0] == dig:
-            return self._ref_hdd_cache[1], self._ref_hdd_cache[2]
-        rb = ref.to(device)
-        nc = rb.n_rows
-        dtype = rb.dtype
-        H_DD = torch.zeros((nc, nc), dtype=dtype, device=device)
-        if nc > 0:
-            conn = self.H.connections(rb.rows)
-            h_cplx = conn.diagonal.is_complex() or (
-                len(conn.values) > 0 and conn.values.is_complex()
-            )
-            if h_cplx and not dtype.is_complex:
-                dtype = torch.complex128
-                H_DD = H_DD.to(dtype)
-            H_DD.diagonal().copy_(conn.diagonal.to(dtype))
-            if len(conn.values) > 0:
-                dk = self.space.index.rank(conn.states)
-                found, pos = _lookup_sorted_keys(rb.keys, dk)
-                if bool(found.any()):
-                    bra = torch.arange(nc, device=device, dtype=torch.int64).repeat_interleave(
-                        conn.row_offsets.diff(), output_size=len(conn.values)
-                    )
-                    H_DD.index_put_(
-                        (bra[found], pos[found]), conn.values[found].to(dtype), accumulate=True
-                    )
-            H_DD = 0.5 * (H_DD + H_DD.mH)
-            rb_vals = rb.values.to(dtype)
-            A = rb_vals.mH @ H_DD @ rb_vals
-            A = 0.5 * (A + A.mH)
-            S_t = rb_vals.mH @ rb_vals
-            S_t = 0.5 * (S_t + S_t.mH)
-            ev_s, U_s = torch.linalg.eigh(S_t)
-            keep = ev_s > 1e-12 * ev_s[-1].clamp_min(1e-300)
-            W = U_s[:, keep] / ev_s[keep].sqrt()[None, :]
-            Aw = W.mH @ A @ W
-            e_B = float(torch.linalg.eigvalsh(0.5 * (Aw + Aw.mH))[0].item())
-        else:
-            e_B = 0.0
-        self._ref_hdd_cache = (dig, H_DD, e_B)
-        return H_DD, e_B
 
     def _build_candidate_wf(
         self,
@@ -424,62 +400,6 @@ class ModelSpaceRefinement:
         frozen_net = freeze_wavefunction_module(raw_mod)
         net_log_scales = torch.zeros(n_net_cols, dtype=torch.float64, device=device)
 
-        # Normalize reference and anchors into SparseBasis or separate extra nn.Module lists
-        ref_sparse: SparseBasis | None = None
-        anc_sparse: SparseBasis | None = None
-        extra_ref_mods: list[nn.Module] = []
-        extra_anc_mods: list[nn.Module] = []
-        if isinstance(self.reference, SparseBasis):
-            if not _same_space(self.space, self.reference.space):
-                raise ValueError("reference SparseBasis Space does not match Hamiltonian Space")
-            ref_sparse = self.reference.to(device)
-        elif isinstance(self.reference, nn.Module):
-            extra_ref_mods.append(freeze_wavefunction_module(self.reference))
-        elif self.reference is not None:
-            for item in self.reference:
-                if not isinstance(item, nn.Module):
-                    raise TypeError("reference sequence must contain nn.Module instances")
-                extra_ref_mods.append(freeze_wavefunction_module(item))
-
-        if isinstance(anchors, SparseBasis):
-            if not _same_space(self.space, anchors.space):
-                raise ValueError("anchors SparseBasis Space does not match Hamiltonian Space")
-            anc_sparse = anchors.to(device)
-        elif isinstance(anchors, nn.Module):
-            extra_anc_mods.append(freeze_wavefunction_module(anchors))
-        elif anchors is not None:
-            for item in anchors:
-                if not isinstance(item, nn.Module):
-                    raise TypeError("anchors sequence must contain nn.Module instances")
-                extra_anc_mods.append(freeze_wavefunction_module(item))
-
-        extra_ref_log_scales = (
-            torch.zeros(
-                sum(int(getattr(em, "n_states", 1)) for em in extra_ref_mods),
-                dtype=torch.float64,
-                device=device,
-            )
-            if extra_ref_mods
-            else None
-        )
-        extra_anc_log_scales = (
-            torch.zeros(
-                sum(int(getattr(em, "n_states", 1)) for em in extra_anc_mods),
-                dtype=torch.float64,
-                device=device,
-            )
-            if extra_anc_mods
-            else None
-        )
-
-        # Center shift c_shift from T's exact H_DD (or 0.0 if no sparse T)
-        t_build0 = perf_counter()
-        if ref_sparse is not None and ref_sparse.n_rows > 0:
-            _, c_shift = self._build_ref_hdd(ref_sparse, device)
-        else:
-            c_shift = 0.0
-        t_build_s = perf_counter() - t_build0
-
         use_exact = is_fullsum if exact is None else bool(exact)
         if use_exact and int(self.space.index.dimension) > 100000:
             raise RuntimeError(
@@ -502,10 +422,22 @@ class ModelSpaceRefinement:
                     "positive center counts, chains and thinning, and nonnegative discard are required"
                 )
 
+        ref_sparse, extra_ref_mods, extra_ref_log_scales = _freeze_basis(
+            self.reference, "reference", self.space, device
+        )
+        anc_sparse, extra_anc_mods, extra_anc_log_scales = _freeze_basis(
+            anchors, "anchors", self.space, device
+        )
+        t_build0 = perf_counter()
+        h_dd, c_shift = (
+            _reference_block(self.H, ref_sparse) if ref_sparse is not None else (None, 0.0)
+        )
+        t_build_s = perf_counter() - t_build0
+
         # 2. Panel A: assemble joint moments ONCE and extract nested subblocks
         t_a0 = perf_counter()
         prior_ref_row: torch.Tensor | None = None
-        if not use_exact and ref_sparse is not None and ref_sparse.n_rows > 0:
+        if not use_exact and ref_sparse is not None:
             # Center the defensive excitation ladder on the highest-amplitude core determinant
             f_core = evaluate_raw_columns(
                 frozen_net, ref_sparse.rows, net_log_scales, chunk_size=self.chunk_size
@@ -552,10 +484,12 @@ class ModelSpaceRefinement:
                 extra_anc_mods=extra_anc_mods,
                 extra_anc_log_scales=extra_anc_log_scales,
                 prior=prior,
+                h_dd=h_dd,
                 c_shift=c_shift,
                 seed=seed,
                 device=device,
             )
+        del h_dd
         t_a_s = perf_counter() - t_a0
 
         # Define nested candidate index subsets (strictly separating reference vs anchor modules!)
