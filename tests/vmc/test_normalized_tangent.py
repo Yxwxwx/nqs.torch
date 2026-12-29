@@ -11,8 +11,7 @@ from nqs_torch.objective import NES, OverlapPenalty
 from nqs_torch.sampler import ExactSum, MeasureBatch, NESMetropolis, TupleBatch
 from nqs_torch.vqs import MultiState
 
-from ._dense import _TableState
-from .test_core import single_site
+from ._dense import _TableState, single_site
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])

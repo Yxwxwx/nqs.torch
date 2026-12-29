@@ -20,7 +20,7 @@ from nqs_torch.sampler import ExactSum, GuidedMixture, MeasureBatch
 from nqs_torch.vqs import MultiState
 
 from ._dense import _independent_spin_square, _TableState
-from .test_weighted_nes import Dense, Head, fixture
+from ._excited import Dense, Head, fixture
 
 
 def _oracle(device, parallel):

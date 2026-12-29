@@ -23,8 +23,7 @@ from nqs_torch.sampler.rules import LocalRule
 from nqs_torch.vqs import FullSumState, MCState
 from nqs_torch.vqs._mc_state import MonteCarloEstimate
 
-from ._dense import TinyModel
-from .test_core import single_site
+from ._dense import TinyModel, single_site
 
 pytestmark = pytest.mark.distributed
 
@@ -541,10 +540,10 @@ def test_autoregressive_empty_ranks_weighted_force_and_rng_restart(workers, tmp_
     from nqs_torch.models import Transformer
     from nqs_torch.sampler import AutoregressiveSampler
 
-    from .test_autoregressive import transverse_field
+    from ._dense import spin_h
 
     parallel, device = workers
-    h = transverse_field(4)
+    h = spin_h(4, x=-1, zz=0)
 
     def build():
         torch.manual_seed(241)
@@ -610,7 +609,7 @@ def test_tensor_network_sharded_force_sampling_and_restart(distributed_device, t
     from nqs_torch.models import TensorNetworkWavefunction
     from nqs_torch.sampler import AutoregressiveSampler
 
-    from .test_tensor_network import spin_h
+    from ._dense import spin_h
 
     parallel, device = SampleParallel(dist.group.WORLD), distributed_device
     h = spin_h(3)

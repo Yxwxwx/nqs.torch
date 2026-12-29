@@ -2,12 +2,10 @@
 
 import math
 
-import numpy as np
 import pytest
 import torch
 import torch.distributed as dist
 
-from nqs_torch import HamiltonianDriver
 from nqs_torch._precision.failure import NumericalValueError
 from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.distributed import SampleParallel
@@ -18,25 +16,7 @@ from nqs_torch.optimizer import MatrixFreeSR, MinSR, solve_natural_gradient
 from nqs_torch.sampler import AutoregressiveBorn, ExactSum, GuidedMixture, MeasureBatch, TupleBatch
 from nqs_torch.vqs import MultiState
 
-
-def system(device="cpu"):
-    torch.manual_seed(7)
-    d = HamiltonianDriver()
-    d.set_symmetry_groups("U1Fermi", "U1")
-    d.initialize_system(3, target=d.Q(2, 0))
-    h = np.diag(np.ones(2), 1)
-    g = np.zeros((3,) * 4)
-    i = np.arange(3)
-    g[i, i, i, i] = 2.0
-    H = d.get_qc_hamiltonian(h1e=h + h.T, g2e=g, ecore=0.25)
-    family = StateCollection(
-        [
-            SpinAdaptedTransformer(H.space, two_s=0, d_model=4, n_layers=1, tail_hidden=4)
-            for _ in range(2)
-        ]
-    ).to(device)
-    x = H.space.index.unrank(torch.arange(9, device=device))
-    return H, family, x
+from ._excited import ar_system
 
 
 def direct():
@@ -48,7 +28,7 @@ def direct():
 def test_grouped_ar_draws_preserve_label_order_and_stream(distributed_device):
     from nqs_torch.sampler import AutoregressiveSampler
 
-    H, family, _ = system(distributed_device)
+    H, family, _ = ar_system(distributed_device)
     guide = H.space.constrained_proposal
     sampler = AutoregressiveSampler(H.space, method="iid", chunk_size=64)
     for eps in (0.0, 0.5):
@@ -79,7 +59,7 @@ def test_grouped_ar_draws_preserve_label_order_and_stream(distributed_device):
 
 @torch.no_grad()
 def test_born_joint_law_and_persistent_refresh():
-    H, f, x = system()
+    H, f, x = ar_system()
     rng = torch.Generator().manual_seed(118)
     for sampler, margin in (
         (AutoregressiveBorn(row_updates=3), 0.0),
@@ -138,7 +118,7 @@ def test_born_joint_law_and_persistent_refresh():
 
 
 def test_exact_measures_force_and_metric():
-    H, f, x = system()
+    H, f, x = ar_system()
     a = f.amplitude(x).detach()
     q = a.abs().square().mean(1)
     counts = torch.arange(1, len(x) + 1)
@@ -195,7 +175,7 @@ def test_exact_measures_force_and_metric():
 
 
 def test_equal_weight_restart(tmp_path):
-    H, f, _ = system()
+    H, f, _ = ar_system()
 
     def loop(H, model):
         state = MultiState(
@@ -220,7 +200,7 @@ def test_equal_weight_restart(tmp_path):
     file = tmp_path / "restart.h5"
     save_checkpoint(original, file, fingerprint="ar-test")
     expected = original.step()
-    new_h, fresh, _ = system()
+    new_h, fresh, _ = ar_system()
     restored = loop(new_h, fresh)
     load_checkpoint(restored, file, fingerprint="ar-test")
     actual = restored.step()
@@ -239,7 +219,7 @@ def test_equal_weight_restart(tmp_path):
 @pytest.mark.distributed
 def test_empty_rank_ar_born_and_direct(distributed_device):
     parallel = SampleParallel(dist.group.WORLD)
-    H, f, _ = system(distributed_device)
+    H, f, _ = ar_system(distributed_device)
     sampler = AutoregressiveBorn()
     _, n = parallel.partition(1)
     sample, _ = sampler.sample_tuples(
@@ -271,7 +251,7 @@ def test_empty_rank_ar_born_and_direct(distributed_device):
 
 
 def test_compressed_derivatives_preserve_weak_draws():
-    H, f, _ = system()
+    H, f, _ = ar_system()
     for sampler, full, small in (
         (
             AutoregressiveBorn(),
@@ -345,7 +325,7 @@ def test_spare_column_partitions_cover_each_parameter_once():
 @pytest.mark.distributed
 def test_independent_complex_panels_match_global_design(distributed_device):
     parallel = SampleParallel(dist.group.WORLD)
-    H, _, x = system(distributed_device)
+    H, _, x = ar_system(distributed_device)
     f = StateCollection(
         [
             SpinAdaptedTransformer(

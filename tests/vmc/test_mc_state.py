@@ -17,7 +17,7 @@ from nqs_torch.sampler import (
 from nqs_torch.sampler.rules import LocalRule, UniformExcitationRule
 from nqs_torch.vqs import MCState
 
-from .test_core import single_site
+from ._dense import single_site
 
 
 def test_fermion_chain_view_and_discard():

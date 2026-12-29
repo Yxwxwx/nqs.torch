@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 import pytest
 import torch
@@ -25,6 +23,8 @@ from nqs_torch.models import (
 from nqs_torch.models.spin import Couple, Spin
 from nqs_torch.sampler import ExactSum, MetropolisFermionHop
 from nqs_torch.vqs import FullSumState, MCState, MultiState
+
+from ._dense import _TableState
 
 
 def _build_h4_hamiltonian(seed: int = 19):
@@ -62,42 +62,6 @@ def _dense_h(H) -> np.ndarray:
     return (0.5 * (mat + mat.T)).numpy()
 
 
-class _TableState(torch.nn.Module):
-    def __init__(self, space, vec: torch.Tensor) -> None:
-        super().__init__()
-        self.space = space
-        self._is_cplx = vec.is_complex()
-        if self._is_cplx:
-            self.re = torch.nn.Parameter(vec.real.to(torch.float64).clone())
-            self.im = torch.nn.Parameter(vec.imag.to(torch.float64).clone())
-        else:
-            self.re = torch.nn.Parameter(vec.to(torch.float64).clone())
-            self.im = None
-
-    @property
-    def real_amplitudes(self) -> bool:
-        return not self._is_cplx
-
-    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
-        keys = self.space.index.rank(x)
-        sc = torch.exp(-torch.as_tensor(log_scale, dtype=torch.float64, device=x.device))
-        if self._is_cplx:
-            assert self.im is not None
-            return torch.complex(self.re[keys], self.im[keys]) * sc
-        return self.re[keys] * sc
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        amp = self.amplitude(x)
-        mag = amp.abs()
-        la = torch.where(mag > 0, mag.log(), torch.full_like(mag, -torch.inf))
-        if amp.is_complex():
-            return torch.complex(la, torch.where(mag > 0, amp.angle(), torch.zeros_like(mag)))
-        ph = torch.where(
-            (mag > 0) & (amp < 0), torch.full_like(mag, math.pi), torch.zeros_like(mag)
-        )
-        return torch.complex(la, ph)
-
-
 def test_msr_1_exact_real_single_and_complex_multi():
     """Exact real single-root & complex multi-root solve, extreme scales, duplicates, nodes, reconstruction."""
     H = _build_h4_hamiltonian(19)
@@ -110,7 +74,7 @@ def test_msr_1_exact_real_single_and_complex_multi():
     rng = np.random.default_rng(101)
     f_np = rng.normal(size=dim) * 1e-5
     f_np[0] = 0.0  # exact node
-    f_mod = _TableState(H.space, torch.tensor(f_np, dtype=torch.float64))
+    f_mod = _TableState.from_vector(H.space, torch.tensor(f_np, dtype=torch.float64))
     refiner = ModelSpaceRefinement(H, reference=T)
 
     class WrappedFullSum(FullSumState):
@@ -139,7 +103,10 @@ def test_msr_1_exact_real_single_and_complex_multi():
         [1e-4, 1.0, 1e4]
     )
     heads = StateCollection(
-        [_TableState(H.space, torch.tensor(c_cols[:, i], dtype=torch.complex128)) for i in range(3)]
+        [
+            _TableState.from_vector(H.space, torch.tensor(c_cols[:, i], dtype=torch.complex128))
+            for i in range(3)
+        ]
     )
     # Anchor contains 1 duplicate of T[:, 0] + 1 genuinely new sparse column
     anc_rows = all_rows[:12]
@@ -174,7 +141,7 @@ def test_msr_2_mc_calibration_and_fallback():
     T = SparseBasis.from_patterns(H.space, [[2, 2, 0, 0], [2, 1, 1, 0]], two_s=0)
 
     # 1. Exact FCI ground state already optimal -> MSR MUST reject/no_gain and fall back to bare!
-    fci_mod = _TableState(H.space, torch.tensor(evecs_fci[:, 0], dtype=torch.float64))
+    fci_mod = _TableState.from_vector(H.space, torch.tensor(evecs_fci[:, 0], dtype=torch.float64))
     refiner = ModelSpaceRefinement(
         H,
         reference=T,
@@ -535,7 +502,7 @@ def test_msr_6_anchor_cross_block_complex_and_module_separation():
     # Replay each weak estimator separately, including its final RNG position.
     H4 = _build_h4_hamiltonian()
     rows = H4.space.index.unrank(torch.arange(12))
-    table = _TableState(H4.space, torch.linspace(0.1, 1, H4.space.index.dimension))
+    table = _TableState.from_vector(H4.space, torch.linspace(0.1, 1, H4.space.index.dimension))
     wf = RefinedWavefunction(
         H4.space, n_roots=1, network=table, coef_network=torch.ones(1, 1, dtype=torch.float64)
     )

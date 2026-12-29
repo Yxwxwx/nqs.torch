@@ -8,12 +8,13 @@ import pytest
 import torch
 from torch import nn
 
-from nqs_torch import HamiltonianDriver
 from nqs_torch.hilbert import PrefixConstraint, Q, Space
 from nqs_torch.models import Autoregressive
 from nqs_torch.sampler import AutoregressiveSampler
 from nqs_torch.vqs import FullSumState
 from nqs_torch.wavefunction import conditional_log_probs
+
+from ._dense import spin_h
 
 
 def spin_space(n):
@@ -34,16 +35,6 @@ class Table(nn.Module):
 class Phase(nn.Module):
     def forward(self, x):
         return 0.31 * x.double().sum(1)
-
-
-def transverse_field(n):
-    d = HamiltonianDriver()
-    d.set_symmetry_groups()
-    d.initialize_system(n)
-    d.ghamil = d.get_custom_hamiltonian(
-        [[(d.Q(), 2)]] * n, [{"": np.eye(2), "X": np.array([[0.0, 1.0], [1.0, 0.0]])}] * n
-    )
-    return d.get_hamiltonian(d.expr_builder().add_term("X", range(n), -1).finalize())
 
 
 def test_prefix_automaton_and_proposal_against_independent_enumeration():
@@ -161,7 +152,7 @@ def test_iid_conditionals_normalization_phase_and_registered_model():
 
 
 def test_fullsum_force_matches_dense_rayleigh_finite_differences():
-    h = transverse_field(3)
+    h = spin_h(3, x=-1, zz=0)
     model = Autoregressive(h.space, Table(2), Phase())
     x = h.index.unrank(torch.arange(8))
     matrix = torch.from_numpy(h.to_scipy_csr().toarray()).to(torch.complex128)
@@ -240,7 +231,7 @@ def test_counted_observations_match_expanded_complex_iid_statistics_and_force():
     from nqs_torch.stats import energy_statistics
     from nqs_torch.vqs import MCState
 
-    h = transverse_field(3)
+    h = spin_h(3, x=-1, zz=0)
     model = Autoregressive(h.space, Table(2), Phase())
     state = MCState(model, AutoregressiveSampler(h.space), chunk_size=3)
     x = h.index.unrank(torch.tensor([2, 5, 7, 1]))
@@ -315,7 +306,7 @@ def transformer_oracle(device):
     from nqs_torch.wavefunction import prepare_autoregressive
 
     torch.manual_seed(118)
-    h = transverse_field(4)
+    h = spin_h(4, x=-1, zz=0)
     model = Transformer(
         h.space, d_model=8, n_heads=2, n_layers=2, dim_feedforward=12, device=device
     )
@@ -381,7 +372,7 @@ def test_transformer_decode_branches_and_differentiable_full_sequence():
     from nqs_torch.models import Transformer
     from nqs_torch.vqs import MCState
 
-    h = transverse_field(6)
+    h = spin_h(6, x=-1, zz=0)
     model = Transformer(h.space, d_model=8, n_heads=2, n_layers=1, dim_feedforward=16)
     state = MCState(
         model,
@@ -545,7 +536,7 @@ def test_prefix_neighbors_packed_cache_and_stale_sample_logs():
     from nqs_torch.vqs import MCState
 
     torch.manual_seed(731)
-    h = transverse_field(6)
+    h = spin_h(6, x=-1, zz=0)
     m = Transformer(
         h.space, d_model=8, n_heads=2, n_layers=1, dim_feedforward=12, neighbor_cache_bytes=2**23
     )

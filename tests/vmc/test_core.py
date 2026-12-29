@@ -17,6 +17,8 @@ from nqs_torch.models._slater_adjoint import SlaterAdjoint
 from nqs_torch.sampler import ExactSampler, SampleBatch
 from nqs_torch.vqs import FullSumState
 
+from ._dense import single_site
+
 
 @pytest.mark.gpu
 def test_sector_mask_matches_portable_for_heterogeneous_strided_states():
@@ -39,18 +41,6 @@ def test_sector_mask_matches_portable_for_heterogeneous_strided_states():
         space.check(states, execution="auto")
     with pytest.raises(ValueError, match="charge sector"):
         space.check(states[::3], execution="auto")
-
-
-def single_site(matrix):
-    driver = HamiltonianDriver()
-    driver.set_symmetry_groups()
-    driver.initialize_system(1)
-    n = len(matrix)
-    driver.ghamil = driver.get_custom_hamiltonian(
-        [[(driver.Q(), n)]], [{"": np.eye(n), "A": matrix.numpy()}]
-    )
-    b = driver.expr_builder().add_term("A", [0], 1)
-    return driver.get_hamiltonian(b.finalize())
 
 
 def test_plain_wavefunction_sampled_gradient_on_custom_mixed_sites():

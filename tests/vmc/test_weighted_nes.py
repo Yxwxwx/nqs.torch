@@ -6,8 +6,6 @@ import torch.distributed as dist
 from torch import nn
 
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.hamiltonian import Connections
-from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import StateCollection
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR, solve_natural_gradient
@@ -15,45 +13,7 @@ from nqs_torch.sampler import ExactSum, NESMetropolis, TupleBatch
 from nqs_torch.vqs import MultiState
 
 from . import required
-
-
-class Head(nn.Module):
-    def __init__(self, v):
-        super().__init__()
-        self.table = nn.Parameter(torch.view_as_real(v).clone())
-
-    def amplitude(self, x, *, log_scale=0.0):
-        return (
-            torch.view_as_complex(self.table)[x[:, 0]]
-            * torch.as_tensor(-log_scale, device=x.device).exp()
-        )
-
-    def forward(self, x):
-        return self.amplitude(x).log()
-
-
-class Dense:
-    def __init__(self, space, h):
-        self.space, self.h, self.dtype = space, h, h.dtype
-
-    def connections(self, x, *, execution="auto"):
-        i = x[:, 0]
-        ids = torch.arange(len(self.h), device=x.device)
-        j = ids.expand(len(i), -1)[ids != i[:, None]].reshape(len(i), len(ids) - 1)
-        return Connections(
-            self.h[i, i],
-            torch.arange(len(i) + 1, device=x.device) * (len(ids) - 1),
-            j.reshape(-1, 1),
-            self.h[i[:, None], j].flatten(),
-        )
-
-
-def fixture(device):
-    space = Space([[Q(groups=())] * 4])
-    gen = torch.Generator().manual_seed(4321)
-    a = torch.randn(4, 4, generator=gen, dtype=torch.complex128).to(device)
-    f = torch.randn(4, 2, generator=gen, dtype=torch.complex128).to(device)
-    return space, a + a.mH, f
+from ._excited import Dense, Head, fixture
 
 
 def check(device, parallel):

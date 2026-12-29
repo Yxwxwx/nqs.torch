@@ -178,7 +178,7 @@ def test_audit_rejects_inapplicable_configuration():
 @pytest.mark.distributed
 def test_distributed_audit_with_empty_rank_and_chain_partition(distributed_device):
     p = SampleParallel(torch.distributed.group.WORLD)
-    from .test_core import single_site
+    from ._dense import single_site
 
     h = single_site(torch.diag(torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)))
     state = _TableState(h.space, [1, 1, 1]).to(distributed_device)

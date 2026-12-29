@@ -8,8 +8,7 @@ import torch
 from nqs_torch.estimator import LanczosWavefunction
 from nqs_torch.models import FrozenState, RefinedWavefunction, SymmetryProjected
 
-from .test_core import single_site
-from .test_model_space_refinement import _TableState
+from ._dense import _TableState, single_site
 
 
 def test_freeze_copies_scalar_buffers_and_guards_nested_modules():
@@ -31,8 +30,8 @@ def test_freeze_copies_scalar_buffers_and_guards_nested_modules():
 @pytest.mark.parametrize("kind", ["refined", "lanczos", "projected"])
 def test_deployed_frozen_inputs_keep_their_own_scale_and_storage(kind, device, tmp_path):
     h = single_site(torch.diag(torch.tensor([1.0, -1.0], dtype=torch.float64)))
-    raw = _TableState(h.space, torch.tensor([2.0, 4.0]))
-    template = _TableState(h.space, torch.tensor([5.0, -3.0]))
+    raw = _TableState.from_vector(h.space, torch.tensor([2.0, 4.0]))
+    template = _TableState.from_vector(h.space, torch.tensor([5.0, -3.0]))
     for model in (raw, template):
         model.register_buffer("counter", torch.tensor(1))
     frozen = FrozenState(raw, log_scale_offset=math.log(2))
@@ -85,7 +84,7 @@ def test_deployed_frozen_inputs_keep_their_own_scale_and_storage(kind, device, t
 
 def test_scale_digest_and_template_fallback_for_legacy_payloads():
     h = single_site(torch.eye(2))
-    raw = _TableState(h.space, torch.tensor([1.0, 3.0]))
+    raw = _TableState.from_vector(h.space, torch.tensor([1.0, 3.0]))
     model = FrozenState(raw, log_scale_offset=0.75)
     wf = RefinedWavefunction(h.space, n_roots=1, network=model, coef_network=torch.ones(1, 1))
     payload = wf.state_dict_payload()

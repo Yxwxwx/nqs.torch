@@ -40,7 +40,7 @@ from nqs_torch.sampler.rules import (
 from nqs_torch.stats import energy_statistics
 from nqs_torch.vqs import MCState
 
-from .test_core import single_site
+from ._dense import single_site
 
 
 def test_hamiltonian_proposal_probabilities_and_reverse_edges():

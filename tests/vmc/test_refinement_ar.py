@@ -10,9 +10,8 @@ from nqs_torch.estimator._defensive import _DefensiveFermionPrior
 from nqs_torch.estimator._refinement_moments import _assemble_mc_moments_a
 from nqs_torch.models import FrozenState, SpinAdaptedTransformer
 
-from .test_ar_born import system
-from .test_core import single_site
-from .test_model_space_refinement import _TableState
+from ._dense import _TableState, single_site
+from ._excited import ar_system
 
 
 class _ScaledAR(_TableState):
@@ -54,7 +53,7 @@ def test_scaled_ar_moments_and_frozen_gauge(device):
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 def test_physical_tail_ar_uses_direct_defensive_mixture(device):
-    h, family, x = system(device)
+    h, family, x = ar_system(device)
     net = family.state_view(0)
     assert isinstance(net, SpinAdaptedTransformer)
     assert not hasattr(net, "conditional_log_probs")

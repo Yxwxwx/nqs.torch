@@ -113,7 +113,7 @@ def test_unknown_measure_normalization_cancels_across_tiles():
 def test_cpu_measure_on_model_device_preserves_per_draw_weights(distributed_device):
     from nqs_torch.distributed import SampleParallel
 
-    from .test_core import single_site
+    from ._dense import single_site
 
     h = single_site(torch.diag(torch.tensor([1.0, 3.0], dtype=torch.float64)))
     state = _TableState(h.space, [1, 1]).to(distributed_device)

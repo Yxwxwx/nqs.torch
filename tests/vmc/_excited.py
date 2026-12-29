@@ -10,17 +10,21 @@ import torch
 from torch import nn
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch.hamiltonian import Connections
+from nqs_torch.hilbert import Q, Space
+from nqs_torch.models import SpinAdaptedTransformer, StateCollection
 
 
-def _make_hubbard_3orb():
+def _make_hubbard_3orb(*, hopping=-1.0, ecore=0.0):
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(3, target=driver.Q(2, 0))
-    h1 = np.array([[0.0, -1.0, 0.0], [-1.0, 0.0, -1.0], [0.0, -1.0, 0.0]])
+    h1 = np.diag(np.full(2, hopping), 1)
+    h1 += h1.T.copy()
     g2 = np.zeros((3,) * 4)
     i = np.arange(3)
     g2[i, i, i, i] = 2.0
-    return driver.get_qc_hamiltonian(h1e=h1, g2e=g2)
+    return driver.get_qc_hamiltonian(h1e=h1, g2e=g2, ecore=ecore)
 
 
 class _SharedMultiHead(nn.Module):
@@ -92,3 +96,55 @@ class _FaultOptimizer(torch.optim.Optimizer):
             if self.fail and self.mode == "nonfinite":
                 p.fill_(float("inf"))
         return loss
+
+
+def ar_system(device="cpu"):
+    torch.manual_seed(7)
+    H = _make_hubbard_3orb(hopping=1.0, ecore=0.25)
+    family = StateCollection(
+        [
+            SpinAdaptedTransformer(H.space, two_s=0, d_model=4, n_layers=1, tail_hidden=4)
+            for _ in range(2)
+        ]
+    ).to(device)
+    x = H.space.index.unrank(torch.arange(9, device=device))
+    return H, family, x
+
+
+class Head(nn.Module):
+    def __init__(self, v):
+        super().__init__()
+        self.table = nn.Parameter(torch.view_as_real(v).clone())
+
+    def amplitude(self, x, *, log_scale=0.0):
+        return (
+            torch.view_as_complex(self.table)[x[:, 0]]
+            * torch.as_tensor(-log_scale, device=x.device).exp()
+        )
+
+    def forward(self, x):
+        return self.amplitude(x).log()
+
+
+class Dense:
+    def __init__(self, space, h):
+        self.space, self.h, self.dtype = space, h, h.dtype
+
+    def connections(self, x, *, execution="auto"):
+        i = x[:, 0]
+        ids = torch.arange(len(self.h), device=x.device)
+        j = ids.expand(len(i), -1)[ids != i[:, None]].reshape(len(i), len(ids) - 1)
+        return Connections(
+            self.h[i, i],
+            torch.arange(len(i) + 1, device=x.device) * (len(ids) - 1),
+            j.reshape(-1, 1),
+            self.h[i[:, None], j].flatten(),
+        )
+
+
+def fixture(device):
+    space = Space([[Q(groups=())] * 4])
+    gen = torch.Generator().manual_seed(4321)
+    a = torch.randn(4, 4, generator=gen, dtype=torch.complex128).to(device)
+    f = torch.randn(4, 2, generator=gen, dtype=torch.complex128).to(device)
+    return space, a + a.mH, f

@@ -152,7 +152,7 @@ def test_global_phase_force_with_empty_rank(distributed_device):
 
     from nqs_torch.estimator import direct_energy_gradient
 
-    from .test_core import single_site
+    from ._dense import single_site
 
     device = distributed_device
     ranks = SampleParallel(dist.group.WORLD)

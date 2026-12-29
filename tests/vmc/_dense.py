@@ -4,8 +4,33 @@ import numpy as np
 import torch
 from torch import nn
 
+from nqs_torch import HamiltonianDriver
 from nqs_torch.hamiltonian import Connections
 from nqs_torch.hilbert import Q, Space
+
+
+def single_site(matrix):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups()
+    driver.initialize_system(1)
+    n = len(matrix)
+    driver.ghamil = driver.get_custom_hamiltonian(
+        [[(driver.Q(), n)]], [{"": np.eye(n), "A": matrix.numpy()}]
+    )
+    b = driver.expr_builder().add_term("A", [0], 1)
+    return driver.get_hamiltonian(b.finalize())
+
+
+def spin_h(length, *, x=1.0, zz=-0.4):
+    driver = HamiltonianDriver()
+    driver.set_symmetry_groups()
+    driver.initialize_system(length)
+    ops = {"": np.eye(2), "X": np.array([[0.0, 1.0], [1.0, 0.0]]), "Z": np.diag([1.0, -1.0])}
+    driver.ghamil = driver.get_custom_hamiltonian([[(driver.Q(), 2)]] * length, [ops] * length)
+    terms = driver.expr_builder().add_term("X", range(length), x)
+    if zz and length > 1:
+        terms.add_term("ZZ", [k for i in range(length - 1) for k in (i, i + 1)], zz)
+    return driver.get_hamiltonian(terms.finalize())
 
 
 class _TableState(nn.Module):
@@ -22,6 +47,12 @@ class _TableState(nn.Module):
             if imag_init is not None
             else None
         )
+
+    @classmethod
+    def from_vector(cls, space, vec: torch.Tensor):
+        state = cls(space, vec.real, vec.imag if vec.is_complex() else None)
+        state.real_amplitudes = not vec.is_complex()
+        return state
 
     def _raw(self, x):
         idx = self.space.index.rank(x)

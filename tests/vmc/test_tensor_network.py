@@ -8,7 +8,6 @@ import pytest
 import torch
 from torch import nn
 
-from nqs_torch import HamiltonianDriver
 from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import ProductWavefunction, TensorNetworkWavefunction
 from nqs_torch.vqs import FullSumState
@@ -18,21 +17,11 @@ from nqs_torch.wavefunction import (
     log_derivative_factors,
 )
 
+from ._dense import spin_h
+
 
 def spin_space(*dims):
     return Space([[Q(groups=())] * d for d in dims])
-
-
-def spin_h(length):
-    driver = HamiltonianDriver()
-    driver.set_symmetry_groups()
-    driver.initialize_system(length)
-    ops = {"": np.eye(2), "X": np.array([[0.0, 1.0], [1.0, 0.0]]), "Z": np.diag([1.0, -1.0])}
-    driver.ghamil = driver.get_custom_hamiltonian([[(driver.Q(), 2)]] * length, [ops] * length)
-    terms = driver.expr_builder().add_term("X", range(length), 1.0)
-    if length > 1:
-        terms.add_term("ZZ", [k for i in range(length - 1) for k in (i, i + 1)], -0.4)
-    return driver.get_hamiltonian(terms.finalize())
 
 
 def test_optional_boundary_and_parameter_ownership():
