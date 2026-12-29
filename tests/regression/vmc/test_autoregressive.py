@@ -95,6 +95,14 @@ def transformer_oracle(device):
     torch.testing.assert_close(
         (2 * direct.real).exp().sum(), direct.real.new_ones(()), rtol=1e-10, atol=1e-11
     )
+    with pytest.raises(MemoryError, match="prefix tables"):
+        prepare_autoregressive(
+            model,
+            space=h.space,
+            device=rows.device,
+            cache="auto",
+            memory_budget_bytes=h.space.prefix_constraint.nbytes - 1,
+        )
     measured = {}
     for mode in ("contiguous", "shared_prefix"):
         session = prepare_autoregressive(

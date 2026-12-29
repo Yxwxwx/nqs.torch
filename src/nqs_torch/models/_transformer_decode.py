@@ -149,8 +149,11 @@ class _DecodeSession:
         self.model = model
         self.precision = precision_identity()
         self.decoder = model.amplitude_model
+        self.fixed_bytes = model.constraint.nbytes
+        if self.fixed_bytes > budget:
+            raise MemoryError("Transformer prefix tables exceed sampling budget")
         self.tables = model.constraint.tables(device)
-        self.device, self.budget = device, budget
+        self.device, self.budget = device, budget - self.fixed_bytes
         self.paged = (
             self.decoder.tokens.weight.dtype == torch.float64
             and policy in ("auto", "shared_prefix")

@@ -72,21 +72,29 @@ def test_gru_sector_and_registered_cell():
     custom = RNN(space, phase_model=CustomPhase())
     torch.testing.assert_close(custom(x).imag, x.double().mean(1))
 
+    check_cell("cpu")
+
+
+def check_cell(device):
+    space = charge_space()
+    labels = torch.arange(3, device=device)
+
     class Decoder(nn.Module):
         def forward(self, tokens):
-            return tokens.double().cumsum(1)[..., None] * torch.arange(3)
+            return tokens.double().cumsum(1)[..., None] * labels
 
     @prepare_recurrent.register(Decoder)
     def kernel(model):
         def step(token, state, *, site):
             total = token + (state[0] if state else 0)
-            return total.double()[:, None] * torch.arange(3), (total,)
+            scores = total.double()[:, None] * labels
+            return torch.complex(scores, -scores).conj().imag, (total,)
 
         return RecurrentKernel(step, 8, 128)
 
     model = Autoregressive(space, Decoder())
     sampler = AutoregressiveSampler(space, method="tree", validate=True)
-    sampler.sample(model, n_samples=60, generator=torch.Generator().manual_seed(29))
+    sampler.sample(model, n_samples=60, generator=torch.Generator(device=device).manual_seed(29))
     assert sampler.diagnostics["cache_bytes"] > 0
 
 
@@ -131,6 +139,18 @@ def test_graph_rnn_canonical_gauge_and_nodes():
 @pytest.mark.gpu
 def test_recurrent_cuda():
     check_model(RNN(charge_space(), hidden_size=16, device="cuda"), "cuda")
+    check_cell("cuda")
+
+    class ViewRNN(RNN):
+        def conditional_log_probs(self, prefix, *, site):
+            logs = super().conditional_log_probs(prefix, site=site)
+            return torch.complex(logs, -logs).conj().imag
+
+    space = Space([(Q(), Q())] * 4)
+    model = ViewRNN(space, hidden_size=8, device="cuda")
+    for method in ("iid", "tree"):
+        sampler = AutoregressiveSampler(space, method=method, validate=True)
+        sampler.sample(model, n_samples=37, generator=torch.Generator("cuda").manual_seed(27))
     check_chain("cuda")
 
 

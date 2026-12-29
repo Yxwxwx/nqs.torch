@@ -164,7 +164,7 @@ class AutoregressiveSampler(Sampler[None]):
                 or not values[~legal].isneginf().all()
             ):
                 raise ValueError("invalid normalization or nonzero forbidden probability")
-        return values, cache
+        return values.resolve_neg(), cache
 
     def _physical(self, model, sample, n_samples, generator, device):
         def draw(decoder):
@@ -302,7 +302,8 @@ class AutoregressiveSampler(Sampler[None]):
                 )
                 - shared
             )
-            if compiled is not None and shared:
+            # An uncached Transformer shares the constraint table even in a tensor-only rollout.
+            if compiled is not None and shared and not getattr(session, "uncached", False):
                 raise ValueError(
                     "compiled IID requires a tensor-only conditional without shared environments"
                 )

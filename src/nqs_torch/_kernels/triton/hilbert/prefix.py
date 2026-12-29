@@ -126,6 +126,8 @@ def _condition(
 
 def conditional_logs(logits, nodes, table):
     """Apply the legal-successor table and normalize each small-vocabulary row in FP64."""
+    # A custom recurrent cell can return an imaginary view of a conjugate tensor.
+    logits = logits.resolve_neg()
     rows, width = logits.shape
     out = torch.empty_like(logits, memory_format=torch.contiguous_format)
     if rows:
