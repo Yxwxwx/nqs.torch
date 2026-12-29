@@ -23,6 +23,8 @@ print(state.precision_report()["effective"])
 sm89_state = MCState(sampler, model, n_samples=1024, precision="mixed")
 ```
 
+`precision_scope` 返回 `PrecisionReport`。`effective` 给出各模块求值和求导使用的实际精度，`fallback` 记录未采用请求精度的原因。`MCState.precision_report()` 还通过 `numerical_fallback` 和 `resume` 记录数值回退与恢复时的策略变化。`MultiState` 沿用模型原生精度时，`precision_report()` 返回 `None`。
+
 ## 按模块区域与计算角色划分精度边界
 
 `PrecisionPolicy` 按 **模块区域（region）** 与 **计算角色（role：`"value"` 用于抽样及局域能量前向，`"derivative"` 用于梯度重放）** 独立指派算术精度：

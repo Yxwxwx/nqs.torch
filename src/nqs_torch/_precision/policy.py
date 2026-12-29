@@ -1,6 +1,8 @@
 """Immutable wavefunction precision requests and their checkpoint representation."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Self
 
 import torch
 
@@ -27,10 +29,10 @@ class PrecisionPolicy:
     derivative_dtype: torch.dtype | str = "reference"
     on_unsupported: str = "fallback"
     on_failure: str = "error"
-    _rules: tuple = ()
+    _rules: tuple[tuple[str, torch.dtype | str, torch.dtype | str], ...] = ()
     _certified_projection: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         _validate_dtypes(self.forward_dtype, self.derivative_dtype)
         if self.on_unsupported not in ("fallback", "error"):
             raise ValueError("on_unsupported must be 'fallback' or 'error'")
@@ -62,18 +64,26 @@ class PrecisionPolicy:
         *,
         forward_dtype: torch.dtype | str = torch.float16,
         derivative_dtype: torch.dtype | str = torch.float32,
-        on_unsupported="fallback",
-        on_failure="reference",
-    ):
+        on_unsupported: str = "fallback",
+        on_failure: str = "reference",
+    ) -> Self:
         """Request FP16 dense value evaluation and FP32 network derivative replay."""
         return cls(forward_dtype, derivative_dtype, on_unsupported, on_failure)
 
     @classmethod
-    def certified_projection(cls, *, on_unsupported="fallback", on_failure="reference"):
+    def certified_projection(
+        cls, *, on_unsupported: str = "fallback", on_failure: str = "reference"
+    ) -> Self:
         """Opt in to bounded Slater projection on qualified FP64 NNBF layouts."""
         return cls(on_unsupported=on_unsupported, on_failure=on_failure, _certified_projection=True)
 
-    def with_module(self, path, *, forward_dtype=None, derivative_dtype=None):
+    def with_module(
+        self,
+        path: str,
+        *,
+        forward_dtype: torch.dtype | str | None = None,
+        derivative_dtype: torch.dtype | str | None = None,
+    ) -> Self:
         """Return a copy with explicit dtypes for one named module boundary."""
         rules = {name: (value, derivative) for name, value, derivative in self._rules}
         value, derivative = rules.get(path, (self.forward_dtype, self.derivative_dtype))
@@ -83,7 +93,7 @@ class PrecisionPolicy:
         )
         return replace(self, _rules=tuple((name, *rule) for name, rule in sorted(rules.items())))
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, object]:
         """Return versioned, JSON-compatible numerical intent."""
         return {
             "version": 2 if self._certified_projection else 1,
@@ -96,23 +106,32 @@ class PrecisionPolicy:
         }
 
     @classmethod
-    def from_dict(cls, data):
+    def from_dict(cls, data: Mapping[str, object]) -> Self:
         """Restore numerical intent from its serialized form."""
         try:
-            if data["version"] not in (1, 2):
+            version = data["version"]
+            if type(version) is not int or version not in (1, 2):
                 raise ValueError("unsupported precision policy version")
-            certified = data["version"] == 2
-            if certified and data["certified_projection"] is not True:
+            certified = version == 2
+            if data.get("certified_projection", False) is not certified:
                 raise ValueError("invalid certified projection request")
+            forward, derivative = data["forward_dtype"], data["derivative_dtype"]
+            unsupported, failure = data["on_unsupported"], data["on_failure"]
+            modules = data["modules"]
+            if (
+                not isinstance(forward, str)
+                or not isinstance(derivative, str)
+                or not isinstance(unsupported, str)
+                or not isinstance(failure, str)
+                or not isinstance(modules, Mapping)
+            ):
+                raise ValueError("invalid serialized precision policy")
             return cls(
-                _DTYPES[data["forward_dtype"]],
-                _DTYPES[data["derivative_dtype"]],
-                data["on_unsupported"],
-                data["on_failure"],
-                tuple(
-                    (path, _DTYPES[v], _DTYPES[d])
-                    for path, (v, d) in sorted(data["modules"].items())
-                ),
+                _DTYPES[forward],
+                _DTYPES[derivative],
+                unsupported,
+                failure,
+                tuple((path, _DTYPES[v], _DTYPES[d]) for path, (v, d) in sorted(modules.items())),
                 certified,
             )
         except (AttributeError, KeyError, TypeError) as error:

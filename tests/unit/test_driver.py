@@ -32,6 +32,10 @@ def test_policy_rules_fallback_and_serialization(monkeypatch):
 
     certified = PrecisionPolicy.certified_projection()
     assert PrecisionPolicy.from_dict(certified.to_dict()) == certified
+    with pytest.raises(ValueError, match="version"):
+        PrecisionPolicy.from_dict({**policy.to_dict(), "version": True})
+    with pytest.raises(ValueError, match="certified"):
+        PrecisionPolicy.from_dict({**certified.to_dict(), "version": 1})
     with precision_scope(model, certified) as report:
         assert report["effective"] == {} and report["fallback"]
         torch.testing.assert_close(model(x), evaluate(model, x), atol=0, rtol=0)

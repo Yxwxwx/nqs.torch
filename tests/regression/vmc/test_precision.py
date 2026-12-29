@@ -25,6 +25,7 @@ from nqs_torch.precision import PrecisionPolicy, evaluate, precision_scope
 from nqs_torch.sampler import AutoregressiveSampler, MetropolisSampler, SamplerState
 from nqs_torch.vqs import MCState
 from nqs_torch.wavefunction import log_derivative_factors
+from tests._fixtures import required
 from tests._fixtures.precision import External, fp32_policy
 
 
@@ -280,7 +281,7 @@ def test_pretraining_switch_preserves_masters_optimizer_and_rng(tmp_path):
     restored.optimizer = torch.optim.Adam(restored.state.model.parameters(), lr=0.01)
     load_checkpoint(restored, checkpoint, fingerprint="pretraining")
     assert restored.iteration == 2 and restored.state.sampler_state is None
-    assert restored.state.precision_report()["resume"] == {
+    assert restored.state.precision_report().get("resume") == {
         "changed_policy": True,
         "rng_reinitialized": False,
     }
@@ -309,14 +310,14 @@ def test_hdf5_policy_continuation_override_and_legacy_metadata(tmp_path):
     restored = _vmc()
     load_checkpoint(restored, path, fingerprint="precision")
     assert restored.state.precision == original.state.precision
-    assert restored.state.precision_report()["resume"]["changed_policy"] is False
+    assert required(restored.state.precision_report().get("resume"))["changed_policy"] is False
     assert _chains(restored).sweeps == _chains(original).sweeps
     torch.testing.assert_close(
         restored.state.sample().configurations, original.state.sample().configurations
     )
     override = _vmc("reference")
     load_checkpoint(override, path, fingerprint="precision")
-    assert override.state.precision_report()["resume"]["changed_policy"] is True
+    assert required(override.state.precision_report().get("resume"))["changed_policy"] is True
     assert override.state.sampler_state is None
     with h5py.File(path, "a") as file:
         del file["ranks/0/precision"]
@@ -770,7 +771,7 @@ def test_nnbf_checkpoint_rethermalizes_when_the_mixed_preset_changes(tmp_path, m
     assert restored.state.precision == old.state.precision
     report = restored.state.precision_report()
     assert report["effective"]["features.0"] == ["torch.float32", "torch.float32"]
-    assert report["resume"] == {"changed_policy": True, "rng_reinitialized": False}
+    assert report.get("resume") == {"changed_policy": True, "rng_reinitialized": False}
     assert restored.state.sampler_state is None
     for name in ("sampler_rng", "estimator_rng"):
         assert torch.equal(
@@ -806,6 +807,6 @@ def test_volta_mixed_checkpoint_invalidates_old_chains(tmp_path, monkeypatch):
     load_checkpoint(restored, path, fingerprint="precision")
     report = restored.state.precision_report()
     assert report["fallback"] and report["effective"] == {}
-    assert report["resume"]["changed_policy"] and restored.state.sampler_state is None
+    assert required(report.get("resume"))["changed_policy"] and restored.state.sampler_state is None
     restored.step(diagnostics=False)
     assert _chains(restored).sweeps > 0

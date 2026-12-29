@@ -11,7 +11,7 @@ import torch
 
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._precision.policy import PrecisionPolicy
-from nqs_torch._precision.runtime import PrecisionExecution
+from nqs_torch._precision.runtime import PrecisionExecution, PrecisionReport
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.local_energy._action import ActionMethod
@@ -182,7 +182,7 @@ class MultiState:
         """Apply the same dense precision to sampling and operator values."""
         return nullcontext() if self._values is None else self._values.scope("value")
 
-    def precision_report(self):
+    def precision_report(self) -> PrecisionReport | None:
         """Resolved value regions. None preserves native model arithmetic."""
         return None if self._values is None else self._values.report()
 

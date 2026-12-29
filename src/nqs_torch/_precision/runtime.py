@@ -1,10 +1,11 @@
 """Resolve and execute wavefunction precision with batch-local roles."""
 
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import singledispatch
 from threading import RLock
-from typing import overload
+from typing import NotRequired, TypedDict, overload
 
 import torch
 from torch import nn
@@ -26,8 +27,23 @@ _ACTIVE: ContextVar[tuple["PrecisionExecution", bool] | None] = ContextVar(
 _GEMM_LOCK = RLock()
 
 
+class PrecisionReport(TypedDict):
+    """Resolved device, operand precision and optional state recovery metadata."""
+
+    requested: dict[str, object]
+    device: str
+    backend: dict[str, object]
+    effective: dict[str, list[str]]
+    fallback: str | None
+    generation: int
+    compute_operand_bytes_max: int
+    value_gemm: str | None
+    numerical_fallback: NotRequired[dict[str, object] | None]
+    resume: NotRequired[dict[str, bool] | None]
+
+
 @singledispatch
-def precision_regions(model):
+def precision_regions(model: object) -> dict[str, bool] | None:
     """Return {Linear module path: lower by default} for explicitly adapted models.
 
     A declared forward boundary calls :func:`dense` in place of the Linear and
@@ -193,7 +209,7 @@ class PrecisionExecution:
             raise ValueError(reason)
         self._reason = reason if self._reason is None else f"{self._reason}; {reason}"
 
-    def report(self):
+    def report(self) -> PrecisionReport:
         """Describe requested and resolved policies before any compiler or device timing."""
         mixed_cuda = self.lowered and self.device.type == "cuda"
         capability = nvidia_arch(self.device) if mixed_cuda else None
@@ -393,7 +409,13 @@ def compute_parameter(tensor, dtype):
     return active[0].operand(tensor, dtype)
 
 
-def dense(layer, inputs, *, activation=None, next_layer=None):
+def dense(
+    layer: nn.Linear,
+    inputs: torch.Tensor,
+    *,
+    activation: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    next_layer: nn.Module | None = None,
+) -> torch.Tensor:
     """Apply the current Linear rule and return at least FP32 network values."""
     dtype = dense_dtype(layer)
     if dtype == "reference":
@@ -420,7 +442,7 @@ def dense(layer, inputs, *, activation=None, next_layer=None):
         if (
             (
                 activation is F.gelu
-                or (type(activation) is nn.GELU and activation.approximate == "none")
+                or (type(activation) is nn.GELU and getattr(activation, "approximate") == "none")
             )
             and (bias is None or bias.is_contiguous())
             and use_nvidia_triton(inputs.device)

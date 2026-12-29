@@ -123,7 +123,9 @@ class _Block(nn.Module):
         if mixed:
             assert project is not None
             x = x + dense(self.output, attended).to(x.dtype)
-            mlp = dense(self.mlp[3], project(x, self.mlp[0], self.mlp[1], gelu=True))
+            mlp = dense(
+                cast(nn.Linear, self.mlp[3]), project(x, self.mlp[0], self.mlp[1], gelu=True)
+            )
         else:
             x = x + self.output(attended)
             mlp = (

@@ -151,7 +151,12 @@ class NNBF(nn.Module):
             layers = tuple(self.features)
             for i in range(0, len(layers), 2):
                 following = layers[i + 2] if i + 2 < len(layers) else None
-                hidden = dense(layers[i], hidden, activation=layers[i + 1], next_layer=following)
+                hidden = dense(
+                    cast(nn.Linear, layers[i]),
+                    hidden,
+                    activation=layers[i + 1],
+                    next_layer=following,
+                )
             angle = None if self.phase is None else dense(self.phase, hidden).squeeze(-1)
         else:
             hidden = self._hidden_features(hidden)
@@ -478,7 +483,7 @@ class NNBF(nn.Module):
         layers, activations = [], []
         network = tuple(self.features)
         for layer, gelu in zip(network[::2], network[1::2], strict=True):
-            before = dense(layer, features) if mixed else layer(features)
+            before = dense(cast(nn.Linear, layer), features) if mixed else layer(features)
             layers.append((layer, before))
             activations.append(features.to(before.dtype) if mixed else features)
             features = gelu(before)

@@ -23,6 +23,8 @@ print(state.precision_report()["effective"])
 sm89_state = MCState(sampler, model, n_samples=1024, precision="mixed")
 ```
 
+`precision_scope` yields a `PrecisionReport`. Inspect `effective` for the value and derivative dtypes of each module and `fallback` for the reason a request was declined. `MCState.precision_report()` also records numerical retries and checkpoint policy changes in `numerical_fallback` and `resume`. `MultiState.precision_report()` returns `None` when using native model arithmetic.
+
 ## Region- and role-based precision boundaries
 
 `PrecisionPolicy` assigns arithmetic independently by **region** (module path or algebraic stage) and **role** (`"value"` for sampling and local-energy inference vs `"derivative"` for gradient replay):

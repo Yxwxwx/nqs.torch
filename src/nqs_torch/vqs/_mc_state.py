@@ -18,6 +18,7 @@ from nqs_torch._precision.failure import (
 from nqs_torch._precision.policy import REFERENCE, PrecisionPolicy
 from nqs_torch._precision.runtime import (
     PrecisionExecution,
+    PrecisionReport,
     precision_identity,
     reference_scope,
     resolve_policy,
@@ -449,7 +450,7 @@ class MCState:
         """The requested policy. Call set_precision to change numerical execution."""
         return self._precision_policy
 
-    def precision_report(self):
+    def precision_report(self) -> PrecisionReport:
         """Return the requested and effective wavefunction execution policy."""
         execution = self._precision_execution
         if execution is None:
