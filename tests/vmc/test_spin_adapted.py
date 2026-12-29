@@ -1544,6 +1544,7 @@ def test_factor_scratch_groups_orbitals_without_overriding_the_model_cap(
 
 @pytest.mark.distributed
 def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monkeypatch):
+    from nqs_torch.gradient._amplitude import RealParameterLayout, parameter_jvp_functional
     from nqs_torch.models._ops._spin_slater import spin_slater
 
     device = distributed_device
@@ -1582,6 +1583,36 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
             assert calls == ([1] if cap == b * d * t else [4] * d)
         torch.testing.assert_close(*results, rtol=0, atol=0)
         assert results[1][1][0].abs().max() > 0 and results[1][1][1].count_nonzero() == 0
+
+        model = torch.nn.Module()
+        model.register_parameter("spatial", torch.nn.Parameter(spatial))
+        layout = RealParameterLayout(model)
+        direction = torch.randn(
+            spatial.shape, dtype=spatial.dtype, device=device, generator=generator
+        )
+        calls.clear()
+        actual = parameter_jvp_functional(
+            lambda m: spin_slater(
+                m.spatial,
+                spins,
+                factors,
+                weights,
+                scales,
+                t,
+                "auto",
+                False,
+                None,
+                b * d * t,
+            ),
+            layout,
+            direction.flatten(),
+        )
+        assert calls == [1]
+        expected = (results[0][1] * direction).sum((-1, -2)).sum(1)
+        torch.testing.assert_close(actual, expected, rtol=2e-12, atol=1e-10)
+        assert model.spatial is layout.parameters[0]
+        constant = parameter_jvp_functional(lambda _: weights, layout, direction.flatten())
+        assert not constant.count_nonzero()
 
 
 @pytest.mark.distributed

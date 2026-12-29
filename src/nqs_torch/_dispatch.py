@@ -430,6 +430,20 @@ def use_triton_nnbf_occupations(x, width, mixed):
     )
 
 
+def use_native_parameter_jvp(vector):
+    """A single forward AD level leaves physical tensors visible to Ada cofactors."""
+    return (
+        vector.is_cuda
+        and vector.dtype == torch.float64
+        and not torch.compiler.is_compiling()
+        and not torch._C._are_functorch_transforms_active()
+        and torch.autograd.forward_ad._current_level < 0
+        and not torch.are_deterministic_algorithms_enabled()
+        and nvidia_arch(vector.device) == (8, 9)
+        and has_triton()
+    )
+
+
 def use_triton_cofactors(spatial, factors, execution):
     """Select qualified real FP64 paths with rank-deficient derivatives."""
     arch = nvidia_arch(spatial.device)

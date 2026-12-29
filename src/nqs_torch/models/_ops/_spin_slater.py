@@ -79,6 +79,15 @@ def _tiles(spatial, spins, factors, weights, chunk):
         yield spatial[:, None] * spin_values, spin_values, coefficients
 
 
+def _grouped_derivative(ctx):
+    """Contract all spin terms in a single bounded real cofactor batch."""
+    spatial, spins, factors, weights, scale = ctx.saved_tensors
+    bits = _spin_values(spins, factors)
+    matrix = spatial[:, :, None] * bits[:, None]
+    cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:3]), scale[:, None])
+    return (cofactor * bits[:, None]).sum(2)
+
+
 # PyTorch supplies one tangent or gradient per actual forward argument at runtime.
 class _SpinSum(torch.autograd.Function):
     """Retain shared operands, recomputing one (orbital-set, term) tile at a time for VJP/JVP."""
@@ -152,10 +161,7 @@ class _SpinSum(torch.autograd.Function):
     def backward(ctx, grad, _grad_peak):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
         if ctx.grouped and not torch.is_grad_enabled():
-            bits = _spin_values(spins, factors)
-            matrix = spatial[:, :, None] * bits[:, None]
-            cofactor = ctx.cofactors(matrix, weights.expand(matrix.shape[:3]), scale[:, None])
-            result = grad[:, None, None, None] * (cofactor * bits[:, None]).sum(2)
+            result = grad[:, None, None, None] * _grouped_derivative(ctx)
         elif spatial.ndim == 4:
             slices = []
             for d in range(spatial.shape[1]):
@@ -180,7 +186,11 @@ class _SpinSum(torch.autograd.Function):
     def jvp(ctx, tangent, *_):  # pyright: ignore[reportIncompatibleMethodOverride]
         spatial, spins, factors, weights, scale = ctx.saved_tensors
         result = spatial.new_zeros(len(spatial))
-        if spatial.ndim == 4:
+        if ctx.grouped and not spatial.requires_grad:
+            # Match the ungrouped sum order across orbital sets.
+            for term in (_grouped_derivative(ctx) * tangent).sum((-1, -2)).unbind(1):
+                result = result + term
+        elif spatial.ndim == 4:
             for d in range(spatial.shape[1]):
                 for matrix, spin_values, w in _tiles(
                     spatial[:, d], spins, factors, weights, ctx.chunk

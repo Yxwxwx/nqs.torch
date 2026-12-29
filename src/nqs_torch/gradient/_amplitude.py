@@ -6,8 +6,10 @@ from dataclasses import dataclass
 from typing import Callable
 
 import torch
+from torch.autograd import forward_ad
 from torch.func import jvp as func_jvp
 
+from nqs_torch._dispatch import use_native_parameter_jvp
 from nqs_torch._precision.failure import NumericalFailure, NumericalValueError, before_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch.distributed import SampleParallel
@@ -623,12 +625,17 @@ def parameter_jvp_functional(
     names = layout.names
     model = layout.model
     base = tuple(p.detach() for p in params)
+
+    def evaluate(values):
+        return call_functional(model, dict(zip(names, values, strict=True)), eval_fn)
+
     try:
-        return func_jvp(
-            lambda p_tuple: call_functional(model, dict(zip(names, p_tuple, strict=True)), eval_fn),
-            (base,),
-            (direction,),
-        )[1]
+        if use_native_parameter_jvp(vector) and all(t == torch.float64 for t in layout.dtypes):
+            with forward_ad.dual_level():
+                duals = (forward_ad.make_dual(p, t) for p, t in zip(base, direction, strict=True))
+                value, tangent = forward_ad.unpack_dual(evaluate(duals))
+                return torch.zeros_like(value) if tangent is None else tangent
+        return func_jvp(evaluate, (base,), (direction,))[1]
     except Exception as exc:
         if not _is_ad_capability_error(exc):
             raise
