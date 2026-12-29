@@ -25,7 +25,6 @@ python examples/joint_penalty.py        # Hubbard 双根单重态 JointPenalty�
 ```python
 import torch
 from nqs_torch.driver import ExcitedVMC
-from nqs_torch.estimator import estimate_subspace
 from nqs_torch.logging import ConsoleLogger
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
@@ -44,17 +43,16 @@ vmc = ExcitedVMC(
 vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 # 在独立物理样本上解析各 Ritz 本征能量与 <S²>：
-audit = estimate_subspace(
-    H,
-    states=family,
+audit = vmc.audit(
     sampling=GuidedMixture(n_chains=64),
     n_samples=4096,
     measure_spin=True,
     seed=99,
 )
+print(audit.values, audit.half_widths, audit.issues)
 ```
 
-训练日志记录联合 NES 迹；各物理本征根与观测量在冻结参数下通过 `estimate_subspace` 独立解析（亦可进一步调用 [`ModelSpaceRefinement`](model_space_refinement.md) 做模型空间后处理精化）。
+训练日志记录联合 NES 迹。用 [独立测量](audit.md) 解析物理根和能隙，用 [ModelSpaceRefinement](model_space_refinement.md) 做可选的模型空间精化。
 
 ## 支持的波函数家族
 

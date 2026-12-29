@@ -15,11 +15,19 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.estimator import SpectrumAudit
 from nqs_torch.gradient import trainable_parameters
 from nqs_torch.gradient._log_derivatives import unflatten
 from nqs_torch.stats import EnergyStats, energy_statistics
 
-from ._loop import StepMonitor, apply_direction, chain_acceptance, finite_direction, run_steps
+from ._loop import (
+    StepMonitor,
+    apply_direction,
+    audit_state,
+    chain_acceptance,
+    finite_direction,
+    run_steps,
+)
 
 
 class _InvalidUpdate(FloatingPointError, NumericalFailure):
@@ -218,6 +226,14 @@ class VMC:
         with nullcontext() if coordinated() else coordination_scope(parallel, device):
             mean, size = before_collective(valid)
         return mean, size, direction, solver, statistics, acceptance_rate, sampling
+
+    def audit(
+        self, *, sampling=None, n_samples: int | None = None, seed: int | None = None, **options
+    ) -> SpectrumAudit:
+        """Measure frozen physical roots with a separate RNG. See ``audit_subspace``."""
+        return audit_state(
+            self.H, self.state, sampling=sampling, n_samples=n_samples, seed=seed, **options
+        )
 
     def run(self, n_steps, *, callback=None, log=None, log_every=1):
         """Run a fixed number of steps and observe the selected pre-update results."""

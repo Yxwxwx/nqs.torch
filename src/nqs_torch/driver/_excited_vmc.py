@@ -14,10 +14,18 @@ import torch
 from nqs_torch._dispatch import initial_moment_scope
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.estimator import SpectrumAudit
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.optimizer import solve_natural_gradient
 
-from ._loop import StepMonitor, apply_direction, chain_acceptance, finite_direction, run_steps
+from ._loop import (
+    StepMonitor,
+    apply_direction,
+    audit_state,
+    chain_acceptance,
+    finite_direction,
+    run_steps,
+)
 
 
 class _InvalidExcitedUpdate(FloatingPointError, NumericalFailure):
@@ -467,6 +475,14 @@ class ExcitedVMC:
             peak_gpu_reserved_bytes=reserved,
             attempts_used=attempts_used,
             atomic_step=self.atomic_step,
+        )
+
+    def audit(
+        self, *, sampling=None, n_samples: int | None = None, seed: int | None = None, **options
+    ) -> SpectrumAudit:
+        """Measure frozen physical roots with a separate RNG. See ``audit_subspace``."""
+        return audit_state(
+            self.H, self.state, sampling=sampling, n_samples=n_samples, seed=seed, **options
         )
 
     def run(

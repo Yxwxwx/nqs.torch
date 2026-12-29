@@ -56,6 +56,7 @@
 | 扇区感知 Metropolis 提案、`ParallelTempering`、Born 抽样与链收敛诊断 | [Sampler](sampler.md) |
 | 基态 `VMC`、`SR` / `MinSR` / `MatrixFreeSR`、`AdamSR` / `MARCH` / `DIIS` 与 CI-VMC | [Variational Monte Carlo](vmc.md) |
 | 顺序正交惩罚、联合 `NES`（加权与边际 Born）、`JointPenalty` 与 Ritz 统计诊断 | [激发态与多态 VMC](excited_states.md) |
+| 独立测量、分块协方差、全部能隙与态追踪 | [独立能量测量](audit.md) |
 | 单基态一步 Lanczos 后处理（`OneStepLanczos`，默认关闭、按需开启） | [单基态一步 Lanczos 后处理](one_step_lanczos.md) |
 | 模型空间 Rayleigh–Ritz 读出（`ModelSpaceRefinement`，默认关闭、按需开启） | [模型空间后处理读出](model_space_refinement.md) |
 | 实/虚时间 FullSum `TDVP`、Monte Carlo `tVMC` 与淬火演化 | [含时变分原理（TDVP / tVMC）](tdvp.md) |

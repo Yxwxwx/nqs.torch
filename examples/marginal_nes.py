@@ -25,7 +25,6 @@ import torch.distributed as dist
 from nqs_torch import HamiltonianDriver
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
-from nqs_torch.estimator import estimate_subspace
 from nqs_torch.models import SpinAdaptedNNBF, StateCollection
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
@@ -271,34 +270,34 @@ def main():
     # D. Resolve physical roots on independent physical samples and an isolated RNG stream.
     exact = args.input is None
     physical = (
-        ExactSum()
-        if exact
-        else GuidedMixture(rule=moves, guide_jump_prob=0.0, n_chains=args.chains, n_discard=512)
+        ExactSum() if exact else GuidedMixture(rule=moves, guide_jump_prob=0.0, n_discard=512)
     )
-    estimate = estimate_subspace(
-        H,
-        states=family,
+    report = loop.audit(
         sampling=physical,
         measure_spin=True,
-        parallel=parallel,
         require_full_rank=True,
         n_samples=None if exact else args.audit_samples,
-        seed=sampling_seed + 1,
+        # Each training rank already uses two consecutive seeds.
+        seed=sampling_seed + 2 * parallel.size,
         action_method="exact" if exact else "systematic",
         action_threshold=0.0 if exact else state.action_threshold,
         action_draws=state.action_draws,
     )
     if parallel.rank == 0:
+        estimate = report.estimate
         e = estimate.energies
         gaps_meh = ((e[1:] - e[0]) * 1000).tolist()
         assert estimate.spin_squared is not None
         for i, (e_i, s2_i) in enumerate(zip(e.tolist(), estimate.spin_squared.tolist())):
             gap_str = "0.000 mEh" if i == 0 else f"{gaps_meh[i - 1]:+.3f} mEh"
             print(f"Root {i}   Ritz {e_i:+.8f} Eh   gap {gap_str:>11s}   <S²> {s2_i:.3g}")
-        if not exact:
+        if report.half_widths is not None and not exact:
             print(
-                "Independent MC estimate. Increase sampling and check uncertainty before drawing conclusions."
+                "Joint 95% half widths in mEh (roots then gaps)",
+                (1000 * report.half_widths).tolist(),
             )
+        if report.issues:
+            print("Audit diagnostics", report.issues)
     if dist.is_initialized():
         dist.destroy_process_group()
 

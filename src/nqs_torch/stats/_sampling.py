@@ -45,15 +45,16 @@ def _coverage(x, mass, parallel):
     return len(rows), 1.0 / weights.square().sum().item()
 
 
-def _ordered(samples, values):
+def _ordered(samples, observations):
     x, chain, time = samples.configurations, samples.chain_ids, samples.time_ids
-    if values is not None and (
-        values.shape != (len(x),)
-        or values.device != x.device
-        or values.is_complex()
-        or not values.isfinite().all()
-    ):
-        raise ValueError("provide one finite real observable per sample row")
+    for values in observations:
+        if (
+            values.shape != (len(x),)
+            or values.device != x.device
+            or values.is_complex()
+            or not values.isfinite().all()
+        ):
+            raise ValueError("provide one finite real observable per sample row")
     if not len(x):
         return x.new_empty(0), x.new_empty(0), 0
     if (chain is None) != (time is None):
@@ -82,8 +83,9 @@ def _split(values, order, lengths, half, parallel):
     idx = starts[:, None] + torch.arange(half, device=values.device)
     halves = values[order[idx]]
     means = halves.mean(1)
+    variances = halves.var(1).sum() if len(halves) else values.new_zeros(())
     n, total, within = parallel.sum_(
-        torch.stack((values.new_tensor(len(means)), means.sum(), halves.var(1).sum()))
+        torch.stack((values.new_tensor(len(means)), means.sum(), variances))
     )
     between = parallel.sum_((means - total / n).square().sum()) / (n - 1)
     w, b = (within / n).item(), between.item()
@@ -100,26 +102,34 @@ def sampling_statistics(samples, values=None, *, state=None, parallel=SamplePara
     classical split R-hat. Pass the matching SamplerState for move acceptance.
     Raw observations without chain IDs are assumed independent.
     """
+    observations = () if values is None else (values,)
+    panel = _sampling_panel(samples, observations, state=state, parallel=parallel, max_lag=max_lag)
+    return panel[0]
+
+
+@torch.no_grad()
+def _sampling_panel(samples, observations, *, state=None, parallel, max_lag=32):
+    """Share configuration grouping and chain order across real observables."""
     max_lag = index(max_lag)
     if max_lag < 1:
         raise ValueError("max_lag must be positive")
     x = samples.configurations
     with coordination_scope(parallel, x.device):
-        order, lengths, static = before_collective(_ordered, samples, values)
+        order, lengths, static = before_collective(_ordered, samples, observations)
         # Empty ranks need no local metadata, but must join every reduction.
         flags = parallel.max_(
             x.new_tensor(
                 [
                     int(len(x) > 0 and samples.chain_ids is not None),
                     int(len(x) > 0 and samples.chain_ids is None),
-                    int(values is not None),
-                    int(values is None),
+                    len(observations),
+                    -len(observations),
                     -int(lengths.min()) if len(lengths) else -torch.iinfo(torch.int64).max,
                 ]
             )
         ).tolist()
-        chained, iid, observed, missing, shortest = flags
-        if (chained and iid) or (observed and missing):
+        chained, iid, largest, neg_smallest, shortest = flags
+        if (chained and iid) or largest != -neg_smallest:
             raise ValueError("inconsistent chain or observable metadata across ranks")
         weights = samples.normalized_weights(parallel)
         counts = samples.counts
@@ -142,47 +152,53 @@ def sampling_statistics(samples, values=None, *, state=None, parallel=SamplePara
             )
         ).tolist()
         rate = accepted / attempts if attempts else None
-        r_hat = tau = ess = None
         half = (-shortest) // 2
         if not chained:
             status = "independent"
-            tau, ess = 1.0, weight_ess
         elif repeated and repeated == static:
             status = "frozen"
         elif half < 2:
             status = "insufficient_history"
         else:
             status = "observed"
-        if chained and values is not None and half >= 2:
-            # Both diagnostics are invariant under affine rescaling. Align the
-            # offset across ranks before computing variances of large energies.
-            v = values.double()
-            bounds = parallel.max_(
-                torch.stack((v.max(), -v.min())) if len(v) else v.new_full((2,), -torch.inf)
+
+        def measure(values=None):
+            r_hat = tau = ess = None
+            label = status
+            if not chained:
+                tau, ess = 1.0, weight_ess
+            elif values is not None and half >= 2:
+                # Both diagnostics are invariant under affine rescaling. Align the
+                # offset across ranks before computing variances of large energies.
+                v = values.double()
+                bounds = parallel.max_(
+                    torch.stack((v.max(), -v.min())) if len(v) else v.new_full((2,), -torch.inf)
+                )
+                midpoint = 0.5 * bounds[0] - 0.5 * bounds[1]
+                radius = torch.maximum(bounds[0] - midpoint, bounds[1] + midpoint)
+                v = (v - midpoint) / torch.where(radius > 0, radius, 1)
+                r_hat = _split(v, order, lengths, half, parallel)
+                score = weights * (v - parallel.sum_((weights * v).sum()))
+                zero = parallel.sum_(score.square().sum()).item()
+                if status == "observed":
+                    if zero == 0 or r_hat is None:
+                        label = "constant"
+                    else:
+                        tau = _autocorrelation(score, samples, zero, parallel, max_lag)
+                        ess = max(1.0, weight_ess / tau)
+            return SamplingStats(
+                draws,
+                unique,
+                effective,
+                weight_ess,
+                chains,
+                repeated,
+                static,
+                rate,
+                r_hat,
+                tau,
+                ess,
+                label,
             )
-            midpoint = 0.5 * bounds[0] - 0.5 * bounds[1]
-            radius = torch.maximum(bounds[0] - midpoint, bounds[1] + midpoint)
-            v = (v - midpoint) / torch.where(radius > 0, radius, 1)
-            r_hat = _split(v, order, lengths, half, parallel)
-            score = weights * (v - parallel.sum_((weights * v).sum()))
-            zero = parallel.sum_(score.square().sum()).item()
-            if status == "observed":
-                if zero == 0 or r_hat is None:
-                    status = "constant"
-                else:
-                    tau = _autocorrelation(score, samples, zero, parallel, max_lag)
-                    ess = max(1.0, weight_ess / tau)
-        return SamplingStats(
-            draws,
-            unique,
-            effective,
-            weight_ess,
-            chains,
-            repeated,
-            static,
-            rate,
-            r_hat,
-            tau,
-            ess,
-            status,
-        )
+
+        return tuple(map(measure, observations)) if observations else (measure(),)

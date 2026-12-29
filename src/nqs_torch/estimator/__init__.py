@@ -13,6 +13,7 @@ from nqs_torch.local_energy._values import _unique_centers
 from nqs_torch.memory import MemoryPolicy, _resource_limit, _ValueTuning
 from nqs_torch.wavefunction import inference_chunk_size
 
+from ._audit import SpectrumAudit, audit_subspace
 from ._ci_vmc import ci_vmc_gradient
 from ._cross_state import (
     SubspaceEstimate,
@@ -36,6 +37,7 @@ from ._refinement import (
 )
 from ._ritz import GeneralizedRitzResult, solve_generalized_ritz, subspace_principal_angles
 from ._sparse_basis import SparseBasis
+from ._spectrum import RootTracking
 from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 
 __all__ = [
@@ -52,11 +54,14 @@ __all__ = [
     "OneStepLanczosResult",
     "PT2Estimate",
     "stochastic_pt2",
+    "RootTracking",
+    "SpectrumAudit",
     "SparseBasis",
     "SpinCorrelationOperator",
     "SpinSquaredOperator",
     "SubspaceEstimate",
     "SubspaceObservations",
+    "audit_subspace",
     "ci_vmc_gradient",
     "direct_energy_gradient",
     "estimate_nes_matrix",

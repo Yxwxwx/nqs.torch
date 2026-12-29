@@ -10,7 +10,16 @@ import torch
 from nqs_torch._precision.failure import before_collective, coordination_scope
 from nqs_torch._wavefunction import model_device
 from nqs_torch.distributed import SampleParallel
+from nqs_torch.estimator import SpectrumAudit, audit_subspace
 from nqs_torch.logging import JSONLLogger
+
+
+def audit_state(H, state, **options) -> SpectrumAudit:
+    """Use the state's rank partition and value chunk, leaving its sampling streams untouched."""
+    options.setdefault("chunk_size", getattr(state, "chunk_size", 4096))
+    return audit_subspace(
+        H, states=state.model, parallel=getattr(state, "parallel", SampleParallel()), **options
+    )
 
 
 class StepMonitor:

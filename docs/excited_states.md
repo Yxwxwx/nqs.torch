@@ -25,7 +25,6 @@ Given a compiled `Hamiltonian` `H` and a `StateCollection` `family` of $K$ wavef
 ```python
 import torch
 from nqs_torch.driver import ExcitedVMC
-from nqs_torch.estimator import estimate_subspace
 from nqs_torch.logging import ConsoleLogger
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
@@ -44,17 +43,16 @@ vmc = ExcitedVMC(
 vmc.run(100, log=ConsoleLogger(), log_every=20)
 
 # Resolve physical Ritz eigenvalues and <S²> on an independent physical sample:
-audit = estimate_subspace(
-    H,
-    states=family,
+audit = vmc.audit(
     sampling=GuidedMixture(n_chains=64),
     n_samples=4096,
     measure_spin=True,
     seed=99,
 )
+print(audit.values, audit.half_widths, audit.issues)
 ```
 
-Training logs report the joint NES trace; individual physical roots and observables are resolved on frozen parameters via `estimate_subspace` (and optionally refined with [`ModelSpaceRefinement`](model_space_refinement.md)).
+Training logs report the joint NES trace. Use the [independent audit](audit.md) to resolve physical roots and gaps, and [ModelSpaceRefinement](model_space_refinement.md) for optional refinement.
 
 ## Supported wavefunction families
 

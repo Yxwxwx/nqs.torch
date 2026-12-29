@@ -56,6 +56,7 @@ The standalone scripts in `examples/` run out of the box on CPU (and automatical
 | Sector-aware Metropolis proposals, `ParallelTempering`, Born draws, and chain diagnostics | [Samplers](sampler.md) |
 | Ground-state `VMC`, `SR` / `MinSR` / `MatrixFreeSR`, `AdamSR` / `MARCH` / `DIIS`, and CI-VMC | [Variational Monte Carlo](vmc.md) |
 | Sequential deflation, joint `NES` (weighted & marginal Born), `JointPenalty`, and Ritz statistics | [Excited states and multi-state VMC](excited_states.md) |
+| Frozen measurements, block covariance, all gaps and root tracking | [Independent energy measurements](audit.md) |
 | Opt-in single-state one-step Lanczos post-processing (`OneStepLanczos`) | [One-step Lanczos post-processing](one_step_lanczos.md) |
 | Opt-in model-space Rayleigh–Ritz readout (`ModelSpaceRefinement`) | [Model-space refinement](model_space_refinement.md) |
 | Real- and imaginary-time FullSum `TDVP`, Monte Carlo `tVMC`, and quenches | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |
