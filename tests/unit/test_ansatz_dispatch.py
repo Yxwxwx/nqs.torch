@@ -140,6 +140,10 @@ def test_partial_linearization_with_frozen_parameter():
 
     x = torch.arange(4)[:, None]
     model = Model()
+    with pytest.raises(ValueError, match="chunk_size"):
+        LogDerivatives(model, x, chunk_size=-1)
+    with pytest.raises(ValueError, match="trainable"):
+        LogDerivatives(torch.nn.Identity(), x, chunk_size=2)
     derivatives = LogDerivatives(model, x, chunk_size=2)
     derivatives.prepare(32)
     direction = torch.tensor([0.3], dtype=torch.float64)
@@ -147,3 +151,7 @@ def test_partial_linearization_with_frozen_parameter():
     torch.testing.assert_close(derivatives.jvp(direction), direction * x[:, 0] * (1 + 2j))
     expected = torch.autograd.grad((u.conj() * model(x)).real.sum(), model.scale)
     torch.testing.assert_close(flatten(derivatives.adjoint(u)), expected[0])
+    with pytest.raises(ValueError, match="direction"):
+        derivatives.jvp(direction.repeat(2))
+    with pytest.raises(ValueError, match="cotangent"):
+        derivatives.adjoint(torch.cat([u, u[:1]]))

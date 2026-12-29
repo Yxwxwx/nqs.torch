@@ -1,13 +1,16 @@
 """PyTorch functional log derivatives on a frozen configuration batch."""
 
+from operator import index
+
 import torch
+from torch import Tensor
 from torch.func import jacrev, jvp, vmap
 
 from nqs_torch._precision.runtime import precision_identity
 from nqs_torch._wavefunction import wavefunction_values
-from nqs_torch.wavefunction import linearize_log_wavefunction
+from nqs_torch.wavefunction import FactorLayout, LogLinearization, linearize_log_wavefunction
 
-from . import trainable_parameters, vjp
+from . import _check_cotangent, trainable_parameters, vjp
 
 
 def flatten(tensors):
@@ -26,14 +29,19 @@ def unflatten(vector, parameters):
 class LogDerivatives:
     """Chunk derivatives of log amplitude and phase with respect to real parameters."""
 
-    def __init__(self, model, x, *, chunk_size):
+    def __init__(self, model: torch.nn.Module, x: Tensor, *, chunk_size: int) -> None:
         self.model = model
         self.x = x
-        self.chunk_size = chunk_size
-        named = [(key, p.detach()) for key, p in model.named_parameters() if p.requires_grad]
-        self.names, self.parameters = map(tuple, zip(*named, strict=True))
-        self.n_parameters = sum(p.numel() for p in self.parameters)
-        self._products = {}
+        self.chunk_size: int = index(chunk_size)
+        if self.chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
+        named = [(key, p) for key, p in model.named_parameters() if p.requires_grad]
+        if not named:
+            raise ValueError("log derivatives require trainable parameters")
+        self.names: tuple[str, ...] = tuple(key for key, _ in named)
+        self.parameters: tuple[Tensor, ...] = tuple(p.detach() for _, p in named)
+        self.n_parameters: int = sum(p.numel() for p in self.parameters)
+        self._products: dict[int, LogLinearization] = {}
         self._products_identity = None
 
     def _cache_identity(self):
@@ -52,7 +60,7 @@ class LogDerivatives:
         return wavefunction_values(self.model, x, parameters=state)
 
     @torch.no_grad()
-    def prepare(self, memory_budget_bytes):
+    def prepare(self, memory_budget_bytes: int) -> None:
         """Retain optional batch products within the shared workspace budget."""
         prepare = linearize_log_wavefunction.resolve(self.model)
         if prepare is None:
@@ -72,7 +80,9 @@ class LogDerivatives:
                 self._products[start] = products
                 memory_budget_bytes -= size
 
-    def factors(self, layout, *, retain_products):
+    def factors(
+        self, layout: FactorLayout, *, retain_products: bool
+    ) -> list[tuple[Tensor, Tensor, int]] | None:
         """Collect row factors in batch order and retain requested derivative products."""
         components = layout.components
         self._products.clear()
@@ -129,7 +139,7 @@ class LogDerivatives:
                 )
 
     @torch.enable_grad()
-    def jacobian(self, *, real_only=False):
+    def jacobian(self, *, real_only: bool = False) -> Tensor:
         """Compute [B,P] log derivatives, optionally for a fixed phase."""
         jacobian = torch.empty(
             (len(self.x), self.n_parameters),
@@ -166,9 +176,15 @@ class LogDerivatives:
         return jacobian
 
     @torch.enable_grad()
-    def jvp(self, vector):
+    def jvp(self, vector: Tensor) -> Tensor:
         """Apply the complex log derivative to a flat real parameter direction."""
         self._check_products()
+        if (
+            vector.shape != (self.n_parameters,)
+            or vector.device != self.x.device
+            or vector.is_complex()
+        ):
+            raise ValueError("JVP direction must be real [P] on the configuration device")
         direction = None
         output = torch.empty(len(self.x), device=self.x.device, dtype=torch.complex128)
         for start in range(0, len(self.x), self.chunk_size):
@@ -183,12 +199,13 @@ class LogDerivatives:
             output[start : start + len(states)] = deriv
         return output
 
-    def adjoint(self, target):
+    def adjoint(self, target: Tensor) -> tuple[Tensor, ...]:
         """Apply the real adjoint using the same prepared representation as the JVP."""
         self._check_products()
         parameters = trainable_parameters(self.model)
         if not self._products:
             return vjp(self.model, parameters, self.x, target, chunk_size=self.chunk_size)
+        _check_cotangent(self.x, target)
         result = None
         for offset in range(0, len(self.x), self.chunk_size):
             x = self.x[offset : offset + self.chunk_size]

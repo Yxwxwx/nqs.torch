@@ -1,8 +1,10 @@
 """Real-parameter derivatives of real or complex PyTorch wavefunctions."""
 
+from collections.abc import Callable, Sequence
 from typing import cast
 
 import torch
+from torch import Tensor
 
 from nqs_torch._precision.failure import before_collective
 from nqs_torch._precision.runtime import uses_precision
@@ -10,7 +12,7 @@ from nqs_torch._wavefunction import wavefunction_values
 from nqs_torch.distributed import SampleParallel
 
 
-def trainable_parameters(model):
+def trainable_parameters(model: torch.nn.Module) -> tuple[torch.nn.Parameter, ...]:
     """Return parameters in module order, shared by VJP, SR and optimizers."""
     params = tuple(p for p in model.parameters() if p.requires_grad)
     if any(not p.is_floating_point() for p in params):
@@ -18,11 +20,22 @@ def trainable_parameters(model):
     return params
 
 
-@torch.enable_grad()
-def vjp(call, params, x, cotangent, *, chunk_size=4096) -> tuple[torch.Tensor, ...]:
-    """Compute Re(Jᴴ cotangent) in real parameter coordinates by chunked VJPs."""
+def _check_cotangent(x: Tensor, cotangent: Tensor) -> None:
     if cotangent.shape != (len(x),) or cotangent.device != x.device:
         raise ValueError("VJP cotangent must be [B] on the configuration device")
+
+
+@torch.enable_grad()
+def vjp(
+    call: Callable[[Tensor], Tensor],
+    params: Sequence[Tensor],
+    x: Tensor,
+    cotangent: Tensor,
+    *,
+    chunk_size: int = 4096,
+) -> tuple[Tensor, ...]:
+    """Compute Re(Jᴴ cotangent) in real parameter coordinates by chunked VJPs."""
+    _check_cotangent(x, cotangent)
     result = tuple(torch.zeros_like(p) for p in params)
     if not params:
         return result
@@ -47,7 +60,13 @@ def _accumulate_vjp(result, values, params, target):
 
 
 def weighted_vjp(
-    model, x, weights, target, *, chunk_size=4096, parallel=SampleParallel()
+    model: torch.nn.Module,
+    x: Tensor,
+    weights: Tensor,
+    target: Tensor,
+    *,
+    chunk_size: int = 4096,
+    parallel: SampleParallel = SampleParallel(),
 ) -> tuple[torch.Tensor, ...]:
     """Calculate Re(Jᴴ W target) from globally normalized weights and a frozen target."""
     params = trainable_parameters(model)
@@ -91,7 +110,13 @@ def weighted_vjp(
 
 
 def energy_gradient(
-    model, x, weights, centered_energy, *, chunk_size=4096, parallel=SampleParallel()
+    model: torch.nn.Module,
+    x: Tensor,
+    weights: Tensor,
+    centered_energy: Tensor,
+    *,
+    chunk_size: int = 4096,
+    parallel: SampleParallel = SampleParallel(),
 ) -> tuple[torch.Tensor, ...]:
     """Calculate 2 Re E[O* (E_loc − E)] from globally normalized weights."""
     return weighted_vjp(
