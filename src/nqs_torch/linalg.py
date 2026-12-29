@@ -20,13 +20,19 @@ def _mirror_cpu_diagonal(tile):
     return tile
 
 
-def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False):
+def _symmetric_gram(matrix, *, block=None, out=None, accumulate=False, workspace=0):
     """Compute symmetric matrix @ matrix.T exploiting lower-triangular symmetry for large GEMMs."""
     m, p = matrix.shape
     if accumulate and out is None:
         raise ValueError("accumulating a Gram needs an output tensor")
     if block is None:
         wide = use_wide_gram(matrix)
+        if wide and out is None and workspace and has_triton():
+            from ._kernels.triton.linalg.products import wide_gram
+
+            panel_gram = wide_gram(matrix, workspace)
+            if panel_gram is not None:
+                return panel_gram
         rows = wide_syrk_rows(matrix) if wide and out is None else m
         if wide and out is None and (m >= 1024 or rows < m) and has_triton():
             from ._native import native_operator

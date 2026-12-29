@@ -72,7 +72,7 @@ def _project(
         tl.store(dest, value + tl.load(bias + col)[None, :], prior != prior)
     else:
         tl.static_assert(H <= 512 and H % 64 == 0)
-        result, ok = _product(x, w, xp, wp, bias, row, col, rows, D * S, H, M, N)
+        result, ok = _product(x, w, xp, wp, bias, row, col, rows, D * S, H, M, N, False)
         tl.store(dest, tl.where(ok, result, float("nan")), valid)
         tl.store(flags + slot, tl.sum((valid & ~ok).to(tl.int32)) != 0)
 

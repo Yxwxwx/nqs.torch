@@ -329,6 +329,43 @@ def test_cpu_minsr_tiles_factor_products_under_a_tight_workspace(complex_phase, 
 
 
 @pytest.mark.gpu
+def test_wide_gram_panel_roundoff_retries_and_workspace():
+    from nqs_torch._dispatch import use_wide_gram
+    from nqs_torch.linalg import _symmetric_gram
+
+    if torch.cuda.get_device_capability() != (8, 9):
+        pytest.skip("requires Ada")
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.linalg.products import wide_gram
+
+    rng = torch.Generator(device="cuda").manual_seed(563)
+    x = torch.randn(449, 65544, device="cuda", dtype=torch.float64, generator=rng)[:, 1:65538]
+    x[:3].zero_()
+    # A nonzero product entirely below the radix grid must survive the FP64 retry.
+    x[1, 0], x[1, 3], x[2, 3] = 1, 2.0**-240, 1
+    x[3] *= 2.0**460
+    x[4] *= 2.0**-460
+    x[5, 1::2] = -x[5, :-1:2]
+    x[6].fill_(1)
+    assert use_wide_gram(x) and wide_gram(x, 1) is None
+    norm = torch.linalg.vector_norm(x, dim=1)
+    norm[0] = 1
+    ref = (x / norm[:, None]) @ (x / norm[:, None]).T
+    full = x[:9].cpu().numpy().astype(np.longdouble)
+    exact = (full @ full.T).astype(np.float64)
+    for budget in (48 << 20, 256 << 20):
+        gram = _symmetric_gram(x, workspace=budget)
+        assert torch.equal(gram, gram.T) and gram[1, 2] == 2.0**-240
+        scaled = gram / norm[:, None] / norm[None, :]
+        torch.testing.assert_close(scaled, ref, rtol=0, atol=5e-13)
+        expected = gram.new_tensor(exact) / norm[:9, None] / norm[None, :9]
+        torch.testing.assert_close(scaled[:9, :9], expected, rtol=0, atol=5e-14)
+    x[-1, 0] = float("inf")
+    result = required(wide_gram(x, 48 << 20))
+    torch.testing.assert_close(result[-1], x @ x[-1], rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.gpu
 def test_wide_gram_strided_tail_and_native_fallback(monkeypatch):
     from nqs_torch import _native
     from nqs_torch._dispatch import initial_moment_scope, use_wide_gram

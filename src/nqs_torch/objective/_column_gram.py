@@ -119,7 +119,8 @@ def _one_panel(gram, head, params, rows, scales, basis, chunk, *, compress=False
         del block
     if factors is not None:
         # Project the reconstruction map, keeping both components and all row cross terms.
-        small = _symmetric_gram(jac)
+        # The panel plan budgets 24 bytes per complex entry. Its realified Jacobian uses 16.
+        small = _symmetric_gram(jac, workspace=4 * jac.numel())
         del jac
         lift = torch.block_diag(factors[0], factors[0])
         lift.addmm_(basis, basis.T @ lift, alpha=-1)
