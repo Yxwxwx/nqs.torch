@@ -323,21 +323,9 @@ def spin_slater(
     )
     accelerator = None
     if torch.is_grad_enabled() and use_triton_cofactors(spatial, factors, execution):
-        from nqs_torch._kernels.triton.models.cofactors import cofactors
+        from nqs_torch._kernels.triton.models.cofactors import cofactors, complex_cofactors
 
-        accelerator = cofactors
-    elif (
-        execution == "auto"
-        and torch.is_grad_enabled()
-        and dtype == torch.complex128
-        and use_nvidia_triton(spatial.device, execution)
-        and 8 <= spatial.shape[-1] <= 16
-        and nvidia_arch(spatial.device) == (7, 0)
-        and not torch.compiler.is_compiling()
-    ):
-        from nqs_torch._kernels.triton.models.cofactors import complex_cofactors
-
-        accelerator = complex_cofactors
+        accelerator = complex_cofactors if dtype == torch.complex128 else cofactors
     if torch.is_grad_enabled() or torch._C._are_functorch_transforms_active():
         execution = "torch"
     matrices_per_set = len(spatial) * min(len(weights), chunk)
@@ -452,14 +440,6 @@ def spin_slater(
             and not torch.are_deterministic_algorithms_enabled()
             and not torch._C._are_functorch_transforms_active()
         )
-        if (
-            accelerator is not None
-            and grouped
-            and spatial.shape[-1] > 8
-            and matrices_per_set * spatial.shape[1] >= 4096
-            and nvidia_arch(spatial.device) == (8, 9)
-        ):
-            accelerator = partial(accelerator, num_warps=1)
         value, peak = _SpinSum.apply(
             spatial,
             spins,

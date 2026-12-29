@@ -84,7 +84,7 @@ def test_half_warp_cofactors_preserve_nodes_and_log_scales(native_namespace, mon
         torch.testing.assert_close(out[:5], expected, atol=1e-8, rtol=1e-10)
         with monkeypatch.context() as fallback:
             fallback.setattr(_native, "native_operator", lambda *_: None)
-            ref = cofactors(a, w, s, num_warps=1)
+            ref = cofactors(a, w, s)
         torch.testing.assert_close(out, ref, atol=0, rtol=0, equal_nan=True)
     assert calls == list(range(9, 17))
     a = torch.eye(9, device=device, dtype=torch.float64).repeat(2, 1, 1)

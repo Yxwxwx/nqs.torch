@@ -274,13 +274,15 @@ def test_large_complex_spin_tile_matches_triangular_reference():
 
 @pytest.mark.distributed
 @pytest.mark.parametrize("order", [8, 10, 16])
-def test_complex_spin_cofactors_and_nodal_derivatives(distributed_device, order):
+def test_complex_spin_cofactors_and_nodal_derivatives(distributed_device, order, monkeypatch):
     from nqs_torch._backend import has_triton, nvidia_arch
 
-    if nvidia_arch(distributed_device) != (7, 0) or not has_triton():
-        pytest.skip("requires Volta and Triton")
-    from nqs_torch._kernels.triton.models.cofactors import complex_cofactors
+    if nvidia_arch(distributed_device) not in {(7, 0), (8, 9)} or not has_triton():
+        pytest.skip("requires Volta or Ada with Triton")
+    from nqs_torch._kernels.triton.models import cofactors as kernel
     from nqs_torch.models._ops._spin_slater import spin_slater
+
+    complex_cofactors = kernel.complex_cofactors
 
     device = distributed_device
     gen = torch.Generator(device=device).manual_seed(7)
@@ -312,7 +314,26 @@ def test_complex_spin_cofactors_and_nodal_derivatives(distributed_device, order)
         jac = vmap(jacrev(lambda z: evaluate(z, mode).sum()))(torch.stack((x, 2 * x)))
         return gradient, jac
 
-    torch.testing.assert_close(derivatives("auto"), derivatives("torch"), atol=1e-7, rtol=1e-9)
+    calls = []
+
+    def record(matrix, weight, scale):
+        calls.append(matrix.shape)
+        return complex_cofactors(matrix, weight, scale)
+
+    monkeypatch.setattr(kernel, "complex_cofactors", record)
+    reference = derivatives("torch")
+    assert not calls
+    torch.testing.assert_close(derivatives("auto"), reference, atol=1e-7, rtol=1e-9)
+    assert calls
+
+    # A one-element conjugate imaginary view can be contiguous with a lazy sign.
+    shift = a.new_tensor([0.75j]).conj().imag
+    assert shift.is_contiguous() and shift.is_neg()
+    for dtype in (torch.float64, torch.complex128):
+        eye = torch.eye(order, dtype=dtype, device=device)[None, None]
+        sweep = complex_cofactors if eye.is_complex() else kernel.cofactors
+        got = sweep(eye, eye.new_ones(1, 1), shift)
+        torch.testing.assert_close(got, eye * (-shift).exp(), rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.distributed
@@ -647,9 +668,10 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
     original = cofactors.cofactors
     calls = []
 
-    def track(m, w, scale, *, num_warps=4):
-        calls.append(num_warps)
-        return original(m, w, scale, num_warps=num_warps)
+    def track(m, w, scale):
+        assert cofactors.cofactor_warps(m) == 1
+        calls.append(m.numel() // m.shape[-1] ** 2)
+        return original(m, w, scale)
 
     monkeypatch.setattr(cofactors, "cofactors", track)
     monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
@@ -670,7 +692,7 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
             calls.clear()
             out = spin_slater(spatial, spins, factors, weights, scales, t, "auto", False, None, cap)
             results.append((out, torch.autograd.grad(out.sum(), spatial)[0]))
-            assert calls == ([1] if cap == b * d * t else [4] * d)
+            assert calls == ([b * d * t] if cap == b * d * t else [b * t] * d)
         torch.testing.assert_close(*results, rtol=0, atol=0)
         assert results[1][1][0].abs().max() > 0 and results[1][1][1].count_nonzero() == 0
 
@@ -697,7 +719,7 @@ def test_ada_cofactor_grouping_preserves_weighted_nodes(distributed_device, monk
             layout,
             direction.flatten(),
         )
-        assert calls == [1]
+        assert calls == [b * d * t]
         expected = (results[0][1] * direction).sum((-1, -2)).sum(1)
         torch.testing.assert_close(actual, expected, rtol=2e-12, atol=1e-10)
         assert model.spatial is layout.parameters[0]

@@ -454,15 +454,24 @@ def use_native_cofactors(matrix, count):
     )
 
 
+def cofactor_warps(matrix):
+    """Keep pivot reductions within one warp for small FP64 tiles on Ada."""
+    return 1 if matrix.shape[-1] <= 16 and nvidia_arch(matrix.device) == (8, 9) else 4
+
+
 def use_triton_cofactors(spatial, factors, execution):
-    """Select qualified real FP64 paths with rank-deficient derivatives."""
+    """Scaled cofactor sweeps for FP64 and complex128, including rank-deficient nodes."""
     arch = nvidia_arch(spatial.device)
-    order = spatial.shape[-1]
+    if factors.dtype == torch.complex128:
+        limit = 16
+    elif spatial.dtype == factors.dtype == torch.float64:
+        limit = 64 if arch == (7, 0) else 32
+    else:
+        return False
     return (
         not torch.compiler.is_compiling()
-        and 8 <= order <= (64 if arch == (7, 0) else 32)
-        and spatial.dtype == factors.dtype == torch.float64
         and arch in {(7, 0), (8, 9)}
+        and (8 if arch == (7, 0) else 3) <= spatial.shape[-1] <= limit
         and use_nvidia_triton(spatial.device, execution)
     )
 

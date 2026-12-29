@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from nqs_torch._dispatch import use_native_cofactors
+from nqs_torch._dispatch import cofactor_warps, use_native_cofactors
 
 
 @triton.jit
@@ -111,14 +111,18 @@ def _cofactors(
     tl.store(result + offset, value, active)
 
 
-def cofactors(matrix, weight, scale, *, num_warps=4):
+def cofactors(matrix, weight, scale):
     """Evaluate signed, weighted cofactors for physical [..., N, N] FP64 batches."""
     count = prod(matrix.shape[:-2])
     order = matrix.shape[-1]
     if not count:
         return torch.empty_like(matrix, memory_format=torch.contiguous_format)
-    weight = weight.contiguous()
-    inputs = matrix.contiguous(), weight, scale.expand_as(weight).contiguous()
+    weight = weight.resolve_neg().contiguous()
+    inputs = (
+        matrix.resolve_neg().contiguous(),
+        weight,
+        scale.resolve_neg().expand_as(weight).contiguous(),
+    )
     if use_native_cofactors(matrix, count) and all(
         t.dtype == torch.float64 and not t.requires_grad and not t.is_neg() for t in inputs
     ):
@@ -128,6 +132,7 @@ def cofactors(matrix, weight, scale, *, num_warps=4):
         if sweep is not None:
             return sweep(*inputs)
 
+    num_warps = cofactor_warps(matrix)
     result = torch.empty_like(matrix, memory_format=torch.contiguous_format)
     with torch.cuda.device(matrix.device):
         _cofactors[(count,)](
@@ -257,12 +262,12 @@ def complex_cofactors(matrix, weight, scale):
     if count:
         with torch.cuda.device(matrix.device):
             _complex_sweep[(count,)](
-                torch.view_as_real(matrix.resolve_conj().contiguous()),
-                torch.view_as_real(weight.resolve_conj().contiguous()),
-                scale.expand_as(weight).contiguous(),
+                torch.view_as_real(matrix.resolve_conj().resolve_neg().contiguous()),
+                torch.view_as_real(weight.resolve_conj().resolve_neg().contiguous()),
+                scale.resolve_neg().expand_as(weight).contiguous(),
                 torch.view_as_real(result),
                 order,
                 triton.next_power_of_2(order),
-                num_warps=4,
+                num_warps=cofactor_warps(matrix),
             )
     return result
