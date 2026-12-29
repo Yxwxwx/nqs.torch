@@ -118,9 +118,11 @@ def _tree_attention(
     H: tl.constexpr,
     L: tl.constexpr,
     D: tl.constexpr,
+    SELECTED: tl.constexpr,
 ):
-    node, head = tl.program_id(0), tl.program_id(1)
-    pos = tl.load(positions + node)
+    row, head = tl.program_id(0), tl.program_id(1)
+    pos = tl.load(positions + row)
+    node = tl.load(links + pos) if SELECTED else row
     depth = pos % L
     t, d = tl.arange(0, T), tl.arange(0, D)
     q = tl.load(qkv + node * (3 * W) + head * H + d, d < H, 0.0) * (H**-0.5)
@@ -137,15 +139,16 @@ def _tree_attention(
     weight = prob * inverse
     weight = tl.fma(tl.fma(-weight, total, prob), inverse, weight)
     out = tl.sum(weight[:, None] * v, 0)
-    tl.store(output + node * W + head * H + d, out, d < H)
+    tl.store(output + row * W + head * H + d, out, d < H)
 
 
 def tree_attention(qkv, layer, *, links, positions):
     """Attend to inclusive ancestor paths of an already materialized prefix tree."""
     nodes, _, _, heads, width = qkv.shape
     length = links.shape[1]
-    output = qkv.new_empty((nodes, heads, 1, width))
-    _tree_attention[(nodes, heads)](
+    queries = len(positions)
+    output = qkv.new_empty((queries, heads, 1, width))
+    _tree_attention[(queries, heads)](
         qkv.contiguous(),
         links,
         positions,
@@ -155,6 +158,7 @@ def tree_attention(qkv, layer, *, links, positions):
         width,
         length,
         triton.next_power_of_2(width),
+        queries != nodes,
         num_warps=1,
     )
     return output

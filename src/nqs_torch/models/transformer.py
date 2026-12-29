@@ -73,6 +73,7 @@ class _Block(nn.Module):
         mask=None,
         *,
         prefix_attention=None,
+        query_rows=None,
         layer=0,
         project=None,
         mixed=False,
@@ -108,7 +109,9 @@ class _Block(nn.Module):
             history = (k, v)
         else:
             attended = prefix_attention(qkv, layer)
-        attended = attended.transpose(1, 2).reshape(b, t, w)
+            if query_rows is not None:
+                x = x.index_select(0, query_rows)
+        attended = attended.transpose(1, 2).reshape(len(x), t, w)
         if project is _mixed_decode_projection:
             x = _mixed_decode_projection(attended, None, self.output, residual=x)
             hidden = _mixed_decode_projection(x, self.mlp[0], self.mlp[1], gelu=True)
@@ -253,18 +256,32 @@ class _Decoder(nn.Module):
     def forward(self, tokens, *, project=None):
         return self.decode(tokens, project=project)[0]
 
-    def tree_readout(self, tokens):
+    def tree_readout(self, tokens, legal):
         """Project each prefix once and return the hidden state after the final input."""
         from nqs_torch._kernels.triton.models.prefix_attention import tree_attention
 
         positions, depth, links = _prefix_tree(tokens)
         ids = tokens.flatten()[positions]
         x = (self.tokens(ids) + self.position(depth))[:, None]
-        attend = partial(tree_attention, links=links, positions=positions.int())
-        for block in self.blocks:
-            x, _ = block(x, prefix_attention=attend, project=_reference_projection)
+        # Forced choices contribute log(1). They still supply K,V to later prefixes.
+        emit = nn.functional.pad(legal.sum(-1) != 1, (0, 1), value=True)
+        queries = emit.flatten()[positions].nonzero().flatten()
+        pos = positions.int()
+        for i, block in enumerate(self.blocks):
+            final = i == len(self.blocks) - 1
+            attend = partial(tree_attention, links=links, positions=pos[queries] if final else pos)
+            x, _ = block(
+                x,
+                prefix_attention=attend,
+                query_rows=queries if final else None,
+                project=_reference_projection,
+            )
         hidden = self.head[0](x[:, 0])
-        return self.head[1](hidden)[links[:, :-1]], hidden[links[:, -1]]
+        partial_logits = self.head[1](hidden)
+        logits = partial_logits.new_zeros((len(positions), partial_logits.shape[1]))
+        logits.index_copy_(0, queries, partial_logits)
+        # All terminal nodes form a contiguous suffix in both layouts.
+        return logits[links[:, :-1]], hidden[links[:, -1] - len(positions)]
 
 
 def _mixed_projection(x, norm, linear, *, gelu=False, fuse_norm=False):
@@ -653,7 +670,7 @@ class Transformer(Autoregressive):
             return super()._logits(tokens, project=_reference_projection)
         return super()._logits(tokens, **kwargs)
 
-    def _spatial_readout(self, tokens):
+    def _spatial_readout(self, tokens, legal):
         decoder = self.amplitude_model
         if (
             not torch.is_grad_enabled()
@@ -673,7 +690,7 @@ class Transformer(Autoregressive):
             and has_plain_forward(self)
             and decoder.can_fuse_projections(call_linear=True)
         ):
-            return decoder.tree_readout(tokens)
+            return decoder.tree_readout(tokens, legal)
         hidden, _ = decoder.decode(tokens, hidden=True)
         return decoder.head[1](hidden[:, :-1]), hidden[:, -1]
 

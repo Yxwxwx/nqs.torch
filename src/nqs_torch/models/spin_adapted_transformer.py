@@ -127,8 +127,8 @@ class SpinAdaptedTransformer(nn.Module):
         )
 
     def _readout(self, a):
-        logits, last = self.spatial._spatial_readout(self.spatial._tokens(a))
         legal = self.spatial._masks(a)
+        logits, last = self.spatial._spatial_readout(self.spatial._tokens(a), legal)
         lp = _normalized(logits, legal).gather(2, a.unsqueeze(-1)).sum((1, 2))
         if self.spatial_prior:
             prior = -legal.sum(-1).to(lp.dtype).log().sum(-1)

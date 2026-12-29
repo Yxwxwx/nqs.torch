@@ -65,6 +65,8 @@ When many rows share an occupation, complex MinSR can differentiate its spin coe
 
 `AutoregressiveSampler` returns physical determinants and their log probabilities `2 * batch.log_psi.real`, with multiplicities in tree mode. The model implements `sample_physical_rows` and keeps sitewise spatial probabilities internal. Use `model.amplitude(x)` for raw derivatives at nodes. With `execution="auto"`, compatible batches share identical spatial strings. Use `execution="torch"` for rowwise comparison. Construction fails explicitly if the complete coupled basis exceeds `memory_budget_bytes`. The model uses electrons even at high filling, so callers need no particle-hole conversion or extra sign.
 
+For eligible FP64 inference batches, the Transformer shares prefixes across spatial occupations. A prefix with one legal successor contributes zero log probability. The last block skips that query but retains the key and value for later tokens. Every complete string still produces its own spin coefficients.
+
 ## Stabilizing early sign and amplitude training
 
 When a configuration carries an inaccurate sign, driving its amplitude toward zero can temporarily lower the variational energy; once prefix conditionals collapse, Born sampling rarely revisits that configuration ([Ou et al.](https://arxiv.org/abs/2510.02051); [Jreissaty et al.](https://arxiv.org/abs/2509.12365)). Three built-in tools prevent sign-collapse bottlenecks:

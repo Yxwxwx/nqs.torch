@@ -290,6 +290,52 @@ def test_tree_attention_matches_dense_paths_at_extreme_scales():
 
 @pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.no_grad()
+def test_final_block_keeps_forced_ancestors_and_duplicate_leaves(monkeypatch):
+    pytest.importorskip("triton")
+    from nqs_torch._kernels.triton.models import prefix_attention
+
+    torch.manual_seed(396)
+    model = SpinAdaptedTransformer(
+        orbitals(8, 12, 0), two_s=0, d_model=64, n_heads=4, n_layers=1
+    ).cuda()
+    decoder = model.spatial.amplitude_model
+    sequences = torch.tensor(
+        [
+            [2, 2, 2, 2, 1, 1, 1, 1],
+            [2, 2, 2, 2, 1, 1, 1, 1],
+            [2, 2, 2, 2, 1, 1, 2, 0],
+            [1, 2, 2, 2, 1, 2, 1, 1],
+            [2, 2, 2, 2, 1, 1, 1, 1],
+        ],
+        device="cuda",
+    )
+    tokens = model.spatial._tokens(sequences)
+    dense, _ = decoder.decode(tokens, hidden=True)
+    expected = decoder.head[1](dense[:, :-1])
+    attention = prefix_attention.tree_attention
+    sizes = []
+
+    def record(qkv, layer, *, links, positions):
+        sizes.append((len(qkv), len(positions)))
+        return attention(qkv, layer, links=links, positions=positions)
+
+    monkeypatch.setattr(prefix_attention, "tree_attention", record)
+    for forced in ((), (0, 3, 5, 7), tuple(range(8))):
+        legal = torch.ones_like(expected, dtype=torch.bool)
+        legal[:, forced, 1:] = False
+        logits, last = decoder.tree_readout(tokens, legal)
+        torch.testing.assert_close(last, dense[:, -1], atol=1e-13, rtol=2e-12)
+        actual = logits.masked_fill(~legal, -torch.inf).log_softmax(-1)
+        reference = expected.masked_fill(~legal, -torch.inf).log_softmax(-1)
+        torch.testing.assert_close(actual, reference, atol=1e-13, rtol=2e-12)
+    nodes, counts = zip(*sizes, strict=True)
+    assert len(set(nodes)) == 1
+    assert nodes[0] == counts[0] > counts[1] > counts[2] == 4
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_full_sequence_tree_readout(monkeypatch):
     from nqs_torch.models.transformer import _Decoder
 
@@ -308,9 +354,9 @@ def test_full_sequence_tree_readout(monkeypatch):
     calls = []
     readout = _Decoder.tree_readout
 
-    def record(self, inputs):
+    def record(self, inputs, legal):
         calls.append(len(inputs))
-        return readout(self, inputs)
+        return readout(self, inputs, legal)
 
     monkeypatch.setattr(_Decoder, "tree_readout", record)
     with torch.no_grad():

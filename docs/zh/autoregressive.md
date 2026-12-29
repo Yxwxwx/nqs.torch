@@ -65,6 +65,8 @@ VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=1e-3)).run
 
 `AutoregressiveSampler` 返回物理行列式，`2 * batch.log_psi.real` 是逐行对数概率，树模式另返回重数。该模型实现 `sample_physical_rows`，只在内部对空间占据做逐位条件抽样。用 `model.amplitude(x)` 取得包含零节点导数的原始振幅。`execution="auto"` 在兼容的批次中对空间串去重，`execution="torch"` 可用于逐行对照。构建时若完整自旋基超出 `memory_budget_bytes` 将显式失败。即使高填充时也沿用电子表象，无需调用者翻转粒子或补费米相位。
 
+符合条件的 FP64 推理批次可在不同空间串之间共享前缀。只有一个合法后继时，该步的对数概率为零。末层可以跳过这个位置的查询，同时保留后续位置要用的键和值。每个完整空间串仍单独计算自旋耦合系数。
+
 ## 稳定早期相位与振幅训练
 
 当某构型的相位尚未对准时，压低其振幅也能暂时降低变分能量；一旦若干前缀条件概率坍缩至零附近，Born 抽样便极难再次访问该构型（[Ou et al.](https://arxiv.org/abs/2510.02051)；[Jreissaty et al.](https://arxiv.org/abs/2509.12365)）。以下三项内置机制可避免早期符号坍缩：
