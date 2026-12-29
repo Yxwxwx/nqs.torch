@@ -268,6 +268,41 @@ def test_prepared_row_capacity_and_offsets_are_checked(device):
         local_energy(Custom(True), model, x)
 
 
+@devices
+def test_external_offsets_and_dtypes_are_checked_before_sampling(device):
+    class External(Operator):
+        bad_offsets = True
+        row_capacity = 1
+
+        def connections(self, x):
+            rows = super().connections(x)
+            if self.bad_offsets:
+                rows.row_offsets[0] = -1
+                return rows
+            return rows._replace(values=1j * rows.values)
+
+    x = torch.tensor([[0], [1], [2]], device=device)
+    h = External()
+
+    def model(y):
+        return y[:, 0].double()
+
+    for method in ("exact", "semistochastic"):
+        h.bad_offsets = True
+        with pytest.raises(ValueError, match="offsets"):
+            local_energy(
+                h,
+                model,
+                x,
+                method=method,
+                execution="torch",
+                threshold=0.2 if method == "semistochastic" else 0,
+            )
+        h.bad_offsets = False
+        with pytest.raises(TypeError, match="complex"):
+            local_energy(h, model, x, method=method)
+
+
 @pytest.mark.distributed
 @torch.no_grad()
 def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(

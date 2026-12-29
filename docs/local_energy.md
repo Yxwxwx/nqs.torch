@@ -59,7 +59,9 @@ def packed(h, *, device, execution):
     return PreparedRows(evaluate, capacity=n)
 ```
 
-- **Packed layout conventions.** `bits` (`1` for binary sites, `2` for canonical 4-state `SZ` sites) places site `0` in the low bits (`nqs_torch.hamiltonian.pack_configurations(space, x)` packs arbitrary lengths into single `int32`/`int64` vectors or `[words, ...]` arrays). `evaluate(x)` may return variable-degree `PackedConnections` or fixed-width `PaddedConnections(diagonal, targets, values)` (zero-weight padding lanes are masked before model evaluation, and `capacity` bounds total slots per row to enable fused GPU reductions and multi-batch `semistochastic` event counting).
+With `execution="auto"`, local energy, `FullSumState` and exact diagonalization use the same `prepare_rows(*, device)` hook. It may also accept `execution`. Return `None` to use `connections(x)` for a particular device. The portable `execution="torch"` path always calls `connections` directly. All external rows must have monotonically increasing or equal offsets from zero to the number of off-diagonal elements.
+
+- **Packed layout conventions.** `bits` (`1` for binary sites, `2` for canonical 4-state `SZ` sites) places site `0` in the low bits (`nqs_torch.hilbert.pack_configurations(space, x)` returns `int64[B, words]`. Use `words[:, 0]` for one word or `words.mT` for multiple words). `evaluate(x)` may return variable-degree `PackedConnections` or fixed-width `PaddedConnections(diagonal, targets, values)` (zero-weight padding lanes are masked before model evaluation, and `capacity` bounds total slots per row to enable fused GPU reductions and multi-batch `semistochastic` event counting).
 - **Custom `direct` proposals.** Implement `prepare_connections(*, threshold, device)` or register `@nqs_torch.hamiltonian.prepare_connections.register(YourType)` returning an object with `deterministic(x) -> (diagonal, strong_events)` and `draw(x, *, n_draws, generator) -> ConnectionEvents | None`.
 
 Run the complete complex Pauli-chain verification on CPU or multi-worker `torchrun`:

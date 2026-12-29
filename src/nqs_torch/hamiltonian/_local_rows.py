@@ -14,10 +14,7 @@ from ..hilbert import Space
 from ._operator import Hamiltonian
 from ._providers import (
     PackedRows,
-    _prepared,
-    _row_capacity,
-    _row_query,
-    _uses_compiled_rows,
+    external_provider,
     prepare_connections,
 )
 
@@ -71,18 +68,17 @@ def _compiled_evaluator(h, execution, *, padded=False):
 
 
 def exact_rows(h, x, chunk_size, execution, nvidia):
-    prepared = _prepared(
-        h, x.device, execution, padded_dtype=getattr(h, "dtype", None) if nvidia else None
+    prepared = external_provider(
+        h,
+        x.device,
+        execution,
+        padded_dtype=getattr(h, "dtype", None) if nvidia else None,
+        opaque_keyword=True,
     )
     if prepared is not None:
-        limit = (1 << 21) // max(1, prepared.capacity or 0)
-        return ExactRows(prepared.evaluate, min(chunk_size, max(1, limit)), prepared.capacity)
-    if not _uses_compiled_rows(h):
-        capacity = _row_capacity(h)
+        capacity = prepared.capacity
         limit = 64 if capacity is None else max(1, (1 << 21) // max(1, capacity))
-        return ExactRows(
-            _row_query(h, execution, opaque_keyword=True), min(chunk_size, limit), capacity
-        )
+        return ExactRows(prepared.evaluate, min(chunk_size, limit), capacity)
 
     width = x.shape[1]
     plan = h._plan
@@ -119,11 +115,9 @@ def exact_rows(h, x, chunk_size, execution, nvidia):
 
 
 def semistochastic_rows(h, x, execution, nvidia):
-    prepared = _prepared(h, x.device, execution)
+    prepared = external_provider(h, x.device, execution, opaque_keyword=True)
     if prepared is not None:
         return prepared.evaluate, prepared.capacity or 0, None
-    if not _uses_compiled_rows(h):
-        return _row_query(h, execution, opaque_keyword=True), _row_capacity(h) or 0, None
     logical = getattr(h._plan, "logical", None) if nvidia else None
     return _compiled_evaluator(h, execution), h._plan.row_capacity, logical
 

@@ -223,7 +223,25 @@ def test_reference_sweep_respects_capacity_and_born_distribution():
 
     with pytest.raises(MemoryError, match="max_rows"):
         MetropolisSampler.from_reference(h, model, bank, max_rows=2)
+    from nqs_torch.hamiltonian import PreparedRows
+
+    class External:
+        space = h.space
+
+        def prepare_rows(self, *, device):
+            assert device == bank.device
+            return PreparedRows(h.connections, capacity=8)
+
+    with pytest.raises(MemoryError, match="declared row capacity"):
+        MetropolisSampler.from_reference(External(), model, bank, max_rows=8)
     sampler = MetropolisSampler.from_reference(h, model, bank, n_chains=256)
+    external = MetropolisSampler.from_reference(External(), model, bank, n_chains=256)
+
+    def draw(source):
+        sample, _ = source.sample(model, n_samples=256, generator=torch.Generator().manual_seed(7))
+        return sample.configurations
+
+    assert torch.equal(draw(external), draw(sampler))
     states = space.index.unrank(torch.arange(space.index.dimension))
     target = (2 * model(states)).softmax(0)
     batch, _ = sampler.sample(model, n_samples=32768, generator=torch.Generator().manual_seed(8))

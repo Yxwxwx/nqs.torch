@@ -59,7 +59,9 @@ def packed(h, *, device, execution):
     return PreparedRows(evaluate, capacity=n)
 ```
 
-- **位压缩布局约定。** `bits`（二态站点取 `1`，标准四态 `SZ` 站点取 `2`）将第 `0` 站放在最低位（`nqs_torch.hamiltonian.pack_configurations(space, x)` 支持将任意长度打包为单字 `int32`/`int64` 向量或多字 `[words, ...]` 数组）。`evaluate(x)` 可返回变长 `PackedConnections` 或定宽 `PaddedConnections(diagonal, targets, values)`（零权重填充位在送入模型前自动屏蔽，声明 `capacity` 上界可启用融合 GPU 归约与多批次 `semistochastic` 重复事件计数）。
+在 `execution="auto"` 下，局域能量、`FullSumState` 与精确对角化共用 `prepare_rows(*, device)` 接口。该方法也可接收 `execution`。若某设备不支持加速路径，可返回 `None` 以调用 `connections(x)`。`execution="torch"` 始终直接调用 `connections`。外部行的偏移量必须单调不减，从零开始，终值等于非对角元素数量。
+
+- **位压缩布局约定。** `bits`（二态站点取 `1`，标准四态 `SZ` 站点取 `2`）将第 `0` 站放在最低位（`nqs_torch.hilbert.pack_configurations(space, x)` 返回 `int64[B, words]`，单字取 `words[:, 0]`，多字取 `words.mT`）。`evaluate(x)` 可返回变长 `PackedConnections` 或定宽 `PaddedConnections(diagonal, targets, values)`（零权重填充位在送入模型前自动屏蔽，声明 `capacity` 上界可启用融合 GPU 归约与多批次 `semistochastic` 重复事件计数）。
 - **自定义 `direct` 提案。** 实现 `prepare_connections(*, threshold, device)` 或注册 `@nqs_torch.hamiltonian.prepare_connections.register(YourType)`，返回支持 `deterministic(x) -> (diagonal, strong_events)` 与 `draw(x, *, n_draws, generator) -> ConnectionEvents | None` 的提案对象。
 
 在 CPU 或多进程 `torchrun` 下运行复数 Pauli 自旋链完整校验：

@@ -1,19 +1,10 @@
 """Bind exact bra rows to a sector without exposing operator internals to solvers."""
 
 from functools import partial
-from operator import index
 
 import torch
 
-from ._packed import PackedConnections
-from ._providers import (
-    PackedRows,
-    _external_rows,
-    _prepared,
-    _row_capacity,
-    _row_query,
-    _uses_compiled_rows,
-)
+from ._providers import external_provider
 from ._rows import Connections
 
 
@@ -29,8 +20,8 @@ class SectorRows:
         self.device = device
         self._source = h
         limit = max(0, self.index.dimension - 1)
-        prepared = _prepared(h, device, execution, default_capacity=limit)
-        compiled = prepared is None and _uses_compiled_rows(h)
+        prepared = external_provider(h, device, execution, default_capacity=limit)
+        compiled = prepared is None
         self.hermitian = compiled and h._plan.hermitian
         self._local = compiled and h._definition is not None
         self.extra_slots = getattr(h._plan, "slot_count", 0) if compiled else 0
@@ -42,29 +33,18 @@ class SectorRows:
             else None
         )
         self._compiled = compiled
-        capacity = _row_capacity(h) if prepared is None else prepared.capacity
-        self.capacity = limit if capacity is None else index(capacity)
-        if self.capacity < 0:
-            raise ValueError("row_capacity must be nonnegative")
         if prepared is None:
-            query = _row_query(h, execution, validated=True)
-            self._query = (
-                query if compiled else partial(_external_rows, query, capacity=self.capacity)
-            )
+            self.capacity = h._plan.row_capacity
+            self._query = partial(h._rows_checked, execution=execution)
         else:
-            self._query = prepared.evaluate
+            self.capacity = limit if prepared.capacity is None else prepared.capacity
+            self._query = prepared.unpacked
 
     def evaluate(self, x) -> Connections:
         result = self._query(x)
-        if isinstance(result, PackedRows):
-            if not isinstance(result.connections, PackedConnections):
-                raise TypeError("ED requires compact PackedConnections")
-            result = result.connections.unpack(x.shape[1], result.bits)
         if self._compiled:
             return result
         diagonal, offsets, states, values = result
-        if self.dtype == torch.float64 and (diagonal.is_complex() or values.is_complex()):
-            raise TypeError("complex rows require a complex128 Hamiltonian")
         return Connections(diagonal.to(self.dtype), offsets, states, values.to(self.dtype))
 
     def binary_tables(self, dtype, *, allow_flips):

@@ -15,6 +15,7 @@ from nqs_torch.hamiltonian import (
 )
 from nqs_torch.hilbert import Space
 from nqs_torch.lattice import grid_bonds
+from nqs_torch.vqs import FullSumState
 
 devices = pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)])
 
@@ -119,6 +120,14 @@ def test_external_ed_uses_the_same_prepared_rows_as_local_energy(device):
 
             return PreparedRows(evaluate, capacity=self.capacity)
 
+    class Trial(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.zeros((), dtype=torch.float64, device=device))
+
+        def forward(self, rows):
+            return self.theta * rows[:, 0].double()
+
     h = Field()
     x = torch.ones((3, 3), dtype=torch.int64, device=device)
     torch.testing.assert_close(
@@ -133,6 +142,19 @@ def test_external_ed_uses_the_same_prepared_rows_as_local_energy(device):
             )
             assert result.eigenvalues.item() == pytest.approx(-0.5, abs=1e-11, rel=0)
             assert h.calls == int(execution == "auto")
+    for execution in ("torch", "auto"):
+        h.calls = 0
+        state = FullSumState(h.space, Trial(), execution=execution, chunk_size=3)
+        energy, (grad,) = state.expect_and_grad(h)
+        # <H> = sigmoid(2 theta) - 1/2 for a tilt on the first site.
+        assert energy.item() == pytest.approx(0, abs=1e-13)
+        assert grad.item() == pytest.approx(0.5, abs=1e-13)
+        assert h.calls == int(execution == "auto")
+    h.capacity = 128
+    with pytest.raises(MemoryError, match="one complete matrix row"):
+        FullSumState(h.space, Trial(), memory_budget_bytes=4096).expect(h)
     h.capacity = 0
+    with pytest.raises(ValueError, match="capacity"):
+        FullSumState(h.space, Trial()).expect(h)
     with pytest.raises(ValueError, match="capacity"):
         exact.diagonalize(h)

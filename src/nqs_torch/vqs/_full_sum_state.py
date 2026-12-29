@@ -14,7 +14,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.exact._operator import _bytes_per_row, _csr_budget
 from nqs_torch.gradient import trainable_parameters, vjp
 from nqs_torch.gradient._log_derivatives import flatten, unflatten
-from nqs_torch.hamiltonian._providers import _row_query, _uses_compiled_rows
+from nqs_torch.hamiltonian._providers import _uses_compiled_rows, bind_rows, prepare_rows
 from nqs_torch.hamiltonian._sector_rows import SectorRows
 from nqs_torch.hilbert._configuration import bounded_dimension, lookup_packed, pack_ids
 from nqs_torch.sampler import SampleBatch
@@ -301,9 +301,9 @@ class FullSumState:
             _, entry = self._csr_cache.popitem(last=False)
             self._csr_bytes -= entry[2][1]
 
-    def _row_workspace(self):
-        # A bra has at most one coalesced coefficient per ket in the sector.
-        per_row = self._row_bound * (8 * len(self.space.dims) + 72)
+    def _row_workspace(self, capacity=None):
+        # A padded external evaluator may reserve more slots than there are distinct kets.
+        per_row = max(self._row_bound, capacity or 0) * (8 * len(self.space.dims) + 72)
         if self._selected is not None:
             per_row += self._row_bound * (24 * len(self.space.dims) + 64)
         budget = self._available() - self._csr_bytes
@@ -369,11 +369,11 @@ class FullSumState:
         result = torch.empty(len(states), dtype=dtype, device=states.device)
         if not len(states):
             return result
-        chunk, _ = self._row_workspace()
-        connections = _row_query(H, self.execution)
+        provider = bind_rows(H, states.device, self.execution)
+        chunk, _ = self._row_workspace(provider.capacity if not _uses_compiled_rows(H) else None)
         start = 0
         for batch in states.split(chunk):
-            rows = connections(batch)
+            rows = provider.unpacked(batch)
             stop = start + len(batch)
             diagonal = (
                 rows.diagonal.to(dtype) * amplitude[self._offset + start : self._offset + stop]
@@ -411,11 +411,12 @@ class FullSumState:
 
     def _rayleigh(self, H, samples, amplitude, scale):
         across = self.parallel.gather_vector(amplitude, self._counts)
-        if self._selected is None:
-            applied = self._apply(H, samples.configurations, across)
-        else:
-            with coordination_scope(self.parallel, across.device):
-                applied = before_collective(self._apply, H, samples.configurations, across)
+        with torch.cuda.device_of(across):
+            if self._selected is None and _uses_compiled_rows(H):
+                applied = self._apply(H, samples.configurations, across)
+            else:
+                with coordination_scope(self.parallel, across.device):
+                    applied = before_collective(self._apply, H, samples.configurations, across)
         norm = amplitude.abs().square().sum()
         numerator = torch.vdot(amplitude.to(applied.dtype), applied)
         total_norm, total_energy = self.parallel.sum_(torch.stack((norm, numerator)))
@@ -466,15 +467,13 @@ class FullSumState:
             return None
         device = model_device(self.model)
         matrix, _ = self._matrix(H, device)
-        available = (
-            (
-                self._available() - self._csr_bytes
-                if matrix is not None
-                else self._row_workspace()[1]
-            )
-            if self._count
-            else 0
-        )
+        available = 0
+        if self._count:
+            if matrix is not None:
+                available = self._available() - self._csr_bytes
+            elif _uses_compiled_rows(H) or prepare_rows.resolve(H) is None:
+                # External padded storage is unknown until the provider binds in _apply.
+                available = self._row_workspace()[1]
         x = self._gradient_states
         if not isinstance(matrix, torch.Tensor) or (x is not None and x.device != device):
             self._gradient_states = x = None

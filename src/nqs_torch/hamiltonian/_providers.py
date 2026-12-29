@@ -37,11 +37,18 @@ class PreparedRows(NamedTuple):
     evaluate: Callable[[torch.Tensor], Connections | PackedRows]
     capacity: int | None = None
 
+    def unpacked(self, x: torch.Tensor) -> Connections:
+        """Return public int64 targets, discarding padded slots before unpacking."""
+        result = self.evaluate(x)
+        if isinstance(result, PackedRows):
+            return result.compact_connections().unpack(x.shape[1], result.bits)
+        return result
+
 
 @_operation
-def prepare_rows(prepare, *, device, execution):
+def prepare_rows(prepare, *, device, execution="auto"):
     """Select an optional exact-row evaluator, or return None to use connections."""
-    return prepare(device=device, execution=execution)
+    return _with_execution(prepare, execution, opaque_keyword=True)(device=device)
 
 
 def _uses_compiled_rows(h):
@@ -77,12 +84,6 @@ def prepare_connections(prepare, *, threshold, device, execution="auto"):
     return _with_execution(prepare, execution)(threshold=threshold, device=device)
 
 
-def _row_query(h, execution, *, validated=False, opaque_keyword=False):
-    if _uses_compiled_rows(h):
-        return partial(h._rows_checked if validated else h.connections, execution=execution)
-    return _with_execution(h.connections, execution, opaque_keyword=opaque_keyword)
-
-
 def _row_capacity(h):
     """Return the declared bound on non-diagonal entries, when available."""
     if _uses_compiled_rows(h):
@@ -96,34 +97,57 @@ def _row_capacity(h):
     return capacity
 
 
-def _prepared(h, device, execution, *, default_capacity=None, padded_dtype=None):
+def external_provider(
+    h, device, execution, *, default_capacity=None, padded_dtype=None, opaque_keyword=False
+):
+    """Bind custom rows once per operation. None selects the built-in compiled path."""
     source = prepare_rows(h, device=device, execution=execution) if execution == "auto" else None
     if source is None:
-        return None
+        if _uses_compiled_rows(h):
+            return None
+        source = PreparedRows(
+            _with_execution(h.connections, execution, opaque_keyword=opaque_keyword)
+        )
     if not isinstance(source, PreparedRows) or not callable(source.evaluate):
         raise TypeError("prepare_rows must return PreparedRows with a callable evaluator")
-    capacity = default_capacity if source.capacity is None else index(source.capacity)
+    capacity = _row_capacity(h) if source.capacity is None else index(source.capacity)
+    if capacity is None:
+        capacity = default_capacity
     if capacity is not None and capacity < 0:
         raise ValueError("PreparedRows.capacity must be nonnegative")
     evaluate = partial(
-        _external_rows, source.evaluate, capacity=capacity, padded_dtype=padded_dtype
+        _external_rows,
+        source.evaluate,
+        capacity=capacity,
+        padded_dtype=padded_dtype,
+        dtype=getattr(h, "dtype", None),
     )
     return PreparedRows(evaluate, capacity)
 
 
-def _external_rows(evaluate, x, *, capacity=None, padded_dtype=None):
+def bind_rows(h, device, execution):
+    """Provide public target configurations for rows already checked against the space."""
+    source = external_provider(h, device, execution)
+    if source is not None:
+        return source
+    return PreparedRows(partial(h._rows_checked, execution=execution), h._plan.row_capacity)
+
+
+def _external_rows(evaluate, x, *, capacity, padded_dtype, dtype):
     result = evaluate(x)
     packed = isinstance(result, PackedRows)
     rows = result.connections if packed else result
-    if not isinstance(
-        rows, (Connections, PackedConnections, PaddedConnections) if packed else Connections
-    ):
-        raise TypeError("row evaluator must return Connections or PackedRows")
+    if not isinstance(rows, (PackedConnections, PaddedConnections) if packed else Connections):
+        raise TypeError("row evaluator must return Connections or PackedRows with packed targets")
     if any(not isinstance(t, torch.Tensor) or t.device != x.device for t in rows):
         raise ValueError("connection tensors must be on the configuration device")
     if rows.diagonal.shape != (len(x),):
         raise ValueError("expected one diagonal per row")
     states, values = rows.states, rows.values
+    if dtype in (torch.float32, torch.float64) and (
+        values.is_complex() or rows.diagonal.is_complex()
+    ):
+        raise TypeError("complex rows require a complex Hamiltonian")
     padded = isinstance(rows, PaddedConnections)
     if padded:
         if values.ndim != 2 or len(values) != len(x):

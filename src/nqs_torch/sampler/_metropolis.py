@@ -115,7 +115,7 @@ class MetropolisSampler:
         sweep retains full sector support. No model or Hamiltonian is stored.
         Rebuild from the same model snapshot for checkpoint replay.
         """
-        from nqs_torch.hamiltonian._providers import _row_capacity
+        from nqs_torch.hamiltonian._providers import bind_rows
 
         space = H.space
         if not _has_fermion_layout(space):
@@ -129,10 +129,12 @@ class MetropolisSampler:
         if len(rows) > limit:
             raise MemoryError("reference bank exceeds max_rows")
         rows = space.check(rows).unique(dim=0)
-        capacity = _row_capacity(H)
-        if capacity is not None and len(rows) * (capacity + 1) > limit:
-            raise MemoryError("reference and declared row capacity exceed max_rows")
-        neighbors = H.connections(rows).states
+        with torch.cuda.device_of(rows):
+            provider = bind_rows(H, rows.device, "auto")
+            capacity = provider.capacity
+            if capacity is not None and len(rows) * (capacity + 1) > limit:
+                raise MemoryError("reference and declared row capacity exceed max_rows")
+            neighbors = provider.unpacked(rows).states
         if len(neighbors) + len(rows) > limit:
             raise MemoryError("reference and neighbors exceed max_rows")
         support = torch.cat((rows, neighbors)).unique(dim=0)
