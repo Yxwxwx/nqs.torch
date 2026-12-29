@@ -560,7 +560,10 @@ def use_triangular_factors(device, n):
     """Use a single triangle for replicated factors, including variable Ada batch sizes."""
     return (
         (n % 128 == 0 or (3072 <= n <= 4096 and use_gram_reductions(device)))
-        and (1792 <= n <= 8192 or (large_factor_rows(n) and use_gram_reductions(device)))
+        and (
+            1792 <= n <= 8192
+            or ((512 <= n < 1792 or large_factor_rows(n)) and use_gram_reductions(device))
+        )
         and use_replicated_factors(device)
         and has_triton()
         and not torch.compiler.is_compiling()

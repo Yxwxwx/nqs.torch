@@ -6,8 +6,8 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 
-@triton.jit(do_not_specialize=["rows", "height", "width", "stride"])
-def _split(x, digits, powers, rows, H, shift, B: tl.constexpr, height, width, stride):
+@triton.jit(do_not_specialize=["rows", "height", "width", "stride", "rounded"])
+def _split(x, digits, powers, rows, H, shift, B: tl.constexpr, height, width, stride, rounded):
     row = tl.program_id(0)
     k = tl.arange(0, B)
     if width is None:
@@ -27,12 +27,12 @@ def _split(x, digits, powers, rows, H, shift, B: tl.constexpr, height, width, st
     # Signed bytes can represent at most 127/255. Keep |x|/2**s below 127/256.
     bump = ((maximum >> 46) & 63) == 63
     scale = tl.where(largest == 0, 0, largest - 1021 + bump.to(tl.int32))
-    if width is None:
+    if rounded == 0:
         # Short products retain all 53 bits of every nonzero entry.
         unsafe = (largest == 2047) | (smallest == 0) | (scale - (smallest - 1023) > 28)
         code = tl.where(unsafe, 4096, scale)
     else:
-        # Long Jacobians can span many exponents. Round to 80 fractional bits per panel.
+        # Derivatives can span many exponents. Round to 80 fractional bits per panel.
         unsafe = (largest == 2047) | (tl.abs(scale) > 450)
         code = tl.where(unsafe, 4096, tl.where(maximum == 0, -8192, scale))
     tl.store(powers + row, code)
@@ -67,14 +67,16 @@ def _product(
     M: tl.constexpr,
     N: tl.constexpr,
     WIDE: tl.constexpr,
+    lda=0,
+    STEP: tl.constexpr = 64,
 ):
     # Each radix diagonal contains at most 10 * H products of magnitude <= 128**2.
     diagonals: tl.constexpr = 11 if bias is None or WIDE else 10
     sums = ()
     for i in tl.static_range(diagonals):
         sums += (tl.zeros((M, N), tl.int32),)
-    for block in range(H // 64):
-        k = block * 64 + tl.arange(0, 64)
+    for block in range(H // STEP):
+        k = block * STEP + tl.arange(0, STEP)
         left = ()
         right = ()
         for i in tl.static_range(10):
@@ -102,7 +104,7 @@ def _product(
         threshold = tl.where(H <= 512, 262144.0, tl.where(H <= 1024, 524288.0, 1048576.0))
         if WIDE:
             # Rounding two inputs costs < H*2^-81 in scaled units. Require |dot| >= H*2^-28.
-            threshold = 4096.0 * H
+            threshold = tl.where(lda == 0, 4096.0 * H, threshold)
     else:
         # The ten-diagonal projection bounds the omitted tail by 9*H*128²*2^-96*256/255.
         tail = tl.fma(lo.to(tl.float64), 1.0 / (1 << 16), mid.to(tl.float64))
@@ -122,8 +124,19 @@ def _digits(x, shift=None, *, rounded=False):
     rows, width = x.shape
     digits = x.new_empty((10, rows, width), dtype=torch.int8)
     powers = x.new_empty((rows,), dtype=torch.int32)
-    layout = (rows, width, width) if rounded else (None, None, None)
-    _split[(rows,)](x, digits, powers, rows, width, shift, triton.next_power_of_2(width), *layout)
+    _split[(rows,)](
+        x,
+        digits,
+        powers,
+        rows,
+        width,
+        shift,
+        triton.next_power_of_2(width),
+        None,
+        None,
+        None,
+        int(rounded),
+    )
     return digits, powers
 
 
@@ -148,14 +161,15 @@ def _panel(
     bias,
     width,
     stride,
-    LOWER: tl.constexpr,
     RETRY: tl.constexpr,
+    STEP: tl.constexpr = 64,
 ):
     tl.multiple_of(H, 64)
     i = tl.program_id(0) * 32
     j = tl.program_id(1) * 16
-    if LOWER:
-        if i + 32 <= j:
+    # lda < 0 marks a rectangular adjoint, 0 a fresh Gram or projection, > 0 a Cholesky update.
+    if bias is None:
+        if (lda >= 0) & (i + 32 <= j):
             return
     slot = tl.program_id(0) * tl.num_programs(1) + tl.program_id(1)
     if width is not None:
@@ -167,19 +181,16 @@ def _panel(
             return
     row = i + tl.arange(0, 32)
     col = j + tl.arange(0, 16)
-    if lda == 0:
+    if lda <= 0:
         destination = out + row[:, None] * cols + col[None, :]
     else:
         destination = out + row[:, None] + col[None, :] * lda
-    valid = row[:, None] >= col[None, :] if LOWER else tl.full((32, 16), 1, tl.int1)
-    if LOWER:
-        # Keep speculative tensor-core loads in bounds without padding the Gram.
-        valid &= row[:, None] < rows
-        row = tl.minimum(row, rows - 1)
+    # Clamp speculative loads, not the original destination offsets.
+    valid = row[:, None] < rows
+    row = tl.minimum(row, rows - 1)
+    if bias is None:
+        valid = valid & ((lda < 0) | (row[:, None] >= col[None, :]))
         col = tl.minimum(col, cols - 1)
-    elif bias is not None:
-        valid &= row[:, None] < rows
-        row = tl.minimum(row, rows - 1)
     if RETRY:
         old = tl.load(destination, valid, 0.0)
         value = tl.zeros((32, 16), tl.float64)
@@ -195,7 +206,7 @@ def _panel(
             value = tl.dot(left, right, value, input_precision="ieee", out_dtype=tl.float64)
         if bias is not None:
             value += tl.load(bias + col)[None, :]
-        if lda == 0:
+        if lda <= 0:
             tl.store(destination, value, old != old)
         else:
             tl.store(destination, old - value, valid)
@@ -205,11 +216,10 @@ def _panel(
             col += panel * cols
             rows *= tl.num_programs(2)
             cols *= tl.num_programs(2)
-        rounded: tl.constexpr = width is not None or bias is not None
-        result, ok = _product(a, b, xp, yp, bias, row, col, rows, cols, H, 32, 16, rounded)
+        result, ok = _product(a, b, xp, yp, bias, row, col, rows, cols, H, 32, 16, True, lda, STEP)
         failed = tl.sum((valid & ~ok).to(tl.int32)) != 0
         tl.store(flags + slot, failed)
-        if lda == 0:
+        if lda <= 0:
             tl.store(destination, tl.where(ok, result, float("nan")), valid)
         elif not failed:
             # Leave a failed tile intact for one FP64 subtraction on retry.
@@ -219,18 +229,22 @@ def _panel(
 
 def _panels(out, x, y, shift, grid, lda=0, *, bias=None):
     m, h = x.shape
-    a, xp = _digits(x, shift, rounded=bias is not None)
-    lower = shift is None and bias is None
-    if lower:
+    # Keep the original exact split for Cholesky updates and balanced adjoints.
+    rounded = shift is None and lda == 0
+    a, xp = _digits(x, shift, rounded=rounded)
+    if shift is None and bias is None:
         b, yp = a, xp
     elif shift is not None:
+        lda = -1
         b, yp = _digits(y, -shift)
     else:
         b, yp = _digits(y, rounded=True)
     flags = out.new_empty(grid, dtype=torch.bool)
-    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, bias, None, None, lower)
+    args = (out, x, y, a, b, xp, yp, flags, m, len(y), h, lda, bias, None, None)
+    # Short reductions benefit from smaller register tiles on large triangular updates.
+    step = 32 if h <= 256 and (lda > 0 or (rounded and bias is None and m >= 2048)) else 64
     for retry in (False, True):
-        _panel[grid](*args, retry, num_warps=2, num_stages=1)
+        _panel[grid](*args, retry, step, num_warps=2, num_stages=1)
 
 
 def affine_projection(x, weight, bias, workspace):
@@ -285,11 +299,11 @@ def wide_gram(matrix, workspace):
             cols, stride = x.shape[1], x.stride(0)
             panels = triton.cdiv(cols, h)
             rows = n * panels
-            _split[(rows,)](x, digits, powers, rows, h, None, h, n, cols, stride)
+            _split[(rows,)](x, digits, powers, rows, h, None, h, n, cols, stride, 1)
             args = parts, x, x, digits, digits, powers, powers, flags, n, n, h, 0
             for retry in (False, True):
                 _panel[(*tiles, panels)](
-                    *args, None, cols, stride, True, retry, num_warps=2, num_stages=2
+                    *args, None, cols, stride, retry, num_warps=2, num_stages=2
                 )
             gram.add_(parts[:panels].sum(0))
         mirror_lower_(gram)

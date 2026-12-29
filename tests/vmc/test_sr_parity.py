@@ -231,6 +231,38 @@ def test_lower_gram_preserves_strided_features_and_unused_triangle(native_namesp
 
 @pytest.mark.distributed
 @torch.no_grad()
+def test_replicated_factor_products_below_the_large_syrk_threshold(distributed_device):
+    from nqs_torch._dispatch import use_gram_reductions, use_triangular_factors
+
+    device = distributed_device
+    if not use_gram_reductions(device):
+        pytest.skip("Ada factor products")
+    from nqs_torch._kernels.triton.linalg.gram import add_factor_gram
+
+    n = 768
+    assert use_triangular_factors(device, n)
+    rng = torch.Generator(device=device).manual_seed(530)
+    packet = torch.randn(n, 1344, dtype=torch.float64, device=device, generator=rng)
+    a, d = packet[:, :512], packet[:, 512:1312]
+    d[:, ::3] *= 2.0**-51
+    d[:2].zero_()
+    d[0, 0], d[0, 1], d[1, 1] = 1.0, 2.0**-180, 1.0
+    gram = a.new_zeros(n, n)
+
+    def unexpected_syrk(*args):
+        pytest.fail("both panels fit")
+
+    assert not add_factor_gram(unexpected_syrk, gram, a, d, 1)
+    assert not add_factor_gram(unexpected_syrk, gram, None, d[:, :9], 1, panel_bytes=1 << 26)
+    assert add_factor_gram(unexpected_syrk, gram, a, d, 1, panel_bytes=1 << 26)
+    expected = (a @ a.T + 1) * (d @ d.T)
+    torch.testing.assert_close(gram, expected, rtol=5e-12, atol=1e-10)
+    torch.testing.assert_close(gram[0, 1], expected[0, 1], rtol=5e-13, atol=0)
+    torch.testing.assert_close(gram, gram.T, rtol=0, atol=0)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
 def test_guarded_gram_panels_keep_exact_inputs_and_respect_scratch(distributed_device):
     from fractions import Fraction
     from math import ulp

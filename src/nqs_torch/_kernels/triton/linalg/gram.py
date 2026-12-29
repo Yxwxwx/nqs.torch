@@ -118,11 +118,12 @@ def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None, panel_bytes=
         return False
     if inputs is not None and inputs.shape[1] == 0:
         inputs = None
+    limit = 1024 if panel_bytes else min(n // 2, 1024)
     for rows in (inputs, delta):
         if rows is not None and (
             rows.ndim != 2
             or len(rows) != n
-            or not 0 < rows.shape[1] <= min(n // 2, 1024)
+            or not 0 < rows.shape[1] <= limit
             or rows.stride(1) != 1
             or not rows.shape[1] <= rows.stride(0) < 2**31
             or rows.dtype != gram.dtype
@@ -131,6 +132,8 @@ def add_factor_gram(syrk, gram, inputs, delta, bias, *, upper=None, panel_bytes=
             or rows.is_neg()
         ):
             return False
+    if n < 1536 and all(rows is None or rows.shape[1] < 256 for rows in (inputs, delta)):
+        return False
 
     def lower(out, rows):
         if panel_bytes:
