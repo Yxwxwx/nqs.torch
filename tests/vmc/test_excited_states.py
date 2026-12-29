@@ -1460,9 +1460,9 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
     torch.testing.assert_close(batch.configurations, configs, atol=0, rtol=0)
     assert carried is not None and (carried.accepted, carried.attempts) == (5, 6)
 
-    from nqs_torch.sampler import _multistate
+    from nqs_torch.sampler import _tuple_chains
 
-    equilibrate = _multistate.equilibrate_nes_tuples
+    equilibrate = _tuple_chains.equilibrate_nes_tuples
     recovered_proposals = []
 
     def observe_gauge(phi, recovered):
@@ -1473,7 +1473,7 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
         return torch.where(rows == 0, 2, rows), None
 
     with monkeypatch.context() as patch:
-        patch.setattr(_multistate, "equilibrate_nes_tuples", observe_gauge)
+        patch.setattr(_tuple_chains, "equilibrate_nes_tuples", observe_gauge)
         starting = configs[:1]
         batch, _ = NESMetropolis(
             mode="born", rule=propose_weak, guide_jump_prob=0.0, n_chains=1, n_discard=0
@@ -1632,7 +1632,7 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
             NES().evaluate(operator, state).loss, batch.log_measure.new_tensor(2.0)
         )
 
-    evaluate_tuple = _multistate._eval_tuple_phi
+    evaluate_tuple = _tuple_chains._eval_tuple_phi
     visited = []
 
     def capture(family, x, scales, chunk_size, logs=None):
@@ -1646,7 +1646,7 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
 
     starting = configs.new_tensor([[[0], [1]], [[2], [1]]])
     with monkeypatch.context() as patch:
-        patch.setattr(_multistate, "_eval_tuple_phi", capture)
+        patch.setattr(_tuple_chains, "_eval_tuple_phi", capture)
         batch, _ = NESMetropolis(
             mode="born", rule=replace_bright, guide_jump_prob=0.0, n_chains=2, n_discard=0
         ).sample_tuples(
@@ -1803,7 +1803,7 @@ def test_nes_preserves_carried_tuples_after_whole_row_underflow(device, monkeypa
     )
     scales = batch.log_measure.new_zeros(3)
     with torch.no_grad():
-        phi, _ = _multistate._eval_tuple_phi(family, configs, scales, 16)
+        phi, _ = _tuple_chains._eval_tuple_phi(family, configs, scales, 16)
         from nqs_torch._wavefunction import recover_nes_pivots
 
         recovered = recover_nes_pivots(family, configs, phi, scales, 16)
@@ -1882,7 +1882,7 @@ def test_sampling_measures():
     gm_off = GuidedMixture(guide=guide, guide_strength=0.05, mode="ar_mixture")
     # Evaluate exact AR mixture density over ALL basis states and check sum_x q(x) == 1
     raw_comps_off = [fr_t0.model, t1]
-    from nqs_torch.sampler._multistate import _eval_log_abs_components
+    from nqs_torch.sampler._mixture import _eval_log_abs_components
     from nqs_torch.wavefunction import log_born_normalizer
 
     mb_off, _ = gm_off.sample_measure(space, [fr_t0, t1], n_samples=16, generator=gen)
@@ -1933,6 +1933,10 @@ def test_sampling_measures():
     tb_coal = tb_dup.coalesce()
     assert tb_coal.counts is not None and int(tb_coal.counts.sum().item()) == 8
     assert abs(float(tb_coal.normalized_weights().sum().item()) - 1.0) < 1e-14
+    # A negative or imaginary weight must not vanish when duplicate rows are merged.
+    for invalid in (torch.tensor([-1.0, 2.0]), torch.tensor([1.0j, -1.0j])):
+        with pytest.raises(ValueError, match="finite nonnegative"):
+            TupleBatch(dup_x[[0, 4]], dup_lm[[0, 4]], weights=invalid).coalesce()
 
     # Subcase U3.4 (C4/C6): Dimension-free normalized guide mass bound on carried/peaked chains
     # Ensures b*Z_r / (Z_Omega + b*Z_r) <= eps / (K! + eps) regardless of Hilbert dimension D^K.

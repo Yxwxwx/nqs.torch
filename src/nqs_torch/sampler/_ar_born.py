@@ -13,7 +13,8 @@ from nqs_torch.linalg import repeated_rows
 from nqs_torch.wavefunction import log_born_normalizer, state_columns
 
 from ._autoregressive import AutoregressiveSampler
-from ._multistate import TupleBatch, TupleSamplerState, _can_sample_ar
+from ._batches import TupleBatch, TupleSamplerState
+from ._mixture import _can_sample_ar
 
 
 def _volume(x, unit):

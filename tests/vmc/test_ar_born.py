@@ -43,6 +43,40 @@ def direct():
     return GuidedMixture(mode="ar_mixture", guide_strength=0.0)
 
 
+@pytest.mark.distributed
+@torch.no_grad()
+def test_grouped_ar_draws_preserve_label_order_and_stream(distributed_device):
+    from nqs_torch.sampler import AutoregressiveSampler
+
+    H, family, _ = system(distributed_device)
+    guide = H.space.constrained_proposal
+    sampler = AutoregressiveSampler(H.space, method="iid", chunk_size=64)
+    for eps in (0.0, 0.5):
+        seed = 4242 + dist.get_rank()
+        rng = torch.Generator(device=distributed_device).manual_seed(seed)
+        reference = torch.Generator(device=distributed_device).manual_seed(seed)
+        mixture = GuidedMixture(mode="ar_mixture", guide_strength=eps)
+        batch, _ = mixture.sample_measure(
+            H.space, family, n_samples=57, generator=rng, chunk_size=64
+        )
+        weights = torch.tensor([1.0, 1.0, eps], device=distributed_device, dtype=torch.float64)
+        labels = torch.multinomial(
+            weights / weights.sum(), 57, replacement=True, generator=reference
+        )
+        rows = torch.empty_like(batch.configurations)
+        for i, model in enumerate(family.states):
+            size = int((labels == i).sum())
+            part, _ = sampler.sample(model, n_samples=size, generator=reference)
+            rows[labels == i] = part.configurations
+        if eps:
+            rows[labels == 2], _ = guide.sample(int((labels == 2).sum()), generator=reference)
+        assert torch.equal(rng.get_state(), reference.get_state())
+        assert torch.equal(rows, batch.configurations)
+        density = family.amplitude(rows).abs().square().sum(1)
+        expected = (density + eps * guide.log_probability(rows).exp()) / (2.0 + eps)
+        torch.testing.assert_close(batch.log_measure.exp(), expected, rtol=2e-12, atol=2e-14)
+
+
 @torch.no_grad()
 def test_born_joint_law_and_persistent_refresh():
     H, f, x = system()

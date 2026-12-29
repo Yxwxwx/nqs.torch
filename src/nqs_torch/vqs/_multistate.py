@@ -35,7 +35,7 @@ from nqs_torch.models.multistate import (
     StateCollection,
     as_multistate,
 )
-from nqs_torch.sampler._multistate import (
+from nqs_torch.sampler import (
     MeasureBatch,
     MeasureSamplerState,
     NESMetropolis,
