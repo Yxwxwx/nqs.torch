@@ -1,5 +1,6 @@
 """Neural backflow determinants in the interleaved SZ or spin-orbital SGF basis."""
 
+from collections.abc import Sequence
 from math import prod
 from typing import cast
 
@@ -27,9 +28,10 @@ from nqs_torch._precision.runtime import (
     uses_precision,
 )
 from nqs_torch._wavefunction import frozen_scale
+from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import spin_exchange_invariant
 from nqs_torch.linalg import slogdet
-from nqs_torch.wavefunction import FactorLayout, PreparedLogAdjoint
+from nqs_torch.wavefunction import FactorLayout, LogLinearization, PreparedLogAdjoint
 
 from ._ops._occupation import check_shape
 from ._slater_linearization import slater_products
@@ -47,21 +49,27 @@ class NNBF(nn.Module):
     """
 
     amplitude_supports_row_scale = True
-    spin_restricted = False
+    spin_restricted: bool = False
+    spin_resolved: bool
+    n_electrons: int
+    order: int
+    orbitals: nn.Parameter
+    backflow: nn.Linear | None
+    phase: nn.Linear | None
     modes: torch.Tensor
     features: nn.Sequential
 
     def __init__(
         self,
-        space,
-        hidden_sizes=(128, 128),
-        n_determinants=2,
+        space: Space,
+        hidden_sizes: Sequence[int] = (128, 128),
+        n_determinants: int = 2,
         *,
-        complex_phase=False,
-        spin_restricted=False,
-        dtype=torch.float64,
-        device=None,
-    ):
+        complex_phase: bool = False,
+        spin_restricted: bool = False,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | str | None = None,
+    ) -> None:
         super().__init__()
         self.space = space
         bits, self.n_electrons, ms2 = space.fermion_layout
@@ -264,7 +272,7 @@ class NNBF(nn.Module):
         values = torch.linalg.det(slaters)
         return values.prod(1) if self.spin_restricted else values
 
-    def inference_chunk_size(self, *, device, chunk_size):
+    def inference_chunk_size(self, *, device: torch.device, chunk_size: int) -> int:
         """Cap the repeated CPU projection and LU working set for direct estimates."""
         if (
             type(self) is NNBF
@@ -317,7 +325,7 @@ class NNBF(nn.Module):
     def real_amplitudes(self) -> bool:
         return self.phase is None and not self.orbitals.is_complex()
 
-    def amplitude(self, x, *, log_scale: float | torch.Tensor = 0.0):
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
         """Evaluate scaled amplitudes with a differentiable zero at nodes."""
         check_shape(x, len(self.space.dims))
         scale = frozen_scale(log_scale, x.device, self.orbitals.dtype)
@@ -340,7 +348,9 @@ class NNBF(nn.Module):
         )
 
     @torch.no_grad()
-    def prepare_log_adjoint(self, x, *, chunk_size, memory_budget_bytes):
+    def prepare_log_adjoint(
+        self, x: torch.Tensor, *, chunk_size: int | None, memory_budget_bytes: int
+    ) -> PreparedLogAdjoint | None:
         """Reuse a bounded Slater factorization for logs and a subsequent VJP."""
         if type(self) is not NNBF:
             return None
@@ -353,7 +363,7 @@ class NNBF(nn.Module):
         return PreparedLogAdjoint(logs, joint.adjoint, invalid)
 
     @torch.no_grad()
-    def log_derivative_coefficients(self, x):
+    def log_derivative_coefficients(self, x: torch.Tensor) -> torch.Tensor | None:
         """Prepare ∂log|ψ|/∂A on nonsingular Slater blocks for repeated JVP/VJP."""
         if not self._standard_derivatives():
             return None
@@ -399,7 +409,7 @@ class NNBF(nn.Module):
             )
         )
 
-    def precision_regions(self):
+    def precision_regions(self) -> dict[str, torch.dtype | bool] | None:
         """Declare real affine boundaries while protecting Slater and phase assembly."""
         if (
             not self._standard_derivatives()
@@ -422,7 +432,7 @@ class NNBF(nn.Module):
             regions["phase"] = False
         return regions
 
-    def ntk_factor_widths(self):
+    def ntk_factor_widths(self) -> tuple[tuple[int, int, int], ...] | None:
         """Feature widths for the exact Kronecker-row log-derivative blocks."""
         if not self._standard_derivatives() or not all(p.requires_grad for p in self.parameters()):
             return None
@@ -470,12 +480,14 @@ class NNBF(nn.Module):
         )
         return (*blocks, (None, (self.orbitals,))) if split_orbitals else blocks
 
-    def ntk_factor_components(self):
+    def ntk_factor_components(self) -> int:
         """Complex logs have interleaved amplitude and phase rows in the real metric."""
         return 1 if self.phase is None else 2
 
     @torch.no_grad()
-    def ntk_factors(self, x, coefficients):
+    def ntk_factors(
+        self, x: torch.Tensor, coefficients: torch.Tensor
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Each weight gradient is a row-wise outer product of activation and cotangent."""
         assert self.backflow is not None
         mixed = uses_precision(self)
@@ -534,7 +546,9 @@ class NNBF(nn.Module):
             delta = delta @ weight
         return factors if orbital_factor is None else [*factors, orbital_factor]
 
-    def linearize_log_wavefunction(self, x, *, memory_budget_bytes):
+    def linearize_log_wavefunction(
+        self, x: torch.Tensor, *, memory_budget_bytes: int
+    ) -> tuple[LogLinearization, int] | None:
         """Cache only the determinant differentials within the remaining budget."""
         size = (
             len(x)
@@ -548,7 +562,7 @@ class NNBF(nn.Module):
         coefficients = self.log_derivative_coefficients(x)
         return None if coefficients is None else (slater_products(self, x, coefficients), size)
 
-    def log_derivative_factors(self):
+    def log_derivative_factors(self) -> FactorLayout | None:
         """Describe the affine blocks before the solver admits their workspace."""
         widths = self.ntk_factor_widths()
         if widths is None:
@@ -616,7 +630,7 @@ class NNBF(nn.Module):
                 rows[:, 0, :, 0].contiguous(),
             )
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Return log magnitude plus the determinant sign and learned phase."""
         check_shape(x, len(self.space.dims))
         if uses_certified_projection(self, x.device):
