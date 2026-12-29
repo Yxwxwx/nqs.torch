@@ -288,8 +288,8 @@ def test_spin_and_orbital_sets(monkeypatch):
 
 
 def test_shuffled_chain_ritz_matches_independent_complex_pencils():
-    from nqs_torch.estimator._subspace_statistics import _estimate_mcmc_tau_int
     from nqs_torch.estimator._jackknife import _jackknife_ritz
+    from nqs_torch.estimator._subspace_statistics import _estimate_mcmc_tau_int
 
     rng = np.random.default_rng(22735)
     chains = np.repeat([-17, 5, 2**41, 2**44], 6)
