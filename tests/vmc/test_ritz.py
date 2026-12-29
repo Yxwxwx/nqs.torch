@@ -132,3 +132,58 @@ def test_cpu_measure_on_model_device_preserves_per_draw_weights(distributed_devi
     nes = estimate_nes_matrix(h, states=state, sampling=tuples, parallel=p)
     torch.testing.assert_close(nes.eigenvalues.real, result.energies)
     assert nes.n_tuples == 4 and tuples.configurations.device.type == "cpu"
+
+
+def test_retained_ritz_rows_reconstruct_complex_pencil_and_independent_edges(monkeypatch):
+    from nqs_torch.estimator import _cross_state
+
+    space = Space([[Q(groups=())] * 3])
+    family = [_TableState(space, [1, 2, 0], [0, 1, 1]), _TableState(space, [0, 1, 1])]
+    h = _DenseOp(space, [[0, 1j, 0], [-1j, 0, 1], [0, 1, 2]])
+    x = torch.tensor([[2], [0], [2], [1], [0]])
+    batch = MeasureBatch(
+        x, torch.tensor([2.0, 1, 2, 3, -torch.inf]), weights=torch.tensor([1, 2, 1, 2, 0])
+    )
+    assert estimate_subspace(h, states=family, sampling=batch).observations is None
+
+    def pair(*args, **kwargs):
+        first = torch.arange(8, dtype=torch.float64).reshape(4, 2)
+        return first, first + 2
+
+    monkeypatch.setattr(_cross_state, "apply_operator_pair", pair)
+    estimate = estimate_subspace(
+        h,
+        states=family,
+        sampling=batch,
+        retain_observations=True,
+        action_method="direct",
+        action_threshold=0.5,
+    )
+    rows = estimate.observations
+    assert rows is not None and rows.independent_actions is not None
+    assert torch.equal(rows.batch.configurations, x)
+    assert (rows.amplitudes[-1] == 0).all() and (rows.actions[-1] == 0).all()
+    assert torch.equal(rows.independent_actions[:4], rows.actions[:4] + 2)
+    f, w = rows.amplitudes.numpy(), rows.weights.numpy()
+    np.testing.assert_allclose(estimate.overlap, (w * f.conj().T) @ f, atol=1e-15)
+    np.testing.assert_allclose(
+        estimate.hamiltonian, (w * f.conj().T) @ rows.actions.numpy(), atol=1e-15
+    )
+
+
+def test_jackknife_errors_survive_rescaling_and_ritz_rejects_bad_tolerances():
+    from nqs_torch.estimator._jackknife import _find_degenerate_clusters, _jackknife_error
+
+    samples = torch.tensor([1.0, 2, 3, 4], dtype=torch.float64)
+    for scale in (1e-230, 1e240):
+        error = _jackknife_error(samples * scale)
+        assert float(error / scale) == pytest.approx(np.sqrt(15.0 / 4))
+    with pytest.raises(ValueError, match="gap_tol"):
+        _find_degenerate_clusters(samples, float("inf"))
+    for value in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="rank_tol"):
+            solve_generalized_ritz(torch.eye(2), torch.eye(2), rank_tol=value)
+        with pytest.raises(ValueError, match="hermitian_tol"):
+            solve_generalized_ritz(torch.eye(2), torch.eye(2), hermitian_tol=value)
+    with pytest.raises(ValueError, match="square"):
+        solve_generalized_ritz(torch.empty(0, 0), torch.empty(0, 0))

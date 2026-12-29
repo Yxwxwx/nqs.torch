@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 
 import torch
@@ -33,20 +34,28 @@ class _JackknifeStats:
     energies: torch.Tensor | None = None
 
 
+def _jackknife_components(replicas: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Center each observable before squaring, even with a large common energy offset."""
+    midpoint = 0.5 * replicas.amin(0) + 0.5 * replicas.amax(0)
+    delta = replicas - midpoint
+    scale = delta.abs().amax(0)
+    unit = delta / scale.masked_fill(scale == 0, 1)
+    return unit - unit.mean(0), scale
+
+
 def _jackknife_error(replicas: torch.Tensor) -> torch.Tensor:
     n = len(replicas)
-    return ((n - 1) / n * (replicas - replicas.mean(dim=0)).square().sum(dim=0)).sqrt()
+    centered, scale = _jackknife_components(replicas)
+    return scale * ((n - 1) / n * centered.square().sum(0)).sqrt()
 
 
 def _jackknife_variance_share(replicas: torch.Tensor | None) -> list[float | None] | None:
     """Largest fraction of each root's jackknife variance due to a single block."""
     if replicas is None:
         return None
-    # Subtract a common reference first, so identical replicas give exact zeros.
-    delta = replicas - replicas[:1]
-    deviation = (delta - delta.mean(0)).abs()
-    scaled = deviation / deviation.amax(0)
-    shares = scaled.square().sum(0).reciprocal()
+    centered, _ = _jackknife_components(replicas)
+    square = centered.square()
+    shares = square.amax(0) / square.sum(0)
     return [v if 0 < v <= 1 else None for v in shares.tolist()]
 
 
@@ -70,7 +79,7 @@ def _find_degenerate_clusters(
         cluster. Because only energy differences are compared, the clustering is invariant to
         constant energy shifts such as adding or removing core energy ``ecore``.
     """
-    if gap_tol < 0.0 or not (gap_tol == gap_tol):
+    if gap_tol < 0.0 or not isfinite(gap_tol):
         raise ValueError("gap_tol must be finite and nonnegative")
     n = len(energies)
     if n == 0:

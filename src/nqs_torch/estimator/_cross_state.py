@@ -38,6 +38,22 @@ from ._subspace_statistics import subspace_statistics
 
 
 @dataclass(frozen=True)
+class SubspaceObservations:
+    """Rank-local rows in the same gauge and order as the measured Ritz pencil.
+
+    For a positive-mass row, amplitudes and both actions include the common
+    factor exp(-log_measure / 2 - log_scales). Zero-mass rows are zeroed.
+    Weights include multiplicities and are unity for exact enumeration.
+    """
+
+    batch: MeasureBatch
+    weights: torch.Tensor
+    amplitudes: torch.Tensor
+    actions: torch.Tensor
+    independent_actions: torch.Tensor | None
+
+
+@dataclass(frozen=True)
 class SubspaceEstimate:
     """Frozen-parameter subspace S/H/O estimate, Ritz roots, transitions, and diagnostics."""
 
@@ -64,6 +80,7 @@ class SubspaceEstimate:
     log_scales: torch.Tensor | None = None
     sampling_diagnostics: dict[str, Any] = field(default_factory=dict)
     jackknife_energies: torch.Tensor | None = None
+    observations: SubspaceObservations | None = None
 
     @property
     def energy_sum_error(self) -> torch.Tensor | None:
@@ -215,6 +232,7 @@ def estimate_subspace(
     n_jackknife_blocks: int = 16,
     degeneracy_gap_tol: float = DEFAULT_DEGENERACY_GAP_TOL,
     execution: str = "auto",
+    retain_observations: bool = False,
 ) -> SubspaceEstimate:
     """Independently estimate physical S/H/O matrices and Ritz eigenstates on frozen states.
 
@@ -227,6 +245,8 @@ def estimate_subspace(
     A valid block jackknife retains the ordered leave-one-block-out Ritz spectra in
     ``jackknife_energies[block, root]``. For paired changes use the same frozen
     ``MeasureBatch`` and the same block partition in both evaluations.
+    Set ``retain_observations`` to keep the rank-local inputs for independent
+    analysis. A supplied batch may share its storage with the returned data.
     """
     family, k = _wrap_states(states)
     device = model_device(family)
@@ -430,4 +450,9 @@ def estimate_subspace(
             jackknife_energies=jk.energies,
             log_scales=col_scales,
             sampling_diagnostics=sampling_diag,
+            observations=(
+                SubspaceObservations(batch, weights, f_c, h_c, h_pair)
+                if retain_observations
+                else None
+            ),
         )

@@ -16,6 +16,7 @@ from nqs_torch.wavefunction import inference_chunk_size
 from ._ci_vmc import ci_vmc_gradient
 from ._cross_state import (
     SubspaceEstimate,
+    SubspaceObservations,
     estimate_subspace,
 )
 from ._distribution import ConfigurationDistribution
@@ -55,6 +56,7 @@ __all__ = [
     "SpinCorrelationOperator",
     "SpinSquaredOperator",
     "SubspaceEstimate",
+    "SubspaceObservations",
     "ci_vmc_gradient",
     "direct_energy_gradient",
     "estimate_nes_matrix",

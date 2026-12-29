@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 
 import torch
 
@@ -95,8 +96,13 @@ def solve_generalized_ritz(
     spectrum and anti-Hermitian norms. The complex spectrum of ``S^{-1} H`` is
     retained separately as ``nes_direct_eigenvalues`` when available.
     """
+    if rank_tol < 0 or not isfinite(rank_tol):
+        raise ValueError("rank_tol must be finite and nonnegative")
+    if hermitian_tol is not None and (hermitian_tol < 0 or not isfinite(hermitian_tol)):
+        raise ValueError("hermitian_tol must be finite and nonnegative")
     if (
         overlap.ndim != 2
+        or not overlap.shape[0]
         or overlap.shape[0] != overlap.shape[1]
         or overlap.shape != hamiltonian.shape
     ):
