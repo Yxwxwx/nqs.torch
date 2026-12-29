@@ -1,11 +1,14 @@
 """Transactional checkpoint generations with per-rank RNG and chain data."""
 
+from __future__ import annotations
+
 import json
 import os
+from contextlib import ExitStack, contextmanager
 from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, SupportsInt, cast
+from typing import TYPE_CHECKING, Any, SupportsInt, TypeGuard, cast
 from uuid import uuid4
 
 import h5py
@@ -27,7 +30,14 @@ from ._fingerprint import (
     _identity,
     _tdvp_identity,
 )
-from ._payload import _deserialize_sampler_state, snapshot, write_shared
+from ._payload import _chain_state, _deserialize_sampler_state, snapshot, write_shared
+
+if TYPE_CHECKING:
+    from nqs_torch.driver import TDVP, VMC, ExcitedVMC
+    from nqs_torch.driver._vmc import _State
+    from nqs_torch.objective import ExcitedObjective
+
+    type _Driver[S: _State, O: ExcitedObjective] = VMC[S] | ExcitedVMC[O] | TDVP
 
 __all__ = [
     "load_checkpoint",
@@ -69,7 +79,7 @@ def _is_tdvp(driver) -> bool:
     )
 
 
-def _is_excited(driver) -> bool:
+def _is_excited(driver) -> TypeGuard[ExcitedVMC]:
     return (
         hasattr(driver, "objective")
         and hasattr(driver, "state")
@@ -222,16 +232,21 @@ def _store_ranks(file, directory, parallel, identity, counter, step, local):
             shard.copy("local", ranks, name=str(rank))
 
 
-def save_checkpoint(vmc, path, *, fingerprint):
+def save_checkpoint[S: _State, O: ExcitedObjective](
+    vmc: _Driver[S, O], path: str | os.PathLike[str], *, fingerprint: str
+) -> None:
     """Atomically publish an HDF5 checkpoint after all ranks agree on the generation."""
     parallel = getattr(vmc.state, "parallel", SampleParallel())
+    device = None
     if _is_tdvp(vmc):
         kind, version, counter = _DYNAMICS_FORMAT, _DYNAMICS_VERSION, "step_index"
     elif _is_excited(vmc):
+        device = vmc.state.device
         kind, version, counter = _EXCITED_FORMAT, _EXCITED_VERSION, "iteration"
     else:
         kind, version, counter = _FORMAT, _VERSION, "iteration"
-    device = vmc.state.device if kind == _EXCITED_FORMAT else model_device(vmc.state.model)
+    if device is None:
+        device = model_device(vmc.state.model)
     work = None
     target = None
     error = None
@@ -379,6 +394,19 @@ def _check_rng(driver, local, device, *, changed_device=False):
             check(key, getattr(driver, key).device)
 
 
+@contextmanager
+def _preflight(parallel, device):
+    """Leave the live chains intact if any rank rejects the checkpoint."""
+    with ExitStack() as rollback:
+        error = None
+        try:
+            yield rollback
+        except Exception as exc:
+            error = exc
+        _check_collective(error, parallel, device)
+        rollback.pop_all()
+
+
 def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
     from nqs_torch.dynamics._protocols import ActiveParameterLayout
 
@@ -386,9 +414,8 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
     parallel = getattr(tdvp.state, "parallel", SampleParallel())
     device = model_device(tdvp.state.model)
     target, expected = _published(path, parallel, device, _dynamics_metadata)
-    error = None
     shared = local = None
-    try:
+    with _preflight(parallel, device) as rollback:
         version = int(cast(SupportsInt, expected["version"]))
         identity = _tdvp_identity(tdvp, fingerprint, version=version)
         if expected["world_size"] != parallel.size or expected["identity"] != identity:
@@ -406,9 +433,16 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
             raise ValueError("dynamics checkpoint active parameter layout does not match driver")
         _check_model(tdvp.state.model, shared["model"])
         _check_rng(tdvp, local, device)
-    except Exception as exc:
-        error = exc
-    _check_collective(error, parallel, device)
+        space = getattr(getattr(tdvp.state, "sampler", None), "space", None)
+        measurement = _deserialize_sampler_state(
+            local.get("measurement_chains"), tdvp.measurement_sampler_state, device, space, rollback
+        )
+        validation = _deserialize_sampler_state(
+            local.get("validation_chains"), tdvp.validation_sampler_state, device, space, rollback
+        )
+        chains = _deserialize_sampler_state(
+            local.get("chains"), getattr(tdvp.state, "sampler_state", None), device, space, rollback
+        )
     assert shared is not None and isinstance(local, dict)
 
     dyn = shared["dynamics"]
@@ -431,18 +465,12 @@ def _load_tdvp_checkpoint(tdvp, path, *, fingerprint):
     tdvp.measurement_estimator_rng.set_state(local["measurement_estimator_rng"])
     tdvp.validation_rng.set_state(local["validation_rng"])
     tdvp.validation_estimator_rng.set_state(local["validation_estimator_rng"])
-    tdvp.measurement_sampler_state = _deserialize_sampler_state(
-        local.get("measurement_chains"), tdvp.measurement_sampler_state, device
-    )
-    tdvp.validation_sampler_state = _deserialize_sampler_state(
-        local.get("validation_chains"), tdvp.validation_sampler_state, device
-    )
+    tdvp.measurement_sampler_state = measurement
+    tdvp.validation_sampler_state = validation
     if hasattr(tdvp.state, "sampler_rng"):
         tdvp.state.sampler_rng.set_state(local["sampler_rng"])
         tdvp.state.estimator_rng.set_state(local["estimator_rng"])
-        tdvp.state.sampler_state = _deserialize_sampler_state(
-            local.get("chains"), tdvp.state.sampler_state, device
-        )
+        tdvp.state.sampler_state = chains
         tdvp.state.reset(chains=False)
     else:
         tdvp.state.reset(operator=True)
@@ -453,10 +481,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
     parallel = getattr(driver.state, "parallel", SampleParallel())
     device = driver.state.device
     target, expected = _published(path, parallel, device, _excited_metadata)
-    error = None
     shared = local = local_plan = None
     saved_n_samples: int | None = None
-    try:
+    with _preflight(parallel, device) as rollback:
         if expected["world_size"] != parallel.size or expected["identity"] != _excited_identity(
             driver, fingerprint
         ):
@@ -531,6 +558,14 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         _check_model(driver.state.model, shared["model"])
         _check_optimizer(driver.optimizer, shared["optimizer"])
         _check_rng(driver, local, device)
+        chains = _deserialize_sampler_state(
+            local.get("chains"),
+            driver.state.sampler_state,
+            device,
+            driver.state.space,
+            rollback,
+            n_states=driver.state.n_states,
+        )
         # Atomic preflight memory check for restored n_samples BEFORE mutating any live state.
         if (
             saved_n_samples is not None
@@ -548,9 +583,6 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
                 objective=driver.objective,
                 n_samples=saved_n_samples,
             )
-    except Exception as exc:
-        error = exc
-    _check_collective(error, parallel, device)
     assert shared is not None and isinstance(local, dict)
 
     if saved_n_samples is not None:
@@ -574,29 +606,32 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         torch.cuda.set_rng_state(local["device_rng"], device)
     driver.state.sampler_rng.set_state(local["sampler_rng"])
     driver.state.estimator_rng.set_state(local["estimator_rng"])
-    driver.state.sampler_state = _deserialize_sampler_state(
-        local.get("chains"), driver.state.sampler_state, device
-    )
+    driver.state.sampler_state = chains
     driver.state.reset(chains=False)
     if hasattr(driver, "_uncontinuable"):
         driver._uncontinuable = False
         driver._uncontinuable_reason = None
 
 
-def load_checkpoint(vmc, path, *, fingerprint):
+def load_checkpoint[S: _State, O: ExcitedObjective](
+    vmc: _Driver[S, O], path: str | os.PathLike[str], *, fingerprint: str
+) -> None:
     """Restore committed model, optimizer/dynamics, and rank state with matching inputs."""
     if _is_tdvp(vmc):
         return _load_tdvp_checkpoint(vmc, path, fingerprint=fingerprint)
     if _is_excited(vmc):
         return _load_excited_checkpoint(vmc, path, fingerprint=fingerprint)
+    return _load_vmc_checkpoint(vmc, path, fingerprint=fingerprint)
+
+
+def _load_vmc_checkpoint(vmc, path, *, fingerprint):
     path = Path(path)
     parallel = getattr(vmc.state, "parallel", SampleParallel())
     device = model_device(vmc.state.model)
     target, expected = _published(path, parallel, device, _metadata)
-    error = None
     shared = local = precision = None
     changed_device = False
-    try:
+    with _preflight(parallel, device):
         if expected["world_size"] != parallel.size or expected["identity"] != _identity(
             vmc, fingerprint
         ):
@@ -632,9 +667,11 @@ def load_checkpoint(vmc, path, *, fingerprint):
         _check_model(vmc.state.model, shared["model"])
         _check_optimizer(vmc.optimizer, shared["optimizer"])
         _check_rng(vmc, local, device, changed_device=changed_device)
-    except Exception as exc:
-        error = exc
-    _check_collective(error, parallel, device)
+        chains = None
+        if hasattr(vmc.state, "sampler_rng") and not (precision is not None and precision[3]):
+            if local["chains"] is not None:
+                space = getattr(getattr(vmc.state, "sampler", None), "space", None)
+                chains = _chain_state(SamplerState, local["chains"], device, space)
     assert shared is not None and isinstance(local, dict)
     if precision is not None:
         vmc.state._check_precision_ranks(*precision[:2])
@@ -652,10 +689,7 @@ def load_checkpoint(vmc, path, *, fingerprint):
         else:
             state.sampler_rng.set_state(local["sampler_rng"])
             state.estimator_rng.set_state(local["estimator_rng"])
-        chains = None if precision is not None and precision[3] else local["chains"]
-        if chains is not None:
-            chains["configurations"] = chains["configurations"].to(device)
-        state.sampler_state = None if chains is None else SamplerState(**chains)
+        state.sampler_state = chains
     if precision is None:
         vmc.state.reset()
     else:

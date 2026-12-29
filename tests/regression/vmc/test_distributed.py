@@ -442,9 +442,9 @@ def test_full_update_and_resume(distributed_device, tmp_path, complex_phase):
     vmc = make()
     vmc.run(3)
     path = parallel.broadcast_object(str(tmp_path) if parallel.rank == 0 else None)
+    assert isinstance(path, str)
     save_checkpoint(vmc, path, fingerprint=str(complex_phase))
     if parallel.rank == 0:
-        assert isinstance(path, str)
         with h5py.File(os.path.join(path, "checkpoint.chk"), "r") as saved:
             ranks = saved["ranks"]
             assert isinstance(ranks, h5py.Group)
@@ -488,6 +488,22 @@ def test_full_update_and_resume(distributed_device, tmp_path, complex_phase):
     torch.testing.assert_close(
         copies.reshape(parallel.size, 6), result.state.model.theta.expand(parallel.size, 6)
     )
+
+    if complex_phase:
+        # A bad chain on rank one must leave the next update intact on every peer.
+        dist.barrier(group=parallel.group)
+        if parallel.rank == 0:
+            with h5py.File(os.path.join(path, "checkpoint.chk"), "r+") as saved:
+                del saved["ranks/1/chains/configurations"]
+        dist.barrier(group=parallel.group)
+        with pytest.raises(RuntimeError, match="checkpoint failed on one or more ranks"):
+            load_checkpoint(result, path, fingerprint=str(complex_phase))
+        assert result.iteration == vmc.iteration
+        assert result.state.sampler_state.configurations is chain
+        assert abs(result.step().energy - vmc.step().energy) < 1e-12
+        torch.testing.assert_close(
+            result.state.model.theta, vmc.state.model.theta, atol=1e-12, rtol=0
+        )
 
 
 def test_spin_restricted_minsr_checkpoint_continues_on_four_ranks(workers, tmp_path):
@@ -632,6 +648,7 @@ def test_tensor_network_sharded_force_sampling_and_restart(distributed_device, t
     assert stats is not None
     assert stats.effective_samples == pytest.approx(2)
     path = parallel.broadcast_object(str(tmp_path / "mps.chk") if parallel.rank == 0 else None)
+    assert isinstance(path, str)
     save_checkpoint(vmc, path, fingerprint="distributed-mps")
     state.n_samples = 23
     expected = vmc.step()

@@ -4,7 +4,6 @@ import json
 from functools import partial
 from hashlib import file_digest
 from math import log
-from types import SimpleNamespace
 
 import h5py
 import pytest
@@ -34,7 +33,7 @@ from nqs_torch.sampler.rules import (
     SpinExchangeRule,
     UniformExcitationRule,
 )
-from nqs_torch.vqs import MCState
+from nqs_torch.vqs import FullSumState, MCState
 from tests._fixtures.dense import single_site
 
 
@@ -465,15 +464,35 @@ def test_checkpoint_restores_random_estimator_and_persistent_chains(tmp_path, te
     theta = resumed.state.model.theta.detach().clone()
     chains = resumed.state.sampler_state
     adam = resumed.optimizer.state[resumed.state.model.theta]
-    with pytest.raises(ValueError, match="device type"):
-        load_checkpoint(resumed, tmp_path, fingerprint="two-level-model")
-    assert resumed.iteration == observed.iteration
-    assert resumed.state.sampler_state is chains
-    assert resumed.optimizer.state[resumed.state.model.theta] is adam
-    assert torch.equal(resumed.state.model.theta, theta)
-    assert torch.equal(torch.get_rng_state(), before)
-    assert torch.equal(resumed.state.sampler_rng.get_state(), sampler_rng)
-    assert torch.equal(resumed.state.estimator_rng.get_state(), estimator_rng)
+
+    def rejected(reason):
+        with pytest.raises(ValueError, match=reason):
+            load_checkpoint(resumed, tmp_path, fingerprint="two-level-model")
+        assert resumed.iteration == observed.iteration
+        assert resumed.state.sampler_state is chains
+        assert resumed.optimizer.state[resumed.state.model.theta] is adam
+        assert torch.equal(resumed.state.model.theta, theta)
+        assert torch.equal(torch.get_rng_state(), before)
+        assert torch.equal(resumed.state.sampler_rng.get_state(), sampler_rng)
+        assert torch.equal(resumed.state.estimator_rng.get_state(), estimator_rng)
+
+    rejected("device type")
+    with h5py.File(tmp_path / "checkpoint.chk", "r+") as saved:
+        del saved["ranks/0/device_rng"]
+        saved["ranks/0/chains/accepted"].attrs["value"] = "-1"
+    rejected("chain counters")
+    with h5py.File(tmp_path / "checkpoint.chk", "r+") as saved:
+        saved["ranks/0/chains/accepted"].attrs["value"] = "0"
+        del saved["ranks/0/chains/configurations"]
+        saved["ranks/0/chains/configurations"] = torch.zeros((17, 1)).numpy()
+    rejected("chain configurations")
+
+
+def _checkpoint_driver(model, optimizer, iteration):
+    space = Space([[Q(), Q()]] * model.in_features)
+    vmc = VMC(None, state=FullSumState(space, model), optimizer=optimizer)
+    vmc.iteration = iteration
+    return vmc
 
 
 def test_checkpoint_replaces_only_after_a_complete_write(tmp_path, monkeypatch):
@@ -482,7 +501,7 @@ def test_checkpoint_replaces_only_after_a_complete_write(tmp_path, monkeypatch):
     model.register_buffer("reduced_precision", torch.tensor([0.1, -3], dtype=torch.bfloat16))
     model.register_buffer("empty", torch.empty(0, 2, dtype=torch.float32))
     optimizer = torch.optim.Adam(model.parameters())
-    vmc = SimpleNamespace(state=SimpleNamespace(model=model), optimizer=optimizer, iteration=17)
+    vmc = _checkpoint_driver(model, optimizer, 17)
     path = tmp_path / "run.chk"
     save_checkpoint(vmc, path, fingerprint="model")
     assert set(tmp_path.iterdir()) == {path}
@@ -506,8 +525,7 @@ def test_checkpoint_replaces_only_after_a_complete_write(tmp_path, monkeypatch):
 def test_checkpoint_reads_legacy_manifest(tmp_path):
     model = nn.Linear(1, 1, bias=False, dtype=torch.float64)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.125, momentum=0.8)
-    state = SimpleNamespace(model=model, reset=lambda: None)
-    vmc = SimpleNamespace(state=state, optimizer=optimizer, iteration=11)
+    vmc = _checkpoint_driver(model, optimizer, 11)
     model.weight.grad = torch.ones_like(model.weight)
     optimizer.step()
     saved_weight = model.weight.detach().clone()
@@ -624,10 +642,7 @@ def test_parallel_tempering_marginals(distributed_device):
 @pytest.mark.parametrize("bad", ["cpu_rng", "model", "optimizer"])
 def test_checkpoint_preflight_preserves_live_state(tmp_path, bad):
     model = nn.Linear(2, 1, dtype=torch.float64)
-    state = SimpleNamespace(model=model, reset=lambda: None)
-    vmc = SimpleNamespace(
-        state=state, optimizer=torch.optim.Adam(model.parameters(), lr=0.03), iteration=1
-    )
+    vmc = _checkpoint_driver(model, torch.optim.Adam(model.parameters(), lr=0.03), 1)
     path = tmp_path / "step.h5"
     save_checkpoint(vmc, path, fingerprint="preflight")
     with h5py.File(path, "r+") as file:

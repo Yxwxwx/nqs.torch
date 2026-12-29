@@ -1,10 +1,12 @@
 """Rank-local random streams and chains, and shared driver-specific payloads."""
 
-from dataclasses import fields
+from copy import deepcopy
+from dataclasses import fields, replace
 from typing import Any
 
 import torch
 
+from nqs_torch.hilbert import Space
 from nqs_torch.sampler import MeasureSamplerState, SamplerState, TupleSamplerState
 
 from . import _hdf5
@@ -55,29 +57,55 @@ def _serialize_sampler_state(sampler_state):
     )
 
 
-def _deserialize_sampler_state(payload, existing, device):
+def _chain_state(cls, data, device, space, n_states=None):
+    if not isinstance(data, dict):
+        raise ValueError("invalid checkpoint chain fields")
+    try:
+        chain = cls(**data)
+    except TypeError as exc:
+        raise ValueError("invalid checkpoint chain fields") from exc
+    counts = chain.sweeps, chain.accepted, chain.attempts
+    if any(type(v) is not int or v < 0 for v in counts) or chain.accepted > chain.attempts:
+        raise ValueError("invalid checkpoint chain counters")
+    x = chain.configurations
+    tuples = cls is TupleSamplerState
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.dtype != torch.int64
+        or x.ndim != (3 if tuples else 2)
+        or (tuples and n_states is not None and x.shape[1] != n_states)
+    ):
+        raise ValueError("invalid checkpoint chain configurations")
+    if isinstance(space, Space):
+        space.check(x.flatten(0, 1) if tuples else x)
+    if x.device != device:
+        chain = replace(chain, configurations=x.to(device))
+    return chain
+
+
+def _deserialize_sampler_state(payload, existing, device, space, rollback, *, n_states=None):
     if payload is None:
         return None
+    if not isinstance(payload, dict):
+        raise ValueError("invalid checkpoint sampler state")
     kind = payload.get("kind")
     if kind == "SamplerState":
-        data = dict(payload["fields"])
-        data["configurations"] = data["configurations"].to(device)
-        return SamplerState(**data)
+        return _chain_state(SamplerState, payload.get("fields"), device, space)
     if kind in ("MeasureSamplerState", "TupleSamplerState"):
         cls = MeasureSamplerState if kind == "MeasureSamplerState" else TupleSamplerState
-        return cls(
-            configurations=payload["configurations"].to(device=device, dtype=torch.int64).clone(),
-            sweeps=int(payload["sweeps"]),
-            accepted=int(payload["accepted"]),
-            attempts=int(payload["attempts"]),
-            guide_identity=payload.get("guide_identity"),
-            needs_burn_in=bool(payload.get("needs_burn_in", False)),
-        )
+        data = payload.copy()
+        del data["kind"]
+        return _chain_state(cls, data, device, space, n_states)
     if kind == "custom":
         if existing is None or not hasattr(existing, "set_state"):
             raise ValueError(
                 "restoring custom sampler state requires an initialized state with set_state()"
             )
+        # A custom setter can mutate its receiver before a peer rejects its own shard.
+        if hasattr(existing, "get_state"):
+            rollback.callback(existing.set_state, deepcopy(existing.get_state()))
+        else:
+            existing = deepcopy(existing)
         existing.set_state(payload["state"])
         return existing
     raise ValueError(f"unknown checkpoint sampler state kind: {kind!r}")
