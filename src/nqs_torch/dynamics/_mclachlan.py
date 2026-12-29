@@ -1,5 +1,7 @@
 """Build the TDVP right-hand side on full and sampled measures."""
 
+from __future__ import annotations
+
 from time import perf_counter
 from typing import Any, Literal
 
@@ -7,9 +9,9 @@ import torch
 
 from nqs_torch._precision.failure import NumericalSolverError, before_collective
 from nqs_torch.vqs._full_sum_state import FullSumState
-from nqs_torch.vqs._mc_state import MCState
+from nqs_torch.vqs._mc_state import MCState, _Estimator
 
-from ._protocols import RHSResult, TangentProblem
+from ._protocols import RHSResult, TangentProblem, TangentSolver
 from ._tangent import (
     FullSumTangentMap,
     MCTangentMap,
@@ -17,33 +19,34 @@ from ._tangent import (
     projection_residual,
     projection_residual_tensor,
 )
-from .operators import _observable_callback
+from .operators import _observable_callback, _Schedule
+from .sampling import ResampleEachStage, ReweightWithinStep
 
 
-class McLachlanRHS:
+class McLachlanRHS[S: FullSumState | MCState]:
     """Standard projective McLachlan TDVP RHS for FullSumState and MCState."""
 
     def __init__(
         self,
-        state: FullSumState | MCState,
-        operator_schedule,
+        state: S,
+        operator_schedule: _Schedule,
         *,
         propagation: Literal["real", "imag"] = "real",
-        solver,
-        estimator=None,
-        sampling_policy=None,
+        solver: TangentSolver,
+        estimator: _Estimator | None = None,
+        sampling_policy: ResampleEachStage | ReweightWithinStep | None = None,
         stage_observables: dict[str, Any] | None = None,
         use_amplitude: Literal["auto", True, False] = "auto",
-    ):
+    ) -> None:
         if propagation not in ("real", "imag"):
             raise ValueError("propagation must be 'real' or 'imag'")
-        self.state = state
-        self.operator_schedule = operator_schedule
+        self.state: S = state
+        self.operator_schedule: _Schedule = operator_schedule
         self.propagation: Literal["real", "imag"] = propagation
-        self.solver = solver
-        self.estimator = estimator
-        self.sampling_policy = sampling_policy
-        self.stage_observables = stage_observables or {}
+        self.solver: TangentSolver = solver
+        self.estimator: _Estimator | None = estimator
+        self.sampling_policy: ResampleEachStage | ReweightWithinStep | None = sampling_policy
+        self.stage_observables: dict[str, Any] = stage_observables or {}
         self.use_amplitude: Literal["auto", True, False] = use_amplitude
         self._fullsum_graph = None
 
@@ -147,10 +150,8 @@ class McLachlanRHS:
 
         with tangent.frozen_context():
             t2 = perf_counter()
-            if hasattr(self.solver, "_solve_fullsum_deferred"):
-                sol, rhs_raw, gv_raw, lin_res_t, info_t = self.solver._solve_fullsum_deferred(
-                    problem
-                )
+            if (deferred := getattr(self.solver, "_solve_fullsum_deferred", None)) is not None:
+                sol, rhs_raw, gv_raw, lin_res_t, info_t = deferred(problem)
                 timings["solve"] = timings.get("solve", 0.0) + (perf_counter() - t2)
                 proj_res_t = projection_residual_tensor(evaluation.variance, sol, rhs_raw, gv_raw)
                 vel_bad_t = ~torch.isfinite(sol).all()

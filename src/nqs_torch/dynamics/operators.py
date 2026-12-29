@@ -1,9 +1,13 @@
 """Static, time-dependent, and piecewise-quench operator schedules for TDVP."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any, Callable, Sequence, TypeGuard
+from typing import Any, Callable, Sequence, TypeGuard, cast
 from weakref import ref
+
+from nqs_torch.hamiltonian._providers import _ActionOperator
 
 
 def _observable_callback(op: object) -> TypeGuard[Callable[..., object]]:
@@ -27,7 +31,7 @@ class QuenchSegment:
     operator: Any
     label: str | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not (isfinite(self.t_start) and isfinite(self.t_end)):
             raise ValueError("segment endpoints must be finite")
         if self.t_end <= self.t_start:
@@ -37,8 +41,8 @@ class QuenchSegment:
 class StaticOperator:
     """Constant Hamiltonian schedule with fixed cache identity."""
 
-    def __init__(self, operator, *, manifest: dict[str, Any] | None = None):
-        self.operator = operator
+    def __init__(self, operator: _ActionOperator, *, manifest: dict[str, Any] | None = None):
+        self.operator: _ActionOperator = operator
         self._manifest = manifest
 
     @property
@@ -52,7 +56,7 @@ class StaticOperator:
     def segment_for_time(self, t: float, *, side: str = "right") -> int:
         return 0
 
-    def operator_at(self, t: float, *, segment_index: int | None = None):
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
         return self.operator
 
     def _operator_snapshot(self, segment_index):
@@ -96,7 +100,7 @@ class TimeDependentOperator:
     def segment_for_time(self, t: float, *, side: str = "right") -> int:
         return 0
 
-    def operator_at(self, t: float, *, segment_index: int | None = None):
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
         t = float(t)
         op = self.fn(t)
         rev = (
@@ -186,7 +190,7 @@ class PiecewiseOperator:
             raise ValueError("side must be 'left' or 'right'")
         return len(self.segments) - 1
 
-    def operator_at(self, t: float, *, segment_index: int | None = None):
+    def operator_at(self, t: float, *, segment_index: int | None = None) -> _ActionOperator:
         idx = self.segment_for_time(t, side="right") if segment_index is None else segment_index
         if not 0 <= idx < len(self.segments):
             raise IndexError(f"invalid segment_index {idx}")
@@ -212,7 +216,17 @@ class PiecewiseOperator:
         }
 
 
-def as_operator_schedule(operator):
+type _Schedule = StaticOperator | TimeDependentOperator | PiecewiseOperator
+type _Operator = (
+    _Schedule
+    | _ActionOperator
+    | Callable[[float], _ActionOperator]
+    | list[QuenchSegment]
+    | tuple[QuenchSegment, ...]
+)
+
+
+def as_operator_schedule(operator: _Operator) -> _Schedule:
     """Normalize a static Hamiltonian, callable H(t), segment list, or schedule."""
     if isinstance(operator, (StaticOperator, TimeDependentOperator, PiecewiseOperator)):
         return operator
@@ -220,7 +234,8 @@ def as_operator_schedule(operator):
         return PiecewiseOperator(operator)
     if callable(operator):
         return TimeDependentOperator(operator)
-    return StaticOperator(operator)
+    # Named tuples can also supply Hamiltonian rows.
+    return StaticOperator(cast(_ActionOperator, operator))
 
 
 __all__ = [

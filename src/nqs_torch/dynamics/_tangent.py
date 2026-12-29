@@ -1,7 +1,9 @@
 """Deterministic and sample-weighted tangent maps and projection residuals."""
 
+from __future__ import annotations
+
 from functools import partial
-from typing import Literal
+from typing import Callable, Literal
 
 import torch
 from torch.func import jacrev, jvp, vmap
@@ -15,10 +17,10 @@ from nqs_torch.optimizer._qgt import QGT
 from nqs_torch.vqs._full_sum_state import FullSumEvaluation, FullSumState
 from nqs_torch.vqs._mc_state import MCState, MonteCarloEstimate
 
-from ._frozen import _FrozenStageState
+from ._frozen import _FrozenBindGuard, _FrozenStageState
 
 
-class FullSumTangentMap:
+class FullSumTangentMap[S: FullSumState]:
     """Horizontal tangent operator A = B - z (zᴴ B) on a FullSumState.
 
     Operates directly in the Euclidean residual space C^{D_local}:
@@ -30,42 +32,42 @@ class FullSumTangentMap:
 
     def __init__(
         self,
-        state: FullSumState,
+        state: S,
         evaluation: FullSumEvaluation,
         *,
         use_amplitude: Literal["auto", True, False] = "auto",
         snapshot_state: bool = True,
         retain_raw_metric: bool = False,
     ):
-        self.state = state
+        self.state: S = state
         self.evaluation = evaluation
-        self.model = state.model
-        self.x = evaluation.samples.configurations
-        self.z = evaluation.state.to(torch.complex128)
+        self.model: torch.nn.Module = state.model
+        self.x: torch.Tensor = evaluation.samples.configurations
+        self.z: torch.Tensor = evaluation.state.to(torch.complex128)
         self._weights = self.z.abs().square()
-        self.log_scale = evaluation.log_scale.detach()
-        self.inv_sqrt_norm = evaluation.norm_sq.rsqrt().detach()
+        self.log_scale: torch.Tensor = evaluation.log_scale.detach()
+        self.inv_sqrt_norm: torch.Tensor = evaluation.norm_sq.rsqrt().detach()
         self.parallel: SampleParallel = state.parallel
-        self.chunk_size = state.chunk_size
-        self.device = self.x.device
+        self.chunk_size: int = state.chunk_size
+        self.device: torch.device = self.x.device
         self._frozen_state = _FrozenStageState(
             self.model, state=state, snapshot_state=snapshot_state
         )
-        self.names = self._frozen_state.active_names
+        self.names: tuple[str, ...] = self._frozen_state.active_names
         self._live_parameters = self._frozen_state._live_active
         self._frozen_parameters = (
             self._frozen_state._frozen_active
             if self._frozen_state._frozen_active is not None
             else tuple(p.detach() for p in self._live_parameters)
         )
-        self.parameters = self._frozen_parameters
-        self.n_parameters = sum(p.numel() for p in self._live_parameters)
+        self.parameters: tuple[torch.Tensor, ...] = self._frozen_parameters
+        self.n_parameters: int = sum(p.numel() for p in self._live_parameters)
 
         amplitude_fn = getattr(self.model, "amplitude", None)
         if evaluation.has_node or evaluation.amplitude_fallback:
             if amplitude_fn is None:
                 raise ValueError("differentiation at a node requires model.amplitude")
-            self.mode = "amplitude"
+            self.mode: Literal["amplitude", "log"] = "amplitude"
         elif use_amplitude is True:
             if amplitude_fn is None:
                 raise ValueError("use_amplitude=True requires model.amplitude")
@@ -84,7 +86,7 @@ class FullSumTangentMap:
         self._retain_raw_metric: bool = bool(retain_raw_metric)
         self._retained_raw_metric: torch.Tensor | None = None
 
-    def frozen_context(self):
+    def frozen_context(self) -> _FrozenBindGuard:
         """Re-entrant context binding this stage's frozen active parameters and buffers."""
         return self._frozen_state.bind()
 
@@ -409,7 +411,7 @@ def _call_amplitude_functional(model, param_dict, states, log_scale):
     return functional_call(wrapper, prefixed, (states,))
 
 
-class MCTangentMap:
+class MCTangentMap[S: MCState]:
     """Weighted centered log-derivative tangent map for MCState in Euclidean residual space.
 
     Both ``jvp`` and ``adjoint`` operate in the same Euclidean residual space C^{B_local}:
@@ -420,20 +422,20 @@ class MCTangentMap:
 
     def __init__(
         self,
-        state: MCState,
+        state: S,
         raw_estimate: MonteCarloEstimate,
         deriv_estimate: MonteCarloEstimate,
         *,
         chunk_size: int,
         snapshot_state: bool = True,
     ):
-        self.state = state
-        self.model = state.model
+        self.state: S = state
+        self.model: torch.nn.Module = state.model
         self.raw_estimate = raw_estimate
         self.deriv_estimate = deriv_estimate
         self.parallel: SampleParallel = state.parallel
-        self.chunk_size = chunk_size
-        self.device = deriv_estimate.samples.configurations.device
+        self.chunk_size: int = chunk_size
+        self.device: torch.device = deriv_estimate.samples.configurations.device
         self._frozen_state = _FrozenStageState(
             self.model, state=state, snapshot_state=snapshot_state
         )
@@ -443,14 +445,14 @@ class MCTangentMap:
             if self._frozen_state._frozen_active is not None
             else tuple(p.detach() for p in self._live_parameters)
         )
-        self.derivatives = LogDerivatives(
+        self.derivatives: LogDerivatives = LogDerivatives(
             self.model, deriv_estimate.samples.configurations, chunk_size=chunk_size
         )
-        self.n_parameters = self.derivatives.n_parameters
+        self.n_parameters: int = self.derivatives.n_parameters
         self._qgt_cache: QGT | None = None
         self._raw_jacobian_cache: torch.Tensor | None = None
 
-    def frozen_context(self):
+    def frozen_context(self) -> _FrozenBindGuard:
         """Re-entrant context binding this stage's frozen active parameters and buffers."""
         return self._frozen_state.bind()
 
@@ -634,7 +636,7 @@ def projection_residual(
     variance: torch.Tensor,
     velocity: torch.Tensor,
     rhs_raw: torch.Tensor,
-    metric_matvec,
+    metric_matvec: Callable[[torch.Tensor], torch.Tensor],
 ) -> float:
     """Compute physical projection residual r = sqrt(Var(H) + vᵀ G v - 2 vᵀ b).
 

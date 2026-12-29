@@ -1,5 +1,7 @@
 """Unified explicit Runge-Kutta engine, tableaus, and adaptive step controllers."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
@@ -7,7 +9,9 @@ from typing import Any, Callable, Literal
 
 import torch
 
-from ._protocols import StepRejectedError
+from nqs_torch.distributed import SampleParallel
+
+from ._protocols import EvolutionRHS, StepRejectedError
 
 
 @dataclass(frozen=True)
@@ -107,7 +111,9 @@ RK45_TABLEAU = RKTableau(
 )
 
 
-def phase_aligned_ray_distance(z_a: torch.Tensor, z_b: torch.Tensor, parallel) -> float:
+def phase_aligned_ray_distance(
+    z_a: torch.Tensor, z_b: torch.Tensor, parallel: SampleParallel
+) -> float:
     """Compute min_phi ||z_a - e^{i phi} z_b||_2 without catastrophic cancellation."""
     za = z_a.to(torch.complex128)
     zb = z_b.to(torch.complex128)
@@ -180,7 +186,7 @@ class ExplicitRK:
     max_factor: float = 5.0
     fsal: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isfinite(self.dt) or self.dt <= 0:
             raise ValueError("dt must be finite and positive")
         if self.fsal and not self.tableau.is_fsal:
@@ -215,7 +221,7 @@ class ExplicitRK:
 
     def attempt(
         self,
-        rhs,
+        rhs: EvolutionRHS,
         time: float,
         theta: torch.Tensor,
         dt: float,

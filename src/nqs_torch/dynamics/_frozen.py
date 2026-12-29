@@ -1,5 +1,10 @@
 """Guard module storage and staged parameter bindings during tangent evaluation."""
 
+from __future__ import annotations
+
+from types import TracebackType
+from typing import Literal, Self
+
 import torch
 
 from ._protocols import TDVPContractError
@@ -18,7 +23,7 @@ class _FrozenBindGuard:
         "_state",
     )
 
-    def __init__(self, state: "_FrozenStageState"):
+    def __init__(self, state: _FrozenStageState) -> None:
         self._state = state
         self._outer = False
         self._needs_swap = False
@@ -27,7 +32,7 @@ class _FrozenBindGuard:
         self._exp_active_v: tuple[int, ...] = ()
         self._exp_buf_v: tuple[int, ...] = ()
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         st = self._state
         if st._depth > 0:
             st._depth += 1
@@ -76,7 +81,12 @@ class _FrozenBindGuard:
         st._depth = 1
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> Literal[False]:
         st = self._state
         if not self._outer:
             st._depth -= 1
@@ -134,7 +144,9 @@ class _FrozenStageState:
       and executes at most one swap/restore per outermost ``solve()`` or ``metric_matvec()``.
     """
 
-    def __init__(self, model: torch.nn.Module, *, state=None, snapshot_state: bool = True):
+    def __init__(
+        self, model: torch.nn.Module, *, state: object | None = None, snapshot_state: bool = True
+    ) -> None:
         self.model = model
         self._state = state
         active_names = []
@@ -153,7 +165,7 @@ class _FrozenStageState:
                 live_nonactive.append(p)
                 nonactive_sig.append((id(p), p._version))
 
-        self.active_names = tuple(active_names)
+        self.active_names: tuple[str, ...] = tuple(active_names)
         self._live_active = tuple(live_active)
         self._active_ids = tuple(active_ids)
         self._frozen_active: tuple[torch.Tensor, ...] | None = (

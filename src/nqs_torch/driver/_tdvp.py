@@ -1,5 +1,7 @@
 """Time-dependent variational principle (TDVP / tVMC) driver."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from math import isfinite
 from operator import index
@@ -20,8 +22,10 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.dynamics._mclachlan import McLachlanRHS
 from nqs_torch.dynamics._protocols import (
     ActiveParameterLayout,
+    EvolutionRHS,
     LowESSError,
     StepRejectedError,
+    TangentSolver,
     TDVPContractError,
 )
 from nqs_torch.dynamics._tangent import (
@@ -30,13 +34,18 @@ from nqs_torch.dynamics._tangent import (
     projection_residual,
 )
 from nqs_torch.dynamics.integrators import RK4, ExplicitRK
-from nqs_torch.dynamics.operators import _observable_callback, as_operator_schedule
+from nqs_torch.dynamics.operators import (
+    _observable_callback,
+    _Operator,
+    _Schedule,
+    as_operator_schedule,
+)
 from nqs_torch.dynamics.sampling import ResampleEachStage, ReweightWithinStep
 from nqs_torch.dynamics.solvers import MatrixFree, MinSR, Spectral
 from nqs_torch.estimator import LocalEnergyEstimator
 from nqs_torch.sampler import MetropolisSampler
 from nqs_torch.vqs._full_sum_state import FullSumState
-from nqs_torch.vqs._mc_state import MCState
+from nqs_torch.vqs._mc_state import MCState, _Estimator
 
 from ._loop import _Log, reporter
 from ._tdvp_state import _DriverSnapshot, _FSALRecord, _SampleStream
@@ -82,20 +91,20 @@ class TDVPStep:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
-class TDVP:
+class TDVP[S: FullSumState | MCState]:
     """Unified FullSum TDVP and Monte Carlo tVMC driver with transactional lifecycle."""
 
     def __init__(
         self,
         *,
-        state: FullSumState | MCState,
-        operator,
+        state: S,
+        operator: _Operator,
         propagation: Literal["real", "imag"] = "real",
-        solver=None,
+        solver: TangentSolver | None = None,
         integrator: ExplicitRK | None = None,
-        sampling=None,
-        estimator=None,
-        rhs=None,
+        sampling: ResampleEachStage | ReweightWithinStep | None = None,
+        estimator: _Estimator | None = None,
+        rhs: EvolutionRHS | None = None,
         t0: float = 0.0,
         measurement_seed: int | None = None,
         validation_seed: int | None = None,
@@ -103,7 +112,7 @@ class TDVP:
         stage_observables: dict[str, Any] | None = None,
         use_amplitude: Literal["auto", True, False] = "auto",
         eval_mode: bool = False,
-    ):
+    ) -> None:
         if not isinstance(state, (FullSumState, MCState)):
             raise TypeError("TDVP state must be FullSumState or MCState")
         if propagation not in ("real", "imag"):
@@ -111,30 +120,34 @@ class TDVP:
         if not isfinite(t0):
             raise ValueError("t0 must be finite")
 
-        self.state = state
-        self.operator_schedule = as_operator_schedule(operator)
+        self.state: S = state
+        self.operator_schedule: _Schedule = as_operator_schedule(operator)
         self.propagation: Literal["real", "imag"] = propagation
-        self.is_full_sum = isinstance(state, FullSumState)
+        self.is_full_sum: bool = isinstance(state, FullSumState)
         self.parallel: SampleParallel = getattr(state, "parallel", SampleParallel())
         self.device: torch.device = model_device(state.model)
-        self.eval_mode = bool(eval_mode)
-        self.shadow_validation = bool(shadow_validation)
-        self.stage_observables = dict(stage_observables) if stage_observables else {}
+        self.eval_mode: bool = bool(eval_mode)
+        self.shadow_validation: bool = bool(shadow_validation)
+        self.stage_observables: dict[str, Any] = (
+            dict(stage_observables) if stage_observables else {}
+        )
 
-        self.solver = Spectral() if solver is None else solver
-        self.integrator = RK4(dt=1e-3) if integrator is None else integrator
+        self.solver: TangentSolver = Spectral() if solver is None else solver
+        self.integrator: ExplicitRK = RK4(dt=1e-3) if integrator is None else integrator
         if not isinstance(self.integrator, ExplicitRK):
             raise TypeError("integrator must be an ExplicitRK instance")
 
         if sampling is None:
-            self.sampling = None if self.is_full_sum else ResampleEachStage()
+            self.sampling: ResampleEachStage | ReweightWithinStep | None = (
+                None if self.is_full_sum else ResampleEachStage()
+            )
         else:
             self.sampling = sampling
 
-        self.estimator = estimator
+        self.estimator: _Estimator | None = estimator
         self._validate_contracts()
 
-        self.layout = ActiveParameterLayout(state.model)
+        self.layout: ActiveParameterLayout = ActiveParameterLayout(state.model)
         self.time: float = float(t0)
         self.step_index: int = 0
         self.dt: float = float(self.integrator.dt)
@@ -154,20 +167,24 @@ class TDVP:
             if validation_seed is None
             else (index(validation_seed) + 2 * self.parallel.rank) % (1 << 64)
         )
-        self.measurement_rng = torch.Generator(device=self.device).manual_seed(m_seed)
-        self.measurement_estimator_rng = torch.Generator(device=self.device).manual_seed(
-            (m_seed + 1) % (1 << 64)
+        self.measurement_rng: torch.Generator = torch.Generator(device=self.device).manual_seed(
+            m_seed
         )
-        self.validation_rng = torch.Generator(device=self.device).manual_seed(v_seed)
-        self.validation_estimator_rng = torch.Generator(device=self.device).manual_seed(
-            (v_seed + 1) % (1 << 64)
+        self.measurement_estimator_rng: torch.Generator = torch.Generator(
+            device=self.device
+        ).manual_seed((m_seed + 1) % (1 << 64))
+        self.validation_rng: torch.Generator = torch.Generator(device=self.device).manual_seed(
+            v_seed
         )
+        self.validation_estimator_rng: torch.Generator = torch.Generator(
+            device=self.device
+        ).manual_seed((v_seed + 1) % (1 << 64))
         self.measurement_sampler_state: Any = None
         self.validation_sampler_state: Any = None
         self._prev_velocity: torch.Tensor | None = None
         self._fsal_cache: _FSALRecord | None = None
 
-        self.rhs = (
+        self.rhs: EvolutionRHS = (
             McLachlanRHS(
                 state,
                 self.operator_schedule,
@@ -504,9 +521,11 @@ class TDVP:
                 snap.restore(self)
                 raise ValueError(f"nonpositive step size {step_dt} at t={self.time}")
 
-            orig_policy = getattr(self.rhs, "sampling_policy", None)
-            if force_resample_retry and hasattr(self.rhs, "sampling_policy"):
-                self.rhs.sampling_policy = ResampleEachStage()
+            override = force_resample_retry and hasattr(self.rhs, "sampling_policy")
+            orig_policy = None
+            if override:
+                orig_policy = getattr(self.rhs, "sampling_policy")
+                setattr(self.rhs, "sampling_policy", ResampleEachStage())
 
             context: dict[str, Any] = {
                 "state": self.state,
@@ -535,8 +554,8 @@ class TDVP:
                 error = exc
                 outcome_code = 3
             finally:
-                if force_resample_retry and hasattr(self.rhs, "sampling_policy"):
-                    self.rhs.sampling_policy = orig_policy
+                if override:
+                    setattr(self.rhs, "sampling_policy", orig_policy)
 
             global_code = self._sync_outcome(outcome_code)
 

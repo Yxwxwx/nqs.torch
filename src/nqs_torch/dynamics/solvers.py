@@ -1,5 +1,7 @@
 """Regularized, rank-aware, and direct-SVD tangent solvers for TDVP / tVMC."""
 
+from __future__ import annotations
+
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from math import isfinite
@@ -61,7 +63,7 @@ class Spectral:
     cutoff_mode: Literal["eigenvalue", "singular_value"] = "eigenvalue"
     memory_budget_bytes: int = 1 << 28
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         diagonal_shift(self.diag_shift, allow_zero=True)
         diagonal_scale(self.diag_scale)
         if not (isfinite(self.hard_cutoff) and self.hard_cutoff >= 0):
@@ -167,7 +169,7 @@ class SVD:
     diag_regularization: torch.Tensor | None = None
     memory_budget_bytes: int = 1 << 28
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         diagonal_shift(self.diag_shift, allow_zero=True)
         diagonal_scale(self.diag_scale)
         if not (isfinite(self.hard_cutoff) and self.hard_cutoff >= 0):
@@ -364,7 +366,7 @@ class Dense:
     diag_regularization: torch.Tensor | None = None
     memory_budget_bytes: int = 1 << 28
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         diagonal_shift(self.diag_shift, allow_zero=True)
         diagonal_scale(self.diag_scale)
         if self.diag_shift == 0.0 and self.diag_scale == 0.0 and self.diag_regularization is None:
@@ -443,7 +445,7 @@ class MinSR:
         default="auto", kw_only=True
     )
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         diagonal_shift(self.diag_shift, allow_zero=True)
         diagonal_scale(self.diag_scale)
         if self.diag_shift == 0.0 and self.diag_scale == 0.0 and self.diag_regularization is None:
@@ -572,7 +574,7 @@ class MatrixFree:
     preconditioner: Literal["none", "diagonal"] = "none"
     warm_start: bool = False
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         diagonal_shift(self.diag_shift, allow_zero=True)
         if self.diag_shift == 0.0 and self.diag_regularization is None:
             raise TDVPContractError(

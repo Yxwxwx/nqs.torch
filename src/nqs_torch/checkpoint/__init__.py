@@ -36,8 +36,11 @@ if TYPE_CHECKING:
     from nqs_torch.driver import TDVP, VMC, ExcitedVMC
     from nqs_torch.driver._vmc import _State
     from nqs_torch.objective import ExcitedObjective
+    from nqs_torch.vqs import FullSumState, MCState
 
-    type _Driver[S: _State, O: ExcitedObjective] = VMC[S] | ExcitedVMC[O] | TDVP
+    type _Driver[S: _State, O: ExcitedObjective, D: FullSumState | MCState] = (
+        VMC[S] | ExcitedVMC[O] | TDVP[D]
+    )
 
 __all__ = [
     "load_checkpoint",
@@ -232,8 +235,8 @@ def _store_ranks(file, directory, parallel, identity, counter, step, local):
             shard.copy("local", ranks, name=str(rank))
 
 
-def save_checkpoint[S: _State, O: ExcitedObjective](
-    vmc: _Driver[S, O], path: str | os.PathLike[str], *, fingerprint: str
+def save_checkpoint[S: _State, O: ExcitedObjective, D: FullSumState | MCState](
+    vmc: _Driver[S, O, D], path: str | os.PathLike[str], *, fingerprint: str
 ) -> None:
     """Atomically publish an HDF5 checkpoint after all ranks agree on the generation."""
     parallel = getattr(vmc.state, "parallel", SampleParallel())
@@ -613,8 +616,8 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
         driver._uncontinuable_reason = None
 
 
-def load_checkpoint[S: _State, O: ExcitedObjective](
-    vmc: _Driver[S, O], path: str | os.PathLike[str], *, fingerprint: str
+def load_checkpoint[S: _State, O: ExcitedObjective, D: FullSumState | MCState](
+    vmc: _Driver[S, O, D], path: str | os.PathLike[str], *, fingerprint: str
 ) -> None:
     """Restore committed model, optimizer/dynamics, and rank state with matching inputs."""
     if _is_tdvp(vmc):

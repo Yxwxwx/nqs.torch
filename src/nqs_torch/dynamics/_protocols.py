@@ -1,5 +1,7 @@
 """Core protocols, active-parameter layout, and exception contracts for dynamics."""
 
+from __future__ import annotations
+
 import json
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -10,6 +12,7 @@ import torch
 from nqs_torch._precision.failure import NumericalFailure
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient import trainable_parameters
+from nqs_torch.optimizer.solver import SolveResult
 
 
 class TDVPContractError(ValueError):
@@ -75,13 +78,14 @@ class EvolutionRHS(Protocol):
         time: float,
         parameters: torch.Tensor,
         context: dict[str, Any],
+        /,
     ) -> RHSResult: ...
 
 
 class TangentSolver(Protocol):
     """Solve a stage TangentProblem for the flat real parameter velocity."""
 
-    def solve(self, problem: TangentProblem): ...
+    def solve(self, problem: TangentProblem, /) -> tuple[SolveResult, torch.Tensor]: ...
 
 
 @dataclass(frozen=True)

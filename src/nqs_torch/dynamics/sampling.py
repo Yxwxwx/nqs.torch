@@ -1,5 +1,7 @@
 """Monte Carlo stage sampling policies: fresh resampling and step-local reweighting."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
@@ -13,8 +15,9 @@ from nqs_torch.sampler import (
     ExactSampler,
     MetropolisSampler,
     SampleBatch,
+    Sampler,
 )
-from nqs_torch.vqs._mc_state import MCState
+from nqs_torch.vqs._mc_state import MCState, _Estimator
 
 from ._protocols import LowESSError, TDVPContractError
 
@@ -53,18 +56,18 @@ class ResampleEachStage:
     stage_discard: int = 0
     reset_chains_every: int | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if index(self.stage_discard) < 0:
             raise ValueError("stage_discard must be nonnegative")
         if self.reset_chains_every is not None and index(self.reset_chains_every) < 1:
             raise ValueError("reset_chains_every must be positive or None")
 
-    def stage_samples(
+    def stage_samples[M: torch.nn.Module, S: Sampler[Any] | None](
         self,
-        state: MCState,
+        state: MCState[M, S],
         *,
         context: dict[str, Any],
-        estimator=None,
+        estimator: _Estimator | None = None,
     ) -> tuple[SampleBatch, dict[str, Any]]:
         stage_index = context.get("stage_index", 0)
         step_index = context.get("step_index", 0)
@@ -130,7 +133,7 @@ class ReweightWithinStep:
     on_low_ess: Literal["error", "resample_step"] = "error"
     max_resample_retries: int = 1
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not (isfinite(self.min_ess_fraction) and 0.0 < self.min_ess_fraction <= 1.0):
             raise ValueError("min_ess_fraction must be in (0, 1]")
         if self.on_low_ess not in ("error", "resample_step"):
@@ -138,12 +141,12 @@ class ReweightWithinStep:
         if index(self.max_resample_retries) < 0:
             raise ValueError("max_resample_retries must be nonnegative")
 
-    def stage_samples(
+    def stage_samples[M: torch.nn.Module, S: Sampler[Any] | None](
         self,
-        state: MCState,
+        state: MCState[M, S],
         *,
         context: dict[str, Any],
-        estimator=None,
+        estimator: _Estimator | None = None,
     ) -> tuple[SampleBatch, dict[str, Any]]:
         stage_index = context.get("stage_index", 0)
         parallel = state.parallel
