@@ -35,6 +35,24 @@ A `native_status` of `loaded` means the wheel passed verification and loaded. Th
 
 In a local two-GPU Slurm allocation, `bash tools/run.sbatch 2 tools/check_env.py --require-native` checks the wheel on each worker and fails if either cannot load it.
 
+## Running regression checks
+
+From the checkout, prepare the locked development environment and put Pyright on PATH.
+Select local Slurm partitions with the scheduler's environment variables.
+Keep the source tree unchanged until the checks finish.
+
+```bash
+bash tools/check_suite.sh static
+SBATCH_PARTITION=cpu bash tools/check_suite.sh cpu
+SBATCH_PARTITION=gpu bash tools/check_suite.sh gpu-native
+```
+
+The CPU command runs the ordinary suite and four Gloo workers. The GPU command verifies
+the optional wheel on both devices, splits independent GPU tests and then runs distributed
+tests on two NCCL workers. Use `gpu` to permit a portable installation. The launcher waits
+for each job, returns nonzero on failure and prints job IDs for the reports under `logs/`.
+Compare [update throughput](logging.md#measuring-update-throughput) separately.
+
 ## Building from source
 
 Complete the [GPU installation](../README.md#installation) first. Source builds require Ninja plus a CUDA Toolkit and host C++ compiler compatible with your installed PyTorch build (set `CUDA_HOME` if `nvcc` is not on `PATH`). Native sources are included in both wheels and source distributions.

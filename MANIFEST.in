@@ -6,4 +6,4 @@ recursive-include docs *.md
 recursive-include examples *.py
 recursive-include tests *.py
 prune tools
-include tools/check_env.py tools/check_convergence.py tools/check_performance.py tools/clangd.py tools/cpu.sbatch tools/run.sbatch tools/scratch.sh
+include tools/check_env.py tools/check_convergence.py tools/check_performance.py tools/check_suite.sh tools/clangd.py tools/cpu.sbatch tools/run.sbatch tools/scratch.sh

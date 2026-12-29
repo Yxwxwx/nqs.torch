@@ -35,6 +35,22 @@ print(runtime_info("cuda"))
 
 在本地 Slurm 双卡分配内运行 `bash tools/run.sbatch 2 tools/check_env.py --require-native` 可逐进程检查 wheel，任一卡加载失败时以非零状态退出。
 
+## 回归检查
+
+在仓库根目录使用锁定的开发环境，并确保 PATH 中包含 Pyright。
+通过 Slurm 环境变量选择本地分区。检查结束前请保持源码不变。
+
+```bash
+bash tools/check_suite.sh static
+SBATCH_PARTITION=cpu bash tools/check_suite.sh cpu
+SBATCH_PARTITION=gpu bash tools/check_suite.sh gpu-native
+```
+
+CPU 命令依次执行常规测试和四进程 Gloo 测试。GPU 命令先验证两卡原生扩展并分片执行
+独立 GPU 测试，再用两个 NCCL 进程运行分布式测试。若允许缺少原生扩展，用 `gpu`。
+启动器会等待每项作业结束，失败时返回非零状态，在终端列出对应 `logs/` 日志的作业号。
+[训练更新吞吐量](logging.md#训练更新吞吐量) 单独比较。
+
 ## 从源码编译
 
 请先完成 [GPU 环境安装](README.zh-CN.md#安装)。源码编译需要 Ninja 以及与当前已安装 PyTorch 匹配的 CUDA Toolkit 和宿主机 C++ 编译器（若 `nvcc` 不在 `PATH` 中请设置 `CUDA_HOME`）。
