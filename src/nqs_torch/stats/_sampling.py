@@ -116,7 +116,7 @@ def sampling_statistics(
 
 
 @torch.no_grad()
-def _sampling_panel(samples, observations, *, state=None, parallel, max_lag=32):
+def _sampling_panel(samples, observations, *, state=None, parallel, max_lag=32, pairwise=False):
     """Share configuration grouping and chain order across real observables."""
     max_lag = index(max_lag)
     if max_lag < 1:
@@ -209,4 +209,12 @@ def _sampling_panel(samples, observations, *, state=None, parallel, max_lag=32):
                 label,
             )
 
-        return tuple(map(measure, observations)) if observations else (measure(),)
+        stats = tuple(map(measure, observations)) if observations else (measure(),)
+        if pairwise:
+            # Stream the lower triangle. A full [draws, K, K] panel may exceed device memory.
+            stats += tuple(
+                measure(0.5 * high - 0.5 * low)
+                for i, high in enumerate(observations)
+                for low in observations[:i]
+            )
+        return stats

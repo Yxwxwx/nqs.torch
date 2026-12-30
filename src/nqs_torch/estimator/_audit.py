@@ -62,7 +62,9 @@ class SpectrumAudit:
     """Physical roots, then gaps E_i - E_j in order i=1..K-1, j=0..i-1.
 
     `root_covariance` is K by K. `half_widths` cover roots and gaps jointly.
-    `mixing` describes the real energy influence of each Ritz root.
+    `mixing` and `gap_mixing` describe per-root and paired gap influences.
+    `max_chain_shift` and `influential_chain_ids` follow `values` and are
+    available only for valid leave-one-chain-out spectra.
     `within_tolerance` is unavailable if the measurement is inconclusive
     or the caller supplied no reference and absolute tolerance.
     """
@@ -80,6 +82,9 @@ class SpectrumAudit:
     mixing: tuple[SamplingStats, ...]
     tracking: RootTracking | None
     issues: tuple[str, ...]
+    gap_mixing: tuple[SamplingStats, ...] = ()
+    max_chain_shift: torch.Tensor | None = None
+    influential_chain_ids: torch.Tensor | None = None
 
     @property
     def gaps(self) -> torch.Tensor:
@@ -89,6 +94,7 @@ class SpectrumAudit:
 def _mixing(result, parallel, max_r_hat, issues):
     rows = result.observations
     batch = rows.batch
+    shift = owners = None
     # A chain split across workers cannot be diagnosed as two shorter chains.
     if result.sampling_diagnostics["blocking_scheme"] in (
         "chain_groups",
@@ -103,25 +109,35 @@ def _mixing(result, parallel, max_r_hat, issues):
         partitions = _all_gather_small(ids, parallel)
         if any(part is None for part in partitions):
             issues.append("missing_chain_times")
-            return ()
+            return (), None, None
         chains = [c for part in partitions for c in part]
         if len(chains) != len(set(chains)):
             issues.append("split_chain_history")
-            return ()
+            return (), None, None
+
+        replicas = result.jackknife_energies
+        if (
+            result.sampling_diagnostics["blocking_scheme"] == "chain_groups"
+            and replicas is not None
+        ):
+            # _jackknife_ritz orders blocks by the original global chain labels.
+            shifts = (_spectrum(replicas) - _spectrum(result.energies)).abs()
+            shift, index = shifts.max(dim=0)
+            owners = index.new_tensor(sorted(chains))[index]
 
     def influence():
         psi = rows.amplitudes @ result.eigenvectors
         residual = rows.actions @ result.eigenvectors - psi * result.energies
         return (psi.conj() * residual).real.unbind(1)
 
-    stats = _sampling_panel(batch, before_collective(influence), parallel=parallel)
+    stats = _sampling_panel(batch, before_collective(influence), parallel=parallel, pairwise=True)
     if stats[0].static_chains:
         issues.append("static_chains")
     if any(s.status in ("constant", "insufficient_history") for s in stats):
         issues.append("unresolved_mixing")
     if any(s.split_r_hat is not None and s.split_r_hat > max_r_hat for s in stats):
         issues.append("poor_mixing")
-    return stats
+    return stats, shift, owners
 
 
 def _reference(values, k, device):
@@ -264,7 +280,9 @@ def audit_subspace(
         status = result.sampling_diagnostics["statistical_status"]
         if status not in ("exact_sum", "valid"):
             issues.append(status)
-        mixing = _mixing(result, parallel, max_r_hat, issues) if status == "valid" else ()
+        stats, shift, owners = (
+            _mixing(result, parallel, max_r_hat, issues) if status == "valid" else ((), None, None)
+        )
         tracking = None
         if reference_states is not None and not result.rank_deficient:
             assert result.observations is not None
@@ -300,7 +318,10 @@ def audit_subspace(
             errors=errors,
             tolerance=tolerance,
             within_tolerance=accepted,
-            mixing=mixing,
+            mixing=stats[: result.effective_rank],
+            gap_mixing=stats[result.effective_rank :],
+            max_chain_shift=shift,
+            influential_chain_ids=owners,
             tracking=tracking,
             issues=tuple(issues),
         )

@@ -104,6 +104,11 @@ def test_distributed_audit_with_empty_rank_and_chain_partition(distributed_devic
         means.var(ddof=1) / 8
     )
     assert result.mixing[0].chains == 8 and result.tracking is not None
+    assert not result.gap_mixing
+    assert result.max_chain_shift is not None and result.influential_chain_ids is not None
+    delta = np.abs(means - means.mean()) / 7
+    assert result.max_chain_shift.item() == pytest.approx(delta.max())
+    assert delta[int(result.influential_chain_ids.item())] == pytest.approx(delta.max())
     assert result.tracking.principal_cosines.item() == pytest.approx(1)
 
     # Duplicate time 1 replaces time 2 on a different rank in the same four-row block.

@@ -226,6 +226,33 @@ def test_paired_gap_intervals_from_independent_generalized_eigenproblems():
         result.half_widths, np.sqrt(np.diag(cov)) * t.ppf(1 - 0.1 / 12, 6), rtol=1e-10
     )
 
+    assert len(result.gap_mixing) == 3 and result.max_chain_shift is None
+    labels = np.asarray([111, 7, -16, 9, 51, 2**40, 2**45], dtype=np.int64)
+    grouped = MeasureBatch(
+        measure.configurations,
+        measure.log_measure,
+        weights=measure.weights,
+        chain_ids=torch.from_numpy(np.repeat(labels, 12)),
+        time_ids=torch.arange(12).repeat(7),
+    )
+    audit = audit_subspace(H, states=_columns(H, f.T), sampling=grouped)
+    shifts = abs(replicas - np.asarray(spectrum(slice(None))))
+    assert audit.max_chain_shift is not None and audit.influential_chain_ids is not None
+    np.testing.assert_allclose(audit.max_chain_shift, shifts.max(axis=0), atol=1e-12)
+    np.testing.assert_array_equal(audit.influential_chain_ids, labels[shifts.argmax(axis=0)])
+    # Build the paired influence on independent complex Ritz vectors.
+    bra = f[idx].conj().T * weights
+    hproj = bra @ (h @ f)[idx]
+    e, c = eigh((hproj + hproj.conj().T) / 2, bra @ f[idx])
+    psi = f[idx] @ c
+    u = (psi.conj() * ((h @ f)[idx] @ c - psi * e)).real
+    assert len(audit.gap_mixing) == 3
+    for stats, (i, j) in zip(audit.gap_mixing, ((1, 0), (2, 0), (2, 1)), strict=True):
+        vals = (u[:, i] - u[:, j]).reshape(14, 6)
+        r2 = 5 / 6 + vals.mean(axis=1).var(ddof=1) / vals.var(axis=1, ddof=1).mean()
+        assert stats.split_r_hat == pytest.approx(np.sqrt(r2))
+        assert stats.effective_samples is not None and stats.effective_samples > 0
+
 
 def test_no_qualification_on_frozen_chains_missing_replicas_or_rank_loss():
     h = _system([0, 0, 20, 20])

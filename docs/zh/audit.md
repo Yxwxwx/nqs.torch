@@ -29,6 +29,8 @@ print("诊断告警:              ", report.issues)
 | `root_covariance`、`half_widths` | 各根能量的分块留一 jackknife 协方差（每份留一副本同时重解谱与全部能隙），以及覆盖全部根与能隙的 Bonferroni 校正双侧 Student 联合置信区间半宽（默认 95% 联合置信水平）。 |
 | `estimate` | 完整物理 `SubspaceEstimate`，包含能量、能量方差、`spin_squared`（`measure_spin=True` 时）、自定义 `observables` 以及 `sampling_diagnostics`（重要性权重、满秩稳定性、单块方差占比）。 |
 | `mixing`、`issues` | 按根统计的实部能量影响函数有效样本量与分裂 $\hat{R}$。静止链、历史不足或分裂 $\hat{R} > \text{max\_r\_hat}$（默认 `1.05`）均记入 `issues` 并阻止误判达标。 |
+| `gap_mixing` | 在同一批行上先将两根的影响函数作差，再按 `gaps` 顺序计算有效样本数和分裂 R̂。能隙混合不良也会阻止认证。 |
+| `max_chain_shift`、`influential_chain_ids` | 依次留出单条链，报告 `values` 每一项的最大绝对位移（与 Hamiltonian 同单位）及对应原始链号。没有有效的逐链副本时为 `None`。此诊断保留全部原始样本。 |
 | `within_tolerance` | 传入升序 `reference_energies` 与同单位 `tolerance` 后的三值裁决（`True` / `False` / `None`）：诊断有效且每项 $|e_i| + h_i \le \text{tol}$ 时为 `True`；任一项 $|e_i| - h_i > \text{tol}$ 时为 `False`；未分辨或诊断失效时为 `None`。 |
 | `tracking` | 传入 `reference_states` 在同一批物理行上评估时，`tracking.assignment` 按最大总重叠模方匹配参照根与当前根，`tracking.cluster_cosines` 报告近简并簇的主角余弦子空间重叠。 |
 
