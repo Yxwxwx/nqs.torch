@@ -1,8 +1,8 @@
-# 独立能量测量
+# 独立科学审计（`vmc.audit`）
 
-[English](../audit.md) · [技术文档](README.md) · [可运行示例](../../examples/marginal_nes.py)
+[English](../audit.md) · [技术文档](README.md) · [可运行示例](../../examples/ar_marginal_nes.py)
 
-在 [VMC](vmc.md) 或 [ExcitedVMC](excited_states.md) 提交参数更新后，所有进程一起调用 `audit`。驱动复制波函数并切到求值模式，用新物理样本测量当前参数。训练链、梯度和优化器状态保持不变。训练日志中的能量对应更新前的参数。
+训练日志记录的是更新前参数在相关优化批次上的估计值。在 [VMC](vmc.md) 或 [ExcitedVMC](excited_states.md) 任一已提交参数更新后，可在所有进程上调用 `vmc.audit(...)`，在全新、隔离的物理样本上对**当前**参数进行统一科学认证——完全不改动训练链、梯度、优化器动量或训练随机数流：
 
 ```python
 from nqs_torch.sampler import GuidedMixture
@@ -13,24 +13,45 @@ report = vmc.audit(
     seed=51973,
     measure_spin=True,
 )
-print(report.seed, report.values, report.half_widths, report.issues)
-print(report.estimate.spin_squared, report.mixing)
+print("Values (根能量 + 能隙):", report.values)
+print("95% 联合置信半宽:      ", report.half_widths)
+print("自旋纯度 <S²>:         ", report.estimate.spin_squared)
+print("诊断告警:              ", report.issues)
 ```
 
-仅在自旋空间兼容时开启 `measure_spin`。也可以直接调用 `nqs_torch.estimator.audit_subspace(H, states=model, ...)`，传入单个模块、模块序列或多态模型。所有进程使用同一 `parallel` 组。默认用新的 `GuidedMixture` 抽取全局 2048 行。建议全局样本数能被总链数整除。显式种子应与训练的各条随机流错开，省略时自动生成并记录。重放还需相同输入、模型参数、进程划分和测量选项。
+在驱动外部可直接调用 `nqs_torch.estimator.audit_subspace(H, states=model, ...)`，支持单个模块、模块序列或 `StateCollection`（分布式调用时所有 rank 需传入一致的 `parallel` 组、抽样配置、全局 `n_samples`、`seed` 与同名观测量；默认使用全新 `GuidedMixture` 抽取全局 2,048 行）。
 
-分布式测量时，各进程应使用相同的采样方式、全局样本数、种子、算符作用与统计设置、参照和观测量名称。样本数和种子也可在所有进程同时省略。观测量字典的插入顺序可以不同。各进程要确保同名观测量对应相同的物理算符。库会核对名称和设置，模型与算符本身无需跨进程复制。
+## 解读 `AuditReport`
 
-## 读懂结果
+| 字段 | 科学含义 |
+| --- | --- |
+| `values`、`gaps` | 按能量升序排列的 Ritz 本征能量及全部成对激发能隙（单位与 Hamiltonian 一致；三态依次为 $E_0, E_1, E_2, E_1{-}E_0, E_2{-}E_0, E_2{-}E_1$，`gaps` 对应后三项）。 |
+| `root_covariance`、`half_widths` | 各根能量的分块留一 jackknife 协方差（每份留一副本同时重解谱与全部能隙），以及覆盖全部根与能隙的 Bonferroni 校正双侧 Student 联合置信区间半宽（默认 95% 联合置信水平）。 |
+| `estimate` | 完整物理 `SubspaceEstimate`，包含能量、能量方差、`spin_squared`（`measure_spin=True` 时）、自定义 `observables` 以及 `sampling_diagnostics`（重要性权重、满秩稳定性、单块方差占比）。 |
+| `mixing`、`issues` | 按根统计的实部能量影响函数有效样本量与分裂 $\hat{R}$。静止链、历史不足或分裂 $\hat{R} > \text{max\_r\_hat}$（默认 `1.05`）均记入 `issues` 并阻止误判达标。 |
+| `within_tolerance` | 传入升序 `reference_energies` 与同单位 `tolerance` 后的三值裁决（`True` / `False` / `None`）：诊断有效且每项 $|e_i| + h_i \le \text{tol}$ 时为 `True`；任一项 $|e_i| - h_i > \text{tol}$ 时为 `False`；未分辨或诊断失效时为 `None`。 |
+| `tracking` | 传入 `reference_states` 在同一批物理行上评估时，`tracking.assignment` 按最大总重叠模方匹配参照根与当前根，`tracking.cluster_cosines` 报告近简并簇的主角余弦子空间重叠。 |
 
-- `estimate` 含物理 Ritz 解、方差和选定观测量。三态时 `values` 依次为 $E_0,E_1,E_2, E_1-E_0, E_2-E_0, E_2-E_1$，单位随 Hamiltonian。`gaps` 给出后三项。各根按能量升序排列。
-- `root_covariance` 给出各根能量的分块 jackknife 协方差。每次留一重算谱和全部能隙。`half_widths` 对所有根和能隙做 Bonferroni 校正，给出双侧 Student 区间半宽，默认联合置信水平 95%。近似区间依赖样本有代表性、分块相互独立等假设，未计入训练波动、系统偏差和参考值自身的误差。
-- `mixing` 按根给出实部能量影响函数的有效样本量，条件允许时给出经典分裂 R̂。`estimate.sampling_diagnostics` 含重要性权重、前后半段差异、退秩及单块方差占比。静止链、历史不足、分裂 R̂ 超过 `max_r_hat`（默认 1.05）等会阻止达标判断。诊断正常也无法保证抽遍了有效支持集。
-- 提供升序的 `reference_energies` 和同单位的绝对阈值 `tolerance` 可一次检查所有项。诊断有效且每项绝对误差加半宽均在阈值内时，`within_tolerance` 为 `True`。诊断有效且任一绝对误差减半宽超过阈值时为 `False`。其余情况含证据不足均为 `None`。请查看 `issues`，将参考值与调参隔离。
-- 提供 `reference_states` 后，在同一批物理行上重算参照态的谱。`tracking.assignment` 通过最大化总重叠模方把参照根映射到当前根。近简并时用 `tracking.cluster_cosines` 判断对应子空间。抽样测度应覆盖参照态的支持集。
+## 参考能量认证、根身份追踪与原始观测保留
 
-## 重放物理观测
+```python
+# 相对升序参考能量认证（严禁将参考值用于训练调参），并与历史冻结快照做根身份追踪：
+report = vmc.audit(
+    sampling=GuidedMixture(n_chains=64, n_discard=128),
+    n_samples=8192,
+    seed=51973,
+    measure_spin=True,
+    reference_energies=[-1.13728, -0.53109],
+    tolerance=1.6e-3,
+    reference_states=previous_frozen_family,
+    retain_observations=True,
+)
+print(report.within_tolerance, report.tracking.assignment, report.tracking.cluster_cosines)
+```
 
-小体系可用 `sampling=ExactSum()`，省略 `n_samples`。完整枚举并精确作用时，抽样半宽为零。枚举时若使用随机算符作用，仍需独立估计误差。传入已有 `MeasureBatch` 时会标记 `source="provided"`，样本独立性由调用者保证。链编号要全局唯一，每条链放在同一进程，保留整数抽样时刻和未合并的原始记录。
+- **可枚举小扇区（`ExactSum`）。** 传入 `sampling=ExactSum()`（省略 `n_samples`）可在精确算符作用下获得零抽样半宽的精确认证（若在枚举物理行上启用随机弱边，仍需重复抽样估计弱边方差）。
+- **保留原始物理观测（`retain_observations=True`）。** 在 `report.estimate.observations` 中保留当前 rank 的局域样本、积分权重、缩放振幅与算符作用（抽弱边时含独立第二副本作用），便于离线复核或跨快照配对比较。
 
-设置 `retain_observations=True` 可在 `estimate.observations` 中保留当前进程的样本、积分权重、缩放后的振幅和算符作用，抽弱边时还保留第二份独立作用。各进程应分别保存。这些张量会占用模型所在设备的内存。只需矩阵元时可直接调用 `estimate_subspace`。
+---
+
+相关文档：[AR Marginal NES 示例](../../examples/ar_marginal_nes.py) · [Marginal NES 示例](../../examples/marginal_nes.py) · [激发态与多态 VMC](excited_states.md) · [Variational Monte Carlo](vmc.md)

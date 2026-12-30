@@ -1,4 +1,13 @@
-"""Train three singlets from Born tuples or direct AR rows and audit the exact Ritz energies."""
+"""Train three singlet SpinAdaptedTransformer roots with Marginal NES or DirectAR.
+
+    python examples/ar_marginal_nes.py --sampler metropolis
+    python examples/ar_marginal_nes.py --sampler rejection
+    python examples/ar_marginal_nes.py --sampler direct
+    python examples/ar_marginal_nes.py --sampler local
+
+Compares four autoregressive multi-state sampling routes at a fixed 192 retained physical
+rows per update and certifies the final Ritz spectrum and <S²> via ``loop.audit(...)``.
+"""
 
 import argparse
 
@@ -7,7 +16,6 @@ import torch
 
 from nqs_torch import HamiltonianDriver
 from nqs_torch.driver import ExcitedVMC
-from nqs_torch.estimator import estimate_subspace
 from nqs_torch.models import SpinAdaptedTransformer, StateCollection
 from nqs_torch.objective import NES, DirectAR
 from nqs_torch.optimizer import MinSR
@@ -21,6 +29,8 @@ def main():
         "--sampler", choices=("local", "rejection", "metropolis", "direct"), default="metropolis"
     )
     method = parser.parse_args().sampler
+
+    # A. Build a half-filled 4-orbital Hubbard chain (N_e = 4, 2S_z = 0, dim = 36).
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi", "U1")
     driver.initialize_system(4, target=driver.Q(4, 0))
@@ -30,6 +40,7 @@ def main():
     repulsion[sites, sites, sites, sites] = 4.0
     H = driver.get_qc_hamiltonian(h1e=hopping + hopping.T, g2e=repulsion, ecore=0.0)
 
+    # B. Initialize three independent singlet SpinAdaptedTransformer heads.
     heads = []
     for seed in (6151, 6152, 6153):
         torch.manual_seed(seed)
@@ -37,8 +48,9 @@ def main():
             SpinAdaptedTransformer(H.space, two_s=0, d_model=8, n_layers=1, tail_hidden=16)
         )
     family = StateCollection(heads)
-    # Keep the number of physical rows fixed. Only the direct route draws individual rows.
-    n_samples = 64
+
+    # C. Configure Marginal NES (local / rejection / independence-MH) or DirectAR.
+    n_samples = 64  # Fixed 64 * 3 = 192 physical rows per update across all four routes.
     if method == "direct":
         n_samples *= family.n_states
         sampler = GuidedMixture(mode="ar_mixture", guide_strength=0.0)
@@ -51,6 +63,7 @@ def main():
             )
         else:
             sampler = AutoregressiveBorn(method=method, row_updates=3, draw_method="tree")
+
     state = MultiState(H.space, model=family, sampling=sampler, n_samples=n_samples, seed=10151)
     loop = ExcitedVMC(
         H,
@@ -61,15 +74,15 @@ def main():
     )
     for _ in range(5):
         result = loop.step()
-        print(f"Update {result.iteration}   estimated trace {result.loss:.8f} t")
+        print(f"Update {result.iteration:2d}   estimated trace {result.loss:+.8f} t")
 
-    # This sector has only 36 determinants. Use independent physical samples for large spaces.
-    audit = estimate_subspace(
-        H, states=family, sampling=ExactSum(), measure_spin=True, require_full_rank=True
-    )
-    assert audit.spin_squared is not None
-    for i, (energy, spin) in enumerate(zip(audit.energies, audit.spin_squared, strict=True)):
-        print(f"Root {i}   energy {energy:.8f} t   <S²> {spin:.2e}")
+    # D. Certify Ritz roots, excitation gaps, and <S²> via independent loop.audit(...).
+    report = loop.audit(sampling=ExactSum(), measure_spin=True, require_full_rank=True)
+    assert report.estimate.spin_squared is not None
+    for i, (energy, spin) in enumerate(
+        zip(report.estimate.energies, report.estimate.spin_squared, strict=True)
+    ):
+        print(f"Root {i}   Ritz {energy:+.8f} t   <S²> {spin:.2e}")
 
 
 if __name__ == "__main__":

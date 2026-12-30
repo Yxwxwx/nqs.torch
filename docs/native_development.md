@@ -6,7 +6,7 @@
 
 ## Installing native wheels
 
-`nqs-torch` ships the Python API, Triton kernels, and C++/CUDA sources together. For the `0.1.3` Linux x86-64 wheelhouse (CPython 3.12), install the validated `torch==2.14.1+cu126` runtime from the official CUDA 12.6 index or a local wheelhouse first:
+`nqs-torch` ships the Python API, Triton kernels, and C++/CUDA sources together. For the `0.2.0` Linux x86-64 wheelhouse (CPython 3.12), install the validated `torch==2.14.1+cu126` runtime from the official CUDA 12.6 index or a local wheelhouse first:
 
 | Extra | Native wheel | Target GPU architectures |
 | --- | --- | --- |
@@ -16,7 +16,7 @@
 ```bash
 python -m pip install "torch==2.14.1+cu126" --index-url https://download.pytorch.org/whl/cu126
 python -m pip install --no-index --find-links ./wheelhouse --find-links ./runtime-wheelhouse \
-  'nqs-torch[sm89]==0.1.3'
+  'nqs-torch[sm89]==0.2.0'
 ```
 
 Choose `sm70` for V100 or `sm80` / `sm89` for A100 and RTX 4090 D. These extras leave default `float64` / `complex128` reference precision unchanged. On first eligible use, the lazy loader verifies the library checksum, installed core version, Torch/CUDA ABI, embedded SM cubins, and host `glibc` version against the wheel manifest before binding operators to the tensor's device. Both `legacy` and `modern` wheels can coexist in one environment.

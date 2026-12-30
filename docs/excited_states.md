@@ -5,16 +5,16 @@
 `nqs.torch` provides an ansatz-agnostic excited-state framework for lattice and electronic-structure Hamiltonians, supporting three variational routes on one shared multi-state infrastructure:
 
 - **Route A (`OverlapPenalty` / `SubspaceProjectorPenalty`)** — sequential state-by-state deflation against storage-disjoint frozen lower states (`FrozenState`).
-- **Route B (`NES`)** — joint Natural Excited States optimization minimizing $\operatorname{Tr}(S^{-1}H)$, supporting equal-weight trace, ordered `root_weights`, and single-row `born_estimator="marginal"` estimators.
-- **Combining marginal estimation with root weights.** `NES(born_estimator="marginal", root_weights=(2., 1., 1.), energy_reduction="mean")` optimizes $(2E_0+E_1+E_2)/3$. The divisor for `mean` is always the number of roots $K$. For a weighted average, use normalized weights with `"sum"`. Weights follow ascending Ritz energies of the Hermitian part of the whitened matrix and act on the orthogonal residual. The Born measure, row integration weights, weak-edge allocation and Grassmann metric stay unchanged. The finite-sample force estimates the population derivative by substitution. `relative_antihermitian` reports the relative norm of the skew-Hermitian part before symmetrization. Assign identical weights within unresolved clusters.
+- **Route B (`NES` & **Marginal NES**)** — joint Natural Excited States optimization minimizing $\operatorname{Tr}(S^{-1}H)$; **`NES(born_estimator="marginal")`** is our recommended practical route for large molecular excited states, pairing single-row inclusion weights with `SpinAdaptedNNBF` or `SpinAdaptedTransformer` (`AutoregressiveBorn` / `DirectAR`).
 - **Route C (`JointPenalty`)** — simultaneous multi-head optimization with pairwise normalized overlap penalties, `AdaptiveAlpha` scheduling, and optional total-spin penalties.
 
 ## Quick start
 
 ```bash
+python examples/marginal_nes.py         # Recommended: Marginal NES on SA-NNBF (FCIDUMP optional)
+python examples/ar_marginal_nes.py      # AR Marginal NES & DirectAR on SpinAdaptedTransformer
 python examples/nes_sa_nnbf.py          # 2-root H₂ singlet NES vs FCI (requires pyscf)
 python examples/weighted_nes.py         # 3-root ordered H₄ / O₂ singlet NES (requires pyscf)
-python examples/marginal_nes.py         # 3-root marginal Born NES (no extra deps; FCIDUMP optional)
 python examples/joint_penalty.py        # 2-root Hubbard singlet JointPenalty (no extra deps)
 ```
 
@@ -58,13 +58,13 @@ Training logs report the joint NES trace. Use the [independent audit](audit.md) 
 
 `ExcitedVMC` preserves the single-state contract (`int64[B, L] -> logψ[B]`) across independent state lists (`StateCollection`) and multi-head shared trunks (`SharedBackboneStates`):
 
-| Capability | Ordinary `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `Transformer` / `RNN` / `MPSRNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
+| Capability | Ordinary `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `SpinAdaptedTransformer` / `Transformer` / `RNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
 | --- | --- | --- | --- | --- |
-| Route A (`OverlapPenalty`), Route B (`NES`), & Route C (`JointPenalty`) | Yes | Yes | Yes | Yes |
+| Route A (`OverlapPenalty`), Route B (`NES` / `DirectAR`), & Route C (`JointPenalty`) | Yes | Yes | Yes | Yes |
 | Real & complex (`float64` / `complex128`) | Yes | Yes | Yes | Yes |
-| Node-safe `amplitude(x, log_scale=...)` | Optional (required at nodes) | Yes | Finite log-softmax | Yes (when nodal factors implement `amplitude`) |
-| Exact AR mixture proposal (`ar_mixture` / `ar_mh`) | No | No | Yes (with full-support guide) | Open-boundary MPS only (not `ProductWavefunction`) |
-| Exact total spin $S^2$ conservation | Fixed $M_S$ only | `SpinAdaptedNNBF` | Fixed $M_S$ only | Only with spin-invariant correlator on spin-adapted base |
+| Node-safe `amplitude(x, log_scale=...)` | Optional (required at nodes) | Yes | Yes (`SpinAdaptedTransformer` / finite log-softmax) | Yes (when nodal factors implement `amplitude`) |
+| Exact AR sampling (`AutoregressiveBorn`, `ar_mixture`, `ar_mh`) | No | No | Yes | Open-boundary MPS only (not `ProductWavefunction`) |
+| Exact total spin $S^2$ conservation | Fixed $M_S$ only | `SpinAdaptedNNBF` | `SpinAdaptedTransformer` | Only with spin-invariant correlator on spin-adapted base |
 | Shared trunk (`SharedBackboneStates`), multi-GPU `MinSR`, & HDF5 checkpoints | Yes | Yes | Yes | Yes |
 
 ### Spin-adapted multi-orbital-set backflow (`n_orbital_sets`)
@@ -92,30 +92,21 @@ under a frozen common measure (`GuidedMixture`). `SubspaceProjectorPenalty` repl
 
 - **Core trace objective (`NES()`).** Under `ExactSum()`, `NES` evaluates $\mathcal{D} \times K$ physical amplitudes (never $\mathcal{D}^K$ tuples) and projects tangents via $(I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$. Under `NESMetropolis`, it samples `[B, K, L]` `TupleBatch` objects (`coalesce_tuples=True` compresses repeated unweighted Born tuples; `energy_reduction="mean"` scales loss, force, and metric by $1/K$, so match damping via $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$).
 - **Ordered root weights (`root_weights`).** Pass strictly positive weights (preferably non-increasing) `NES(root_weights=(1.5, 1.0, 0.5))` to order physical roots in ascending energy while optimizing the subspace ([examples/weighted_nes.py](../examples/weighted_nes.py)). Step diagnostics report weighted `objective_value`, unweighted `raw_trace`, and `root_energies`.
-- **Marginal Born row estimator (`born_estimator="marginal"`).** Paired with `NESMetropolis(mode="born")`, `NES(born_estimator="marginal", adaptive_draws=...)` reconstructs the overlap $S$ up to scale directly from single-row inclusion probabilities $f_x S^{-1} f_x^\dagger$ across the $NK$ physical rows—avoiding per-tuple matrix inversions in the residual ([examples/marginal_nes.py](../examples/marginal_nes.py)). If row coverage is rank-deficient across tuples, the solver fails explicitly (`marginal_residual`); increase independent chains (`n_chains`) or switch to the default `"tuple"` estimator. With `action_method="systematic"`, `adaptive_draws=True` allocates more weak-edge draws to small-amplitude rows while reweighting each row unbiasedly.
+- **Marginal Born row estimator (`born_estimator="marginal"` — recommended).** Paired with `NESMetropolis(mode="born")` or `AutoregressiveBorn`, `NES(born_estimator="marginal", adaptive_draws=..., coalesce_rows=...)` reconstructs the overlap $S$ up to scale directly from single-row inclusion probabilities $f_x S^{-1} f_x^\dagger$ across the $NK$ physical rows—avoiding per-tuple matrix inversions in the residual ([examples/marginal_nes.py](../examples/marginal_nes.py)). If row coverage is rank-deficient across tuples, the solver fails explicitly (`marginal_residual`); increase independent chains (`n_chains`) or switch to the default `"tuple"` estimator. With `action_method="systematic"`, `adaptive_draws=True` allocates more weak-edge draws to small-amplitude rows while reweighting unbiasedly.
+- **Weighted Marginal NES (experimental / unvalidated).** Passing `root_weights` alongside `born_estimator="marginal"` (e.g. `NES(born_estimator="marginal", root_weights=(2.0, 1.0, 1.0), energy_reduction="mean")`) applies weights to ascending Ritz roots of the Hermitianized whitened matrix while keeping the Born measure and Grassmann metric unchanged (`relative_antihermitian` monitors skew-Hermitian error; assign equal weights within degenerate clusters). *Note: weighted Marginal NES is implemented but has not yet undergone dedicated production convergence benchmarks; validate independently via `vmc.audit(...)`.*
 
-### Autoregressive Born sampling and direct integration
+### Autoregressive Born sampling (`AutoregressiveBorn`), `DirectAR`, and `coalesce_rows`
 
-For independently normalized heads, use [the three-singlet example](../examples/ar_marginal_nes.py) with `NES(born_estimator="marginal")`. Each draw is a complete $K$-row tuple. `AutoregressiveBorn(method="rejection")` samples each row from the uniform mixture $q(x)=\sum_r |\psi_r(x)|^2/K$ and accepts with the squared determinant of the row-normalized amplitude matrix. The mean acceptance is $K!\det(S)/K^K$. Nearly parallel heads can exhaust `max_proposals` (default 256 times the local tuple count). Exhaustion raises an error. `draw_method="tree"` randomizes the order of expanded counts before forming tuples.
+For independently normalized autoregressive heads (`SpinAdaptedTransformer`, `Transformer`, `RNN`), [examples/ar_marginal_nes.py](../examples/ar_marginal_nes.py) compares four sampling strategies at a fixed 192 retained physical rows per update:
 
-For rejection sampling, an optional `proposal_margin` adds a multiple of the estimated standard deviation of the number of successes to each round’s target. For instance, `proposal_margin=3.0` can reduce the number of decoder launches at the expense of extra candidates. The sampler still takes the first accepted tuples in order and respects the chunk and proposal caps. The default is zero. Changing this setting changes random number consumption and is recorded in the checkpoint.
+| `--sampler` | Sampler & objective | Proposal / update law | Samples per step |
+| --- | --- | --- | --- |
+| `local` | `NESMetropolis(mode="born")` + Marginal `NES` | Local Metropolis moves targeting pure Born tuples | 64 tuples |
+| `rejection` | `AutoregressiveBorn(method="rejection")` + Marginal `NES` | Independent AR rows from $q(x) = \frac{1}{K}\sum_r|\psi_r(x)|^2$ accepted with row-normalized $|\det|^2$ (optional `proposal_margin=3.0` reduces decoder launches) | 64 tuples |
+| `metropolis` (default) | `AutoregressiveBorn(method="metropolis", row_updates=3)` + Marginal `NES` | Rejection initialization + 3 random row replacements per chain with AR mixture independence-MH proposals | 64 tuples |
+| `direct` | `GuidedMixture(mode="ar_mixture", guide_strength=0.0)` + `DirectAR()` | Independent physical rows integrated directly with weights $n_x/(BKq(x))$, skipping tuple construction and overlap fitting | 192 rows |
 
-`AutoregressiveBorn(method="metropolis", row_updates=3)` initializes by rejection, then updates a random row three times per call with the mixture proposal. The ratio of squared row-normalized determinants includes the proposal correction. Chains persist, densities are recomputed at each call, and adjacent samples can be correlated.
-
-For direct integration use `objective=DirectAR()`, `sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)`, and `n_samples=B*K` for the same physical row count as $B$ tuples. This equal-weight objective uses independent physical rows with integration weights $n_x/(BKq(x))$, where $n_x$ counts occurrences. It skips tuple construction and overlap shape fitting. The resulting finite-batch estimates need not coincide with marginal NES.
-
-Run `python examples/ar_marginal_nes.py --sampler rejection` to train three singlets on a four-site Hubbard chain. The example keeps the work at 192 retained physical rows per update and uses a separate exact sum for its final energies and spin.
-
-| `--sampler` | Proposal and update | Samples per step |
-|---|---|---|
-| `local` | Local Metropolis moves targeting the pure Born tuple law | 64 tuples |
-| `rejection` | Independent AR rows with determinant rejection | 64 tuples |
-| `metropolis` (default) | Three random row replacements per chain with an AR proposal and MH correction | 64 tuples |
-| `direct` | Independent AR mixture draws with `DirectAR` | 192 rows |
-
-Only the first three options fit marginal weights. The number of proposals and independent samples can differ substantially at the same retained row count. The five updates illustrate the interfaces. Assess chain mixing and convergence separately for a production run.
-
-With many repeated determinants, set `coalesce_rows=True` on marginal `NES` or `DirectAR`. Each occurrence keeps its original operator action. Projection onto one derivative row per distinct configuration preserves the force and SR normal equations. Relative damping uses the original physical row count. For a padded gather of at most 8 MiB, ranks split the global set of distinct configurations. Larger batches are compressed locally. The residual vector is shorter and its norm may change.
+- **Compressing repeated physical rows (`coalesce_rows=True`).** On concentrated autoregressive batches with many duplicate determinants, setting `coalesce_rows=True` on marginal `NES` or `DirectAR` keeps each occurrence's original operator action while projecting derivatives onto one row per distinct configuration—preserving the exact force and SR normal equations with shorter residuals and lower Jacobian memory.
 
 ### Route C: Simultaneous penalty optimization (`JointPenalty`)
 

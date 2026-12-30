@@ -2,19 +2,21 @@
 
 [简体中文](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.zh-CN.md) · [Documentation](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md) · [PyPI](https://pypi.org/project/nqs-torch/) · [License](https://github.com/Yxwxwx/nqs.torch/blob/main/LICENSE)
 
-**nqs.torch** is a PyTorch library for neural quantum states (NQS), sparse exact diagonalization (ED), ground- and excited-state variational Monte Carlo (VMC), and time-dependent variational dynamics (TDVP / tVMC) across lattice models and *ab initio* or relativistic quantum chemistry.
+**nqs.torch** is a scientific PyTorch framework for **spin-adapted neural quantum states (NQS)**, **high-performance excited-state VMC**, sparse exact diagonalization (ED), and time-dependent variational dynamics (TDVP / tVMC) across lattice models and *ab initio* or relativistic quantum chemistry.
 
 ## Why nqs.torch
 
-- **Symmetry-first Hamiltonian compilation.** Following `block2`'s driver design, `HamiltonianDriver` compiles custom spin/fermion/boson lattices and RHF, UHF, GHF, or relativistic no-pair DHF molecular integrals under exact Abelian (`U1`, `U1Fermi`, `Zk`, `AbelianPG`, `LZ`, `JZ`) and `AbelianDoubleGroup` symmetries. One `Hamiltonian` supplies bra rows to ED, VMC, multi-state `ExcitedVMC`, and `TDVP`.
-- **Drop-in PyTorch composition.** Hilbert spaces, Hamiltonians, wavefunctions, samplers, local-energy estimators, natural-gradient solvers, and time integrators are orthogonal building blocks. Any deterministic `torch.nn.Module` mapping `int64[batch, sites] -> logψ[batch]` works without framework subclassing; optional neighbor/trajectory caches attach externally via `nqs_torch.wavefunction` and `nqs_torch.hamiltonian`.
-- **Reference accuracy with automatic hardware scaling.** Calculations default to `float64` / `complex128` with per-rank `MemoryPolicy` workspace planning. Bit-packed configuration deduplication, heat-bath `direct` and `semistochastic` local energies, multi-GPU sharded `MinSR`, opt-in mixed precision, and CUDA Graph replay activate lazily by capability while preserving portable PyTorch reference paths.
+- **Two strictly spin-adapted neural quantum state routes.** Combine exact $SU(2)$ total-spin conservation with either backflow determinants (`SpinAdaptedNNBF`, featuring exact analytic singlet-embedding Gauss–Jacobi **`spin_quadrature`** for high-spin sectors without auxiliary orbitals) or causal autoregressive sampling (**`SpinAdaptedTransformer`**).
+- **Practical excited-state VMC led by Marginal NES.** Optimize multiple low-lying roots jointly via **`NES(born_estimator="marginal")`** across both `SpinAdaptedNNBF` and autoregressive decoders (`AutoregressiveBorn` rejection / independence-MH sampling, `DirectAR`, and `coalesce_rows`), alongside `OverlapPenalty` and `JointPenalty`.
+- **Independent scientific auditing (`vmc.audit(...)`).** Certify trained `VMC` and `ExcitedVMC` states in one call on fresh physical samples—returning Ritz energies, all excitation gaps, $\langle S^2\rangle$, block-jackknife Bonferroni confidence intervals, root tracking, and chain-mixing diagnostics.
+- **Symmetry-first `block2`-style compilation & drop-in PyTorch composition.** Compile lattices and RHF/UHF/GHF/DHF integrals (`nqs_torch.pyscf`) under exact Abelian and double-group symmetries; any deterministic `torch.nn.Module` (`int64[batch, sites] -> logψ[batch]`) plugs into ED, VMC, `ExcitedVMC`, and `TDVP` without subclassing.
+- **FP64 reference accuracy with measured GPU acceleration.** Default `float64` / `complex128` precision with dynamic `MemoryPolicy` workspace planning, bit-packed deduplication, Triton cofactors, CUDA subwarp complex LU, and prefix-tree attention—delivering **1.26–1.29×** on SA-NNBF VMC / Marginal NES, **1.84–1.89×** on SA-Transformer Marginal NES, and **3.59–3.88×** on complex Fourier SA-NNBF on 2× RTX 4090 D (FP64, Fe₂S₂).
 
 ## Quick start
 
-### 1. *Ab initio* quantum chemistry (spin-adapted ground-state VMC)
+### 1. *Ab initio* quantum chemistry (spin-adapted ground-state VMC + audit)
 
-Extract active-space integrals from PySCF (or pass NumPy/FCIDUMP arrays directly), enforce exact $SU(2)$ singlet symmetry ($S = 0$) with `SpinAdaptedNNBF`, and optimize with `MinSR` + `AdamW`:
+Extract active-space integrals via the public `nqs_torch.pyscf` interface (or pass NumPy/FCIDUMP arrays directly), enforce exact $SU(2)$ symmetry with `SpinAdaptedNNBF`, optimize with `MinSR` + `AdamW`, and certify on fresh physical samples with `vmc.audit(...)`:
 
 ```python
 import torch
@@ -37,12 +39,21 @@ driver.set_symmetry_groups("U1Fermi", "U1")
 driver.initialize_system(ncas, target=driver.Q(n_elec, ms2))
 H = driver.get_qc_hamiltonian(h1e=h1e, g2e=g2e, ecore=ecore)
 
-model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(64,))
+model = SpinAdaptedNNBF(H.space, two_s=0, hidden_sizes=(64,), decomposition="spin_quadrature")
 state = MCState(MetropolisSampler(H.space, n_chains=64), model, n_samples=1024, seed=42)
 optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-2)
-VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(diag_shift=1e-2)).run(100)
+vmc = VMC(H, state=state, optimizer=optimizer, preconditioner=MinSR(diag_shift=1e-2))
+vmc.run(100)
 
-print("VMC:", state.expect(H).real.item(), "ED:", H.diagonalize(k=1).eigenvalues.item())
+report = vmc.audit(n_samples=4096, seed=99, measure_spin=True)
+print(
+    "Audit E:",
+    report.values[0],
+    "±",
+    report.half_widths[0],
+    "ED:",
+    H.diagonalize(k=1).eigenvalues.item(),
+)
 ```
 
 ### 2. Custom lattice Hamiltonian with any PyTorch `nn.Module`
@@ -87,7 +98,7 @@ vmc.run(10)
 print(state.expect(H).real.item())
 ```
 
-See the complete runnable scripts in [`examples/`](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md#runnable-examples).
+See all 24 complete runnable scripts in [`examples/`](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md#runnable-examples).
 
 ## Requirements
 
@@ -125,20 +136,19 @@ From a repository checkout, install with `pip install .` (or `'.[pyscf,tensor-ne
 
 All wavefunctions consume `int64[batch, sites]` configurations and return $\log\psi(x)$ (`float64` for positive states or `complex128` $\log|\psi(x)| + i\phi(x)$).
 
-- **Spin-adapted & unrestricted neural backflow (`SpinAdaptedNNBF`, `NNBF`).** Configuration-dependent Slater determinants with multi-orbital-set expansions (`n_orbital_sets`), electron/hole duality, and exact Fourier, Gauss–Jacobi `spin_quadrature`, Gauss–Legendre `singlet_quadrature`, `real_interpolation`, or `projected_cp` Clebsch–Gordan spin eigenfunctions. ([SA-NNBF VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/spin_adapted_vmc.py))
-- **Finite-group 1D symmetry projection (`SymmetryProjected`).** Recommended wrapper projecting any single-state model onto 1D unitary irreps of lattice translations/point groups, molecular orbital phases (`AbelianPG`), and $S_z = 0$ spin-flip parity with a single-forward pure-diagonal fast path. ([Lattice projection](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/symmetry_projected.py) · [QC projection](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/symmetry_projected_qc.py))
-- **Autoregressive decoders (`Transformer`, `RNN`, `MPSRNN`, `Autoregressive`, `AutoregressiveMixture`, `MLPPhase`).** Causal Born factorizations with dynamic-programming Abelian symmetry masking, MPS-seeded recurrences, posterior mixtures, and autocorrelation-free IID or counted-tree sampling. ([Autoregressive VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/autoregressive_vmc.py))
-- **Tensor networks & hybrids (`TensorNetworkWavefunction`, `ProductWavefunction`, `NeuralTensorNetwork`).** Differentiable `quimb` MPS/PEPS, multiplicative TN × NN correlators, attention-corrected tensors, open-PEPS `boundary_chi` contraction, exact sector-projected MPS sampling, and `symmray` block-sparse networks. ([Hybrid TN + NN VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tensor_network_vmc.py))
-- **Reference ansätze & zero-subclassing hooks (`Slater`, `MultiSlater`, `RBM`, `Jastrow`).** Built-in reference states plus external adapter dispatch via `nqs_torch.wavefunction`. ([Wavefunctions guide](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/models.md) · [Custom VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_vmc.py))
+- **Spin-adapted & unrestricted neural backflow (`SpinAdaptedNNBF`, `NNBF`).** Configuration-dependent Slater determinants with `n_orbital_sets`, electron/hole duality, and exact analytic Gauss–Jacobi **`spin_quadrature`** (high-spin & singlet sectors with up to 2× fewer spin terms than real interpolation and no auxiliary orbitals), `"fourier"`, `"singlet_quadrature"`, `"real_interpolation"`, or `"projected_cp"`. ([SA-NNBF VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/spin_adapted_vmc.py) · [Models guide](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/models.md#real-spin-quadrature))
+- **Spin-adapted & causal autoregressive decoders (`SpinAdaptedTransformer`, `Transformer`, `RNN`, `MPSRNN`, `AutoregressiveMixture`, `MLPPhase`).** Exact $SU(2)$ coherent Clebsch–Gordan autoregressive sampling (`SpinAdaptedTransformer`), four-state molecular Transformers with suffix symmetry masking, MPS-seeded recurrences, posterior mixtures, and IID / counted-tree sampling. ([Spin-adapted Transformer](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/spin_adapted_transformer.py) · [Molecular Transformer](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/molecular_transformer.py) · [Autoregressive VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/autoregressive_vmc.py))
+- **Finite-group 1D symmetry projection (`SymmetryProjected`).** Recommended wrapper projecting any single-state model onto 1D unitary irreps of lattice permutations, molecular orbital phases (`AbelianPG`), and $S_z = 0$ spin-flip parity with a single-forward pure-diagonal fast path. ([Lattice projection](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/symmetry_projected.py) · [QC projection](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/symmetry_projected_qc.py))
+- **Tensor networks, hybrids, & custom hooks (`TensorNetworkWavefunction`, `ProductWavefunction`, `NeuralTensorNetwork`, `Slater`, `RBM`, `Jastrow`).** Differentiable `quimb` MPS/PEPS, open-PEPS `boundary_chi`, exact sector-projected MPS sampling, `symmray` block-sparse networks, and zero-subclassing `nqs_torch.wavefunction` adapters. ([Hybrid TN + NN VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tensor_network_vmc.py) · [Custom VMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_vmc.py))
 
-### Hamiltonians, solvers, excited states, & dynamics
+### Hamiltonians, excited states, auditing, & dynamics
 
-- **Lattice, molecular, and relativistic Hamiltonians.** Compile custom multi-site operator strings or Slater–Condon Hamiltonians from RHF, UHF, GHF, and no-pair DHF integrals, or plug in external packed row providers via `@prepare_rows`. ([Hubbard](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/hubbard_2d.py) · [RHF/UHF/GHF/DHF](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/qc_hamiltonian.py) · [Custom rows](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_rows.py))
+- **Lattice, molecular, and relativistic Hamiltonians.** Compile custom multi-site operator strings or Slater–Condon Hamiltonians from RHF, UHF, GHF, and no-pair DHF integrals (`nqs_torch.pyscf`), or plug in external packed row providers via `@prepare_rows`. ([Hubbard](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/hubbard_2d.py) · [RHF/UHF/GHF/DHF](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/qc_hamiltonian.py) · [Custom rows](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_rows.py))
 - **Sparse exact diagonalization & batched local energy.** Solve low-lying eigenpairs on CPU (SciPy ARPACK) or single/multi-GPU (restarted block Rayleigh–Ritz) and evaluate $E_{\mathrm{loc}}(x)$ via `exact`, `semistochastic`, `systematic`, or heat-bath `direct` estimators. ([Molecular ED](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/molecular_ed.py) · [Local energy](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/local_energy.md))
-- **Ground-state VMC, natural gradients, & runtime control.** Combine customizable Metropolis, parallel-tempering, or autoregressive samplers with `SR`, `MinSR`, `MatrixFreeSR`, coupled `AdamSR` / `MARCH`, and `DIIS`, backed by `MemoryPolicy` budgets, opt-in mixed precision, and atomic HDF5 checkpoints. ([Memory budgets](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/memory_budget_vmc.py) · [Mixed precision](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/mixed_precision_vmc.py) · [Custom sampler](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/custom_sampler.py))
-- **Excited states (`NES`, `OverlapPenalty`, `JointPenalty`) & post-VMC readout.** Compute low-lying spectra via sequential deflation, equal-weight / root-weighted / marginal-Born Natural Excited States (`NES`), or `JointPenalty`, with block-jackknife `estimate_subspace` diagnostics and opt-in frozen-state `OneStepLanczos` and `ModelSpaceRefinement` (`MSR`) post-processing. ([NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/nes_sa_nnbf.py) · [Weighted NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/weighted_nes.py) · [Marginal NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/marginal_nes.py) · [Joint penalty](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/joint_penalty.py) · [Lanczos](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/one_step_lanczos.py) · [MSR](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/model_space_refinement.py))
-- **Real- and imaginary-time TDVP / tVMC.** Integrate projective McLachlan dynamics under static, smooth $H(t)$, or quenched Hamiltonians on `FullSumState` (adaptive RK23/RK45) or `MCState` (`ResampleEachStage`, `ReweightWithinStep`) with isolated measurement RNG streams. ([TDVP](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tdvp.py) · [tVMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tvmc.py))
+- **Excited states led by Marginal NES (`NES`, `DirectAR`, `OverlapPenalty`, `JointPenalty`).** Practical multi-state optimization via **Marginal NES** (`NES(born_estimator="marginal")`, supporting `SpinAdaptedNNBF` and `SpinAdaptedTransformer` with `AutoregressiveBorn` rejection / independence-MH sampling, `DirectAR`, `coalesce_rows`, and weighted roots), plus sequential deflation, `JointPenalty`, and opt-in `OneStepLanczos` / `ModelSpaceRefinement` readout. ([Marginal NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/marginal_nes.py) · [AR Marginal NES & DirectAR](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/ar_marginal_nes.py) · [Weighted NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/weighted_nes.py) · [NES](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/nes_sa_nnbf.py) · [Joint penalty](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/joint_penalty.py))
+- **Independent scientific auditing (`vmc.audit`, `audit_subspace`).** Frozen-parameter Ritz spectra, excitation gaps, $\langle S^2\rangle$, block-jackknife covariance and joint Bonferroni intervals, root tracking (`reference_states`), mixing diagnostics, and optional raw observation retention. ([Independent auditing guide](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/audit.md))
+- **Ground-state VMC, TDVP / tVMC, & runtime control.** Combine Metropolis, `ParallelTempering`, or autoregressive samplers with `SR` / `MinSR` / `MatrixFreeSR` / `AdamSR` / `MARCH` / `DIIS`, projective McLachlan `TDVP` / `tVMC`, `MemoryPolicy`, `PrecisionPolicy`, `runtime_info()`, and transactional HDF5 checkpoints. ([Memory budgets](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/memory_budget_vmc.py) · [Mixed precision](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/mixed_precision_vmc.py) · [TDVP](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tdvp.py) · [tVMC](https://github.com/Yxwxwx/nqs.torch/blob/main/examples/tvmc.py))
 
 ## Documentation
 
-Explore tutorials, example recipes, and topic guides in [docs/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md) (English) and [docs/zh/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.md) (简体中文).
+Explore tutorials, all 24 runnable examples, and topic guides in [docs/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/README.md) (English) and [docs/zh/README.md](https://github.com/Yxwxwx/nqs.torch/blob/main/docs/zh/README.md) (简体中文).

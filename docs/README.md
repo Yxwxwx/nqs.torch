@@ -11,7 +11,7 @@
 
 ## Runnable examples
 
-The standalone scripts in `examples/` run out of the box on CPU (and automatically use CUDA or `torchrun` multi-worker execution where supported). Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` for PySCF and `quimb` integrations.
+All 24 standalone scripts in `examples/` run out of the box on CPU (and automatically use CUDA or `torchrun` multi-worker execution where supported). Run `python examples/hubbard_2d.py` from the repository root, or install `pip install '.[pyscf,tensor-network]'` for PySCF and `quimb` integrations.
 
 | Scientific task | Standalone scripts | Optional extra |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ The standalone scripts in `examples/` run out of the box on CPU (and automatical
 | Finite-group symmetry projection (lattice momentum, `AbelianPG` & spin-flip) | [symmetry_projected.py](../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../examples/symmetry_projected_qc.py) | — |
 | Opt-in post-VMC refinement (`OneStepLanczos`, `ModelSpaceRefinement`) | [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
 | Autoregressive ground-state VMC (`Transformer`, `RNN`, `MPSRNN`) | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` (`--model mps-rnn` only) |
-| Four-state and spin-adapted Transformers, marginal NES and Direct AR | [molecular_transformer.py](../examples/molecular_transformer.py) · [spin_adapted_transformer.py](../examples/spin_adapted_transformer.py) · [ar_marginal_nes.py](../examples/ar_marginal_nes.py) | — |
+| Strictly spin-adapted `SpinAdaptedTransformer`, molecular Transformer, & AR Marginal NES / `DirectAR` | [spin_adapted_transformer.py](../examples/spin_adapted_transformer.py) · [molecular_transformer.py](../examples/molecular_transformer.py) · [ar_marginal_nes.py](../examples/ar_marginal_nes.py) | — |
 | Hybrid `quimb` MPS × neural correlator VMC | [tensor_network_vmc.py](../examples/tensor_network_vmc.py) | `tensor-network` |
 | Real-time quench dynamics (FullSum `TDVP` & Monte Carlo `tVMC`) | [tdvp.py](../examples/tdvp.py) · [tvmc.py](../examples/tvmc.py) | — |
 | Custom PyTorch ansatz, custom Metropolis rule, & packed `@prepare_rows` | [custom_vmc.py](../examples/custom_vmc.py) · [custom_sampler.py](../examples/custom_sampler.py) · [custom_rows.py](../examples/custom_rows.py) | — |
@@ -42,9 +42,9 @@ The standalone scripts in `examples/` run out of the box on CPU (and automatical
 
 | Topic | Guide |
 | --- | --- |
-| Built-in ansätze, `SpinAdaptedNNBF`, and `nqs_torch.wavefunction` adapters | [Wavefunction models and extension points](models.md) |
+| Built-in ansätze, `SpinAdaptedNNBF` (`spin_quadrature`), `SpinAdaptedTransformer`, & `nqs_torch.wavefunction` | [Wavefunction models and extension points](models.md) |
 | Finite-group 1D symmetry projection (`SymmetryProjected`, recommended for lattice & QC sectors) | [Finite-group symmetry projection](symmetry_projected.md) |
-| `Transformer`, `RNN`, `MPSRNN`, `AutoregressiveMixture`, `MLPPhase`, and counted-tree sampling | [Autoregressive wavefunctions](autoregressive.md) |
+| `SpinAdaptedTransformer`, `Transformer`, `RNN`, `MPSRNN`, `AutoregressiveMixture`, & tree sampling | [Autoregressive wavefunctions](autoregressive.md) |
 | `TensorNetworkWavefunction`, `NeuralTensorNetwork`, PEPS `boundary_chi`, and MPS sampling | [Tensor-network and hybrid wavefunctions](tensor_network.md) |
 
 ### 3. Solvers, VMC, excited states, dynamics, and post-processing
@@ -55,8 +55,8 @@ The standalone scripts in `examples/` run out of the box on CPU (and automatical
 | `exact`, `semistochastic`, `systematic`, and heat-bath `direct` local-energy estimators | [Batch local energy](local_energy.md) |
 | Sector-aware Metropolis proposals, `ParallelTempering`, Born draws, and chain diagnostics | [Samplers](sampler.md) |
 | Ground-state `VMC`, `SR` / `MinSR` / `MatrixFreeSR`, `AdamSR` / `MARCH` / `DIIS`, and CI-VMC | [Variational Monte Carlo](vmc.md) |
-| Sequential deflation, joint `NES` (weighted & marginal Born), `JointPenalty`, and Ritz statistics | [Excited states and multi-state VMC](excited_states.md) |
-| Frozen measurements, block covariance, all gaps and root tracking | [Independent energy measurements](audit.md) |
+| Practical excited states: **Marginal NES**, `AutoregressiveBorn`, `DirectAR`, `OverlapPenalty`, & `JointPenalty` | [Excited states and multi-state VMC](excited_states.md) |
+| Independent scientific auditing (`vmc.audit`), block-jackknife CIs, gaps, & root tracking | [Independent scientific auditing](audit.md) |
 | Opt-in single-state one-step Lanczos post-processing (`OneStepLanczos`) | [One-step Lanczos post-processing](one_step_lanczos.md) |
 | Opt-in model-space Rayleigh–Ritz readout (`ModelSpaceRefinement`) | [Model-space refinement](model_space_refinement.md) |
 | Real- and imaginary-time FullSum `TDVP`, Monte Carlo `tVMC`, and quenches | [Time-dependent variational principle (TDVP / tVMC)](tdvp.md) |

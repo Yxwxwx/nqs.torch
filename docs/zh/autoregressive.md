@@ -49,25 +49,26 @@ VMC(H, state=state, optimizer=torch.optim.Adam(model.parameters(), lr=1e-3)).run
 - **MPS 初始化矩阵递推（`MPSRNN`）。** `MPSRNN(H.space, mps, edges=[(0, 3)])` 将开边界 `quimb` MPS 右正则化后作为递推初值，并以零初值引入长程前向边（[Wu et al.](https://arxiv.org/abs/2507.19276)）。扇区内的 MPS 初值精确重现原 MPS 的归一化振幅与相位；若需对未适配 MPS 做全局扇区投影抽样，请使用 [开边界 MPS 精确抽样](tensor_network.md#开边界-mps-精确抽样)。
 - **归一化密度后验混合（`AutoregressiveMixture`）。** `AutoregressiveMixture(H.space, [decoder_a, decoder_b], weights=(3, 1))` 构造 Born 密度为凸组合 $0.75\,P_a + 0.25\,P_b$ 的正波函数（丢弃各分量相位，并在 `"iid"` 与 `"tree"` 抽样中按前缀动态更新各分量的后验权重）。
 
-### 四态空间轨道
+### 四态分子 Transformer
 
-[分子 Transformer 示例](../../examples/molecular_transformer.py) 将空、α、β 和双占编码为 0、1、2、3。BOS 与右移输入保证每一步只看到前缀。归一化前，后缀可达性表排除无法满足粒子数、自旋投影与所选点群的分支。该模型允许不同总自旋。
-
-[公开的固定分子配方](https://arxiv.org/abs/2609.02929) 使用四头 Pre-LN 解码器、四倍宽 GELU 前馈层和零 dropout。示例用 `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` 在完整 one-hot 组态上单独计算相位。这是库内独立实现，未使用跨分子预训练。
+[examples/molecular_transformer.py](../../examples/molecular_transformer.py) 将每个空间轨道的占据编码为 `0=空, 1=α, 2=β, 3=双占`，采用四头 Pre-LN 因果解码器并搭配全构型相位网络 `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")`（参考 [公开架构](https://arxiv.org/abs/2609.02929)）。归一化前，后缀可达性表精确屏蔽非法分支以严格保持 $(N_e, 2S_z)$ 与已声明的 `AbelianPG` 点群不可约表示（总自旋 $S$ 不受约束）。
 
 ### 固定总自旋的行列式抽样
 
-[SpinAdaptedTransformer 示例](../../examples/spin_adapted_transformer.py) 使用标准交错的空间轨道基，要求固定粒子数和 $2M$。传入 `two_s=2*S`，并使用与总自旋对易的 Hamiltonian。先抽取三值空间占据 $a$，前缀表只允许存在合法补全的分支，包含已选择的点群扇区。完整空间串的末态输出归一化的复自旋耦合系数 $c$，单占轨道按序耦合。自旋串 $\sigma$ 的条件概率为 $|(C c)_\sigma|^2$，一维块也保留相位。额外依赖自旋串的任意相位会破坏自旋纯度。
+`SpinAdaptedTransformer` 提供与 `SpinAdaptedNNBF` 互补的**严格 $SU(2)$ 自旋适配自回归路线**——同时守恒总自旋 $S$、粒子数 $N_e$、自旋投影 $2M$ 与点群对称性，并支持基态 VMC 与多态 `ExcitedVMC` 中的直接归一化物理构型抽样（[examples/spin_adapted_transformer.py](../../examples/spin_adapted_transformer.py)、[examples/ar_marginal_nes.py](../../examples/ar_marginal_nes.py)）：
 
-若不同头的空间占据分布几乎分离，可用 `spatial_prior=ε` 将学习到的空间概率与固定分布混合。固定分布在每个前缀的合法下一步中等概率选择。默认值为零。开启后波函数本身会改变，抽样和任意行求值都使用同一混合概率，振幅取其平方根，自旋条件态保持相干。这可能改善重叠，也会给低概率构型分配质量，无法保证每批样本都能确定边际估计量。
+```python
+from nqs_torch.models import SpinAdaptedTransformer
+from nqs_torch.sampler import AutoregressiveSampler
 
-当很多物理行共享同一空间占据时，复数 MinSR 可先对自旋系数求导，再用固定的实线性映射恢复缩放后的行列式雅可比。每个占据需要求导的值数取物理行数和自旋空间维数中的较小者。投影保留所有物理行之间的交叉项。抽样、Hamiltonian 作用和可训练参数量都不变。
+model = SpinAdaptedTransformer(H.space, two_s=0, d_model=16, n_layers=2, tail_hidden=32)
+sampler = AutoregressiveSampler(H.space, method="tree", validate=True)
+batch, _ = sampler.sample(model, n_samples=4096)  # 直接抽取精确归一化单重态行列式
+```
 
-`AutoregressiveSampler` 返回物理行列式，`2 * batch.log_psi.real` 是逐行对数概率，树模式另返回重数。该模型实现 `sample_physical_rows`，只在内部对空间占据做逐位条件抽样。用 `model.amplitude(x)` 取得包含零节点导数的原始振幅。`execution="auto"` 在兼容的批次中对空间串去重，`execution="torch"` 可用于逐行对照。构建时若完整自旋基超出 `memory_budget_bytes` 将显式失败。即使高填充时也沿用电子表象，无需调用者翻转粒子或补费米相位。
-
-符合条件的 FP64 推理批次可在不同空间串之间共享前缀。只有一个合法后继时，该步的对数概率为零。末层可以跳过这个位置的查询，同时保留后续位置要用的键和值。每个完整空间串仍单独计算自旋耦合系数。
-
-在 Ada GPU（SM 8.9）上，前缀树可用剩余推理工作区加速 FP64 稠密投影。内核把输入拆成有符号字节进行整数矩阵乘，对尺度异常或严重抵消的结果用 FP64 重算。自定义线性层仍会执行自己的前向方法。形状不匹配或工作区不足时沿用 PyTorch。
+- **相干 Clebsch–Gordan 自旋耦合。** 三值因果解码器在精确后缀对称掩码下先抽取空间占据 $a$，再输出顺序耦合自旋基 $C$ 下的归一化复系数 $c$，按条件概率 $|(Cc)_\sigma|^2$ 相干抽取自旋串 $\sigma$（即使一维自旋块也保留物理相位；高填充时沿用电子表象，无需粒子—空穴变换）。
+- **支撑正则化（`spatial_prior`）。** 可选 `spatial_prior=ε`（默认 `0.0`）在归一化波函数内部将学习到的空间概率与前缀均匀合法分布混合（抽样与振幅求值均使用同一混合分布的平方根），用于改善高度分离支撑上的重叠。
+- **前缀树注意力与压缩自旋 MinSR。** 在 `execution="auto"` 下，兼容的 FP64 推理批次跨空间占据共享公共前缀（启用动态前沿 Triton 内核与 Ada SM89 受预算约束的 FP64 投影），复数 `MinSR` 对共享占据的自旋系数仅求导一次并经固定实线性映射还原行列式 Jacobian（`execution="torch"` 强制走逐行参考路径）。
 
 ## 稳定早期相位与振幅训练
 

@@ -49,25 +49,26 @@ Swap any decoder below while keeping the exact same `AutoregressiveSampler` and 
 - **MPS-initialized matrix recurrence (`MPSRNN`).** `MPSRNN(H.space, mps, edges=[(0, 3)])` right-canonicalizes an open-boundary `quimb` MPS seed and adds zero-initialized long-range forward edges ([Wu et al.](https://arxiv.org/abs/2507.19276)). An in-sector MPS reproduces exact normalized MPS amplitudes and phases; for global sector projection of an unadapted MPS, see [exact MPS sampling](tensor_network.md#sampling-an-open-boundary-mps).
 - **Posterior mixtures of normalized decoders (`AutoregressiveMixture`).** `AutoregressiveMixture(H.space, [decoder_a, decoder_b], weights=(3, 1))` forms a positive wavefunction whose Born density is the normalized convex combination $0.75\,P_a + 0.25\,P_b$ (discarding component phases and updating prefix posterior weights dynamically across both `"iid"` and `"tree"` sampling).
 
-### Four-state spatial orbitals
+### Four-state molecular Transformer
 
-The [molecular Transformer example](../examples/molecular_transformer.py) encodes empty, alpha, beta and double occupation as 0, 1, 2 and 3. A start token and right shift ensure each prediction sees only its prefix. Before normalization, a suffix reachability table masks choices that cannot satisfy particle number, spin projection and any selected point group. Total spin can vary.
-
-Following the [published architecture](https://arxiv.org/abs/2609.02929), this fixed-molecule example uses a four-head pre-norm decoder, GELU feed-forward layers of width four times the embedding size and no dropout. A separate `MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` acts on complete one-hot configurations. This independent implementation uses no cross-molecule pretraining.
+[examples/molecular_transformer.py](../examples/molecular_transformer.py) encodes each spatial orbital as `0=empty, 1=alpha, 2=beta, 3=double` with a four-head pre-norm causal decoder (`MLPPhase(H.space.dims, hidden_sizes=(32,) * 4, activation="relu")` for global sign/phase, following [the published architecture](https://arxiv.org/abs/2609.02929)). Before normalization, a suffix reachability table masks illegal transitions to conserve exact $(N_e, 2S_z)$ and any declared `AbelianPG` irrep (total spin $S$ remains unconstrained).
 
 ### Sampling determinants at fixed total spin
 
-The [SpinAdaptedTransformer example](../examples/spin_adapted_transformer.py) uses interleaved spatial orbitals at fixed particle number and $2M$. Set `two_s=2*S` and use a Hamiltonian that conserves total spin. The ternary decoder draws spatial occupations $a$ subject to an exact suffix constraint, including any selected point group. After the last token, the network outputs normalized complex coefficients $c$ in a sequentially coupled spin basis. The conditional probability of spin string $\sigma$ is $|(C c)_\sigma|^2$. Even one-dimensional blocks retain a phase. An extra arbitrary spin-dependent phase can break spin purity.
+`SpinAdaptedTransformer` provides a **strictly $SU(2)$ spin-adapted autoregressive route**—complementing `SpinAdaptedNNBF`—that conserves total spin $S$, electron number $N_e$, spin projection $2M$, and point-group symmetry while supporting exact direct Born sampling across VMC and multi-state `ExcitedVMC` ([examples/spin_adapted_transformer.py](../examples/spin_adapted_transformer.py), [examples/ar_marginal_nes.py](../examples/ar_marginal_nes.py)):
 
-For sharply separated spatial supports, `spatial_prior=ε` mixes the learned spatial probability with a fixed distribution that chooses uniformly among legal next occupations at each prefix. The default is zero. The mixture changes the normalized wavefunction itself. Both sampling and row evaluation use its square root, with the same coherent conditional spin state. It can improve overlap at the cost of assigning mass to unlikely configurations. It cannot guarantee an identifiable empirical marginal estimator.
+```python
+from nqs_torch.models import SpinAdaptedTransformer
+from nqs_torch.sampler import AutoregressiveSampler
 
-When many rows share an occupation, complex MinSR can differentiate its spin coefficients once and reconstruct the scaled determinant Jacobian by a fixed real linear map. For each occupation the number of differentiated values is the smaller of its row count and its spin dimension. The projection keeps cross terms between all physical rows. This optimization leaves sampling, the Hamiltonian action and the number of trainable parameters unchanged.
+model = SpinAdaptedTransformer(H.space, two_s=0, d_model=16, n_layers=2, tail_hidden=32)
+sampler = AutoregressiveSampler(H.space, method="tree", validate=True)
+batch, _ = sampler.sample(model, n_samples=4096)  # exact normalized singlet determinants
+```
 
-`AutoregressiveSampler` returns physical determinants and their log probabilities `2 * batch.log_psi.real`, with multiplicities in tree mode. The model implements `sample_physical_rows` and keeps sitewise spatial probabilities internal. Use `model.amplitude(x)` for raw derivatives at nodes. With `execution="auto"`, compatible batches share identical spatial strings. Use `execution="torch"` for rowwise comparison. Construction fails explicitly if the complete coupled basis exceeds `memory_budget_bytes`. The model uses electrons even at high filling, so callers need no particle-hole conversion or extra sign.
-
-For eligible FP64 inference batches, the Transformer shares prefixes across spatial occupations. A prefix with one legal successor contributes zero log probability. The last block skips that query but retains the key and value for later tokens. Every complete string still produces its own spin coefficients.
-
-On Ada GPUs (SM 8.9), the prefix tree can use spare inference workspace for dense FP64 projections. It splits inputs into signed bytes for integer matrix products and recomputes ill-scaled or cancellation-sensitive outputs in FP64. Custom linear layers still run their own forward methods. Ineligible shapes and tight budgets use PyTorch.
+- **Coherent Clebsch–Gordan spin coupling.** A ternary causal decoder draws spatial occupations $a$ under an exact suffix symmetry mask, then emits normalized complex coefficients $c$ in a sequentially coupled spin basis $C$ so spin strings $\sigma$ are sampled coherently with conditional probability $|(Cc)_\sigma|^2$ (retaining physical phases even on 1D blocks; no particle-hole conversion is needed at high filling).
+- **Support regularization (`spatial_prior`).** Optional `spatial_prior=ε` (default `0.0`) mixes the learned spatial distribution with a uniform legal-prefix distribution inside the normalized wavefunction itself (both sampling and evaluation use its square root) to improve overlap on sharply separated supports.
+- **Prefix-tree attention & compressed spin MinSR.** Under `execution="auto"`, compatible FP64 inference batches share common prefixes across spatial occupations (with Triton dynamic frontier kernels and Ada SM89 workspace-bounded FP64 projections), and complex `MinSR` differentiates shared-occupation spin coefficients once and reconstructs determinant Jacobians via a fixed real linear map (`execution="torch"` forces the rowwise reference path).
 
 ## Stabilizing early sign and amplitude training
 

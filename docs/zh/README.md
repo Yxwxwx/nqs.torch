@@ -11,7 +11,7 @@
 
 ## 可运行示例
 
-`examples/` 下的独立脚本均可直接在 CPU 上开箱运行（并在可用时自动支持 CUDA 或 `torchrun` 多进程并行）。可在仓库根目录执行 `python examples/hubbard_2d.py`；涉及 PySCF 或 `quimb` 的脚本可通过 `pip install '.[pyscf,tensor-network]'` 启用。
+`examples/` 下的全部 24 个独立脚本均可直接在 CPU 上开箱运行（并在可用时自动支持 CUDA 或 `torchrun` 多进程并行）。可在仓库根目录执行 `python examples/hubbard_2d.py`；涉及 PySCF 或 `quimb` 的脚本可通过 `pip install '.[pyscf,tensor-network]'` 启用。
 
 | 计算任务 | 独立脚本 | 可选依赖 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@
 | 有限群对称性投影（格点动量、`AbelianPG` 与自旋反转） | [symmetry_projected.py](../../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../../examples/symmetry_projected_qc.py) | — |
 | 按需开启的后处理精化（`OneStepLanczos`、`ModelSpaceRefinement`） | [one_step_lanczos.py](../../examples/one_step_lanczos.py) · [model_space_refinement.py](../../examples/model_space_refinement.py) | — |
 | 自回归基态 VMC（`Transformer`、`RNN`、`MPSRNN`） | [autoregressive_vmc.py](../../examples/autoregressive_vmc.py) | 仅 `--model mps-rnn` 需要 `tensor-network` |
-| 四值分子 Transformer、自旋适配 Transformer 及其边际 NES 与 Direct AR | [molecular_transformer.py](../../examples/molecular_transformer.py) · [spin_adapted_transformer.py](../../examples/spin_adapted_transformer.py) · [ar_marginal_nes.py](../../examples/ar_marginal_nes.py) | — |
+| 严格自旋适配 `SpinAdaptedTransformer`、分子 Transformer 与 AR Marginal NES / `DirectAR` | [spin_adapted_transformer.py](../../examples/spin_adapted_transformer.py) · [molecular_transformer.py](../../examples/molecular_transformer.py) · [ar_marginal_nes.py](../../examples/ar_marginal_nes.py) | — |
 | 混合 `quimb` MPS × 神经关联因子 VMC | [tensor_network_vmc.py](../../examples/tensor_network_vmc.py) | `tensor-network` |
 | 实时淬火动力学（全求和 `TDVP` 与抽样 `tVMC`） | [tdvp.py](../../examples/tdvp.py) · [tvmc.py](../../examples/tvmc.py) | — |
 | 自定义 PyTorch 波函数、自定义 Metropolis 提案与位压缩 `@prepare_rows` | [custom_vmc.py](../../examples/custom_vmc.py) · [custom_sampler.py](../../examples/custom_sampler.py) · [custom_rows.py](../../examples/custom_rows.py) | — |
@@ -42,9 +42,9 @@
 
 | 主题 | 文档 |
 | --- | --- |
-| 内置模型、`SpinAdaptedNNBF` 与 `nqs_torch.wavefunction` 扩展接口 | [波函数模型与扩展接口](models.md) |
+| 内置模型、`SpinAdaptedNNBF`（`spin_quadrature`）、`SpinAdaptedTransformer` 与 `nqs_torch.wavefunction` | [波函数模型与扩展接口](models.md) |
 | 有限群一维对称性投影（`SymmetryProjected`，格点与量子化学对称扇区推荐默认开启） | [有限群对称性投影](symmetry_projected.md) |
-| `Transformer`、`RNN`、`MPSRNN`、`AutoregressiveMixture`、`MLPPhase` 与计数树抽样 | [Autoregressive 波函数](autoregressive.md) |
+| `SpinAdaptedTransformer`、`Transformer`、`RNN`、`MPSRNN`、`AutoregressiveMixture` 与计数树抽样 | [Autoregressive 波函数](autoregressive.md) |
 | `TensorNetworkWavefunction`、`NeuralTensorNetwork`、PEPS `boundary_chi` 与 MPS 抽样 | [Tensor network 与混合波函数](tensor_network.md) |
 
 ### 3. 求解器、VMC、激发态、动力学与后处理
@@ -55,8 +55,8 @@
 | `exact`、`semistochastic`、`systematic` 与 heat-bath `direct` 局域能量估计器 | [批量 local energy](local_energy.md) |
 | 扇区感知 Metropolis 提案、`ParallelTempering`、Born 抽样与链收敛诊断 | [Sampler](sampler.md) |
 | 基态 `VMC`、`SR` / `MinSR` / `MatrixFreeSR`、`AdamSR` / `MARCH` / `DIIS` 与 CI-VMC | [Variational Monte Carlo](vmc.md) |
-| 顺序正交惩罚、联合 `NES`（加权与边际 Born）、`JointPenalty` 与 Ritz 统计诊断 | [激发态与多态 VMC](excited_states.md) |
-| 独立测量、分块协方差、全部能隙与态追踪 | [独立能量测量](audit.md) |
+| 实用激发态求解：**Marginal NES**、`AutoregressiveBorn`、`DirectAR`、`OverlapPenalty` 与 `JointPenalty` | [激发态与多态 VMC](excited_states.md) |
+| 独立科学审计（`vmc.audit`）、分块 jackknife 区间、全部能隙与物理根追踪 | [独立科学审计](audit.md) |
 | 单基态一步 Lanczos 后处理（`OneStepLanczos`，默认关闭、按需开启） | [单基态一步 Lanczos 后处理](one_step_lanczos.md) |
 | 模型空间 Rayleigh–Ritz 读出（`ModelSpaceRefinement`，默认关闭、按需开启） | [模型空间后处理读出](model_space_refinement.md) |
 | 实/虚时间 FullSum `TDVP`、Monte Carlo `tVMC` 与淬火演化 | [含时变分原理（TDVP / tVMC）](tdvp.md) |

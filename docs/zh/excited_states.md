@@ -5,16 +5,16 @@
 `nqs.torch` 提供与具体 ansatz 解耦的格点与电子结构激发态求解框架，在同一多态基础设施上支持三条变分路线：
 
 - **路线 A（`OverlapPenalty` / `SubspaceProjectorPenalty`）** — 针对存储隔离冻结低能态（`FrozenState`）逐态顺序正交惩罚。
-- **路线 B（`NES`）** — 联合 Natural Excited States 子空间优化，最小化 $\operatorname{Tr}(S^{-1}H)$，支持等权迹、按根有序加权 `root_weights` 与单行边际 `born_estimator="marginal"` 估计器。
-- **边际估计与根权重。** `NES(born_estimator="marginal", root_weights=(2., 1., 1.), energy_reduction="mean")` 优化 $(2E_0+E_1+E_2)/3$。`mean` 的分母始终为根数 $K$。若要加权平均，可传归一化权重与 `"sum"`。权重按白化矩阵厄米部分的 Ritz 能量升序排列，作用于正交补残差。Born 测度、行积分权、弱边分配和 Grassmann 度量不变。有限样本力是总体导数的代入估计，`relative_antihermitian` 记录白化矩阵反厄米部分的相对范数。不可分辨的根需要相同权重。
+- **路线 B（`NES` 与 **Marginal NES**）** — 联合 Natural Excited States 子空间优化，最小化 $\operatorname{Tr}(S^{-1}H)$；**`NES(born_estimator="marginal")`** 是面向大分子激发态的推荐实用路线，通过单行包含权同时支持 `SpinAdaptedNNBF` 与 `SpinAdaptedTransformer`（`AutoregressiveBorn` / `DirectAR`）。
 - **路线 C（`JointPenalty`）** — 多头同时优化，结合成对归一化重叠惩罚、`AdaptiveAlpha` 动态调度及可选总自旋惩罚。
 
 ## 快速上手
 
 ```bash
+python examples/marginal_nes.py         # 推荐首选：SA-NNBF Marginal NES（FCIDUMP 可选）
+python examples/ar_marginal_nes.py      # SpinAdaptedTransformer AR Marginal NES 与 DirectAR
 python examples/nes_sa_nnbf.py          # H2 双根单重态 NES vs FCI（需 pyscf）
 python examples/weighted_nes.py         # H4 / O2 三根有序加权单重态 NES（需 pyscf）
-python examples/marginal_nes.py         # 三根边际 Born NES（零额外依赖；FCIDUMP 可选）
 python examples/joint_penalty.py        # Hubbard 双根单重态 JointPenalty（零额外依赖）
 ```
 
@@ -58,13 +58,13 @@ print(audit.values, audit.half_widths, audit.issues)
 
 `ExcitedVMC` 在独立态列表（`StateCollection`）与共享骨干多头模型（`SharedBackboneStates`）上保持单态合同（`int64[B, L] -> logψ[B]`）不变：
 
-| 能力 | 普通 `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `Transformer` / `RNN` / `MPSRNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
+| 能力 | 普通 `nn.Module` | `NNBF` / `SpinAdaptedNNBF` | `SpinAdaptedTransformer` / `Transformer` / `RNN` | `TensorNetworkWavefunction` / `NeuralTensorNetwork` |
 | --- | --- | --- | --- | --- |
-| 路线 A（`OverlapPenalty`）、路线 B（`NES`）与路线 C（`JointPenalty`） | 支持 | 支持 | 支持 | 支持 |
+| 路线 A（`OverlapPenalty`）、路线 B（`NES` / `DirectAR`）与路线 C（`JointPenalty`） | 支持 | 支持 | 支持 | 支持 |
 | 实数与复数（`float64` / `complex128`） | 支持 | 支持 | 支持 | 支持 |
-| 节点安全 `amplitude(x, log_scale=...)` | 可选（节点处必需） | 支持 | 有限 log-softmax | 支持（含节点因子实现 `amplitude` 时） |
-| 精确 AR 混合提案（`ar_mixture` / `ar_mh`） | 否 | 否 | 支持（配全支撑 guide） | 仅开边界 MPS（不含 `ProductWavefunction`） |
-| 严格总自旋 $S^2$ 守恒 | 仅固定 $M_S$ | `SpinAdaptedNNBF` | 仅固定 $M_S$ | 仅自旋适配基底配自旋不变关联因子 |
+| 节点安全 `amplitude(x, log_scale=...)` | 可选（节点处必需） | 支持 | 支持（`SpinAdaptedTransformer` / 有限 log-softmax） | 支持（含节点因子实现 `amplitude` 时） |
+| 精确 AR 抽样（`AutoregressiveBorn`、`ar_mixture`、`ar_mh`） | 否 | 否 | 支持 | 仅开边界 MPS（不含 `ProductWavefunction`） |
+| 严格总自旋 $S^2$ 守恒 | 仅固定 $M_S$ | `SpinAdaptedNNBF` | `SpinAdaptedTransformer` | 仅自旋适配基底配自旋不变关联因子 |
 | 共享骨干（`SharedBackboneStates`）、多卡 `MinSR` 与 HDF5 续算 | 支持 | 支持 | 支持 | 支持 |
 
 ### 多空间轨道组自旋适配回流（`n_orbital_sets`）
@@ -92,30 +92,21 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 
 - **基础迹目标（`NES()`）。** 在 `ExactSum()` 下仅求值 $\mathcal{D} \times K$ 个物理振幅（不枚举 $\mathcal{D}^K$ 元组）并通过 $(I - P_{\mathrm{sub}})\partial_\mu\Psi\,S^{-1/2}$ 正交投影切空间；在 `NESMetropolis` 下抽样 `[B, K, L]` 元组批次（`coalesce_tuples=True` 压缩重复无权 Born 元组；`energy_reduction="mean"` 将损失、力与度量同步除以 $K$，等效阻尼满足 $\lambda_{\mathrm{mean}} = \lambda_{\mathrm{sum}}/K$）。
 - **有序根权重（`root_weights`）。** 传入严格为正的权重（建议非递增） `NES(root_weights=(1.5, 1.0, 0.5))` 可在优化联合子空间的同时按能量升序固定各物理根（[examples/weighted_nes.py](../../examples/weighted_nes.py)），诊断字典记录加权 `objective_value`、无权 `raw_trace` 与逐根 `root_energies`。
-- **边际 Born 单行估计器（`born_estimator="marginal"`）。** 配合 `NESMetropolis(mode="born")` 时，`NES(born_estimator="marginal", adaptive_draws=...)` 直接利用 $NK$ 个物理行的单行包含概率 $f_x S^{-1} f_x^\dagger$ 重建重叠矩阵 $S$（差全局常数因子），避免在残差中对每个随机元组求逆（[examples/marginal_nes.py](../../examples/marginal_nes.py)）。若跨元组的物理行张成空间掉秩，求解器会显式报错（`marginal_residual`），此时应增加独立链数 `n_chains` 或改用默认 `"tuple"` 估计器；配合 `action_method="systematic"` 时开启 `adaptive_draws=True` 可向小振幅行倾斜更多弱边抽样并严格无偏重加权。
+- **边际 Born 单行估计器（`born_estimator="marginal"`，推荐）。** 配合 `NESMetropolis(mode="born")` 或 `AutoregressiveBorn` 时，`NES(born_estimator="marginal", adaptive_draws=..., coalesce_rows=...)` 直接利用 $NK$ 个物理行的单行包含概率 $f_x S^{-1} f_x^\dagger$ 重建重叠矩阵 $S$（差全局常数因子），避免在残差中对每个随机元组求逆（[examples/marginal_nes.py](../../examples/marginal_nes.py)）。若跨元组的物理行张成空间掉秩，求解器会显式报错（`marginal_residual`），此时应增加独立链数 `n_chains` 或改用默认 `"tuple"` 估计器；配合 `action_method="systematic"` 时开启 `adaptive_draws=True` 可向小振幅行倾斜更多弱边抽样并严格无偏重加权。
+- **非等权边际 NES（实验性 / 尚未系统验证）。** 同时传入 `root_weights` 与 `born_estimator="marginal"`（例如 `NES(born_estimator="marginal", root_weights=(2.0, 1.0, 1.0), energy_reduction="mean")`）可将权重施加在白化矩阵厄米部分的升序 Ritz 根上，同时保持 Born 测度与 Grassmann 度量不变（`relative_antihermitian` 监控反厄米误差；简并簇内需使用相同权重）。*注：非等权 Marginal NES 已完整实现，但尚未开展专门的大规模收敛基准验证，实际使用时请配合 `vmc.audit(...)` 独立核验。*
 
-### 自回归 Born 抽样与直接积分
+### 自回归 Born 抽样（`AutoregressiveBorn`）、`DirectAR` 与 `coalesce_rows`
 
-各头分别归一化时，可按[三个单重态示例](../../examples/ar_marginal_nes.py)搭配 `NES(born_estimator="marginal")`。一个样本是完整的 $K$ 行元组。`AutoregressiveBorn(method="rejection")` 从均匀混合分布 $q(x)=\sum_r |\psi_r(x)|^2/K$ 独立提议各行，按逐行归一化后振幅矩阵的行列式模方接受。平均接受率是 $K!\det(S)/K^K$。各头近似平行时容易耗尽 `max_proposals`（默认为本进程元组数的 256 倍），此时程序报错。`draw_method="tree"` 会在计数展开后随机打乱行序，再组装元组。
+对于各头独立归一化的自回归波函数（`SpinAdaptedTransformer`、`Transformer`、`RNN`），[examples/ar_marginal_nes.py](../../examples/ar_marginal_nes.py) 在固定每步 192 条物理行下对比了四种抽样路线：
 
-拒绝抽样时，`proposal_margin` 可以按预计成功数的标准差给每轮提议留出余量。例如设为 `3.0` 可用额外候选换取更少的解码调用。采样器仍按原序保留先接受的元组，分块和提议总数上限依然生效。默认值为零。更改参数会改变随机数消耗，检查点记录此设置。
+| `--sampler` | 抽样器与目标泛函 | 提议与更新规则 | 每步样本 |
+| --- | --- | --- | --- |
+| `local` | `NESMetropolis(mode="born")` + Marginal `NES` | 以纯 Born 元组分布为目标的局部 Metropolis 移动 | 64 元组 |
+| `rejection` | `AutoregressiveBorn(method="rejection")` + Marginal `NES` | 从均匀混合 $q(x) = \frac{1}{K}\sum_r|\psi_r(x)|^2$ 独立抽行并按行归一化行列式模方拒绝接受（可选 `proposal_margin=3.0` 减少解码轮数） | 64 元组 |
+| `metropolis`（默认） | `AutoregressiveBorn(method="metropolis", row_updates=3)` + Marginal `NES` | 拒绝抽样初始化 + 每链随机替换 3 行的 AR 混合独立提议 MH 更新 | 64 元组 |
+| `direct` | `GuidedMixture(mode="ar_mixture", guide_strength=0.0)` + `DirectAR()` | 直接在独立物理行上按 $n_x/(BKq(x))$ 积分，跳过元组构造与重叠矩阵拟合 | 192 行 |
 
-`AutoregressiveBorn(method="metropolis", row_updates=3)` 以拒绝抽样初始化，每次调用从混合分布提出三次单行替换，每次随机选行。逐行归一化后行列式模方之比已包含提议概率修正。链跨步保留，每步重算当前密度，相邻样本可能相关。
-
-直接积分时用 `objective=DirectAR()`、`sampling=GuidedMixture(mode="ar_mixture", guide_strength=0.)` 和 `n_samples=B*K`，物理行数与 $B$ 个元组相同。这个等权目标在独立物理行上按 $n_x/(BKq(x))$ 积分，$n_x$ 是出现次数。它跳过元组构造和重叠矩阵形状估计，有限批结果与边际 NES 可能不同。
-
-运行 `python examples/ar_marginal_nes.py --sampler rejection`，在四站点 Hubbard 链上训练三个单重态。示例每步保留 192 条物理行，最后用独立全求和读取能量和自旋。
-
-| `--sampler` | 提议与更新 | 每步保留 |
-|---|---|---|
-| `local` | 以纯 Born 元组分布为目标的局部 Metropolis 移动 | 64 个元组 |
-| `rejection` | 用 AR 独立提出各行，按行列式接受 | 64 个元组 |
-| `metropolis`（默认） | 每条链随机选行替换三次，采用 AR 提议和 MH 校正 | 64 个元组 |
-| `direct` | 从 AR 混合分布独立抽样，用 `DirectAR` 积分 | 192 行 |
-
-只有前三种方式拟合边际行权。保留行数相同时，提议次数和有效独立样本数仍可能相差很大。例中的五步只演示接口，正式计算还要检查链的混合与训练收敛。
-
-行列式重复较多时，可以在边际 `NES` 或 `DirectAR` 上设置 `coalesce_rows=True`。每次出现的行都保留各自的算符作用，求导时投影到每个不同构型的一行，保持力和 SR 正规方程不变。相对阻尼沿用压缩前的物理行数。各进程补齐后的数据合计不超过 8 MiB 时，先全局去重，再均分给各进程。更大的批次在各进程内去重。压缩后残差向量缩短，其范数可能改变。
+- **重复物理行导数压缩（`coalesce_rows=True`）。** 在重复行列式较多的自回归批次上，在边际 `NES` 或 `DirectAR` 上开启 `coalesce_rows=True` 会保留每次出现的原始算符作用，同时将求导投影到每个互异构型一行——严格保持力与 SR 正规方程不变，并显著缩短残差向量、降低 Jacobian 显存开销。
 
 ### 路线 C：多头联合惩罚（`JointPenalty`）
 

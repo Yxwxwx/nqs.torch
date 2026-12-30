@@ -1,8 +1,8 @@
-# Independent energy measurements
+# Independent scientific auditing (`vmc.audit`)
 
-[简体中文](zh/audit.md) · [Documentation](README.md) · [Runnable example](../examples/marginal_nes.py)
+[简体中文](zh/audit.md) · [Documentation](README.md) · [Examples](../examples/ar_marginal_nes.py)
 
-Call `audit` after the last committed step of [VMC](vmc.md) or [ExcitedVMC](excited_states.md). Every rank participates. The driver copies the wavefunction in evaluation mode, starts fresh physical sampling and leaves training chains, gradients and optimizer state untouched. The measurement uses the current parameters. A training record describes the state before its update.
+Training losses and running traces reflect pre-update parameters on correlated optimization batches. After any committed `VMC` or `ExcitedVMC` update, call `vmc.audit(...)` across all ranks to certify the **current** parameters on a fresh, isolated physical sample—without mutating training chains, gradients, optimizer moments, or training RNG streams:
 
 ```python
 from nqs_torch.sampler import GuidedMixture
@@ -13,24 +13,46 @@ report = vmc.audit(
     seed=51973,
     measure_spin=True,
 )
-print(report.seed, report.values, report.half_widths, report.issues)
-print(report.estimate.spin_squared, report.mixing)
+print("Values (roots + gaps):", report.values)
+print("95% joint half-widths:", report.half_widths)
+print("Spin squared <S²>:    ", report.estimate.spin_squared)
+print("Issues:               ", report.issues)
 ```
 
-Use `measure_spin` on a compatible spin space. Without a driver, call `nqs_torch.estimator.audit_subspace(H, states=model, ...)` with a single module, a sequence or a state collection. Supply the same `parallel` group on all workers. The default sampler is a fresh `GuidedMixture` with 2048 global draws. Pick a global count divisible by the total number of chains. Choose a seed disjoint from training or omit it to generate and record one. Replay requires the same input, parameters, partition and options.
+Without a driver, call `nqs_torch.estimator.audit_subspace(H, states=model, ...)` directly with a single module, a list of modules, or a `StateCollection` (passing the same `parallel` group, sampling settings, global `n_samples`, `seed`, and named observables on every rank; default is a fresh `GuidedMixture` with 2,048 global draws).
 
-In distributed measurements, use the same sampling method, global sample count, seed, action and statistical settings, references and named observables on every rank. The count and seed can also be omitted on every rank. Observable insertion order may differ. Each name must still refer to the same physical operator. The check compares names and settings without copying the models or operators between ranks.
+## Reading an `AuditReport`
 
-## Reading the result
+| Field | Scientific meaning |
+| --- | --- |
+| `values`, `gaps` | Ascending Ritz energies followed by all pairwise excitation gaps in Hamiltonian units (for 3 roots: $E_0, E_1, E_2, E_1{-}E_0, E_2{-}E_0, E_2{-}E_1$; `gaps` slices the gap entries). |
+| `root_covariance`, `half_widths` | Leave-one-block-out jackknife covariance across root energies (resolving the spectrum and all gaps jointly per replica) and two-sided Student intervals with Bonferroni correction over all roots and gaps (default 95% joint confidence). |
+| `estimate` | Full physical `SubspaceEstimate` containing energies, variances, `spin_squared` (when `measure_spin=True`), custom `observables`, and `sampling_diagnostics` (importance weights, rank stability, block variance dominance). |
+| `mixing`, `issues` | Per-root effective sample size and split $\hat{R}$ for the real energy influence function. Static chains, incomplete histories, or split $\hat{R} > \text{max\_r\_hat}$ (default `1.05`) are flagged in `issues` and prevent false certification. |
+| `within_tolerance` | Three-valued verdict (`True` / `False` / `None`) when `reference_energies` and `tolerance` are supplied: `True` only when diagnostics are valid and every $|e_i| + h_i \le \text{tol}$; `False` when any $|e_i| - h_i > \text{tol}$; `None` when unresolved or diagnostics fail. |
+| `tracking` | When `reference_states` are provided on the same rows, `tracking.assignment` matches reference roots to current roots by maximum total squared overlap, and `tracking.cluster_cosines` reports principal-angle subspace cosines across near-degenerate clusters. |
 
-- `estimate` holds the physical Ritz solve, variances and requested observables. For three states, `values` contains $E_0,E_1,E_2, E_1-E_0, E_2-E_0, E_2-E_1$ in Hamiltonian units. `gaps` gives the final three entries. Roots are ordered by energy.
-- `root_covariance` is the block jackknife covariance of the root energies. Each replica resolves the spectrum and forms all gaps together. `half_widths` uses two-sided Student intervals with a Bonferroni correction over all roots and gaps, at 95% joint confidence by default. This approximate interval assumes representative draws and independent blocks. It excludes training variation, systematic bias and uncertainty in a reference.
-- `mixing` gives per-root diagnostics for the real energy influence, including effective sample size and classical split R-hat where available. Check `estimate.sampling_diagnostics` for importance weights, time halves, rank loss and dominance by a single block. Static chains, incomplete histories and split R-hat above `max_r_hat` (default 1.05) can invalidate a decision. Good diagnostics cannot establish full support.
-- Supply sorted `reference_energies` and an absolute `tolerance` in the same units to test all entries. With valid diagnostics, `within_tolerance` is `True` when every absolute error plus its half width fits. It is `False` when any absolute error minus its half width exceeds tolerance. Otherwise it is `None`, including when evidence is missing. Examine `issues` and keep the reference separate from tuning.
-- Supply `reference_states` to resolve another frozen family on the same rows. `tracking.assignment` maps reference roots to current roots by maximizing total squared overlap. Near degeneracy, inspect `tracking.cluster_cosines` for the corresponding subspace. The reference states must have support under the sampling law.
+## Reference certification, root tracking, and observation replay
 
-## Replaying physical observations
+```python
+# Certify against sorted reference energies (keep references strictly outside training!)
+# and track root identity against an earlier frozen checkpoint family:
+report = vmc.audit(
+    sampling=GuidedMixture(n_chains=64, n_discard=128),
+    n_samples=8192,
+    seed=51973,
+    measure_spin=True,
+    reference_energies=[-1.13728, -0.53109],
+    tolerance=1.6e-3,
+    reference_states=previous_frozen_family,
+    retain_observations=True,
+)
+print(report.within_tolerance, report.tracking.assignment, report.tracking.cluster_cosines)
+```
 
-For small spaces use `sampling=ExactSum()` without `n_samples`. Exact enumeration with exact actions has zero sampling width. Stochastic actions on enumerated rows require independent uncertainty measurements. A supplied `MeasureBatch` is labeled `source="provided"`. You are responsible for its independence. Keep chain IDs globally unique, with one rank per chain and integer draw times. Retain unmerged observations for blocking.
+- **Small sectors (`ExactSum`).** Pass `sampling=ExactSum()` (omitting `n_samples`) for zero-sampling-width exact certification on enumerable spaces (stochastic weak-edge actions on enumerated rows still require repeated draws for uncertainty).
+- **Retaining raw observations (`retain_observations=True`).** Stores each rank's local configurations, integration weights, scaled amplitudes, and operator actions (plus a second independent action when weak edges are sampled) on `report.estimate.observations` for offline analysis or paired checkpoint comparisons.
 
-Set `retain_observations=True` to keep the local batch, integration weights, scaled amplitudes and operator actions in `estimate.observations`, including an independent second action when weak edges are sampled. Save each rank separately. These tensors remain on the model device and can be large. For matrix elements alone, use `estimate_subspace` directly.
+---
+
+Related: [AR Marginal NES example](../examples/ar_marginal_nes.py) · [Marginal NES example](../examples/marginal_nes.py) · [Excited states and multi-state VMC](excited_states.md) · [Variational Monte Carlo](vmc.md)
