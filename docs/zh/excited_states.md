@@ -153,6 +153,21 @@ objective = JointPenalty(
 - **物理行与弱边噪声。** 分布式归一化前，估计器将存档的 `MeasureBatch` 或 `TupleBatch` 移到模型设备。积分权重的有效样本数与最大权重按单次抽样计算，合并行按计数还原。若 `ExactSum` 同时启用随机弱边，`statistical_status="stochastic_action"` 表示只枚举了物理行。残差使用两次独立作用的交叉乘积。评估不确定度时需另做独立弱边重抽。
 - **版本化 HDF5 续算（`nqs-torch-excited` v2）。** `save_checkpoint` 与 `load_checkpoint` 原子保存模型权重、冻结态摘要、优化器状态、抽样/阶段配置、链与各 rank RNG 流（分阶段续算前可用 `load_checkpoint_metadata` 读取已存 `n_samples` 与 `diag_shift`）。
 
+## 四组配对消融
+
+[三根 SA-NNBF 对照示例](../../examples/nes_ablation.py)固定双对称块、最高投影 $M=S$、三个独立头、单位根权、FP64、Born 元组数、MinSR 和 AdamW 日程。第一位 R/Q 选择实数插值或自旋求积，第二位 T/M 选择普通元组或边际估计量。每组使用新进程和独立输出目录。默认运行四站点 Hubbard 开链。
+
+```bash
+for arm in RT RM QT QM; do
+    python examples/nes_ablation.py "$arm" --out "results/$arm" --seed 6151
+done
+```
+
+- 用相同的硬件、软件栈和种子运行四组。多卡用 `torchrun --standalone --nproc-per-node=2` 替换 `python`。`--tuples` 是全局批量。逐秩核对 `rank-*.jsonl` 的 `pair_id`、`initial` 参数哈希和运行环境。相同种子不保证模型更新后的马尔可夫轨迹相同。
+- `--input` 接受含 `h`、`g`、`nelec`、`ecore` 的 NPZ。可提供从输入积分独立生成的实数 `orbital_seed[轨道数, 有效自旋槽数]`。大空间使用正的 `--audit-samples`。小空间全求和时，在各审计点后的第一步，将实际传给 AdamW 的 MinSR 方向与相同参数上的全求和解对照。
+- `--reference` 只用于审计。NPZ 中的 `energies` 按物理根升序排列，可选的 `table` 是按 `H.index` 和交错电子相位排列的外部态系数。每隔 `--audit-every` 步及末步检查三根和三个能隙。默认 `--tol 0.001` 使用哈密顿量的能量单位。首次通过是离散检查点，不触发早停。缺少参照或没有通过时 `first_certified` 为空。
+- `update.seconds` 是一次完整更新的最慢秩用时。`training` 含冷启动更新，审计与精确方向检查单列。`wall` 包含初始化、检查、记录与末步保存。用 `final.h5` 和各秩的 `audit-*.pt` 复核最终模型和独立测量。
+
 ---
 
 相关文档：[NES 示例](../../examples/nes_sa_nnbf.py) · [加权 NES](../../examples/weighted_nes.py) · [边际 Born NES](../../examples/marginal_nes.py) · [联合惩罚](../../examples/joint_penalty.py) · [模型空间后处理读出](model_space_refinement.md)

@@ -18,7 +18,7 @@
 | 格点模型与纯数组分子精确对角化（ED） | [hubbard_2d.py](../../examples/hubbard_2d.py) · [molecular_ed.py](../../examples/molecular_ed.py) | — |
 | 从 PySCF 提取 RHF、UHF、GHF 与相对论 DHF 积分 | [qc_hamiltonian.py](../../examples/qc_hamiltonian.py) | `pyscf` |
 | 自旋适配 `SpinAdaptedNNBF` 基态 VMC | [spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) | `pyscf` |
-| 多态激发态 VMC（`NES`、加权 `NES`、边际 Born `NES`、`JointPenalty`） | [nes_sa_nnbf.py](../../examples/nes_sa_nnbf.py) · [weighted_nes.py](../../examples/weighted_nes.py) · [marginal_nes.py](../../examples/marginal_nes.py) · [joint_penalty.py](../../examples/joint_penalty.py) | `pyscf`（`nes_sa_nnbf`、`weighted_nes` 或 `--input FCIDUMP`） |
+| 多态激发态 VMC（`NES`、加权 `NES`、边际 Born `NES`、`JointPenalty`） | [nes_sa_nnbf.py](../../examples/nes_sa_nnbf.py) · [weighted_nes.py](../../examples/weighted_nes.py) · [marginal_nes.py](../../examples/marginal_nes.py) · [nes_ablation.py](../../examples/nes_ablation.py) · [joint_penalty.py](../../examples/joint_penalty.py) | `pyscf`（`nes_sa_nnbf`、`weighted_nes` 或 `--input FCIDUMP`） |
 | 有限群对称性投影（格点动量、`AbelianPG` 与自旋反转） | [symmetry_projected.py](../../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../../examples/symmetry_projected_qc.py) | — |
 | 按需开启的后处理精化（`OneStepLanczos`、`ModelSpaceRefinement`） | [one_step_lanczos.py](../../examples/one_step_lanczos.py) · [model_space_refinement.py](../../examples/model_space_refinement.py) | — |
 | 自回归基态 VMC（`Transformer`、`RNN`、`MPSRNN`） | [autoregressive_vmc.py](../../examples/autoregressive_vmc.py) | 仅 `--model mps-rnn` 需要 `tensor-network` |

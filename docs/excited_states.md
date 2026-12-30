@@ -153,6 +153,21 @@ objective = JointPenalty(
 - **Physical rows and edge noise.** A saved `MeasureBatch` or `TupleBatch` moves to the model device before distributed normalization. The quadrature ESS and largest weight refer to individual draws, including coalesced counts. With `ExactSum` and stochastic weak edges, `statistical_status="stochastic_action"` indicates that only the physical rows were enumerated. Residuals use two independent actions. Repeat the edge draws to assess uncertainty.
 - **Versioned HDF5 restart (`nqs-torch-excited` v2).** `save_checkpoint` and `load_checkpoint` persist weights, frozen reference digests, optimizer state, sampler/stage settings, chains, and per-rank RNG streams (`load_checkpoint_metadata` inspects saved `n_samples` and `diag_shift` prior to staged resume).
 
+## Matched four-arm comparison
+
+The [three-root SA-NNBF comparison](../examples/nes_ablation.py) fixes the two symmetric blocks, highest projection $M=S$, three independent heads, unit root weights, FP64, Born tuple count and MinSR/AdamW schedule. R/Q selects real interpolation or spin quadrature. T/M selects the tuple or marginal estimator. Each arm gets a fresh process and output directory. The default is an open four-site Hubbard chain.
+
+```bash
+for arm in RT RM QT QM; do
+    python examples/nes_ablation.py "$arm" --out "results/$arm" --seed 6151
+done
+```
+
+- Match hardware, software stack and seed across the four arms. Replace `python` with `torchrun --standalone --nproc-per-node=2` for two devices. `--tuples` is global. Check each worker's `pair_id`, `initial` parameter hash and runtime in `rank-*.jsonl`. Identical seeds allow chains to diverge after parameter updates.
+- Supply `h`, `g`, `nelec` and `ecore` in an `--input` NPZ. An optional real `orbital_seed[sites, active slots]` may be computed independently from the input integrals. Set a positive `--audit-samples` for larger sectors. With exact audits on small sectors, the first update after each audit compares the actual MinSR direction sent to AdamW against the full-sum solve at the same parameters.
+- Only the audit reads `--reference`. The NPZ holds sorted physical `energies` and optionally a coefficient `table` in `H.index` order with interleaved electron phases. Check all three roots and three gaps every `--audit-every` updates and at the last step. The default `--tol 0.001` uses Hamiltonian units. First passage refers to the first successful scheduled audit and never triggers early stopping. `first_certified` is null without a reference or a passing audit.
+- `update.seconds` measures a complete update on the slowest rank. `training` includes cold updates. Audits and exact direction checks have separate totals. `wall` also includes setup, checks, logging and final checkpoint storage. Use `final.h5` and each worker's `audit-*.pt` to revisit the final model and independent measurement.
+
 ---
 
 Related: [NES example](../examples/nes_sa_nnbf.py) · [Weighted NES](../examples/weighted_nes.py) · [Marginal NES](../examples/marginal_nes.py) · [Joint penalty](../examples/joint_penalty.py) · [Model-space refinement](model_space_refinement.md)
