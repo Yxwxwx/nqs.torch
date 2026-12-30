@@ -1,0 +1,104 @@
+name: Publish nqs.torch v0.2.0
+
+on:
+  push:
+    branches: [release/v0.2.0]
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.repository == 'Yxwxwx/nqs.torch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v0.2.0
+          persist-credentials: false
+      - name: Verify the source tag
+        run: test "$(git rev-parse HEAD)" = d712a8eb48dd393f5d2a19b17b1bb17159da5f97
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 44ed4e09bc700ca989a0097c096f39d511b84d93
+          path: packages
+          persist-credentials: false
+      - name: Verify the tested release files
+        working-directory: packages
+        run: |
+          git ls-files | sort
+          sha256sum --strict -c SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          test -f nqs_torch-0.2.0-py3-none-any.whl
+          test -f nqs_torch-0.2.0.tar.gz
+          test -f nqs_torch_kernels_legacy-0.2.0-cp312-cp312-linux_x86_64.whl
+          test -f nqs_torch_kernels_modern-0.2.0-cp312-cp312-linux_x86_64.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: github-release
+          path: |
+            packages/*.whl
+            packages/*.tar.gz
+            packages/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-core
+          path: |
+            packages/nqs_torch-0.2.0-py3-none-any.whl
+            packages/nqs_torch-0.2.0.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-release
+          path: dist
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --strict -c SHA256SUMS)
+          gh release create v0.2.0 dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --latest --title 'nqs.torch 0.2.0' --notes-file - <<'RELEASE_NOTES'
+          nqs.torch 0.2.0 adds exact real spin quadrature, a spin-adapted autoregressive Transformer, and independent measurements for ground and excited states.
+
+          - Use `SpinAdaptedNNBF(decomposition="spin_quadrature")` for the default coupling tree at any allowed spin projection. The [model guide](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/models.md) covers the supported two-block trees.
+          - Sample normalized spin-adapted determinants with `SpinAdaptedTransformer`. Compare rejection sampling, Metropolis proposals and direct integration in the [autoregressive excited-state example](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/examples/ar_marginal_nes.py).
+          - Call `VMC.audit()` or `ExcitedVMC.audit()` to evaluate a frozen model on fresh samples. Inspect Ritz energies, excitation gaps, uncertainty and chain mixing with the [audit guide](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/audit.md).
+          - Measure committed updates with `benchmark_updates`. This release improves memory planning, molecular rows, GPU determinant evaluation, autoregressive decoding and stochastic reconfiguration.
+          - Explore 24 standalone examples in the [English](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/README.md) and [Chinese](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/zh/README.md) guides.
+
+          **Upgrading**
+
+          Install the [core package](https://pypi.org/project/nqs-torch/0.2.0/) on Python 3.12 with `pip install nqs-torch==0.2.0`. The core package works without the optional native wheels.
+
+          For Linux x86-64, CPython 3.12 and PyTorch 2.14.1+cu126, use the matching 0.2.0 CUDA wheel below. Choose `legacy` for SM70 or `modern` for SM80 and SM89. GPU validation for this release used two RTX 4090 D cards (SM89). See the [native installation guide](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/native_development.md).
+
+          Code typed against `EvolutionRHS.evaluate`, `TangentSolver.solve` and `ExcitedObjective.evaluate` should pass the required inputs positionally. Plain `pytest` now selects the CPU unit suite. See the [regression commands](https://github.com/Yxwxwx/nqs.torch/blob/v0.2.0/docs/native_development.md#running-regression-checks) for full CPU and multi-GPU coverage.
+
+          [Full changelog](https://github.com/Yxwxwx/nqs.torch/compare/v0.1.3...v0.2.0)
+          RELEASE_NOTES
+
+  pypi:
+    needs: [verify, release]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/nqs-torch/0.2.0/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-core
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
