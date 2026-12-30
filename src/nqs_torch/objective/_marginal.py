@@ -65,7 +65,7 @@ def _check_row_span(f, volumes, parallel):
         )
 
 
-def _newton_fit(f, mass, parallel):
+def _newton_fit(f, mass, parallel, stats):
     """Solve the Tyler moment equation in a moving whitened basis."""
     k = f.shape[1]
     eye = torch.eye(k, device=f.device, dtype=f.dtype)
@@ -87,11 +87,16 @@ def _newton_fit(f, mass, parallel):
         t = (t + t.mH) * 0.5
         score = t - eye
         error = float(score.norm())
-        if error <= 1e-11:
+        if error <= 1e-11 and stats is None:
             return weight, i + 1, error
         if not error < float("inf"):
             raise NumericalValueError("singular marginal NES overlap")
         h = (torch.kron(t, eye) + torch.kron(eye, t.T.contiguous())) * 0.5 - c
+        if error <= 1e-11:
+            from ._tyler import newton_statistics
+
+            stats.update(before_collective(newton_statistics, h, k))
+            return weight, i + 1, error
         h.diagonal().add_(1e-10)
         x = torch.linalg.solve_ex(h, score.flatten()).result.reshape(k, k)
         x = (x + x.mH) * 0.5
@@ -102,7 +107,7 @@ def _newton_fit(f, mass, parallel):
     raise NumericalValueError("marginal NES overlap did not converge")
 
 
-def _fixed_point(f, mass, parallel):
+def _fixed_point(f, mass, parallel, stats):
     k = f.shape[1]
     gram = torch.eye(k, device=f.device, dtype=f.dtype)
     for i in range(1024):
@@ -119,6 +124,10 @@ def _fixed_point(f, mass, parallel):
         if i % 8 == 7:
             error = float(((updated - gram) @ inv).norm())
             if error <= 1e-11:
+                if stats is not None:
+                    from ._tyler import iterative_statistics
+
+                    stats.update(iterative_statistics(f, mass, gram, parallel))
                 return weight, i + 1, error
             if not error < float("inf"):
                 raise NumericalValueError("singular marginal NES overlap")
@@ -128,7 +137,7 @@ def _fixed_point(f, mass, parallel):
 
 
 @torch.no_grad()
-def marginal_rows(phi, action, scales, offsets, weights, parallel):
+def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic_rows=None):
     """Return scaled physical rows and their frozen log scales.
 
     For S = F* F the inclusion probability of x in a volume sample is
@@ -156,12 +165,17 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
     f, h, gauge, volumes = before_collective(normalize)
     _check_row_span(f, volumes, parallel)
     mass = weights.repeat_interleave(k)
+    stats = None
+    if diagnostic_rows is not None:
+        from ._tyler import row_statistics
+
+        stats = row_statistics(diagnostic_rows, mass, parallel)
     # Keep the fourth-order collective below 1 MiB and use the quadratic
     # fixed-point implementation for larger state families.
     if k**4 <= (1 << 16):
-        weight, iterations, error = _newton_fit(f, mass, parallel)
+        weight, iterations, error = _newton_fit(f, mass, parallel, stats)
     else:
-        weight, iterations, error = _fixed_point(f, mass, parallel)
+        weight, iterations, error = _fixed_point(f, mass, parallel, stats)
 
     def scale():
         root = weight.sqrt()[:, None]
@@ -171,7 +185,7 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel):
 
     return (
         *before_collective(scale),
-        dict(marginal_iterations=iterations, marginal_residual=error),
+        dict(marginal_iterations=iterations, marginal_residual=error, **(stats or {})),
     )
 
 

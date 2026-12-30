@@ -9,8 +9,16 @@ from nqs_torch.sampler import SampleBatch
 
 from ._autocorrelation import _autocorrelation
 from ._sampling import SamplingStats, sampling_statistics
+from ._sr import SRComparison, compare_sr_updates
 
-__all__ = ["EnergyStats", "SamplingStats", "energy_statistics", "sampling_statistics"]
+__all__ = [
+    "EnergyStats",
+    "SRComparison",
+    "compare_sr_updates",
+    "SamplingStats",
+    "energy_statistics",
+    "sampling_statistics",
+]
 
 
 @dataclass(frozen=True)

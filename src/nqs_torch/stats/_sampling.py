@@ -31,7 +31,7 @@ class SamplingStats:
     status: str
 
 
-def _coverage(x, mass, parallel):
+def _configuration_masses(x, mass, parallel):
     def merge(rows, weights):
         unique, group = torch.unique(rows, dim=0, return_inverse=True)
         return unique, weights.new_zeros(len(unique)).scatter_add_(0, group, weights)
@@ -43,7 +43,12 @@ def _coverage(x, mass, parallel):
         rows = parallel.gather_vector(rows.flatten(), tuple(n * x.shape[1] for n in counts))
         weights = parallel.gather_vector(weights, counts)
         rows, weights = before_collective(merge, rows.view(-1, x.shape[1]), weights)
-    return len(rows), 1.0 / weights.square().sum().item()
+    return weights
+
+
+def _coverage(x, mass, parallel):
+    weights = _configuration_masses(x, mass, parallel)
+    return len(weights), 1.0 / weights.square().sum().item()
 
 
 def _ordered(samples, observations):

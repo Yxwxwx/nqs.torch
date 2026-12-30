@@ -251,8 +251,30 @@ def test_weakly_mixed_columns(distributed_device):
     offsets = f.real.new_tensor([125.0, -104.0]) * torch.arange(len(ids), device=device)[:, None]
     scales = offsets[:, None, :] + f.real.new_tensor([-300.0, 260.0])[None, :, None]
     a, b, gauge, info = marginal_rows(
-        f[ids] * (-scales).exp(), hv[ids] * (-scales).exp(), scales, offsets, prob[part], parallel
+        f[ids] * (-scales).exp(),
+        hv[ids] * (-scales).exp(),
+        scales,
+        offsets,
+        prob[part],
+        parallel,
+        diagnostic_rows=ids.reshape(-1, 1),
     )
+    # Independent Pauli coordinates on traceless Hermitian 2 x 2 directions.
+    u = torch.linalg.qr(f).Q
+    inc = u.abs().square().sum(1)
+    r, t = (u / inc.sqrt()[:, None]).unbind(1)
+    xy = 2 * r * t.conj()
+    axes = torch.stack([xy.real, xy.imag, r.abs().square() - t.abs().square()], 1)
+    spectrum = torch.linalg.eigvalsh(
+        torch.eye(3, device=device) - 0.5 * axes.T @ (inc[:, None] * axes)
+    )
+    assert info["marginal_tyler_curvature"] == pytest.approx(float(spectrum[0]), rel=1e-6)
+    assert info["marginal_tyler_condition"] == pytest.approx(
+        float(spectrum[-1] / spectrum[0]), rel=1e-6
+    )
+    assert info["marginal_unique_rows"] == 4
+    assert info["marginal_max_inclusion"] == pytest.approx(float(inc.max()))
+    assert info["marginal_effective_rows"] == pytest.approx(float(4 / inc.square().sum()))
     assert info["marginal_iterations"] < 32
     assert info["marginal_residual"] <= 1e-11
     torch.testing.assert_close(a, f[ids.flatten()] * (-gauge).exp(), atol=1e-11, rtol=1e-11)
@@ -273,7 +295,20 @@ def test_marginal_fit_workspace(distributed_device):
         frames = torch.stack((eye, torch.linalg.qr(eye + 1 / k).Q))
         a = frames[parallel.rank :: parallel.size]
         mass = a.new_full((len(a),), 0.5)
-        result, _, _, _ = marginal_rows(a, a, a.new_zeros(k), None, mass, parallel)
+        rows = torch.arange(2 * k, device=a.device).reshape(2, k)[parallel.rank :: parallel.size]
+        result, _, _, info = marginal_rows(
+            a, a, a.new_zeros(k), None, mass, parallel, diagnostic_rows=rows.reshape(-1, 1)
+        )
+        assert info["marginal_unique_rows"] == 2 * k
+        if k == 1:
+            assert info["marginal_tyler_condition"] is None
+        else:
+            assert info["marginal_tyler_method"] == "krylov_estimate"
+            # The nontrivial response eigenvalues are shared by the Gram of
+            # the row projectors. One eigenvalue is the discarded scale.
+            response = 0.5 * (frames.flatten(0, 1) @ frames.flatten(0, 1).T).square()
+            expected = 1 - float(torch.linalg.eigvalsh(response)[-2])
+            assert info["marginal_tyler_curvature"] == pytest.approx(expected, rel=0.02)
         torch.testing.assert_close(parallel.sum_(result.T @ result), eye)
         if k > 1:
             a = eye[None].clone()

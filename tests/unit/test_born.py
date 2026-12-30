@@ -38,6 +38,19 @@ def test_exact_measures_force_and_metric():
     active = w > 1e-24
     born = MultiState(H.space, model=f, sampling=AutoregressiveBorn())
     born.set_fixed_batch(TupleBatch(x[rows[active]], w[active].log(), weights=w[active]))
+    detailed = NES(born_estimator="marginal", marginal_diagnostics=True)
+    report = detailed.evaluate(H, born)
+    quiet = detailed.evaluate(H, born, diagnostics=False)
+    torch.testing.assert_close(report.force, quiet.force, rtol=0, atol=0)
+    assert "marginal_max_inclusion" not in quiet.diagnostics
+    assert report.diagnostics["marginal_tyler_method"] == "eigh"
+    assert report.diagnostics["marginal_tyler_condition"] >= 1
+    mass = torch.zeros_like(q).scatter_add_(0, rows.flatten(), (w / w.sum()).repeat_interleave(2))
+    assert report.diagnostics["marginal_unique_rows"] == int((mass > 0).sum())
+    assert report.diagnostics["marginal_max_inclusion"] == pytest.approx(float(mass.max()))
+    assert report.diagnostics["marginal_effective_rows"] == pytest.approx(
+        float(4 / mass.square().sum())
+    )
     vector = torch.randn_like(ref.force)
     assert ref.tangent is not None
     for obj, state in [(NES(born_estimator="marginal"), born), (DirectAR(), physical)]:
@@ -175,3 +188,47 @@ def test_replica_motion_ignores_single_observations_and_zero_weights():
 
     empty = replace(ordered, weights=torch.zeros(6)).local_support_counts()
     assert not any(empty.values())
+
+
+def test_sr_update_error_accounts_for_correlated_force_and_metric_changes():
+    from nqs_torch.stats import compare_sr_updates
+
+    rng = np.random.default_rng(45)
+    a, b = rng.normal(size=(2, 8, 12))
+    h, ref = a.T @ a, b.T @ b
+    g, f = rng.normal(size=(2, 12))
+    args = dict(reference_force=torch.from_numpy(f), reference_metric=torch.from_numpy(ref))
+    for shift in (0.001, 0.03, 0.5):
+        step = compare_sr_updates(
+            torch.from_numpy(g), torch.from_numpy(h), diag_shift=shift, **args
+        )
+        exact = -np.linalg.solve(ref + shift * np.eye(len(f)), f)
+        measured = -np.linalg.solve(h + shift * np.eye(len(g)), g)
+        # These shifted rank-deficient problems can have very small individual
+        # components. Check both vector error and the unscaled normal equations.
+        for d, expected, matrix, rhs in (
+            (step.update, measured, h, g),
+            (step.reference, exact, ref, f),
+        ):
+            assert np.linalg.norm(d.numpy() - expected) < 1e-11 * np.linalg.norm(expected)
+            assert np.linalg.norm(
+                (matrix + shift * np.eye(12)) @ d.numpy() + rhs
+            ) < 1e-11 * np.linalg.norm(rhs)
+        np.testing.assert_allclose(
+            step.metric_change + step.force_change, measured - exact, rtol=1e-9, atol=1e-9
+        )
+        assert step.cosine == pytest.approx(
+            np.dot(exact, measured) / np.linalg.norm(exact) / np.linalg.norm(measured)
+        )
+    zero = compare_sr_updates(
+        torch.zeros(3),
+        torch.eye(3),
+        reference_force=torch.zeros(3),
+        reference_metric=torch.zeros(3, 3),
+        diag_shift=0.5,
+    )
+    assert zero.relative_error is None and zero.cosine is None
+    with pytest.raises(ValueError, match="symmetric"):
+        compare_sr_updates(
+            torch.from_numpy(g), torch.from_numpy(np.tril(h)), diag_shift=0.1, **args
+        )

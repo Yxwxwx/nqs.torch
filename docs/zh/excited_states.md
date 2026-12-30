@@ -95,6 +95,14 @@ $$\mathcal{L}_k = \frac{\langle\psi|\hat{H}|\psi\rangle}{N} + \sum_{j<k}\beta_j\
 - **边际 Born 单行估计器（`born_estimator="marginal"`，推荐）。** 配合 `NESMetropolis(mode="born")` 或 `AutoregressiveBorn` 时，`NES(born_estimator="marginal", adaptive_draws=..., coalesce_rows=...)` 直接利用 $NK$ 个物理行的单行包含概率 $f_x S^{-1} f_x^\dagger$ 重建重叠矩阵 $S$（差全局常数因子），避免在残差中对每个随机元组求逆（[examples/marginal_nes.py](../../examples/marginal_nes.py)）。若跨元组的物理行张成空间掉秩，求解器会显式报错（`marginal_residual`），此时应增加独立链数 `n_chains` 或改用默认 `"tuple"` 估计器；配合 `action_method="systematic"` 时开启 `adaptive_draws=True` 可向小振幅行倾斜更多弱边抽样并严格无偏重加权。
 - **非等权边际 NES（实验性 / 尚未系统验证）。** 同时传入 `root_weights` 与 `born_estimator="marginal"`（例如 `NES(born_estimator="marginal", root_weights=(2.0, 1.0, 1.0), energy_reduction="mean")`）可将权重施加在白化矩阵厄米部分的升序 Ritz 根上，同时保持 Born 测度与 Grassmann 度量不变（`relative_antihermitian` 监控反厄米误差；简并簇内需使用相同权重）。*注：非等权 Marginal NES 已完整实现，但尚未开展专门的大规模收敛基准验证，实际使用时请配合 `vmc.audit(...)` 独立核验。*
 
+### 冻结批次的稳定性分析
+
+使用 `NES(born_estimator="marginal", marginal_diagnostics=True)` 并打开步骤诊断。跨进程合并相同行后输出 `marginal_unique_rows`、`marginal_max_inclusion`、`marginal_effective_rows`。每行继承其所在元组的质量。各行包含率 $p_x$ 之和为 $K$，有效物理行数定义为 $K^2/\sum_x p_x^2$，度量行覆盖的集中程度。自相关仍需从有序链估计。
+
+`marginal_tyler_curvature` 和 `marginal_tyler_condition` 是剔除整体尺度后的最小曲率和最大最小曲率比。`marginal_tyler_method` 区分无岭项的 Newton 谱（`eigh`）、大状态数下最多 24 步的矩阵自由估计（`krylov_estimate`）和无形状自由度的标量情形。Krylov 估计可能漏掉极端方向。无法定义的条件数为 `None`。诊断不改变拟合、断点或优化器。
+
+对小规模冻结批次，在各个绝对阻尼下调用 `nqs_torch.stats.compare_sr_updates(g, G, reference_force=g0, reference_metric=G0, diag_shift=shift)`。输入应在同一实参数坐标系中，例如两份设计矩阵行空间的共同正交基。`force_change` 与 `metric_change` 两向量之和为更新误差，内积反映彼此的抵消。大模型应避免显式生成稠密参数度量。
+
 ### 自回归 Born 抽样（`AutoregressiveBorn`）、`DirectAR` 与 `coalesce_rows`
 
 对于各头独立归一化的自回归波函数（`SpinAdaptedTransformer`、`Transformer`、`RNN`），[examples/ar_marginal_nes.py](../../examples/ar_marginal_nes.py) 在固定每步 192 条物理行下对比了四种抽样路线：

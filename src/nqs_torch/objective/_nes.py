@@ -56,6 +56,9 @@ class NES:
       identifiable up to one global scale.
     - ``adaptive_draws=True`` redistributes systematic weak draws toward
       smaller physical rows for the marginal Born estimator.
+    - ``marginal_diagnostics=True`` reports global physical-row coverage and
+      scale-free Tyler curvature when diagnostics are enabled. This readout
+      does not affect the fit or checkpoint compatibility.
     - ``root_weights`` gives positive weights in ascending physical energy order.
     - ``energy_reduction='sum'`` (default) sums weighted roots; ``'mean'`` divides
       objective, force, and metric consistently by K (matching Grassmann normalization).
@@ -78,6 +81,7 @@ class NES:
         born_estimator: Literal["tuple", "marginal"] = "tuple",
         root_weights: Iterable[float] | torch.Tensor | None = None,
         adaptive_draws: bool = False,
+        marginal_diagnostics: bool = False,
     ):
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
@@ -95,6 +99,11 @@ class NES:
         if adaptive_draws and born_estimator != "marginal":
             raise ValueError("adaptive_draws requires marginal Born NES")
         self.adaptive_draws = adaptive_draws
+        if not isinstance(marginal_diagnostics, bool):
+            raise TypeError("marginal_diagnostics must be a bool")
+        if marginal_diagnostics and born_estimator != "marginal":
+            raise ValueError("marginal_diagnostics requires marginal Born NES")
+        self.marginal_diagnostics = marginal_diagnostics
 
         self.root_weights = None
         self._count = None
@@ -287,7 +296,13 @@ class NES:
 
         if self.born_estimator == "marginal":
             phi, action, scales, info = marginal_rows(
-                Phi_det, B_det, tuple_scales, col_offsets, weights, parallel
+                Phi_det,
+                B_det,
+                tuple_scales,
+                col_offsets,
+                weights,
+                parallel,
+                diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
             )
             return evaluate_subspace(
                 self,
