@@ -188,11 +188,12 @@ def test_singlet_quadrature(distributed_device):
 
 
 @pytest.mark.distributed
-def test_marginal_sample_gram(distributed_device, monkeypatch):
+@pytest.mark.parametrize("estimator", ["tuple", "marginal"])
+def test_born_sample_gram(distributed_device, monkeypatch, estimator):
     import torch.distributed as dist
 
     from nqs_torch.gradient._amplitude import ColumnGram
-    from nqs_torch.objective import NES, _marginal
+    from nqs_torch.objective import NES, _affine_gram
     from nqs_torch.optimizer import solve_natural_gradient
     from nqs_torch.sampler import NESMetropolis, TupleBatch
     from nqs_torch.vqs import MultiState
@@ -248,7 +249,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
         take = (masses > masses.max() * 1e-20).nonzero().flatten()
         take = take[parallel.rank :: parallel.size]
         state.set_fixed_batch(TupleBatch(x[combos[take]], masses[take].log(), weights=masses[take]))
-        obj = NES(born_estimator="marginal", energy_reduction="mean")
+        obj = NES(born_estimator=estimator, energy_reduction="mean")
         ev = obj.evaluate(op, state, need_tangent=True)
         t = ev.tangent
         assert t is not None and t.replicated_gram_fn is not None
@@ -260,12 +261,13 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             -1, width
         )
         assert t.replicated_gram_fn(counts, 1) is None
-        monkeypatch.setattr(_marginal, "use_column_gram", lambda *a: k == 3)
+        monkeypatch.setattr(_affine_gram, "use_column_gram", lambda *a: k == 3)
         g = t.replicated_gram_fn(counts, 1 << 28)
         torch.testing.assert_close(g, design @ design.T, atol=1e-10, rtol=1e-10)
         gram, lift = prepare(counts, 1 << 28)
-        assert isinstance(gram, ColumnGram) == (k == 3)
-        if k == 3:
+        structured = estimator == "marginal" and k == 3
+        assert isinstance(gram, ColumnGram) == structured
+        if structured:
             dense_bytes = 24 * sum(counts) ** 2
             blocks_bytes = 8 * k * (sum(counts) // k) ** 2
             limited = prepare(counts, dense_bytes + blocks_bytes - 1)
@@ -296,7 +298,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
         if device.type == "cuda":
-            from nqs_torch.objective import _nes_subspace
+            from nqs_torch.objective import _nes_born, _nes_subspace
 
             class ExternalModule(torch.nn.Module):
                 real_amplitudes = amplitude_supports_matrix_scale = True
@@ -338,20 +340,20 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
             assert 0 < plan["factor_workspace_bytes"] <= plan["local_solver_budget_bytes"]
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    _nes_subspace,
+                    _nes_subspace if estimator == "marginal" else _nes_born,
                     "parameter_vjp_from_output",
                     lambda *args: pytest.fail("redundant VJP"),
                 )
                 shared = obj.evaluate(op, single, need_tangent=True)
                 torch.testing.assert_close(shared.force, ev.force, atol=1e-10, rtol=1e-10)
-                factors = _marginal.amplitude_derivative_factors
+                factors = _affine_gram.amplitude_derivative_factors
 
                 def no_recompute(model):
                     return required(factors(model))._replace(
                         evaluate=lambda *a, **kw: pytest.fail("repacked")
                     )
 
-                patch.setattr(_marginal, "amplitude_derivative_factors", no_recompute)
+                patch.setattr(_affine_gram, "amplitude_derivative_factors", no_recompute)
                 fast = solve_natural_gradient(
                     solver,
                     force=shared.force,
@@ -362,7 +364,7 @@ def test_marginal_sample_gram(distributed_device, monkeypatch):
                 torch.testing.assert_close(fast.direction, ref, atol=1e-9, rtol=1e-9)
             plan["factor_workspace_bytes"] = 1
             with monkeypatch.context() as patch:
-                patch.setattr(_marginal, "amplitude_derivative_factors", no_recompute)
+                patch.setattr(_affine_gram, "amplitude_derivative_factors", no_recompute)
                 slow = obj.evaluate(op, single, need_tangent=True)
                 torch.testing.assert_close(slow.force, ev.force, atol=1e-10, rtol=1e-10)
 

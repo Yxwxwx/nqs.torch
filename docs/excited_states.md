@@ -145,6 +145,7 @@ objective = JointPenalty(
 ## Natural-gradient solvers, workspace planning, and atomic steps
 
 - **Built-in and custom tangent solvers.** `ExcitedVMC` pairs `SR`, `MinSR` (replicated Cholesky, factored multi-head Schur/Chebyshev or `"refine32"` solves verified against full FP64 shifted residuals, multi-GPU `"sharded"` CG, or zero-Gram implicit dual CG), or `MatrixFreeSR` with PyTorch optimizers or `BoundedSGD`. Stateless custom solvers can also plug into `ExcitedVMC(preconditioner=...)` by implementing `solve_tangent(...) -> SolveResult` and collective-free `tangent_workspace(sizes, rows, samples, ranks)`.
+- **Real Born NES with independent heads.** Replicated MinSR can reuse affine amplitude derivatives across the force, Gram and parameter update. Tuple NES contracts each head with the inverse transpose of the sampled amplitude matrix, then centers the weighted scores over all ranks. Marginal NES projects the physical columns against the sampled subspace before mixing them. Shared parameters, complex amplitudes, unsupported heads or a tight workspace retain the existing solver paths.
 - **Collective-free preflight and transactional steps (`atomic_step=True`).** `MultiState` preflights rank-local peak memory before collectives; every `step()` snapshots parameters, buffers, optimizer state, chains, and RNGs, retrying bounded `NumericalFailure` events deterministically and rolling back all ranks immediately on exceptions.
 
 ## Independent subspace evaluation and HDF5 checkpoints

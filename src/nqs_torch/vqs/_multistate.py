@@ -392,7 +392,8 @@ class MultiState:
         # Replicated factors can reuse the event window once the row action has completed.
         factor_workspace = 0
         if (
-            layout.marginal
+            layout.tuples
+            and getattr(self.sampling, "mode", None) == "born"
             and action.events
             and preconditioner is not None
             and getattr(preconditioner, "_replicated_tangent", False)

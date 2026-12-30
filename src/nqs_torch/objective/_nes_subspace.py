@@ -21,8 +21,9 @@ from nqs_torch.gradient._amplitude import (
     realify_residual,
 )
 
+from ._affine_gram import affine_gram
 from ._column_gram import complex_column_gram
-from ._marginal import coalesce_subspace_rows, subspace_gram
+from ._marginal import coalesce_subspace_rows
 from ._nes_common import (
     _root_projector,
     _tuple_scale_slice,
@@ -122,16 +123,16 @@ def evaluate_subspace(
 
     gram = factored_force = None
     if need_tangent and marginal is not None and not work_dtype.is_complex:
-        gram, factored_force = subspace_gram(
+        gram, factored_force = affine_gram(
             family,
             layout,
             x,
             col_scales,
             psi_det,
-            S_inv_sqrt,
             scale_factor,
             parallel,
             chunk_size,
+            whitening=S_inv_sqrt,
         )
 
     if need_tangent and (marginal is not None or direct) and work_dtype.is_complex:

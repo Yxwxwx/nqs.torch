@@ -333,6 +333,7 @@ class NES:
                 scale_factor,
                 need_tangent=need_tangent,
                 diagnostics=diagnostics,
+                factor_workspace=getattr(state, "_factor_workspace", 0),
             )
 
         return evaluate_guided(

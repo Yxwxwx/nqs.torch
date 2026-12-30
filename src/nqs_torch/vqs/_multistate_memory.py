@@ -22,7 +22,6 @@ class _BatchLayout:
     columns: int
     complex_design: bool
     tuples: bool
-    marginal: bool
 
     @property
     def design_rows(self) -> int:
@@ -90,7 +89,7 @@ def batch_layout(state, H, objective, params, n_samples, n_ref) -> _BatchLayout:
     # Each scalar determinant has one residual. Marginal and physical rows carry all K columns.
     multi = physical or exact or (tuples and marginal)
     units, columns = (rows, k) if multi else (local, 1)
-    return _BatchLayout(size, rows, units, columns, bool(complex_design), tuples, marginal)
+    return _BatchLayout(size, rows, units, columns, bool(complex_design), tuples)
 
 
 @dataclass(frozen=True)

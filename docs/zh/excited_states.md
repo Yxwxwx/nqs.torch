@@ -145,6 +145,7 @@ objective = JointPenalty(
 ## 自然梯度求解器、显存预检与事务级原子步
 
 - **内置与自定义切空间求解器。** `ExcitedVMC` 可将 `SR`、`MinSR`（复制 Cholesky、经完整 FP64 位移残差校验的多头因子化 Schur/Chebyshev 或 `"refine32"` 求解、多卡 `"sharded"` CG 或零 Gram 隐式对偶 CG）或 `MatrixFreeSR` 与标准 PyTorch 优化器及 `BoundedSGD` 组合。无状态自定义求解器亦可实现 `solve_tangent(...) -> SolveResult` 与无集体通信的 `tangent_workspace(sizes, rows, samples, ranks)` 直接传入 `ExcitedVMC(preconditioner=...)`。
+- **实数独立头的 Born NES。** 复制式 MinSR 可在力、Gram 矩阵和参数更新之间复用仿射层的振幅导数。元组 NES 将各头导数与采样振幅矩阵的逆转置收缩，再按全局权重跨进程中心化。边际 NES 先投影到采样子空间的正交补，再混合物理列。共享参数、复数振幅、不支持导数因子的网络或工作空间不足时保留原有求解路径。
 - **免通信显存预检与事务级原子更新（`atomic_step=True`）。** `MultiState` 在进入跨卡归约前先行核算本卡峰值显存；每步 `step()` 对参数、缓冲区、优化器状态、链与 RNG 做完整快照，仅对 `NumericalFailure` 做确定性有界重试，遇到异常立即跨全卡一致回滚。
 
 ## 独立子空间认证与 HDF5 续算

@@ -9,10 +9,28 @@ from nqs_torch.objective._marginal import marginal_rows
 from tests._fixtures import required
 
 
+def test_tuple_gram_scales_before_squaring():
+    from nqs_torch.objective._affine_gram import _tuple_gram
+
+    # Squaring the last inverse before multiplying by its probability would overflow.
+    rng = torch.Generator().manual_seed(701)
+    weights = torch.tensor([0.6, 0.3, 0.1, 1e-300], dtype=torch.float64)
+    inverse = torch.randn(4, 3, 3, generator=rng, dtype=torch.float64)
+    inverse[-1] *= 1e155
+    jac = torch.randn(3, 12, 5, generator=rng, dtype=torch.float64)
+    scores = torch.einsum("bih,hbip->bhp", inverse, jac.view(3, 4, 3, 5)).flatten(1)
+    design = (scores - weights @ scores) * (weights[:, None] / 3).sqrt()
+    gram, lift = _tuple_gram(jac @ jac.mT, inverse.flatten(0, 1), weights, 1 / 3)
+    torch.testing.assert_close(gram, design @ design.T, rtol=2e-13, atol=1e-12)
+    v = torch.randn(4, generator=rng, dtype=torch.float64)
+    raised = torch.einsum("ih,hip->hp", lift(v), jac).flatten()
+    torch.testing.assert_close(raised, design.T @ v, rtol=2e-13, atol=1e-12)
+
+
 @pytest.mark.distributed
 def test_mixed_marginal_gram_matches_explicit_derivatives(distributed_device):
     from nqs_torch._dispatch import use_triton_gram_mix
-    from nqs_torch.objective._marginal import _mix_gram
+    from nqs_torch.objective._affine_gram import _mix_gram
 
     device = distributed_device
     torch.manual_seed(918)

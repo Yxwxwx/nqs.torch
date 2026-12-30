@@ -28,6 +28,7 @@ from nqs_torch.local_energy._action import (
     weight_nes_matrix,
 )
 
+from ._affine_gram import affine_gram
 from ._column_gram import independent_columns, parameter_panels
 from ._nes_common import (
     TupleAction,
@@ -53,6 +54,7 @@ def evaluate_born(
     *,
     need_tangent: bool,
     diagnostics: bool,
+    factor_workspace: int,
 ) -> ObjectiveEvaluation:
     family = layout.model
     x_tuples, Phi_det, B_det, tuple_scales, col_offsets, weights = action
@@ -122,7 +124,38 @@ def evaluate_born(
             acc.add_(parameter_vjp_from_output(phi_c, layout, sub_mat_cot))
         return acc
 
-    force = parallel.sum_(before_collective(_local_vjp, (2.0 * scale_factor) * weights * delta_eps))
+    blocks = ()
+    if need_tangent:
+        blocks, _ = optional_collective(
+            lambda: independent_columns(family, layout, k), parallel, device
+        )
+        blocks = blocks or ()
+
+    gram = factored_force = None
+    if blocks and not work_dtype.is_complex:
+        gram, factored_force = affine_gram(
+            family,
+            layout,
+            x_tuples.flatten(0, 1),
+            tuple_scales.reshape(-1, k).expand(b * k, k),
+            Phi_inv_mH.flatten(0, 1),
+            scale_factor,
+            parallel,
+            chunk_size,
+            tuple_weights=weights,
+        )
+
+    def local_force():
+        cot = (2.0 * scale_factor) * weights * delta_eps
+        if factored_force is not None and factor_workspace:
+            local = factored_force(
+                (cot[:, None, None] * Phi_inv_mH).flatten(0, 1), factor_workspace
+            )
+            if local is not None:
+                return local
+        return _local_vjp(cot)
+
+    force = parallel.sum_(before_collective(local_force))
 
     tangent = None
     target_vec = None
@@ -241,11 +274,6 @@ def evaluate_born(
                 out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
             return out
 
-        blocks, _ = optional_collective(
-            lambda: independent_columns(family, layout, k), parallel, device
-        )
-        blocks = blocks or ()
-
         def _design_blocks(max_columns=None):
             for i, head, parameters in blocks:
                 for part in parameter_panels(parameters, max_columns):
@@ -266,6 +294,7 @@ def evaluate_born(
             design_fn=_design_fn,
             metric_scale=scale_factor,
             design_rows_local=design_rows_born,
+            replicated_gram_fn=gram,
             design_construction_peak_bytes=design_peak_born,
             design_blocks_fn=_design_blocks if blocks else None,
             design_block_peak_bytes=(
