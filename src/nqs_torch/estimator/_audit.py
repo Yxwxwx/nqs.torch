@@ -250,7 +250,9 @@ def audit_subspace(
                 max_states=sampling.max_states, memory_budget_bytes=sampling.memory_budget_bytes
             )
         else:
-            sampler = before_collective(deepcopy, sampling)
+            # Proposal tables are bound to the space used by estimate_subspace.
+            space = getattr(H, "space", getattr(frozen, "space", None))
+            sampler = before_collective(deepcopy, sampling, {id(space): space})
 
         def measure(model, policy, *, reference=False):
             return estimate_subspace(

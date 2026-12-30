@@ -20,6 +20,7 @@ from nqs_torch.hilbert import Q, Space
 from nqs_torch.models import StateCollection
 from nqs_torch.objective import NES
 from nqs_torch.sampler import ExactSum, GuidedMixture, MeasureBatch, TupleBatch
+from nqs_torch.sampler.rules import IndependentRule
 from nqs_torch.vqs import FullSumState, MultiState
 from tests._fixtures.dense import _DenseOp, _system, _TableState
 
@@ -57,6 +58,22 @@ def test_drivers_keep_training_parameters_gradients_and_rng_streams():
         and driver.iteration == 0
         and not driver.optimizer.state
     )
+
+
+def test_audit_copies_sampler_state_but_keeps_table_bound_to_its_space():
+    h = _system([1, 2, 4])
+    model = _TableState(h.space, [1, 1, 1])
+    rule = IndependentRule(h.space, torch.tensor([[0], [2]]), [1, 3])
+    policy = GuidedMixture(rule=rule, n_chains=4, n_discard=2, guide_jump_prob=0)
+    report = audit_subspace(
+        h, states=model, sampling=policy, n_samples=64, seed=324, retain_observations=True
+    )
+    assert not policy.diagnostics
+    assert report.estimate.observations is not None
+    rows = report.estimate.observations.batch.configurations[:, 0]
+    assert report.values.item() == pytest.approx((2.0 ** rows.double()).mean().item())
+    with pytest.raises(ValueError, match="same space"):
+        audit_subspace(_system([1, 2, 4]), states=model, sampling=policy, n_samples=64, seed=324)
 
 
 @pytest.mark.distributed
