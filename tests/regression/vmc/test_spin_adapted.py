@@ -408,3 +408,54 @@ def test_spin_quadrature_fock_phase_gradient_and_checkpoint(distributed_device):
         loaded.load_state_dict(state)
         with torch.no_grad():
             torch.testing.assert_close(loaded.amplitude(x), result[0], rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.distributed
+def test_spin_forbidden_rows_have_exact_zero_amplitude_and_derivatives(distributed_device):
+    from nqs_torch.gradient._amplitude import RealParameterLayout, parameter_jvp_functional
+
+    torch.manual_seed(6151)
+    for ne, s, m, method in (
+        (4, 2, 0, "fourier"),
+        (8, 4, 0, "spin_quadrature"),
+        (8, 4, 2, "real_interpolation"),
+        (3, 3, 1, "spin_quadrature"),
+    ):
+        space = _sz(6, ne, m)
+        rows = _sector(space).to(distributed_device)
+        forbidden = ((rows == 1) | (rows == 2)).sum(1) < s
+        assert forbidden.any() and (~forbidden).any()
+        if (ne, s, m) == (8, 4, 0):
+            assert forbidden.sum() == 135
+        model = SpinAdaptedNNBF(
+            space, two_s=s, decomposition=method, hidden_sizes=(8,), n_orbital_sets=2
+        ).to(distributed_device)
+        x = rows[forbidden]
+        log = model(x)
+        assert log.real.isneginf().all() and (log.imag == 0).all()
+        scales = torch.full((len(x),), -1500.0, device=x.device)
+        a = model.amplitude(x, log_scale=scales)
+        assert (a == 0).all()
+        layout = RealParameterLayout(model)
+        v = torch.randn(layout.n_parameters, device=x.device, dtype=torch.float64)
+
+        def amplitude(mod: nn.Module) -> torch.Tensor:
+            assert isinstance(mod, SpinAdaptedNNBF)
+            return mod.amplitude(x)
+
+        tangent = parameter_jvp_functional(amplitude, layout, v)
+        assert (tangent == 0).all()
+        for out in (a, log):
+            grads = torch.autograd.grad(out.real.sum(), tuple(model.parameters()))
+            assert all((g == 0).all() for g in grads)
+        with torch.no_grad():
+            # Trigger both scan and packed-key paths with a mixture of live and absent rows.
+            amp = model.amplitude(rows)
+            assert (amp[~forbidden] != 0).any()
+            repeat = 1 + 1024 // len(rows)
+            tiled = rows.repeat(repeat, 1)
+            mask = forbidden.repeat(repeat)
+            scaled = model.amplitude(tiled, log_scale=mask.double() * -1500.0)
+            assert (scaled[mask] == 0).all()
+            assert model(tiled)[mask].real.isneginf().all()
+            torch.testing.assert_close(scaled, amp.repeat(repeat), atol=1e-12, rtol=1e-9)

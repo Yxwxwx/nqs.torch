@@ -273,7 +273,8 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                 model = SpinAdaptedNNBF(space, two_s=spin, hidden_sizes=(8,)).cuda()
                 batch = rows.cuda().T.contiguous().T
                 expected = model._encode_rows(batch, False)
-                charge, modes, phase = spin_rows(batch, 4, holes, ms == 0, spin // 2)
+                args = batch, 4, holes, ms == 0, spin // 2, spin if abs(ms) < spin else 0
+                charge, modes, phase = spin_rows(*args)
                 torch.testing.assert_close((charge, modes), expected[:2], rtol=0, atol=0)
                 sign = torch.ones_like(phase) if expected[2] is None else expected[2]
                 torch.testing.assert_close(phase, sign, rtol=0, atol=0)
@@ -281,7 +282,7 @@ def test_spin_row_scan_preserves_original_fermionic_basis():
                     (7, 0),
                     (8, 9),
                 }:
-                    keys, rows, p = spin_words(batch, 4, holes, ms == 0, spin // 2)
+                    keys, rows, p = spin_words(*args)
                     offsets = 2 * torch.arange(sites, device=batch.device)
                     assert expected[0] is not None
                     packed = (expected[0] << offsets).sum(1).to(keys.dtype)

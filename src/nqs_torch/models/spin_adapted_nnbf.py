@@ -351,6 +351,11 @@ class SpinAdaptedNNBF(nn.Module):
         return self.two_sz == 0 and self._identity["decomposition"] != "projected_cp"
 
     @property
+    def _min_singles(self) -> int:
+        # The charge sector already enforces this bound at extremal projection.
+        return self.two_s if abs(self.two_sz) < self.two_s else 0
+
+    @property
     def representation(self) -> str:
         """Electron or hole representation selected after resolving auto."""
         return self._identity["representation"]
@@ -496,13 +501,17 @@ class SpinAdaptedNNBF(nn.Module):
         ):
             from nqs_torch._kernels.triton.models.occupations import spin_rows
 
-            return spin_rows(batch, order, holes, self._spin_reversal, self.two_s // 2)
+            return spin_rows(
+                batch, order, holes, self._spin_reversal, self.two_s // 2, self._min_singles
+            )
 
         phase = None
-        if self._spin_reversal and batch.shape[1] > 0:
+        singly = None
+        if self._spin_reversal or self._min_singles:
+            singly = (batch == 1) | (batch == 2)
+        if singly is not None and self._spin_reversal and batch.shape[1] > 0:
             # A pi rotation maps reversed assignments to the same representative.
             # Consistent evaluation avoids spurious weight at NES nodes.
-            singly = (batch == 1) | (batch == 2)
             first = singly.to(torch.int64).argmax(dim=1, keepdim=True)
             flip = batch.gather(1, first)[:, 0] == 2
             sign = ((batch == 2).sum(dim=1) + self.two_s // 2) & 1
@@ -513,6 +522,10 @@ class SpinAdaptedNNBF(nn.Module):
         if holes:
             sign = hole_phase(rows)
             phase = sign if phase is None else phase * sign
+        if singly is not None and self._min_singles:
+            # A zero Fock multiplier kills both the polynomial and its derivatives.
+            allowed = singly.sum(dim=1) >= self._min_singles
+            phase = allowed.long() if phase is None else phase * allowed
         occupations = (local & 1) + (local >> 1) if self.backbone is not None else None
         return occupations, rows, phase
 
@@ -530,6 +543,7 @@ class SpinAdaptedNNBF(nn.Module):
                 self.representation == "hole",
                 self._spin_reversal,
                 self.two_s // 2,
+                self._min_singles,
             )
             if groups is not None:
                 keys, inverse = groups
@@ -679,7 +693,8 @@ class SpinAdaptedNNBF(nn.Module):
                     self.n_effective_electrons,
                     self.representation,
                     self._spin_reversal,
-                    self.two_s // 2,
+                    self.two_s,
+                    self._min_singles,
                     budget,
                 )
                 if key not in row_cache:
@@ -747,6 +762,9 @@ class SpinAdaptedNNBF(nn.Module):
             # plan. Only real tiles qualify for the smaller warp workspace.
             chunk = sample_chunk if spatial.is_complex() else inference_chunk
             batch_scale = log_scale if scales is None else scales[ib]
+            if self._min_singles and batch_scale is not None:
+                # Never exponentiate a large inverse scale on a forbidden row.
+                batch_scale = torch.where(basis_phase == 0, 0.0, batch_scale)
             indexed = (
                 (can_group or index_rows)
                 and not len(self._core_spin)
@@ -777,7 +795,11 @@ class SpinAdaptedNNBF(nn.Module):
                     continue
             for start in range(0, max(1, len(rows)), chunk):
                 occupied = rows[start : start + chunk]
-                shift = batch_scale if scales is None else batch_scale[start : start + chunk]
+                shift = (
+                    batch_scale
+                    if batch_scale is None or not batch_scale.ndim
+                    else batch_scale[start : start + chunk]
+                )
                 phase = None if basis_phase is None else basis_phase[start : start + chunk]
                 source = None if inverse is None else inverse[start : start + chunk]
                 if indexed:

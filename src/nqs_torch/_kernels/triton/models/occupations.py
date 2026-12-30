@@ -130,6 +130,7 @@ def _spin_rows(
     ORDER: tl.constexpr,
     HOLES: tl.constexpr,
     REVERSE: tl.constexpr,
+    MIN_SINGLES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -155,10 +156,14 @@ def _spin_rows(
     tl.store(occupations + row * (WIDTH // 2) + site, charge, valid & ~odd)
     if HOLES:
         sign = sign ^ (tl.sum((occupied & odd).to(tl.int32), 0) & 1)
-    tl.store(phase + row, 1 - 2 * sign)
+    multiplier = 1 - 2 * sign
+    if MIN_SINGLES:
+        singles = tl.sum(((charge == 1) & valid & ~odd).to(tl.int32), 0)
+        multiplier = tl.where(singles >= MIN_SINGLES, multiplier, 0)
+    tl.store(phase + row, multiplier)
 
 
-def spin_rows(x, order, holes, reverse, spin):
+def spin_rows(x, order, holes, reverse, spin, min_singles):
     """Compute spatial charges, ordered modes and the original Fock sign in one warp."""
     width = 2 * x.shape[1]
     rows = x.new_empty((len(x), order))
@@ -176,6 +181,7 @@ def spin_rows(x, order, holes, reverse, spin):
             order,
             holes,
             reverse,
+            min_singles,
             triton.next_power_of_2(width),
             num_warps=1,
         )
@@ -196,6 +202,7 @@ def _spin_words(
     ORDER: tl.constexpr,
     HOLES: tl.constexpr,
     REVERSE: tl.constexpr,
+    MIN_SINGLES: tl.constexpr,
     B: tl.constexpr,
     NS: tl.constexpr,
     NM: tl.constexpr,
@@ -221,7 +228,11 @@ def _spin_words(
     else:
         keys = alpha + beta
     tl.store(charge + row, keys, row < count)
-    tl.store(phase + row, 1 - 2 * sign, row < count)
+    multiplier = 1 - 2 * sign
+    if MIN_SINGLES:
+        n_single = libdevice.popc((alpha ^ beta).to(tl.int64))
+        multiplier = tl.where(n_single >= MIN_SINGLES, multiplier, 0)
+    tl.store(phase + row, multiplier, row < count)
     mode = tl.arange(0, NM)
     bit = tl.full((NM,), 1, tl.uint64) << mode
     # Count occupied lower modes without an explicit prefix scan.
@@ -233,7 +244,7 @@ def _spin_words(
     tl.store(rows + row[:, None] * ORDER + mode[None, :], 2 * SITES, fill)
 
 
-def spin_words(x, order, holes, reverse, spin):
+def spin_words(x, order, holes, reverse, spin, min_singles):
     """Emit packed charge keys, occupied modes and Fock phases for at most 32 sites."""
     b = 8
     count, sites = x.shape
@@ -253,6 +264,7 @@ def spin_words(x, order, holes, reverse, spin):
             order,
             holes,
             reverse,
+            min_singles,
             b,
             triton.next_power_of_2(sites),
             triton.next_power_of_2(2 * sites),

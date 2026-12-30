@@ -465,4 +465,11 @@ def spin_slater(
         )
     if basis_phase is not None:
         value = value * basis_phase
+        if log_scale is None and (
+            torch.is_grad_enabled() or torch._C._are_functorch_transforms_active()
+        ):
+            # Keep log(0) off the derivative path for structurally absent rows.
+            missing = basis_phase == 0
+            value = value.masked_fill(missing, 1)
+            peak = peak.masked_fill(missing[:, None], -torch.inf)
     return signed_log(value, peak[:, 0]) if log_scale is None else value
