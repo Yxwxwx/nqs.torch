@@ -68,6 +68,8 @@ model = SpinAdaptedNNBF(
 
 Under `execution="auto"` with an active `MemoryPolicy`, large `float64` GPU batches automatically group configurations by spatial occupation, exploit $M_S = 0$ spin-reversal parity, fuse small-input MLP / occupied-orbital projections, evaluate orders 8–16 spin determinants via indexed LU (with Triton polynomial cofactors at nodes), and assemble single- and multi-state `MinSR` sample Grams directly from layer activations and sensitivities without materializing full per-sample parameter Jacobians (`execution="torch"` selects the portable dense PyTorch reference path). See [examples/spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) and [examples/marginal_nes.py](../examples/marginal_nes.py).
 
+When fewer than $2S$ spatial orbitals are singly occupied, the amplitude and its parameter derivatives vanish exactly and the log modulus is $-\infty$. This rule is identical for electrons and holes. It uses no amplitude cutoff and preserves raw derivatives at movable nodes.
+
 ### Real spin quadrature
 
 `decomposition="spin_quadrature"` generalizes exact real singlet quadrature to **arbitrary high-spin sectors** via analytic singlet embedding and Gauss–Jacobi quadrature—with **no auxiliary physical orbitals** and **no numerical fitting**:

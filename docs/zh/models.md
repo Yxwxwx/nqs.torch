@@ -68,6 +68,8 @@ model = SpinAdaptedNNBF(
 
 在启用 `MemoryPolicy` 且 `execution="auto"` 时，GPU 上的大批量 `float64` 求值会自动按空间轨道占据分组、利用 $M_S = 0$ 自旋反转奇偶性去重、融合小输入线性层与已占轨道投影、对 8–16 阶自旋矩阵调用索引 LU（节点处使用 Triton 多项式余子式求导），并直接由层激活值与输出敏感度组装单态/多态 `MinSR` 样本空间 Gram 矩阵而无需显式构造逐样本参数 Jacobian（设 `execution="torch"` 可切换至稠密 PyTorch 参考路径）。示例见 [examples/spin_adapted_vmc.py](../../examples/spin_adapted_vmc.py) 与 [examples/marginal_nes.py](../../examples/marginal_nes.py)。
 
+若一个组态的单占空间轨道数小于 $2S$，其振幅及参数导数严格为零，对数模为 $-\infty$。这一筛选对电子和空穴等价，不会截断振幅很小的合法组态。其他因振幅相消形成的可移动节点仍保留原始振幅导数。
+
 ### 实数自旋求积
 
 `decomposition="spin_quadrature"` 通过解析单重态嵌入（Analytic Singlet Embedding）与 Gauss–Jacobi 求积将精确实数分解推广至**任意高自旋体系**——**无需辅助物理轨道**，**无需数值拟合**，并严格保持 $SU(2)$ 自旋适配：

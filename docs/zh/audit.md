@@ -54,6 +54,35 @@ print(report.within_tolerance, report.tracking.assignment, report.tracking.clust
 - **可枚举小扇区（`ExactSum`）。** 传入 `sampling=ExactSum()`（省略 `n_samples`）可在精确算符作用下获得零抽样半宽的精确认证（若在枚举物理行上启用随机弱边，仍需重复抽样估计弱边方差）。
 - **保留原始物理观测（`retain_observations=True`）。** 在 `report.estimate.observations` 中保留当前 rank 的局域样本、积分权重、缩放振幅与算符作用（抽弱边时含独立第二副本作用），便于离线复核或跨快照配对比较。
 
+## 子空间密度与外部参考态
+
+下例适用于可枚举的四轨道体系和至少两根的子空间。轨道组由实际轨道定义，需独立说明其与原子中心的对应关系。
+
+```python
+from nqs_torch.estimator import SpinCorrelationOperator, SpinSquaredOperator, reference_overlap
+from nqs_torch.sampler import ExactSum
+
+A, B = [0, 1], [2, 3]
+report = vmc.audit(
+    sampling=ExactSum(),
+    seed=41,
+    measure_spin=True,
+    measure_one_rdm=True,
+    retain_observations=True,
+    observables={
+        "A2": SpinSquaredOperator(H.space, orbitals=A),
+        "AB": SpinCorrelationOperator(H.space, A, B),
+    },
+)
+est = report.estimate
+print(est.observables["A2"], est.observables["AB"])
+print(est.one_rdm.natural_occupations)
+print(est.one_rdm.transitions[0, 1])
+```
+`one_rdm.transitions[i,j,s,p,q]` 按电子表象返回 $\langle i|c^\dagger_{qs} c_{ps}|j\rangle$，依次为 α、β。对角根块见 `spin_resolved`，自旋求和见 `spatial`。逐根对自旋求和的厄米部分对角化，按占据数降序给出自然轨道列向量，保留原始跃迁块和统计噪声。只测一个矩阵时可用 `OneBodyOperator(H.space, matrix, spin="alpha")`。大体系用独立物理行采样并以 `chunk_size` 控制邻居批量。
+
+将 FCI 或 DMRG 在 `est.observations.batch.configurations` 上的原始系数整理为 `[本地行数, 参考态数]` 的张量 `coeff`，再调用 `reference_overlap(est, coeff, parallel=parallel)`。保持相同的轨道顺序、交错费米相位和并行组。每秩需保留重复行，测度需覆盖两个子空间。外部列在该测度上应线性独立。`overlap_squared` 给出逐态重叠模方，`captured_weight` 给出每个参考态投影到整个子空间的权重。近简并时优先比较 `principal_cosines`，单个跃迁矩阵随态相位和简并子空间旋转而变。
+
 ---
 
 相关文档：[AR Marginal NES 示例](../../examples/ar_marginal_nes.py) · [Marginal NES 示例](../../examples/marginal_nes.py) · [激发态与多态 VMC](excited_states.md) · [Variational Monte Carlo](vmc.md)

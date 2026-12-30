@@ -44,6 +44,7 @@ class _AuditOptions(TypedDict, total=False):
     max_r_hat: float
     observables: Mapping[str, _ActionOperator] | None
     measure_spin: bool
+    measure_one_rdm: bool
     spin_operator: _ActionOperator | None
     chunk_size: int
     action_method: ActionMethod
@@ -167,6 +168,7 @@ def audit_subspace(
     max_r_hat: float = 1.05,
     observables: Mapping[str, _ActionOperator] | None = None,
     measure_spin: bool = False,
+    measure_one_rdm: bool = False,
     spin_operator: _ActionOperator | None = None,
     chunk_size: int = 4096,
     action_method: ActionMethod = "exact",
@@ -270,6 +272,7 @@ def audit_subspace(
                 degeneracy_gap_tol=degeneracy_gap_tol,
                 observables=None if reference else observables,
                 measure_spin=not reference and measure_spin,
+                measure_one_rdm=not reference and measure_one_rdm,
                 spin_operator=None if reference else spin_operator,
             )
 

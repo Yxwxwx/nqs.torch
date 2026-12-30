@@ -55,6 +55,36 @@ print(report.within_tolerance, report.tracking.assignment, report.tracking.clust
 - **Small sectors (`ExactSum`).** Pass `sampling=ExactSum()` (omitting `n_samples`) for zero-sampling-width exact certification on enumerable spaces (stochastic weak-edge actions on enumerated rows still require repeated draws for uncertainty).
 - **Retaining raw observations (`retain_observations=True`).** Stores each rank's local configurations, integration weights, scaled amplitudes, and operator actions (plus a second independent action when weak edges are sampled) on `report.estimate.observations` for offline analysis or paired checkpoint comparisons.
 
+## Subspace densities and external states
+
+For an enumerable four-orbital sector and at least two roots, choose disjoint sets of physical orbitals. Relating these sets to atomic centers requires a separate choice of orbitals.
+
+```python
+from nqs_torch.estimator import SpinCorrelationOperator, SpinSquaredOperator, reference_overlap
+from nqs_torch.sampler import ExactSum
+
+A, B = [0, 1], [2, 3]
+report = vmc.audit(
+    sampling=ExactSum(),
+    seed=41,
+    measure_spin=True,
+    measure_one_rdm=True,
+    retain_observations=True,
+    observables={
+        "A2": SpinSquaredOperator(H.space, orbitals=A),
+        "AB": SpinCorrelationOperator(H.space, A, B),
+    },
+)
+est = report.estimate
+print(est.observables["A2"], est.observables["AB"])
+print(est.one_rdm.natural_occupations)
+print(est.one_rdm.transitions[0, 1])
+```
+
+`one_rdm.transitions[i,j,s,p,q]` gives $\langle i|c^\dagger_{qs} c_{ps}|j\rangle$ in the electron basis, with alpha then beta. `spin_resolved` selects diagonal root blocks and `spatial` sums their spins. Natural orbital columns diagonalize the Hermitian part of each spin sum in descending occupation order. Raw transitions and statistical noise are retained. For a single contraction use `OneBodyOperator(H.space, matrix, spin="alpha")`. Use independent physical samples for larger sectors and limit the neighbor batch with `chunk_size`.
+
+Evaluate the raw FCI or DMRG coefficients `coeff` of shape `[local rows, reference states]` on `est.observations.batch.configurations` and call `reference_overlap(est, coeff, parallel=parallel)`. Use the same orbital order, interleaved Fock phases and parallel group. Keep repeated draws on every rank. The measure must cover both spaces and resolve independent external columns. `overlap_squared` compares individual roots and `captured_weight` measures the projection of each reference into the full span. Prefer `principal_cosines` near degeneracies, since individual transition matrices depend on phases and rotations in degenerate subspaces.
+
 ---
 
 Related: [AR Marginal NES example](../examples/ar_marginal_nes.py) · [Marginal NES example](../examples/marginal_nes.py) · [Excited states and multi-state VMC](excited_states.md) · [Variational Monte Carlo](vmc.md)

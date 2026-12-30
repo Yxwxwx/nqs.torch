@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from operator import index
-from typing import SupportsIndex
+from typing import Literal, SupportsIndex
 
 import numpy as np
 import torch
@@ -17,6 +17,7 @@ from nqs_torch.hilbert import Space
 class SpinSquaredOperator:
     """Exact total-spin-squared operator S^2 on any canonical SZ spatial-orbital Space.
 
+    Supply ``orbitals`` for S_A^2 on a subset A of the spatial orbitals.
     Local state encoding: 0 = empty, 1 = alpha, 2 = beta, 3 = alpha+beta.
     In this interleaved spin-orbital convention (alpha=2p, beta=2p+1), each
     single-orbital spin ladder S_{p,+} = c_{2p}^dag c_{2p+1} has positive sign +1
@@ -26,11 +27,19 @@ class SpinSquaredOperator:
 
     hermitian: bool = True
 
-    def __init__(self, space: Space) -> None:
+    def __init__(self, space: Space, *, orbitals: Iterable[SupportsIndex] | None = None) -> None:
         bits, _, ms2 = space.fermion_layout
         if bits != 2:
             raise ValueError("SpinSquaredOperator requires a canonical spatial-orbital SZ Space")
         self.space: Space = space
+        self.orbitals: tuple[int, ...] | None = None
+        if orbitals is not None:
+            ids = tuple(map(index, orbitals))
+            if not ids or len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= len(space.dims):
+                raise ValueError(
+                    "expected a nonempty group of distinct spatial orbital indices in range"
+                )
+            self.orbitals = ids
         self.ms2: int | None = ms2
         self.dtype: torch.dtype = torch.float64
 
@@ -38,6 +47,11 @@ class SpinSquaredOperator:
         x = self.space.check(x, execution=execution)
         alpha_only = x == 1
         beta_only = x == 2
+        if self.orbitals is not None:
+            select = x.new_zeros(x.shape[1], dtype=torch.bool)
+            select[list(self.orbitals)] = True
+            alpha_only &= select
+            beta_only &= select
         n_alpha_single = alpha_only.sum(dim=1)
         n_beta_single = beta_only.sum(dim=1)
         ms = 0.5 * (n_alpha_single - n_beta_single).to(torch.float64)
@@ -117,15 +131,27 @@ def _spin_rows(x, diagonal, counts, alpha_only, beta_only, cross=None):
 class OneBodyOperator:
     """Exact spin-summed one-body operator O = sum_{p,q,sigma} M_{pq} c_{p,sigma}^dag c_{q,sigma}.
 
+    Choose ``spin="alpha"`` or ``spin="beta"`` to restrict the sum to one spin.
     Supports arbitrary real or complex matrices M (both Hermitian observables such as
     dipole/hopping and non-Hermitian generators E_{pq} for transition 1-RDM blocks)
     with exact fermionic parity signs in the interleaved (alpha=2p, beta=2p+1) basis.
     """
 
-    def __init__(self, space: Space, matrix: ArrayLike | torch.Tensor) -> None:
+    def __init__(
+        self,
+        space: Space,
+        matrix: ArrayLike | torch.Tensor,
+        *,
+        spin: Literal["alpha", "beta"] | None = None,
+    ) -> None:
         bits, _, _ = space.fermion_layout
         if bits != 2:
             raise ValueError("OneBodyOperator requires a canonical spatial-orbital SZ Space")
+        if spin not in (None, "alpha", "beta"):
+            raise ValueError("spin must be 'alpha', 'beta' or None")
+        self.spin: Literal["alpha", "beta"] | None = spin
+        if isinstance(matrix, torch.Tensor):
+            matrix = matrix.detach().resolve_conj().resolve_neg().cpu().numpy()
         arr = np.asarray(matrix)
         n_sites = len(space.dims)
         if arr.shape != (n_sites, n_sites):
@@ -155,8 +181,10 @@ class OneBodyOperator:
         b, n_sites = x.shape
         device = x.device
         diag_vec = self._diag_cpu.to(device=device, dtype=self.dtype)
-        # Total spatial occupation n_p = (x & 1) + (x >> 1) in {0, 1, 2}
-        occ_total = ((x & 1) + (x >> 1)).to(self.dtype)
+        spins = (0, 1) if self.spin is None else (int(self.spin == "beta"),)
+        occ_total = ((x & 1) + (x >> 1) if self.spin is None else (x >> spins[0]) & 1).to(
+            self.dtype
+        )
         diagonal = (occ_total * diag_vec[None, :]).sum(dim=1)
 
         if len(self._p_cpu) == 0 or b == 0:
@@ -171,36 +199,14 @@ class OneBodyOperator:
         q_orb = self._q_cpu.to(device)
         vals = self._val_cpu.to(device=device, dtype=self.dtype)
 
-        # Expand x into interleaved spin-orbital occupation bits [B, 2*L]: mode 2*r = alpha, 2*r+1 = beta
-        bits = torch.stack((x & 1, (x >> 1) & 1), dim=2).reshape(b, 2 * n_sites)
-        prefix = bits.cumsum(dim=1) - bits  # number of occupied modes strictly before mode m
-
-        # Check both spins s in {0 (alpha), 1 (beta)}
         all_rows: list[torch.Tensor] = []
         all_states: list[torch.Tensor] = []
         all_values: list[torch.Tensor] = []
-        for spin in (0, 1):
-            pm = 2 * p_orb + spin  # [T]
-            qm = 2 * q_orb + spin  # [T]
-            # Valid bra -> ket: bra has pm occupied (1) and qm empty (0)
-            valid = (bits[:, pm] == 1) & (bits[:, qm] == 0)  # [B, T]
-            r_idx, t_idx = valid.nonzero(as_tuple=True)
-            if len(r_idx) == 0:
-                continue
-            p_sel = pm[t_idx]
-            q_sel = qm[t_idx]
-            # Sign of <bra| c_p^dag c_q |ket> = <ket| c_q^dag c_p |bra>^* (real sign):
-            # annihilate p in bra -> (-1)^{prefix[r, p]}, then create q in (bra \ {p}) ->
-            # (-1)^{prefix[r, q] - (p < q)}
-            par = prefix[r_idx, p_sel] + prefix[r_idx, q_sel] - (p_sel < q_sel).to(torch.int64)
-            sign = (1 - 2 * (par & 1)).to(self.dtype)
-            new_states = x[r_idx].clone()
-            e_ids = torch.arange(len(r_idx), device=device)
-            bit_mask = 1 << spin
-            new_states[e_ids, p_orb[t_idx]] ^= bit_mask
-            new_states[e_ids, q_orb[t_idx]] ^= bit_mask
+        for _, r_idx, t_idx, out_states, sign in _one_body_edges(
+            self.space, x, p_orb, q_orb, spins, execution
+        ):
             all_rows.append(r_idx)
-            all_states.append(new_states)
+            all_states.append(out_states)
             all_values.append(sign * vals[t_idx])
 
         if not all_rows:
@@ -225,3 +231,24 @@ class OneBodyOperator:
             states=states_cat[order],
             values=vals_cat[order],
         )
+
+
+def _one_body_edges(space, x, p_orb, q_orb, spins, execution):
+    """Bra rows for c†_p c_q in the interleaved electron basis."""
+    bits = torch.stack((x & 1, x >> 1), -1).flatten(1)
+    prefix = bits.cumsum(dim=1) - bits
+    for spin in spins:
+        pm, qm = 2 * p_orb + spin, 2 * q_orb + spin
+        r, t = ((bits[:, pm] == 1) & (bits[:, qm] == 0)).nonzero(as_tuple=True)
+        if len(r) == 0:
+            continue
+        p, q = pm[t], qm[t]
+        # The bra loses p before q is inserted, changing the parity if p < q.
+        par = prefix[r, p] + prefix[r, q] - (p < q).long()
+        y = x[r]
+        e = torch.arange(len(r), device=x.device)
+        y[e, p_orb[t]] ^= 1 << spin
+        y[e, q_orb[t]] ^= 1 << spin
+        # Point-group and other charge restrictions can forbid a single hop.
+        keep = space.contains(y, execution=execution)
+        yield spin, r[keep], t[keep], y[keep], 1 - 2 * (par[keep] & 1)

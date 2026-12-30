@@ -22,6 +22,7 @@ from ._cross_state import (
     SubspaceObservations,
     estimate_subspace,
 )
+from ._density import OneBodyDensity
 from ._distribution import ConfigurationDistribution
 from ._lanczos import (
     LanczosWavefunction,
@@ -39,7 +40,7 @@ from ._refinement import (
 )
 from ._ritz import GeneralizedRitzResult, solve_generalized_ritz, subspace_principal_angles
 from ._sparse_basis import SparseBasis
-from ._spectrum import RootTracking
+from ._spectrum import ReferenceOverlap, RootTracking, reference_overlap
 from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 
 __all__ = [
@@ -51,11 +52,13 @@ __all__ = [
     "ModelSpaceRefinementResult",
     "NESMatrixEstimate",
     "Observations",
+    "OneBodyDensity",
     "OneBodyOperator",
     "OneStepLanczos",
     "OneStepLanczosResult",
     "PT2Estimate",
     "stochastic_pt2",
+    "ReferenceOverlap",
     "RootTracking",
     "SpectrumAudit",
     "SparseBasis",
@@ -70,6 +73,7 @@ __all__ = [
     "estimate_subspace",
     "observe_counts",
     "projected_energy_diagnostic",
+    "reference_overlap",
     "solve_generalized_ritz",
     "subspace_principal_angles",
 ]

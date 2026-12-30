@@ -29,6 +29,7 @@ from nqs_torch.local_energy._action import ActionMethod, apply_operator, apply_o
 from nqs_torch.local_energy._values import _unique_state_rows
 from nqs_torch.sampler import ExactSum, MeasureBatch
 
+from ._density import OneBodyDensity, measure_density
 from ._jackknife import (
     DEFAULT_DEGENERACY_GAP_TOL,
     _all_gather_small,
@@ -101,6 +102,7 @@ class SubspaceEstimate:
     sampling_diagnostics: dict[str, Any] = field(default_factory=dict)
     jackknife_energies: torch.Tensor | None = None
     observations: SubspaceObservations | None = None
+    one_rdm: OneBodyDensity | None = None
 
     @property
     def energy_sum_error(self) -> torch.Tensor | None:
@@ -249,6 +251,7 @@ def estimate_subspace(
     observables: Mapping[str, _ActionOperator] | None = None,
     spin_operator: _ActionOperator | None = None,
     measure_spin: bool = False,
+    measure_one_rdm: bool = False,
     n_samples: int | None = None,
     seed: int = 0,
     parallel: SampleParallel = SampleParallel(),
@@ -271,11 +274,16 @@ def estimate_subspace(
     so the unknown normalizing factor ``Z_u`` cancels identically in Ritz roots and
     transformed transition matrix elements ``C^H O C``.
 
+    ``measure_one_rdm=True`` evaluates all spin-diagonal one-body transitions
+    in the Ritz basis on the same rows, with exact single-particle hops.
+
     A valid block jackknife retains the ordered leave-one-block-out Ritz spectra in
     ``jackknife_energies[block, root]``. For paired changes use the same frozen
     ``MeasureBatch`` and the same block partition in both evaluations.
     Set ``retain_observations`` to keep the rank-local inputs for independent
     analysis. A supplied batch may share its storage with the returned data.
+    Set ``measure_one_rdm`` to evaluate all spin-conserving one-body density
+    and transition matrices on these same rows, in the physical Ritz basis.
     """
     family, k = _wrap_states(states)
     device = model_device(family)
@@ -287,6 +295,10 @@ def estimate_subspace(
         size = index(chunk_size)
         if size < 1:
             raise ValueError("chunk_size must be positive")
+        if not isinstance(measure_one_rdm, bool):
+            raise TypeError("measure_one_rdm must be a bool")
+        if measure_one_rdm and space.fermion_layout[0] != 2:
+            raise ValueError("one-body densities require a spatial-orbital SZ space")
         names = tuple(observables or ())
         if not all(isinstance(name, str) for name in names):
             raise TypeError("observable names must be strings")
@@ -312,6 +324,7 @@ def estimate_subspace(
             statistics=(n_jackknife_blocks, degeneracy_gap_tol),
             spin=(measure_spin, spin_operator is not None),
             observables=names,
+            one_rdm=measure_one_rdm,
         )
         stochastic = action_method != "exact" and action_threshold > 0
         est_gen = torch.Generator(device=device).manual_seed(
@@ -457,6 +470,28 @@ def estimate_subspace(
             for name in names:
                 raw_obs[name], ritz_obs[name], _ = observable(observables[name])
 
+        density = None
+        if measure_one_rdm:
+
+            def neighbor(y, row):
+                if type(sampling) is ExactSum and parallel.size == 1:
+                    return psi[space.index.rank(y)]
+                values = _eval_family_amplitudes_frozen(family, y, total_scale[row], chunk_size)
+                return values.to(mat_dtype) @ C
+
+            density = measure_density(
+                space,
+                rows,
+                weights,
+                psi,
+                active,
+                inverse,
+                neighbor,
+                chunk_size,
+                execution,
+                parallel,
+            )
+
         jk = subspace_statistics(
             sampling_diag,
             batch,
@@ -493,6 +528,7 @@ def estimate_subspace(
             spin_variances=spin_var,
             observables=ritz_obs,
             raw_observables=raw_obs,
+            one_rdm=density,
             nes_direct_eigenvalues=ritz.nes_direct_eigenvalues,
             energy_errors=jk.energy_errors,
             gap_errors=jk.gap_errors,
