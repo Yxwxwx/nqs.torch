@@ -317,8 +317,11 @@ def spatial_layout(model):
         deltas = torch.autograd.grad(values.real.sum(), outputs)
         factors = []
         for i, (weight, _) in enumerate(blocks):
-            a = torch.cat(inputs[i :: len(blocks)])
-            d = torch.cat(deltas[i :: len(blocks)])
+            if len(inputs) == len(blocks):
+                a, d = inputs[i].contiguous(), deltas[i].contiguous()
+            else:
+                a = torch.cat(inputs[i :: len(blocks)])
+                d = torch.cat(deltas[i :: len(blocks)])
             if len(a) != len(x):
                 return None
             if weight is None:

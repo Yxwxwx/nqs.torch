@@ -459,3 +459,50 @@ def test_spin_forbidden_rows_have_exact_zero_amplitude_and_derivatives(distribut
             assert (scaled[mask] == 0).all()
             assert model(tiled)[mask].real.isneginf().all()
             torch.testing.assert_close(scaled, amp.repeat(repeat), atol=1e-12, rtol=1e-9)
+
+
+@pytest.mark.distributed
+@torch.no_grad()
+def test_spin_filter_keeps_order_and_row_scales(distributed_device, monkeypatch):
+    from nqs_torch.models import spin_adapted_nnbf as sa
+
+    device = distributed_device
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (8, 9):
+        pytest.skip("Ada spin support compaction")
+    torch.manual_seed(355)
+    model = SpinAdaptedNNBF(
+        _sz(12, 8, 0),
+        two_s=8,
+        hidden_sizes=(48,),
+        n_orbital_sets=2,
+        decomposition="spin_quadrature",
+    ).to(device)
+    x = torch.tensor(
+        [
+            [3, 3, 3, 3] + [0] * 8,
+            [1, 2] * 4 + [0] * 4,
+            [2, 1, 1, 2, 1, 2, 1, 2] + [0] * 4,
+            [0] * 4 + [2, 1] * 4,
+        ],
+        device=device,
+    )
+    invalid = torch.tensor([True, False, False, False], device=device)
+    scale = torch.tensor([-1500.0, -12.0, 0.0, 8.0], dtype=torch.float64, device=device)
+    expected = model.amplitude(x, log_scale=scale)
+    calls = []
+    evaluate = sa.spatial_forward
+
+    def trace(net, rows, *args, **kwargs):
+        calls.append(rows)
+        return evaluate(net, rows, *args, **kwargs)
+
+    monkeypatch.setattr(sa, "spatial_forward", trace)
+    rows = x.repeat(4096, 1)
+    values = model.amplitude(rows, log_scale=scale.repeat(4096))
+    torch.testing.assert_close(values, expected.repeat(4096), atol=1e-11, rtol=1e-10)
+    assert (values[invalid.repeat(4096)] == 0).all()
+    assert calls and all(((a == 1).sum(1) >= 8).all() for a in calls)
+    calls.clear()
+    logs = model(x[:1].expand(len(rows), -1))
+    assert logs.real.isneginf().all() and (logs.imag == 0).all()
+    assert sum(map(len, calls)) == 1

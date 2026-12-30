@@ -527,7 +527,8 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
     } else {
         TORCH_CHECK(spatial.size(0) == b && sites == n, "expected square spatial rows");
     }
-    TORCH_CHECK(n >= 8 && n <= 16 && spatial.size(-1) == n && factors.size(1) == 2 &&
+    constexpr int minimum = Indexed && !ComplexFactors ? 2 : 8;
+    TORCH_CHECK(n >= minimum && n <= 16 && spatial.size(-1) == n && factors.size(1) == 2 &&
                     factors.size(2) == n && terms > 0 && terms <= INT_MAX && sets > 0 &&
                     sets <= INT_MAX / terms && b <= (INT_MAX / 16) / terms / sets,
                 "invalid spin factors, spatial columns or half-warp grid size");
@@ -549,7 +550,7 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
                 return;
             }
             if constexpr (Indexed && N <= 11) {
-                int threads = matrices >= 12288 ? 128 : 0;
+                int threads = matrices >= 12288 ? 128 : (N < 8 ? 32 : 0);
                 if (matrices >= 3072) {
                     // Distribute partial waves until each Ada SM has three full blocks.
                     const auto* props = at::cuda::getCurrentDeviceProperties();
@@ -575,7 +576,29 @@ std::tuple<at::Tensor, at::Tensor> spin_impl(const at::Tensor& spatial, const at
                     logs.data_ptr<double>(), matrices, terms, indices, sets, sites,
                     spatial.size(0));
         };
+        auto small = [&](auto order) {
+            if constexpr (minimum == 2)
+                launch(order);
+        };
         switch (n) {
+        case 2:
+            small(std::integral_constant<int, 2>{});
+            break;
+        case 3:
+            small(std::integral_constant<int, 3>{});
+            break;
+        case 4:
+            small(std::integral_constant<int, 4>{});
+            break;
+        case 5:
+            small(std::integral_constant<int, 5>{});
+            break;
+        case 6:
+            small(std::integral_constant<int, 6>{});
+            break;
+        case 7:
+            small(std::integral_constant<int, 7>{});
+            break;
         case 8:
             launch(std::integral_constant<int, 8>{});
             break;

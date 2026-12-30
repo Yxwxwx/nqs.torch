@@ -9,7 +9,13 @@ import torch
 from torch import nn
 
 from nqs_torch._backend import nvidia_arch
-from nqs_torch._dispatch import use_nvidia_triton, use_warp_slogdet_shape, validate_execution
+from nqs_torch._dispatch import (
+    use_nvidia_triton,
+    use_spin_support_filter,
+    use_warp_slogdet_shape,
+    validate_execution,
+)
+from nqs_torch._module_guards import has_plain_tree
 from nqs_torch._wavefunction import frozen_scale
 from nqs_torch.hilbert import Space
 from nqs_torch.hilbert._configuration import spin_exchange_invariant, unique_word_indices
@@ -594,6 +600,28 @@ class SpinAdaptedNNBF(nn.Module):
                 budget = available
             else:
                 budget = min(available, budget)
+        support = None
+        if (
+            self._min_singles
+            and can_group
+            and orbital_fn is None
+            and (scratch := 2 * x.nbytes + 64 * len(x)) <= budget // 8
+            and use_spin_support_filter(x, self.n_effective_electrons, self.two_s, self.two_sz)
+            and getattr(self.backbone, "rowwise_occupations", False) is True
+            and has_plain_tree(self.backbone)
+        ):
+            # Keep one row to obtain the output dtype if the entire batch is forbidden.
+            keep = (((x == 1) | (x == 2)).sum(1) >= self.two_s).nonzero().flatten()
+            if 8 * len(keep) <= 7 * len(x):
+                if not len(keep):
+                    keep = x.new_zeros(1)
+                support = len(x), keep
+                x = x.index_select(0, keep)
+                if isinstance(log_scale, torch.Tensor) and log_scale.ndim:
+                    log_scale = log_scale.index_select(0, keep)
+                # A caller's prepared spatial groups describe the unfiltered batch.
+                row_cache = None
+                budget -= scratch
         sample_chunk, term_chunk = self._tile_sizes(len(x), budget)
         matrix_capacity = sample_chunk * term_chunk
         if (
@@ -858,7 +886,12 @@ class SpinAdaptedNNBF(nn.Module):
                     )
                 )
                 del gathered
-        return result[0] if len(result) == 1 else torch.cat(result)
+        value = result[0] if len(result) == 1 else torch.cat(result)
+        if support is not None:
+            size, keep = support
+            fill = -torch.inf if log_scale is None else 0.0
+            return value.new_full((size,), fill).index_copy_(0, keep, value)
+        return value
 
     def log_derivative_factors(self) -> FactorLayout | None:
         """Expose exact row factors for a real sequential spatial backbone."""

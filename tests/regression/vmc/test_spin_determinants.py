@@ -454,7 +454,7 @@ def test_indexed_spin_log_products_cover_extreme_scales(native_namespace):
     if native_namespace is None or not hasattr(native_namespace, "indexed_spin_slogdet"):
         pytest.skip("requires indexed spin inference")
     op = native_namespace.indexed_spin_slogdet
-    for n in (8, 9, 10, 11):
+    for n in range(2, 12):
         diagonals = [[2.0**e] * n for e in (-400, -77, -76, 76, 77, 400)] + [
             [(-1.25 if j == 0 else 1.125) * 2.0 ** (76 if j % 2 else -76) for j in range(n)],
             [1.0 + 2.0**-52, 1.0 - 2.0**-52] + [1.0] * (n - 2),
@@ -482,7 +482,7 @@ def test_indexed_spin_tiles(native_namespace):
         pytest.skip("requires indexed spin inference")
     op = native_namespace.indexed_spin_slogdet
     gen = torch.Generator(device="cuda").manual_seed(284)
-    for n in (8, 9, 10, 11, 12, 16):
+    for n in (*range(2, 13), 16):
         a = torch.randn(13, 3, n + 3, n, generator=gen, dtype=torch.float64, device="cuda")
         a[:, :, :n].diagonal(dim1=-2, dim2=-1).add_(n)
         a[0].zero_()
@@ -503,11 +503,15 @@ def test_indexed_spin_tiles(native_namespace):
         minimum = 128 * sign.numel() + factors.nbytes
         assert indexed_spin_slater(a, modes, src, factors, w, 0.0, phase, minimum - 1) is None
         values = indexed_spin_slater(a, modes, src, factors, w, 24.0, phase, 1 << 17)
-        if torch.cuda.get_device_capability() in {(7, 0), (8, 9)}:
+        if torch.cuda.get_device_capability() == (8, 9) or (
+            n >= 8 and torch.cuda.get_device_capability() == (7, 0)
+        ):
             direct = (torch.linalg.det(matrix) @ w).sum(1) * phase * a.new_tensor(-24.0).exp()
             torch.testing.assert_close(values, direct, rtol=1e-10, atol=1e-11)
-        if torch.cuda.get_device_capability() == (8, 9) and hasattr(
-            native_namespace, "indexed_complex_slogdet"
+        if (
+            n >= 8
+            and torch.cuda.get_device_capability() == (8, 9)
+            and hasattr(native_namespace, "indexed_complex_slogdet")
         ):
             plan = torch.complex(factors, factors.flip(1) - 1)
             coeff = torch.complex(w, w.flip(0))

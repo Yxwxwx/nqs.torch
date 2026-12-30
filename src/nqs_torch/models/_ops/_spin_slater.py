@@ -67,6 +67,8 @@ def grouped_spin_row_tile(batch, row_tile, terms, orbital_sets, order, budget, *
 
 
 def _spin_values(spins, factors):
+    if factors.ndim == 4:
+        return factors.transpose(0, 1)
     terms = torch.arange(len(factors), device=spins.device)
     return factors[terms[None, :, None], spins[:, None, :]]
 
@@ -258,7 +260,8 @@ def indexed_spin_slater(
             return None
         budget -= len(modes) * 8
     if (
-        not 8 <= n <= 16
+        not 2 <= n <= 16
+        or (n < 8 and (complex_plan or nvidia_arch(spatial.device) != (8, 9)))
         # On Ada the indexed kernel also avoids a separate LU reduction for short tails.
         or (sets == 1 and matrices < 12288 and nvidia_arch(spatial.device) != (8, 9))
         or spatial_tile_rows(spatial.device) is None
@@ -451,6 +454,10 @@ def spin_slater(
             and not torch.are_deterministic_algorithms_enabled()
             and not torch._C._are_functorch_transforms_active()
         )
+        if grouped and len(factors) <= spatial.shape[1]:
+            # Use the second half of the reserved complex row storage for real
+            # occupied factors. Term-major views preserve chunking for higher derivatives.
+            factors = _spin_values(spins, factors).transpose(0, 1)
         value, peak = _SpinSum.apply(
             spatial,
             spins,

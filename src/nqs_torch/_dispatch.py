@@ -290,6 +290,23 @@ def use_spatial_products(hidden, sites):
     )
 
 
+def use_spin_support_filter(x, order, two_s, two_sz):
+    """Only compact large Ada tiles when forbidden charges are likely to be frequent."""
+    # Uniform configurations average n - (n² - (2M)²)/(2L) single occupations.
+    if (
+        len(x) < 16384
+        or order < 8
+        or 2 * x.shape[1] * (order - two_s) > order**2 - two_sz**2
+        or nvidia_arch(x.device) != (8, 9)
+        or torch.are_deterministic_algorithms_enabled()
+        or torch.autograd.forward_ad._current_level >= 0
+        or _INITIAL_MOMENTS.get()
+    ):
+        return False
+    with torch.cuda.device(x.device):
+        return not torch.cuda.is_current_stream_capturing()
+
+
 def use_balanced_spatial_split(codes):
     """Count charge runs for large paired Ada tiles within the int32 prefix range."""
     return (
