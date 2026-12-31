@@ -34,7 +34,7 @@ __device__ double dot(const double* a, const double* b, int n, int start, int st
     const auto x = reinterpret_cast<const double2*>(a);
     const auto y = reinterpret_cast<const double2*>(b);
     double s = 0, t = 0;
-#pragma unroll 4
+#pragma unroll 8
     for (int i = start; i < n / 2; i += stride) {
         s = fma(x[i].x, y[i].x, s);
         t = fma(x[i].y, y[i].y, t);
@@ -86,10 +86,13 @@ __global__ void direction(int count, const double* z, double* p, const double* p
     __shared__ double beta;
     if (!threadIdx.x) {
         beta = *rho == 0 ? 0. : next / *rho;
-        *rho = next >= 0. ? next : NAN;
+        // Separate old and new rho so all blocks can update vectors concurrently.
+        if (!blockIdx.x)
+            rho[1] = next >= 0. ? next : NAN;
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < count; i += threads)
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < count)
         p[i] = fma(beta, p[i], z[i]);
 }
 
@@ -114,14 +117,18 @@ __global__ void multiply(int n, int k, const double* blocks, const double* ridge
     }
 }
 
-__global__ void update(int count, const double* parts, const double* rho, const double* y,
+__global__ void update(int count, const double* parts, double* rho, const double* y,
                        const double* p, double* x, double* r) {
     double denom = reduce(parts, count / warps);
     __shared__ double alpha;
-    if (!threadIdx.x)
-        alpha = *rho == 0 ? 0. : (denom > 0 ? *rho / denom : NAN);
+    if (!threadIdx.x) {
+        alpha = rho[1] == 0 ? 0. : (denom > 0 ? rho[1] / denom : NAN);
+        if (!blockIdx.x)
+            rho[0] = rho[1];
+    }
     __syncthreads();
-    for (int i = threadIdx.x; i < count; i += threads) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < count) {
         r[i] = fma(-alpha, y[i], r[i]);
         x[i] = fma(alpha, p[i], x[i]);
     }
@@ -150,6 +157,7 @@ void column_cg_(const at::Tensor& blocks, const at::Tensor& basis, const at::Ten
     c10::cuda::CUDAGuard guard(blocks.device());
     const auto stream = c10::cuda::getCurrentCUDAStream();
     const int count = k * n;
+    const int tiles = (count + threads - 1) / threads;
     const double* gram = blocks.data_ptr<double>();
     const double* v = basis.data_ptr<double>();
     const double* d = ridge.data_ptr<double>();
@@ -159,9 +167,9 @@ void column_cg_(const at::Tensor& blocks, const at::Tensor& basis, const at::Ten
     for (int i = 0; i < steps; ++i) {
         compress<<<k * h, threads, 0, stream>>>(n, h, v, r, y);
         expand<<<count / 32, threads, 0, stream>>>(n, h, k, v, r, y, d, z, parts);
-        direction<<<1, threads, 0, stream>>>(count, z, p, parts, rho);
+        direction<<<tiles, threads, 0, stream>>>(count, z, p, parts, rho);
         multiply<<<count / warps, threads, 0, stream>>>(n, k, gram, d, p, y, parts);
-        update<<<1, threads, 0, stream>>>(count, parts, rho, y, p, x, r);
+        update<<<tiles, threads, 0, stream>>>(count, parts, rho, y, p, x, r);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
 }

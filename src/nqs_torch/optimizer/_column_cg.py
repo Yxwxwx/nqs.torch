@@ -1,5 +1,7 @@
 """FP64 block Nyström preconditioning for small coupled families of Gram matrices."""
 
+from math import ceil, log
+
 import torch
 
 from .._dispatch import use_column_gram
@@ -51,15 +53,22 @@ def solve_columns(kernel, blocks, scale, ridge, target, max_steps):
     state = blocks.new_zeros((7, k, n))
     peak = target.abs().amax()
     state[1].copy_(target.T / torch.where(peak > 0, peak, 1))
-    norm = state[1].norm()
-    steps = 0
-    for chunk in (32, 12, 16, 24, 24):
-        count = min(chunk, max_steps - steps)
+    norm = torch.where(info.any(), 0, state[1].norm())
+    cap = min(200, max_steps)
+    threshold = 2e-14
+    steps, chunk = 0, 28
+    while steps < cap:
+        count = min(chunk, cap - steps)
         kernel(blocks, basis, ridge, state, count)
         steps += count
-        error = float(torch.where(info.any(), torch.inf, state[1].norm() / norm))
-        if error <= 2e-14:
+        error = float(state[1].norm() / norm)
+        if error <= threshold:
             return state[0].T * peak, steps
-        if not error < 0.5 or steps == max_steps:
+        if not error < 0.5:
             break
+        # Extrapolate the next residual check, never the solution or its acceptance.
+        estimate = ceil(steps * log(threshold) / log(error))
+        if estimate > cap and error > 1e-3:
+            break
+        chunk = max(4, min(48, estimate - steps))
     return None

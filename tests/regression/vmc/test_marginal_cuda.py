@@ -119,6 +119,18 @@ def test_column_pcg_recovers_known_shifted_solution_on_current_stream():
                 assert 1 < result[3] <= 60
                 torch.testing.assert_close(result[1] / alpha, x, atol=1e-10, rtol=1e-10)
             assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=1, cg=kernel) is None
+            # A partial last vector tile must see the same rho across consecutive launches.
+            m = 160
+            blocks = b[:, :m, :m].contiguous()
+            basis = b.new_zeros((k, 1, m))
+            ridge = torch.eye(k, device=b.device, dtype=b.dtype)
+            state = b.new_zeros((7, k, m))
+            state[1].copy_(draw(k, m))
+            split = state.clone()
+            kernel(blocks, basis, ridge, state, 3)
+            for _ in range(3):
+                kernel(blocks, basis, ridge, split, 1)
+            torch.testing.assert_close(split[:3], state[:3], atol=0, rtol=0)
             state = b.new_zeros((7, k, n))
             for bad in (state.float(), state[:6], b[:, :7], state.mT):
                 with pytest.raises(RuntimeError, match="column CG"):
