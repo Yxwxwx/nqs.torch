@@ -49,14 +49,14 @@ class SpatialOrder:
             yield keys[first : last + 1], tile - first
 
     def __call__(
-        self, codes: Tensor, *, partitions: int = 1, sites: int | None = None
+        self, codes: Tensor, *, partitions: int = 1, sites: int | None = None, unique: bool = False
     ) -> tuple[Tensor, Tensor, Tensor | None]:
-        """Return ordered codes, inverse and phase. Padded bits above sites must be zero."""
+        """Order codes, optionally merging duplicates. Padded bits above sites must be zero."""
         if codes.ndim != 1 or codes.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of int32 or int64 spatial codes")
         if (
             not self.prefix_first
-            and self.flip_parity is not None
+            and (unique or self.flip_parity is not None)
             and use_compact_spin_keys(codes, sites)
         ):
             from ._kernels.triton.models.occupations import unique_spin_keys
@@ -67,6 +67,8 @@ class SpatialOrder:
             order = torch.arange(len(codes), device=codes.device)
         else:
             codes, inverse, phase = self._representatives(codes)
+            if unique and inverse is None:
+                codes, inverse = torch.unique(codes, return_inverse=True)
             keys = self._charges(codes)
             if self.prefix_first:
                 # Move site zero to the high pair without reversing either spin bit.

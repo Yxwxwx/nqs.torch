@@ -82,6 +82,11 @@ def test_compact_spin_order_preserves_the_full_fock_word(distributed_device):
         assert not use_compact_spin_keys(codes, 4 * codes.element_size())
         swapped = (((x % 2) * 2 + x // 2) << bits).sum(1).to(dtype)
         reps = torch.minimum(codes, swapped)
+        unique = SpatialOrder()(codes, sites=sites, partitions=2, unique=True)
+        assert unique[2] is None and torch.equal(unique[0][unique[1]], codes)
+        torch.testing.assert_close(
+            unique, SpatialOrder()(codes, partitions=2, unique=True), atol=0, rtol=0
+        )
         for parity, partitions in ((0, 1), (1, 2)):
             plan = SpatialOrder(parity)
             ordered, restore, phase = plan(codes, sites=sites, partitions=partitions)

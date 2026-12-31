@@ -335,16 +335,9 @@ def shared_polar_rows(evaluate, parallel, device):
         pooled = parallel.gather_vector(codes, counts, prepare=before_collective)
 
         def shard():
-            # Without spin reversal only identical configurations can share their value.
-            keys, inverse = (
-                torch.unique(pooled, return_inverse=True)
-                if layout.flip_parity is None
-                else (pooled, None)
+            ordered, restore, phase = layout(
+                pooled, partitions=parallel.size, sites=packed[0], unique=True
             )
-            ordered, restore, phase = layout(keys, partitions=parallel.size, sites=packed[0])
-            if inverse is not None:
-                restore = restore[inverse]
-            del keys, inverse
             shards = torch.tensor_split(ordered, parallel.size)
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))

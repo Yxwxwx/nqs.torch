@@ -13,12 +13,14 @@ def _spin_keys(codes, keys, phase, n, sites, parity, B: tl.constexpr):
     mask: tl.constexpr = 0x5555555555555555
     a = code & mask
     b = (code >> 1) & mask
-    flip = ((a << 1) | b) < code
-    negative = flip & ((libdevice.popc(a & b) & 1) != parity)
-    tl.store(phase + i, 1 - 2 * negative.to(tl.int32), i < n)
+    beta = b
+    if phase is not None:
+        flip = ((a << 1) | b) < code
+        negative = flip & ((libdevice.popc(a & b) & 1) != parity)
+        tl.store(phase + i, 1 - 2 * negative.to(tl.int32), i < n)
+        beta = tl.where(flip, a, b)
     # Primary key: total occupation in each two-bit field. Tie-break with
     # the beta bits of the representative, in the same order as its Fock code.
-    beta = tl.where(flip, a, b)
     beta = (beta | (beta >> 1)) & 0x3333333333333333
     beta = (beta | (beta >> 2)) & 0x0F0F0F0F0F0F0F0F
     beta = (beta | (beta >> 4)) & 0x00FF00FF00FF00FF
@@ -42,9 +44,9 @@ def _decode_keys(keys, codes, n, sites, B: tl.constexpr):
 
 
 def unique_spin_keys(codes, sites, parity):
-    """Identify spin partners and order their representatives by charge in one sort."""
+    """Deduplicate configurations and order by charge, optionally identifying spin partners."""
     keys = torch.empty_like(codes, dtype=torch.int64)
-    phase = torch.empty_like(codes, dtype=torch.int8)
+    phase = None if parity is None else torch.empty_like(codes, dtype=torch.int8)
     with torch.cuda.device(codes.device):
         _spin_keys[(triton.cdiv(len(codes), 256),)](
             codes, keys, phase, len(codes), sites, parity, 256
