@@ -220,5 +220,6 @@ def project_blocks_(grams, q):
         qt = q.T.contiguous()
         r = grams.new_empty(k * k, n)
         _gram_times_q[(n, k)](grams, qt, r, n, k, triton.next_power_of_2(n))
-        r.addmm_(r @ qt.T, qt, alpha=-0.5)
+        # Only k³ inner products. Reducing rows directly avoids a very narrow GEMM.
+        r.addmm_((r[:, None, :] * qt).sum(2), qt, alpha=-0.5)
         _subtract_symmetric[(n // 32, n // 32, k)](grams, qt, r, n, k, 32)

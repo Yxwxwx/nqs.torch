@@ -28,8 +28,13 @@ def _basis(blocks, diagonal, panel):
     # For selected rows U and principal submatrix C, approximate each B by U.T C^-1 U.
     # L L.T = U U.T + d C gives (B + d I)^-1 ~= (I - V.T V)/d with V = L^-1 U.
     k, n, _ = blocks.shape
+    diag = blocks.diagonal(dim1=1, dim2=2)
     h = 128
-    indices = blocks.diagonal(dim1=1, dim2=2).topk(h, sorted=False).indices
+    # For out-of-cache blocks a few extra panels pay off when the ridge is small.
+    if blocks.nbytes > torch.cuda.get_device_properties(blocks.device).L2_cache_size:
+        if (diag.mean(1) / diagonal).mean() > 8:
+            h = 256
+    indices = diag.topk(h, sorted=False).indices
     u = blocks.gather(1, indices[:, :, None].expand(-1, -1, n))
     c = u.gather(2, indices[:, None, :].expand(-1, h, -1))
     # Regularize duplicate landmarks in the preconditioner only.
@@ -40,14 +45,15 @@ def _basis(blocks, diagonal, panel):
     c.add_(torch.bmm(panels, panels.mT).view(k, 4, h, h).sum(1))
     # Append the right-hand sides below C so the existing 64-column panels solve L V = U.
     work = torch.cat((c.mT, u), dim=2).mT
-    info = blocks.new_empty((2, k), dtype=torch.int32)
-    for start, status in zip((0, 64), info, strict=True):
+    info = blocks.new_empty((h // 64, k), dtype=torch.int32)
+    for start, status in zip(range(0, h, 64), info, strict=True):
         column = work[:, start:, start : start + 64]
         for block, flag in zip(column, status, strict=True):
             panel(block, flag)
-        if start == 0:
+        end = start + 64
+        if end < h:
             tail = column[:, 64:]
-            work[:, 64:, 64:].baddbmm_(tail, tail[:, :64].mT, alpha=-1.0)
+            work[:, end:, end:].baddbmm_(tail, tail[:, : h - end].mT, alpha=-1.0)
     return work[:, h:].mT.contiguous(), info
 
 

@@ -116,7 +116,7 @@ def test_column_pcg_recovers_known_shifted_solution_on_current_stream():
             torch.testing.assert_close(projected, proj @ b @ proj, rtol=1e-11, atol=1e-14)
             torch.testing.assert_close(projected, projected.mT, rtol=0, atol=0)
             w = torch.eye(k, device=b.device) + 0.07 * draw(k, k)
-            scale, shift = 0.5, 0.1
+            scale, shift = 0.5, 2e-4 if n == 1920 else 0.1
             gram = ColumnGram(b, w, scale, lambda: pytest.fail("unexpected dense fallback"))
             # Explicit mixed operator in sample-major order, including cross-column terms.
             exact = torch.einsum("hij,hp,hq->ipjq", b, w, w).reshape(n * k, n * k) * scale
