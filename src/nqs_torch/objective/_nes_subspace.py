@@ -16,8 +16,6 @@ from nqs_torch._wavefunction import (
 from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
     parameter_jacobian_rows,
-    parameter_jvp_functional,
-    parameter_vjp_from_output,
     realify_residual,
 )
 
@@ -26,6 +24,8 @@ from ._column_gram import complex_column_gram
 from ._marginal import coalesce_subspace_rows
 from ._nes_common import (
     _root_projector,
+    _row_jvp,
+    _row_vjp,
     _tuple_scale_slice,
     finish_evaluation,
 )
@@ -114,8 +114,6 @@ def evaluate_subspace(
             V_src = R_H @ S_inv_sqrt
             loss = scale_factor * (projector * whitened.mT).sum().real
 
-    ids = torch.arange(len(x), device=device)
-
     def values(module, indices):
         return scaled_family(
             module, x.index_select(0, indices), _tuple_scale_slice(col_scales, indices)
@@ -148,21 +146,16 @@ def evaluate_subspace(
             chunk_size,
         )
 
-    def _local_force() -> torch.Tensor:
-        if layout.n_parameters == 0 or len(x) == 0:
-            return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-        if factored_force is not None and factor_workspace:
-            local = factored_force((2.0 * scale_factor) * V_src, factor_workspace)
-            if local is not None:
-                return local
-        acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-        for start in range(0, len(x), chunk_size):
-            sub_x = ids[start : start + chunk_size]
-            sub_v = V_src[start : start + len(sub_x)]
-            psi_c = values(family, sub_x)
-            cot = (2.0 * scale_factor) * sub_v
-            acc.add_(parameter_vjp_from_output(psi_c, layout, cot))
-        return acc
+    def _local_force():
+        return _row_vjp(
+            layout,
+            x,
+            col_scales,
+            chunk_size,
+            lambda part: (2.0 * scale_factor) * V_src[part],
+            factored_force,
+            factor_workspace,
+        )
 
     force = parallel.sum_(before_collective(_local_force))
 
@@ -181,12 +174,7 @@ def evaluate_subspace(
                 dpsi_out = torch.empty((len(x), k), dtype=work_dtype, device=device)
                 for start in range(0, len(x), chunk_size):
                     stop = min(len(x), start + chunk_size)
-                    sub_x = ids[start:stop]
-                    dpsi = parameter_jvp_functional(
-                        lambda m, sx=sub_x: values(m, sx),
-                        layout,
-                        vec,
-                    )
+                    dpsi = _row_jvp(layout, x, col_scales, slice(start, stop), vec)
                     dpsi_out[start:stop] = dpsi.to(work_dtype)
                 return dpsi_out
 
@@ -198,18 +186,9 @@ def evaluate_subspace(
             res_m = res.reshape(len(x), k).to(work_dtype)
             cot_all = _apply_proj_perp(res_m) @ S_inv_sqrt
 
-            def _local_adj():
-                if layout.n_parameters == 0 or len(x) == 0:
-                    return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-                acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-                for start in range(0, len(x), chunk_size):
-                    sub_x = ids[start : start + chunk_size]
-                    sub_c = cot_all[start : start + len(sub_x)]
-                    psi_c = values(family, sub_x)
-                    acc.add_(parameter_vjp_from_output(psi_c, layout, sub_c))
-                return acc
-
-            return parallel.sum_(before_collective(_local_adj))
+            return parallel.sum_(
+                before_collective(_row_vjp, layout, x, col_scales, chunk_size, cot_all.__getitem__)
+            )
 
         n_d = len(x)
         dk = n_d * k
@@ -235,6 +214,7 @@ def evaluate_subspace(
                 local_proj = torch.zeros(
                     (k, k * layout.n_parameters), dtype=work_dtype, device=device
                 )
+                ids = torch.arange(n_d, device=device)
                 for start in range(0, n_d, chunk_size):
                     stop = min(n_d, start + chunk_size)
                     mb = stop - start

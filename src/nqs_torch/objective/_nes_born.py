@@ -19,8 +19,6 @@ from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
     RealParameterLayout,
     parameter_jacobian_rows,
-    parameter_jvp_functional,
-    parameter_vjp_from_output,
     realify_residual,
 )
 from nqs_torch.local_energy._action import (
@@ -34,6 +32,8 @@ from ._nes_common import (
     TupleAction,
     _restore_matrix,
     _root_projector,
+    _row_jvp,
+    _row_vjp,
     _tuple_scale_slice,
     finish_evaluation,
 )
@@ -108,22 +108,6 @@ def evaluate_born(
 
     tup_chunk = max(1, chunk_size // max(1, k))
 
-    def _local_vjp(scalar_cot: torch.Tensor) -> torch.Tensor:
-        if layout.n_parameters == 0 or b == 0:
-            return torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-        acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=device)
-        for start in range(0, b, tup_chunk):
-            stop = min(b, start + tup_chunk)
-            sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
-            sub_c = scalar_cot[start:stop]
-            sub_mat_cot = (sub_c[:, None, None] * Phi_inv_mH[start:stop]).reshape(
-                (stop - start) * k, k
-            )
-            sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
-            phi_c = scaled_family(family, sub_x, sub_scales)
-            acc.add_(parameter_vjp_from_output(phi_c, layout, sub_mat_cot))
-        return acc
-
     blocks = ()
     if need_tangent:
         blocks, _ = optional_collective(
@@ -145,15 +129,16 @@ def evaluate_born(
             tuple_weights=weights,
         )
 
+    def _local_vjp(scalar_cot: torch.Tensor, workspace=0) -> torch.Tensor:
+        def cotangent(part):
+            return (scalar_cot[part, None, None] * Phi_inv_mH[part]).flatten(0, 1)
+
+        return _row_vjp(
+            layout, x_tuples, tuple_scales, tup_chunk, cotangent, factored_force, workspace
+        )
+
     def local_force():
-        cot = (2.0 * scale_factor) * weights * delta_eps
-        if factored_force is not None and factor_workspace:
-            local = factored_force(
-                (cot[:, None, None] * Phi_inv_mH).flatten(0, 1), factor_workspace
-            )
-            if local is not None:
-                return local
-        return _local_vjp(cot)
+        return _local_vjp((2.0 * scale_factor) * weights * delta_eps, factor_workspace)
 
     force = parallel.sum_(before_collective(local_force))
 
@@ -174,14 +159,8 @@ def evaluate_born(
                 ov_out = torch.empty(b, dtype=work_dtype, device=device)
                 for start in range(0, b, tup_chunk):
                     stop = min(b, start + tup_chunk)
-                    sub_x = x_tuples[start:stop].reshape((stop - start) * k, n_sites)
-                    sub_scales = _tuple_scale_slice(tuple_scales, slice(start, stop))
                     dphi = (
-                        parameter_jvp_functional(
-                            lambda m: scaled_family(m, sub_x, sub_scales),
-                            layout,
-                            vec,
-                        )
+                        _row_jvp(layout, x_tuples, tuple_scales, slice(start, stop), vec)
                         .to(work_dtype)
                         .reshape(stop - start, k, k)
                     )

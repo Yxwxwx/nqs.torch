@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -11,10 +12,13 @@ from nqs_torch._precision.failure import (
 )
 from nqs_torch._wavefunction import (
     scale_amplitude,
+    scaled_family,
 )
 from nqs_torch.gradient._amplitude import (
     AmplitudeTangentOperator,
     RealParameterLayout,
+    parameter_jvp_functional,
+    parameter_vjp_from_output,
 )
 from nqs_torch.linalg import _ordered_eigensystem
 
@@ -34,6 +38,36 @@ class TupleAction(NamedTuple):
 
 def _tuple_scale_slice(scales, key):
     return scales if scales.ndim == 1 else scales[key]
+
+
+def _row_jvp(layout, x, scales, part, vector):
+    rows = x[part].flatten(0, -2)
+    gauge = _tuple_scale_slice(scales, part)
+    return parameter_jvp_functional(lambda m: scaled_family(m, rows, gauge), layout, vector)
+
+
+def _row_vjp(
+    layout: RealParameterLayout,
+    x: torch.Tensor,
+    scales: torch.Tensor,
+    chunk: int,
+    cotangent: Callable[[slice], torch.Tensor],
+    factored_force=None,
+    workspace: int = 0,
+) -> torch.Tensor:
+    """Pull back physical amplitudes, keeping tuples whole when the caller groups rows."""
+    if layout.n_parameters and 0 < len(x) <= chunk and factored_force is not None and workspace:
+        local = factored_force(cotangent(slice(None)), workspace)
+        if local is not None:
+            return local
+    acc = torch.zeros(layout.n_parameters, dtype=torch.float64, device=x.device)
+    if layout.n_parameters and len(x):
+        for start in range(0, len(x), chunk):
+            part = slice(start, start + chunk)
+            rows = x[part].flatten(0, -2)
+            value = scaled_family(layout.model, rows, _tuple_scale_slice(scales, part))
+            acc.add_(parameter_vjp_from_output(value, layout, cotangent(part)))
+    return acc
 
 
 def _root_projector(matrix, weights, *, hermitian=False):
