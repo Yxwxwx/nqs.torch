@@ -69,7 +69,13 @@ def _sources(family):
         files.extend(
             _operator_sources(
                 "csrc/cuda/linalg",
-                ("cholesky_bindings.cpp", "cholesky_panel.cu", "weighted_cofactors.cu"),
+                (
+                    "cholesky_bindings.cpp",
+                    "cholesky_panel.cu",
+                    "column_cg.cu",
+                    "tyler.cu",
+                    "weighted_cofactors.cu",
+                ),
             )
         )
     return files

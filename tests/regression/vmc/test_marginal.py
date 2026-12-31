@@ -231,7 +231,7 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         if reject and parallel.rank:
             from nqs_torch.optimizer._gram_solve import solve_column_gram
 
-            def decline(*args, max_steps=0, refine=False):
+            def decline(*args, max_steps=0, **kwargs):
                 return None if max_steps or solver == "cholesky" else solve_column_gram(*args)
 
             monkeypatch.setattr(_excited_solver, "solve_column_gram", decline)

@@ -55,6 +55,8 @@ where = ["src"]
     "csrc/cuda/linalg/batched_lu.cu",
     "csrc/cuda/linalg/cholesky_bindings.cpp",
     "csrc/cuda/linalg/cholesky_panel.cu",
+    "csrc/cuda/linalg/column_cg.cu",
+    "csrc/cuda/linalg/tyler.cu",
     "csrc/cuda/linalg/weighted_cofactors.cu",
     "csrc/cuda/linalg/cublas_lu.cu",
     "csrc/cuda/linalg/panel_slogdet.cu",

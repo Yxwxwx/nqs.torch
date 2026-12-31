@@ -15,6 +15,7 @@ from .._dispatch import (
 )
 from .._precision.failure import before_collective, optional_collective
 from ..linalg import _symmetric_gram as symmetric_gram
+from ._column_cg import solve_columns
 from .solver import (
     _solve_factor,
     positive_definite,
@@ -332,7 +333,7 @@ def _correct_columns(blocks, scale, ridge, target, max_steps):
 
 @torch.no_grad()
 def solve_column_gram(
-    gram, rhs, shift, tolerance, potri=None, diagonal=None, *, max_steps=0, refine=False
+    gram, rhs, shift, tolerance, potri=None, diagonal=None, *, max_steps=0, refine=False, cg=None
 ):
     """Solve in independent columns and verify the original regularized system."""
     blocks, w, scale = gram.blocks, gram.mixing, gram.scale
@@ -350,6 +351,9 @@ def solve_column_gram(
         # Check both coordinate systems tightly before lifting into adaptive moments.
         limit = min(2e-14, 0.01 * tolerance)
         result = _refine_columns(blocks, scale, ridge, target, limit, max_steps)
+    elif cg is not None:
+        limit = min(limit, 1e-12)
+        result = solve_columns(cg, blocks, scale, ridge, target, max_steps)
     elif max_steps:
         result = _correct_columns(blocks, scale, ridge, target, max_steps)
     else:

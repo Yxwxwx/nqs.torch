@@ -63,8 +63,13 @@ def _tuple_gram(grams, inverse, weights, reduction):
 
 def _subspace_gram(grams, psi, whitening, reduction, fused, structured):
     q = psi @ whitening
-    for gram in grams:
-        _project(gram, q)
+    if structured and grams.is_cuda and len(q) % 512 == 0:
+        from nqs_torch._kernels.triton.linalg.gram import project_blocks_
+
+        project_blocks_(grams, q)
+    else:
+        for gram in grams:
+            _project(gram, q)
     if structured:
         dense = partial(_mix_gram, grams, whitening, reduction, fused)
         matrix = ColumnGram(grams, whitening, reduction, dense)

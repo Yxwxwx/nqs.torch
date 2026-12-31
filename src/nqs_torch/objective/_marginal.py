@@ -2,8 +2,9 @@
 
 import torch
 
+from nqs_torch._dispatch import use_gram_reductions
 from nqs_torch._module_guards import has_plain_tree
-from nqs_torch._precision.failure import NumericalValueError, before_collective
+from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
 from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch.wavefunction import packed_spatial_order
 
@@ -50,6 +51,51 @@ def _check_row_span(f, volumes, parallel):
         )
 
 
+def _dense_frame(f, volumes):
+    """A dense change of basis rules out every common proper coordinate span."""
+    k = f.shape[1]
+    volume, best = volumes.max(0)
+    basis = f.view(-1, k, k).index_select(0, best.view(1))[0]
+    coords = torch.linalg.solve_ex(basis.T, f.T).result.T.abs()
+    # Conservative margins for normalized real frames of order at most four.
+    dense = coords > 1e-7 * coords.amax(1, keepdim=True)
+    return (volume > -4) & dense.view(-1, k, k).all((1, 2)).any()
+
+
+def _replicated_fit(f, mass, parallel, volumes):
+    """Exchange short rows once instead of reducing a fourth moment on every iteration."""
+    from nqs_torch._native import native_operator
+
+    def pack():
+        if not len(f) or len(f) > 4096 or not use_gram_reductions(f.device):
+            return None
+        op = native_operator(f.device, "tyler_fit")
+        if op is not None and _dense_frame(f, volumes):
+            return op, torch.cat((f, mass[:, None]), 1)
+        return None
+
+    data, meta = optional_collective(pack, parallel, f.device, metadata=(len(f),))
+    if data is None:
+        return None
+    counts = [n for (n,) in meta]
+    # Keep the padded exchange within the existing local fourth-moment workspace.
+    if sum(counts) > 4096 or max(counts) > 2 * min(counts) or not min(counts):
+        return None
+    kernel, packed = data
+    shape = [n * packed.shape[1] for n in counts]
+    rows = parallel.gather_vector(packed.flatten(), shape, prepare=before_collective)
+
+    def run():
+        weights, status = kernel(rows.view(-1, packed.shape[1]))
+        iterations, error = status.tolist()
+        if not iterations:
+            return None
+        local = weights.narrow(0, sum(counts[: parallel.rank]), len(f))
+        return local, int(iterations), error
+
+    return optional_collective(run, parallel, f.device)[0]
+
+
 def _newton_fit(f, mass, parallel, stats):
     """Solve the Tyler moment equation in a moving whitened basis."""
     k = f.shape[1]
@@ -77,7 +123,7 @@ def _newton_fit(f, mass, parallel, stats):
         if not error < float("inf"):
             raise NumericalValueError("singular marginal NES overlap")
         h = (torch.kron(t, eye) + torch.kron(eye, t.T.contiguous())) * 0.5 - c
-        if error <= 1e-11:
+        if error <= 1e-11 and stats is not None:
             from ._tyler import newton_statistics
 
             stats.update(before_collective(newton_statistics, h, k))
@@ -140,16 +186,25 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
         if not peak.isfinite().all():
             raise NumericalValueError("zero or nonfinite Born marginal row")
         log_scale = scales - shift + peak
-        f = scale_amplitude(phi, shift - peak)
-        h = scale_amplitude(action, shift - peak)
+        f, h = scale_amplitude(torch.stack((phi, action)), shift - peak).unbind()
         volumes = torch.linalg.slogdet(f).logabsdet
         if not (f.isfinite().all() & h.isfinite().all() & volumes.isfinite().all()):
             raise NumericalValueError("invalid positive-mass Born tuple or Hamiltonian action")
         return f.reshape(-1, k), h.reshape(-1, k), log_scale.reshape(-1, k), volumes
 
     f, h, gauge, volumes = before_collective(normalize)
-    _check_row_span(f, volumes, parallel)
     mass = weights.repeat_interleave(k)
+    result = None
+    if (
+        f.is_cuda
+        and f.dtype == torch.float64
+        and 2 <= k <= 4
+        and parallel.size <= 2
+        and diagnostic_rows is None
+    ):
+        result = _replicated_fit(f, mass, parallel, volumes)
+    if result is None:
+        _check_row_span(f, volumes, parallel)
     stats = None
     if diagnostic_rows is not None:
         from ._tyler import row_statistics
@@ -157,7 +212,9 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
         stats = row_statistics(diagnostic_rows, mass, parallel)
     # Keep the fourth-order collective below 1 MiB and use the quadratic
     # fixed-point implementation for larger state families.
-    if k**4 <= (1 << 16):
+    if result is not None:
+        weight, iterations, error = result
+    elif k**4 <= (1 << 16):
         weight, iterations, error = _newton_fit(f, mass, parallel, stats)
     else:
         weight, iterations, error = _fixed_point(f, mass, parallel, stats)
@@ -182,7 +239,18 @@ def coalesce_subspace_rows(x, scales, phi, action, parallel, family):
         row_bytes = sum(t.element_size() * t.shape[1] for t in fields)
         # Bound the padded gather. Large batches keep the local compression path.
         if parallel.size * max(counts) * row_bytes <= 8 << 20:
-            pooled = (parallel.gather_rows(t, counts, prepare=before_collective) for t in fields)
+            if x.is_cuda and all(t.dtype in (torch.int64, torch.float64) for t in fields):
+                # Preserve every bit of both integer IDs and FP64 data in one exchange.
+                packet = before_collective(
+                    lambda: torch.cat([t.resolve_neg().view(torch.int64) for t in fields], dim=1)
+                )
+                data = parallel.gather_rows(packet, counts, prepare=before_collective)
+                parts = data.split([t.shape[1] for t in fields], dim=1)
+                pooled = (part.view(t.dtype) for part, t in zip(parts, fields, strict=True))
+            else:
+                pooled = (
+                    parallel.gather_rows(t, counts, prepare=before_collective) for t in fields
+                )
             reduced = before_collective(_project_rows, family, *pooled)
             first, size = parallel.partition(len(reduced[0]))
             return tuple(t.narrow(0, first, size) for t in reduced)
@@ -207,7 +275,14 @@ def _project_rows(family, x, scales, phi, action):
         sign = 1 - 2 * (reverse & (parity != layout.flip_parity)).to(torch.int8)
         x = torch.where(reverse & single, 3 - x, x)
         phi, action = sign * phi, sign * action
-    rows, group = x.unique(dim=0, return_inverse=True)
+    if x.is_cuda and layout is not None and 0 < x.shape[1] <= 31:
+        from nqs_torch.hilbert._configuration import pack_ids, unique_word_indices
+
+        # Keep lexicographic row order, with the sign bit clear.
+        indices, group = unique_word_indices(pack_ids(x.flip(1), 2).T)
+        rows = x[indices]
+    else:
+        rows, group = x.unique(dim=0, return_inverse=True)
     if len(rows) == len(x):
         return x, scales, phi, action
     # Column offsets are global. Shift by each group's largest log amplitude.

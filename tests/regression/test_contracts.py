@@ -312,6 +312,8 @@ def test_native_manifest_checks_abi_and_loaded_identity(tmp_path, monkeypatch):
     assert {p.name for p in set(_sources("modern")) - set(_sources("legacy"))} == {
         "cholesky_bindings.cpp",
         "cholesky_panel.cu",
+        "column_cg.cu",
+        "tyler.cu",
         "weighted_cofactors.cu",
         "tree_attention.cu",
     }
