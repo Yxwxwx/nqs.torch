@@ -126,11 +126,12 @@ def build(args, parallel, device):
         action_draws=args.draws,
     )
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0, eps=2e-8)
-    solver = MinSR(diag_shift=0.01)
+    solver = MinSR(diag_shift=0.01, solver=args.solver)
+    pool = estimator == "marginal" and args.coalesce_rows
     loop = ExcitedVMC(
         H,
         state=state,
-        objective=NES(born_estimator=estimator),
+        objective=NES(born_estimator=estimator, coalesce_rows=pool),
         optimizer=opt,
         preconditioner=solver,
     )
@@ -389,6 +390,10 @@ def main():
     )
     parser.add_argument("--width", type=int, default=24)
     parser.add_argument("--sets", type=int, default=2)
+    parser.add_argument("--solver", choices=("cholesky", "auto"), default="cholesky")
+    parser.add_argument(
+        "--coalesce-rows", action="store_true", help="compress repeated marginal derivatives"
+    )
     parser.add_argument("--lr", type=float, default=0.0025)
     parser.add_argument("--tol", type=float, default=1e-3)
     parser.add_argument("--threshold", type=float, default=0.0)

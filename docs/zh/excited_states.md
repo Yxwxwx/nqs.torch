@@ -148,6 +148,8 @@ objective = JointPenalty(
 
 - **内置与自定义切空间求解器。** `ExcitedVMC` 可将 `SR`、`MinSR`（复制 Cholesky、经完整 FP64 位移残差校验的多头因子化 Schur/Chebyshev 或 `"refine32"` 求解、多卡 `"sharded"` CG 或零 Gram 隐式对偶 CG）或 `MatrixFreeSR` 与标准 PyTorch 优化器及 `BoundedSGD` 组合。无状态自定义求解器亦可实现 `solve_tangent(...) -> SolveResult` 与无集体通信的 `tangent_workspace(sizes, rows, samples, ranks)` 直接传入 `ExcitedVMC(preconditioner=...)`。
 - **实数独立头的 Born NES。** 复制式 MinSR 可在力、Gram 矩阵和参数更新之间复用仿射层的振幅导数。元组 NES 将各头导数与采样振幅矩阵的逆转置收缩，再按全局权重跨进程中心化。边际 NES 先投影到采样子空间的正交补，再混合物理列。共享参数、复数振幅、不支持导数因子的网络或工作空间不足时保留原有求解路径。
+- **Ada 上的 FP64 边际估计。** 对二至四个实数列，CUDA 扩展可在各卡上用同一组短行拟合 Tyler 形状矩阵。若存在稠密的基变换，就能排除饱和子空间。无法判定、曲率过小或拟合失败时，所有卡共同回到通用检查和求解路径。通用求解器同时检查矩残差与形状修正量，避免近正交元组的相对行权过早收敛。启用诊断时对同一次拟合计算曲率。
+- **投影 MinSR。** 选择 `MinSR(solver="auto")` 时，Ada 上满足条件的独立 FP64 列可使用分块预条件共轭梯度。Nyström 近似仅用于预条件，实际矩阵作用保留全部样本和跨列耦合。每张卡都要校验原始加阻尼方程的残差。任一卡未通过时，全体改用直接求解。默认选项仍为 `solver="cholesky"`。
 - **免通信显存预检与事务级原子更新（`atomic_step=True`）。** `MultiState` 在进入跨卡归约前先行核算本卡峰值显存；每步 `step()` 对参数、缓冲区、优化器状态、链与 RNG 做完整快照，仅对 `NumericalFailure` 做确定性有界重试，遇到异常立即跨全卡一致回滚。
 
 ## 独立子空间认证与 HDF5 续算
@@ -166,6 +168,7 @@ for arm in RT RM QT QM; do
 done
 ```
 
+- 两组同时使用 `--solver auto` 可开启求解器自动选择。若物理行重复较多，`--coalesce-rows` 可在随机作用结束后压缩边际导数，对元组得分没有影响。配对实验应记录这些选项。
 - 用相同的硬件、软件栈和种子运行四组。多卡用 `torchrun --standalone --nproc-per-node=2` 替换 `python`。`--tuples` 是全局批量。逐秩核对 `rank-*.jsonl` 的 `pair_id`、`initial` 参数哈希和运行环境。相同种子不保证模型更新后的马尔可夫轨迹相同。
 - `--input` 接受含 `h`、`g`、`nelec`、`ecore` 的 NPZ。可提供从输入积分独立生成的实数 `orbital_seed[轨道数, 有效自旋槽数]`。大空间使用正的 `--audit-samples`。小空间全求和时，在各审计点后的第一步，将实际传给 AdamW 的 MinSR 方向与相同参数上的全求和解对照。
 - `--reference` 只用于审计。NPZ 中的 `energies` 按物理根升序排列，可选的 `table` 是按 `H.index` 和交错电子相位排列的外部态系数。每隔 `--audit-every` 步及末步检查三根和三个能隙。默认 `--tol 0.001` 使用哈密顿量的能量单位。首次通过是离散检查点，不触发早停。缺少参照或没有通过时 `first_certified` 为空。
