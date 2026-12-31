@@ -32,9 +32,10 @@ from ._nes_common import (
     TupleAction,
     _restore_matrix,
     _root_projector,
-    _row_jvp,
+    _row_jvps,
     _row_vjp,
     _tuple_scale_slice,
+    _write_design_rows,
     finish_evaluation,
 )
 from ._protocols import ObjectiveEvaluation
@@ -151,38 +152,18 @@ def evaluate_born(
 
         def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
             def _local_jvp_b():
-                if b == 0:
-                    return (
-                        torch.empty(0, dtype=work_dtype, device=device),
-                        torch.zeros((), dtype=work_dtype, device=device),
-                    )
-                ov_out = torch.empty(b, dtype=work_dtype, device=device)
-                for start in range(0, b, tup_chunk):
-                    stop = min(b, start + tup_chunk)
-                    dphi = (
-                        _row_jvp(layout, x_tuples, tuple_scales, slice(start, stop), vec)
-                        .to(work_dtype)
-                        .reshape(stop - start, k, k)
-                    )
-                    ov_out[start:stop] = (Phi_inv[start:stop].transpose(-1, -2) * dphi).sum(
-                        dim=(-1, -2)
-                    )
-                return ov_out, (weights * ov_out).sum()
+                ov = eps_loc.new_empty(b)
+                for part, dphi in _row_jvps(layout, x_tuples, tuple_scales, tup_chunk, vec):
+                    dual = Phi_inv[part].mT
+                    ov[part] = (dual * dphi.to(work_dtype).reshape_as(dual)).sum(dim=(-1, -2))
+                return ov, (weights * ov).sum()
 
             ov, local_m = before_collective(_local_jvp_b)
-            mean_ov = parallel.sum_(local_m)
-            if b == 0:
-                return ov
-            return sqrt_w * (ov - mean_ov)
+            return sqrt_w * (ov - parallel.sum_(local_m))
 
         def _adjoint_fn(res: torch.Tensor) -> torch.Tensor:
             res_c = res.to(work_dtype)
-            local_a = (
-                (sqrt_w * res_c).sum()
-                if b > 0
-                else torch.zeros((), dtype=work_dtype, device=device)
-            )
-            alpha = parallel.sum_(local_a)
+            alpha = parallel.sum_((sqrt_w * res_c).sum())
             cot = sqrt_w * res_c - weights * alpha
             return parallel.sum_(before_collective(_local_vjp, cot))
 
@@ -233,11 +214,7 @@ def evaluate_born(
                         chunk_size=len(ids),
                         functional_eval=log_det_tangent,
                     ).to(work_dtype)
-                    if is_c_born:
-                        out[start:stop] = jac_c.real.to(torch.float64)
-                        out[b + start : b + stop] = jac_c.imag.to(torch.float64)
-                    else:
-                        out[start:stop] = jac_c.to(torch.float64)
+                    _write_design_rows(out, start, jac_c)
                     local_mean.add_((weights[start:stop, None] * jac_c).sum(dim=0))
                 return out, local_mean
 

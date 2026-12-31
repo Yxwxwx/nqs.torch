@@ -40,10 +40,26 @@ def _tuple_scale_slice(scales, key):
     return scales if scales.ndim == 1 else scales[key]
 
 
-def _row_jvp(layout, x, scales, part, vector):
-    rows = x[part].flatten(0, -2)
-    gauge = _tuple_scale_slice(scales, part)
-    return parameter_jvp_functional(lambda m: scaled_family(m, rows, gauge), layout, vector)
+def _row_jvps(layout, x, scales, chunk, vector):
+    """Differentiate physical rows, preserving each caller's grouping and gauge."""
+    if not len(x):
+        return
+    for start in range(0, len(x), chunk):
+        part = slice(start, start + chunk)
+        rows = x[part].flatten(0, -2)
+        gauge = _tuple_scale_slice(scales, part)
+        yield (
+            part,
+            parameter_jvp_functional(lambda m: scaled_family(m, rows, gauge), layout, vector),
+        )
+
+
+def _write_design_rows(out, start, block):
+    """Use the same real-then-imaginary layout as realify_residual."""
+    out[start : start + len(block)].copy_(block.real)
+    if block.is_complex():
+        start += len(out) // 2
+        out[start : start + len(block)].copy_(block.imag)
 
 
 def _row_vjp(

@@ -24,9 +24,10 @@ from ._column_gram import complex_column_gram
 from ._marginal import coalesce_subspace_rows
 from ._nes_common import (
     _root_projector,
-    _row_jvp,
+    _row_jvps,
     _row_vjp,
     _tuple_scale_slice,
+    _write_design_rows,
     finish_evaluation,
 )
 
@@ -169,13 +170,9 @@ def evaluate_subspace(
 
         def _jvp_fn(vec: torch.Tensor) -> torch.Tensor:
             def _local_jvp():
-                if len(x) == 0:
-                    return torch.empty((0, k), dtype=work_dtype, device=device)
-                dpsi_out = torch.empty((len(x), k), dtype=work_dtype, device=device)
-                for start in range(0, len(x), chunk_size):
-                    stop = min(len(x), start + chunk_size)
-                    dpsi = _row_jvp(layout, x, col_scales, slice(start, stop), vec)
-                    dpsi_out[start:stop] = dpsi.to(work_dtype)
+                dpsi_out = psi_det.new_empty((len(x), k))
+                for part, dpsi in _row_jvps(layout, x, col_scales, chunk_size, vec):
+                    dpsi_out[part] = dpsi
                 return dpsi_out
 
             dPsi = before_collective(_local_jvp)
@@ -226,12 +223,7 @@ def evaluate_subspace(
                         chunk_size=mb,
                         functional_eval=values,
                     ).to(work_dtype)  # [mb * K, P]
-                    r0, r1 = start * k, stop * k
-                    if is_c_fs:
-                        out[r0:r1] = j_sub.real.to(torch.float64)
-                        out[dk + r0 : dk + r1] = j_sub.imag.to(torch.float64)
-                    else:
-                        out[r0:r1] = j_sub.to(torch.float64)
+                    _write_design_rows(out, start * k, j_sub)
                     local_proj.add_(
                         psi_det[start:stop].mH @ j_sub.reshape(mb, k * layout.n_parameters)
                     )
@@ -255,11 +247,7 @@ def evaluate_subspace(
                 t_sub = torch.einsum("dbp,ba->dap", j_perp, S_inv_sqrt).reshape(
                     mb * k, layout.n_parameters
                 )
-                if is_c_fs:
-                    out[r0:r1] = t_sub.real.to(torch.float64)
-                    out[dk + r0 : dk + r1] = t_sub.imag.to(torch.float64)
-                else:
-                    out[r0:r1] = t_sub.to(torch.float64)
+                _write_design_rows(out, r0, t_sub)
             return out
 
         tangent = AmplitudeTangentOperator(
