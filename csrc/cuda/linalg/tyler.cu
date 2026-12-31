@@ -31,8 +31,8 @@ __global__ void fit(const double* __restrict__ packed, int n, double* __restrict
     // A = yy^T / ||y||^2. Pack both A and its symmetric second moment.
     constexpr int M = K * (K + 1) / 2, D = M * (M + 1) / 2;
     __shared__ double local[D][threads / 32], moment[D], basis[K][K], t[K][K];
-    __shared__ double h[M][M + 1], x[K][K], update[K][K], next[K][K], determinant;
-    __shared__ bool done;
+    __shared__ double h[M][M + 1], x[K][K], update[K][K], next[K][K], correction2;
+    __shared__ bool done, valid;
     const int tid = threadIdx.x, i = tid / K, j = tid % K;
     if (tid < K * K)
         basis[i][j] = i == j;
@@ -103,7 +103,7 @@ __global__ void fit(const double* __restrict__ packed, int n, double* __restrict
                 }
             status[1] = sqrt(err);
             done = !(status[1] > 1.e-11) || !isfinite(err);
-            determinant = 1.;
+            valid = isfinite(err);
         }
         __syncthreads();
         if (tid < M * M) {
@@ -114,15 +114,16 @@ __global__ void fit(const double* __restrict__ packed, int n, double* __restrict
             double value = (s == b ? t[a][r] : 0.) + (a == r ? t[b][s] : 0.);
             if (r != s)
                 value += (r == b ? t[a][s] : 0.) + (a == s ? t[b][r] : 0.);
-            // At convergence replace just the scale null mode by a unit eigenvalue.
-            double shift = done ? (a == b && r == s ? 1. / K : 0.) : (u == v ? 1.e-10 : 0.);
+            // At convergence lift the scale mode and test a lower bound on all shape curvatures.
+            double shift = done ? (a == b && r == s ? 1. / K : 0.) - (u == v ? 1.e-9 : 0.)
+                                : (u == v ? 1.e-10 : 0.);
             h[u][v] = 0.5 * value - (r == s ? 1. : 2.) * moment[index_pair(u, v)] + shift;
         }
         __syncthreads();
         // The packed system is diagonally similar to a positive definite matrix.
         for (int l = 0; l < M; ++l) {
-            if (done && !tid)
-                determinant *= h[l][l];
+            if (done && !tid && !(h[l][l] > 0.))
+                valid = false;
             if (tid > l && tid <= M)
                 h[l][tid] /= h[l][l];
             __syncthreads();
@@ -130,12 +131,6 @@ __global__ void fit(const double* __restrict__ packed, int n, double* __restrict
             if (row < M && row != l && col > l)
                 h[row][col] = fma(-h[row][l], h[l][col], h[row][col]);
             __syncthreads();
-        }
-        if (done) {
-            // At isotropy all shape curvatures are <= 1. A small product is inconclusive.
-            if (!tid && isfinite(determinant) && determinant > 1.e-4 && status[1] <= 1.e-11)
-                status[0] = iter;
-            return;
         }
         if (tid < K * K) {
             double norm2 = 0;
@@ -146,9 +141,17 @@ __global__ void fit(const double* __restrict__ packed, int n, double* __restrict
                     double z = h[index_pair(u, v)][M];
                     norm2 = fma(z, z, norm2);
                 }
+            if (!tid)
+                correction2 = norm2;
             x[i][j] = h[index_pair(i, j)][M] * (-0.5 / sqrt(fmax(1., norm2)));
         }
         __syncthreads();
+        // A small moment residual alone can mask a large error along a soft mode.
+        if (done && (!valid || correction2 <= 1.e-16)) {
+            if (!tid && valid)
+                status[0] = iter;
+            return;
+        }
         if (tid < K * K) {
             double z = 0;
 #pragma unroll

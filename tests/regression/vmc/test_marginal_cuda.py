@@ -37,6 +37,13 @@ def test_packed_tyler_inclusion_and_curvature(native_namespace):
             weights, (iterations, error) = fit(packed)
             assert 0 < iterations <= 64 and error <= 1e-11
             torch.testing.assert_close(weights.cpu(), reference, rtol=1e-9, atol=1e-16)
+        eps = 2e-4
+        rows = packed.new_tensor([[1, 0], [0, 1], [1, eps], [-eps, 1]])
+        rows = rows / rows.norm(dim=1, keepdim=True) * rows.new_tensor([5, 1])
+        mass = rows.new_full((len(rows), 1), 0.5)
+        weights, status = fit(torch.cat((rows, mass), 1))
+        assert status[0] > 0
+        torch.testing.assert_close(weights, mass[:, 0] * (13 / 25), atol=0, rtol=2e-8)
         # Almost identical orthogonal frames fit exactly, but do not fix the scales reliably.
         for eps in (0.0, 1e-6):
             rows = packed.new_tensor([[1, 0, 0.5], [0, 1, 0.5], [1, eps, 0.5], [-eps, 1, 0.5]])
@@ -60,6 +67,14 @@ def test_tyler_uneven_partitions_and_missing_kernel(distributed_device, monkeypa
     result = _marginal._replicated_fit(f, mass, p, volumes)
     if result is not None:
         torch.testing.assert_close(result[0].cpu(), expected[part], rtol=1e-9, atol=1e-16)
+    a = f.view(-1, 3, 3)
+    args = (a, a, a.new_zeros(3), None, mass[::3], p)
+    ids = torch.arange(len(f), device=f.device)[:, None] + 1000 * p.rank
+    quiet = _marginal.marginal_rows(*args)
+    verbose = _marginal.marginal_rows(*args, diagnostic_rows=ids)
+    for v, w in zip(quiet[:3], verbose[:3], strict=True):
+        assert torch.equal(v, w)
+    assert verbose[3]["marginal_tyler_curvature"] > 0
     if p.rank:
         monkeypatch.setattr(_native, "native_operator", lambda *_: None)
     assert _marginal._replicated_fit(f, mass, p, volumes) is None

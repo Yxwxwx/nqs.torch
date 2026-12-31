@@ -8,7 +8,7 @@ from nqs_torch._precision.failure import before_collective
 from nqs_torch.stats._sampling import _configuration_masses
 
 
-def row_statistics(x, mass, parallel):
+def row_statistics(x, mass, parallel) -> dict[str, int | float | str | None]:
     # Every complete tuple contains K distinct rows. Its weight contributes
     # once to each inclusion rate, without any leverage reweighting.
     inclusion = _configuration_masses(x, mass, parallel)
@@ -46,6 +46,24 @@ def newton_statistics(h, k):
         h = basis @ h @ basis.T
     # The complexification of Hermitian directions has the full k**2 spectrum.
     return _limits(torch.linalg.eigvalsh((h + h.mH) * 0.5)[1:], "eigh")
+
+
+def fitted_statistics(f, mass, weight, parallel):
+    """Measure the accepted real shape without changing the estimator's arithmetic."""
+    k = f.shape[1]
+    gram = parallel.sum_(before_collective(lambda: f.T @ (weight[:, None] * f)))
+
+    def moment():
+        z = torch.linalg.solve_triangular(torch.linalg.cholesky(gram), f.T, upper=False).T
+        z = z / z.norm(dim=1, keepdim=True)
+        rows = (z[:, :, None] * z[:, None, :]).flatten(1)
+        return rows.T @ (mass[:, None] * rows)
+
+    c = parallel.sum_(before_collective(moment))
+    eye = torch.eye(k, device=f.device, dtype=f.dtype)
+    t = (c @ eye.flatten()).reshape(k, k)
+    h = (torch.kron(t, eye) + torch.kron(eye, t.T.contiguous())) * 0.5 - c
+    return before_collective(newton_statistics, h, k)
 
 
 def iterative_statistics(f, mass, gram, parallel):

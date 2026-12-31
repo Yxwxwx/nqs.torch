@@ -111,6 +111,16 @@ def _newton_fit(f, mass, parallel, stats):
         a = (y.conj()[:, :, None] * y[:, None, :]).flatten(1) / p[:, None]
         return mass / p, a.T @ (mass[:, None] * a.conj())
 
+    def refined_score():
+        # Each tuple contributes D = Z*Z-I. Use D = Z*(ZZ*-I)Z-D² to avoid
+        # subtracting near-unit diagonal entries of nearly orthogonal frames.
+        z = (f @ basis).view(-1, k, k)
+        z = z / z.norm(dim=2, keepdim=True)
+        off = z @ z.mH
+        off.diagonal(dim1=1, dim2=2).zero_()
+        d = z.mH @ z - eye
+        return (mass[::k, None, None] * (z.mH @ (off @ z) - d @ d)).sum(0)
+
     for i in range(64):
         weight, local = before_collective(moment)
         c = parallel.sum_(local)
@@ -118,19 +128,25 @@ def _newton_fit(f, mass, parallel, stats):
         t = (t + t.mH) * 0.5
         score = t - eye
         error = float(score.norm())
-        if error <= 1e-11 and stats is None:
-            return weight, i + 1, error
         if not error < float("inf"):
             raise NumericalValueError("singular marginal NES overlap")
         h = (torch.kron(t, eye) + torch.kron(eye, t.T.contiguous())) * 0.5 - c
-        if error <= 1e-11 and stats is not None:
-            from ._tyler import newton_statistics
-
-            stats.update(before_collective(newton_statistics, h, k))
-            return weight, i + 1, error
-        h.diagonal().add_(1e-10)
-        x = torch.linalg.solve_ex(h, score.flatten()).result.reshape(k, k)
+        if error <= 1e-11:
+            # Lift only the scale null mode. A fixed ridge can dominate a soft shape mode.
+            system = h + torch.outer(eye.flatten(), eye.flatten()) / k
+            score = parallel.sum_(before_collective(refined_score))
+        else:
+            system = h
+            system.diagonal().add_(1e-10)
+        x = torch.linalg.solve_ex(system, score.flatten()).result.reshape(k, k)
         x = (x + x.mH) * 0.5
+        # A small residual may still leave a large change in relative row weights.
+        if error <= 1e-11 and x.norm() <= 1e-8:
+            if stats is not None:
+                from ._tyler import newton_statistics
+
+                stats.update(before_collective(newton_statistics, h, k))
+            return weight, i + 1, error
         # Bounded quadratic approximation of exp(-X/2), always positive.
         x = x * (-0.5 / x.norm().clamp_min(1))
         basis = basis @ (eye + x + 0.5 * (x @ x))
@@ -178,31 +194,30 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
     """
     k = phi.shape[-1]
 
+    compact = phi.is_cuda and phi.dtype == torch.float64 and 2 <= k <= 4 and parallel.size <= 2
+
     def normalize():
-        # Only a common row gauge and global column gauges cancel. Undo
-        # tuple-dependent column gauges before estimating the marginal.
-        shift = 0.0 if offsets is None else offsets[:, None, :]
-        peak = (phi.abs().log() + shift).amax(-1, keepdim=True)
-        if not peak.isfinite().all():
-            raise NumericalValueError("zero or nonfinite Born marginal row")
-        log_scale = scales - shift + peak
-        f, h = scale_amplitude(torch.stack((phi, action)), shift - peak).unbind()
+        # Undo tuple-dependent column gauges. Common row scales cancel in the fit.
+        if compact and offsets is None and use_gram_reductions(phi.device):
+            magnitude = phi.abs().amax(-1, keepdim=True)
+            peak = magnitude.log()
+            f, h = phi / magnitude, action / magnitude
+            log_scale = scales + peak
+        else:
+            shift = 0.0 if offsets is None else offsets[:, None, :]
+            peak = (phi.abs().log() + shift).amax(-1, keepdim=True)
+            f, h = scale_amplitude(torch.stack((phi, action)), shift - peak).unbind()
+            log_scale = scales - shift + peak
         volumes = torch.linalg.slogdet(f).logabsdet
         if not (f.isfinite().all() & h.isfinite().all() & volumes.isfinite().all()):
+            if not peak.isfinite().all():
+                raise NumericalValueError("zero or nonfinite Born marginal row")
             raise NumericalValueError("invalid positive-mass Born tuple or Hamiltonian action")
         return f.reshape(-1, k), h.reshape(-1, k), log_scale.reshape(-1, k), volumes
 
     f, h, gauge, volumes = before_collective(normalize)
     mass = weights.repeat_interleave(k)
-    result = None
-    if (
-        f.is_cuda
-        and f.dtype == torch.float64
-        and 2 <= k <= 4
-        and parallel.size <= 2
-        and diagnostic_rows is None
-    ):
-        result = _replicated_fit(f, mass, parallel, volumes)
+    result = _replicated_fit(f, mass, parallel, volumes) if compact else None
     if result is None:
         _check_row_span(f, volumes, parallel)
     stats = None
@@ -214,6 +229,10 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
     # fixed-point implementation for larger state families.
     if result is not None:
         weight, iterations, error = result
+        if stats is not None:
+            from ._tyler import fitted_statistics
+
+            stats.update(fitted_statistics(f, mass, weight, parallel))
     elif k**4 <= (1 << 16):
         weight, iterations, error = _newton_fit(f, mass, parallel, stats)
     else:

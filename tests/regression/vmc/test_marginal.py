@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.objective._marginal import marginal_rows
+from nqs_torch.objective._marginal import _newton_fit, marginal_rows
 from tests._fixtures import required
 
 
@@ -250,6 +250,21 @@ def test_column_solve_falls_back_together_with_empty_rank(distributed_device, mo
         assert actual.independently_recomputed_residual is not None
         assert actual.independently_recomputed_residual < 1e-11
         torch.testing.assert_close(actual.direction, ref, rtol=1e-11, atol=1e-11)
+
+
+def test_nearly_orthogonal_tyler_frames():
+    # After undoing the column stretch each tuple is an orthonormal basis.
+    # The trace-two metric is diag(1,25)/13, even at very small mixing angles.
+    eps = 1e-6
+    x = torch.tensor([[1, 0], [0, 1], [1, eps], [-eps, 1]], dtype=torch.float64)
+    f = x / x.norm(dim=1, keepdim=True) * x.new_tensor([5, 1])
+    mass = x.new_full((len(x),), 0.5)
+    for rows in (f, f * torch.tensor([1j, 1], dtype=torch.complex128)):
+        stats = {}
+        weights, _, error = _newton_fit(rows, mass, SampleParallel(), stats)
+        assert error <= 1e-11
+        assert 0 < stats["marginal_tyler_curvature"] < 1e-10
+        torch.testing.assert_close(weights, mass * (13 / 25), atol=0, rtol=1e-8)
 
 
 @pytest.mark.distributed
