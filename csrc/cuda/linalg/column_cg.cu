@@ -1,5 +1,6 @@
 // FP64 PCG for independent Gram blocks coupled by a small dense ridge.
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
@@ -30,14 +31,16 @@ __device__ double block_sum(double x) {
     return tid < 32 ? warp_sum(tid < warps ? scratch[tid] : 0.) : 0.;
 }
 
+template <bool streaming = false>
 __device__ double dot(const double* a, const double* b, int n, int start, int stride) {
     const auto x = reinterpret_cast<const double2*>(a);
     const auto y = reinterpret_cast<const double2*>(b);
     double s = 0, t = 0;
 #pragma unroll 8
     for (int i = start; i < n / 2; i += stride) {
-        s = fma(x[i].x, y[i].x, s);
-        t = fma(x[i].y, y[i].y, t);
+        const double2 value = streaming ? __ldcs(x + i) : x[i];
+        s = fma(value.x, y[i].x, s);
+        t = fma(value.y, y[i].y, t);
     }
     return s + t;
 }
@@ -97,11 +100,14 @@ __global__ void direction(int count, const double* z, double* p, const double* p
 }
 
 // Each warp owns a full row. Do not materialize the k*n by k*n shifted Gram.
-__global__ void multiply(int n, int k, const double* blocks, const double* ridge, const double* p,
-                         double* y, double* parts) {
+template <bool stream_tail>
+__global__ void multiply(int n, int k, int cached, const double* blocks, const double* ridge,
+                         const double* p, double* y, double* parts) {
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int row = blockIdx.x * warps + warp, a = row / n;
-    double s = warp_sum(dot(blocks + row * n, p + a * n, n, lane, 32));
+    const double *g = blocks + row * n, *v = p + a * n;
+    double s = warp_sum(stream_tail && row >= cached ? dot<true>(g, v, n, lane, 32)
+                                                      : dot(g, v, n, lane, 32));
     __shared__ double scratch[warps];
     if (!lane) {
         for (int j = 0; j < k; ++j)
@@ -158,6 +164,11 @@ void column_cg_(const at::Tensor& blocks, const at::Tensor& basis, const at::Ten
     const auto stream = c10::cuda::getCurrentCUDAStream();
     const int count = k * n;
     const int tiles = (count + threads - 1) / threads;
+    // When all rows no longer fit, stream the tail to keep the basis and hot rows in L2.
+    const int capacity = at::cuda::getCurrentDeviceProperties()->l2CacheSize / sizeof(double);
+    // Near the capacity boundary Ada still favors the branch-free load.
+    const bool stream_tail = count * (n + h) > capacity + capacity / 32;
+    const int cached = (capacity - 2 * count * h) / n;
     const double* gram = blocks.data_ptr<double>();
     const double* v = basis.data_ptr<double>();
     const double* d = ridge.data_ptr<double>();
@@ -168,7 +179,12 @@ void column_cg_(const at::Tensor& blocks, const at::Tensor& basis, const at::Ten
         compress<<<k * h, threads, 0, stream>>>(n, h, v, r, y);
         expand<<<count / 32, threads, 0, stream>>>(n, h, k, v, r, y, d, z, parts);
         direction<<<tiles, threads, 0, stream>>>(count, z, p, parts, rho);
-        multiply<<<count / warps, threads, 0, stream>>>(n, k, gram, d, p, y, parts);
+        if (stream_tail)
+            multiply<true><<<count / warps, threads, 0, stream>>>(
+                n, k, cached, gram, d, p, y, parts);
+        else
+            multiply<false><<<count / warps, threads, 0, stream>>>(
+                n, k, count, gram, d, p, y, parts);
         update<<<tiles, threads, 0, stream>>>(count, parts, rho, y, p, x, r);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
