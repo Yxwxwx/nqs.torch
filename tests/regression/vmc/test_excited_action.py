@@ -53,11 +53,13 @@ def test_direct_multicolumn_action_uses_node_safe_complex_weights(device):
     torch.testing.assert_close(got, expected, atol=1e-14, rtol=1e-13)
 
 
-def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch):
+@pytest.mark.parametrize("estimator", ["tuple", "marginal"])
+def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch, estimator):
     rng = np.random.default_rng(92)
-    dimension, n_tuples, n_states = 128, 32, 4
+    dimension = 128
+    n_tuples, n_states = (32, 4) if estimator == "tuple" else (8, 2)
     space = Space([[Q(groups=())] * dimension])
-    x = space.index.unrank(torch.arange(dimension)).reshape(n_tuples, n_states, 1)
+    x = space.index.unrank(torch.arange(n_tuples * n_states)).reshape(n_tuples, n_states, 1)
     H = _DenseOp(space, np.diag(rng.normal(size=dimension)))
     models = [
         _TableState(space, rng.normal(size=dimension), rng.normal(size=dimension))
@@ -71,32 +73,39 @@ def test_born_minsr_fits_either_blocks_or_tangent_products(monkeypatch):
         n_samples=n_tuples,
     )
     state.set_fixed_batch(TupleBatch(x, torch.zeros(n_tuples, dtype=torch.float64)))
-    evaluation = NES(energy_reduction="mean").evaluate(H, state, need_tangent=True)
+    objective = NES(energy_reduction="mean", born_estimator=estimator)
+    evaluation = objective.evaluate(H, state, need_tangent=True)
     tangent = evaluation.tangent
     assert tangent is not None and tangent.design_blocks_fn is not None
     assert evaluation.target is not None
     design = tangent.design_matrix()
-    torch.testing.assert_close(torch.cat(tuple(tangent.design_blocks_fn()), dim=1), design)
+    panels = tuple(tangent.design_blocks_fn(dimension))
+    assert all(part.shape[1] == dimension for part in panels)
+    torch.testing.assert_close(torch.cat(panels, dim=1), design)
 
     def solve(solver):
         return solve_natural_gradient(
             solver, tangent=tangent, force=evaluation.force, target=evaluation.target
         )
 
-    expected = solve(MinSR(diag_shift=0.1))
+    gram = design @ design.T
+    gram.diagonal().add_(0.1)
+    expected = design.T @ torch.linalg.solve(gram, evaluation.target)
+    torch.testing.assert_close(solve(MinSR(diag_shift=0.1)).direction, expected)
     tangent.release_cache()
 
     def unexpected_design():
         pytest.fail("bounded MinSR materialized the complete design")
 
     monkeypatch.setattr(tangent, "design_fn", unexpected_design)
+    monkeypatch.setattr(tangent, "replicated_gram_fn", None)
     for solver in (
         MinSR(diag_shift=0.1, memory_budget_bytes=500_000),
-        MinSR(diag_shift=0.1, memory_budget_bytes=160_000),
+        MinSR(diag_shift=0.1, memory_budget_bytes=160_000 if estimator == "tuple" else 255_000),
         MinSR(diag_shift=0.1, memory_budget_bytes=100_000, solver="cg", tolerance=1e-10),
     ):
         actual = solve(solver)
-        torch.testing.assert_close(actual.direction, expected.direction, atol=1e-9, rtol=1e-9)
+        torch.testing.assert_close(actual.direction, expected, atol=1e-9, rtol=1e-9)
         assert actual.residual < 1e-9
 
 

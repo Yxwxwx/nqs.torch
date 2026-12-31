@@ -20,7 +20,7 @@ from nqs_torch.gradient._amplitude import (
 )
 
 from ._affine_gram import affine_gram
-from ._column_gram import complex_column_gram
+from ._column_gram import complex_column_gram, design_panels
 from ._marginal import coalesce_subspace_rows
 from ._nes_common import (
     _root_projector,
@@ -192,25 +192,18 @@ def evaluate_subspace(
         is_c_fs = work_dtype.is_complex
         design_rows_fs = (2 * dk) if is_c_fs else dk
         chunk_fs = min(max(1, chunk_size), max(1, n_d)) if n_d > 0 else 0
-        design_peak_fs = (
-            design_rows_fs * layout.n_parameters * 8
-            + chunk_fs * k * layout.n_parameters * (16 if is_c_fs else 8)
-            + k * k * layout.n_parameters * (16 if is_c_fs else 8)
-        )
+        # During projection the Jacobian tile, its perpendicular part and the
+        # whitened result can coexist. Keep the full and blocked estimates identical.
+        per_column = 8 * design_rows_fs + (3 * chunk_fs * k + 2 * k * k) * (16 if is_c_fs else 8)
 
-        def _design_fn() -> torch.Tensor:
+        def _design_fn(parameters=layout) -> torch.Tensor:
+            width = parameters.n_parameters
+
             def _local_fill_fs():
-                if n_d == 0:
-                    return (
-                        torch.empty((0, layout.n_parameters), dtype=torch.float64, device=device),
-                        torch.zeros((k, k * layout.n_parameters), dtype=work_dtype, device=device),
-                    )
-                out = torch.empty(
-                    (design_rows_fs, layout.n_parameters), dtype=torch.float64, device=device
-                )
-                local_proj = torch.zeros(
-                    (k, k * layout.n_parameters), dtype=work_dtype, device=device
-                )
+                out = torch.empty((design_rows_fs, width), dtype=torch.float64, device=device)
+                local_proj = torch.zeros((k, k * width), dtype=work_dtype, device=device)
+                if not n_d:
+                    return out, local_proj
                 ids = torch.arange(n_d, device=device)
                 for start in range(0, n_d, chunk_size):
                     stop = min(n_d, start + chunk_size)
@@ -219,14 +212,13 @@ def evaluate_subspace(
                     j_sub = parameter_jacobian_rows(
                         lambda bx: values(family, bx),
                         sub_x,
-                        layout,
+                        parameters,
                         chunk_size=mb,
                         functional_eval=values,
                     ).to(work_dtype)  # [mb * K, P]
                     _write_design_rows(out, start * k, j_sub)
-                    local_proj.add_(
-                        psi_det[start:stop].mH @ j_sub.reshape(mb, k * layout.n_parameters)
-                    )
+                    local_proj.add_(psi_det[start:stop].mH @ j_sub.reshape(mb, k * width))
+                    del j_sub
                 return out, local_proj
 
             out, local_proj = before_collective(_local_fill_fs)
@@ -234,6 +226,7 @@ def evaluate_subspace(
             if n_d == 0:
                 return out
             coeff = S_inv @ proj  # [K, K*P]
+            del local_proj, proj
             for start in range(0, n_d, chunk_size):
                 stop = min(n_d, start + chunk_size)
                 mb = stop - start
@@ -242,12 +235,11 @@ def evaluate_subspace(
                     j_sub = torch.complex(out[r0:r1], out[dk + r0 : dk + r1])
                 else:
                     j_sub = out[r0:r1]
-                j_mat = j_sub.reshape(mb, k * layout.n_parameters)
-                j_perp = (j_mat - psi_det[start:stop] @ coeff).reshape(mb, k, layout.n_parameters)
-                t_sub = torch.einsum("dbp,ba->dap", j_perp, S_inv_sqrt).reshape(
-                    mb * k, layout.n_parameters
-                )
+                j_mat = j_sub.reshape(mb, k * width)
+                j_perp = (j_mat - psi_det[start:stop] @ coeff).reshape(mb, k, width)
+                t_sub = torch.einsum("dbp,ba->dap", j_perp, S_inv_sqrt).reshape(mb * k, width)
                 _write_design_rows(out, r0, t_sub)
+                del j_sub, j_mat, j_perp, t_sub
             return out
 
         tangent = AmplitudeTangentOperator(
@@ -260,7 +252,8 @@ def evaluate_subspace(
             metric_scale=scale_factor,
             design_rows_local=design_rows_fs,
             replicated_gram_fn=gram,
-            design_construction_peak_bytes=design_peak_fs,
+            design_construction_peak_bytes=per_column * layout.n_parameters,
+            **design_panels(layout, _design_fn, rt_scale, per_column),
             residual_shape=(n_d, k),
             sample_rows_local=physical_rows,
             complex_residual=is_c_fs,

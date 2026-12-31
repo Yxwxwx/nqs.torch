@@ -1,7 +1,9 @@
 """Independent-column Jacobian tiles for real parameters and complex residuals."""
 
+from collections.abc import Callable, Iterator
 from functools import partial
 from itertools import accumulate
+from typing import TypedDict
 
 import torch
 
@@ -45,6 +47,37 @@ def parameter_panels(parameters, width):
             start, total = end, 0
         total += size
     yield RealParameterLayout(parameters.model, parameter_names=parameters.names[start:])
+
+
+class _DesignPanels(TypedDict, total=False):
+    design_blocks_fn: Callable[[int | None], Iterator[torch.Tensor]]
+    design_block_peak_bytes: int
+    design_block_columns: int
+    design_block_min_columns: int
+
+
+def design_panels(layout, build, scale, bytes_per_column, heads=()) -> _DesignPanels:
+    """Accumulate the same realified design by parameter, optionally isolating heads."""
+    if not layout.n_parameters:
+        return {}
+    groups = heads or ((None, layout.model, layout),)
+    width = max(part.n_parameters for _, _, part in groups)
+
+    def panels(max_columns=None):
+        for i, _, parameters in groups:
+            for part in parameter_panels(parameters, max_columns):
+                block = build(part) if i is None else build(part, i)
+                if scale != 1.0:
+                    block.mul_(scale)
+                yield block
+                del block
+
+    return _DesignPanels(
+        design_blocks_fn=panels,
+        design_block_peak_bytes=bytes_per_column * width,
+        design_block_columns=width,
+        design_block_min_columns=max(layout.sizes),
+    )
 
 
 def _balanced_columns(columns, workers):

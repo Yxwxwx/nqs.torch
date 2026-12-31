@@ -151,6 +151,7 @@ objective = JointPenalty(
 - **内置与自定义切空间求解器。** `ExcitedVMC` 可将 `SR`、`MinSR`（复制 Cholesky、经完整 FP64 位移残差校验的多头因子化 Schur/Chebyshev 或 `"refine32"` 求解、多卡 `"sharded"` CG 或零 Gram 隐式对偶 CG）或 `MatrixFreeSR` 与标准 PyTorch 优化器及 `BoundedSGD` 组合。无状态自定义求解器亦可实现 `solve_tangent(...) -> SolveResult` 与无集体通信的 `tangent_workspace(sizes, rows, samples, ranks)` 直接传入 `ExcitedVMC(preconditioner=...)`。
 - **实数独立头的 Born NES。** 复制式 MinSR 可在力、Gram 矩阵和参数更新之间复用仿射层的振幅导数。元组 NES 将各头导数与采样振幅矩阵的逆转置收缩，再按全局权重跨进程中心化。边际 NES 先投影到采样子空间的正交补，再混合物理列。共享参数、复数振幅、不支持导数因子的网络或工作空间不足时保留原有求解路径。
 - **Ada 上的 FP64 边际估计。** 对二至四个实数列，CUDA 扩展可在各卡上用同一组短行拟合 Tyler 形状矩阵。若存在稠密的基变换，就能排除饱和子空间。无法判定、曲率过小或拟合失败时，所有卡共同回到通用检查和求解路径。通用求解器同时检查矩残差与形状修正量，避免近正交元组的相对行权过早收敛。启用诊断时对同一次拟合计算曲率。
+- **参数分块。** 普通 Born NES 与 Marginal NES 都能按参数分块累加 MinSR 的 Gram 矩阵。使用复制式 Cholesky 求解时，自定义模型也能在完整导数矩阵超出预算时走这条路径。预算仍须容纳 Gram 求解及包含最大可训练张量的分块。复数导数的实部和虚部分行存储。
 - **投影 MinSR。** 选择 `MinSR(solver="auto")` 时，Ada 上满足条件的独立 FP64 列可使用分块预条件共轭梯度。Nyström 近似仅用于预条件，实际矩阵作用保留全部样本和跨列耦合。每张卡都要校验原始加阻尼方程的残差。任一卡未通过时，全体改用直接求解。默认选项仍为 `solver="cholesky"`。
 - **免通信显存预检与事务级原子更新（`atomic_step=True`）。** `MultiState` 在进入跨卡归约前先行核算本卡峰值显存；每步 `step()` 对参数、缓冲区、优化器状态、链与 RNG 做完整快照，仅对 `NumericalFailure` 做确定性有界重试，遇到异常立即跨全卡一致回滚。
 

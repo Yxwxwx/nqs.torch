@@ -27,7 +27,7 @@ from nqs_torch.local_energy._action import (
 )
 
 from ._affine_gram import affine_gram
-from ._column_gram import independent_columns, parameter_panels
+from ._column_gram import design_panels, independent_columns
 from ._nes_common import (
     TupleAction,
     _restore_matrix,
@@ -170,13 +170,11 @@ def evaluate_born(
         is_c_born = work_dtype.is_complex
         design_rows_born = (2 * b) if is_c_born else b
         chunk_born = min(max(1, tup_chunk), max(1, b)) if b > 0 else 0
-        design_peak_born = (
-            design_rows_born * layout.n_parameters * 8
-            + 2 * chunk_born * layout.n_parameters * (16 if is_c_born else 8)
-            + layout.n_parameters * (16 if is_c_born else 8)
-        )
+        per_column = 8 * design_rows_born + (2 * chunk_born + 1) * (16 if is_c_born else 8)
 
-        def _design_fn(states=family, parameters=layout, columns=slice(None)) -> torch.Tensor:
+        def _design_fn(parameters=layout, column_index=None) -> torch.Tensor:
+            states = parameters.model
+            columns = slice(None) if column_index is None else slice(column_index, column_index + 1)
             width = parameters.n_parameters
 
             def _local_fill_born():
@@ -230,17 +228,6 @@ def evaluate_born(
                 out.sub_(mean_O.to(torch.float64)[None, :]).mul_(sw)
             return out
 
-        def _design_blocks(max_columns=None):
-            for i, head, parameters in blocks:
-                for part in parameter_panels(parameters, max_columns):
-                    design = _design_fn(head, part, slice(i, i + 1))
-                    if rt_scale != 1.0:
-                        design.mul_(rt_scale)
-                    yield design
-                    del design
-
-        block_columns = max((part.n_parameters for _, _, part in blocks), default=0)
-
         tangent = AmplitudeTangentOperator(
             layout=layout,
             parallel=parallel,
@@ -251,15 +238,8 @@ def evaluate_born(
             metric_scale=scale_factor,
             design_rows_local=design_rows_born,
             replicated_gram_fn=gram,
-            design_construction_peak_bytes=design_peak_born,
-            design_blocks_fn=_design_blocks if blocks else None,
-            design_block_peak_bytes=(
-                (design_peak_born // layout.n_parameters) * block_columns if block_columns else None
-            ),
-            design_block_columns=block_columns,
-            design_block_min_columns=max(
-                (size for _, _, part in blocks for size in part.sizes), default=0
-            ),
+            design_construction_peak_bytes=per_column * layout.n_parameters,
+            **design_panels(layout, _design_fn, rt_scale, per_column, blocks),
             residual_shape=(b,),
             complex_residual=is_c_born,
         )
