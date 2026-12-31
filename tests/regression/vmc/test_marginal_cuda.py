@@ -1,9 +1,12 @@
 """Independent references for the optional real Tyler and column CG kernels."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.distributed as dist
 
+from nqs_torch._dispatch import use_gram_reductions
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ColumnGram
 from nqs_torch.objective import _marginal
@@ -61,25 +64,32 @@ def test_tyler_uneven_partitions_and_missing_kernel(distributed_device, monkeypa
     if distributed_device.type != "cuda" or p.size != 2:
         pytest.skip("requires two GPUs")
     f, mass, expected = _population(3)
-    part = slice(0, 75) if not p.rank else slice(75, None)
+    # Keep disjoint triples on both ranks so each local frame certifies the span.
+    triples = torch.randperm(len(f) // 3, generator=torch.Generator().manual_seed(61))
+    local = triples[:25] if not p.rank else triples[25:]
+    part = (local[:, None] * 3 + torch.arange(3)).flatten()
     f, mass = f[part].to(distributed_device), mass[part].to(distributed_device)
-    volumes = torch.linalg.slogdet(f.view(-1, 3, 3)).logabsdet
-    result = _marginal._replicated_fit(f, mass, p, volumes)
-    if result is not None:
-        torch.testing.assert_close(result[0].cpu(), expected[part], rtol=1e-9, atol=1e-16)
     a = f.view(-1, 3, 3)
     args = (a, a, a.new_zeros(3), None, mass[::3], p)
     ids = torch.arange(len(f), device=f.device)[:, None] + 1000 * p.rank
-    quiet = _marginal.marginal_rows(*args)
+    with patch.object(_marginal, "_newton_fit", wraps=_marginal._newton_fit) as general:
+        quiet = _marginal.marginal_rows(*args)
+    if use_gram_reductions(f.device) and _native.native_operator(f.device, "tyler_fit") is not None:
+        assert not general.called
+    truth = expected[part].sqrt()[:, None]
+    torch.testing.assert_close(quiet[0].cpu(), f.cpu() * truth, rtol=1e-9, atol=1e-16)
+    torch.testing.assert_close(quiet[2].cpu(), -truth.log().expand_as(f), rtol=1e-9, atol=1e-10)
     verbose = _marginal.marginal_rows(*args, diagnostic_rows=ids)
     for v, w in zip(quiet[:3], verbose[:3], strict=True):
         assert torch.equal(v, w)
     assert verbose[3]["marginal_tyler_curvature"] > 0
     if p.rank:
         monkeypatch.setattr(_native, "native_operator", lambda *_: None)
-    assert _marginal._replicated_fit(f, mass, p, volumes) is None
-    weights, _, _ = _marginal._newton_fit(f, mass, p, None)
-    torch.testing.assert_close(weights.cpu(), expected[part], rtol=1e-9, atol=1e-16)
+    with patch.object(_marginal, "_newton_fit", wraps=_marginal._newton_fit) as general:
+        fallback = _marginal.marginal_rows(*args)
+    assert general.called
+    for v, w in zip(quiet[:3], fallback[:3], strict=True):
+        torch.testing.assert_close(v, w, rtol=1e-9, atol=1e-10)
 
 
 @pytest.mark.gpu

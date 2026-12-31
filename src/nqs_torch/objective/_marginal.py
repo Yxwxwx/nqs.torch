@@ -62,27 +62,39 @@ def _dense_frame(f, volumes):
     return (volume > -4) & dense.view(-1, k, k).all((1, 2)).any()
 
 
-def _replicated_fit(f, mass, parallel, volumes):
-    """Exchange short rows once instead of reducing a fourth moment on every iteration."""
+def _scale_rows(f, h, gauge, weight):
+    root = weight.sqrt()[:, None]
+    if not (root.isfinite() & (root > 0)).all():
+        raise NumericalValueError("invalid marginal NES integration weights")
+    return f * root, h * root, gauge - root.log()
+
+
+def _replicated_fit(phi, parallel, normalize):
+    """Exchange short rows once, coordinating preparation and scaling with the fit."""
     from nqs_torch._native import native_operator
 
-    def pack():
-        if not len(f) or len(f) > 4096 or not use_gram_reductions(f.device):
-            return None
-        op = native_operator(f.device, "tyler_fit")
-        if op is not None and _dense_frame(f, volumes):
-            return op, torch.cat((f, mass[:, None]), 1)
-        return None
+    n = len(phi) * phi.shape[-1]
 
-    data, meta = optional_collective(pack, parallel, f.device, metadata=(len(f),))
+    def pack():
+        if not 0 < n <= 4096 or not use_gram_reductions(phi.device):
+            return None
+        op = native_operator(phi.device, "tyler_fit")
+        if op is None:
+            return None
+        f, h, gauge, mass, volumes = normalize()
+        if not _dense_frame(f, volumes):
+            return None
+        return op, torch.cat((f, mass[:, None]), 1), f, h, gauge, mass
+
+    data, meta = optional_collective(pack, parallel, phi.device, metadata=(n,))
     if data is None:
         return None
-    counts = [n for (n,) in meta]
+    counts = [count for (count,) in meta]
     # Keep the padded exchange within the existing local fourth-moment workspace.
     if sum(counts) > 4096 or max(counts) > 2 * min(counts) or not min(counts):
         return None
-    kernel, packed = data
-    shape = [n * packed.shape[1] for n in counts]
+    kernel, packed, f, h, gauge, mass = data
+    shape = [count * packed.shape[1] for count in counts]
     rows = parallel.gather_vector(packed.flatten(), shape, prepare=before_collective)
 
     def run():
@@ -90,10 +102,10 @@ def _replicated_fit(f, mass, parallel, volumes):
         iterations, error = status.tolist()
         if not iterations:
             return None
-        local = weights.narrow(0, sum(counts[: parallel.rank]), len(f))
-        return local, int(iterations), error
+        weight = weights.narrow(0, sum(counts[: parallel.rank]), n)
+        return _scale_rows(f, h, gauge, weight), int(iterations), error, f, mass, weight
 
-    return optional_collective(run, parallel, f.device)[0]
+    return optional_collective(run, parallel, phi.device)[0]
 
 
 def _newton_fit(f, mass, parallel, stats):
@@ -213,41 +225,35 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
             if not peak.isfinite().all():
                 raise NumericalValueError("zero or nonfinite Born marginal row")
             raise NumericalValueError("invalid positive-mass Born tuple or Hamiltonian action")
-        return f.reshape(-1, k), h.reshape(-1, k), log_scale.reshape(-1, k), volumes
+        return (
+            f.reshape(-1, k),
+            h.reshape(-1, k),
+            log_scale.reshape(-1, k),
+            weights.repeat_interleave(k),
+            volumes,
+        )
 
-    f, h, gauge, volumes = before_collective(normalize)
-    mass = weights.repeat_interleave(k)
-    result = _replicated_fit(f, mass, parallel, volumes) if compact else None
-    if result is None:
-        _check_row_span(f, volumes, parallel)
-    stats = None
-    if diagnostic_rows is not None:
-        from ._tyler import row_statistics
-
-        stats = row_statistics(diagnostic_rows, mass, parallel)
-    # Keep the fourth-order collective below 1 MiB and use the quadratic
-    # fixed-point implementation for larger state families.
+    result = _replicated_fit(phi, parallel, normalize) if compact else None
+    stats = {} if diagnostic_rows is not None else None
     if result is not None:
-        weight, iterations, error = result
+        scaled, iterations, error, f, mass, weight = result
         if stats is not None:
             from ._tyler import fitted_statistics
 
             stats.update(fitted_statistics(f, mass, weight, parallel))
-    elif k**4 <= (1 << 16):
-        weight, iterations, error = _newton_fit(f, mass, parallel, stats)
     else:
-        weight, iterations, error = _fixed_point(f, mass, parallel, stats)
+        f, h, gauge, mass, volumes = before_collective(normalize)
+        _check_row_span(f, volumes, parallel)
+        # Keep the fourth-order collective below 1 MiB for large state families.
+        fit = _newton_fit if k**4 <= (1 << 16) else _fixed_point
+        weight, iterations, error = fit(f, mass, parallel, stats)
+        scaled = before_collective(_scale_rows, f, h, gauge, weight)
 
-    def scale():
-        root = weight.sqrt()[:, None]
-        if not (root.isfinite() & (root > 0)).all():
-            raise NumericalValueError("invalid marginal NES integration weights")
-        return f * root, h * root, gauge - root.log()
+    if stats is not None:
+        from ._tyler import row_statistics
 
-    return (
-        *before_collective(scale),
-        dict(marginal_iterations=iterations, marginal_residual=error, **(stats or {})),
-    )
+        stats.update(row_statistics(diagnostic_rows, mass, parallel))
+    return *scaled, dict(marginal_iterations=iterations, marginal_residual=error, **(stats or {}))
 
 
 def coalesce_subspace_rows(x, scales, phi, action, parallel, family):
