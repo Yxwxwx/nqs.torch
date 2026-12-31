@@ -181,13 +181,12 @@ def mix_gram(grams, outer, scale):
 
 @triton.jit
 def _gram_times_q(g, q, out, n, K: tl.constexpr, B: tl.constexpr):
-    row = tl.program_id(2) * n + tl.program_id(1)
-    tile = tl.program_id(0)
-    j = tile * B + tl.arange(0, B)
-    x = tl.load(g + row * n + j)
+    i, h = tl.program_id(0), tl.program_id(1)
+    j = tl.arange(0, B)
+    x = tl.load(g + (h * n + i) * n + j, j < n, 0.0)
     for a in tl.static_range(K):
-        y = tl.load(q + j * K + a)
-        tl.store(out + (row * (n // B) + tile) * K + a, tl.sum(x * y, axis=0))
+        y = tl.load(q + a * n + j, j < n, 0.0)
+        tl.store(out + (h * K + a) * n + i, tl.sum(x * y, axis=0))
 
 
 @triton.jit
@@ -200,10 +199,10 @@ def _subtract_symmetric(g, q, r, n, K: tl.constexpr, B: tl.constexpr):
     ptr = g + (h * n + i[:, None]) * n + j[None, :]
     tile = tl.load(ptr)
     for a in tl.static_range(K):
-        x = tl.load(q + i * K + a)
-        y = tl.load(r + (h * n + j) * K + a)
-        z = tl.load(r + (h * n + i) * K + a)
-        w = tl.load(q + j * K + a)
+        x = tl.load(q + a * n + i)
+        y = tl.load(r + (h * K + a) * n + j)
+        z = tl.load(r + (h * K + a) * n + i)
+        w = tl.load(q + a * n + j)
         tile = tl.fma(-x[:, None], y[None, :], tile)
         tile = tl.fma(-z[:, None], w[None, :], tile)
     if tl.program_id(1) == tl.program_id(0):
@@ -214,14 +213,12 @@ def _subtract_symmetric(g, q, r, n, K: tl.constexpr, B: tl.constexpr):
 
 
 def project_blocks_(grams, q):
-    """Compute P G P = G - Q Rᵀ - R Qᵀ for symmetric G and P = I - Q Qᵀ."""
+    """Compute P G P = G - Q Rᵀ - R Qᵀ with R = (I - Q Qᵀ / 2) G Q."""
     k, n, _ = grams.shape
-    q = q.contiguous()
     with torch.cuda.device(grams.device):
-        parts = grams.new_empty(k, n, n // 512, k)
-        _gram_times_q[(n // 512, n, k)](grams, q, parts, n, k, 512)
-        # R = (I - Q Qᵀ / 2) G Q. Combine all heads in two small products.
-        r = parts.sum(2).mT.reshape(k * k, n)
-        r.addmm_(r @ q, q.T, alpha=-0.5)
-        r = r.view(k, k, n).mT.contiguous()
-        _subtract_symmetric[(n // 64, n // 64, k)](grams, q, r, n, k, 64)
+        # Keep Q and R transposed across the contraction and symmetric update.
+        qt = q.T.contiguous()
+        r = grams.new_empty(k * k, n)
+        _gram_times_q[(n, k)](grams, qt, r, n, k, triton.next_power_of_2(n))
+        r.addmm_(r @ qt.T, qt, alpha=-0.5)
+        _subtract_symmetric[(n // 32, n // 32, k)](grams, qt, r, n, k, 32)

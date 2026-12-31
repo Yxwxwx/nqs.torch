@@ -7,7 +7,7 @@ import torch
 from .._dispatch import use_column_gram
 
 
-def column_cg_operator(blocks):
+def column_cg_operators(blocks):
     k, n, _ = blocks.shape
     if (
         not 1024 <= n <= 2048
@@ -19,10 +19,12 @@ def column_cg_operator(blocks):
         return None
     from .._native import native_operator
 
-    return native_operator(blocks.device, "column_cg_")
+    cg = native_operator(blocks.device, "column_cg_")
+    panel = native_operator(blocks.device, "cholesky_panel_")
+    return (cg, panel) if cg is not None and panel is not None else None
 
 
-def _basis(blocks, diagonal):
+def _basis(blocks, diagonal, panel):
     # For selected rows U and principal submatrix C, approximate each B by U.T C^-1 U.
     # L L.T = U U.T + d C gives (B + d I)^-1 ~= (I - V.T V)/d with V = L^-1 U.
     k, n, _ = blocks.shape
@@ -36,19 +38,28 @@ def _basis(blocks, diagonal):
     # Split the long contraction to fill the GPU even with very few heads.
     panels = u.view(k, h, 4, -1).transpose(1, 2).reshape(4 * k, h, -1)
     c.add_(torch.bmm(panels, panels.mT).view(k, 4, h, h).sum(1))
-    factor, info = torch.linalg.cholesky_ex(c)
-    v = torch.linalg.solve_triangular(factor, u, upper=False).contiguous()
-    return v, info
+    # Append the right-hand sides below C so the existing 64-column panels solve L V = U.
+    work = torch.cat((c.mT, u), dim=2).mT
+    info = blocks.new_empty((2, k), dtype=torch.int32)
+    for start, status in zip((0, 64), info, strict=True):
+        column = work[:, start:, start : start + 64]
+        for block, flag in zip(column, status, strict=True):
+            panel(block, flag)
+        if start == 0:
+            tail = column[:, 64:]
+            work[:, 64:, 64:].baddbmm_(tail, tail[:, :64].mT, alpha=-1.0)
+    return work[:, h:].mT.contiguous(), info
 
 
-def solve_columns(kernel, blocks, scale, ridge, target, max_steps):
+def solve_columns(operators, blocks, scale, ridge, target, max_steps):
     """Iterate in FP64. Only the caller's original shifted equation can accept a solve."""
     if max_steps < 1:
         return None
     if scale != 1:
         blocks = blocks * scale
     k, n, _ = blocks.shape
-    basis, info = _basis(blocks, ridge.diagonal())
+    kernel, panel = operators
+    basis, info = _basis(blocks, ridge.diagonal(), panel)
     # Carry x, residual, search direction, three scratch vectors and the last dot product.
     state = blocks.new_zeros((7, k, n))
     peak = target.abs().amax()

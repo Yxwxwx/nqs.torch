@@ -10,7 +10,7 @@ from nqs_torch._dispatch import use_gram_reductions
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ColumnGram
 from nqs_torch.objective import _marginal
-from nqs_torch.optimizer._column_cg import column_cg_operator
+from nqs_torch.optimizer._column_cg import column_cg_operators
 from nqs_torch.optimizer._gram_solve import solve_column_gram
 from tests._fixtures import required
 
@@ -96,16 +96,17 @@ def test_tyler_uneven_partitions_and_missing_kernel(distributed_device, monkeypa
 def test_column_pcg_recovers_known_shifted_solution_on_current_stream():
     gen = torch.Generator().manual_seed(43)
     with torch.cuda.stream(torch.cuda.Stream()):
-        for k, n in ((3, 1536), (4, 1024)):
+        for k, n in ((3, 1536), (3, 1920), (4, 1024), (5, 1088)):
 
             def draw(*shape):
                 return torch.randn(shape, dtype=torch.float64, generator=gen).cuda()
 
             a = draw(k, n, 12) / n**0.5
             b = a @ a.mT
-            kernel = column_cg_operator(b)
-            if kernel is None:
+            operators = column_cg_operators(b)
+            if operators is None:
                 pytest.skip("requires the Ada column CG kernel")
+            kernel, _ = operators
             from nqs_torch._kernels.triton.linalg.gram import project_blocks_
 
             q = torch.linalg.qr(draw(n, k))[0]
@@ -124,11 +125,11 @@ def test_column_pcg_recovers_known_shifted_solution_on_current_stream():
             rhs = exact @ x
             for alpha in (1e-170, 1e140):
                 result = required(
-                    solve_column_gram(gram, rhs * alpha, shift, 1e-8, max_steps=60, cg=kernel)
+                    solve_column_gram(gram, rhs * alpha, shift, 1e-8, max_steps=60, cg=operators)
                 )
                 assert 1 < result[3] <= 60
                 torch.testing.assert_close(result[1] / alpha, x, atol=1e-10, rtol=1e-10)
-            assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=1, cg=kernel) is None
+            assert solve_column_gram(gram, rhs, shift, 1e-8, max_steps=1, cg=operators) is None
             # A partial last vector tile must see the same rho across consecutive launches.
             m = 160
             blocks = b[:, :m, :m].contiguous()

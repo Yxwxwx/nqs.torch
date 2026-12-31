@@ -20,7 +20,7 @@ from nqs_torch.distributed import SampleParallel
 from nqs_torch.gradient._amplitude import ColumnGram, ReplicatedGram, realify_residual
 
 from ..linalg import _symmetric_gram as symmetric_gram
-from ._column_cg import column_cg_operator
+from ._column_cg import column_cg_operators
 from ._gram_solve import panel_operator, pivot_operator, solve_column_gram
 from ._matrix_free import MatrixFreeSR
 from ._minsr import MinSR
@@ -114,7 +114,7 @@ def _bounded_minsr(
                 cg = None
                 if solver.solver == "auto" and rhs.is_cuda:
                     cg, _ = optional_collective(
-                        column_cg_operator, parallel, rhs.device, gram.blocks
+                        column_cg_operators, parallel, rhs.device, gram.blocks
                     )
                 solution, _ = optional_collective(
                     solve_column_gram,
