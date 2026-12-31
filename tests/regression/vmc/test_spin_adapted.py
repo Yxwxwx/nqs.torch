@@ -298,7 +298,7 @@ def test_born_sample_gram(distributed_device, monkeypatch, estimator):
             torch.testing.assert_close(sol.direction, ref, atol=1e-9, rtol=1e-9)
 
         if device.type == "cuda":
-            from nqs_torch.objective import _nes_born, _nes_subspace
+            from nqs_torch.objective import _nes_common
 
             class ExternalModule(torch.nn.Module):
                 real_amplitudes = amplitude_supports_matrix_scale = True
@@ -340,7 +340,7 @@ def test_born_sample_gram(distributed_device, monkeypatch, estimator):
             assert 0 < plan["factor_workspace_bytes"] <= plan["local_solver_budget_bytes"]
             with monkeypatch.context() as patch:
                 patch.setattr(
-                    _nes_subspace if estimator == "marginal" else _nes_born,
+                    _nes_common,
                     "parameter_vjp_from_output",
                     lambda *args: pytest.fail("redundant VJP"),
                 )
