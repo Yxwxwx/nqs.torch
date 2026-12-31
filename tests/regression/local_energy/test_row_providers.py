@@ -339,9 +339,11 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
             phase = 0 if self.real_amplitudes else 0.75 * (x == 3).sum(1, keepdim=True)
             return y.to(torch.complex128).log() + 1j * phase
 
+    parity: int | None = 0
+
     @packed_spatial_order.register(External)
     def order(model):
-        return SpatialOrder(flip_parity=0)
+        return SpatialOrder(flip_parity=parity)
 
     family = External()
     codes = torch.arange(131107 + 243 * parallel.rank, device=device, dtype=torch.int32)
@@ -376,11 +378,12 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
     family.real_amplitudes = True
 
     # Each rank can still order locally when a joint exchange would exceed its limit.
-    budgets = []
+    budgets, sizes = [], []
     ordered = _polar._ordered_polar
 
     def record(family, keys, chunk, packed, budget):
         budgets.append(budget)
+        sizes.append(len(keys))
         return ordered(family, keys, chunk, packed, budget)
 
     monkeypatch.setattr(_polar, "_ordered_polar", record)
@@ -390,6 +393,15 @@ def test_replicated_packed_rows_preserve_phases_and_agree_on_fallback(
         torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
     assert len(budgets) == 1
     assert 160 * len(codes) < budgets[0] < 384 * len(codes)
+
+    if torch.cuda.get_device_capability(device) == (8, 9):
+        # With no spin reversal, pool duplicates across ranks but keep each spin partner.
+        parity = None if parallel.rank else 0
+        assert run() is None
+        parity = None
+        unit, scale = run()
+        torch.testing.assert_close(unit * scale.exp(), expected, atol=1e-13, rtol=1e-13)
+        assert sum(parallel.row_counts(sizes[-1], device)) == 131107 + 243
 
 
 @pytest.mark.distributed

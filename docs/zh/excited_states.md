@@ -77,6 +77,8 @@ print(audit.values, audit.half_widths, audit.issues)
 
 跨态矩阵元直接通过 `nqs_torch.local_energy.apply_operator`（支持 `exact`、`semistochastic`、`systematic`、`direct`）计算 $B_{ia} = e^{-s_{ia}}(\hat{H}\psi_a)(x_i)$，在全部 $K$ 列间共享 bra 行连接且不除以 $\psi_a(x_i)$。
 
+普通 Born NES 和 Marginal NES 共用多列算符作用。在双 RTX 4090 D 上，支持空间占据排序的模型可以在大批量下跨卡合并完全相同的邻居组态，非零自旋投影也适用。每个进程保留自己的弱边抽样、系数和物理行顺序。只有模型提供自旋翻转宇称时，翻转后的组态才共享求值结果。任一卡不满足交换条件时，两卡都回到本地求值。
+
 - **行列式节点处的精确余子式作用。** 在全局行列式节点 $\Omega(X) = \det\Phi(X) = 0$ 处，guided `NES` 直接计算精确余子式作用 $(\widehat{\mathcal{H}}\Omega)(X) = \sum_{ia}\operatorname{cof}_{ia}(\Phi)B_{ia}$ 与多项式导数（`node_safe_det`），无需对角抖动或丢弃样本；对数域主元匹配可恢复跨极端动态范围的有限矩阵元。
 - **系统分位数弱尾抽样（`systematic`）。** 设置 `MultiState(..., action_method="systematic", action_threshold=tau, action_draws=D)` 可在精确整数 CDF 概率网格上采用随机平移等距分位数抽样弱尾（需独立双副本方差检验时可调用 `apply_operator_pair`）。
 

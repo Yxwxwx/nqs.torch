@@ -6,6 +6,7 @@ import torch
 
 from nqs_torch._dispatch import (
     spatial_tile_rows,
+    use_balanced_spatial_split,
     use_spatial_inference,
 )
 from nqs_torch._precision.failure import NumericalValueError, before_collective, optional_collective
@@ -307,7 +308,10 @@ def shared_polar_rows(evaluate, parallel, device):
         if (
             budget is None
             or layout is None
-            or layout.flip_parity is None
+            or (
+                layout.flip_parity is None
+                and (layout.prefix_first or not use_balanced_spatial_split(codes))
+            )
             or len(codes) < 1 << 17
             or spatial_tile_rows(device) is None
             or torch.are_deterministic_algorithms_enabled()
@@ -316,7 +320,8 @@ def shared_polar_rows(evaluate, parallel, device):
         k = family.n_states
         real = getattr(family, "real_amplitudes", False) is True
         width = 2 if real else 3
-        encoding = layout.flip_parity + 2 * int(layout.prefix_first) + 4 * int(real)
+        parity = 2 if layout.flip_parity is None else layout.flip_parity
+        encoding = parity + 4 * int(layout.prefix_first) + 8 * int(real)
         metadata = (len(codes), budget, packed[0], codes.element_size(), k, encoding)
         joined = True
         ready, records = optional_collective(lambda: True, parallel, device, metadata=metadata)
@@ -330,8 +335,16 @@ def shared_polar_rows(evaluate, parallel, device):
         pooled = parallel.gather_vector(codes, counts, prepare=before_collective)
 
         def shard():
-            ordered, restore, phase = layout(pooled, partitions=parallel.size, sites=packed[0])
-            assert phase is not None
+            # Without spin reversal only identical configurations can share their value.
+            keys, inverse = (
+                torch.unique(pooled, return_inverse=True)
+                if layout.flip_parity is None
+                else (pooled, None)
+            )
+            ordered, restore, phase = layout(keys, partitions=parallel.size, sites=packed[0])
+            if inverse is not None:
+                restore = restore[inverse]
+            del keys, inverse
             shards = torch.tensor_split(ordered, parallel.size)
             # Sorting has finished. Only these backing stores and polar chunks overlap inference.
             live = _storage_bytes(device, (pooled, ordered, restore, phase))
@@ -354,7 +367,9 @@ def shared_polar_rows(evaluate, parallel, device):
         section = slice(start, start + len(codes))
         parts = values.view(-1, k, width)[restore[section]].unbind(-1)
         unit = parts[0] if real else torch.complex(parts[0], parts[1])
-        return unit * phase[section, None], parts[-1]
+        if phase is not None:
+            unit = unit * phase[section, None]
+        return unit, parts[-1]
 
     try:
         return evaluate(share)
