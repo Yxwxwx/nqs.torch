@@ -16,6 +16,7 @@ import argparse
 import hashlib
 import json
 import os
+from dataclasses import asdict
 from math import comb, isfinite
 from pathlib import Path
 from time import perf_counter
@@ -229,6 +230,15 @@ def readout(audit, offset, units):
     names = [f"E{i}" for i in range(pairs)] + [f"E{i}-E{j}" for i in range(pairs) for j in range(i)]
     values = audit.values.clone()
     values[:pairs] += offset
+    deletions = audit.jackknife_values.clone()
+    deletions[:, :pairs] += offset
+    info = dict(audit.diagnostics)
+    cluster = info.get("cluster_bootstrap")
+    if cluster and "centroid_quantiles" in cluster:
+        info["cluster_bootstrap"] = dict(
+            cluster,
+            centroid_quantiles=[[e + offset for e in row] for row in cluster["centroid_quantiles"]],
+        )
     scale = {units: 1.0}
     if units == "Eh":
         from scipy.constants import physical_constants
@@ -254,8 +264,10 @@ def readout(audit, offset, units):
         standard_errors=se,
         covariance=audit.covariance,
         bias=audit.bias,
+        jackknife_values=deletions,
         raw_splittings=audit.raw_splittings,
-        diagnostics=audit.diagnostics,
+        mixing=[asdict(stat) for stat in audit.mixing],
+        diagnostics=info,
     )
 
 
@@ -404,6 +416,11 @@ def run(args, device, parallel):
         ranks=parallel.size,
         training=sampler.checkpoint_config(),
         sampler=sampler.mode,
+        chains=chains,
+        keep=keep,
+        rethermalize=reheat,
+        pilot_init=args.pilot_init,
+        optimizer=dict(lr=lr, change=change, late=late, diag_shift=shift),
         primary_tuples=state.n_samples,
         action=args.action_method,
         draws=state.action_draws,
@@ -484,6 +501,7 @@ def run(args, device, parallel):
                 f"{info['n_action_centers']} centers, {info['n_fit_tuples']} fitting tuples, complete={audit.complete}"
             )
             record["audit"] = readout(audit, offset, units)
+            record["audit_sampler"] = measure.mode
     if not parallel.rank:
         print(
             f"Model step {loop.iteration}, sha256 {record['model_sha256']}, "

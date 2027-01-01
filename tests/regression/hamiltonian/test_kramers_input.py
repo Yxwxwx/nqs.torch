@@ -1,5 +1,6 @@
 """External spinor boundary and physical bra actions without Hamiltonian enumeration."""
 
+import json
 from itertools import combinations
 
 import numpy as np
@@ -99,3 +100,33 @@ def test_refuse_untrusted_pair_metadata_and_symmetry_breaking(tmp_path):
     np.savez(path, allow_pickle=False, **values)
     with pytest.raises(ValueError, match="missing"):
         read_spinors(path)
+
+
+def test_chemical_readout_shifts_cluster_and_deletions_once():
+    from examples.kramers_marginal_nes import finite_json, readout
+    from nqs_torch.estimator import KramersAudit
+
+    values = torch.tensor([0.5, 0.75, 0.25], dtype=torch.float64)
+    centroid = [[0.5, 0.625, 0.75]]
+    audit = KramersAudit(
+        seed=10,
+        energies=values[:2],
+        values=values,
+        covariance=torch.full((3, 3), torch.nan),
+        bias=torch.full_like(values, torch.nan),
+        jackknife_values=values.repeat(3, 1),
+        group_values=values.repeat(3, 1),
+        overlap=torch.eye(4),
+        hamiltonian=values[:2].repeat_interleave(2).diag(),
+        raw_splittings=torch.zeros(2),
+        diagnostics={"cluster_bootstrap": {"centroid_quantiles": centroid}},
+        mixing=(),
+        observations=None,
+    )
+    result = json.loads(json.dumps(finite_json(readout(audit, -1.0, "Eh")), allow_nan=False))
+    assert result["diagnostics"]["cluster_bootstrap"]["centroid_quantiles"] == [
+        [-0.5, -0.375, -0.25]
+    ]
+    assert result["values"]["Eh"] == result["jackknife_values"][0] == [-0.5, -0.25, 0.25]
+    assert result["standard_errors"] == [None] * 3 and not result["complete"]
+    assert audit.values[0] == 0.5 and centroid[0][0] == 0.5

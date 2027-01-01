@@ -156,4 +156,4 @@ torchrun --standalone --nproc-per-node=2 examples/kramers_marginal_nes.py \
     --audit-sampler i2 --audit-seed 22050000 --batch-groups --output audit.json
 ```
 
-`--steps` 指累计已提交步数。恢复时保持训练选项一致。体积律复测可通过 `--audit-shape-solver` 和 `--audit-fit-multiplier` 单独配置。正引导训练用 `--sampler i1`、`qr` 或 `i2` 并省略 Tyler 参数。`--write-input` 和 `--output` 要求新路径。JSON 给出 Eh、mEh 和逆厘米三种单位的化学绝对能量及能隙。标准误和协方差分别使用基本单位和基本单位的平方。Hund 模型使用自身单位。
+`--steps` 指累计已提交步数。恢复时保持训练选项一致。体积律复测可通过 `--audit-shape-solver` 和 `--audit-fit-multiplier` 单独配置。正引导训练用 `--sampler i1`、`qr` 或 `i2` 并省略 Tyler 参数。`--write-input` 和 `--output` 要求新路径。JSON 给出 Eh、mEh 和逆厘米三种单位的化学绝对能量及能隙。标准误、留一谱和簇重心分位数使用基本单位，协方差使用基本单位的平方。常数项只平移绝对能量。JSON 还记录训练日程和按谱量、空间占据排列的 `mixing` 诊断。Hund 模型使用自身单位。
