@@ -341,6 +341,7 @@ def run(args, device, parallel):
         n_pairs=pairs,
         hidden_sizes=(12 if molecule else 10,),
         n_orbital_sets=pairs if use_holes else 2,
+        accelerate_cofactors=args.accelerate_cofactors,
     )
     if args.pilot_init:
         pilot_draws(family, args.seed)
@@ -420,6 +421,7 @@ def run(args, device, parallel):
         keep=keep,
         rethermalize=reheat,
         pilot_init=args.pilot_init,
+        accelerate_cofactors=args.accelerate_cofactors,
         optimizer=dict(lr=lr, change=change, late=late, diag_shift=shift),
         primary_tuples=state.n_samples,
         action=args.action_method,
@@ -536,6 +538,7 @@ def main():
     p.add_argument("--audit-seed", type=int)
     p.add_argument("--audit-discard", type=int)
     p.add_argument("--cache-rows", action="store_true")
+    p.add_argument("--accelerate-cofactors", action="store_true")
     p.add_argument("--batch-groups", action="store_true")
     p.add_argument(
         "--pilot-samples", type=int, default=512, help="I2 uniform pilot, 0 for identity guide"

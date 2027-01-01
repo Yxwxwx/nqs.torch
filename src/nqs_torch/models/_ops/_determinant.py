@@ -179,12 +179,12 @@ class _ScaledTerms(torch.autograd.Function):
     generate_vmap_rule = True
 
     @staticmethod
-    def forward(matrix, weight, scale, signs, logs, weighted_logs):
+    def forward(matrix, weight, scale, signs, logs, weighted_logs, accelerator):
         return weight.sgn() * signs * (weighted_logs - scale).exp()
 
     @staticmethod
     def setup_context(ctx, inputs, output):
-        matrix, weight, scale, signs, logs, _ = inputs
+        matrix, weight, scale, signs, logs, _, ctx.accelerator = inputs
         ctx.save_for_backward(matrix, weight, scale, signs, logs)
         ctx.save_for_forward(matrix, weight, scale, signs, logs)
 
@@ -193,24 +193,20 @@ class _ScaledTerms(torch.autograd.Function):
         matrix, weight, scale, signs, logs = ctx.saved_tensors
         grad_matrix = grad_weight = None
         if ctx.needs_input_grad[0]:
-            cofactor = _cofactors(matrix, weight, scale)
+            if ctx.accelerator is not None and not torch.is_grad_enabled():
+                matrix = matrix.detach()
+            cofactor = _cofactors(matrix, weight, scale, accelerator=ctx.accelerator)
             grad_matrix = grad[..., None, None] * cofactor.conj()
         if ctx.needs_input_grad[1]:
             grad_weight = weight_derivative(signs.conj(), logs, scale, grad)
-        return grad_matrix, grad_weight, None, None, None, None
+        return grad_matrix, grad_weight, None, None, None, None, None
 
     @staticmethod
-    def jvp(ctx, d_matrix, d_weight, _d_scale, _d_signs, _d_logs, _d_weighted_logs):  # pyright: ignore[reportIncompatibleMethodOverride]
+    def jvp(ctx, d_matrix, d_weight, _d_scale, _d_signs, _d_logs, _d_weighted_logs, _d_accelerator):  # pyright: ignore[reportIncompatibleMethodOverride]
         matrix, weight, scale, signs, logs = ctx.saved_tensors
-        cofactor = _cofactors(matrix, weight, scale)
+        cofactor = _cofactors(matrix, weight, scale, accelerator=ctx.accelerator)
         d_weight_term = weight_derivative(signs, logs, scale, d_weight)
         return (cofactor * d_matrix).sum(dim=(-1, -2)) + d_weight_term
-
-
-def scaled_terms(matrix, coefficients, scale, polar):
-    """Actual scaled determinant terms; `scale` is a detached scalar or [B,1]."""
-    weight = coefficients.expand(matrix.shape[:2])
-    return _ScaledTerms.apply(matrix, weight, scale, *polar)
 
 
 def weight_derivative(signs, logs, scale, tangent):
@@ -226,14 +222,17 @@ def tile_capacity(order, memory_budget_bytes):
     return capacity
 
 
-def determinant_sum(matrix, coefficients, *, log_scale=None, execution="auto"):
+def determinant_sum(matrix, coefficients, *, log_scale=None, execution="auto", accelerator=None):
     """Evaluate [B] log amplitudes or amplitudes multiplied by exp(-log_scale)."""
     dtype = torch.promote_types(matrix.dtype, coefficients.dtype)
     matrix, coefficients = matrix.to(dtype), coefficients.to(dtype)
     polar = term_polar(matrix, coefficients, execution)
     if log_scale is not None:
         scale = torch.as_tensor(log_scale, dtype=matrix.real.dtype, device=matrix.device).detach()
-        return scaled_terms(matrix, coefficients, scale.reshape(-1, 1), polar).sum(dim=1)
-    scale = polar[-1].amax(dim=1, keepdim=True)
-    scale = torch.where(scale.isneginf(), 0.0, scale)
-    return signed_log(scaled_terms(matrix, coefficients, scale, polar).sum(dim=1), scale[:, 0])
+        scale = scale.reshape(-1, 1)
+    else:
+        scale = polar[-1].amax(dim=1, keepdim=True)
+        scale = torch.where(scale.isneginf(), 0.0, scale)
+    weight = coefficients.expand(matrix.shape[:2])
+    value = _ScaledTerms.apply(matrix, weight, scale, *polar, accelerator).sum(dim=1)
+    return value if log_scale is not None else signed_log(value, scale[:, 0])

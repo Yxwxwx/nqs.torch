@@ -8,6 +8,7 @@ from typing import Literal, cast
 import torch
 from torch import nn
 
+from nqs_torch._dispatch import use_triton_cofactors
 from nqs_torch._wavefunction import amplitude_from_logs, log_scale_axes, scale_amplitude
 from nqs_torch.hilbert import Space
 from nqs_torch.kramers import _check_space, _partner, time_reverse
@@ -153,6 +154,8 @@ class KramersAdaptedNNBF(nn.Module):
     must be deterministic, with no interactions between rows. The trainable
     offset accepts a complex table [R,L,m+K]. A coefficient acts on a
     representative determinant and its conjugate on the partner.
+    Set accelerate_cofactors to use the measured complex128 Triton backward
+    path on supported GPUs. Other shapes keep the portable implementation.
     """
 
     real_amplitudes = False
@@ -172,6 +175,7 @@ class KramersAdaptedNNBF(nn.Module):
         orbitals: torch.Tensor | None = None,
         coefficients: torch.Tensor | None = None,
         trainable_coefficients: bool = False,
+        accelerate_cofactors: bool = False,
         dtype: torch.dtype = torch.float64,
         device: torch.device | str | None = None,
         memory_budget_bytes: int | None = None,
@@ -182,6 +186,7 @@ class KramersAdaptedNNBF(nn.Module):
         self.n_pairs = index(n_pairs)
         self.n_states = 2 * self.n_pairs
         self.n_orbital_sets = r = index(n_orbital_sets)
+        self.accelerate_cofactors = accelerate_cofactors
         if r < 1 or dtype not in (torch.float64, torch.float32):
             raise ValueError("use positive n_orbital_sets and real float64 or float32 parameters")
         self.memory_budget_bytes = (
@@ -292,7 +297,20 @@ class KramersAdaptedNNBF(nn.Module):
             (core[:, :, None].expand(-1, -1, self.n_states, -1, -1), heads.mT[..., None]), -1
         )
         matrices = matrices.transpose(1, 2).reshape(-1, self.n_orbital_sets, n, n)
-        v = determinant_sum(matrices, weights.T.repeat(len(x), 1), log_scale=scale)
+        accelerator = None
+        if (
+            self.accelerate_cofactors
+            and n in (5, 7)
+            and torch.is_grad_enabled()
+            and not torch.are_deterministic_algorithms_enabled()
+            and use_triton_cofactors(matrices, weights, "auto")
+        ):
+            from nqs_torch._kernels.triton.models.cofactors import complex_cofactors
+
+            accelerator = complex_cofactors
+        v = determinant_sum(
+            matrices, weights.T.repeat(len(x), 1), log_scale=scale, accelerator=accelerator
+        )
         return v.reshape(len(x), self.n_states)
 
     def _evaluate(self, x, scale):

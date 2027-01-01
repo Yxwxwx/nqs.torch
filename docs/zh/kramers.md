@@ -27,6 +27,8 @@ python examples/kramers_marginal_nes.py --input H2S-5-1.npz --steps 10 --no-ed
 
 `nqs_torch.models.KramersAdaptedNNBF` 在 $K$ 个开壳 spinor 间共享实参数网络和 $m=(N-1)/2$ 个闭壳 Kramers 对。每个代表态与其时间反演伙伴交错排列，形成 $d=2K$ 个复数列。每组轨道对每列贡献一个行列式。代表态的复系数在伙伴列取共轭。`initialize_holes(noise=0.06)` 依次在前 $m+1$ 个占据对留出不同空穴，要求使用内置骨干且 $R=K\le m+1$。一般初始化允许其他 $R$。
 
+对于五或七电子体系，可在 Ada GPU 上用 `KramersAdaptedNNBF(..., accelerate_cofactors=True)` 启用已有的 complex128 Triton 余子式内核。示例对应 `--accelerate-cofactors`。该开关只影响行列式求导，默认关闭。不支持的形状、确定性模式和高阶变换沿用 PyTorch 路径。
+
 自定义 `orbital_net` 的输入是 `[B,L]` 的实数不变特征。设每对占据为 $(a,b)$，输入为 $(a+b-1,(a-b)\sigma)$，其中 $\sigma$ 取首个单占据的方向符号。返回 `[B,R,L,m+K]` 的复轨道修正，或在末尾增加一维存放实部和虚部。精度和设备须与模型一致。模块需逐行确定性求值，可训练参数为实数。`orbitals` 提供初始轨道偏移，`coefficients` 形状为 `[R,K]`。
 
 `KramersPairedStates(space, representatives, n_pairs=K)` 可以包装 K 个独立代表态或共享的 K 输出网络。要保留节点导数，请实现 `amplitude(x, log_scale=...)`。只有 `forward` 时须显式指定 `forward_returns="amplitude"` 或 `"log"`。仅有对数输出无法提供零点处的原始导数。两种配对模型的 `forward` 返回复对数，精确零点相位为零。`amplitude` 返回乘以 $\exp(-\mathrm{log\_scale})$ 的振幅。尺度使用标量或显式的 `[B,1]`、`[1,d]`、`[B,d]` 轴。
