@@ -23,6 +23,8 @@ class KramersObservations:
     action: torch.Tensor
     scale: torch.Tensor
     log_t: torch.Tensor
+    fit_phi: torch.Tensor | None = None
+    fit_mass: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,11 @@ class KramersAudit:
     diagnostics: dict[str, object]
     mixing: tuple[SamplingStats, ...]
     observations: tuple[KramersObservations, ...] | None
+
+    @property
+    def complete(self) -> bool:
+        """Whether the pooled point and every required deletion succeeded."""
+        return not self.diagnostics.get("failed_deletions")
 
     @property
     def gaps(self) -> torch.Tensor:

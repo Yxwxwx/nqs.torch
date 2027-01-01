@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from nqs_torch._precision.failure import before_collective, coordination_scope
+from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.estimator import KramersAudit, KramersObservations
 from nqs_torch.estimator._cross_state import _check_measurement
 from nqs_torch.estimator._kramers import paired_ritz, paired_statistics, refit_uncertainty
@@ -15,7 +15,10 @@ from nqs_torch.estimator._spectrum import _spectrum
 from nqs_torch.models.multistate import freeze_wavefunction_module
 from nqs_torch.objective import NES
 from nqs_torch.objective._paired import (
+    FitPool,
     PairedRows,
+    auxiliary_pool,
+    fit_directions,
     paired_marginal,
     paired_observations,
 )
@@ -34,6 +37,9 @@ def audit_pairs(
     *,
     seed: int,
     groups: int,
+    sampling,
+    shape_solver,
+    fit_multiplier,
     n_chains: int,
     n_discard: int,
     sweeps: int,
@@ -44,7 +50,7 @@ def audit_pairs(
     method = source.action_method if action_method is None else action_method
 
     def options():
-        policy = source.sampling
+        policy = source.sampling if sampling is None else sampling
         if not isinstance(policy, QuaternionicMetropolis) or not isinstance(objective, NES):
             raise ValueError("audit_kramers requires QuaternionicMetropolis and marginal NES")
         objective._check_paired(H, source)
@@ -66,6 +72,9 @@ def audit_pairs(
             n_discard=n_discard,
             row_jump=policy.row_jump,
             tuple_jump=policy.tuple_jump,
+            cache_rows=policy.cache_rows,
+            shape_solver=policy.shape_solver if shape_solver is None else shape_solver,
+            fit_multiplier=policy.fit_multiplier if fit_multiplier is None else fit_multiplier,
         )
 
     with (
@@ -117,6 +126,7 @@ def audit_pairs(
             state.estimator_rng.manual_seed(first + 1)
             state.sampler_state = None
             batch = state.draw_tuple_batch()
+            extra = auxiliary_pool(state, batch)
             rows = before_collective(
                 paired_observations,
                 H,
@@ -125,7 +135,9 @@ def audit_pairs(
                 batch.log_measure,
                 mirror=objective.mirror_pairs,
             )
-            history.append(KramersObservations(batch, *rows))
+            history.append(
+                KramersObservations(batch, *rows, *(extra if extra is not None else (None, None)))
+            )
             probabilities.append(batch.normalized_weights(parallel))
             rates.append([sampler.diagnostics["acceptance_rate"], sampler.diagnostics["move_rate"]])
 
@@ -141,10 +153,27 @@ def audit_pairs(
                     if pooled
                     else None
                 )
-                return data, mass, x
+                pool = None
+                if sampler.fit_multiplier > 1:
+                    pool = FitPool(
+                        torch.cat([g.fit_phi for g in entries]),
+                        torch.cat([g.fit_mass for g in entries]) / len(ids),
+                    )
+                return data, mass, x, pool
 
-            rows, mass, x = before_collective(concatenate)
-            phi, action, _, info = paired_marginal(rows, mass, parallel, diagnostic_rows=x)
+            rows, mass, x, pool = before_collective(concatenate)
+            shape = fit_directions(
+                rows,
+                mass,
+                parallel,
+                solver=sampler.shape_solver,
+                multiplier=sampler.fit_multiplier,
+                auxiliary=pool,
+                diagnostics=pooled,
+            )
+            phi, action, _, info = paired_marginal(
+                rows, mass, parallel, diagnostic_rows=x, fit=shape
+            )
             S = parallel.sum_(phi.mH @ phi)
             F = parallel.sum_(phi.mH @ action)
             result, split, defects = before_collective(paired_ritz, S, F, objective.rank_tol)
@@ -163,6 +192,14 @@ def audit_pairs(
             n_discard=n_discard,
             sweeps=sweeps,
             measure=sampler.measure.identity,
+            shape_solver=sampler.shape_solver,
+            fit_multiplier=sampler.fit_multiplier,
+            n_primary_tuples=groups * per_group,
+            n_fit_tuples=groups * per_group * sampler.fit_multiplier,
+            n_action_centers=groups
+            * per_group
+            * (source.n_states // 2 if objective.mirror_pairs else source.n_states),
+            gram_rank=len(result.gram_eigenvalues),
         )
         stats = paired_statistics(
             tuple(history), phi, action, result, parallel, n_chains, min(32, sweeps - 1)
@@ -170,16 +207,24 @@ def audit_pairs(
         del phi, action
         rates = parallel.sum_(S.real.new_tensor(rates)) / parallel.size
         info.update(acceptance=rates[:, 0].tolist(), motion=rates[:, 1].tolist())
-        replicas, individual = [], []
-        for i in ids:
+        failures: dict[str, str] = {}
+        singles: dict[str, str] = {}
+
+        def refit(selection, i, errors):
             try:
-                replicas.append(fit(ids[:i] + ids[i + 1 :])[0])
-                individual.append(fit([i])[0])
-            except (ValueError, RuntimeError) as exc:
-                exc.add_note(f"paired measurement refit at group {i}")
-                raise
-        deletions = torch.stack(replicas)
-        bias, covariance = refit_uncertainty(values, deletions)
+                return fit(selection)[0]
+            except (ValueError, NumericalFailure) as exc:
+                errors[str(i)] = str(exc)
+                return torch.full_like(values, torch.nan)
+
+        deletions = torch.stack([refit(ids[:i] + ids[i + 1 :], i, failures) for i in ids])
+        individual = [refit([i], i, singles) for i in ids]
+        info.update(failed_deletions=failures, failed_groups=singles)
+        if failures:
+            bias = torch.full_like(values, torch.nan)
+            covariance = values.new_full((len(values), len(values)), torch.nan)
+        else:
+            bias, covariance = refit_uncertainty(values, deletions)
         return KramersAudit(
             seed,
             energies,

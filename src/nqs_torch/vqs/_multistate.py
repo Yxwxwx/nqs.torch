@@ -121,7 +121,7 @@ class MultiState:
         if parallel.group is not None:
             regions = None if self._values is None else self._values.report()["effective"]
             paired = getattr(sampling, "mode", None) == "quaternionic"
-            measure = getattr(sampling, "measure", None) if paired else None
+            measure = getattr(sampling, "checkpoint_config", dict)() if paired else None
             settings = (regions, paired, measure, self.n_states)
             if parallel.max_(
                 torch.tensor(
@@ -353,10 +353,20 @@ class MultiState:
         fixed = self._fixed_tuple_batch or self._fixed_measure_batch
         if fixed is not None:
             live_tensors.extend(v for v in vars(fixed).values() if isinstance(v, torch.Tensor))
+            if isinstance(fixed, TupleBatch) and fixed.fit_batch is not None:
+                live_tensors.extend(
+                    v for v in vars(fixed.fit_batch).values() if isinstance(v, torch.Tensor)
+                )
         sampler_bytes = 0
         if self.sampler_state is not None:
-            live_tensors.append(self.sampler_state.configurations)
-            sampler_bytes = _storage_bytes(device, [self.sampler_state.configurations])
+            walkers = [self.sampler_state.configurations]
+            if (
+                isinstance(self.sampler_state, TupleSamplerState)
+                and self.sampler_state.auxiliary is not None
+            ):
+                walkers.append(self.sampler_state.auxiliary.configurations)
+            live_tensors.extend(walkers)
+            sampler_bytes = _storage_bytes(device, walkers)
         params = [p for p in model_tensors if isinstance(p, torch.nn.Parameter) and p.requires_grad]
         grads = [p.grad for p in self.model.parameters() if p.grad is not None]
         storage = _training_storage(device, live_tensors, params, grads, optimizer)
@@ -547,7 +557,21 @@ class MultiState:
             f"sampling policy {type(self.sampling).__name__} does not provide physical MeasureBatch sampling"
         )
 
-    def _validate_tuple(self, batch: TupleBatch) -> None:
+    def _validate_tuple(self, batch: TupleBatch, *, auxiliary: bool = False) -> None:
+        multiplier = getattr(self.sampling, "fit_multiplier", 1)
+        if (batch.fit_batch is not None) != (not auxiliary and multiplier > 1):
+            raise ValueError("Kramers auxiliary pool does not match fit_multiplier")
+        if batch.fit_batch is not None:
+            extra = batch.fit_batch
+            if (
+                batch.weights is None
+                and batch.counts is None
+                and extra.weights is None
+                and extra.counts is None
+                and extra.n_tuples != (multiplier - 1) * batch.n_tuples
+            ):
+                raise ValueError("wrong number of auxiliary Kramers draws")
+            self._validate_tuple(extra, auxiliary=True)
         if getattr(self.sampling, "mode", None) != "quaternionic":
             if batch.quaternionic is not None or (batch.guide_identity or "").startswith(
                 "quaternionic:"

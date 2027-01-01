@@ -95,6 +95,22 @@ def _deserialize_sampler_state(payload, existing, device, space, rollback, *, n_
         cls = MeasureSamplerState if kind == "MeasureSamplerState" else TupleSamplerState
         data = payload.copy()
         del data["kind"]
+        if cls is TupleSamplerState and "auxiliary" in data:
+            extra = data["auxiliary"]
+            if (
+                not isinstance(extra, dict)
+                or extra.get("kind") != "TupleSamplerState"
+                or "auxiliary" in extra
+                or "extra_rng" in extra
+            ):
+                raise ValueError("invalid auxiliary Kramers chains")
+            data["auxiliary"] = _chain_state(
+                cls, {k: v for k, v in extra.items() if k != "kind"}, device, space, n_states
+            )
+        if cls is TupleSamplerState and "extra_rng" in data:
+            rng = data["extra_rng"].cpu()
+            torch.Generator(device=device).set_state(rng)
+            data["extra_rng"] = rng
         return _chain_state(cls, data, device, space, n_states)
     if kind == "custom":
         if existing is None or not hasattr(existing, "set_state"):

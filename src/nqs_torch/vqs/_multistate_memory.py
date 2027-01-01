@@ -78,6 +78,16 @@ def batch_layout(state, H, objective, params, n_samples, n_ref) -> _BatchLayout:
         if getattr(objective, "root_weights", None) is not None:
             size += 96 * local * k * k
         if marginal:
+            extra = getattr(state.sampling, "fit_multiplier", 1) - 1
+            if extra:
+                # Auxiliary chains, directions and span/Newton scratch. They never
+                # enlarge the action panel, Jacobian or sample-space solve.
+                aux_local = local * extra
+                if fixed is not None and fixed.fit_batch is not None:
+                    aux_local = fixed.fit_batch.n_tuples
+                chains = extra * state.sampling.n_chains
+                size += chains * (32 * k * sites + 96 * k * k + 128)
+                size += aux_local * (8 * k * sites + 128 * k * k + 96 * k**3 + 128)
             size += 256 * (1 + local) * k * k
             if getattr(objective, "adaptive_draws", False):
                 size += rows * (8 * sites + 16 * k + 96)

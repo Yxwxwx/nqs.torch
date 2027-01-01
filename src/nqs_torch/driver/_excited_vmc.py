@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from inspect import signature
 from math import isfinite
 from operator import index
-from typing import TYPE_CHECKING, Any, Unpack
+from typing import TYPE_CHECKING, Any, Literal, Unpack
 
 import torch
 
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from nqs_torch.objective import ExcitedObjective
     from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
     from nqs_torch.optimizer._excited_solver import _TangentSolver
+    from nqs_torch.sampler import QuaternionicMetropolis
     from nqs_torch.vqs import MultiState
 
     type _Preconditioner = MatrixFreeSR | MinSR | SR | _TangentSolver[AmplitudeTangentOperator]
@@ -539,13 +540,19 @@ class ExcitedVMC[O: ExcitedObjective]:
         n_chains: int = 96,
         n_discard: int = 40,
         sweeps: int = 8,
+        sampling: QuaternionicMetropolis | None = None,
+        shape_solver: Literal["legacy", "self_dual"] | None = None,
+        fit_multiplier: int | None = None,
         action_method: ActionMethod | None = None,
         retain_observations: bool = False,
     ) -> KramersAudit:
         """Measure a frozen paired NES with fresh chains and delete-one-group refits.
 
         Each group has n_chains global walkers split equally across workers.
-        Reserve 2 * groups * world_size consecutive seeds starting at seed.
+        n_chains * sweeps is the primary budget per group. Sampling overrides
+        apply only to the frozen audit. An auxiliary pool is deleted together
+        with its primary group. Reserve 2 * groups * world_size consecutive seeds
+        starting at seed and their auxiliary streams (bit 30 toggled).
         The default action matches training. 'exact' sums only sampled bra rows.
         """
         from ._kramers_audit import audit_pairs
@@ -556,6 +563,9 @@ class ExcitedVMC[O: ExcitedObjective]:
             self.objective,
             seed=seed,
             groups=groups,
+            sampling=sampling,
+            shape_solver=shape_solver,
+            fit_multiplier=fit_multiplier,
             n_chains=n_chains,
             n_discard=n_discard,
             sweeps=sweeps,

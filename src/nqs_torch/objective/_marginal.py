@@ -195,6 +195,13 @@ def _fixed_point(f, mass, parallel, stats):
         raise NumericalValueError("marginal NES overlap did not converge")
 
 
+def _fit_directions(f, mass, volumes, parallel, stats):
+    _check_row_span(f, volumes, parallel)
+    # Keep the fourth-order collective below 1 MiB for large state families.
+    fit = _newton_fit if f.shape[-1] ** 4 <= (1 << 16) else _fixed_point
+    return fit(f, mass, parallel, stats)
+
+
 @torch.no_grad()
 def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic_rows=None):
     """Return scaled physical rows and their frozen log scales.
@@ -243,10 +250,7 @@ def marginal_rows(phi, action, scales, offsets, weights, parallel, *, diagnostic
             stats.update(fitted_statistics(f, mass, weight, parallel))
     else:
         f, h, gauge, mass, volumes = before_collective(normalize)
-        _check_row_span(f, volumes, parallel)
-        # Keep the fourth-order collective below 1 MiB for large state families.
-        fit = _newton_fit if k**4 <= (1 << 16) else _fixed_point
-        weight, iterations, error = fit(f, mass, parallel, stats)
+        weight, iterations, error = _fit_directions(f, mass, volumes, parallel, stats)
         scaled = before_collective(_scale_rows, f, h, gauge, weight)
 
     if stats is not None:

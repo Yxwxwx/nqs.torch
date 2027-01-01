@@ -35,7 +35,14 @@ from ._nes_born import evaluate_born
 from ._nes_common import TupleAction
 from ._nes_guided import evaluate_guided
 from ._nes_subspace import evaluate_subspace
-from ._paired import check_pair_policy, paired_marginal, paired_observations
+from ._paired import (
+    auxiliary_pool,
+    center_values,
+    check_pair_policy,
+    fit_directions,
+    paired_marginal,
+    paired_observations,
+)
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 if TYPE_CHECKING:
@@ -291,6 +298,22 @@ class NES:
         flat_x = x_tuples.reshape(b * k, n_sites)
         if paired:
             counts = flat_x.new_zeros(2) if diagnostics and self.marginal_diagnostics else None
+            policy = state.sampling
+            primary = before_collective(
+                center_values, state, x_tuples, log_u, mirror=self.mirror_pairs
+            )
+            pool = auxiliary_pool(state, batch)
+            multiplier = getattr(policy, "fit_multiplier", 1)
+            solver = getattr(policy, "shape_solver", "legacy")
+            fit = fit_directions(
+                primary,
+                weights,
+                parallel,
+                solver=solver,
+                multiplier=multiplier,
+                auxiliary=pool,
+                diagnostics=counts is not None,
+            )
             rows = before_collective(
                 paired_observations,
                 H,
@@ -299,11 +322,13 @@ class NES:
                 log_u,
                 mirror=self.mirror_pairs,
                 event_counts=counts,
+                primary=primary,
             )
             phi, action, scales, info = paired_marginal(
                 rows,
                 weights,
                 parallel,
+                fit=fit,
                 diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
             )
             if counts is not None:
@@ -312,6 +337,9 @@ class NES:
             info.update(
                 n_action_centers_local=b * (k // 2 if self.mirror_pairs else k),
                 mirror_pairs=self.mirror_pairs,
+                shape_solver=solver,
+                fit_multiplier=multiplier,
+                n_fit_tuples_local=b + (0 if pool is None else len(pool.phi)),
             )
             return evaluate_subspace(
                 self,

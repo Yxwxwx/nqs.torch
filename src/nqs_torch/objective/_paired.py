@@ -12,7 +12,20 @@ from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import QuaternionicMeasure
 from nqs_torch.sampler._quaternionic import _density
 
-from ._marginal import marginal_rows
+from ._marginal import _fit_directions, _scale_rows
+from ._self_dual import self_dual_fit
+from ._tyler import row_statistics
+
+
+class PairCenters(NamedTuple):
+    phi: torch.Tensor
+    scale: torch.Tensor
+    log_t: torch.Tensor
+
+
+class FitPool(NamedTuple):
+    phi: torch.Tensor
+    mass: torch.Tensor
 
 
 class PairedRows(NamedTuple):
@@ -36,7 +49,7 @@ def check_pair_policy(H, state):
 
 
 @torch.no_grad()
-def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=None):
+def center_values(state, x, log_measure, *, mirror=True):
     """Use a common physical gauge for the two rows, before changing measure."""
     b, d, sites = x.shape
     centers = x[:, ::2] if mirror else x
@@ -57,6 +70,51 @@ def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=N
         phi = (logs - scale).exp()
         if (logs.real.isfinite() & (phi == 0)).any():
             raise NumericalValueError("Kramers row underflow in the physical gauge")
+    if mirror:
+        phi = _paired_rows(phi, time_reverse(centers)[1])
+        scale = scale.repeat_interleave(2, 1)
+    return PairCenters(phi, scale.expand_as(phi), log_t)
+
+
+def auxiliary_pool(state, batch):
+    """Additional independent events enter only the global shape fit."""
+    extra = batch.fit_batch
+    if extra is None:
+        return None
+    mass = extra.normalized_weights(state.parallel)
+
+    def observe():
+        active = mass > 0
+        x = extra.configurations[active]
+        u = extra.log_measure[active]
+        # Bound the intermediate log and both partner columns by the inference tile.
+        tile = max(1, state.chunk_size // (x.shape[1] // 2))
+        parts = [
+            center_values(state, x[i : i + tile], u[i : i + tile]).phi
+            for i in range(0, len(x), tile)
+        ]
+        phi = (
+            torch.cat(parts)
+            if parts
+            else x.new_empty((0, x.shape[1], x.shape[1]), dtype=torch.complex128)
+        )
+        return FitPool(phi, mass[active])
+
+    return before_collective(observe)
+
+
+@torch.no_grad()
+def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=None, primary=None):
+    """Apply H only to the preassigned primary rows in their original physical gauge."""
+    if primary is None:
+        primary = center_values(state, x, log_measure, mirror=mirror)
+    phi, gauge, log_t = primary
+    b, d, sites = x.shape
+    centers = x[:, ::2] if mirror else x
+    rows = centers.reshape(-1, sites)
+    width = centers.shape[1]
+    scale = gauge[:, ::2, :1] if mirror else gauge[:, :, :1]
+    with state.value_scope(), _inference_workspace(state._neighbor_workspace):
         action = _apply_operator(
             H,
             state.model,
@@ -76,37 +134,88 @@ def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=N
     if mirror:
         # Both partners use a single scalar gauge, so J commutes with the scaling.
         sign = time_reverse(centers)[1]
-        phi, values = _paired_rows(phi, sign), _paired_rows(values, sign)
-        scale = scale.repeat_interleave(2, 1)
-    return PairedRows(phi, values, scale.expand_as(phi), log_t)
+        values = _paired_rows(values, sign)
+    return PairedRows(phi, values, gauge, log_t)
 
 
 @torch.no_grad()
-def paired_marginal(rows, weights, parallel, *, diagnostic_rows=None):
-    """Fit directions, then undo the frozen tilt in values, actions and derivatives."""
+def fit_directions(
+    primary, weights, parallel, *, solver="legacy", multiplier=1, auxiliary=None, diagnostics=True
+):
+    """Return weights for primary rows only. Both pools have unit mass before mixing."""
+    f = primary.phi
+    d = f.shape[-1]
+    if (auxiliary is None) != (multiplier == 1):
+        raise ValueError("fit_multiplier requires a matching auxiliary pool")
+    if d == 2:
+        if multiplier != 1:
+            raise ValueError("one Kramers pair needs no extra shape samples")
+        return (
+            None,
+            None,
+            dict(marginal_iterations=0, marginal_residual=0.0, marginal_tyler_method="analytic"),
+        )
+
+    def combine():
+        if auxiliary is None:
+            return f, weights
+        return torch.cat((f, auxiliary.phi)), torch.cat(
+            (weights, (multiplier - 1) * auxiliary.mass)
+        ) / multiplier
+
+    frames, mass = before_collective(combine)
+    if solver == "self_dual":
+        b, info = self_dual_fit(frames, mass, parallel)
+        leverage = (f[:, ::2] @ b).abs().square().sum(2)
+        return None, (weights[:, None] / leverage).reshape(-1).repeat_interleave(2), info
+    if solver != "legacy":
+        raise ValueError("unknown paired Tyler solver")
+
+    def normalize():
+        peak = frames.abs().log().amax(-1, keepdim=True)
+        unit = scale_amplitude(frames, -peak)
+        volumes = torch.linalg.slogdet(unit).logabsdet
+        if not volumes.isfinite().all():
+            raise NumericalValueError("invalid positive-mass pair volume")
+        return peak[: len(f)], unit.reshape(-1, d), mass.repeat_interleave(d), volumes
+
+    peak, unit, wm, volume = before_collective(normalize)
+    stats = {}
+    w, steps, error = _fit_directions(unit, wm, volume, parallel, stats if diagnostics else None)
+    stats.update(marginal_iterations=steps, marginal_residual=error)
+    return peak, w[: len(f) * d] * multiplier, stats
+
+
+@torch.no_grad()
+def paired_marginal(rows, weights, parallel, *, diagnostic_rows=None, fit=None):
+    """Freeze shape and measure, then reweight the physical action and pullback gauges."""
     f, h, gauge, tilt = rows
     d = f.shape[-1]
-    if d == 2:
-        # S_t is scalar. The raw pair has already been divided by sqrt(r).
+    peak, weight, details = fit if fit is not None else fit_directions(rows, weights, parallel)
+    info: dict[str, object] = dict(details)
+    if diagnostic_rows is not None:
+        info.update(row_statistics(diagnostic_rows, weights.repeat_interleave(d), parallel))
+    if weight is None:
         log_root = 0.5 * weights.log()[:, None, None]
         u = log_root.exp()
         phi, action, scales = (
-            (f * u).reshape(-1, 2),
-            (h * u).reshape(-1, 2),
-            (gauge - log_root).reshape(-1, 2),
+            (f * u).reshape(-1, d),
+            (h * u).reshape(-1, d),
+            (gauge - log_root).reshape(-1, d),
         )
-        info: dict[str, object] = dict(
-            marginal_iterations=0, marginal_residual=0.0, marginal_tyler_method="analytic"
-        )
-        if diagnostic_rows is not None:
-            from ._tyler import row_statistics
-
-            info.update(row_statistics(diagnostic_rows, weights.repeat_interleave(2), parallel))
     else:
-        phi, action, scales, fit = marginal_rows(
-            f, h, gauge, None, weights, parallel, diagnostic_rows=diagnostic_rows
-        )
-        info = dict(fit)
+
+        def scale():
+            raw = torch.stack((f, h))
+            offset = gauge
+            if peak is not None:
+                raw = scale_amplitude(raw, -peak)
+                offset = gauge + peak
+            return _scale_rows(
+                raw[0].reshape(-1, d), raw[1].reshape(-1, d), offset.reshape(-1, d), weight
+            )
+
+        phi, action, scales = before_collective(scale)
     lo = tilt.min() if tilt.numel() else weights.new_tensor(torch.inf)
     c = -parallel.max_(-lo)
     adjust = 0.5 * (tilt.reshape(-1, 1).repeat_interleave(2, dim=0) - c)

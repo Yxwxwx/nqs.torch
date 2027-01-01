@@ -156,6 +156,13 @@ class TupleBatch(_MeasuredBatch):
 
     _ndim = 3
     quaternionic: QuaternionicMeasure | None = None
+    fit_batch: "TupleBatch | None" = None
+
+    def to(self, device: torch.device | str) -> Self:
+        batch = super().to(device)
+        if batch is not self and self.fit_batch is not None:
+            batch = replace(batch, fit_batch=self.fit_batch.to(device))
+        return batch
 
     @property
     def n_tuples(self) -> int:
@@ -245,6 +252,7 @@ class TupleBatch(_MeasuredBatch):
             guide_identity=self.guide_identity,
             model_revision=self.model_revision,
             quaternionic=self.quaternionic,
+            fit_batch=self.fit_batch,
             n_draws_local=self.n_draws_local or b,
             n_draws_global=self.n_draws_global,
         )
@@ -295,10 +303,36 @@ class MeasureSamplerState(_ChainState):
     _kind = "MeasureSamplerState"
 
 
+@dataclass
 class TupleSamplerState(_ChainState):
     """Persistent [n_chains, K, L] chain state for NESMetropolis."""
 
     _kind = "TupleSamplerState"
+    auxiliary: "TupleSamplerState | None" = None
+    extra_rng: torch.Tensor | None = None
+
+    def get_state(self) -> dict[str, Any]:
+        payload = super().get_state()
+        if self.auxiliary is not None:
+            payload["auxiliary"] = self.auxiliary.get_state()
+        if self.extra_rng is not None:
+            payload["extra_rng"] = self.extra_rng.clone()
+        return payload
+
+    def set_state(self, payload: dict[str, Any]) -> None:
+        super().set_state(payload)
+        self.auxiliary = None
+        if "auxiliary" in payload:
+            self.auxiliary = TupleSamplerState(self.configurations)
+            self.auxiliary.set_state(payload["auxiliary"])
+        self.extra_rng = payload["extra_rng"].cpu().clone() if "extra_rng" in payload else None
+
+    def clone(self) -> Self:
+        return replace(
+            super().clone(),
+            auxiliary=None if self.auxiliary is None else self.auxiliary.clone(),
+            extra_rng=None if self.extra_rng is None else self.extra_rng.clone(),
+        )
 
 
 type _Components = torch.nn.Module | list[torch.nn.Module] | tuple[torch.nn.Module, ...]

@@ -1,9 +1,10 @@
 """Metropolis on oriented Kramers representatives with a reversible change of measure."""
 
+from copy import copy
 from dataclasses import replace
 from math import log
 from operator import index
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -41,12 +42,24 @@ def _density(measure, x, logs):
     return value.masked_fill(same.triu(1).any((1, 2)), -torch.inf), tilt
 
 
+def _extra_stream(
+    generator: torch.Generator, state: TupleSamplerState | None, tag: int
+) -> torch.Generator:
+    stream = torch.Generator(device=generator.device)
+    if state is not None and state.extra_rng is not None:
+        return stream.set_state(state.extra_rng)
+    return stream.manual_seed(generator.initial_seed() ^ tag)
+
+
 class QuaternionicMetropolis:
     """Sample |det X| times one (row norm squared + row_floor)^(-beta) per pair.
 
     Chains are local to each worker. A sweep makes K random-slot proposals per
     chain, mixing symmetric single excitations, uniform rows and whole tuples.
     Re-evaluate the initial density at each call, including after a restart.
+    fit_multiplier counts all fitting tuples per primary tuple, including
+    the primary itself. Only primary walkers contribute to the action or SR.
+    cache_rows reuses unchanged log rows within this call only.
     """
 
     mode = "quaternionic"
@@ -61,7 +74,19 @@ class QuaternionicMetropolis:
         n_rethermalize: int = 1,
         row_jump: float = 0.2,
         tuple_jump: float = 0.02,
+        shape_solver: Literal["legacy", "self_dual"] = "legacy",
+        fit_multiplier: int = 1,
+        cache_rows: bool = False,
     ):
+        if shape_solver not in ("legacy", "self_dual"):
+            raise ValueError("shape_solver must be legacy or self_dual")
+        if isinstance(fit_multiplier, bool) or index(fit_multiplier) not in (1, 2, 4, 8, 16):
+            raise ValueError("fit_multiplier must be 1, 2, 4, 8 or 16")
+        if not isinstance(cache_rows, bool):
+            raise TypeError("cache_rows must be boolean")
+        self.shape_solver: Literal["legacy", "self_dual"] = shape_solver
+        self.fit_multiplier = index(fit_multiplier)
+        self.cache_rows = cache_rows
         self.measure = QuaternionicMeasure(float(beta), float(row_floor))
         self.n_chains = index(n_chains)
         self.n_discard = index(n_discard)
@@ -87,12 +112,19 @@ class QuaternionicMetropolis:
             )
 
     def checkpoint_config(self) -> dict[str, object]:
-        return dict(
+        config: dict[str, object] = dict(
             measure=self.measure.identity,
             n_discard=self.n_discard,
             row_jump=self.row_jump,
             tuple_jump=self.tuple_jump,
         )
+        if self.shape_solver != "legacy":
+            config["shape_solver"] = self.shape_solver
+        if self.fit_multiplier != 1:
+            config["fit_multiplier"] = self.fit_multiplier
+        if self.cache_rows:
+            config["cache_rows"] = True
+        return config
 
     def initial_state(
         self, configurations: torch.Tensor, *, device: torch.device | str
@@ -123,7 +155,7 @@ class QuaternionicMetropolis:
         """Draw a rank-local batch with full adjacent rows and frozen physical log density."""
         with _scope(parallel, generator.device):
             return before_collective(
-                self._draw,
+                self._pools,
                 space,
                 family,
                 index(n_tuples),
@@ -158,6 +190,45 @@ class QuaternionicMetropolis:
         )
         return new, self.diagnostics.copy()
 
+    def _pools(self, space, family, count, generator, state, rank, chunk, warmup):
+        extra = self.fit_multiplier - 1
+        if extra and family.n_states == 2:
+            raise ValueError("one Kramers pair has analytic shape; use fit_multiplier=1")
+        if self.shape_solver == "self_dual" and family.n_states > 6:
+            raise ValueError("self-dual Tyler supports at most three Kramers pairs")
+        if (
+            state is not None
+            and not state.needs_burn_in
+            and (
+                (state.auxiliary is not None) != bool(extra)
+                or (state.extra_rng is not None) != bool(extra)
+            )
+        ):
+            raise ValueError("mismatched auxiliary chains or RNG for fit_multiplier")
+        batch, new = self._draw(space, family, count, generator, state, rank, chunk, warmup)
+        if not extra:
+            return batch, new
+        if not (count or warmup):
+            return replace(batch, fit_batch=batch), new
+        # An independent bank of chains, with the same sweep schedule as the primary.
+        aux = copy(self)
+        aux.n_chains *= extra
+        rng = _extra_stream(generator, state, 0x40000000)
+        fit, walkers = aux._draw(
+            space,
+            family,
+            extra * count,
+            rng,
+            None if state is None else state.auxiliary,
+            rank,
+            chunk,
+            warmup,
+        )
+        self.diagnostics.update(auxiliary=aux.diagnostics, fit_multiplier=self.fit_multiplier)
+        return replace(batch, fit_batch=fit), replace(
+            new, auxiliary=walkers, extra_rng=rng.get_state()
+        )
+
     def _draw(self, space, family, count, generator, state, rank, chunk, warmup):
         d = family.n_states
         k, sites, chains = d // 2, len(space.dims), self.n_chains
@@ -185,10 +256,15 @@ class QuaternionicMetropolis:
             slots = random(chains, k, sites).topk(n, dim=-1).indices
             return slots.new_zeros((chains, k, sites)).scatter_(2, slots, 1)
 
+        evaluated = 0
+
+        def evaluate(rows):
+            nonlocal evaluated
+            evaluated += len(rows)
+            return torch.cat([family(piece) for piece in rows.split(chunk)]).to(torch.complex128)
+
         def target(x):
-            rows = x.flatten(0, 1)
-            logs = torch.cat([family(piece) for piece in rows.split(chunk)]).to(torch.complex128)
-            logs = logs.view(chains, k, d)
+            logs = evaluate(x.flatten(0, 1)).view(chains, k, d)
             return logs, _density(self.measure, x, logs)[0]
 
         cold = state is None or state.needs_burn_in
@@ -243,13 +319,21 @@ class QuaternionicMetropolis:
                 proposal = torch.where(
                     whole < self.tuple_jump, fresh, torch.where(change, single, x)
                 )
-                _, trial = target(proposal)
+                if self.cache_rows and k > 1:
+                    changed = (change | (whole < self.tuple_jump)).squeeze(2)
+                    proposed = logs.clone()
+                    proposed[changed] = evaluate(proposal[changed])
+                    trial = _density(self.measure, proposal, proposed)[0]
+                else:
+                    proposed, trial = target(proposal)
                 failed |= (trial.isnan() | trial.isposinf()).any()
                 take = u[:, 0, 0].log() < trial - current
                 accepted += take
                 moved += take & (proposal != x).any((1, 2))
                 x = torch.where(take[:, None, None], proposal, x)
                 current = torch.where(take, trial, current)
+                if self.cache_rows and k > 1:
+                    logs = torch.where(take[:, None, None], proposed, logs)
             if i >= burn:
                 xs.append(_expand(x))
                 ls.append(current)
@@ -279,7 +363,9 @@ class QuaternionicMetropolis:
             retained_physical_rows_local=count * d,
             guide_identity=gid,
             rng_advanced=True,
-            n_physical_evals_local=(attempts + chains * (1 + attempt)) * k,
+            n_physical_evals_local=evaluated,
+            proposal_evals_local=evaluated - chains * k * (1 + attempt),
+            cache_rows=self.cache_rows,
         )
         batch = TupleBatch._from_sweeps(xs, ls, count, rank, gid) if count else empty
         return finish(batch, new)

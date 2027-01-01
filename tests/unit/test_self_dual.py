@@ -92,4 +92,5 @@ def test_self_dual_newton_matches_independent_fixed_point():
                 torch.testing.assert_close(
                     y / y[0, 0], torch.eye(d, dtype=y.dtype), rtol=0, atol=1.0e-9
                 )
-                assert info["marginal_residual"] < 1.0e-10
+                residual = info["marginal_residual"]
+                assert isinstance(residual, float) and residual < 1.0e-10
