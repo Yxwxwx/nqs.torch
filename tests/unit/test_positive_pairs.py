@@ -102,6 +102,10 @@ def test_frozen_conditional_guide_shared_by_audit_groups_and_replayed(tmp_path):
         # Independent slots may coincide. A volume sampler would forbid this event.
         x = torch.cat([g.batch.configurations for g in out.observations])
         assert (x[:, 0] == x[:, 2]).all(1).any()
+        # A repeated slot is another integral sample, but only one inclusion.
+        distinct = x.flatten(0, 1).unique(dim=0)
+        inclusion = (x[:, :, None] == distinct).all(-1).any(1).double().mean(0)
+        assert out.diagnostics["marginal_max_inclusion"] == pytest.approx(float(inclusion.max()))
         assert torch.isfinite(out.covariance).all()
 
     cluster = driver.audit_kramers(

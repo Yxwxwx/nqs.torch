@@ -164,6 +164,19 @@ def test_fit_chains_survive_checkpoint_replay_and_audit_overrides(tmp_path):
             a.batch.configurations, b.batch.configurations
         )
     assert new.diagnostics["n_action_centers"] == old.diagnostics["n_action_centers"] == 216
+    for trial in (old, new):
+        assert trial.observations
+        all_rows = [g.batch.configurations for g in trial.observations]
+        all_rows.extend(
+            g.batch.fit_batch.configurations
+            for g in trial.observations
+            if g.batch.fit_batch is not None
+        )
+        pool = torch.cat(all_rows)
+        _, counts = torch.unique(pool.flatten(0, 1), dim=0, return_counts=True)
+        assert trial.diagnostics["marginal_fit_max_inclusion"] == pytest.approx(
+            int(counts.max()) / len(pool)
+        )
     assert b0 is loop.state.sampler_state
     assert old.observations is not None
     # Increasing the number of groups must leave all prior logical draws intact.

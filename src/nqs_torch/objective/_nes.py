@@ -335,6 +335,8 @@ class NES:
                 weights,
                 parallel,
                 fit=fit,
+                pool=pool,
+                multiplier=multiplier,
                 diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
             )
             if counts is not None:

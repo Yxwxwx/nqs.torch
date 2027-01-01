@@ -205,7 +205,12 @@ def audit_pairs(
                 guide=batch.positive,
             )
             history.append(
-                KramersObservations(batch, *rows, *(extra if extra is not None else (None, None)))
+                KramersObservations(
+                    batch,
+                    *rows,
+                    None if extra is None else extra.phi,
+                    None if extra is None else extra.mass,
+                )
             )
             probabilities.append(batch.normalized_weights(parallel))
             if combined is None:
@@ -233,6 +238,9 @@ def audit_pairs(
                     pool = FitPool(
                         torch.cat([g.fit_phi for g in entries]),
                         torch.cat([g.fit_mass for g in entries]) / len(ids),
+                        torch.cat([g.batch.fit_batch.configurations for g in entries])
+                        if pooled
+                        else None,
                     )
                 return data, mass, x, pool
 
@@ -247,7 +255,7 @@ def audit_pairs(
                 diagnostics=pooled,
             )
             phi, action, _, info = paired_marginal(
-                rows, mass, parallel, diagnostic_rows=x, fit=shape
+                rows, mass, parallel, diagnostic_rows=x, fit=shape, pool=pool, multiplier=multiplier
             )
             S = parallel.sum_(phi.mH @ phi)
             F = parallel.sum_(phi.mH @ action)

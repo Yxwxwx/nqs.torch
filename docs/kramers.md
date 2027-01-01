@@ -105,6 +105,8 @@ $$
 $$
 The shape $\widehat G$ is held fixed through the derivatives. Assess the extra work by measuring complete steps at fixed $M$. Extra chains can reduce shape noise but leave weak-action noise. `cache_rows=True` reuses unchanged representative rows within a draw. A new draw evaluates the starting rows again. Whole-tuple proposals evaluate every slot. Test the switch on the target hardware.
 
+With marginal diagnostics enabled, `marginal_max_inclusion` is the largest empirical probability of seeing a physical row in a primary tuple. A repeated slot counts once for inclusion and at every occurrence for integration. Volume sampling also reports `marginal_fit_max_inclusion` over the full fit pool.
+
 ### Positive independent slots
 
 Replace the volume policy in the example above with one of these alternatives before constructing `MultiState`.
