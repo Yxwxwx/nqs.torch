@@ -82,6 +82,11 @@ def batch_layout(state, H, objective, params, n_samples, n_ref) -> _BatchLayout:
             if pilot is not None:
                 size += state.parallel.partition(pilot.samples)[1] * (32 * sites + 128 * k + 64)
             extra = getattr(state.sampling, "fit_multiplier", 1) - 1
+            if getattr(state.sampling, "_group_seeds", None):
+                from nqs_torch.sampler._pair_groups import GroupProposals
+
+                slots = state.sampling.n_chains * k * max(extra, 1)
+                size += GroupProposals.block * slots * (48 * sites + 128)
             if extra:
                 # Auxiliary chains, directions and span/Newton scratch. They never
                 # enlarge the action panel, Jacobian or sample-space solve.

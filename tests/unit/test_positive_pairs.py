@@ -94,3 +94,18 @@ def test_frozen_conditional_guide_shared_by_audit_groups_and_replayed(tmp_path):
         x = torch.cat([g.batch.configurations for g in out.observations])
         assert (x[:, 0] == x[:, 2]).all(1).any()
         assert torch.isfinite(out.covariance).all()
+
+    cluster = driver.audit_kramers(
+        seed=231,
+        groups=3,
+        n_chains=16,
+        sweeps=2,
+        n_discard=3,
+        batch_groups=True,
+        degeneracy_gap_tol=1.0e3,
+        cluster_replicates=8,
+    )
+    assert not cluster.complete and cluster.standard_errors.isnan().all()
+    report = cluster.diagnostics["cluster_bootstrap"]
+    assert isinstance(report, dict) and report["valid"] == 8
+    assert report["members"] == [[0, 1]] and max(report["max_angle_rad_quantiles"][0]) < 1.0e-6

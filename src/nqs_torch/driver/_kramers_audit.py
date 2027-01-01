@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from math import isfinite
 from operator import index
 from typing import TYPE_CHECKING
 
@@ -10,7 +11,13 @@ import torch
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.estimator import KramersAudit, KramersObservations
 from nqs_torch.estimator._cross_state import _check_measurement
-from nqs_torch.estimator._kramers import paired_ritz, paired_statistics, refit_uncertainty
+from nqs_torch.estimator._kramers import (
+    cluster_bootstrap,
+    paired_ritz,
+    paired_statistics,
+    refit_uncertainty,
+    unresolved_pairs,
+)
 from nqs_torch.estimator._spectrum import _spectrum
 from nqs_torch.models.multistate import freeze_wavefunction_module
 from nqs_torch.objective import NES
@@ -23,6 +30,7 @@ from nqs_torch.objective._paired import (
     paired_observations,
 )
 from nqs_torch.sampler import PositivePairMetropolis, QuaternionicMetropolis
+from nqs_torch.sampler._pair_groups import extract_group
 from nqs_torch.vqs import MultiState
 
 if TYPE_CHECKING:
@@ -40,6 +48,9 @@ def audit_pairs(
     sampling,
     shape_solver,
     fit_multiplier,
+    batch_groups: bool,
+    degeneracy_gap_tol: float,
+    cluster_replicates: int,
     n_chains: int,
     n_discard: int,
     sweeps: int,
@@ -56,6 +67,14 @@ def audit_pairs(
         ) or not isinstance(objective, NES):
             raise ValueError("audit_kramers requires a paired sampler and marginal NES")
         objective._check_paired(H, source)
+        if (
+            not isfinite(degeneracy_gap_tol)
+            or degeneracy_gap_tol < 0
+            or index(cluster_replicates) < 2
+        ):
+            raise ValueError(
+                "require nonnegative finite cluster tolerance and at least two resamples"
+            )
         if groups < 2 or n_discard < 0 or sweeps < 1 or n_chains < 1 or n_chains % parallel.size:
             raise ValueError(
                 "need >=2 groups, positive sweeps, nonnegative burn-in and equal chain shards"
@@ -113,16 +132,24 @@ def audit_pairs(
             n_chains=n_chains,
             sweeps=sweeps,
             policy=sampler.checkpoint_config(),
+            batch_groups=batch_groups,
+            degeneracy_gap_tol=degeneracy_gap_tol,
+            cluster_replicates=cluster_replicates,
             action=(method, source.action_threshold, source.action_draws),
             rank_tol=objective.rank_tol,
         )
+        if batch_groups:
+            sampler.n_chains *= groups
+            sampler._group_seeds = tuple(
+                seed + 2 * (i * parallel.size + parallel.rank) for i in range(groups)
+            )
         model = before_collective(freeze_wavefunction_module, source.model)
         per_group = n_chains * sweeps
         state = MultiState(
             source.space,
             model=model,
             sampling=sampler,
-            n_samples=per_group,
+            n_samples=groups * per_group if batch_groups else per_group,
             parallel=parallel,
             device=device,
             seed=seed,
@@ -133,6 +160,7 @@ def audit_pairs(
             action_threshold=source.action_threshold,
             action_draws=source.action_draws,
         )
+        before_collective(objective._check_paired, H, state)
         plan = before_collective(
             state.prepare_memory_plan,
             H,
@@ -152,6 +180,7 @@ def audit_pairs(
             solver, multiplier = "none", 1
         else:
             solver, multiplier = sampler.shape_solver, sampler.fit_multiplier
+        combined = state.draw_tuple_batch() if batch_groups else None
         history = []
         probabilities = []
         rates = []
@@ -160,7 +189,11 @@ def audit_pairs(
             state.sampler_rng.manual_seed(first)
             state.estimator_rng.manual_seed(first + 1)
             state.sampler_state = None
-            batch = state.draw_tuple_batch()
+            batch = (
+                state.draw_tuple_batch()
+                if combined is None
+                else extract_group(combined, i, groups, sweeps, parallel.rank)
+            )
             extra = auxiliary_pool(state, batch)
             rows = before_collective(
                 paired_observations,
@@ -175,7 +208,10 @@ def audit_pairs(
                 KramersObservations(batch, *rows, *(extra if extra is not None else (None, None)))
             )
             probabilities.append(batch.normalized_weights(parallel))
-            rates.append([sampler.diagnostics["acceptance_rate"], sampler.diagnostics["move_rate"]])
+            if combined is None:
+                rates.append(
+                    [sampler.diagnostics["acceptance_rate"], sampler.diagnostics["move_rate"]]
+                )
 
         def fit(ids, *, pooled=False):
             def concatenate():
@@ -251,7 +287,11 @@ def audit_pairs(
             tuple(history), phi, action, result, parallel, n_chains, min(32, sweeps - 1)
         )
         del phi, action
-        rates = parallel.sum_(S.real.new_tensor(rates)) / parallel.size
+        local_rates = (
+            sampler.diagnostics["group_rates"] if batch_groups else S.real.new_tensor(rates)
+        )
+        rates = parallel.sum_(local_rates) / parallel.size
+        info.update(batch_groups=batch_groups)
         info.update(acceptance=rates[:, 0].tolist(), motion=rates[:, 1].tolist())
         failures: dict[str, str] = {}
         singles: dict[str, str] = {}
@@ -271,6 +311,19 @@ def audit_pairs(
             covariance = values.new_full((len(values), len(values)), torch.nan)
         else:
             bias, covariance = refit_uncertainty(values, deletions)
+        clusters = unresolved_pairs(energies, covariance, degeneracy_gap_tol)
+        if clusters:
+            info["cluster_bootstrap"] = cluster_bootstrap(
+                groups, clusters, S, result.eigenvectors, fit, seed, cluster_replicates
+            )
+            # Keep the ordered spectrum for diagnostics. Withhold isolated-root errors.
+            mask = torch.zeros_like(energies, dtype=torch.bool)
+            for first, end in clusters:
+                mask[first:end] = True
+            hi, lo = torch.tril_indices(len(energies), len(energies), offset=-1, device=device)
+            invalid = torch.cat((mask, mask[hi] | mask[lo]))
+            covariance = covariance.masked_fill(invalid[:, None] | invalid[None], torch.nan)
+            bias = bias.masked_fill(invalid, torch.nan)
         return KramersAudit(
             seed,
             energies,

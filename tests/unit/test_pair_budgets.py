@@ -138,6 +138,7 @@ def test_fit_chains_survive_checkpoint_replay_and_audit_overrides(tmp_path):
             n_discard=2,
             sweeps=3,
             fit_multiplier=x,
+            batch_groups=True,
             retain_observations=True,
         )
         for x in (1, 4)
@@ -151,3 +152,19 @@ def test_fit_chains_survive_checkpoint_replay_and_audit_overrides(tmp_path):
         )
     assert new.diagnostics["n_action_centers"] == old.diagnostics["n_action_centers"] == 216
     assert b0 is loop.state.sampler_state
+    assert old.observations is not None
+    # Increasing the number of groups must leave all prior logical draws intact.
+    more = loop.audit_kramers(
+        seed=41239,
+        groups=4,
+        n_chains=12,
+        n_discard=2,
+        sweeps=3,
+        batch_groups=True,
+        fit_multiplier=1,
+        retain_observations=True,
+    )
+    assert more.observations
+    for first, second in zip(old.observations, more.observations[:3], strict=True):
+        assert torch.equal(first.batch.configurations, second.batch.configurations)
+        torch.testing.assert_close(first.action, second.action)

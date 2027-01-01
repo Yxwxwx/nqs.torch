@@ -52,8 +52,11 @@ class KramersAudit:
 
     @property
     def complete(self) -> bool:
-        """Whether the pooled point and every required deletion succeeded."""
-        return not self.diagnostics.get("failed_deletions")
+        """Whether all deletions succeeded and all doublets are individually resolved."""
+        return (
+            not self.diagnostics.get("failed_deletions")
+            and "cluster_bootstrap" not in self.diagnostics
+        )
 
     @property
     def gaps(self) -> torch.Tensor:
@@ -130,3 +133,68 @@ def refit_uncertainty(
     u, scale = _jackknife_components(replicas)
     cov = ((n - 1) / n) * (u.T @ u)
     return (n - 1) * (replicas - point).mean(0), (cov * scale) * scale[:, None]
+
+
+def unresolved_pairs(energies, covariance, gap_tol):
+    """Join adjacent doublets within an absolute tolerance or two gap standard errors."""
+    k = len(energies)
+    hi, lo = torch.tril_indices(k, k, offset=-1, device=energies.device)
+    se = covariance.diagonal()[k:][hi - lo == 1].sqrt()
+    adjacent = energies.diff()
+    close = (adjacent <= gap_tol) | (adjacent <= 2 * se)
+    clusters = []
+    begin = 0
+    for end, join in enumerate([*close.tolist(), False], 1):
+        if not join:
+            if end > begin + 1:
+                clusters.append((begin, end))
+            begin = end
+    return clusters
+
+
+def cluster_bootstrap(groups, clusters, gram, reference, refit, seed, replicates):
+    """Measure whole-cluster centroids and projectors in the pooled physical metric."""
+    from nqs_torch._precision.failure import NumericalFailure
+
+    rng = torch.Generator(device="cpu").manual_seed(seed ^ 0x10000000)
+    draws = torch.randint(groups, (replicates, groups), generator=rng, device="cpu")
+    chol = torch.linalg.cholesky(0.5 * (gram + gram.mH)).mH
+
+    def project(vectors, first, end):
+        return torch.linalg.qr(chol @ vectors[:, 2 * first : 2 * end], mode="reduced").Q
+
+    bases = [project(reference, i, j) for i, j in clusters]
+    samples = []
+    failures = {}
+    for index, selection in enumerate(draws.tolist()):
+        try:
+            result = refit(selection)[-1]
+        except (ValueError, NumericalFailure) as exc:
+            failures[str(index)] = str(exc)
+            continue
+        row = []
+        for (i, j), basis in zip(clusters, bases, strict=True):
+            u = project(result.eigenvectors, i, j)
+            cos = torch.linalg.svdvals(basis.mH @ u).clamp_max(1)
+            # The Frobenius norm of the difference of the two orthogonal projectors.
+            distance = (2 * (1 - cos.square()).sum()).sqrt()
+            row.append(
+                torch.stack((result.energies[2 * i : 2 * j].mean(), cos[-1].acos(), distance))
+            )
+        samples.append(torch.stack(row))
+    report = dict(
+        members=[list(range(i, j)) for i, j in clusters],
+        replicates=replicates,
+        valid=len(samples),
+        failed=failures,
+        seed=rng.initial_seed(),
+    )
+    if samples:
+        values = torch.stack(samples)
+        quantiles = values.quantile(values.new_tensor([0.025, 0.5, 0.975]), dim=0)
+        report.update(
+            centroid_quantiles=quantiles[:, :, 0].T.tolist(),
+            max_angle_rad_quantiles=quantiles[:, :, 1].T.tolist(),
+            projector_distance_quantiles=quantiles[:, :, 2].T.tolist(),
+        )
+    return report

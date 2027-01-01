@@ -138,6 +138,11 @@ def _fermion_moves(space, x, generator, degree):
         )
         for count in populations
     ]
+    return _apply_fermion_moves(x, bits, ms2, populations, width, channel, draws)
+
+
+def _apply_fermion_moves(x, bits, ms2, populations, width, channel, draws):
+    degree = channel.shape[1]
     if use_triton_fermion_moves(x, bits, ms2):
         from nqs_torch._kernels.triton.sampler.excitation import fermion_moves
 

@@ -16,6 +16,7 @@ from nqs_torch._precision.failure import NumericalFailure, before_collective, co
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.estimator import KramersAudit, SpectrumAudit
 from nqs_torch.estimator._audit import _AuditOptions, _AuditSampling
+from nqs_torch.estimator._jackknife import DEFAULT_DEGENERACY_GAP_TOL
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.hamiltonian._providers import _ActionOperator
 from nqs_torch.memory import _optimizer_tensors
@@ -543,6 +544,9 @@ class ExcitedVMC[O: ExcitedObjective]:
         sampling: QuaternionicMetropolis | PositivePairMetropolis | None = None,
         shape_solver: Literal["legacy", "self_dual"] | None = None,
         fit_multiplier: int | None = None,
+        batch_groups: bool = False,
+        degeneracy_gap_tol: float = DEFAULT_DEGENERACY_GAP_TOL,
+        cluster_replicates: int = 256,
         action_method: ActionMethod | None = None,
         retain_observations: bool = False,
     ) -> KramersAudit:
@@ -552,7 +556,11 @@ class ExcitedVMC[O: ExcitedObjective]:
         n_chains * sweeps is the primary budget per group. Sampling overrides
         apply only to the frozen audit. An auxiliary pool is deleted together
         with its primary group. Reserve 2 * groups * world_size consecutive seeds
-        starting at seed and their auxiliary streams (bit 30 toggled).
+        starting at seed and their auxiliary (bit 30) or pilot (bit 29) streams.
+        batch_groups uses separate per-group generators and vectorized proposals.
+        It changes the draw order relative to serial groups.
+        Unresolved adjacent doublets (gap within degeneracy_gap_tol or two
+        jackknife standard errors) receive joint group bootstrap diagnostics.
         The default action matches training. 'exact' sums only sampled bra rows.
         """
         from ._kramers_audit import audit_pairs
@@ -566,6 +574,9 @@ class ExcitedVMC[O: ExcitedObjective]:
             sampling=sampling,
             shape_solver=shape_solver,
             fit_multiplier=fit_multiplier,
+            batch_groups=batch_groups,
+            degeneracy_gap_tol=degeneracy_gap_tol,
+            cluster_replicates=cluster_replicates,
             n_chains=n_chains,
             n_discard=n_discard,
             sweeps=sweeps,

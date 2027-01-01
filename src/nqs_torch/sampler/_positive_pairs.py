@@ -13,6 +13,7 @@ from nqs_torch.kramers import _check_space, _paired_rows, time_reverse
 
 from ._batches import TupleBatch, TupleSamplerState
 from ._multistate import _scope
+from ._pair_groups import GroupProposals
 from ._quaternionic import _expand, _extra_stream, _PairChains, _representatives
 from .rules import FermionHopRule
 
@@ -233,9 +234,14 @@ class PositivePairMetropolis(_PairChains):
         def expand(x):
             return _expand(x.view(self.n_chains, k, sites))
 
+        bank = (
+            GroupProposals(self._group_seeds, device, chains, 1, sites, n)
+            if self._group_seeds
+            else None
+        )
         cold = state is None or state.needs_burn_in
         if state is None:
-            x = uniform()
+            x = uniform() if bank is None else bank.start().squeeze(1)
         else:
             if (
                 state.guide_identity != gid
@@ -253,21 +259,28 @@ class PositivePairMetropolis(_PairChains):
         keep = (count + self.n_chains - 1) // self.n_chains
         sweeps = burn + keep
         hop = FermionHopRule()
-        yes = torch.zeros((), device=device, dtype=torch.int64)
+        proposals = bank.proposals(sweeps) if bank is not None else iter(())
+        yes = torch.zeros(chains, device=device, dtype=torch.int64)
         moved = torch.zeros_like(yes)
         failed = ~current.isfinite().all()
         xs, ls = [], []
         for i in range(sweeps):
-            jump, u = torch.rand(
-                (2, chains), device=device, generator=generator, dtype=torch.float64
-            )
-            local, _ = hop(space, x, generator=generator)
-            proposal = torch.where((jump < self.row_jump)[:, None], uniform(), local)
+            if bank is None:
+                jump, u = torch.rand(
+                    (2, chains), device=device, generator=generator, dtype=torch.float64
+                )
+                local, _ = hop(space, x, generator=generator)
+                proposal = torch.where((jump < self.row_jump)[:, None], uniform(), local)
+            else:
+                _, src, dst, fresh, draws = next(proposals)
+                local = bank.hop(x, src, dst)
+                jump, u = draws[:2]
+                proposal = torch.where((jump < self.row_jump)[:, None], fresh.squeeze(1), local)
             trial = target(proposal)
             failed |= ~trial.isfinite().all()
             take = u.log() < trial - current
-            moved += (take & (x != proposal).any(1)).sum()
-            yes += take.sum()
+            moved += take & (x != proposal).any(1)
+            yes += take
             x = torch.where(take[:, None], proposal, x)
             current = torch.where(take, trial, current)
             if i >= burn:
@@ -277,7 +290,11 @@ class PositivePairMetropolis(_PairChains):
             raise NumericalValueError("nonfinite positive pair density")
         attempts = chains * sweeps
         new = TupleSamplerState(
-            expand(x), sweeps + (state.sweeps if state is not None else 0), int(yes), attempts, gid
+            expand(x),
+            sweeps + (state.sweeps if state is not None else 0),
+            int(yes.sum()),
+            attempts,
+            gid,
         )
         self.diagnostics = dict(
             mode=self.mode,
@@ -287,7 +304,7 @@ class PositivePairMetropolis(_PairChains):
             sweeps_retained=keep,
             row_proposals_local=attempts,
             acceptance_rate=new.acceptance_rate,
-            move_rate=int(moved) / attempts,
+            move_rate=int(moved.sum()) / attempts,
             n_physical_evals_local=chains * (1 + sweeps),
             guide_identity=gid,
             log_tail=guide.log_tail,
@@ -295,5 +312,10 @@ class PositivePairMetropolis(_PairChains):
             if guide.pilot is None or self._audit_guide is not None
             else guide.pilot.samples,
         )
+        if bank is not None:
+            self.diagnostics["group_rates"] = (
+                torch.stack([yes, moved], 1).view(len(self._group_seeds), -1, 2).double().mean(1)
+                / sweeps
+            )
         batch = TupleBatch._from_sweeps(xs, ls, count, rank, gid) if count else empty
         return replace(batch, positive=guide, model_revision=rev), new

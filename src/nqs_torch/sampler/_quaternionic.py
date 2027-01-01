@@ -15,6 +15,7 @@ from nqs_torch.kramers import _check_space, _paired_rows, time_reverse
 
 from ._batches import QuaternionicMeasure, TupleBatch, TupleSamplerState
 from ._multistate import _scope
+from ._pair_groups import GroupProposals
 from .rules import FermionHopRule
 
 
@@ -52,6 +53,7 @@ def _extra_stream(
 
 
 class _PairChains:
+    _group_seeds: tuple[int, ...] = ()
     n_chains: int
     guide_identity: str
     diagnostics: dict[str, Any]
@@ -220,6 +222,7 @@ class QuaternionicMetropolis(_PairChains):
         # An independent bank of chains, with the same sweep schedule as the primary.
         aux = copy(self)
         aux.n_chains *= extra
+        aux._group_seeds = tuple(s ^ 0x40000000 for s in self._group_seeds)
         rng = _extra_stream(generator, state, 0x40000000)
         fit, walkers = aux._draw(
             space,
@@ -274,9 +277,14 @@ class QuaternionicMetropolis(_PairChains):
             logs = evaluate(x.flatten(0, 1)).view(chains, k, d)
             return logs, _density(self.measure, x, logs)[0]
 
+        bank = (
+            GroupProposals(self._group_seeds, device, chains, k, sites, n)
+            if self._group_seeds
+            else None
+        )
         cold = state is None or state.needs_burn_in
         if state is None:
-            x = uniform()
+            x = uniform() if bank is None else bank.start()
         else:
             if state.guide_identity != gid or state.configurations.shape != (chains, d, sites):
                 raise ValueError("incompatible Kramers walker measure or shape")
@@ -294,7 +302,9 @@ class QuaternionicMetropolis(_PairChains):
                 raise NumericalValueError(
                     "no full-rank Kramers start after 32 retries; check model rank"
                 )
-            x = torch.where(invalid[:, None, None], uniform(), x)
+            x = torch.where(
+                invalid[:, None, None], uniform() if bank is None else bank.start(invalid), x
+            )
             logs, current = target(x)
         if not current.isfinite().all():
             raise NumericalValueError("nonfinite Kramers starting density")
@@ -309,6 +319,7 @@ class QuaternionicMetropolis(_PairChains):
         keep = (count + chains - 1) // chains
         sweeps = burn + keep
         hop = FermionHopRule()
+        proposals = bank.proposals(sweeps * k) if bank is not None else iter(())
         ids = torch.arange(chains, device=device)
         slots = torch.arange(k, device=device)
         accepted = torch.zeros(chains, dtype=torch.int64, device=device)
@@ -317,10 +328,15 @@ class QuaternionicMetropolis(_PairChains):
         xs, ls = [], []
         for i in range(sweeps):
             for _ in range(k):
-                slot = torch.randint(k, (chains,), device=device, generator=generator)
-                local, _ = hop(space, x[ids, slot], generator=generator)
-                fresh = uniform()
-                whole, row, u = random(3, chains, 1, 1)
+                if bank is None:
+                    slot = torch.randint(k, (chains,), device=device, generator=generator)
+                    local, _ = hop(space, x[ids, slot], generator=generator)
+                    fresh = uniform()
+                    whole, row, u = random(3, chains, 1, 1)
+                else:
+                    slot, src, dst, fresh, u3 = next(proposals)
+                    local = bank.hop(x[ids, slot], src, dst)
+                    whole, row, u = u3[:, :, None, None]
                 change = (slots == slot[:, None])[:, :, None]
                 single = torch.where(row < self.row_jump, fresh, local[:, None])
                 proposal = torch.where(
@@ -374,5 +390,9 @@ class QuaternionicMetropolis(_PairChains):
             proposal_evals_local=evaluated - chains * k * (1 + attempt),
             cache_rows=self.cache_rows,
         )
+        if bank is not None:
+            self.diagnostics["group_rates"] = torch.stack([accepted, moved], 1).view(
+                len(self._group_seeds), -1, 2
+            ).double().mean(1) / (sweeps * k)
         batch = TupleBatch._from_sweeps(xs, ls, count, rank, gid) if count else empty
         return finish(batch, new)
