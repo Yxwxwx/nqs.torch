@@ -533,6 +533,11 @@ class SharedBackboneStates(nn.Module):
     def real_amplitudes(self) -> bool:
         return getattr(self.module, "real_amplitudes", False) is True
 
+    @property
+    def kramers_paired(self) -> bool:
+        """Whether adjacent columns obey the spinor time-reversal convention."""
+        return getattr(self.module, "kramers_paired", False) is True
+
     def _transparent(self):
         # A wrapper that mixes columns or intercepts a forward must keep its own semantics.
         return (

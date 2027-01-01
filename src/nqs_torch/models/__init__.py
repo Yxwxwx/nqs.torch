@@ -5,6 +5,7 @@ from ._refinement import RefinedWavefunction
 from .autoregressive import Autoregressive, AutoregressiveMixture
 from .composite import ProductWavefunction
 from .jastrow import Jastrow
+from .kramers_adapted_nnbf import KramersAdaptedNNBF, KramersPairedStates
 from .mps_rnn import MPSRNN
 from .multistate import (
     FrozenState,
@@ -31,6 +32,8 @@ __all__ = [
     "AutoregressiveMixture",
     "FrozenState",
     "Jastrow",
+    "KramersAdaptedNNBF",
+    "KramersPairedStates",
     "LinearCombinationWavefunction",
     "MLPPhase",
     "MPSRNN",
