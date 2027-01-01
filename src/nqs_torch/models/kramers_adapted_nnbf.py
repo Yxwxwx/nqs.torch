@@ -128,6 +128,12 @@ class KramersPairedStates(nn.Module):
         return self._columns(x, None)
 
 
+def _bounded_components(tensor: torch.Tensor) -> torch.Tensor:
+    # Leave room in FP64 for three orbital factors, a coefficient and summation.
+    a = torch.view_as_real(tensor.detach()).abs()
+    return ((a == 0) | ((a >= 1.0e-64) & (a <= 1.0e64))).all()
+
+
 class KramersAdaptedNNBF(nn.Module):
     """Paired core backflow with K open spinors per determinant group.
 
@@ -255,6 +261,22 @@ class KramersAdaptedNNBF(nn.Module):
         core, heads = block.split((n - 1, self.n_states), -1)
         c = torch.view_as_complex(self.coefficients)
         weights = torch.stack((c, c.conj()), -1).flatten(1)
+        if (
+            n == 3
+            and block.dtype == torch.complex128
+            and not torch._C._are_functorch_transforms_active()
+            and not torch.compiler.is_compiling()
+        ):
+            # Every open spinor uses the same unconjugated cofactor vector.
+            # Extreme scales and transformed Jacobians use the polar path below.
+            bounded = _bounded_components(block) & _bounded_components(c)
+            if scale is not None:
+                bounded = bounded & (scale.abs() <= 350).all()
+            if bounded:
+                cofactor = torch.linalg.cross(core[..., 0], core[..., 1], dim=-1)
+                terms = (cofactor[..., None] * heads).sum(-2)
+                values = (terms * weights).sum(1)
+                return signed_log(values, 0.0) if scale is None else scale_amplitude(values, -scale)
         matrices = torch.cat(
             (core[:, :, None].expand(-1, -1, self.n_states, -1, -1), heads.mT[..., None]), -1
         )

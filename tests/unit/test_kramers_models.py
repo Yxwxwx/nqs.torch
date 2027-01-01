@@ -93,6 +93,11 @@ def _derivatives(n, case, device):
     g = torch.autograd.grad(out, args, cot)
     h = torch.autograd.grad(expected, args, cot)
     torch.testing.assert_close(g, h, atol=1e-10, rtol=1e-10)
+    if n == 3:
+        # Ordinary calls share the core cofactors. JVPs use the polar determinant path.
+        value = state.amplitude(x)[0]
+        torch.testing.assert_close(value, expected, atol=1e-11, rtol=1e-11)
+        torch.testing.assert_close(torch.autograd.grad(value, args, cot), h, atol=1e-10, rtol=1e-10)
     if case in ("cancel", "node"):
         logs = state(x)
         assert logs.real.isneginf().all() and (logs.imag == 0).all() and actual.norm() > 0
@@ -104,6 +109,13 @@ def _derivatives(n, case, device):
     err = (actual - fd).norm() / ref.norm().clamp_min(1.0)
     if case == "regular":
         assert err < 1e-5
+        if n == 3:
+            with torch.no_grad():
+                for factor in (1e-120, 1e120):
+                    state.offset.copy_(torch.view_as_real(table) * factor)
+                    shift = 3 * np.log(factor)
+                    torch.testing.assert_close(state.amplitude(x, log_scale=shift)[0], expected)
+                    torch.testing.assert_close((state(x)[0] - shift).exp(), expected)
     return dict(
         n=n,
         case=case,

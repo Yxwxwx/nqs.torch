@@ -185,17 +185,11 @@ class QuaternionicMetropolis:
             slots = random(chains, k, sites).topk(n, dim=-1).indices
             return slots.new_zeros((chains, k, sites)).scatter_(2, slots, 1)
 
-        def target(x, *, check_rank=False):
+        def target(x):
             rows = x.flatten(0, 1)
             logs = torch.cat([family(piece) for piece in rows.split(chunk)]).to(torch.complex128)
-            if check_rank and k > 1:
-                log_norm = logs.real.amax(-1, keepdim=True)
-                f = (logs - log_norm.masked_fill(log_norm.isneginf(), 0.0)).exp()
-                pairs = _paired_rows(f.view(chains, k, d), time_reverse(x)[1])
-                # Singular tuples can acquire a tiny nonzero volume through LU roundoff.
-                if not (torch.linalg.matrix_rank(pairs) == d).any():
-                    raise NumericalValueError("no full-rank Kramers start; check model rank")
-            return _density(self.measure, x, logs.view(chains, k, d))[0]
+            logs = logs.view(chains, k, d)
+            return logs, _density(self.measure, x, logs)[0]
 
         cold = state is None or state.needs_burn_in
         if state is None:
@@ -204,7 +198,7 @@ class QuaternionicMetropolis:
             if state.guide_identity != gid or state.configurations.shape != (chains, d, sites):
                 raise ValueError("incompatible Kramers walker measure or shape")
             x = _representatives(state.configurations)
-        current = target(x)
+        logs, current = target(x)
         # Re-draw nodal starts, never pad or substitute retained observations.
         attempt = 0
         for attempt in range(33):
@@ -216,11 +210,14 @@ class QuaternionicMetropolis:
                     "no full-rank Kramers start after 32 retries; check model rank"
                 )
             x = torch.where(invalid[:, None, None], uniform(), x)
-            current = target(x)
-        if k > 1:
-            target(x, check_rank=True)
+            logs, current = target(x)
         if not current.isfinite().all():
             raise NumericalValueError("nonfinite Kramers starting density")
+        if k > 1:
+            # A dependent family can acquire tiny nonzero volumes through LU roundoff.
+            f = (logs - logs.real.amax(-1, keepdim=True)).exp()
+            if not (torch.linalg.matrix_rank(_paired_rows(f, time_reverse(x)[1])) == d).any():
+                raise NumericalValueError("no full-rank Kramers start; check model rank")
         burn = self.n_discard if cold else self.n_rethermalize
         if warmup is not None:
             burn = warmup
@@ -244,7 +241,7 @@ class QuaternionicMetropolis:
                 proposal = torch.where(
                     whole < self.tuple_jump, fresh, torch.where(change, single, x)
                 )
-                trial = target(proposal)
+                _, trial = target(proposal)
                 failed |= (trial.isnan() | trial.isposinf()).any()
                 take = u[:, 0, 0].log() < trial - current
                 accepted += take
