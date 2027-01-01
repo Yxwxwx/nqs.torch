@@ -17,6 +17,15 @@ from .test_paired_nes import _objective, _Probe, _problem
 def test_raw_node_force_and_poor_guide_integrate_the_same_operator():
     H, model, _, _ = _problem(0.0)
     x = torch.eye(4, dtype=torch.int64).reshape(2, 2, 4)
+    h = torch.kron(torch.tensor([[0.0, 0.25], [0.25, 1.0]], dtype=torch.complex128), torch.eye(2))
+
+    def dense(theta):
+        y = torch.cat([torch.eye(2, dtype=h.dtype), theta * torch.eye(2, dtype=h.dtype)])
+        return torch.linalg.solve(y.mH @ y, y.mH @ h @ y).trace().real / 2
+
+    u = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+    reference = torch.autograd.grad(dense(u), u)[0].item()
+    assert reference == pytest.approx(float((dense(1.0e-6) - dense(-1.0e-6)) / 2.0e-6), abs=1.0e-11)
     for policy in (
         PositivePairMetropolis(row_offset=1.0e-8),
         PositivePairMetropolis(pilot=PairPilot(samples=0, epsilon=100.0)),
@@ -40,11 +49,11 @@ def test_raw_node_force_and_poor_guide_integrate_the_same_operator():
         state.set_fixed_batch(batch)
         v = _objective().evaluate(H, state, need_tangent=True)
         assert v.loss.item() == pytest.approx(0.0, abs=1.0e-14)
-        assert v.force.item() == pytest.approx(0.5, abs=1.0e-12)
+        assert v.force.item() == pytest.approx(reference, abs=1.0e-12)
         assert v.tangent is not None and v.target is not None
         A = v.tangent.design_matrix()
         assert (A.T @ A).item() == pytest.approx(1.0, abs=1.0e-12)
-        assert (A.T @ v.target).item() == pytest.approx(0.5, abs=1.0e-12)
+        assert (A.T @ v.target).item() == pytest.approx(reference, abs=1.0e-12)
         state.set_fixed_batch(replace(batch, log_measure=q + 1))
         with pytest.raises(ValueError, match="stale"):
             _objective().evaluate(H, state)

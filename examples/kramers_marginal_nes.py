@@ -5,13 +5,20 @@
     python examples/kramers_marginal_nes.py --h2s 4 --steps 120 --audit full
     python examples/kramers_marginal_nes.py --input H2S-5-1.npz --steps 10 --no-ed
 
+    python examples/kramers_marginal_nes.py --shape-solver self_dual --fit-multiplier 2
+    python examples/kramers_marginal_nes.py --sampler i2 --checkpoint run.h5
+    python examples/kramers_marginal_nes.py --sampler i2 --audit-only run.h5 --audit full
+
 Only --h2s needs PySCF. --ed is a separate, read-only mode for a tiny system.
 """
 
 import argparse
+import hashlib
+import json
 import os
-from math import comb
+from math import comb, isfinite
 from pathlib import Path
+from time import perf_counter
 from typing import cast
 
 import numpy as np
@@ -20,6 +27,7 @@ import torch.distributed as dist
 from torch import nn
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.driver import ExcitedVMC
 from nqs_torch.kramers import check_kramers_hamiltonian
@@ -27,7 +35,7 @@ from nqs_torch.memory import MemoryPolicy
 from nqs_torch.models import KramersAdaptedNNBF
 from nqs_torch.objective import NES
 from nqs_torch.optimizer import MinSR
-from nqs_torch.sampler import QuaternionicMetropolis
+from nqs_torch.sampler import PairPilot, PositivePairMetropolis, QuaternionicMetropolis
 from nqs_torch.vqs import MultiState
 
 LAYOUT = "adjacent:T(p)=pbar,T(pbar)=-p;chemist-s1"
@@ -96,6 +104,10 @@ def h2s(ncas=4, soc=1.0):
 
 
 def build(h, g, ecore, nelec):
+    if h.ndim != 2 or h.shape[0] != h.shape[1] or len(h) % 2 or g.shape != (len(h),) * 4:
+        raise ValueError("need a complete even spinor basis and full chemist-s1 matrices")
+    if type(nelec) is not int or not 0 < nelec < len(h) or not nelec % 2:
+        raise ValueError("expected a fixed odd integer electron count")
     driver = HamiltonianDriver()
     driver.set_symmetry_groups("U1Fermi")
     driver.initialize_system(n_sites=len(h), target=driver.Q(nelec))
@@ -111,16 +123,140 @@ def build(h, g, ecore, nelec):
     return H
 
 
+def read_spinors(path):
+    """Read the declared adjacent layout. The QC builder validates the integrals."""
+    with np.load(path, allow_pickle=False) as data:
+        required = {"h", "g", "ecore", "nelec", "layout", "units"}
+        if missing := required.difference(data.files):
+            raise ValueError(f"missing spinor input fields {sorted(missing)}")
+        if any(data[key].ndim for key in ("ecore", "nelec", "layout", "units")):
+            raise ValueError("expected scalar metadata")
+        if data["layout"].item() != LAYOUT or data["units"].item() != "Eh":
+            raise ValueError(f"expected Hartree integrals with layout {LAYOUT}")
+        if "phase" in data and data["phase"].item() != "T(p)=pbar,T(pbar)=-p":
+            raise ValueError("inconsistent Kramers phase")
+        e, n = data["ecore"].item(), data["nelec"].item()
+        if type(e) not in (int, float) or not isfinite(e) or type(n) is not int:
+            raise ValueError("expected finite real ecore and integer nelec")
+        metadata = {
+            k: data[k].item()
+            for k in (
+                "method",
+                "ncore",
+                "basis",
+                "geometry",
+                "soc",
+                "pyscf",
+                "orbital_source",
+                "approximations",
+            )
+            if k in data
+        }
+        return (data["h"], data["g"], float(e), n), metadata
+
+
 def integrals(args):
     if args.input is not None:
-        with np.load(args.input, allow_pickle=False) as data:
-            if data["layout"].item() != LAYOUT or data["units"].item() != "Eh":
-                raise ValueError(f"expected Hartree integrals with layout {LAYOUT}")
-            ecore, nelec = float(data["ecore"]), data["nelec"].item()
-            if not np.isfinite(ecore) or type(nelec) is not int:
-                raise ValueError("expected finite ecore and integer nelec")
-            return data["h"], data["g"], ecore, nelec
-    return hund() if args.h2s is None else h2s(args.h2s)
+        return read_spinors(args.input)
+    if args.h2s is None:
+        return hund(), dict(method="Hund–SOC model")
+    return h2s(args.h2s), dict(
+        orbital_source="SF-X2C ROHF",
+        ncore=11 - args.h2s,
+        basis="cc-pvdz",
+        geometry="S 0 0 0; H 1.32 0 0; H -0.11 1.42 0 (Angstrom)",
+        method="One-body X2C and bare Coulomb",
+        approximations="No screening or two-electron picture change",
+    )
+
+
+def write_spinors(path, inputs, metadata):
+    h, g, ecore, nelec = inputs
+    with path.open("xb") as f:
+        np.savez(f, h=h, g=g, ecore=ecore, nelec=nelec, layout=LAYOUT, units="Eh", **metadata)
+
+
+def digest(*arrays):
+    sha = hashlib.sha256()
+    for array in arrays:
+        a = np.ascontiguousarray(array)
+        sha.update(str((a.dtype.str, a.shape)).encode())
+        sha.update(a)
+    return sha.hexdigest()
+
+
+def policy(args, law, molecule, local_chains, reheat, *, audit=False):
+    if law == "volume":
+        solver = (args.audit_shape_solver if audit else None) or args.shape_solver or "legacy"
+        multiplier = (args.audit_fit_multiplier if audit else None) or args.fit_multiplier or 1
+        return QuaternionicMetropolis(
+            beta=args.beta,
+            row_floor=1.0e-8,
+            shape_solver=solver,
+            fit_multiplier=multiplier,
+            cache_rows=args.cache_rows,
+            n_chains=local_chains,
+            n_discard=25,
+            n_rethermalize=reheat,
+        )
+    if law == "i2":
+        return PositivePairMetropolis(
+            pilot=PairPilot(samples=args.pilot_samples, beta=args.beta),
+            n_chains=local_chains,
+            n_discard=25,
+            n_rethermalize=reheat,
+        )
+    offset = (0.04 if molecule else 0.05) if law == "i1" else 1.0e-8
+    return PositivePairMetropolis(
+        row_offset=offset, n_chains=local_chains, n_discard=25, n_rethermalize=reheat
+    )
+
+
+def finite_json(x):
+    if isinstance(x, dict):
+        return {key: finite_json(value) for key, value in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [finite_json(value) for value in x]
+    if isinstance(x, torch.Tensor):
+        return finite_json(x.detach().cpu().tolist())
+    if isinstance(x, float) and not isfinite(x):
+        return None
+    return x
+
+
+def readout(audit, offset, units):
+    pairs = len(audit.energies)
+    names = [f"E{i}" for i in range(pairs)] + [f"E{i}-E{j}" for i in range(pairs) for j in range(i)]
+    values = audit.values.clone()
+    values[:pairs] += offset
+    scale = {units: 1.0}
+    if units == "Eh":
+        from scipy.constants import physical_constants
+
+        scale.update(
+            {
+                "mEh": 1000.0,
+                "cm^-1": physical_constants["hartree-inverse meter relationship"][0] / 100,
+            }
+        )
+    se = audit.standard_errors
+    for i, name in enumerate(names):
+        print(
+            name,
+            ", ".join(f"{float(values[i]) * factor:.11g} {unit}" for unit, factor in scale.items()),
+            f"(SE {float(se[i]):.3g} {units})" if se[i].isfinite() else "(uncertainty withheld)",
+        )
+    return dict(
+        complete=audit.complete,
+        seed=audit.seed,
+        names=names,
+        values={key: values * factor for key, factor in scale.items()},
+        standard_errors=se,
+        covariance=audit.covariance,
+        bias=audit.bias,
+        raw_splittings=audit.raw_splittings,
+        diagnostics=audit.diagnostics,
+    )
 
 
 @torch.no_grad()
@@ -137,11 +273,36 @@ def pilot_draws(model: KramersAdaptedNNBF, seed: int):
 
 
 def run(args, device, parallel):
-    data = integrals(args) if parallel.rank == 0 else None
-    inputs = parallel.broadcast_object(data)
-    assert inputs is not None
+    request = None
+    if parallel.rank == 0:
+        try:
+            inputs, metadata = integrals(args)
+            if args.input is not None:
+                with args.input.open("rb") as f:
+                    metadata["archive_sha256"] = hashlib.file_digest(f, "sha256").hexdigest()
+            request = (inputs, metadata)
+        except (OSError, ValueError, TypeError, KeyError) as e:
+            request = str(e)
+    data = parallel.broadcast_object(request)
+    if isinstance(data, str):
+        raise ValueError(data)
+    assert data is not None
+    inputs, metadata = data
     h, g, offset, n = inputs
     H = build(h, g, 0.0, n)
+    if args.write_input is not None:
+        failure = None
+        if parallel.rank == 0:
+            try:
+                write_spinors(
+                    args.write_input,
+                    inputs,
+                    {k: v for k, v in metadata.items() if k != "archive_sha256"},
+                )
+            except OSError as error:
+                failure = str(error)
+        if message := parallel.broadcast_object(failure):
+            raise OSError(message)
     if args.ed:
         if comb(len(h), n) > 56:
             raise ValueError("ED mode is limited to 56 determinants")
@@ -174,13 +335,7 @@ def run(args, device, parallel):
     if use_holes:
         family.initialize_holes(noise=0.06)
     family.to(device)
-    sampler = QuaternionicMetropolis(
-        beta=args.beta,
-        row_floor=1e-8,
-        n_chains=chains // parallel.size,
-        n_discard=25,
-        n_rethermalize=reheat,
-    )
+    sampler = policy(args, args.sampler, molecule, chains // parallel.size, reheat)
     state = MultiState(
         H.space,
         model=family,
@@ -207,41 +362,137 @@ def run(args, device, parallel):
             marginal_diagnostics=True,
         ),
     )
-    for i in range(args.steps):
+    signature = digest(*inputs)
+    schedule = dict(
+        input=signature,
+        units=units,
+        pairs=pairs,
+        seed=args.seed,
+        lr=lr,
+        change=change,
+        late=late,
+        action_method=args.action_method,
+    )
+    fingerprint = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()
+    restore = args.resume or args.audit_only
+    if restore is not None:
+        load_checkpoint(loop, restore, fingerprint=fingerprint)
+    start = loop.iteration
+    end = start if args.audit_only else args.steps
+    if end < start:
+        raise ValueError("--steps is the final committed step and precedes the checkpoint")
+
+    def clock():
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        return perf_counter()
+
+    def elapsed(begin):
+        return float(
+            parallel.max_(torch.tensor(clock() - begin, dtype=torch.float64, device=device))
+        )
+
+    record: dict[str, object] = dict(
+        integrals=metadata,
+        sha256=signature,
+        units=units,
+        ecore=offset,
+        nelec=n,
+        spinors=len(h),
+        layout=LAYOUT,
+        seed=args.seed,
+        ranks=parallel.size,
+        training=sampler.checkpoint_config(),
+        sampler=sampler.mode,
+        primary_tuples=state.n_samples,
+        action=args.action_method,
+        draws=state.action_draws,
+        threshold=state.action_threshold,
+        start=start,
+        pairs=pairs,
+    )
+    if not parallel.rank:
+        print(
+            f"Marginal NES (mean), {sampler.guide_identity}, {state.n_samples} global tuples, "
+            f"{args.action_method}, {state.action_draws} weak draws, starting at step {start}"
+        )
+    begin = clock()
+    for i in range(start, end):
         if i == change:
             optimizer.param_groups[0]["lr"] = late
         step = loop.step()
-        if i == 0:
+        if i == start:
             d = step.diagnostics
             totals = parallel.sum_(
-                torch.tensor([d["n_action_centers_local"], d["weak_events_local"]], device=device)
-            ).tolist()
-            if parallel.rank == 0:
-                print(
-                    f"Marginal NES (mean), {sampler.measure.identity}, {state.n_samples} tuples, "
-                    f"{totals[0]} centers, {totals[1]} nonzero weak events, "
-                    f"Tyler iterations {d['marginal_iterations']}, full rank {len(d['gram_eigenvalues'])}"
+                torch.tensor(
+                    [d["n_action_centers_local"], d["weak_events_local"], d["n_fit_tuples_local"]],
+                    device=device,
                 )
-        if parallel.rank == 0 and (i == 0 or i + 1 == args.steps or (i + 1) % 20 == 0):
+            ).tolist()
+            record.update(
+                action_centers=totals[0], first_weak_events=totals[1], fit_tuples=totals[2]
+            )
+            if not parallel.rank:
+                print(
+                    f"{totals[0]} centers, {totals[1]} nonzero weak events, {totals[2]} fitting tuples, "
+                    f"solver {d['shape_solver']}, Tyler iterations {d['marginal_iterations']}"
+                )
+        if parallel.rank == 0 and (i == start or i + 1 == end or (i + 1) % 20 == 0):
             print(f"step {i + 1} training mean {step.loss + offset:.10f} {units}", flush=True)
-
-    if args.audit == "off":
-        return
-    full = args.audit == "full"
-    audit = loop.audit_kramers(
-        seed=(10_000_000 if molecule else 20_000_000) + 1000 * args.seed,
-        groups=12 if full else 3,
-        n_chains=96 if full else 32,
-        sweeps=8 if full else 4,
-        n_discard=40 if full else 12,
+    training_seconds = elapsed(begin)
+    record.update(
+        training_seconds=training_seconds,
+        iteration=loop.iteration,
+        model_sha256=digest(*(v.cpu().numpy() for v in family.state_dict().values())),
     )
-    if parallel.rank == 0:
-        names = [f"E{i}" for i in range(pairs)] + [
-            f"E{i}-E{j}" for i in range(pairs) for j in range(i)
-        ]
-        for i, name in enumerate(names):
-            value = float(audit.values[i]) + (offset if i < pairs else 0.0)
-            print(f"{name} = {value:.10f} ± {audit.standard_errors[i]:.3g} {units} (jackknife SE)")
+    if args.checkpoint:
+        save_checkpoint(loop, args.checkpoint, fingerprint=fingerprint)
+    audit_seconds = 0.0
+    if args.audit != "off":
+        full = args.audit == "full"
+        measure = policy(
+            args,
+            args.audit_sampler or args.sampler,
+            molecule,
+            chains // parallel.size,
+            reheat,
+            audit=True,
+        )
+        audit_seed = (
+            (10_000_000 if molecule else 20_000_000) + 1000 * args.seed
+            if args.audit_seed is None
+            else args.audit_seed
+        )
+        begin = clock()
+        audit = loop.audit_kramers(
+            seed=audit_seed,
+            groups=12 if full else 3,
+            n_chains=96 if full else 32,
+            sweeps=8 if full else 4,
+            n_discard=args.audit_discard
+            if args.audit_discard is not None
+            else (40 if full else 12),
+            sampling=measure,
+            batch_groups=args.batch_groups,
+        )
+        audit_seconds = elapsed(begin)
+        record["audit_seconds"] = audit_seconds
+        if not parallel.rank:
+            info = audit.diagnostics
+            print(
+                f"Audit {measure.guide_identity}, {info['n_primary_tuples']} tuples, "
+                f"{info['n_action_centers']} centers, {info['n_fit_tuples']} fitting tuples, complete={audit.complete}"
+            )
+            record["audit"] = readout(audit, offset, units)
+    if not parallel.rank:
+        print(
+            f"Model step {loop.iteration}, sha256 {record['model_sha256']}, "
+            f"training {training_seconds:.4f} s, audit {audit_seconds:.4f} s"
+        )
+        if args.output is not None:
+            with args.output.open("x") as f:
+                json.dump(finite_json(record), f, allow_nan=False, indent=2)
+                f.write("\n")
 
 
 def main():
@@ -249,7 +500,31 @@ def main():
     src = p.add_mutually_exclusive_group()
     src.add_argument("--h2s", type=int, choices=(4, 5), help="Number of active spatial orbitals")
     src.add_argument("--input", type=Path, help="Adjacent-spinor NPZ, chemist s1, Hartree")
-    p.add_argument("--steps", type=int, default=2)
+    p.add_argument(
+        "--steps",
+        type=int,
+        default=2,
+        help="Final committed update count, including restored steps",
+    )
+    p.add_argument("--output", type=Path, help="New JSON result file")
+    p.add_argument("--write-input", type=Path, help="Write a new chemistry NPZ")
+    p.add_argument("--checkpoint", type=Path, help="Write the accepted endpoint atomically")
+    restore = p.add_mutually_exclusive_group()
+    restore.add_argument("--resume", type=Path)
+    restore.add_argument("--audit-only", type=Path, help="Restore without taking a training step")
+    laws = ("volume", "i1", "qr", "i2")
+    p.add_argument("--sampler", choices=laws, default="volume")
+    p.add_argument("--audit-sampler", choices=laws)
+    p.add_argument("--audit-seed", type=int)
+    p.add_argument("--audit-discard", type=int)
+    p.add_argument("--cache-rows", action="store_true")
+    p.add_argument("--batch-groups", action="store_true")
+    p.add_argument(
+        "--pilot-samples", type=int, default=512, help="I2 uniform pilot, 0 for identity guide"
+    )
+    for prefix in ("--", "--audit-"):
+        p.add_argument(prefix + "shape-solver", choices=("legacy", "self_dual"))
+        p.add_argument(prefix + "fit-multiplier", type=int, choices=(1, 2, 4, 8, 16))
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--pairs", type=int)
     p.add_argument("--beta", type=float, default=0.85)
@@ -268,6 +543,25 @@ def main():
     args = p.parse_args()
     if args.steps < 1:
         p.error("steps must be positive")
+    if args.sampler != "volume" and (args.shape_solver or args.fit_multiplier):
+        p.error("Tyler fitting requires --sampler volume")
+    if (args.audit_sampler or args.sampler) != "volume" and (
+        args.audit_shape_solver or args.audit_fit_multiplier
+    ):
+        p.error("audit fitting requires the volume law")
+    if args.audit_only and (args.audit == "off" or args.checkpoint):
+        p.error("audit-only needs a measurement and cannot save a training checkpoint")
+    if args.ed and (args.resume or args.audit_only or args.checkpoint or args.output):
+        p.error("ED is a separate diagnostic")
+    if args.write_input and args.h2s is None and args.input is None:
+        p.error("only chemistry integrals have Hartree units")
+    targets = [
+        path.resolve()
+        for path in (args.input, args.checkpoint, args.write_input, args.output)
+        if path
+    ]
+    if len(targets) != len(set(targets)):
+        p.error("input and output files must be distinct")
     device = torch.device("cpu")
     if torch.cuda.is_available():
         device = torch.device("cuda", int(os.getenv("LOCAL_RANK", "0")))
