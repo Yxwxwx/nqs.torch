@@ -215,7 +215,7 @@ def _inclusion(x, weights, d, positive, pool, multiplier, parallel):
 
     keys, mass = before_collective(occurrences)
     stats = row_statistics(keys, mass, parallel)
-    if positive:
+    if positive or d == 2:
         return stats
     fitted = stats
     if pool is not None:
@@ -239,6 +239,9 @@ def paired_marginal(
     d = f.shape[-1]
     peak, weight, details = fit if fit is not None else fit_directions(rows, weights, parallel)
     info: dict[str, object] = dict(details)
+    info["n_fit_tuples_local"] = (
+        0 if weight is None else len(f) + (0 if pool is None else len(pool.phi))
+    )
     if diagnostic_rows is not None:
         info.update(
             _inclusion(diagnostic_rows, weights, d, tilt is None, pool, multiplier, parallel)

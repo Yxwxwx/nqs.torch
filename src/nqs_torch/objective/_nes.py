@@ -347,9 +347,6 @@ class NES:
                 mirror_pairs=self.mirror_pairs,
                 shape_solver=solver,
                 fit_multiplier=multiplier,
-                n_fit_tuples_local=0
-                if batch.positive is not None
-                else b + (0 if pool is None else len(pool.phi)),
             )
             return evaluate_subspace(
                 self,

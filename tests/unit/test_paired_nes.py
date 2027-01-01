@@ -61,6 +61,7 @@ def test_analytic_one_pair_and_the_missing_node_force():
         )
         v = _objective().evaluate(H, state, need_tangent=True)
         assert v.diagnostics["marginal_iterations"] == 0
+        assert v.diagnostics["n_fit_tuples_local"] == 0
         assert v.loss.item() == pytest.approx((value**2 + 0.5 * value) / (1 + value**2))
         derivative = (2 * value + 0.5 - 0.5 * value**2) / (1 + value**2) ** 2
         if value:
@@ -182,6 +183,7 @@ def test_frozen_measurement_refits_raw_groups_without_touching_training(tmp_path
     assert audit.observations and len(audit.observations) == 4 and not len(audit.gaps)
     assert audit.mixing[0].draws == 96 and audit.mixing[0].chains == 24
     assert audit.raw_splittings.max() < 1e-12
+    assert audit.diagnostics["n_fit_tuples"] == 0
 
     # A physical row x contributes r/q to S and (f*Hf)/q to F in the analytic branch.
     def estimate(drop):

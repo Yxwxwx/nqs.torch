@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from math import isfinite
 from operator import index
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import torch
 
@@ -278,7 +278,7 @@ def audit_pairs(
             shape_solver=solver,
             fit_multiplier=multiplier,
             n_primary_tuples=groups * per_group,
-            n_fit_tuples=groups * per_group * multiplier if solver != "none" else 0,
+            n_fit_tuples=cast(int, info.pop("n_fit_tuples_local")) * parallel.size,
             n_action_centers=groups
             * per_group
             * (source.n_states // 2 if objective.mirror_pairs else source.n_states),

@@ -96,7 +96,7 @@ The audit pools raw samples before fitting and solving the generalized Ritz prob
 
 ### Separate the shape fit from the Hamiltonian budget
 
-The default volume policy uses the original complex solver and a single pool. To use the self-dual solver, set `shape_solver="self_dual"` on `QuaternionicMetropolis`. For two or three pairs the fit runs in the real, trace-free Hermitian self-dual tangent of dimension $2K^2-K-1$. Each Newton trial keeps the shape positive and must decrease the moment residual. The span test checks proper subsets of a full Kramers frame. A saturated or numerically unresolved pair span raises an error. MinSR damping only affects the parameter solve. With one pair the marginal is analytic and only $x=1$ is valid.
+The default volume policy uses the original complex solver and a single pool. To use the self-dual solver, set `shape_solver="self_dual"` on `QuaternionicMetropolis`. For two or three pairs the fit runs in the real, trace-free Hermitian self-dual tangent of dimension $2K^2-K-1$. Each Newton trial keeps the shape positive and must decrease the moment residual. The span test checks proper subsets of a full Kramers frame. A saturated or numerically unresolved pair span raises an error. MinSR damping only affects the parameter solve. With one pair the marginal is analytic. Only $x=1$ is valid and both training and audit report zero fitting tuples.
 
 `fit_multiplier=x` accepts 1, 2, 4, 8 or 16. Each group contains $M$ primary tuples and $(x-1)M$ additional tuples on independent chains. Each pool has unit global mass before mixing in proportions $1/x$ and $(x-1)/x$. A repeated configuration contributes at every occurrence. Only the $M$ primary tuples receive Hamiltonian actions, contribute to the physical Ritz problem and enter derivatives. For physical row pair $X_a$, its primary weight is proportional to
 $$
@@ -105,7 +105,7 @@ $$
 $$
 The shape $\widehat G$ is held fixed through the derivatives. Assess the extra work by measuring complete steps at fixed $M$. Extra chains can reduce shape noise but leave weak-action noise. `cache_rows=True` reuses unchanged representative rows within a draw. A new draw evaluates the starting rows again. Whole-tuple proposals evaluate every slot. Test the switch on the target hardware.
 
-With marginal diagnostics enabled, `marginal_max_inclusion` is the largest empirical probability of seeing a physical row in a primary tuple. A repeated slot counts once for inclusion and at every occurrence for integration. Volume sampling also reports `marginal_fit_max_inclusion` over the full fit pool.
+With marginal diagnostics enabled, `marginal_max_inclusion` is the largest empirical probability of seeing a physical row in a primary tuple. A repeated slot counts once for inclusion and at every occurrence for integration. For $K>1$, volume sampling also reports `marginal_fit_max_inclusion` over the full fit pool.
 
 ### Positive independent slots
 
