@@ -83,6 +83,7 @@ class NES:
         root_weights: Iterable[float] | torch.Tensor | None = None,
         adaptive_draws: bool = False,
         marginal_diagnostics: bool = False,
+        mirror_pairs: bool = True,
     ):
         if energy_reduction not in ("sum", "mean"):
             raise ValueError("NES energy_reduction must be 'sum' or 'mean'")
@@ -105,6 +106,9 @@ class NES:
         if marginal_diagnostics and born_estimator != "marginal":
             raise ValueError("marginal_diagnostics requires marginal Born NES")
         self.marginal_diagnostics = marginal_diagnostics
+        if not isinstance(mirror_pairs, bool):
+            raise TypeError("mirror_pairs must be a bool")
+        self.mirror_pairs = mirror_pairs
 
         self.root_weights = None
         self._count = None
@@ -128,6 +132,8 @@ class NES:
         config: dict[str, object] = {}
         if self.born_estimator == "marginal":
             config["born_estimator"] = self.born_estimator
+        if not self.mirror_pairs:
+            config["mirror_pairs"] = False
         if self.adaptive_draws:
             config["adaptive_draws"] = True
         if self.coalesce_rows:
@@ -271,14 +277,19 @@ class NES:
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
         if paired:
-            rows = before_collective(paired_observations, H, state, x_tuples, log_u)
+            rows = before_collective(
+                paired_observations, H, state, x_tuples, log_u, mirror=self.mirror_pairs
+            )
             phi, action, scales, info = paired_marginal(
                 rows,
                 weights,
                 parallel,
                 diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
             )
-            info.update(n_action_centers_local=b * k)
+            info.update(
+                n_action_centers_local=b * (k // 2 if self.mirror_pairs else k),
+                mirror_pairs=self.mirror_pairs,
+            )
             return evaluate_subspace(
                 self,
                 family,

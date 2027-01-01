@@ -6,7 +6,7 @@ import torch
 
 from nqs_torch._precision.failure import NumericalValueError, before_collective
 from nqs_torch._wavefunction import scale_amplitude
-from nqs_torch.kramers import _check_space, check_kramers_hamiltonian
+from nqs_torch.kramers import _check_space, _paired_rows, check_kramers_hamiltonian, time_reverse
 from nqs_torch.local_energy._action import _apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import QuaternionicMeasure
@@ -50,20 +50,24 @@ def check_pair_batch(state, batch, revision):
 
 
 @torch.no_grad()
-def paired_observations(H, state, x, log_measure):
+def paired_observations(H, state, x, log_measure, *, mirror=True):
     """Use a common physical gauge for the two rows, before changing measure."""
     b, d, sites = x.shape
-    rows = x.reshape(-1, sites)
+    centers = x[:, ::2] if mirror else x
+    rows = centers.reshape(-1, sites)
+    width = centers.shape[1]
     with state.value_scope(), _inference_workspace(state._neighbor_workspace):
         logs = torch.cat([state.model(part) for part in rows.split(state.chunk_size)])
-        logs = logs.to(torch.complex128).reshape(b, d, d)
-        expected, log_t = _density(state.sampling.measure, x[:, ::2], logs[:, ::2])
+        logs = logs.to(torch.complex128).reshape(b, width, d)
+        reps = logs if mirror else logs[:, ::2]
+        expected, log_t = _density(state.sampling.measure, x[:, ::2], reps)
         if not expected.isfinite().all() or not torch.allclose(
             log_measure.to(torch.float64), expected, atol=1e-9, rtol=1e-11
         ):
             raise NumericalValueError("invalid Kramers volume or stale log_measure")
         # Normalize by the physical row norm. This gauge is independent of beta.
-        scale = 0.5 * (2 * logs[:, ::2].real).logsumexp(-1, keepdim=True).repeat_interleave(2, 1)
+        gauge = 0.5 * (2 * reps.real).logsumexp(-1, keepdim=True)
+        scale = gauge if mirror else gauge.repeat_interleave(2, 1)
         phi = (logs - scale).exp()
         if (logs.real.isfinite() & (phi == 0)).any():
             raise NumericalValueError("Kramers row underflow in the physical gauge")
@@ -81,7 +85,13 @@ def paired_observations(H, state, x, log_measure):
             neighbor_chunk_size=state._neighbor_chunk_size,
             neighbor_extra_bytes=state._neighbor_extra_bytes,
         )
-    return PairedRows(phi, cast(torch.Tensor, action).reshape(b, d, d), scale.expand_as(phi), log_t)
+    values = cast(torch.Tensor, action).reshape(b, width, d)
+    if mirror:
+        # Both partners use a single scalar gauge, so J commutes with the scaling.
+        sign = time_reverse(centers)[1]
+        phi, values = _paired_rows(phi, sign), _paired_rows(values, sign)
+        scale = scale.repeat_interleave(2, 1)
+    return PairedRows(phi, values, scale.expand_as(phi), log_t)
 
 
 @torch.no_grad()
@@ -106,9 +116,10 @@ def paired_marginal(rows, weights, parallel, *, diagnostic_rows=None):
 
             info.update(row_statistics(diagnostic_rows, weights.repeat_interleave(2), parallel))
     else:
-        phi, action, scales, info = marginal_rows(
+        phi, action, scales, fit = marginal_rows(
             f, h, gauge, None, weights, parallel, diagnostic_rows=diagnostic_rows
         )
+        info = dict(fit)
     lo = tilt.min() if tilt.numel() else weights.new_tensor(torch.inf)
     c = -parallel.max_(-lo)
     adjust = 0.5 * (tilt.reshape(-1, 1).repeat_interleave(2, dim=0) - c)
