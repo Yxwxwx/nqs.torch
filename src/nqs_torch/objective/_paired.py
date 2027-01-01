@@ -9,7 +9,7 @@ from nqs_torch._wavefunction import scale_amplitude
 from nqs_torch.kramers import _check_space, _paired_rows, check_kramers_hamiltonian, time_reverse
 from nqs_torch.local_energy._action import _apply_operator
 from nqs_torch.memory import _inference_workspace
-from nqs_torch.sampler import QuaternionicMeasure
+from nqs_torch.sampler import PositivePairMetropolis, QuaternionicMeasure
 from nqs_torch.sampler._quaternionic import _density
 
 from ._marginal import _fit_directions, _scale_rows
@@ -20,7 +20,7 @@ from ._tyler import row_statistics
 class PairCenters(NamedTuple):
     phi: torch.Tensor
     scale: torch.Tensor
-    log_t: torch.Tensor
+    log_t: torch.Tensor | None
 
 
 class FitPool(NamedTuple):
@@ -32,24 +32,28 @@ class PairedRows(NamedTuple):
     phi: torch.Tensor
     action: torch.Tensor
     scale: torch.Tensor
-    log_t: torch.Tensor
+    log_t: torch.Tensor | None
 
 
 def check_pair_policy(H, state):
     check_kramers_hamiltonian(H)
     if H.space.dims != state.space.dims or H.space.target != state.space.target:
         raise ValueError("Kramers operator and state spaces differ")
-    if (
-        getattr(state.model, "kramers_paired", False) is not True
-        or state.n_states % 2
-        or not isinstance(getattr(state.sampling, "measure", None), QuaternionicMeasure)
-    ):
+    if isinstance(state.sampling, PositivePairMetropolis):
+        model = getattr(state.model, "module", state.model)
+        if not callable(getattr(model, "amplitude", None)) or not getattr(
+            model, "supports_nodal_amplitude", True
+        ):
+            raise ValueError("positive pair sampling needs raw amplitude derivatives at nodes")
+    elif not isinstance(getattr(state.sampling, "measure", None), QuaternionicMeasure):
+        raise ValueError("missing quaternionic sampling measure")
+    if getattr(state.model, "kramers_paired", False) is not True or state.n_states % 2:
         raise ValueError("quaternionic sampling requires a paired Kramers model and measure")
     _check_space(state.space, state.n_states // 2)
 
 
 @torch.no_grad()
-def center_values(state, x, log_measure, *, mirror=True):
+def center_values(state, x, log_measure, *, mirror=True, guide=None):
     """Use a common physical gauge for the two rows, before changing measure."""
     b, d, sites = x.shape
     centers = x[:, ::2] if mirror else x
@@ -59,13 +63,18 @@ def center_values(state, x, log_measure, *, mirror=True):
         logs = torch.cat([state.model(part) for part in rows.split(state.chunk_size)])
         logs = logs.to(torch.complex128).reshape(b, width, d)
         reps = logs if mirror else logs[:, ::2]
-        expected, log_t = _density(state.sampling.measure, x[:, ::2], reps)
+        if guide is None:
+            expected, log_t = _density(state.sampling.measure, x[:, ::2], reps)
+            gauge = 0.5 * (2 * reps.real).logsumexp(-1, keepdim=True)
+        else:
+            # This finite gauge absorbs q^{-1/2} even at a whole-pair node.
+            log_q = guide.log_density(reps)
+            expected, log_t = log_q.sum(1), None
+            gauge = 0.5 * log_q.unsqueeze(-1)
         if not expected.isfinite().all() or not torch.allclose(
             log_measure.to(torch.float64), expected, atol=1e-9, rtol=1e-11
         ):
-            raise NumericalValueError("invalid Kramers volume or stale log_measure")
-        # Normalize by the physical row norm. This gauge is independent of beta.
-        gauge = 0.5 * (2 * reps.real).logsumexp(-1, keepdim=True)
+            raise NumericalValueError("invalid Kramers density or stale log_measure")
         scale = gauge if mirror else gauge.repeat_interleave(2, 1)
         phi = (logs - scale).exp()
         if (logs.real.isfinite() & (phi == 0)).any():
@@ -104,10 +113,12 @@ def auxiliary_pool(state, batch):
 
 
 @torch.no_grad()
-def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=None, primary=None):
+def paired_observations(
+    H, state, x, log_measure, *, mirror=True, event_counts=None, primary=None, guide=None
+):
     """Apply H only to the preassigned primary rows in their original physical gauge."""
     if primary is None:
-        primary = center_values(state, x, log_measure, mirror=mirror)
+        primary = center_values(state, x, log_measure, mirror=mirror, guide=guide)
     phi, gauge, log_t = primary
     b, d, sites = x.shape
     centers = x[:, ::2] if mirror else x
@@ -147,6 +158,10 @@ def fit_directions(
     d = f.shape[-1]
     if (auxiliary is None) != (multiplier == 1):
         raise ValueError("fit_multiplier requires a matching auxiliary pool")
+    if primary.log_t is None:
+        if multiplier != 1 or auxiliary is not None or solver != "none":
+            raise ValueError("positive pairs exclude Tyler fitting")
+        return None, None, dict(marginal_iterations=0, marginal_tyler_method="none")
     if d == 2:
         if multiplier != 1:
             raise ValueError("one Kramers pair needs no extra shape samples")
@@ -216,19 +231,22 @@ def paired_marginal(rows, weights, parallel, *, diagnostic_rows=None, fit=None):
             )
 
         phi, action, scales = before_collective(scale)
-    lo = tilt.min() if tilt.numel() else weights.new_tensor(torch.inf)
-    c = -parallel.max_(-lo)
-    adjust = 0.5 * (tilt.reshape(-1, 1).repeat_interleave(2, dim=0) - c)
+    if tilt is not None:
+        lo = tilt.min() if tilt.numel() else weights.new_tensor(torch.inf)
+        c = -parallel.max_(-lo)
+        adjust = 0.5 * (tilt.reshape(-1, 1).repeat_interleave(2, dim=0) - c)
 
-    def reweight():
-        raw = torch.stack((phi, action))
-        corrected = scale_amplitude(raw, -adjust)
-        if not corrected.isfinite().all() or ((raw != 0) & (corrected == 0)).any():
-            raise NumericalValueError("Kramers inverse row weighting outside FP64 range")
-        return corrected[0], corrected[1], scales + adjust
+        def reweight():
+            raw = torch.stack((phi, action))
+            corrected = scale_amplitude(raw, -adjust)
+            if not corrected.isfinite().all() or ((raw != 0) & (corrected == 0)).any():
+                raise NumericalValueError("Kramers inverse row weighting outside FP64 range")
+            return corrected[0], corrected[1], scales + adjust
 
-    phi, action, scales = before_collective(reweight)
-    info.update(mode="quaternionic", n_pairs=d // 2)
+        phi, action, scales = before_collective(reweight)
+        if diagnostic_rows is not None:
+            info["log_t_min"] = float(c)
+    info.update(mode="positive_pairs" if tilt is None else "quaternionic", n_pairs=d // 2)
     if diagnostic_rows is not None:
         log_w = -2 * scales[::2, 0]
         peak = parallel.max_(log_w.max() if len(log_w) else log_w.new_tensor(-torch.inf))
@@ -238,6 +256,5 @@ def paired_marginal(rows, weights, parallel, *, diagnostic_rows=None, fit=None):
             marginal_unique_pairs=cast(int, info["marginal_unique_rows"]) // 2,
             importance_pair_ess=float(total.square() / squared),
             importance_pair_max=float(total.reciprocal()),
-            log_t_min=float(c),
         )
     return phi, action, scales, info

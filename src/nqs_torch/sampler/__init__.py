@@ -27,6 +27,7 @@ from ._multistate import (
     TupleBatch,
     TupleSamplerState,
 )
+from ._positive_pairs import PairPilot, PositivePairMetropolis
 from ._quaternionic import QuaternionicMetropolis
 from ._state import SampleBatch, Sampler
 
@@ -68,6 +69,8 @@ __all__ = [
     "MetropolisSampler",
     "NESMetropolis",
     "ParallelTempering",
+    "PairPilot",
+    "PositivePairMetropolis",
     "QuaternionicMeasure",
     "QuaternionicMetropolis",
     "SampleBatch",

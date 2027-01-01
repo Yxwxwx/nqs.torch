@@ -39,6 +39,7 @@ from nqs_torch.sampler import (
     MeasureBatch,
     MeasureSamplerState,
     NESMetropolis,
+    PositivePairMetropolis,
     QuaternionicMeasure,
     TupleBatch,
     TupleSamplerState,
@@ -120,9 +121,15 @@ class MultiState:
         )
         if parallel.group is not None:
             regions = None if self._values is None else self._values.report()["effective"]
-            paired = getattr(sampling, "mode", None) == "quaternionic"
+            paired = getattr(sampling, "mode", None) in ("quaternionic", "positive_pairs")
             measure = getattr(sampling, "checkpoint_config", dict)() if paired else None
-            settings = (regions, paired, measure, self.n_states)
+            settings = (
+                regions,
+                paired,
+                measure,
+                self.n_states,
+                getattr(sampling, "n_rethermalize", None) if paired else None,
+            )
             if parallel.max_(
                 torch.tensor(
                     int(settings != parallel.broadcast_object(settings)), device=self.device
@@ -572,7 +579,20 @@ class MultiState:
             ):
                 raise ValueError("wrong number of auxiliary Kramers draws")
             self._validate_tuple(extra, auxiliary=True)
-        if getattr(self.sampling, "mode", None) != "quaternionic":
+        if isinstance(self.sampling, PositivePairMetropolis):
+            if (
+                batch.positive is None
+                or batch.quaternionic is not None
+                or batch.positive.identity != self.sampling.guide_identity
+                or batch.guide_identity != self.sampling.guide_identity
+                or batch.positive.pilot != self.sampling.pilot
+            ):
+                raise ValueError("mismatched positive pair guide")
+        elif batch.positive is not None or (batch.guide_identity or "").startswith(
+            "positive_pairs:"
+        ):
+            raise ValueError("a positive pair batch requires the matching sampler")
+        elif getattr(self.sampling, "mode", None) != "quaternionic":
             if batch.quaternionic is not None or (batch.guide_identity or "").startswith(
                 "quaternionic:"
             ):
@@ -581,7 +601,7 @@ class MultiState:
         from nqs_torch.sampler._quaternionic import _representatives
 
         measure = getattr(self.sampling, "measure", None)
-        if (
+        if batch.positive is None and (
             not isinstance(measure, QuaternionicMeasure)
             or batch.quaternionic != measure
             or batch.guide_identity != measure.identity
@@ -622,7 +642,7 @@ class MultiState:
                     chunk_size=self.chunk_size,
                     **options,
                 )
-            if getattr(self.sampling, "mode", None) == "quaternionic":
+            if getattr(self.sampling, "mode", None) in ("quaternionic", "positive_pairs"):
                 before_collective(self._validate_tuple, batch)
             else:
                 self._validate_tuple(batch)

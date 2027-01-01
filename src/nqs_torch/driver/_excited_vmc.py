@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from nqs_torch.objective import ExcitedObjective
     from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
     from nqs_torch.optimizer._excited_solver import _TangentSolver
-    from nqs_torch.sampler import QuaternionicMetropolis
+    from nqs_torch.sampler import PositivePairMetropolis, QuaternionicMetropolis
     from nqs_torch.vqs import MultiState
 
     type _Preconditioner = MatrixFreeSR | MinSR | SR | _TangentSolver[AmplitudeTangentOperator]
@@ -540,7 +540,7 @@ class ExcitedVMC[O: ExcitedObjective]:
         n_chains: int = 96,
         n_discard: int = 40,
         sweeps: int = 8,
-        sampling: QuaternionicMetropolis | None = None,
+        sampling: QuaternionicMetropolis | PositivePairMetropolis | None = None,
         shape_solver: Literal["legacy", "self_dual"] | None = None,
         fit_multiplier: int | None = None,
         action_method: ActionMethod | None = None,

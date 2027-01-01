@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
 from math import isfinite
-from typing import Any, ClassVar, Protocol, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, Self
 
 import torch
 
 from nqs_torch.distributed import SampleParallel
 from nqs_torch.hilbert import Space
+
+if TYPE_CHECKING:
+    from ._positive_pairs import FrozenGuide
 
 
 def _normalized_batch_weights(batch, parallel: SampleParallel) -> torch.Tensor:
@@ -157,11 +160,14 @@ class TupleBatch(_MeasuredBatch):
     _ndim = 3
     quaternionic: QuaternionicMeasure | None = None
     fit_batch: "TupleBatch | None" = None
+    positive: FrozenGuide | None = None
 
     def to(self, device: torch.device | str) -> Self:
         batch = super().to(device)
         if batch is not self and self.fit_batch is not None:
             batch = replace(batch, fit_batch=self.fit_batch.to(device))
+        if batch is not self and self.positive is not None:
+            batch = replace(batch, positive=self.positive.to(device))
         return batch
 
     @property
@@ -253,6 +259,7 @@ class TupleBatch(_MeasuredBatch):
             model_revision=self.model_revision,
             quaternionic=self.quaternionic,
             fit_batch=self.fit_batch,
+            positive=self.positive,
             n_draws_local=self.n_draws_local or b,
             n_draws_global=self.n_draws_global,
         )

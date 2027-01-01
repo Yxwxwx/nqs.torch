@@ -51,7 +51,50 @@ def _extra_stream(
     return stream.manual_seed(generator.initial_seed() ^ tag)
 
 
-class QuaternionicMetropolis:
+class _PairChains:
+    n_chains: int
+    guide_identity: str
+    diagnostics: dict[str, Any]
+
+    def initial_state(
+        self, configurations: torch.Tensor, *, device: torch.device | str
+    ) -> TupleSamplerState:
+        """Install complete paired tuples as cold starts."""
+        if len(configurations) not in (1, self.n_chains):
+            raise ValueError("expected one tuple or one per chain")
+        _representatives(configurations)
+        return TupleSamplerState(
+            configurations.to(device).expand(self.n_chains, -1, -1).clone(),
+            needs_burn_in=True,
+            guide_identity=self.guide_identity,
+        )
+
+    def warmup_tuples(
+        self,
+        space: Space,
+        family: torch.nn.Module,
+        *,
+        n_sweeps: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+    ) -> tuple[TupleSamplerState | None, dict[str, Any]]:
+        """Advance existing walkers without keeping any observations."""
+        _, new = getattr(self, "sample_tuples")(
+            space,
+            family,
+            n_tuples=0,
+            generator=generator,
+            state=state,
+            parallel=parallel,
+            chunk_size=chunk_size,
+            _warmup=index(n_sweeps),
+        )
+        return new, self.diagnostics.copy()
+
+
+class QuaternionicMetropolis(_PairChains):
     """Sample |det X| times one (row norm squared + row_floor)^(-beta) per pair.
 
     Chains are local to each worker. A sweep makes K random-slot proposals per
@@ -88,6 +131,7 @@ class QuaternionicMetropolis:
         self.fit_multiplier = index(fit_multiplier)
         self.cache_rows = cache_rows
         self.measure = QuaternionicMeasure(float(beta), float(row_floor))
+        self.guide_identity = self.measure.identity
         self.n_chains = index(n_chains)
         self.n_discard = index(n_discard)
         self.n_rethermalize = index(n_rethermalize)
@@ -126,19 +170,6 @@ class QuaternionicMetropolis:
             config["cache_rows"] = True
         return config
 
-    def initial_state(
-        self, configurations: torch.Tensor, *, device: torch.device | str
-    ) -> TupleSamplerState:
-        """Install complete paired tuples as cold starts."""
-        if len(configurations) not in (1, self.n_chains):
-            raise ValueError("expected one tuple or one per chain")
-        _representatives(configurations)
-        return TupleSamplerState(
-            configurations.to(device).expand(self.n_chains, -1, -1).clone(),
-            needs_burn_in=True,
-            guide_identity=self.measure.identity,
-        )
-
     @torch.no_grad()
     def sample_tuples(
         self,
@@ -165,30 +196,6 @@ class QuaternionicMetropolis:
                 index(chunk_size),
                 _warmup,
             )
-
-    def warmup_tuples(
-        self,
-        space: Space,
-        family: torch.nn.Module,
-        *,
-        n_sweeps: int,
-        generator: torch.Generator,
-        state: TupleSamplerState | None = None,
-        parallel: SampleParallel = SampleParallel(),
-        chunk_size: int = 4096,
-    ) -> tuple[TupleSamplerState | None, dict[str, Any]]:
-        """Advance existing walkers without keeping any observations."""
-        _, new = self.sample_tuples(
-            space,
-            family,
-            n_tuples=0,
-            generator=generator,
-            state=state,
-            parallel=parallel,
-            chunk_size=chunk_size,
-            _warmup=index(n_sweeps),
-        )
-        return new, self.diagnostics.copy()
 
     def _pools(self, space, family, count, generator, state, rank, chunk, warmup):
         extra = self.fit_multiplier - 1

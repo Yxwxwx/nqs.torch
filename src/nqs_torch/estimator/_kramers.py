@@ -22,7 +22,7 @@ class KramersObservations:
     phi: torch.Tensor
     action: torch.Tensor
     scale: torch.Tensor
-    log_t: torch.Tensor
+    log_t: torch.Tensor | None
     fit_phi: torch.Tensor | None = None
     fit_mass: torch.Tensor | None = None
 

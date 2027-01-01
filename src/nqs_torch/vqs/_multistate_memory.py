@@ -78,6 +78,9 @@ def batch_layout(state, H, objective, params, n_samples, n_ref) -> _BatchLayout:
         if getattr(objective, "root_weights", None) is not None:
             size += 96 * local * k * k
         if marginal:
+            pilot = getattr(state.sampling, "pilot", None)
+            if pilot is not None:
+                size += state.parallel.partition(pilot.samples)[1] * (32 * sites + 128 * k + 64)
             extra = getattr(state.sampling, "fit_multiplier", 1) - 1
             if extra:
                 # Auxiliary chains, directions and span/Newton scratch. They never

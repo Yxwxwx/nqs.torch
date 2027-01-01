@@ -1,0 +1,96 @@
+"""A positive row law must recover nodal forces as well as off-node energies."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from nqs_torch.checkpoint import load_checkpoint, save_checkpoint
+from nqs_torch.models import KramersPairedStates
+from nqs_torch.sampler import PairPilot, PositivePairMetropolis, TupleBatch
+from nqs_torch.vqs import MultiState
+
+from .test_pair_budgets import _loop, _sampler
+from .test_paired_nes import _objective, _Probe, _problem
+
+
+def test_raw_node_force_and_poor_guide_integrate_the_same_operator():
+    H, model, _, _ = _problem(0.0)
+    x = torch.eye(4, dtype=torch.int64).reshape(2, 2, 4)
+    for policy in (
+        PositivePairMetropolis(row_offset=1.0e-8),
+        PositivePairMetropolis(pilot=PairPilot(samples=0, epsilon=100.0)),
+        PositivePairMetropolis(pilot=PairPilot(samples=32)),
+    ):
+        state = MultiState(H.space, model=model, sampling=policy, n_samples=12)
+        guide = state.draw_tuple_batch().positive
+        assert guide is not None
+        with torch.no_grad():
+            q = guide.log_density(state.model(x[:, 0]))
+            assert q.isfinite().all()
+            torch.testing.assert_close(q, guide.log_density(state.model(x[:, 1])))
+        batch = TupleBatch(
+            x,
+            q,
+            weights=q.softmax(0),
+            positive=guide,
+            guide_identity=guide.identity,
+            model_revision=state.model.version_signature(),
+        )
+        state.set_fixed_batch(batch)
+        v = _objective().evaluate(H, state, need_tangent=True)
+        assert v.loss.item() == pytest.approx(0.0, abs=1.0e-14)
+        assert v.force.item() == pytest.approx(0.5, abs=1.0e-12)
+        assert v.tangent is not None and v.target is not None
+        A = v.tangent.design_matrix()
+        assert (A.T @ A).item() == pytest.approx(1.0, abs=1.0e-12)
+        assert (A.T @ v.target).item() == pytest.approx(0.5, abs=1.0e-12)
+        state.set_fixed_batch(replace(batch, log_measure=q + 1))
+        with pytest.raises(ValueError, match="stale"):
+            _objective().evaluate(H, state)
+    logs = KramersPairedStates(H.space, _Probe(0.0), forward_returns="log")
+    invalid = MultiState(
+        H.space, model=logs, sampling=PositivePairMetropolis(row_offset=0.01), n_samples=4
+    )
+    with pytest.raises(ValueError, match="raw amplitude"):
+        _objective().evaluate(H, invalid)
+
+
+def test_frozen_conditional_guide_shared_by_audit_groups_and_replayed(tmp_path):
+    def policy():
+        return PositivePairMetropolis(pilot=PairPilot(samples=35), n_chains=8, n_discard=4)
+
+    with pytest.raises(ValueError, match="either"):
+        PositivePairMetropolis(pilot=PairPilot(), row_offset=0.01)
+    driver = _loop(policy())
+    driver.step()
+    path = tmp_path / "positive.h5"
+    save_checkpoint(driver, path, fingerprint="pilot")
+    clone = _loop(policy())
+    load_checkpoint(clone, path, fingerprint="pilot")
+    for loop in (driver, clone):
+        loop.step()
+    for a, b in zip(driver.state.model.parameters(), clone.state.model.parameters(), strict=True):
+        torch.testing.assert_close(a, b, atol=1.0e-12, rtol=1.0e-11)
+    for loop in (driver, _loop(_sampler())):
+        with pytest.raises(ValueError, match="exclude Tyler"):
+            loop.audit_kramers(seed=21, sampling=policy(), fit_multiplier=1)
+        out = loop.audit_kramers(
+            seed=1234,
+            sampling=policy(),
+            groups=4,
+            n_chains=24,
+            n_discard=4,
+            sweeps=4,
+            retain_observations=True,
+        )
+        assert out.complete and out.observations
+        assert out.diagnostics["n_fit_tuples"] == 0
+        guide = out.observations[0].batch.positive
+        assert guide is not None and guide.factor is not None
+        for group in out.observations:
+            assert group.batch.positive is guide and group.log_t is None
+        # Independent slots may coincide. A volume sampler would forbid this event.
+        x = torch.cat([g.batch.configurations for g in out.observations])
+        assert (x[:, 0] == x[:, 2]).all(1).any()
+        assert torch.isfinite(out.covariance).all()

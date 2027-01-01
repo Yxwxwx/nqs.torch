@@ -69,6 +69,13 @@ class KramersPairedStates(nn.Module):
                 raise ValueError("set forward_returns for representatives without amplitude")
             _check_module(module)
 
+    @property
+    def supports_nodal_amplitude(self) -> bool:
+        """Whether all representatives supply raw derivatives at a node."""
+        return self.forward_returns == "amplitude" or all(
+            callable(getattr(module, "amplitude", None)) for module in self.representatives
+        )
+
     def checkpoint_identity(self) -> dict[str, object]:
         """Distinguish raw and log representatives with identical tensor schemas."""
         return dict(n_pairs=self.n_pairs, forward_returns=self.forward_returns)

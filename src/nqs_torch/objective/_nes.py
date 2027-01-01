@@ -171,10 +171,9 @@ class NES:
             else nullcontext()
         )
         with scope:
-            if (
-                getattr(state.model, "kramers_paired", False)
-                and getattr(state.sampling, "mode", None) != "quaternionic"
-            ):
+            if getattr(state.model, "kramers_paired", False) and getattr(
+                state.sampling, "mode", None
+            ) not in ("quaternionic", "positive_pairs"):
                 from nqs_torch.kramers import check_kramers_hamiltonian
 
                 before_collective(check_kramers_hamiltonian, H)
@@ -256,7 +255,7 @@ class NES:
         scale_factor = self._reduction_factor(k)
 
         sampling_mode = getattr(state.sampling, "mode", "guided")
-        paired = sampling_mode == "quaternionic"
+        paired = sampling_mode in ("quaternionic", "positive_pairs")
         if paired:
             before_collective(self._check_paired, H, state)
         elif self.born_estimator == "marginal" and sampling_mode != "born":
@@ -300,11 +299,18 @@ class NES:
             counts = flat_x.new_zeros(2) if diagnostics and self.marginal_diagnostics else None
             policy = state.sampling
             primary = before_collective(
-                center_values, state, x_tuples, log_u, mirror=self.mirror_pairs
+                center_values,
+                state,
+                x_tuples,
+                log_u,
+                mirror=self.mirror_pairs,
+                guide=batch.positive,
             )
             pool = auxiliary_pool(state, batch)
             multiplier = getattr(policy, "fit_multiplier", 1)
-            solver = getattr(policy, "shape_solver", "legacy")
+            solver = getattr(
+                policy, "shape_solver", "none" if batch.positive is not None else "legacy"
+            )
             fit = fit_directions(
                 primary,
                 weights,
@@ -339,7 +345,9 @@ class NES:
                 mirror_pairs=self.mirror_pairs,
                 shape_solver=solver,
                 fit_multiplier=multiplier,
-                n_fit_tuples_local=b + (0 if pool is None else len(pool.phi)),
+                n_fit_tuples_local=0
+                if batch.positive is not None
+                else b + (0 if pool is None else len(pool.phi)),
             )
             return evaluate_subspace(
                 self,

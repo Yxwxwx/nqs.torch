@@ -22,7 +22,7 @@ from nqs_torch.objective._paired import (
     paired_marginal,
     paired_observations,
 )
-from nqs_torch.sampler import QuaternionicMetropolis
+from nqs_torch.sampler import PositivePairMetropolis, QuaternionicMetropolis
 from nqs_torch.vqs import MultiState
 
 if TYPE_CHECKING:
@@ -51,8 +51,10 @@ def audit_pairs(
 
     def options():
         policy = source.sampling if sampling is None else sampling
-        if not isinstance(policy, QuaternionicMetropolis) or not isinstance(objective, NES):
-            raise ValueError("audit_kramers requires QuaternionicMetropolis and marginal NES")
+        if not isinstance(
+            policy, (QuaternionicMetropolis, PositivePairMetropolis)
+        ) or not isinstance(objective, NES):
+            raise ValueError("audit_kramers requires a paired sampler and marginal NES")
         objective._check_paired(H, source)
         if groups < 2 or n_discard < 0 or sweeps < 1 or n_chains < 1 or n_chains % parallel.size:
             raise ValueError(
@@ -60,11 +62,33 @@ def audit_pairs(
             )
         base = index(seed)
         end = base + 2 * parallel.size * groups
-        if not 0 <= base < end <= (1 << 64) or any(
-            base <= stream.initial_seed() < end
-            for stream in (source.sampler_rng, source.estimator_rng)
-        ):
+        if not 0 <= base < end <= (1 << 64):
+            raise ValueError("invalid paired audit seed range")
+
+        def streams(s):
+            if isinstance(s, PositivePairMetropolis) and s.pilot and s.pilot.samples:
+                return (0, 0x20000000)
+            return (0, 0x40000000) if getattr(s, "fit_multiplier", 1) > 1 else (0,)
+
+        training = {source.sampler_rng.initial_seed() ^ t for t in streams(source.sampling)}
+        training.add(source.estimator_rng.initial_seed())
+        tags = (
+            streams(policy)
+            if fit_multiplier is None
+            else ((0, 0x40000000) if fit_multiplier > 1 else (0,))
+        )
+        if any(base <= (seed0 ^ tag) < end for seed0 in training for tag in tags):
             raise ValueError("use a fresh seed range disjoint from the training RNG streams")
+        if isinstance(policy, PositivePairMetropolis):
+            if shape_solver is not None or fit_multiplier is not None:
+                raise ValueError("positive pairs exclude Tyler fitting")
+            return PositivePairMetropolis(
+                row_offset=policy.row_offset,
+                pilot=policy.pilot,
+                n_chains=n_chains // parallel.size,
+                n_discard=n_discard,
+                row_jump=policy.row_jump,
+            )
         return QuaternionicMetropolis(
             beta=policy.measure.beta,
             row_floor=policy.measure.row_floor,
@@ -117,6 +141,17 @@ def audit_pairs(
             n_samples=groups * per_group,
         )
         state.finalize_memory_plan(plan)
+        if isinstance(sampler, PositivePairMetropolis):
+            pilot_rng = torch.Generator(device=device).manual_seed(
+                (seed + 2 * parallel.rank) ^ 0x20000000
+            )
+            with state.value_scope():
+                sampler._audit_guide = sampler._guide(
+                    state.space, state.model, pilot_rng, parallel, state.chunk_size
+                )
+            solver, multiplier = "none", 1
+        else:
+            solver, multiplier = sampler.shape_solver, sampler.fit_multiplier
         history = []
         probabilities = []
         rates = []
@@ -134,6 +169,7 @@ def audit_pairs(
                 batch.configurations,
                 batch.log_measure,
                 mirror=objective.mirror_pairs,
+                guide=batch.positive,
             )
             history.append(
                 KramersObservations(batch, *rows, *(extra if extra is not None else (None, None)))
@@ -145,7 +181,10 @@ def audit_pairs(
             def concatenate():
                 entries = [history[i] for i in ids]
                 data = PairedRows(
-                    *(torch.cat([getattr(g, key) for g in entries]) for key in PairedRows._fields)
+                    torch.cat([g.phi for g in entries]),
+                    torch.cat([g.action for g in entries]),
+                    torch.cat([g.scale for g in entries]),
+                    None if solver == "none" else torch.cat([g.log_t for g in entries]),
                 )
                 mass = torch.cat([probabilities[i] for i in ids]) / len(ids)
                 x = (
@@ -154,7 +193,7 @@ def audit_pairs(
                     else None
                 )
                 pool = None
-                if sampler.fit_multiplier > 1:
+                if multiplier > 1:
                     pool = FitPool(
                         torch.cat([g.fit_phi for g in entries]),
                         torch.cat([g.fit_mass for g in entries]) / len(ids),
@@ -166,8 +205,8 @@ def audit_pairs(
                 rows,
                 mass,
                 parallel,
-                solver=sampler.shape_solver,
-                multiplier=sampler.fit_multiplier,
+                solver=solver,
+                multiplier=multiplier,
                 auxiliary=pool,
                 diagnostics=pooled,
             )
@@ -191,16 +230,23 @@ def audit_pairs(
             n_chains=n_chains,
             n_discard=n_discard,
             sweeps=sweeps,
-            measure=sampler.measure.identity,
-            shape_solver=sampler.shape_solver,
-            fit_multiplier=sampler.fit_multiplier,
+            measure=sampler.guide_identity,
+            shape_solver=solver,
+            fit_multiplier=multiplier,
             n_primary_tuples=groups * per_group,
-            n_fit_tuples=groups * per_group * sampler.fit_multiplier,
+            n_fit_tuples=groups * per_group * multiplier if solver != "none" else 0,
             n_action_centers=groups
             * per_group
             * (source.n_states // 2 if objective.mirror_pairs else source.n_states),
             gram_rank=len(result.gram_eigenvalues),
         )
+        if isinstance(sampler, PositivePairMetropolis):
+            assert sampler._audit_guide is not None
+            info.update(
+                conditional_on_guide=True,
+                log_tail=sampler._audit_guide.log_tail,
+                pilot=sampler.checkpoint_config()["pilot"],
+            )
         stats = paired_statistics(
             tuple(history), phi, action, result, parallel, n_chains, min(32, sweeps - 1)
         )
