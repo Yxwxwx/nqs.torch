@@ -12,6 +12,7 @@ from nqs_torch._precision.failure import NumericalFailure, before_collective, co
 from nqs_torch.estimator import KramersAudit, KramersObservations
 from nqs_torch.estimator._cross_state import _check_measurement
 from nqs_torch.estimator._kramers import (
+    _CLUSTER_SEED_TAG,
     cluster_bootstrap,
     paired_ritz,
     paired_statistics,
@@ -84,41 +85,44 @@ def audit_pairs(
         if not 0 <= base < end <= (1 << 64):
             raise ValueError("invalid paired audit seed range")
 
-        def streams(s):
-            if isinstance(s, PositivePairMetropolis) and s.pilot and s.pilot.samples:
-                return (0, 0x20000000)
-            return (0, 0x40000000) if getattr(s, "fit_multiplier", 1) > 1 else (0,)
-
-        training = {source.sampler_rng.initial_seed() ^ t for t in streams(source.sampling)}
-        training.add(source.estimator_rng.initial_seed())
-        tags = (
-            streams(policy)
-            if fit_multiplier is None
-            else ((0, 0x40000000) if fit_multiplier > 1 else (0,))
-        )
-        if any(base <= (seed0 ^ tag) < end for seed0 in training for tag in tags):
-            raise ValueError("use a fresh seed range disjoint from the training RNG streams")
         if isinstance(policy, PositivePairMetropolis):
             if shape_solver is not None or fit_multiplier is not None:
                 raise ValueError("positive pairs exclude Tyler fitting")
-            return PositivePairMetropolis(
+            sampler = PositivePairMetropolis(
                 row_offset=policy.row_offset,
                 pilot=policy.pilot,
                 n_chains=n_chains // parallel.size,
                 n_discard=n_discard,
                 row_jump=policy.row_jump,
             )
-        return QuaternionicMetropolis(
-            beta=policy.measure.beta,
-            row_floor=policy.measure.row_floor,
-            n_chains=n_chains // parallel.size,
-            n_discard=n_discard,
-            row_jump=policy.row_jump,
-            tuple_jump=policy.tuple_jump,
-            cache_rows=policy.cache_rows,
-            shape_solver=policy.shape_solver if shape_solver is None else shape_solver,
-            fit_multiplier=policy.fit_multiplier if fit_multiplier is None else fit_multiplier,
+        else:
+            sampler = QuaternionicMetropolis(
+                beta=policy.measure.beta,
+                row_floor=policy.measure.row_floor,
+                n_chains=n_chains // parallel.size,
+                n_discard=n_discard,
+                row_jump=policy.row_jump,
+                tuple_jump=policy.tuple_jump,
+                cache_rows=policy.cache_rows,
+                shape_solver=policy.shape_solver if shape_solver is None else shape_solver,
+                fit_multiplier=policy.fit_multiplier if fit_multiplier is None else fit_multiplier,
+            )
+
+        # CPU MT19937 consumes only the low 32 seed bits. Check wrapped ranges too.
+        modulus = 1 << (32 if device.type == "cpu" else 64)
+        primary = source.sampler_rng.initial_seed()
+        training = (
+            primary,
+            primary ^ getattr(source.sampling, "_extra_seed_tag", 0),
+            source.estimator_rng.initial_seed(),
         )
+        if any(
+            ((s ^ tag) - base) % modulus < end - base
+            for s in training
+            for tag in (0, sampler._extra_seed_tag)
+        ) or any((s ^ _CLUSTER_SEED_TAG) % modulus == base % modulus for s in training):
+            raise ValueError("use a fresh seed range disjoint from the training RNG streams")
+        return sampler
 
     with (
         coordination_scope(parallel, device),
@@ -171,7 +175,7 @@ def audit_pairs(
         state.finalize_memory_plan(plan)
         if isinstance(sampler, PositivePairMetropolis):
             pilot_rng = torch.Generator(device=device).manual_seed(
-                (seed + 2 * parallel.rank) ^ 0x20000000
+                (seed + 2 * parallel.rank) ^ sampler._extra_seed_tag
             )
             with state.value_scope():
                 sampler._audit_guide = sampler._guide(

@@ -152,11 +152,14 @@ def unresolved_pairs(energies, covariance, gap_tol):
     return clusters
 
 
+_CLUSTER_SEED_TAG = 0x10000000
+
+
 def cluster_bootstrap(groups, clusters, gram, reference, refit, seed, replicates):
     """Measure whole-cluster centroids and projectors in the pooled physical metric."""
     from nqs_torch._precision.failure import NumericalFailure
 
-    rng = torch.Generator(device="cpu").manual_seed(seed ^ 0x10000000)
+    rng = torch.Generator(device="cpu").manual_seed(seed ^ _CLUSTER_SEED_TAG)
     draws = torch.randint(groups, (replicates, groups), generator=rng, device="cpu")
     chol = torch.linalg.cholesky(0.5 * (gram + gram.mH)).mH
 

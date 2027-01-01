@@ -108,7 +108,30 @@ def test_auxiliary_rows_never_receive_actions_or_change_primary_streams():
                 state.draw_tuple_batch()
 
 
+def _check_warmup_streams(loop, tag):
+    state = loop.state
+    initial = torch.Generator(device=state.device).manual_seed(
+        state.sampler_rng.initial_seed() ^ tag
+    )
+    expected = initial.get_state()
+    for seed in (991, 947):
+        primary = state.sampler_rng.get_state()
+        state.warmup_chains(2, seed=seed)
+        assert torch.equal(primary, state.sampler_rng.get_state())
+        assert torch.equal(expected, state.sampler_state.extra_rng)
+        state.warmup_chains(1)
+        assert not torch.equal(primary, state.sampler_rng.get_state())
+        assert not torch.equal(expected, state.sampler_state.extra_rng)
+        expected = state.sampler_state.extra_rng.clone()
+    if state.device.type == "cpu":
+        # CPU generators differing only in high seed bits produce the same sequence.
+        for value in (state.seed, state.seed ^ tag, state.seed ^ (1 << 28)):
+            with pytest.raises(ValueError, match="disjoint"):
+                loop.audit_kramers(seed=value + (1 << 32))
+
+
 def test_fit_chains_survive_checkpoint_replay_and_audit_overrides(tmp_path):
+    _check_warmup_streams(_loop(_sampler(2)), 1 << 30)
     loop = _loop(_sampler(2))
     loop.step()
     path = tmp_path / "paired.h5"

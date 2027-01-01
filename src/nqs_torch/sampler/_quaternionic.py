@@ -58,6 +58,13 @@ class _PairChains(Protocol):
     guide_identity: str
     diagnostics: dict[str, Any]
 
+    @property
+    def _extra_seed_tag(self) -> int:
+        if getattr(self, "fit_multiplier", 1) > 1:
+            return 0x40000000
+        pilot = getattr(self, "pilot", None)
+        return 0x20000000 if pilot and pilot.samples else 0
+
     def sample_tuples(
         self,
         space: Space,
@@ -76,8 +83,7 @@ class _PairChains(Protocol):
         if not isinstance(walkers, TupleSamplerState):
             raise ValueError("expected paired tuple walkers")
         extra = getattr(self, "fit_multiplier", 1) - 1
-        pilot = getattr(self, "pilot", None)
-        needs_stream = bool(extra or (pilot and pilot.samples))
+        needs_stream = bool(self._extra_seed_tag)
         if walkers.needs_burn_in:
             extra = 0
             needs_stream = False
@@ -263,8 +269,9 @@ class QuaternionicMetropolis(_PairChains):
         # An independent bank of chains, with the same sweep schedule as the primary.
         aux = copy(self)
         aux.n_chains *= extra
-        aux._group_seeds = tuple(s ^ 0x40000000 for s in self._group_seeds)
-        rng = _extra_stream(generator, state, 0x40000000)
+        tag = self._extra_seed_tag
+        aux._group_seeds = tuple(s ^ tag for s in self._group_seeds)
+        rng = _extra_stream(generator, state, tag)
         fit, walkers = aux._draw(
             space,
             family,

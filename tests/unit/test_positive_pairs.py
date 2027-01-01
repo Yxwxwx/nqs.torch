@@ -10,7 +10,7 @@ from nqs_torch.models import KramersPairedStates
 from nqs_torch.sampler import PairPilot, PositivePairMetropolis, TupleBatch
 from nqs_torch.vqs import MultiState
 
-from .test_pair_budgets import _loop, _sampler
+from .test_pair_budgets import _check_warmup_streams, _loop, _sampler
 from .test_paired_nes import _objective, _Probe, _problem
 
 
@@ -71,6 +71,7 @@ def test_frozen_conditional_guide_shared_by_audit_groups_and_replayed(tmp_path):
 
     with pytest.raises(ValueError, match="either"):
         PositivePairMetropolis(pilot=PairPilot(), row_offset=0.01)
+    _check_warmup_streams(_loop(policy()), 1 << 29)
     driver = _loop(policy())
     driver.step()
     path = tmp_path / "positive.h5"

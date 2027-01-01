@@ -194,14 +194,14 @@ class PositivePairMetropolis(_PairChains):
     ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Draw rank-local ordered tuples with the product log density."""
         with _scope(parallel, generator.device):
-            separate = bool(self.pilot and self.pilot.samples and self._audit_guide is None)
+            tag = self._extra_seed_tag if self._audit_guide is None else 0
             if (
                 state is not None
                 and not state.needs_burn_in
-                and (state.extra_rng is not None) != separate
+                and (state.extra_rng is not None) != bool(tag)
             ):
                 raise ValueError("positive sampler requires matching pilot RNG state")
-            rng = _extra_stream(generator, state, 0x20000000) if separate else generator
+            rng = _extra_stream(generator, state, tag) if tag else generator
             guide = self._audit_guide or self._guide(space, family, rng, parallel, chunk_size)
             batch, new = before_collective(
                 self._draw,
@@ -215,7 +215,7 @@ class PositivePairMetropolis(_PairChains):
                 _warmup,
                 guide,
             )
-            if separate and new is not None:
+            if tag and new is not None:
                 new = replace(new, extra_rng=rng.get_state())
             return batch, new
 

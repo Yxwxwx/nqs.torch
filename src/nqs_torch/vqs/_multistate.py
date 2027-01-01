@@ -270,6 +270,23 @@ class MultiState:
                     if isinstance(self.sampler_state, TupleSamplerState)
                     else None
                 )
+                # A seeded warmup moves walkers without advancing the training fit or pilot.
+                saved = None
+                tag = getattr(self.sampling, "_extra_seed_tag", 0) if seed is not None else 0
+                if tag:
+
+                    def initial(rng):
+                        return (
+                            torch.Generator(device=self.device)
+                            .manual_seed(rng.initial_seed() ^ tag)
+                            .get_state()
+                        )
+
+                    if st is not None and st.extra_rng is not None:
+                        saved = st.extra_rng
+                        st = replace(st, extra_rng=initial(generator))
+                    else:
+                        saved = initial(self.sampler_rng)
                 new_st, info = warmup_tuples(
                     self.space,
                     self.model,
@@ -279,6 +296,8 @@ class MultiState:
                     parallel=self.parallel,
                     chunk_size=self.chunk_size,
                 )
+                if saved is not None and new_st is not None:
+                    new_st = replace(new_st, extra_rng=saved)
                 self.sampler_state = new_st
                 return info
             warmup_measure: (
