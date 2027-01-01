@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, replace
+from math import isfinite
 from typing import Any, ClassVar, Protocol, Self
 
 import torch
@@ -130,6 +131,22 @@ class MeasureBatch(_MeasuredBatch):
 
 
 @dataclass(frozen=True)
+class QuaternionicMeasure:
+    """Frozen parameters of the pair-volume law, in the physical amplitude gauge."""
+
+    beta: float = 0.0
+    row_floor: float = 1e-8
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.beta <= 1 or not isfinite(self.row_floor) or self.row_floor <= 0:
+            raise ValueError("require 0 <= beta <= 1 and a positive finite row_floor")
+
+    @property
+    def identity(self) -> str:
+        return f"quaternionic:{float(self.beta).hex()}:{float(self.row_floor).hex()}"
+
+
+@dataclass(frozen=True)
 class TupleBatch(_MeasuredBatch):
     """Rank-local NES tuple configurations [B, K, L] with a frozen measure log u(X).
 
@@ -138,6 +155,7 @@ class TupleBatch(_MeasuredBatch):
     """
 
     _ndim = 3
+    quaternionic: QuaternionicMeasure | None = None
 
     @property
     def n_tuples(self) -> int:
@@ -226,6 +244,7 @@ class TupleBatch(_MeasuredBatch):
             else self.proposal_log_prob[first],
             guide_identity=self.guide_identity,
             model_revision=self.model_revision,
+            quaternionic=self.quaternionic,
             n_draws_local=self.n_draws_local or b,
             n_draws_global=self.n_draws_global,
         )

@@ -7,6 +7,7 @@ from nqs_torch.hilbert import Space
 
 from ._ar_born import AutoregressiveBorn
 from ._autoregressive import AutoregressiveSampler
+from ._batches import QuaternionicMeasure
 from ._born import born_log_marginal_bound
 from ._exact import ExactSampler
 from ._gfmc import fixed_node_step
@@ -26,6 +27,7 @@ from ._multistate import (
     TupleBatch,
     TupleSamplerState,
 )
+from ._quaternionic import QuaternionicMetropolis
 from ._state import SampleBatch, Sampler
 
 
@@ -66,6 +68,8 @@ __all__ = [
     "MetropolisSampler",
     "NESMetropolis",
     "ParallelTempering",
+    "QuaternionicMeasure",
+    "QuaternionicMetropolis",
     "SampleBatch",
     "Sampler",
     "SamplerState",
