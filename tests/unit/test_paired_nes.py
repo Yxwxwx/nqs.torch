@@ -135,3 +135,47 @@ def test_one_sided_action_chunk_boundaries_and_constant_shift():
         a = v.tangent.design_matrix()
         torch.testing.assert_close(a.T @ a, design.T @ design, atol=1e-10, rtol=1e-10)
         torch.testing.assert_close(a.T @ v.target, ref.force, atol=1e-10, rtol=1e-10)
+
+
+def test_frozen_measurement_refits_raw_groups_without_touching_training():
+    from nqs_torch.driver import ExcitedVMC
+
+    H, model, sampler, state = _problem(0.3)
+    loop = ExcitedVMC(
+        H,
+        state=state,
+        objective=_objective(),
+        optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
+    )
+    state.draw_tuple_batch()
+    saved = state.sampler_state
+    streams = (state.sampler_rng, state.estimator_rng)
+    before = [s.get_state() for s in streams]
+    audit = loop.audit_kramers(
+        seed=820, groups=4, n_chains=6, n_discard=3, sweeps=4, retain_observations=True
+    )
+    assert state.sampler_state is saved and model.training and loop.iteration == 0
+    assert all(torch.equal(s.get_state(), old) for s, old in zip(streams, before, strict=True))
+    assert audit.observations and len(audit.observations) == 4 and not len(audit.gaps)
+    assert audit.mixing[0].draws == 96 and audit.mixing[0].chains == 24
+    assert audit.raw_splittings.max() < 1e-12
+
+    # A physical row x contributes r/q to S and (f*Hf)/q to F in the analytic branch.
+    def estimate(drop):
+        occupied = torch.cat(
+            [
+                obs.batch.configurations[:, 0, :2].sum(-1).bool()
+                for i, obs in enumerate(audit.observations or ())
+                if i != drop
+            ]
+        )
+        r = np.where(occupied, 1.0, 0.09)
+        q = r / (r + 1e-8) ** sampler.measure.beta
+        return np.sum(np.where(occupied, 0.075, 0.165) / q) / np.sum(r / q)
+
+    replicas = np.array([estimate(i) for i in range(4)])
+    assert audit.energies.item() == pytest.approx(estimate(None), abs=1.0e-12)
+    np.testing.assert_allclose(audit.jackknife_values[:, 0], replicas, atol=1.0e-12, rtol=0)
+    assert audit.covariance.item() == pytest.approx(3 * replicas.var(), abs=1.0e-12)
+    with pytest.raises(ValueError, match="disjoint"):
+        loop.audit_kramers(seed=state.seed)

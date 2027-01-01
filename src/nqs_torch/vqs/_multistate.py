@@ -39,6 +39,7 @@ from nqs_torch.sampler import (
     MeasureBatch,
     MeasureSamplerState,
     NESMetropolis,
+    QuaternionicMeasure,
     TupleBatch,
     TupleSamplerState,
 )
@@ -84,7 +85,7 @@ class MultiState:
         self.parallel = parallel
         resolved_device = model_device(self.model, device)
         self.memory: MemoryPolicy | None = _device_policy(memory, resolved_device)
-        self.requested_chunk_size = chunk_size
+        self.requested_chunk_size: int | Literal["auto"] = chunk_size
         self.chunk_size: int = _resource_limit(
             chunk_size,
             1024,
@@ -119,9 +120,17 @@ class MultiState:
         )
         if parallel.group is not None:
             regions = None if self._values is None else self._values.report()["effective"]
-            different = regions != parallel.broadcast_object(regions)
-            if parallel.max_(torch.tensor(int(different), device=self.device)):
-                raise ValueError("all ranks must agree on value precision")
+            paired = getattr(sampling, "mode", None) == "quaternionic"
+            measure = getattr(sampling, "measure", None) if paired else None
+            settings = (regions, paired, measure, self.n_states)
+            if parallel.max_(
+                torch.tensor(
+                    int(settings != parallel.broadcast_object(settings)), device=self.device
+                )
+            ):
+                raise ValueError(
+                    "all ranks must agree on value precision, state count and quaternionic measure"
+                )
         self.seed: int = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng: torch.Generator = torch.Generator(device=resolved_device).manual_seed(
@@ -538,9 +547,33 @@ class MultiState:
             f"sampling policy {type(self.sampling).__name__} does not provide physical MeasureBatch sampling"
         )
 
+    def _validate_tuple(self, batch: TupleBatch) -> None:
+        if getattr(self.sampling, "mode", None) != "quaternionic":
+            if batch.quaternionic is not None or (batch.guide_identity or "").startswith(
+                "quaternionic:"
+            ):
+                raise ValueError("a quaternionic batch requires the matching paired sampler")
+            return
+        from nqs_torch.sampler._quaternionic import _representatives
+
+        measure = getattr(self.sampling, "measure", None)
+        if (
+            not isinstance(measure, QuaternionicMeasure)
+            or batch.quaternionic != measure
+            or batch.guide_identity != measure.identity
+        ):
+            raise ValueError("mismatched quaternionic sampling measure")
+        if batch.model_revision != self.model.version_signature():
+            raise ValueError("stale Kramers batch model revision")
+        if batch.n_states != self.n_states or not getattr(self.model, "kramers_paired", False):
+            raise ValueError("Kramers tuple does not match the paired model")
+        self.space.check(batch.configurations.flatten(0, 1))
+        _representatives(batch.configurations)
+
     def draw_tuple_batch(self) -> TupleBatch:
         """Draw an NES [B, K, L] TupleBatch from a tuple sampler or a fixed batch."""
         if self._fixed_tuple_batch is not None:
+            before_collective(self._validate_tuple, self._fixed_tuple_batch)
             return self._fixed_tuple_batch
         from nqs_torch.gradient._amplitude import RealParameterLayout
 
@@ -565,7 +598,11 @@ class MultiState:
                     chunk_size=self.chunk_size,
                     **options,
                 )
-            batch = replace(batch, model_revision=rev)
+            if getattr(self.sampling, "mode", None) == "quaternionic":
+                before_collective(self._validate_tuple, batch)
+            else:
+                self._validate_tuple(batch)
+                batch = replace(batch, model_revision=rev)
             self.sampler_state = new_st
             return batch
         raise TypeError(

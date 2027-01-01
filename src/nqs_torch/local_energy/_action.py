@@ -251,6 +251,7 @@ def _apply_operator(
     neighbor_extra_bytes=0,
     draw_schedule=None,
     share=None,
+    event_counts=None,
 ):
     validate_execution(execution)
     if method not in ("exact", "semistochastic", "systematic", "direct"):
@@ -414,6 +415,13 @@ def _apply_operator(
                 )
                 del strong, weak
                 nbr_states = states.movedim(0, -1) if packed is not None else states
+
+        if event_counts is not None:
+            # Count nonzero emitted terms, excluding packed padding. A compressed
+            # weak edge represents a single contribution with its multiplicity.
+            nonzero = values.count_nonzero()
+            strong_count = (values.abs() >= threshold).sum() if use_semi else nonzero
+            event_counts.add_(torch.stack((strong_count, nonzero - strong_count)))
 
         if not grad_enabled:
             with _inference_workspace(inference_budget):

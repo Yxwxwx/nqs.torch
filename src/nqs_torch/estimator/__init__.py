@@ -24,6 +24,7 @@ from ._cross_state import (
 )
 from ._density import OneBodyDensity
 from ._distribution import ConfigurationDistribution
+from ._kramers import KramersAudit, KramersObservations
 from ._lanczos import (
     LanczosWavefunction,
     OneStepLanczos,
@@ -46,6 +47,8 @@ from ._spin import OneBodyOperator, SpinCorrelationOperator, SpinSquaredOperator
 __all__ = [
     "ConfigurationDistribution",
     "GeneralizedRitzResult",
+    "KramersAudit",
+    "KramersObservations",
     "LanczosWavefunction",
     "LocalEnergyEstimator",
     "ModelSpaceRefinement",

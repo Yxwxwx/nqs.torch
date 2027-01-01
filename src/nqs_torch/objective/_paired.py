@@ -10,7 +10,7 @@ from nqs_torch.kramers import _check_space, _paired_rows, check_kramers_hamilton
 from nqs_torch.local_energy._action import _apply_operator
 from nqs_torch.memory import _inference_workspace
 from nqs_torch.sampler import QuaternionicMeasure
-from nqs_torch.sampler._quaternionic import _density, _representatives
+from nqs_torch.sampler._quaternionic import _density
 
 from ._marginal import marginal_rows
 
@@ -35,22 +35,8 @@ def check_pair_policy(H, state):
     _check_space(state.space, state.n_states // 2)
 
 
-def check_pair_batch(state, batch, revision):
-    if (
-        batch.quaternionic != state.sampling.measure
-        or batch.guide_identity != batch.quaternionic.identity
-    ):
-        raise ValueError("mismatched quaternionic sampling measure")
-    if batch.model_revision != revision:
-        raise ValueError("stale Kramers batch model revision")
-    if batch.n_states != state.n_states:
-        raise ValueError("Kramers tuple width does not match the model")
-    state.space.check(batch.configurations.flatten(0, 1))
-    _representatives(batch.configurations)
-
-
 @torch.no_grad()
-def paired_observations(H, state, x, log_measure, *, mirror=True):
+def paired_observations(H, state, x, log_measure, *, mirror=True, event_counts=None):
     """Use a common physical gauge for the two rows, before changing measure."""
     b, d, sites = x.shape
     centers = x[:, ::2] if mirror else x
@@ -84,6 +70,7 @@ def paired_observations(H, state, x, log_measure, *, mirror=True):
             generator=state.estimator_rng,
             neighbor_chunk_size=state._neighbor_chunk_size,
             neighbor_extra_bytes=state._neighbor_extra_bytes,
+            event_counts=event_counts,
         )
     values = cast(torch.Tensor, action).reshape(b, width, d)
     if mirror:

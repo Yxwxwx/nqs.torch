@@ -14,7 +14,7 @@ import torch
 from nqs_torch._dispatch import initial_moment_scope
 from nqs_torch._precision.failure import NumericalFailure, before_collective, coordination_scope
 from nqs_torch.distributed import SampleParallel
-from nqs_torch.estimator import SpectrumAudit
+from nqs_torch.estimator import KramersAudit, SpectrumAudit
 from nqs_torch.estimator._audit import _AuditOptions, _AuditSampling
 from nqs_torch.gradient._amplitude import FrozenSnapshot
 from nqs_torch.hamiltonian._providers import _ActionOperator
@@ -34,6 +34,7 @@ from ._loop import (
 
 if TYPE_CHECKING:
     from nqs_torch.gradient._amplitude import AmplitudeTangentOperator
+    from nqs_torch.local_energy._action import ActionMethod
     from nqs_torch.objective import ExcitedObjective
     from nqs_torch.optimizer import SR, MatrixFreeSR, MinSR
     from nqs_torch.optimizer._excited_solver import _TangentSolver
@@ -528,6 +529,38 @@ class ExcitedVMC[O: ExcitedObjective]:
         """Measure frozen physical roots with a separate RNG. See ``audit_subspace``."""
         return audit_state(
             self.H, self.state, sampling=sampling, n_samples=n_samples, seed=seed, **options
+        )
+
+    def audit_kramers(
+        self,
+        *,
+        seed: int,
+        groups: int = 12,
+        n_chains: int = 96,
+        n_discard: int = 40,
+        sweeps: int = 8,
+        action_method: ActionMethod | None = None,
+        retain_observations: bool = False,
+    ) -> KramersAudit:
+        """Measure a frozen paired NES with fresh chains and delete-one-group refits.
+
+        Each group has n_chains global walkers split equally across workers.
+        Reserve 2 * groups * world_size consecutive seeds starting at seed.
+        The default action matches training. 'exact' sums only sampled bra rows.
+        """
+        from ._kramers_audit import audit_pairs
+
+        return audit_pairs(
+            self.H,
+            self.state,
+            self.objective,
+            seed=seed,
+            groups=groups,
+            n_chains=n_chains,
+            n_discard=n_discard,
+            sweeps=sweeps,
+            action_method=action_method,
+            retain_observations=retain_observations,
         )
 
     def run(

@@ -35,7 +35,7 @@ from ._nes_born import evaluate_born
 from ._nes_common import TupleAction
 from ._nes_guided import evaluate_guided
 from ._nes_subspace import evaluate_subspace
-from ._paired import check_pair_batch, check_pair_policy, paired_marginal, paired_observations
+from ._paired import check_pair_policy, paired_marginal, paired_observations
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 if TYPE_CHECKING:
@@ -164,6 +164,13 @@ class NES:
             else nullcontext()
         )
         with scope:
+            if (
+                getattr(state.model, "kramers_paired", False)
+                and getattr(state.sampling, "mode", None) != "quaternionic"
+            ):
+                from nqs_torch.kramers import check_kramers_hamiltonian
+
+                before_collective(check_kramers_hamiltonian, H)
             if getattr(state.sampling, "is_exact_sum", False):
                 return self._evaluate_fullsum(H, state, need_tangent=need_tangent)
             return self._evaluate_mc(H, state, need_tangent=need_tangent, diagnostics=diagnostics)
@@ -217,6 +224,20 @@ class NES:
             need_tangent,
         )
 
+    def _check_paired(self, H, state) -> None:
+        self._reduction_factor(state.n_states)
+        if (
+            self.born_estimator != "marginal"
+            or self.energy_reduction != "mean"
+            or self.root_weights is not None
+            or self.adaptive_draws
+            or self.coalesce_tuples
+        ):
+            raise ValueError(
+                "quaternionic sampling requires equal-weight marginal NES with mean reduction, fixed draws and unmerged tuples"
+            )
+        check_pair_policy(H, state)
+
     def _evaluate_mc(
         self, H: _ActionOperator, state: MultiState, *, need_tangent: bool, diagnostics: bool
     ) -> ObjectiveEvaluation:
@@ -230,17 +251,7 @@ class NES:
         sampling_mode = getattr(state.sampling, "mode", "guided")
         paired = sampling_mode == "quaternionic"
         if paired:
-            if (
-                self.born_estimator != "marginal"
-                or self.energy_reduction != "mean"
-                or self.root_weights is not None
-                or self.adaptive_draws
-                or self.coalesce_tuples
-            ):
-                raise ValueError(
-                    "quaternionic sampling requires equal-weight marginal NES with mean reduction, fixed draws and unmerged tuples"
-                )
-            before_collective(check_pair_policy, H, state)
+            before_collective(self._check_paired, H, state)
         elif self.born_estimator == "marginal" and sampling_mode != "born":
             raise ValueError("marginal NES requires Born sampling")
         adapt = (
@@ -249,12 +260,6 @@ class NES:
         if adapt and state.action_method != "systematic":
             raise ValueError("adaptive_draws requires systematic sampling for weak edges")
         raw_batch = state.draw_tuple_batch()
-        if paired:
-            before_collective(check_pair_batch, state, raw_batch, layout.version_signature())
-        elif raw_batch.quaternionic is not None or (raw_batch.guide_identity or "").startswith(
-            "quaternionic:"
-        ):
-            raise ValueError("a quaternionic batch requires the matching paired sampler")
         batch = raw_batch
         if self.coalesce_tuples and sampling_mode == "born":
             batch = before_collective(
@@ -277,8 +282,15 @@ class NES:
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
         if paired:
+            counts = flat_x.new_zeros(2) if diagnostics and self.marginal_diagnostics else None
             rows = before_collective(
-                paired_observations, H, state, x_tuples, log_u, mirror=self.mirror_pairs
+                paired_observations,
+                H,
+                state,
+                x_tuples,
+                log_u,
+                mirror=self.mirror_pairs,
+                event_counts=counts,
             )
             phi, action, scales, info = paired_marginal(
                 rows,
@@ -286,6 +298,9 @@ class NES:
                 parallel,
                 diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
             )
+            if counts is not None:
+                strong, weak = counts.tolist()
+                info.update(strong_events_local=strong, weak_events_local=weak)
             info.update(
                 n_action_centers_local=b * (k // 2 if self.mirror_pairs else k),
                 mirror_pairs=self.mirror_pairs,
