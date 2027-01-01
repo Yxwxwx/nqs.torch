@@ -384,9 +384,10 @@ class QuaternionicMetropolis(_PairChains):
                     whole < self.tuple_jump, fresh, torch.where(change, single, x)
                 )
                 if self.cache_rows and k > 1:
-                    changed = (change | (whole < self.tuple_jump)).squeeze(2)
-                    proposed = logs.clone()
-                    proposed[changed] = evaluate(proposal[changed])
+                    # Reuse one compact index for both the gather and the scatter.
+                    changed = (change | (whole < self.tuple_jump)).flatten().nonzero().flatten()
+                    values = evaluate(proposal.flatten(0, 1).index_select(0, changed))
+                    proposed = logs.flatten(0, 1).index_copy(0, changed, values).view_as(logs)
                     trial = _density(self.measure, proposal, proposed)[0]
                 else:
                     proposed, trial = target(proposal)
