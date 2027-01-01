@@ -130,14 +130,10 @@ class MultiState:
                 self.n_states,
                 getattr(sampling, "n_rethermalize", None) if paired else None,
             )
-            if parallel.max_(
-                torch.tensor(
-                    int(settings != parallel.broadcast_object(settings)), device=self.device
-                )
-            ):
-                raise ValueError(
-                    "all ranks must agree on value precision, state count and quaternionic measure"
-                )
+            self._check_parallel_settings(
+                settings,
+                "all ranks must agree on value precision, state count and quaternionic measure",
+            )
         self.seed: int = index(seed)
         seed_rank = (self.seed + 2 * parallel.rank) % (1 << 64)
         self.sampler_rng: torch.Generator = torch.Generator(device=resolved_device).manual_seed(
@@ -151,6 +147,11 @@ class MultiState:
         self._row_graph = None
         self._fixed_measure_batch: MeasureBatch | None = None
         self._fixed_tuple_batch: TupleBatch | None = None
+
+    def _check_parallel_settings(self, settings: object, message: str) -> None:
+        mismatch = settings != self.parallel.broadcast_object(settings)
+        if self.parallel.max_(torch.tensor(int(mismatch), device=self.device)):
+            raise ValueError(message)
 
     @property
     def n_states(self) -> int:
@@ -617,8 +618,16 @@ class MultiState:
     def draw_tuple_batch(self) -> TupleBatch:
         """Draw an NES [B, K, L] TupleBatch from a tuple sampler or a fixed batch."""
         if self._fixed_tuple_batch is not None:
-            before_collective(self._validate_tuple, self._fixed_tuple_batch)
-            return self._fixed_tuple_batch
+            batch = self._fixed_tuple_batch
+            before_collective(self._validate_tuple, batch)
+            guide = batch.positive
+            if guide is not None and self.parallel.group is not None:
+                # Same pilot options do not imply the same unknown normalization.
+                factor = None if guide.factor is None else guide.factor.tolist()
+                self._check_parallel_settings(
+                    (guide.log_tail, factor), "all ranks must replay the same frozen pair guide"
+                )
+            return batch
         from nqs_torch.gradient._amplitude import RealParameterLayout
 
         rev = RealParameterLayout(self.model).version_signature()
