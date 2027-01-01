@@ -158,3 +158,11 @@ def test_paired_gauges_hole_initialization_and_shared_weights():
         KramersAdaptedNNBF(space, n_pairs=2).initialize_holes()
     with pytest.raises(MemoryError):
         KramersAdaptedNNBF(space, n_pairs=2, memory_budget_bytes=12).amplitude(x)
+
+    class TinyLog(nn.Module):
+        def forward(self, x):
+            return torch.complex(-910.0 + x[:, 0].double(), x[:, 1].double() * 0.2)
+
+    tiny = KramersPairedStates(space, TinyLog(), forward_returns="log")
+    assert tiny(x).real.isfinite().all()
+    torch.testing.assert_close(tiny.amplitude(x, log_scale=-910.0), (tiny(x) + 910.0).exp())

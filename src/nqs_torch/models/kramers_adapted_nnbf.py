@@ -55,8 +55,9 @@ class KramersPairedStates(nn.Module):
         if not self.representatives:
             raise ValueError("provide at least one representative")
         count = getattr(representatives, "n_states", 1) if shared else len(self.representatives)
-        self.n_pairs = index(count if n_pairs is None else n_pairs)
-        _check_space(space, self.n_pairs)
+        pairs = count if n_pairs is None else n_pairs
+        _check_space(space, pairs)
+        self.n_pairs = index(pairs)
         if not shared and self.n_pairs != count:
             raise ValueError("expected one module per representative")
         self.n_states = 2 * self.n_pairs
@@ -68,36 +69,63 @@ class KramersPairedStates(nn.Module):
                 raise ValueError("set forward_returns for representatives without amplitude")
             _check_module(module)
 
-    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
-        """Evaluate both orientations in one call per module, in the requested column gauges."""
+    def _columns(self, x, scale):
         check_shape(x, len(self.space.dims))
         tx, sign = time_reverse(x)
         rows = torch.cat((x, tx))
-        scale = log_scale_axes(log_scale, len(x), self.n_states, x.device).expand(
-            len(x), self.n_states
-        )
-        shifts = torch.cat((scale[:, ::2], scale[:, 1::2]))
-        parts = []
         width = self.n_pairs if len(self.representatives) == 1 else 1
-        for module, shift in zip(self.representatives, shifts.split(width, 1), strict=True):
+        parts = []
+        for i, module in enumerate(self.representatives):
             raw = getattr(module, "amplitude", None)
-            values = module(rows) if raw is None else raw(rows, log_scale=0.0)
+            shift = None if scale is None else scale[:, i * width : (i + 1) * width]
+            if raw is None:
+                values = module(rows)
+            elif shift is not None and getattr(module, "amplitude_supports_matrix_scale", False):
+                values = raw(rows, log_scale=shift)
+                shift = None
+            elif (
+                shift is not None
+                and width == 1
+                and getattr(module, "amplitude_supports_row_scale", False)
+            ):
+                values = raw(rows, log_scale=shift[:, 0])
+                shift = None
+            else:
+                values = raw(rows, log_scale=0.0)
             if values.ndim == 1 and width == 1:
                 values = values[:, None]
-            if values.shape != shift.shape or values.device != x.device:
+            if values.shape != (len(rows), width) or values.device != x.device:
                 raise ValueError(
                     "representatives must return one column per pair on the input device"
                 )
             if raw is None and self.forward_returns == "log":
-                parts.append(amplitude_from_logs(values, shift))
-            else:
-                parts.append(scale_amplitude(values, -shift))
-        a, b = torch.cat(parts, 1).chunk(2)
-        return torch.stack((a, -sign[:, None] * b.conj()), -1).flatten(1).to(torch.complex128)
+                if shift is not None:
+                    values = amplitude_from_logs(values, shift)
+            elif scale is None:
+                values = signed_log(values, 0.0)
+            elif shift is not None:
+                values = scale_amplitude(values, -shift)
+            parts.append(values)
+        a, b = torch.cat(parts, 1).to(torch.complex128).chunk(2)
+        if scale is None:
+            # Transform only the phase. A nonzero log-only row may lie below exp's range.
+            phase = (-sign[:, None] * (-1j * b.imag).exp()).angle()
+            b = torch.complex(b.real, phase.masked_fill(b.real.isneginf(), 0.0))
+            a = torch.complex(a.real, a.imag.masked_fill(a.real.isneginf(), 0.0))
+        else:
+            b = -sign[:, None] * b.conj()
+        return torch.stack((a, b), -1).flatten(1)
+
+    def amplitude(self, x: torch.Tensor, *, log_scale: float | torch.Tensor = 0.0) -> torch.Tensor:
+        """Evaluate both orientations in one call per module, in the requested column gauges."""
+        scale = log_scale_axes(log_scale, len(x), self.n_states, x.device).expand(
+            len(x), self.n_states
+        )
+        return self._columns(x, torch.cat((scale[:, ::2], scale[:, 1::2])))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        values = self.amplitude(x)
-        return signed_log(values, 0.0)
+        """Return physical complex log amplitudes in adjacent order."""
+        return self._columns(x, None)
 
 
 class KramersAdaptedNNBF(nn.Module):

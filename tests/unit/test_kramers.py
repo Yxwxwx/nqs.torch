@@ -7,7 +7,9 @@ import pytest
 import torch
 
 from nqs_torch import HamiltonianDriver
+from nqs_torch.hilbert import Q, Space
 from nqs_torch.kramers import check_kramers_hamiltonian, time_reverse
+from nqs_torch.models import KramersAdaptedNNBF
 
 
 def _qc(h, g, electrons=3):
@@ -45,3 +47,10 @@ def test_creation_string_phases_and_broken_time_reversal():
         check_kramers_hamiltonian(_qc(0 * h, g))
     with pytest.raises(ValueError, match="odd N"):
         check_kramers_hamiltonian(_qc(0 * h, 0 * g, 2))
+
+    groups = ("U1Fermi", "U1")
+    empty, up, down = [Q(*v, groups=groups) for v in ((0, 0), (1, 1), (1, -1))]
+    sites = [[empty, up], [empty, down]] * 3
+    for sector in (Space(sites, sector={0: 3, 1: 1}), Space(sites[:-1], sector={0: 3})):
+        with pytest.raises(ValueError, match="odd N"):
+            KramersAdaptedNNBF(sector, n_pairs=1)
