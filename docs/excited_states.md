@@ -1,6 +1,6 @@
 # Excited States and Multi-State VMC
 
-[简体中文](zh/excited_states.md) · [Documentation](README.md) · [Example](../examples/nes_sa_nnbf.py)
+[简体中文](zh/excited_states.md) · [Documentation](README.md) · [Example](../examples/nes_sa_nnbf.py) · [Kramers doublets](kramers.md)
 
 `nqs.torch` provides an ansatz-agnostic excited-state framework for lattice and electronic-structure Hamiltonians, supporting three variational routes on one shared multi-state infrastructure:
 

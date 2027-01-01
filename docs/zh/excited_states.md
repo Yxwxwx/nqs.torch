@@ -1,6 +1,6 @@
 # 激发态与多态 VMC
 
-[English](../excited_states.md) · [技术文档](README.md) · [示例](../../examples/nes_sa_nnbf.py)
+[English](../excited_states.md) · [技术文档](README.md) · [示例](../../examples/nes_sa_nnbf.py) · [Kramers 双重态](kramers.md)
 
 `nqs.torch` 提供与具体 ansatz 解耦的格点与电子结构激发态求解框架，在同一多态基础设施上支持三条变分路线：
 

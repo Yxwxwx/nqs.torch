@@ -19,6 +19,7 @@ All 24 standalone scripts in `examples/` run out of the box on CPU (and automati
 | RHF, UHF, GHF, and relativistic DHF Hamiltonians from PySCF | [qc_hamiltonian.py](../examples/qc_hamiltonian.py) | `pyscf` |
 | Spin-adapted `SpinAdaptedNNBF` ground-state VMC | [spin_adapted_vmc.py](../examples/spin_adapted_vmc.py) | `pyscf` |
 | Multi-state excited VMC (`NES`, root-weighted `NES`, marginal Born `NES`, `JointPenalty`) | [nes_sa_nnbf.py](../examples/nes_sa_nnbf.py) · [weighted_nes.py](../examples/weighted_nes.py) · [marginal_nes.py](../examples/marginal_nes.py) · [nes_ablation.py](../examples/nes_ablation.py) · [joint_penalty.py](../examples/joint_penalty.py) | `pyscf` (`nes_sa_nnbf`, `weighted_nes`, or `--input FCIDUMP`) |
+| Odd-electron Kramers doublets and marginal NES | [kramers_marginal_nes.py](../examples/kramers_marginal_nes.py) | `pyscf` for `--h2s` only |
 | Finite-group symmetry projection (lattice momentum, `AbelianPG` & spin-flip) | [symmetry_projected.py](../examples/symmetry_projected.py) · [symmetry_projected_qc.py](../examples/symmetry_projected_qc.py) | — |
 | Opt-in post-VMC refinement (`OneStepLanczos`, `ModelSpaceRefinement`) | [one_step_lanczos.py](../examples/one_step_lanczos.py) · [model_space_refinement.py](../examples/model_space_refinement.py) | — |
 | Autoregressive ground-state VMC (`Transformer`, `RNN`, `MPSRNN`) | [autoregressive_vmc.py](../examples/autoregressive_vmc.py) | `tensor-network` (`--model mps-rnn` only) |
@@ -56,6 +57,7 @@ All 24 standalone scripts in `examples/` run out of the box on CPU (and automati
 | Sector-aware Metropolis proposals, `ParallelTempering`, Born draws, and chain diagnostics | [Samplers](sampler.md) |
 | Ground-state `VMC`, `SR` / `MinSR` / `MatrixFreeSR`, `AdamSR` / `MARCH` / `DIIS`, and CI-VMC | [Variational Monte Carlo](vmc.md) |
 | Practical excited states: **Marginal NES**, `AutoregressiveBorn`, `DirectAR`, `OverlapPenalty`, & `JointPenalty` | [Excited states and multi-state VMC](excited_states.md) |
+| KA-NNBF, paired volume sampling and pooled Ritz measurements | [Kramers doublets](kramers.md) |
 | Independent scientific auditing (`vmc.audit`), block-jackknife CIs, gaps, & root tracking | [Independent scientific auditing](audit.md) |
 | Opt-in single-state one-step Lanczos post-processing (`OneStepLanczos`) | [One-step Lanczos post-processing](one_step_lanczos.md) |
 | Opt-in model-space Rayleigh–Ritz readout (`ModelSpaceRefinement`) | [Model-space refinement](model_space_refinement.md) |
