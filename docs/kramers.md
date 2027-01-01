@@ -45,14 +45,31 @@ import torch
 # Given the 3e/8 spinor H in the example, on one worker
 model = KramersAdaptedNNBF(H.space, n_pairs=2, hidden_sizes=(12,), n_orbital_sets=2)
 model.initialize_holes()
-sampler = QuaternionicMetropolis(beta=0.85, row_floor=1e-8, n_chains=48,
-                                  n_discard=25, n_rethermalize=4)
-state = MultiState(H.space, model=model, sampling=sampler, n_samples=240, seed=215,
-                   action_method="systematic", action_threshold=0.025, action_draws=12)
-loop = ExcitedVMC(H, state=state, optimizer=torch.optim.SGD(model.parameters(), lr=0.28),
-                  objective=NES(born_estimator="marginal", energy_reduction="mean",
-                                coalesce_rows=True, marginal_diagnostics=True),
-                  preconditioner=MinSR(diag_shift=0.002, memory_budget_bytes=1 << 30))
+sampler = QuaternionicMetropolis(
+    beta=0.85, row_floor=1e-8, n_chains=48, n_discard=25, n_rethermalize=4
+)
+state = MultiState(
+    H.space,
+    model=model,
+    sampling=sampler,
+    n_samples=240,
+    seed=215,
+    action_method="systematic",
+    action_threshold=0.025,
+    action_draws=12,
+)
+loop = ExcitedVMC(
+    H,
+    state=state,
+    optimizer=torch.optim.SGD(model.parameters(), lr=0.28),
+    objective=NES(
+        born_estimator="marginal",
+        energy_reduction="mean",
+        coalesce_rows=True,
+        marginal_diagnostics=True,
+    ),
+    preconditioner=MinSR(diag_shift=0.002, memory_budget_bytes=1 << 30),
+)
 record = loop.step()
 audit = loop.audit_kramers(seed=10420000)
 print(audit.values, audit.standard_errors)
