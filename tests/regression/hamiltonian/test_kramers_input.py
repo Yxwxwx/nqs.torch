@@ -130,3 +130,55 @@ def test_chemical_readout_shifts_cluster_and_deletions_once():
     assert result["values"]["Eh"] == result["jackknife_values"][0] == [-0.5, -0.25, 0.25]
     assert result["standard_errors"] == [None] * 3 and not result["complete"]
     assert audit.values[0] == 0.5 and centroid[0][0] == 0.5
+
+
+def test_external_input_training_and_frozen_audit_never_enumerate(monkeypatch, tmp_path):
+    import sys
+
+    from examples.kramers_marginal_nes import main
+    from nqs_torch import exact
+    from nqs_torch.hamiltonian import Hamiltonian
+    from nqs_torch.hilbert import SectorIndex
+    from nqs_torch.sampler import ExactSum
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("full-sector access in Monte Carlo mode")
+
+    for cls in (SectorIndex, ExactSum):
+        monkeypatch.setattr(cls, "__init__", forbidden)
+    for method in ("to_scipy_csr", "as_linear_operator", "diagonalize"):
+        monkeypatch.setattr(Hamiltonian, method, forbidden)
+    monkeypatch.setattr(exact, "diagonalize", forbidden)
+    for name in ("pyscf", "oracle", "autoqc"):
+        monkeypatch.setitem(sys.modules, name, None)
+
+    src = tmp_path / "molecule.npz"
+    model = tmp_path / "step1.h5"
+    write_spinors(src, _even_integrals(), {})
+    opts = [
+        "kramers_marginal_nes.py",
+        "--input",
+        str(src),
+        "--no-ed",
+        "--pairs",
+        "2",
+        "--shape-solver",
+        "self_dual",
+        "--fit-multiplier",
+        "2",
+        "--batch-groups",
+    ]
+
+    def run(name, *args):
+        path = tmp_path / name
+        monkeypatch.setattr(sys, "argv", [*opts, *args, "--output", str(path)])
+        with torch.random.fork_rng(devices=[]):
+            main()
+        return json.loads(path.read_text())
+
+    trained = run("train.json", "--steps", "1", "--checkpoint", str(model), "--audit", "off")
+    assert trained["action_centers"] == trained["fit_tuples"] == 2 * trained["primary_tuples"]
+    checked = run("audit.json", "--audit-only", str(model), "--audit-sampler", "i2")
+    assert checked["iteration"] == 1 and checked["model_sha256"] == trained["model_sha256"]
+    info = checked["audit"]["diagnostics"]
+    assert info["n_fit_tuples"] == 0 and info["n_action_centers"] == 2 * info["n_primary_tuples"]
