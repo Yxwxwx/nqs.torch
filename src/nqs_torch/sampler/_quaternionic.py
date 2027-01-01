@@ -74,6 +74,18 @@ class QuaternionicMetropolis:
             raise ValueError("require 0 <= row_jump <= 1 and 0 < tuple_jump <= 1")
         self.diagnostics: dict[str, Any] = {}
 
+    @staticmethod
+    @torch.no_grad()
+    def check_support(family: torch.nn.Module, rows: torch.Tensor) -> None:
+        """Reject known whole-pair nodes. Probes cannot certify unseen configurations."""
+        if getattr(family, "kramers_paired", False) is not True:
+            raise ValueError("expected Kramers representatives")
+        logs = family(rows)
+        if not torch.logsumexp(2 * logs.real, dim=-1).isfinite().all():
+            raise NumericalValueError(
+                "absent pair support or nonfinite norm; row_floor cannot restore a missing pair"
+            )
+
     def checkpoint_config(self) -> dict[str, object]:
         return dict(
             measure=self.measure.identity,
@@ -173,9 +185,16 @@ class QuaternionicMetropolis:
             slots = random(chains, k, sites).topk(n, dim=-1).indices
             return slots.new_zeros((chains, k, sites)).scatter_(2, slots, 1)
 
-        def target(x):
+        def target(x, *, check_rank=False):
             rows = x.flatten(0, 1)
             logs = torch.cat([family(piece) for piece in rows.split(chunk)]).to(torch.complex128)
+            if check_rank and k > 1:
+                log_norm = logs.real.amax(-1, keepdim=True)
+                f = (logs - log_norm.masked_fill(log_norm.isneginf(), 0.0)).exp()
+                pairs = _paired_rows(f.view(chains, k, d), time_reverse(x)[1])
+                # Singular tuples can acquire a tiny nonzero volume through LU roundoff.
+                if not (torch.linalg.matrix_rank(pairs) == d).any():
+                    raise NumericalValueError("no full-rank Kramers start; check model rank")
             return _density(self.measure, x, logs.view(chains, k, d))[0]
 
         cold = state is None or state.needs_burn_in
@@ -198,6 +217,8 @@ class QuaternionicMetropolis:
                 )
             x = torch.where(invalid[:, None, None], uniform(), x)
             current = target(x)
+        if k > 1:
+            target(x, check_rank=True)
         if not current.isfinite().all():
             raise NumericalValueError("nonfinite Kramers starting density")
         burn = self.n_discard if cold else self.n_rethermalize

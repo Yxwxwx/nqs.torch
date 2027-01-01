@@ -35,6 +35,7 @@ from ._nes_born import evaluate_born
 from ._nes_common import TupleAction
 from ._nes_guided import evaluate_guided
 from ._nes_subspace import evaluate_subspace
+from ._paired import check_pair_batch, check_pair_policy, paired_marginal, paired_observations
 from ._protocols import ObjectiveEvaluation, _rank_tolerance
 
 if TYPE_CHECKING:
@@ -221,7 +222,20 @@ class NES:
         scale_factor = self._reduction_factor(k)
 
         sampling_mode = getattr(state.sampling, "mode", "guided")
-        if self.born_estimator == "marginal" and sampling_mode != "born":
+        paired = sampling_mode == "quaternionic"
+        if paired:
+            if (
+                self.born_estimator != "marginal"
+                or self.energy_reduction != "mean"
+                or self.root_weights is not None
+                or self.adaptive_draws
+                or self.coalesce_tuples
+            ):
+                raise ValueError(
+                    "quaternionic sampling requires equal-weight marginal NES with mean reduction, fixed draws and unmerged tuples"
+                )
+            before_collective(check_pair_policy, H, state)
+        elif self.born_estimator == "marginal" and sampling_mode != "born":
             raise ValueError("marginal NES requires Born sampling")
         adapt = (
             self.adaptive_draws and state.action_method != "exact" and state.action_threshold > 0
@@ -229,6 +243,12 @@ class NES:
         if adapt and state.action_method != "systematic":
             raise ValueError("adaptive_draws requires systematic sampling for weak edges")
         raw_batch = state.draw_tuple_batch()
+        if paired:
+            before_collective(check_pair_batch, state, raw_batch, layout.version_signature())
+        elif raw_batch.quaternionic is not None or (raw_batch.guide_identity or "").startswith(
+            "quaternionic:"
+        ):
+            raise ValueError("a quaternionic batch requires the matching paired sampler")
         batch = raw_batch
         if self.coalesce_tuples and sampling_mode == "born":
             batch = before_collective(
@@ -250,6 +270,31 @@ class NES:
         device = x_tuples.device
         log_u = log_u.to(torch.float64)
         flat_x = x_tuples.reshape(b * k, n_sites)
+        if paired:
+            rows = before_collective(paired_observations, H, state, x_tuples, log_u)
+            phi, action, scales, info = paired_marginal(
+                rows,
+                weights,
+                parallel,
+                diagnostic_rows=flat_x if diagnostics and self.marginal_diagnostics else None,
+            )
+            info.update(n_action_centers_local=b * k)
+            return evaluate_subspace(
+                self,
+                family,
+                layout,
+                flat_x,
+                scales,
+                phi,
+                action,
+                parallel,
+                chunk_size,
+                raw_batch,
+                need_tangent,
+                marginal=info,
+                factor_workspace=state._factor_workspace,
+                diagnostics=diagnostics,
+            )
         with torch.no_grad(), state.value_scope():
             col_scales, probe_logs = global_column_scales(family, flat_x, chunk_size, parallel)
             col_scale_sum = col_scales.sum()
