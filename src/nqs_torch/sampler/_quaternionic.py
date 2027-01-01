@@ -22,7 +22,7 @@ def _expand(x):
 
 
 def _representatives(x):
-    if x.shape[1] % 2 or not torch.equal(time_reverse(x[:, ::2])[0], x[:, 1::2]):
+    if x.ndim != 3 or x.shape[1] % 2 or not torch.equal(time_reverse(x[:, ::2])[0], x[:, 1::2]):
         raise ValueError("expected adjacent (x, τx) configuration pairs")
     return x[:, ::2]
 
@@ -198,6 +198,8 @@ class QuaternionicMetropolis:
             if state.guide_identity != gid or state.configurations.shape != (chains, d, sites):
                 raise ValueError("incompatible Kramers walker measure or shape")
             x = _representatives(state.configurations)
+            if cold:
+                space.check(x.flatten(0, 1))
         logs, current = target(x)
         # Re-draw nodal starts, never pad or substitute retained observations.
         attempt = 0

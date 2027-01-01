@@ -274,6 +274,14 @@ class NES:
                 return batch.configurations, weights, batch.log_measure
             # Exclude zero-mass rows before scale probes and determinant evaluation.
             active = weights > 0
+            if (
+                paired
+                and batch.counts is not None
+                and state.action_method != "exact"
+                and state.action_threshold > 0
+                and bool((batch.counts[active] > 1).any())
+            ):
+                raise ValueError("independent weak draws require unmerged Kramers tuples")
             return batch.configurations[active], weights[active], batch.log_measure[active]
 
         x_tuples, weights, log_u = before_collective(prepare_batch)

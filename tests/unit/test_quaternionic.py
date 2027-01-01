@@ -70,6 +70,11 @@ def test_measure_identity_and_persistent_replay():
     assert torch.equal(b.configurations, c.configurations) and torch.equal(
         b.log_measure, c.log_measure
     )
+    wrong = torch.zeros_like(batch.configurations[:1])
+    state.sampler_state = sampler.initial_state(wrong, device=wrong.device)
+    with pytest.raises(ValueError, match="charge sector"):
+        state.draw_tuple_batch()
+    state.sampler_state = walkers
     state.sampling = QuaternionicMetropolis(beta=0.0, n_chains=5)
     with pytest.raises(ValueError, match="walker measure"):
         state.draw_tuple_batch()

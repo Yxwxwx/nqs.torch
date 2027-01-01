@@ -232,6 +232,8 @@ def _write_excited(file, driver, fingerprint):
         "anchor_probe_batches": getattr(sampling, "anchor_probe_batches", None),
         "anchor_probe_size": getattr(sampling, "anchor_probe_size", None),
     }
+    if hasattr(sampling, "checkpoint_config"):
+        sampling_meta["config"] = sampling.checkpoint_config()
     excited_payload = {
         "iteration": int(driver.iteration),
         "next_iteration": int(driver.iteration),

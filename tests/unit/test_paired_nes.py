@@ -93,6 +93,18 @@ def test_mismatched_law_revision_and_tyler_saturation():
         state.set_fixed_batch(invalid)
         with pytest.raises(ValueError):
             obj.evaluate(H, state)
+    state.set_fixed_batch(
+        replace(
+            b,
+            counts=b.configurations.new_full((len(b.configurations),), 2),
+            chain_ids=None,
+            time_ids=None,
+        )
+    )
+    assert obj.evaluate(H, state).force.isfinite().all()
+    state.action_method, state.action_threshold = "systematic", 0.1
+    with pytest.raises(ValueError, match="unmerged Kramers tuples"):
+        obj.evaluate(H, state)
     state.set_fixed_batch(b)
     with torch.no_grad():
         next(model.parameters()).add_(0.1)
@@ -137,7 +149,8 @@ def test_one_sided_action_chunk_boundaries_and_constant_shift():
         torch.testing.assert_close(a.T @ v.target, ref.force, atol=1e-10, rtol=1e-10)
 
 
-def test_frozen_measurement_refits_raw_groups_without_touching_training():
+def test_frozen_measurement_refits_raw_groups_without_touching_training(tmp_path):
+    from nqs_torch.checkpoint import load_checkpoint, load_checkpoint_metadata, save_checkpoint
     from nqs_torch.driver import ExcitedVMC
 
     H, model, sampler, state = _problem(0.3)
@@ -148,6 +161,16 @@ def test_frozen_measurement_refits_raw_groups_without_touching_training():
         optimizer=torch.optim.SGD(model.parameters(), lr=0.01),
     )
     state.draw_tuple_batch()
+    path = tmp_path / "paired.h5"
+    save_checkpoint(loop, path, fingerprint="pair")
+    assert (
+        load_checkpoint_metadata(path)["excited"]["sampling"]["config"]
+        == sampler.checkpoint_config()
+    )
+    model.forward_returns = "log"
+    with pytest.raises(ValueError, match="fingerprint"):
+        load_checkpoint(loop, path, fingerprint="pair")
+    model.forward_returns = "amplitude"
     saved = state.sampler_state
     streams = (state.sampler_rng, state.estimator_rng)
     before = [s.get_state() for s in streams]

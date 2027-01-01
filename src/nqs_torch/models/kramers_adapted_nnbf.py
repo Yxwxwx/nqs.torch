@@ -69,6 +69,10 @@ class KramersPairedStates(nn.Module):
                 raise ValueError("set forward_returns for representatives without amplitude")
             _check_module(module)
 
+    def checkpoint_identity(self) -> dict[str, object]:
+        """Distinguish raw and log representatives with identical tensor schemas."""
+        return dict(n_pairs=self.n_pairs, forward_returns=self.forward_returns)
+
     def _columns(self, x, scale):
         check_shape(x, len(self.space.dims))
         tx, sign = time_reverse(x)
