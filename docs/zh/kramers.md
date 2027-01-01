@@ -93,3 +93,65 @@ $f_x$ 包括物理行 $x$ 的所有列，每个组态对只贡献一次。`beta=
 `loop.audit_kramers` 冻结一份模型副本，从新链启动。默认 12 组，每组 **全局** 96 链，热化 40 个 sweep，保留 8 个 sweep。给每个进程和链组预留不重叠的种子，每个进程使用连续两个流分别负责提议和作用。打开 `retain_observations=True` 可保留每进程的原始元组和按已知尺度表示的行量，供重放。原来的 `loop.audit` 仍用于独立物理行测量。
 
 先合并原始样本，再拟合并求解广义 Ritz 问题。记录原始矩阵的厄米与自对偶缺陷，以及施加自对偶约束前的双根差。配对后的谱本身不能证明物理简并。`values` 先给出 K 个双重态能量，再按下三角顺序给出全部能隙，例如 $10,20,21$。每次留一均从其余组重新拟合。非线性统计量应从 `jackknife_values` 逐次计算。`group_values` 用于诊断小批求根偏差。`mixing` 先给出固定拟合时能量和能隙的元组影响量诊断，再给出空间占据诊断。重拟合误差条计入形状波动，未计入模型和 Hamiltonian 近似误差。
+
+### 分开设置形状拟合与 Hamiltonian 作用预算
+
+体积律默认沿用一般复数求解器和单一采样池。在 `QuaternionicMetropolis` 中指定 `shape_solver="self_dual"` 即可启用自对偶求解器。对两对或三对双重态，实无迹厄米自对偶切空间维数为 $2K^2-K-1$。每次 Newton 试探保持形状正定，且只接受矩方程残差下降的步。通过一个完整 Kramers 基元组的真子集检查饱和。配对子空间饱和或数值上不可辨识时明确报错。MinSR 阻尼只用于参数求解。单对情形使用解析边缘，只允许 $x=1$。
+
+`fit_multiplier=x` 可取 1、2、4、8、16。每组的 $M$ 个主元组与独立链生成的 $(x-1)M$ 个额外元组共同拟合形状。两池分别全局归一后按 $1/x$ 和 $(x-1)/x$ 混合。相同组态的每次出现都贡献统计质量。只有 $M$ 个主元组参与 Hamiltonian 作用、物理 Ritz 积分和导数计算。对物理行对 $X_a$，主池积分权正比于
+$$
+\frac{m_i^H}{t_a\ell_a(\widehat G)},\qquad
+\ell_a(G)=\tfrac12\operatorname{Tr}(X_aG^{-1}X_a^\dagger).
+$$
+求导时冻结 $\widehat G$。固定 $M$ 比较完整步耗时。额外样本有机会减少形状噪声，弱边作用仍有独立噪声。启用 `cache_rows=True` 可在一次抽样内复用未变化的代表行。每次开始抽样重新求值初始行，整元组提议重新求值所有槽。请在目标硬件上实测开关效果。
+
+### 独立槽正引导
+
+在上例构造 `MultiState` 前，可将体积律采样器换为下列任一种。
+
+```python
+from nqs_torch.sampler import PairPilot, PositivePairMetropolis
+
+chains = dict(n_chains=48, n_discard=25, n_rethermalize=4)
+i1 = PositivePairMetropolis(row_offset=0.04, **chains)
+qr = PositivePairMetropolis(row_offset=1e-8, **chains)
+i2 = PositivePairMetropolis(pilot=PairPilot(samples=512), **chains)
+```
+
+每个槽使用对称的费米子跳跃或全局均匀提议，默认全局跳转概率 0.2。允许槽间重复，相邻 sweep 存在相关性。每对两行使用同一个**单槽密度**的倒数。偏移量方案为 $q_a\propto r_a+\eta$，其中 $r_a=\|f_x\|^2$。历史 I1 对 3e/8 分子使用 0.04，对 Hund 模型使用 0.05。`qr` 的小偏移量用于单独对照。整体缩放振幅时，偏移量与 `row_floor` 按振幅模方同比例缩放。
+
+I2 用独立的均匀预抽样估计 $\sum_a t_a X_a^\dagger X_a$。样本数为全局总数。先将迹归一至 $2K$，再向单位阵收缩 5%。引导密度为
+$$
+\widetilde q_a=t_a\ell_a(G_0)+\epsilon\bar q,\qquad
+\bar q=\operatorname{mean}_{\rm pilot}\{t_b\ell_b(G_0)\}.
+$$
+默认 $\beta=0.85$、$\delta=10^{-8}$。默认 $\epsilon=0.01$ 控制均匀尾部的相对尺度，实际混合比例依赖未知归一化常数。`PairPilot(samples=0)` 使用 $G_0=I$ 和 $\bar q=1$。非空预抽样若全无正质量会报错。训练时每次抽样更新预抽引导。复测时所有组和留一重算共享同一份新引导，误差条以该引导为条件。要计入预抽波动，需用独立种子重做整次复测。不同引导的数据不能直接拼接。正引导跳过 Tyler，要求节点处有可微的原始振幅。极小的正概率仍可能导致混合慢、区间失真。
+
+### 复测与恢复
+
+```python
+fit_check = loop.audit_kramers(
+    seed=10430000, shape_solver="self_dual", fit_multiplier=2, batch_groups=True
+)
+independent = loop.audit_kramers(seed=10440000, sampling=i2, batch_groups=True)
+print(independent.complete, independent.bias, independent.covariance)
+```
+
+上述调用保持示例的体积律训练配置。默认复测为 12 组共 $M=9216$ 个主元组。每次留一同时去掉该组和它的辅助链，重新拟合并求根。`batch_groups=True` 使用独立生成器合批抽取各组，与串行模式的提议流不同。重放时固定后端、进程数和分组方式。预留互不重叠的种子范围，包括翻转第 30 位得到的辅助链种子或翻转第 29 位得到的预抽种子，最低位记为第 0 位。簇重抽使用第 28 位。持久断点包含各训练链和随机数生成器状态。
+
+先检查 `complete` 再引用误差。必要留一失败时协方差无效。相邻双重态间隙不超过 `degeneracy_gap_tol` 或两倍留一标准误时归为同一簇，暂停报告受影响的单根误差。`diagnostics["cluster_bootstrap"]` 记录整组重抽得到的簇重心、主角（弧度）、投影距离及重拟合失败。增加同样热化长度的组数无法纠正共同的热化偏差。建议比较独立初态、延长热化和第二种复测测度。
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/kramers_marginal_nes.py \
+    --input H2S-5-1.npz --no-ed --pilot-init --pairs 3 --steps 5 --audit off \
+    --shape-solver self_dual --fit-multiplier 2 --cache-rows --checkpoint step5.h5
+torchrun --standalone --nproc-per-node=2 examples/kramers_marginal_nes.py \
+    --input H2S-5-1.npz --no-ed --pilot-init --pairs 3 --steps 10 --audit off \
+    --shape-solver self_dual --fit-multiplier 2 --cache-rows --resume step5.h5 --checkpoint step10.h5
+torchrun --standalone --nproc-per-node=2 examples/kramers_marginal_nes.py \
+    --input H2S-5-1.npz --no-ed --pilot-init --pairs 3 --audit-only step10.h5 \
+    --shape-solver self_dual --fit-multiplier 2 --cache-rows --audit full \
+    --audit-sampler i2 --audit-seed 22050000 --batch-groups --output audit.json
+```
+
+`--steps` 指累计已提交步数。恢复时保持训练选项一致。体积律复测可通过 `--audit-shape-solver` 和 `--audit-fit-multiplier` 单独配置。正引导训练用 `--sampler i1`、`qr` 或 `i2` 并省略 Tyler 参数。`--write-input` 和 `--output` 要求新路径。JSON 给出 Eh、mEh 和逆厘米三种单位的化学绝对能量及能隙。标准误和协方差分别使用基本单位和基本单位的平方。Hund 模型使用自身单位。
