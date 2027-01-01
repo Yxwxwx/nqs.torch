@@ -108,8 +108,16 @@ def _deserialize_sampler_state(payload, existing, device, space, rollback, *, n_
                 cls, {k: v for k, v in extra.items() if k != "kind"}, device, space, n_states
             )
         if cls is TupleSamplerState and "extra_rng" in data:
+            if (
+                not isinstance(data["extra_rng"], torch.Tensor)
+                or data["extra_rng"].dtype != torch.uint8
+            ):
+                raise ValueError("invalid paired checkpoint RNG state")
             rng = data["extra_rng"].cpu()
-            torch.Generator(device=device).set_state(rng)
+            try:
+                torch.Generator(device=device).set_state(rng)
+            except RuntimeError as exc:
+                raise ValueError("invalid paired checkpoint RNG state") from exc
             data["extra_rng"] = rng
         return _chain_state(cls, data, device, space, n_states)
     if kind == "custom":

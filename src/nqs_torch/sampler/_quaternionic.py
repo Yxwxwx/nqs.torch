@@ -4,7 +4,7 @@ from copy import copy
 from dataclasses import replace
 from math import log
 from operator import index
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import torch
 
@@ -52,11 +52,52 @@ def _extra_stream(
     return stream.manual_seed(generator.initial_seed() ^ tag)
 
 
-class _PairChains:
+class _PairChains(Protocol):
     _group_seeds: tuple[int, ...] = ()
     n_chains: int
     guide_identity: str
     diagnostics: dict[str, Any]
+
+    def sample_tuples(
+        self,
+        space: Space,
+        family: torch.nn.Module,
+        *,
+        n_tuples: int,
+        generator: torch.Generator,
+        state: TupleSamplerState | None = None,
+        parallel: SampleParallel = SampleParallel(),
+        chunk_size: int = 4096,
+        _warmup: int | None = None,
+    ) -> tuple[TupleBatch, TupleSamplerState | None]: ...
+
+    def _check_walkers(self, walkers: TupleSamplerState) -> None:
+        """Validate both streams before checkpoint restore mutates live state."""
+        if not isinstance(walkers, TupleSamplerState):
+            raise ValueError("expected paired tuple walkers")
+        extra = getattr(self, "fit_multiplier", 1) - 1
+        pilot = getattr(self, "pilot", None)
+        needs_stream = bool(extra or (pilot and pilot.samples))
+        if walkers.needs_burn_in:
+            extra = 0
+            needs_stream = False
+        if (walkers.auxiliary is not None) != bool(extra) or (
+            walkers.extra_rng is not None
+        ) != needs_stream:
+            raise ValueError("checkpoint missing or unexpected paired chains or RNG")
+        for state, count in ((walkers, 1), (walkers.auxiliary, extra)):
+            if state is None:
+                continue
+            if (
+                len(state.configurations) != count * self.n_chains
+                or state.guide_identity != self.guide_identity
+            ):
+                raise ValueError("checkpoint has incompatible paired chain count or guide")
+            _representatives(state.configurations)
+        if walkers.auxiliary is not None and (
+            walkers.auxiliary.needs_burn_in or walkers.auxiliary.sweeps != walkers.sweeps
+        ):
+            raise ValueError("checkpoint primary and auxiliary chain histories differ")
 
     def initial_state(
         self, configurations: torch.Tensor, *, device: torch.device | str
@@ -83,7 +124,7 @@ class _PairChains:
         chunk_size: int = 4096,
     ) -> tuple[TupleSamplerState | None, dict[str, Any]]:
         """Advance existing walkers without keeping any observations."""
-        _, new = getattr(self, "sample_tuples")(
+        _, new = self.sample_tuples(
             space,
             family,
             n_tuples=0,

@@ -570,6 +570,9 @@ def _load_excited_checkpoint(driver, path, *, fingerprint):
             rollback,
             n_states=driver.state.n_states,
         )
+        validate = getattr(driver.state.sampling, "_check_walkers", None)
+        if validate is not None and chains is not None:
+            validate(chains)
         # Atomic preflight memory check for restored n_samples BEFORE mutating any live state.
         if (
             saved_n_samples is not None

@@ -141,7 +141,11 @@ class PositivePairMetropolis(_PairChains):
             x = _uniform(
                 count, len(space.dims), _check_space(space, family.n_states // 2), generator
             )
-            logs = _logs(family, x, chunk)
+            logs = (
+                _logs(family, x, chunk)
+                if count
+                else x.new_empty((0, family.n_states), dtype=torch.complex128)
+            )
             lr = (2 * logs.real).logsumexp(-1)
             unit = (logs - 0.5 * lr.masked_fill(lr.isneginf(), 0)[:, None]).exp()
             return pilot.log_mass(lr), _paired_rows(unit, time_reverse(x)[1])
@@ -190,7 +194,14 @@ class PositivePairMetropolis(_PairChains):
     ) -> tuple[TupleBatch, TupleSamplerState | None]:
         """Draw rank-local ordered tuples with the product log density."""
         with _scope(parallel, generator.device):
-            rng = _extra_stream(generator, state, 0x20000000)
+            separate = bool(self.pilot and self.pilot.samples and self._audit_guide is None)
+            if (
+                state is not None
+                and not state.needs_burn_in
+                and (state.extra_rng is not None) != separate
+            ):
+                raise ValueError("positive sampler requires matching pilot RNG state")
+            rng = _extra_stream(generator, state, 0x20000000) if separate else generator
             guide = self._audit_guide or self._guide(space, family, rng, parallel, chunk_size)
             batch, new = before_collective(
                 self._draw,
@@ -204,7 +215,7 @@ class PositivePairMetropolis(_PairChains):
                 _warmup,
                 guide,
             )
-            if self.pilot and self.pilot.samples and new is not None and self._audit_guide is None:
+            if separate and new is not None:
                 new = replace(new, extra_rng=rng.get_state())
             return batch, new
 

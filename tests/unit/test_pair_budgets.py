@@ -114,6 +114,19 @@ def test_fit_chains_survive_checkpoint_replay_and_audit_overrides(tmp_path):
     path = tmp_path / "paired.h5"
     save_checkpoint(loop, path, fingerprint="fit")
     copy = _loop(_sampler(2))
+    current = loop.state.sampler_state
+    assert isinstance(current, TupleSamplerState) and current.auxiliary is not None
+    before = copy.state.sampler_rng.get_state()
+    for corrupt in (
+        replace(current, extra_rng=None),
+        replace(current, auxiliary=None),
+        replace(current, auxiliary=replace(current.auxiliary, sweeps=current.sweeps + 1)),
+    ):
+        with patch("nqs_torch.checkpoint._deserialize_sampler_state", return_value=corrupt):
+            with pytest.raises(ValueError, match="checkpoint"):
+                load_checkpoint(copy, path, fingerprint="fit")
+        assert copy.iteration == 0 and copy.state.sampler_state is None
+        assert torch.equal(before, copy.state.sampler_rng.get_state())
     load_checkpoint(copy, path, fingerprint="fit")
     with pytest.raises(ValueError, match="fingerprint"):
         load_checkpoint(_loop(_sampler()), path, fingerprint="fit")
