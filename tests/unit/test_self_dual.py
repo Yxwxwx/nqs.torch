@@ -94,3 +94,61 @@ def test_self_dual_newton_matches_independent_fixed_point():
                 )
                 residual = info["marginal_residual"]
                 assert isinstance(residual, float) and residual < 1.0e-10
+
+
+def test_physical_integral_after_column_and_representative_changes():
+    """Recompute the sampling law for every new gauge, including nonunitary ones."""
+    from nqs_torch.objective._paired import PairedRows, fit_directions, paired_marginal
+
+    p = SampleParallel()
+    rng = torch.Generator().manual_seed(19043)
+    dtype = torch.complex128
+    k, n = 3, 6
+    J = torch.kron(torch.eye(k, dtype=dtype), torch.tensor([[0, -1], [1, 0]]))
+    y = torch.randn(n, 2 * k, generator=rng, dtype=dtype)
+    y[0, 0] = 0
+    x = torch.stack((y, y.conj() @ J.T), 1)
+    a = torch.randn(n, n, dtype=torch.float64, generator=rng)
+    h = torch.kron(a + a.T, torch.eye(2)).to(dtype)
+    action = (h @ x.flatten(0, 1)).reshape_as(x)
+    # Project a generic skew-Hermitian generator to the symplectic algebra.
+    z = torch.randn(2 * k, 2 * k, dtype=dtype, generator=rng)
+    skew = z - z.mH
+    rot = torch.matrix_exp((skew + J @ skew.conj() @ J.T) / 2)
+    ids = torch.tensor(list(combinations(range(n), k)))
+    identity = torch.eye(2 * k, dtype=dtype)
+    base = None
+    for change, c in (
+        (identity, 1.0),
+        (rot, 1.0),
+        (rot * torch.tensor([0.2, 1.0, 3.0]).repeat_interleave(2), 1.0),
+        (identity, 3.0e4),
+    ):
+        A, B = c * (x @ change), c * (action @ change)
+        # Choose the time reverse as representative for every second pair.
+        A[::2] = A[::2].flip(1)
+        B[::2] = B[::2].flip(1)
+        r = A[:, 0].abs().square().sum(-1)
+        tilt = -0.85 * (r + 1.0e-8 * c**2).log()
+        raw = A[ids].flatten(1, 2)
+        mass = (torch.linalg.slogdet(raw).logabsdet + tilt[ids].sum(-1)).softmax(0)
+        if base is None:
+            base = mass
+        elif change is identity or change is rot:
+            torch.testing.assert_close(mass, base, atol=1e-13, rtol=1e-12)
+        else:
+            assert (mass - base).norm() > 1.0e-4
+        scale = 0.5 * r[ids].repeat_interleave(2, dim=1).log().unsqueeze(2)
+        rows = PairedRows(
+            raw * (-scale).exp(),
+            B[ids].flatten(1, 2) * (-scale).exp(),
+            scale.expand_as(raw),
+            tilt[ids],
+        )
+        fit = fit_directions(rows, mass, p, solver="self_dual")
+        phi, b, gauge, _ = paired_marginal(rows, mass, p, fit=fit)
+        torch.testing.assert_close(phi, raw.flatten(0, 1) * (-gauge).exp(), atol=1e-12, rtol=1e-12)
+        u, v = A.flatten(0, 1), B.flatten(0, 1)
+        factor = u.norm().square() / phi.norm().square()
+        for got, expected in ((phi.mH @ phi, u.mH @ u), (phi.mH @ b, u.mH @ v)):
+            assert (got * factor - expected).norm() <= 1.0e-9 * expected.norm()
